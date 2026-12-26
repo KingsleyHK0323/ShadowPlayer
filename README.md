@@ -153,6 +153,14 @@ The Linux package inventory checker starts at the root of the path being checked
 
 The Windows and Linux development builds share six pages. Use **Home**, **Game Monitor**, **Teach**, **Imitate**, **AI assist** and **Learning data**. **Settings → Display language** offers English (US), English (UK), Hong Kong and Taiwan Traditional Chinese, and Simplified Chinese. Teach controls, guidance and score labels use those five languages. Remembering your language requires preference storage and is separate from accepting the notice. The Quick start above applies to the published Windows x64 Snapshot v1.0.1.
 
+The six desktop pages use vector navigation icons. Text labels remain available when space is tight, and focus outlines and input field borders have clearer contrast.
+
+In **Game Monitor**, starting a mask drag pauses image authorisation immediately. Apply or cancel the mask, review the image, then confirm the next one-time request. Cancelling keeps the masks already applied. Data already sent off the device cannot be recalled.
+
+If **Imitate** needs a saved learning file, its link opens the **Learning data workspace**. SQLite row drafts stay open by default when you try to leave, and input errors appear in the form. Editing JSON or JSONL clears its previous validation result. The file tree marks unreadable game folders separately from empty folders. <!-- OpenAI-Codex_SourceCode04 -->
+
+JSON and JSONL remain editable and saveable as text. Validation rejects duplicate keys and non-finite numbers, and formatting refuses to lose numeric precision. JSONL splits records only at CR or LF, so Unicode separators inside strings stay in the same record. Formatting preserves rows it cannot safely change. <!-- OpenAI-Codex_SourceCode04 -->
+
 In **Game Monitor**, the controller option uses **WinMM slot 0** on Windows and **Linux index 0** on Linux. The separate **Practice** round uses a fixed controller slot 0. In **Teach → Input device settings…**, use **Joystick slot and control mapping** to select the slot and controls for each device for the current session. <!-- OpenAI-Codex_SourceCode01 -->
 
 Use **Check for updates…** on Home to allow a GitHub release check. Automatic checks at startup are opt-in and can be turned off in Settings. Review the source, version, unsigned publisher, filename, size and SHA-256 before separately approving a download. The app verifies the size and SHA-256 and preserves existing files. Opening a supported installer requires separate approval. The Windows Setup EXE is rechecked at handoff. Windows MSI requires manual installation. On Linux, opening a verified DEB requires a supported system handler, and a tar.gz archive must be extracted manually. A matching checksum verifies the file contents. The packages are unsigned.
@@ -164,6 +172,8 @@ The candidate Setup EXE can register the matching embedded MSI when it finds exa
 On Linux, if the XDG settings location is unsafe or unavailable, you must accept the notice for the current session. The app disables saving consent and preferences and skips automatic update checks. It uses no fallback settings directory.
 
 On X11, you can authorize a region on an eligible primary display. Wayland screen-region capture is out of scope. Only eligible XWayland windows can be selected with your approval. Native Wayland, external games and physical devices still require acceptance testing. Game compatibility varies.
+
+GitHub-hosted validation plans a separate Sway XWayland check at 125% and 150% scaling, alongside the existing X11 checks. Native GNOME and KDE Wayland sessions and physical hardware remain unverified. <!-- OpenAI-Codex_SourceCode04 -->
 
 </details>
 

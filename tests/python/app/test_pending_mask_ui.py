@@ -1,0 +1,330 @@
+"""Regression coverage for pending mask selection and Imitate guidance. OpenAI-Codex_SourceCode03."""
+
+import ast
+from pathlib import Path
+import sys
+from threading import BoundedSemaphore
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+
+from shadowplayer_worker.app import display_language, scope_preview
+from shadowplayer_worker.perception.scope_reading import prepare_masked_png
+from shadowplayer_worker.providers.ai_assist import ProviderError
+from shadowplayer_worker.providers.ai_request_preview import REVIEW_ERROR, RequestReviewError, ReviewEpoch
+
+
+_SOURCE = Path(scope_preview.__file__)
+_MAIN = next(
+    node for node in ast.parse(_SOURCE.read_text(encoding="utf-8")).body
+    if isinstance(node, ast.FunctionDef) and node.name == "main"
+)
+_CALLBACKS = {node.name: node for node in _MAIN.body if isinstance(node, ast.FunctionDef)}
+_VISION_CONTROLS = (
+    "ai_inspect_button", "ai_page_inspect_button", "ai_read_button", "ai_page_read_button",
+    "vision_scope_review_check", "ai_page_vision_check",
+)
+
+
+def install_callbacks(namespace, names):
+    # Run the production closures against isolated state without opening a Tk window.
+    functions = [ast.parse(ast.unparse(_CALLBACKS[name])).body[0] for name in names]
+    for function in functions:
+        function.body = [
+            ast.copy_location(ast.Global(names=node.names), node)
+            if isinstance(node, ast.Nonlocal) else node
+            for node in function.body
+        ]
+    module = ast.fix_missing_locations(ast.Module(body=functions, type_ignores=[]))
+    exec(compile(module, str(_SOURCE), "exec"), namespace)
+
+
+class Value:
+    def __init__(self, value):
+        self.value = value
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+
+
+class PendingMaskTests(unittest.TestCase):
+    def fixture(self):
+        namespace = dict(vars(scope_preview))
+        epoch = ReviewEpoch()
+        consent = Value(True)
+        session = SimpleNamespace(generation=6)
+
+        def invalidate_session():
+            session.generation += 1
+
+        session.invalidate = invalidate_session
+        session.accepts_result = lambda token: token == session.generation
+        frame = Image.new("RGB", (480, 300), (240, 240, 240))
+        self.addCleanup(frame.close)
+        def close_replacement():
+            if namespace["frame"] is not frame:
+                namespace["frame"].close()
+
+        self.addCleanup(close_replacement)
+        source_authorization = patch.object(scope_preview, "authorized_source_is_current", return_value=True)
+        source_authorization.start()
+        self.addCleanup(source_authorization.stop)
+        client = Mock()
+        config = SimpleNamespace(
+            provider="custom", modality="vision", api_key="", validate=Mock(),
+        )
+        namespace.update(
+            active_page="monitor", frame=frame, photo=SimpleNamespace(width=lambda: 480, height=lambda: 300),
+            frame_timestamp=10, source_rect=(0, 0, 480, 300), source_size=(480, 300),
+            target=None, source_label="Primary display selection", api=object(),
+            visual_scope_display_geometry=object(), primary_display_dpi_window=[1],
+            visual_scope_generation=2, visual_frame_id=1, visual_frame_captured_at_ms=10,
+            visual_scope_mode="one_shot_region", vision_masks=[(20, 20, 24, 24)],
+            preview_running=False, crop_mode=False, mask_mode=False, visual_region_mode=False,
+            visual_mouse_click_press=None, visual_mouse_click_binding=None,
+            digit_strip_selection_mode=False, bar_measurement_mode=False, start=None,
+            fixed_crop_snapshot=None, narrow_gesture_snapshot=None,
+            ai_config=config, ai_review_epoch=epoch, ai_send_gate=scope_preview.OneShotSendGate(),
+            ai_transport_slots=BoundedSemaphore(1), ai_request_serial=0, session=session,
+            ai_local_model_proof=None, ai_review_busy=False, ai_reviewed=False, ai_review_token=None,
+            ai_worker_busy=False, ai_worker_token=None, ai_worker_after=None, ai_worker_scope=None,
+            ai_active_mailbox=None, ai_inspection=None, ai_observation=None, ai_result_request_token=None,
+            ai_location_context=None, ai_signal_binding=None, ai_visual_verification=None,
+            historical_review_busy=False, vision_scope_reviewed=consent,
+            numeric_reading_opt_in=Value(False), numeric_reading_ticket=[None],
+            numeric_history_text=Mock(), scene_history_ticket=[None],
+            scene_category_history_opt_in=Value(False), reading_baseline=None,
+            reading_baseline_scope=None, reading_baseline_frame_id=None,
+            reading_baseline_captured_at_ms=None, reading_baseline_revision=0,
+            local_change_reference=None,
+            Image=Image, canvas=Mock(), root=Mock(), status=Mock(),
+            ai_scope_summary=Mock(), ai_text=Mock(), analysis_text=Mock(),
+            MultimodalClient=Mock(return_value=client),
+            prepare_masked_png=Mock(wraps=prepare_masked_png),
+            REVIEW_ERROR=REVIEW_ERROR, RequestReviewError=RequestReviewError, ProviderError=ProviderError,
+            analyze_retained_scope=Mock(return_value=SimpleNamespace(dx=1, dy=2)),
+            build_request_review=Mock(return_value=object()),
+            review_ai_request=Mock(side_effect=lambda _root, _review, *, is_current: is_current()),
+            Thread=Mock(),
+            primary_display_scope_is_current=Mock(return_value=True),
+            _current_visual_source_is_current=Mock(return_value=True),
+            consume_vision_review=lambda: consent.set(False),
+            current_reading_scope_key=lambda: ("synthetic",),
+            poll_ai=Mock(), clear=Mock(), show=Mock(), update_export_button=Mock(),
+            clear_historical_candidate=Mock(), invalidate_digit_strip=Mock(),
+            cancel_bar_measurement_gesture=Mock(), cancel_pending_region_selection=Mock(),
+            stop_visual_teaching=Mock(), invalidate_local_change_comparison=Mock(),
+            invalidate_screen_review=Mock(), pause_monitoring=Mock(),
+            clear_scene_history=Mock(), clear_numeric_reading=Mock(), clear_reading_baseline=Mock(),
+            clear_location_preview=Mock(), refresh_ai_location_choices=Mock(),
+            discard_scene_history_request=Mock(),
+            **{name: Mock() for name in (*_VISION_CONTROLS, "mask_cancel_button",
+                                        "ai_accept_button", "ai_page_accept_button",
+                                        "ai_reject_button", "ai_page_reject_button")},
+        )
+        install_callbacks(namespace, (
+            "_request_visual_source_is_current", "update_ai_buttons", "update_ai_scope_summary",
+            "invalidate_analysis", "begin_mask_selection", "cancel_mask_selection",
+            "begin", "finish", "retained_scope_snapshot", "retained_scope_snapshot_is_current",
+            "retained_scope_source_is_current", "inspect_with_ai", "finish_ai_request",
+        ))
+        return namespace, client
+
+    def assert_vision_state(self, app, state):
+        for name in _VISION_CONTROLS:
+            with self.subTest(widget=name):
+                app[name].configure.assert_called_with(state=state)
+
+    def test_pending_and_invalid_drag_block_both_entry_points_until_cancelled(self):
+        app, client = self.fixture()
+        ticket = app["ai_review_epoch"].begin()
+        before = tuple(app["vision_masks"])
+        app["begin_mask_selection"]()
+        self.assertFalse(app["ai_review_epoch"].current(ticket))
+        self.assertIs(app["mask_mode"], True)
+        self.assertFalse(app["vision_scope_reviewed"].get())
+        self.assert_vision_state(app, "disabled")
+        app["mask_cancel_button"].configure.assert_called_with(state="normal")
+        # A synthetic write cannot authorize the handlers while a mask is pending.
+        app["vision_scope_reviewed"].set(True)
+        for purpose in ("signal_review", "scope_reading"):
+            app["inspect_with_ai"](purpose)
+        app["prepare_masked_png"].assert_not_called()
+        app["review_ai_request"].assert_not_called()
+        app["Thread"].assert_not_called()
+        client.inspect.assert_not_called()
+
+        click = SimpleNamespace(x=5, y=6)
+        app["begin"](click)
+        app["finish"](click)
+        self.assertIs(app["mask_mode"], True)
+        self.assert_vision_state(app, "disabled")
+        self.assertEqual(tuple(app["vision_masks"]), before)
+
+        app["begin"](click)
+        app["cancel_mask_selection"]()
+        app["finish"](SimpleNamespace(x=10, y=12))
+        self.assertIs(app["mask_mode"], False)
+        self.assertIsNone(app["start"])
+        self.assertEqual(tuple(app["vision_masks"]), before)
+        self.assertFalse(app["vision_scope_reviewed"].get())
+        self.assert_vision_state(app, "normal")
+        app["inspect_with_ai"]()
+        app["prepare_masked_png"].assert_not_called()
+        app["Thread"].assert_not_called()
+
+    def test_only_current_drag_updates_masks_and_requires_fresh_review_each_time(self):
+        app, _client = self.fixture()
+        first = SimpleNamespace(x=5, y=6)
+        last = SimpleNamespace(x=10, y=12)
+        app["begin_mask_selection"]()
+        app["begin"](first)
+        app["visual_frame_id"] += 1
+        app["finish"](last)
+        self.assertIs(app["mask_mode"], True)
+        self.assertEqual(app["vision_masks"], [(20, 20, 24, 24)])
+        app["begin"](first)
+        app["finish"](last)
+        self.assertIs(app["mask_mode"], False)
+        self.assertEqual(app["vision_masks"], [(20, 20, 24, 24), (5, 6, 10, 12)])
+        self.assertEqual(app["frame"].getpixel((6, 8)), (0, 0, 0))
+        self.assertEqual(app["frame"].getpixel((12, 12)), (240, 240, 240))
+        self.assertFalse(app["vision_scope_reviewed"].get())
+        self.assert_vision_state(app, "normal")
+
+        app["vision_scope_reviewed"].set(True)
+        app["begin_mask_selection"]()
+        self.assert_vision_state(app, "disabled")
+        self.assertFalse(app["vision_scope_reviewed"].get())
+        app["cancel_mask_selection"]()
+        self.assertEqual(app["vision_masks"], [(20, 20, 24, 24), (5, 6, 10, 12)])
+
+    def test_pending_mask_revokes_open_confirmation_even_if_cancelled_before_return(self):
+        app, client = self.fixture()
+
+        def open_mask_while_reviewing(_root, _request, *, is_current):
+            self.assertTrue(is_current())
+            app["begin_mask_selection"]()
+            self.assertFalse(is_current())
+            app["cancel_mask_selection"]()
+            self.assertFalse(is_current())
+            return True
+
+        app["review_ai_request"].side_effect = open_mask_while_reviewing
+        app["inspect_with_ai"]()
+        app["review_ai_request"].assert_called_once()
+        self.assertFalse(app["vision_scope_reviewed"].get())
+        app["Thread"].assert_not_called()
+        client.inspect.assert_not_called()
+
+    def test_mask_change_during_provider_preflight_cannot_authorize_transport(self):
+        app, client = self.fixture()
+        checks = []
+
+        def inspect_provider(*_args, preflight_is_current, authorize_send, **_kwargs):
+            checks.append(preflight_is_current())
+            app["begin_mask_selection"]()
+            checks.append(preflight_is_current())
+            app["cancel_mask_selection"]()
+            checks.append(authorize_send())
+            raise PermissionError("Synthetic transport kept closed")
+
+        client.inspect.side_effect = inspect_provider
+        app["inspect_with_ai"]()
+        app["Thread"].assert_called_once()
+        worker = app["Thread"].call_args.kwargs["target"]
+        worker()
+        self.assertEqual(checks, [True, False, False])
+        self.assertIsNone(app["ai_active_mailbox"])
+        self.assertFalse(app["vision_scope_reviewed"].get())
+
+    def test_fresh_consent_after_cancel_authorizes_one_request(self):
+        app, client = self.fixture()
+        app["begin_mask_selection"]()
+        app["cancel_mask_selection"]()
+        app["inspect_with_ai"]()
+        app["Thread"].assert_not_called()
+        app["vision_scope_reviewed"].set(True)
+        app["inspect_with_ai"]()
+        app["Thread"].assert_called_once()
+        authorized = []
+
+        def inspect_provider(*_args, preflight_is_current, authorize_send, **_kwargs):
+            self.assertTrue(preflight_is_current())
+            authorized.extend((authorize_send(), authorize_send()))
+            return object()
+
+        client.inspect.side_effect = inspect_provider
+        worker = app["Thread"].call_args.kwargs["target"]
+        worker()
+        worker()
+        client.inspect.assert_called_once()
+        self.assertEqual(authorized, [True, False])
+        self.assertFalse(app["vision_scope_reviewed"].get())
+
+    def test_mask_labels_have_five_language_entries(self):
+        for english in (
+            "Mask next drag", "Cancel mask selection",
+            "Finish or cancel mask selection in Game Monitor before using AI review.",
+            "Mask selection cancelled. Applied masks were kept. Review the image before giving new vision consent.",
+            "The selected image is not ready for AI review.",
+            "The frame changed. Pause the preview and drag again, or cancel mask selection.",
+        ):
+            self.assertEqual(display_language.text(english, "en-US"), english)
+            self.assertEqual(display_language.text(english, "en-GB"), english)
+            for language in ("zh-HK", "zh-TW", "zh-CN"):
+                with self.subTest(label=english, language=language):
+                    self.assertNotEqual(display_language.text(english, language), english)
+
+
+class ImitateGuideTests(unittest.TestCase):
+    def test_learning_link_uses_workspace_after_successful_navigation_only(self):
+        workspace = object()
+        tabs = Mock()
+        tabs.select.return_value = "visual-teaching-projects"
+        navigate = Mock()
+        app = dict(active_page="imitate", learning_content=workspace, learning_tabs=tabs,
+                   show_page=navigate, game_policy_changed=Mock(), source_policy_round_stopped=Mock(),
+                   _embedded_canvas_capture_options=Mock(return_value={}), sys=sys, api=object(),
+                   linux_canvas_available=False)
+        install_callbacks(app, ("navigate_from_imitate_guide",))
+        # Read the actual controller options, including the specialised guide callback.
+        options_assignment = next(
+            node for node in _MAIN.body if isinstance(node, ast.Assign) and
+            any(isinstance(name, ast.Name) and name.id == "imitate_options" for name in node.targets)
+        )
+        options_update = next(
+            node for node in _MAIN.body if isinstance(node, ast.Expr) and
+            isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == "imitate_options.update"
+        )
+        exec(compile(ast.Module(body=[options_assignment, options_update], type_ignores=[]),
+                     str(_SOURCE), "exec"), app)
+        route = app["imitate_options"]["navigate_to_page"]
+
+        route("learning_data")
+        navigate.assert_called_once_with("learning_data")
+        tabs.select.assert_not_called()
+
+        navigate.side_effect = lambda page: app.update(active_page=page)
+        route("learning_data")
+        self.assertEqual(tabs.select.call_args_list[-1].args, (workspace,))
+        navigate.reset_mock()
+        route("learning_data")
+        navigate.assert_not_called()
+
+        app["active_page"] = "imitate"
+        tabs.select.reset_mock()
+        route("teach")
+        navigate.assert_called_once_with("teach")
+        tabs.select.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

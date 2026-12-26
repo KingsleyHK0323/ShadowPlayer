@@ -1,4 +1,8 @@
-"""Offline fake-widget regressions for the learning-data workspace UI. OpenAI-Codex."""
+"""Offline fake-widget regressions for the learning-data workspace UI.
+
+OpenAI-Codex
+OpenAI-Codex_SourceCode02
+"""
 
 from __future__ import annotations
 
@@ -39,6 +43,8 @@ class FakeWidget:
         type(self)._serial += 1
         self.name = f".fake{type(self)._serial}"
         self.parent = _args[0] if _args else None
+        if isinstance(self.parent, FakeWidget) and "name" in kwargs:
+            self.parent.children[kwargs["name"]] = self
         self.options = dict(kwargs)
         self.grid_options = {}
         self.children = {}
@@ -81,6 +87,9 @@ class FakeWidget:
     def destroy(self):
         self.destroyed = True
 
+    def winfo_exists(self):
+        return not self.destroyed
+
     def title(self, *_args):
         return None
 
@@ -116,6 +125,9 @@ class FakeText(FakeWidget):
 
     def get(self, *_args):
         return self.value
+
+    def edit_modified(self, value):
+        self.modified = value
 
 
 class FakeButton(FakeWidget):
@@ -173,6 +185,16 @@ class FakeTree(FakeWidget):
     def configure(self, **kwargs):
         super().configure(**kwargs)
 
+    def item(self, iid, **kwargs):
+        if "values" in kwargs:
+            self.rows[iid] = kwargs["values"]
+
+    def exists(self, iid):
+        return iid in self.rows
+
+    def see(self, _iid):
+        return None
+
 
 class FakeNotebook(FakeWidget):
     def __init__(self):
@@ -203,10 +225,16 @@ class FakeNotebook(FakeWidget):
 
 
 class FakeDialog(FakeWidget):
-    pass
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.protocols = {}
+
+    def protocol(self, name, callback):
+        self.protocols[name] = callback
 
 
 class FakeToolkit:
+    TclError = type("TclError", (Exception,), {})
     Frame = FakeWidget
     Label = FakeWidget
     Scrollbar = FakeWidget
@@ -402,6 +430,428 @@ class LearningWorkspaceDatabaseUITests(unittest.TestCase):
         self.assertEqual(len(self.steps), 1)
         self.assertEqual(self.steps[0][0], "database_import_json")
 
+    # OpenAI-Codex_SourceCode04
+    def test_all_row_form_close_controls_default_to_keep_editing(self):
+        for route in ("Cancel", "Escape", "WM_DELETE_WINDOW"):
+            with self.subTest(route=route):
+                self.panel.add_row()
+                dialog = self.panel._row_dialog
+                fields = dialog.children
+                fields["row_label"].insert(0, "local draft")
+                cancel = next(button for button in reversed(FakeButton.instances)
+                              if button.text == "Cancel")
+                controls = {
+                    "Cancel": cancel.invoke,
+                    "Escape": lambda: dialog.bindings["<Escape>"](SimpleNamespace(widget=dialog)),
+                    "WM_DELETE_WINDOW": dialog.protocols["WM_DELETE_WINDOW"],
+                }
+                defaults = []
+
+                def reject(*_args, **kwargs):
+                    defaults.append(kwargs["default"])
+                    self.assertIs(kwargs["parent"], dialog)
+                    return False
+
+                self.confirmation = reject
+                controls[route]()
+                self.assertEqual(defaults, ["no"])
+                self.assertIs(self.panel._row_dialog, dialog)
+                self.assertFalse(dialog.destroyed)
+                self.assertEqual(fields["row_label"].get(), "local draft")
+
+                self.confirmation = lambda *_args, **_kwargs: True
+                controls[route]()
+                self.assertTrue(dialog.destroyed)
+                self.assertIsNone(self.panel._row_dialog)
+                self.assertEqual(store.open_database(self.root, self.database_path).rows, ())
+                self.assertEqual(self.steps, [])
+
+    def _workspace_with_close_drafts(self, count=1):
+        panel = workspace_ui.LearningWorkspacePanel.__new__(workspace_ui.LearningWorkspacePanel)
+        panel.tk = FakeToolkit
+        panel.shell = FakeWidget()
+        panel._parent = lambda: panel.shell
+        panel._confirming_pending_changes = False
+        panel.database_panels = self.owner.database_panels
+        panel.documents = {}
+        panel.states_by_tab = {}
+        self.owner.editor_tabs = FakeNotebook()
+        panel.editor_tabs = self.owner.editor_tabs
+        panel.editor_tabs.add(self.panel.frame)
+        panel.roots = [self.root]
+        panel.active_root = self.root
+        panel.selected_views_for_test = ()
+        panel._selected_views = lambda: panel.selected_views_for_test
+        panel._current_state = lambda: panel.states_by_tab.get(panel.editor_tabs.select())
+        panel._key = Path
+        panel._register_current_root = self.owner._register_current_root
+        panel._show_empty_editor = lambda: None
+        panel.refresh_tree = lambda **_kwargs: None
+        panel.status_var = FakeVariable()
+        panel.path_var = FakeVariable()
+        panel.game_ids_by_root = {self.root: "game"}
+        panel.step_views = {}
+        panel.step_history = None
+        panel.checked_paths = set()
+        panel._record_paths_step = lambda *_args, **_kwargs: None
+        panel._record_draft_step = lambda _state: None
+        panel._update_controls = lambda: None
+        panel._record_step = lambda *args, **kwargs: self.steps.append((args, kwargs))
+        panel.messagebox = SimpleNamespace()
+        for index in range(count):
+            self._add_close_test_draft(panel, self.root, f"example-{index}.json",
+                                       f'{{"value": {index + 1}}}')
+        self.owner.editor_tabs.select(self.panel.tab)
+        self.panel.add_row()
+        dialog = self.panel._row_dialog
+        dialog.children["row_kind"].insert(0, "draft type")
+        self.confirmation = lambda *_args, **_kwargs: True
+        return panel, dialog
+
+    @staticmethod
+    def _add_close_test_draft(panel, root, name, draft):
+        path = root / name
+        path.write_text("{}", encoding="utf-8")
+        editor = FakeText()
+        editor.insert("1.0", draft)
+        panel.editor_tabs.add(editor)
+        state = {
+            "document": workspace.open_document(root, path),
+            "editor": editor, "validation": FakeVariable(), "tab": str(editor), "dirty": True,
+        }
+        panel.documents[path] = state
+        panel.states_by_tab[state["tab"]] = state
+        return path, state
+
+    def test_workspace_close_respects_sqlite_guard_and_defers_discard_until_text_approval(self):
+        panel, dialog = self._workspace_with_close_drafts()
+        path, state = next(iter(panel.documents.items()))
+
+        def unexpected_text_prompt(*_args, **_kwargs):
+            self.fail("Text guard ran after SQLite veto")
+
+        panel.messagebox.askyesnocancel = unexpected_text_prompt
+        self.confirmation = lambda *_args, **_kwargs: None
+        self.assertFalse(panel.confirm_pending_changes())
+        self.assertFalse(dialog.destroyed)
+        self.confirmation = lambda *_args, **_kwargs: True
+
+        prompts = []
+
+        def text_answer(title, _message, *, parent, default):
+            self.assertIs(parent, panel.shell)
+            prompts.append((title, default))
+            return None if len(prompts) == 1 else False
+
+        panel.messagebox.askyesnocancel = text_answer
+        self.assertFalse(panel.confirm_pending_changes())
+        self.assertEqual(dialog.children["row_kind"].get(), "draft type")
+        self.assertEqual(state["editor"].get(), '{"value": 1}')
+        self.assertTrue(panel.confirm_pending_changes())
+        self.assertEqual(prompts, [("Unsaved learning data", "cancel")] * 2)
+        self.assertTrue(dialog.destroyed)
+        self.assertIsNone(self.panel._row_dialog)
+        self.assertEqual(state["editor"].get(), "{}")
+        self.assertEqual(path.read_bytes(), b"{}")
+        self.assertEqual(self.steps, [])
+
+    def test_workspace_close_rejects_draft_changes_during_the_second_prompt(self):
+        for change in ("row_fields", "row_form", "database_panel", "text_fields", "text_document"):
+            with self.subTest(change=change):
+                panel, dialog = self._workspace_with_close_drafts()
+                key = self.owner._key(self.database_path)
+                path, state = next(iter(panel.documents.items()))
+                sqlite_bytes = self.database_path.read_bytes()
+
+                def change_draft(*_args, **_kwargs):
+                    if change == "row_fields":
+                        dialog.children["row_kind"].insert(0, "draft type changed")
+                    elif change == "row_form":
+                        self.panel._dismiss_row_form()
+                        self.panel.add_row()
+                        self.panel._row_dialog.children["row_kind"].insert(0, "draft type")
+                    elif change == "database_panel":
+                        replacement = database_ui.LearningDatabaseEditor(
+                            self.owner, self.root, self.database_path, self.document,
+                            lambda *args: self.steps.append(args),
+                        )
+                        panel.database_panels[key] = replacement
+                        replacement.add_row()
+                        replacement._row_dialog.children["row_kind"].insert(0, "new panel draft")
+                        panel.editor_tabs.select(self.panel.tab)
+                    elif change == "text_fields":
+                        state["editor"].insert("end", " ")
+                    else:
+                        panel.documents[path] = dict(state)
+                    return change == "text_fields"  # Test both Save and Discard as stale answers.
+
+                panel.messagebox.askyesnocancel = change_draft
+                try:
+                    self.assertFalse(panel.confirm_pending_changes())
+                    self.assertFalse(panel._confirming_pending_changes)
+                    self.assertEqual(panel.status_var.get(),
+                                     "Drafts changed during confirmation. Review them and try again.")
+                    active = panel.database_panels[key]
+                    self.assertFalse(active._row_dialog.destroyed)
+                    expected_kind = {
+                        "row_fields": "draft type changed",
+                        "database_panel": "new panel draft",
+                    }.get(change, "draft type")
+                    self.assertEqual(active._row_dialog.children["row_kind"].get(), expected_kind)
+                    self.assertEqual(self.database_path.read_bytes(), sqlite_bytes)
+                    self.assertEqual(path.read_bytes(), b"{}")
+                    suffix = " " if change == "text_fields" else ""
+                    self.assertEqual(panel.documents[path]["editor"].get(), '{"value": 1}' + suffix)
+                    self.assertEqual(self.steps, [])
+                finally:
+                    active = panel.database_panels[key]
+                    active._dismiss_row_form()
+                    if active is not self.panel:
+                        self.owner.editor_tabs.forget(active.tab)
+                        self.panel._dismiss_row_form()
+                        panel.database_panels[key] = self.panel
+
+    def test_workspace_close_detects_text_change_during_sqlite_confirmation(self):
+        panel, dialog = self._workspace_with_close_drafts()
+        path, state = next(iter(panel.documents.items()))
+
+        def update_while_confirming(*_args, **_kwargs):
+            state["editor"].insert("end", " ")
+            return True
+
+        def unexpected_text_prompt(*_args, **_kwargs):
+            self.fail("Text confirmation ran after its draft changed")
+
+        self.confirmation = update_while_confirming
+        panel.messagebox.askyesnocancel = unexpected_text_prompt
+        self.assertFalse(panel.confirm_pending_changes())
+        self.assertFalse(dialog.destroyed)
+        self.assertEqual(state["editor"].get(), '{"value": 1} ')
+        self.assertEqual(path.read_bytes(), b"{}")
+
+    def test_workspace_close_rejects_reentry_and_saves_the_approved_text_group(self):
+        panel, dialog = self._workspace_with_close_drafts(count=2)
+        observed = []
+
+        def approve(title, *_args, **kwargs):
+            observed.append((title, kwargs["default"]))
+            self.assertFalse(panel.confirm_pending_changes())
+            self.assertFalse(dialog.destroyed)
+            return True
+
+        self.confirmation = approve
+        panel.messagebox.askyesnocancel = approve
+        self.assertTrue(panel.confirm_pending_changes())
+        self.assertEqual(observed, [("Discard unsaved row changes?", "no"),
+                                    ("Unsaved learning data", "cancel")])
+        self.assertTrue(dialog.destroyed)
+        self.assertIsNone(self.panel._row_dialog)
+        self.assertFalse(panel._confirming_pending_changes)
+        for index, (path, state) in enumerate(panel.documents.items(), start=1):
+            self.assertEqual(path.read_text(encoding="utf-8"), f'{{"value": {index}}}')
+            self.assertEqual(state["document"].text, state["editor"].get())
+            self.assertFalse(state["dirty"])
+        self.assertEqual([args[0] for args, _ in self.steps], ["save_text", "save_text"])
+        self.assertEqual(store.open_database(self.root, self.database_path).rows, ())
+
+    def test_workspace_close_stops_a_partial_save_and_keeps_other_drafts(self):
+        for failure in ("save_error", "changed_later_draft"):
+            with self.subTest(failure=failure):
+                panel, dialog = self._workspace_with_close_drafts(count=2)
+                (first, _), (second, second_state) = panel.documents.items()
+                panel.messagebox.askyesnocancel = lambda *_args, **_kwargs: True
+                save_document = workspace.save_document
+
+                def save_or_interrupt(root, document, text):
+                    if document.path == second:
+                        raise OSError("synthetic save failure")
+                    saved = save_document(root, document, text)
+                    if failure == "changed_later_draft":
+                        second_state["editor"].insert("end", " ")
+                    return saved
+
+                with patch.object(workspace, "save_document", side_effect=save_or_interrupt) as save:
+                    self.assertFalse(panel.confirm_pending_changes())
+                self.assertEqual(save.call_count, 2 if failure == "save_error" else 1)
+                self.assertEqual(first.read_text(encoding="utf-8"), '{"value": 1}')
+                self.assertEqual(second.read_bytes(), b"{}")
+                suffix = " " if failure == "changed_later_draft" else ""
+                self.assertEqual(second_state["editor"].get(), '{"value": 2}' + suffix)
+                self.assertFalse(dialog.destroyed)
+                self.assertEqual(dialog.children["row_kind"].get(), "draft type")
+                self.assertFalse(panel._confirming_pending_changes)
+                self.panel._dismiss_row_form()
+
+    def test_close_root_rechecks_both_confirmations_and_keeps_other_root_drafts(self):
+        panel, dialog = self._workspace_with_close_drafts()
+        path, state = next(iter(panel.documents.items()))
+        other = self.base / "other"
+        other.mkdir()
+        panel.roots.append(other)
+        other_path, other_state = self._add_close_test_draft(panel, other, "other.json", '{"other":1}')
+        panel.editor_tabs.select(self.panel.tab)
+
+        def switch_root_then_discard(*_args, **_kwargs):
+            panel.close_root()  # A nested close cannot reuse either answer.
+            panel.active_root = other
+            return False
+
+        panel.messagebox.askyesnocancel = switch_root_then_discard
+        panel.close_root()
+        self.assertFalse(dialog.destroyed)
+        self.assertEqual(panel.roots, [self.root, other])
+        self.assertEqual(state["editor"].get(), '{"value": 1}')
+
+        panel.active_root = self.root
+
+        def change_row_draft(*_args, **_kwargs):
+            dialog.children["row_kind"].insert(0, "new row draft")
+            return True
+
+        panel.messagebox.askyesnocancel = change_row_draft
+        panel.close_root()
+        self.assertFalse(dialog.destroyed)
+        self.assertEqual(dialog.children["row_kind"].get(), "new row draft")
+        self.assertEqual(path.read_bytes(), b"{}")
+
+        panel.messagebox.askyesnocancel = lambda *_args, **_kwargs: False
+        panel.close_root()
+        self.assertTrue(dialog.destroyed)
+        self.assertEqual(panel.roots, [other])
+        self.assertEqual(set(panel.documents), {other_path})
+        self.assertEqual(other_state["editor"].get(), '{"other":1}')
+        self.assertEqual(other_path.read_bytes(), b"{}")
+        self.assertEqual(path.read_bytes(), b"{}")
+
+    def test_close_tab_rejects_changed_text_and_a_switched_database_tab(self):
+        panel, dialog = self._workspace_with_close_drafts()
+        path, state = next(iter(panel.documents.items()))
+        panel.editor_tabs.select(state["tab"])
+
+        def edit_then_discard(*_args, **_kwargs):
+            state["editor"].insert("end", " ")
+            return False
+
+        panel.messagebox.askyesnocancel = edit_then_discard
+        panel.close_current_tab()
+        self.assertIs(panel.documents[path], state)
+        self.assertEqual(state["editor"].get(), '{"value": 1} ')
+        panel.editor_tabs.select(self.panel.tab)
+
+        def switch_then_discard(*_args, **_kwargs):
+            panel.editor_tabs.select(state["tab"])
+            return True
+
+        self.confirmation = switch_then_discard
+        panel.close_current_tab()
+        self.assertFalse(dialog.destroyed)
+        self.assertEqual(dialog.children["row_kind"].get(), "draft type")
+        self.assertIn(self.panel.tab, panel.editor_tabs.tabs())
+        self.assertEqual(path.read_bytes(), b"{}")
+
+        panel.messagebox.askyesnocancel = lambda *_args, **_kwargs: False
+        panel.close_current_tab()
+        self.assertNotIn(path, panel.documents)
+        self.assertFalse(dialog.destroyed)
+        self.assertEqual(path.read_bytes(), b"{}")
+
+    def test_recovery_rechecks_the_selected_draft_after_each_confirmation(self):
+        for change_stage in ("preview", "final", "text", "selection", "disk"):
+            with self.subTest(change_stage=change_stage):
+                panel, dialog = self._workspace_with_close_drafts()
+                self.panel._dismiss_row_form()
+                panel.database_panels.clear()
+                path, state = next(iter(panel.documents.items()))
+                panel.selected_views_for_test = ((self.root, path, False),)
+                confirmations = []
+
+                def confirm_move(*_args, **_kwargs):
+                    confirmations.append("preview" if not confirmations else "final")
+                    if confirmations[-1] == change_stage:
+                        state["editor"].insert("end", " ")
+                    return True
+
+                def confirm_text(*_args, **_kwargs):
+                    confirmations.append("text")
+                    if change_stage == "text":
+                        state["editor"].insert("end", " ")
+                    elif change_stage == "selection":
+                        panel.selected_views_for_test = ()
+                    elif change_stage == "disk":
+                        path.write_text('{"external":true}', encoding="utf-8")
+                    return False
+
+                panel.messagebox = SimpleNamespace(askyesno=confirm_move, askyesnocancel=confirm_text)
+                with patch.object(workspace, "trash_entries") as move:
+                    panel.delete_selected()
+                move.assert_not_called()
+                expected = {
+                    "preview": ["preview"], "final": ["preview", "final"],
+                }.get(change_stage, ["preview", "final", "text"])
+                self.assertEqual(confirmations, expected)
+                self.assertIs(panel.documents[path], state)
+                suffix = " " if change_stage in ("preview", "final", "text") else ""
+                self.assertEqual(state["editor"].get(), '{"value": 1}' + suffix)
+                self.assertEqual(path.read_text(encoding="utf-8"),
+                                 '{"external":true}' if change_stage == "disk" else "{}")
+                self.assertFalse(panel._confirming_pending_changes)
+                self.assertTrue(dialog.destroyed)
+                panel.database_panels[self.owner._key(self.database_path)] = self.panel
+
+    def test_recovery_discards_only_after_a_successful_move(self):
+        panel, _dialog = self._workspace_with_close_drafts()
+        self.panel._dismiss_row_form()
+        # The separately opened database stays outside the selected file's operation.
+        path, state = next(iter(panel.documents.items()))
+        panel.selected_views_for_test = ((self.root, path, False),)
+        panel.messagebox = SimpleNamespace(
+            askyesno=lambda *_args, **_kwargs: True,
+            askyesnocancel=lambda *_args, **_kwargs: False,
+        )
+        with patch.object(workspace, "trash_entries", side_effect=OSError("synthetic move failure")):
+            panel.delete_selected()
+        self.assertEqual(state["editor"].get(), '{"value": 1}')
+        self.assertIs(panel.documents[path], state)
+        self.assertEqual(path.read_bytes(), b"{}")
+        panel.delete_selected()
+        self.assertNotIn(path, panel.documents)
+        self.assertFalse(path.exists())
+        self.assertIs(panel.database_panels[self.owner._key(self.database_path)], self.panel)
+        workspace.undo_last_delete(self.root)
+        self.assertEqual(path.read_bytes(), b"{}")
+
+    def test_invalid_or_failed_sqlite_save_reports_fixed_inline_text_and_keeps_draft(self):
+        self.panel.add_row()
+        dialog = self.panel._row_dialog
+        fields = dialog.children
+        fields["row_label"].insert(0, "row")
+        fields["row_kind"].insert(0, "manual")
+        payload = fields["row_payload"]
+        payload.delete("1.0", "end")
+        private_text = "synthetic-private-input"
+        payload.insert("1.0", private_text)
+        save = next(button for button in FakeButton.instances if button.text == "Confirm and save")
+        self.confirmation = lambda *_args, **_kwargs: self.fail("Invalid data reached confirmation")
+        save.invoke()
+        status = fields["row_form_status"]
+        self.assertIn("Enter valid JSON data", status.options["text"])
+        self.assertNotIn(private_text, status.options["text"])
+        self.assertEqual(payload.get(), private_text)
+        self.assertFalse(dialog.destroyed)
+
+        payload.delete("1.0", "end")
+        payload.insert("1.0", '{"score": 1}')
+        self.confirmation = lambda *_args, **_kwargs: True
+        with patch.object(store, "insert_record", side_effect=OSError(private_text)):
+            save.invoke()
+        self.assertEqual(status.options["text"],
+                         "The database row could not be saved. Your draft is still open.")
+        self.assertNotIn(private_text, self.panel.status_var.get())
+        self.assertEqual(payload.get(), '{"score": 1}')
+        self.assertFalse(dialog.destroyed)
+        self.assertEqual(store.open_database(self.root, self.database_path).rows, ())
+        self.assertEqual(self.steps, [])
+
     def test_row_form_rechecks_document_identity_after_confirmation(self):
         row = store.insert_record(self.panel.document, label="left", kind="manual", payload={"x": 1}).rows[0]
         self.panel.document = store.open_database(self.root, self.database_path)
@@ -562,8 +1012,14 @@ class LearningWorkspaceDatabaseUITests(unittest.TestCase):
         cached_id = "b" * 64
         closed_ids = []
         view = SimpleNamespace(close=lambda: None)
-        owner = SimpleNamespace(
+        owner = workspace_ui.LearningWorkspacePanel.__new__(workspace_ui.LearningWorkspacePanel)
+        owner.__dict__.update(
+            tk=FakeToolkit,
+            shell=FakeWidget(),
+            editor_tabs=FakeNotebook(),
             active_root=deleted_root,
+            _confirming_pending_changes=False,
+            _selected_views=lambda: (),
             documents={},
             database_panels={},
             game_ids_by_root={str(deleted_root): cached_id},
@@ -574,7 +1030,6 @@ class LearningWorkspaceDatabaseUITests(unittest.TestCase):
                 (os.path.normcase(str(deleted_root)), "x"),
                 (os.path.normcase(str(live_root)), "y"),
             },
-            _resolve_unsaved=lambda *_args: True,
             _close_state_now=lambda _state: None,
             _key=lambda path: str(Path(path)),
             _refresh_root_labels=lambda: None,
@@ -582,7 +1037,7 @@ class LearningWorkspaceDatabaseUITests(unittest.TestCase):
             refresh_tree=lambda **_kwargs: None,
             _set_status=lambda _text: None,
         )
-        workspace_ui.LearningWorkspacePanel.close_root(owner)
+        owner.close_root()
         self.assertEqual(closed_ids, [cached_id])
         self.assertEqual(owner.roots, [live_root])
         self.assertEqual(owner.active_root, live_root)
@@ -590,6 +1045,109 @@ class LearningWorkspaceDatabaseUITests(unittest.TestCase):
             owner.checked_paths,
             {(os.path.normcase(str(live_root)), "y")},
         )
+
+
+class WorkspaceDraftStatusTests(unittest.TestCase):
+    def _text_panel(self, document, buffer):
+        panel = workspace_ui.LearningWorkspacePanel.__new__(workspace_ui.LearningWorkspacePanel)
+        panel.editor_tabs = FakeNotebook()
+        panel.roots = [document.root]
+        panel.status_var = FakeVariable()
+        panel._record_draft_step = lambda *_args, **_kwargs: None
+        panel._update_controls = lambda: None
+        editor = FakeText()
+        editor.insert("1.0", buffer)
+        state = {"document": document, "editor": editor, "validation": FakeVariable(),
+                 "tab": ".", "dirty": False}
+        panel._current_state = lambda: state
+        return panel, state, editor
+
+    def test_dirty_json_result_is_invalidated_only_after_a_substantive_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / "example.json"
+            path.write_text("{}", encoding="utf-8")
+            panel, state, editor = self._text_panel(workspace.open_document(root, path), '{"v": 1}')
+            panel._sync_dirty(state)
+            self.assertTrue(state["dirty"])
+            panel.validate_current()
+            self.assertEqual(state["validation"].get(), "Valid JSON.")
+            panel._sync_dirty(state)
+            self.assertEqual(state["validation"].get(), "Valid JSON.")
+            editor.delete("1.0", "end")
+            editor.insert("1.0", '{"v":')
+            panel._sync_dirty(state)
+            expected = "Text changed. Validate again to check syntax."
+            self.assertTrue(state["dirty"])
+            self.assertEqual(state["validation"].get(), expected)
+            self.assertEqual(panel.status_var.get(), expected)
+            self.assertNotIn("validated_text", state)
+            panel.validate_current()
+            self.assertIn("Invalid text", state["validation"].get())
+            editor.delete("1.0", "end")
+            editor.insert("1.0", "{}")
+            panel._sync_dirty(state)
+            self.assertFalse(state["dirty"])
+            self.assertIn("existing recovery history were preserved", state["validation"].get())
+            self.assertTrue(panel._save_state(state))
+            self.assertIn("existing recovery history were preserved", state["validation"].get())
+
+    def test_unstorable_formatted_json_preserves_the_draft_and_existing_steps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / "example.json"
+            original_bytes = b'\xef\xbb\xbf{"v":1}\r\n'
+            path.write_bytes(original_bytes)
+            document = workspace.open_document(root, path)
+            draft = '{"v":2}\n'
+            panel, state, editor = self._text_panel(document, draft)
+            steps_before = [("existing draft step",)]
+            recorded = steps_before.copy()
+            panel._record_draft_step = lambda *_args, **_kwargs: recorded.append(("draft",))
+            panel._record_step = lambda *args, **_kwargs: recorded.append(args)
+            panel._sync_dirty(state)
+            state["validated_text"] = draft
+            cap = len(workspace.format_document_text(draft, ".json").encode("utf-8"))
+            with patch.object(workspace, "MAX_DATA_BYTES", cap):
+                panel.format_current()
+            self.assertEqual(editor.get(), draft)
+            self.assertTrue(state["dirty"])
+            self.assertIs(state["document"], document)
+            self.assertEqual(state["validated_text"], draft)
+            self.assertEqual(path.read_bytes(), original_bytes)
+            self.assertEqual(recorded, steps_before)
+            self.assertIn("Format was not applied; the editor text is unchanged.", panel.status_var.get())
+
+    def test_unreadable_root_is_distinct_from_empty_and_clears_after_refresh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            panel = workspace_ui.LearningWorkspacePanel.__new__(workspace_ui.LearningWorkspacePanel)
+            panel.roots = [root]
+            panel.active_root = root
+            panel.tree = FakeTree()
+            panel.root_iid_by_path = {}
+            panel.path_by_iid = {}
+            panel.kind_by_iid = {}
+            panel.checked_paths = set()
+            panel._unreadable_root_keys = set()
+            panel.details_var = FakeVariable()
+            panel.query_var = FakeVariable()
+            panel.filter_var = FakeVariable("All files")
+            panel.sort_var = FakeVariable("Name")
+            panel.scope_var = FakeVariable("Current root")
+            panel.selection_mode_var = FakeVariable(False)
+            panel._update_controls = lambda: None
+            with patch.object(workspace, "scan_workspace", side_effect=PermissionError("private root")):
+                panel.refresh_tree(select_root=root)
+            self.assertEqual(panel.tree.rows["root:0"][1], "Unreadable root")
+            self.assertEqual(panel.details_var.get(),
+                             "This workspace folder could not be read. Refresh to try again.")
+            panel._refresh_root_scan_labels("zh-HK")
+            self.assertEqual(panel.tree.rows["root:0"][1], "無法讀取的根目錄")
+            panel.refresh_tree(select_root=root)
+            self.assertEqual(panel.tree.rows["root:0"][1], "Selected root")
+            self.assertEqual(panel._unreadable_root_keys, set())
+            self.assertIn("Workspace root selected", panel.details_var.get())
 
 
 class WorkspacePresentationTests(unittest.TestCase):

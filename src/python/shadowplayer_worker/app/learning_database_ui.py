@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from shadowplayer_worker.app import display_language as language
-from shadowplayer_worker.app.learning_workspace_ui import _bind_workspace_focus, _confirm_final_removal, _fit_label, _wrap_controls
+from shadowplayer_worker.app.learning_workspace_ui import (
+    _bind_workspace_focus, _confirm_final_removal, _fit_label, _workspace_label, _wrap_controls,
+)
 
 # OpenAI-Codex_SourceCode04
 from shadowplayer_worker.workspace import learning_workspace as workspace
@@ -31,6 +32,9 @@ class LearningDatabaseEditor:
         self.document = document
         self.on_step = on_step
         self.page = 0
+        self._row_dialog = None
+        self._row_close_guard = None
+        self._row_draft_fields = None
         self.frame = owner.ttk.Frame(owner.editor_tabs, style="Panel.TFrame", padding=6)
         self.frame.rowconfigure(6, weight=3)
         self.frame.rowconfigure(8, weight=2)
@@ -282,52 +286,154 @@ class LearningDatabaseEditor:
         )
         return True
 
+    # OpenAI-Codex_SourceCode04: Ask before dropping an edited SQLite form.
+    def confirm_row_form_close(self):
+        return self._row_close_guard is None or self._row_close_guard()
+
+    # OpenAI-Codex_SourceCode02: Read the exact active draft without retaining its fields.
+    def _row_form_snapshot(self):
+        dialog = self._row_dialog
+        return dialog, self._row_draft_fields() if dialog is not None else None
+
+    def _dismiss_row_form(self):
+        dialog = self._row_dialog
+        self._row_dialog = None
+        self._row_close_guard = None
+        self._row_draft_fields = None
+        if dialog is not None:
+            dialog.destroy()
+
+    def request_close_row_form(self):
+        if not self.confirm_row_form_close():
+            return False
+        self._dismiss_row_form()
+        return True
+
     def _row_form(self, row=None):
+        if self._row_dialog is not None:
+            self._row_dialog.lift()
+            return
         document_token = self.document
         tab_token = self.tab
         page_token = self.page
         row_token = row
         try:
             self._assert_view_current(document_token, tab_token, page_token, row_token)
-        except (OSError, ValueError) as error:
-            self.status_var.set(str(error))
+        except (OSError, ValueError):
+            self.status_var.set(_workspace_label("The database could not be checked. Review the current page and try again."))
             return
         dialog = self.owner.tk.Toplevel(self.owner._parent())
         dialog.title("Edit learning-data row" if row else "Add learning-data row")
         dialog.transient(self.owner._parent())
         dialog.columnconfigure(1, weight=1)
         self.owner.ttk.Label(dialog, text="Label").grid(row=0, column=0, sticky="w", padx=8, pady=5)
-        label = self.owner.ttk.Entry(dialog, width=32)
+        label = self.owner.ttk.Entry(dialog, name="row_label", width=32)
         label.grid(row=0, column=1, sticky="ew", padx=8, pady=5)
         label.insert(0, row.label if row else "")
         self.owner.ttk.Label(dialog, text="Type / category").grid(row=1, column=0, sticky="w", padx=8, pady=5)
-        kind = self.owner.ttk.Entry(dialog, width=32)
+        kind = self.owner.ttk.Entry(dialog, name="row_kind", width=32)
         kind.grid(row=1, column=1, sticky="ew", padx=8, pady=5)
         kind.insert(0, row.kind if row else "")
         self.owner.ttk.Label(
             dialog, text="Data (JSON) · structured learning values",
         ).grid(row=2, column=0, sticky="nw", padx=8, pady=5)
-        payload = self.owner.tk.Text(dialog, width=42, height=10, wrap="none")
+        payload = self.owner.tk.Text(dialog, name="row_payload", width=42, height=10, wrap="none")
         payload.grid(row=2, column=1, sticky="nsew", padx=8, pady=5)
         y_scroll = self.owner.ttk.Scrollbar(dialog, orient="vertical", command=payload.yview)
         x_scroll = self.owner.ttk.Scrollbar(dialog, orient="horizontal", command=payload.xview)
         payload.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
         y_scroll.grid(row=2, column=2, sticky="ns")
         x_scroll.grid(row=3, column=1, sticky="ew")
-        dialog.bind("<Escape>", lambda _event: dialog.destroy())
         dialog.rowconfigure(2, weight=1)
         if row:
             payload.insert("1.0", row.payload)
         else:
             payload.insert("1.0", "{}")
 
+        status = self.owner.ttk.Label(dialog, name="row_form_status", wraplength=480, justify="left")
+        status.grid(row=4, column=0, columnspan=3, sticky="ew", padx=8, pady=(4, 0))
+        message = None
+        message_args = ()
+        saving_or_confirming = False
+
+        def render_status(code):
+            text = "" if message is None else _workspace_label(message, code).format(*message_args)
+            status.configure(text=text)
+
+        status._shadowplayer_refresh_choice_labels = render_status
+
+        def show_status(key, *args):
+            nonlocal message, message_args
+            message, message_args = key, args
+            render_status(language.current())
+            self.status_var.set(_workspace_label(key).format(*args))
+
+        def fields():
+            return label.get(), kind.get(), payload.get("1.0", "end-1c")
+
+        initial = fields()
+
+        def confirm_close():
+            nonlocal saving_or_confirming
+            if saving_or_confirming:
+                return False
+            draft = fields()
+            if draft == initial:
+                return True
+            saving_or_confirming = True
+            try:
+                approved = self._ask_confirmation(
+                    _workspace_label("Discard unsaved row changes?"),
+                    _workspace_label("Choose No to keep editing this SQLite row."),
+                    parent=dialog, default="no",
+                )
+            except _ConfirmationFailed:
+                show_status("Discard confirmation failed. Your draft is still open.")
+                return False
+            finally:
+                saving_or_confirming = False
+            return approved and self._row_dialog is dialog and fields() == draft
+
+        def check_current():
+            try:
+                self._assert_view_current(document_token, tab_token, page_token, row_token)
+            except (OSError, ValueError):
+                show_status("This database view changed during confirmation. Review the current page and try again.")
+                return False
+            return True
+
         def save():
-            raw_label = label.get()
-            raw_kind = kind.get()
-            raw_payload = payload.get("1.0", "end-1c")
+            nonlocal saving_or_confirming
+            if saving_or_confirming or self._row_dialog is not dialog:
+                return
+            saving_or_confirming = True
+            try:
+                save_draft()
+            finally:
+                saving_or_confirming = False
+
+        def save_draft():
+            draft = fields()
+            raw_label, raw_kind, raw_payload = draft
+            try:
+                store._text_field(raw_label, name="Label", maximum=store.MAX_LABEL_CHARS)
+            except ValueError:
+                show_status("Enter a label with 1 to {0} printable characters.", store.MAX_LABEL_CHARS)
+                return
+            try:
+                store._text_field(raw_kind, name="Kind", maximum=store.MAX_KIND_CHARS)
+            except ValueError:
+                show_status("Enter a type or category with 1 to {0} printable characters.", store.MAX_KIND_CHARS)
+                return
             try:
                 value = store._parse_json(raw_payload)
-                self._assert_view_current(document_token, tab_token, page_token, row_token)
+                store._canonical_json(value)
+            except (TypeError, ValueError):
+                show_status("Enter valid JSON data within the database size limit. Your draft is still open.")
+                return
+            if not check_current():
+                return
+            try:
                 if row is None:
                     preview = (
                         f"Game: {self.owner._root_display_label(self.root)}\n"
@@ -355,14 +461,16 @@ class LearningDatabaseEditor:
                         parent=dialog,
                     )
                 except _ConfirmationFailed:
-                    self.status_var.set(
-                        "Row change confirmation failed; the database and Steps were unchanged."
-                    )
+                    show_status("Row change confirmation failed. Your draft is still open.")
                     return
                 if not confirmed:
-                    self.status_var.set("Row change cancelled; the database and Steps were unchanged.")
+                    show_status("Row change cancelled. Your draft is still open.")
                     return
-                self._assert_view_current(document_token, tab_token, page_token, row_token)
+                if self._row_dialog is not dialog or fields() != draft:
+                    show_status("The draft changed during confirmation. Review it and try again.")
+                    return
+                if not check_current():
+                    return
                 previous = document_token
                 if row_token is None:
                     updated = store.insert_record(
@@ -376,16 +484,42 @@ class LearningDatabaseEditor:
                     )
                     new_row = next((item for item in updated.rows if item.id == row_token.id), None)
                     action = "database_row_update"
-                changed = self._record_row_step(action, previous, updated, row_token, new_row)
-                if changed:
-                    dialog.destroy()
-            except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
-                self.status_var.set(f"Row change failed; the form remains open. {error}")
+            except (OSError, ValueError, TypeError):
+                show_status("The database row could not be saved. Your draft is still open.")
+                return
 
+            if updated.rows == previous.rows:
+                show_status("No database values changed; no backup or Step was created.")
+                return
+            self._dismiss_row_form()
+            self._record_row_step(action, previous, updated, row_token, new_row)
+
+        def on_escape(_event):
+            self.request_close_row_form()
+            return "break"
+
+        def on_destroy(event):
+            if event.widget is dialog and self._row_dialog is dialog:
+                self._row_dialog = None
+                self._row_close_guard = None
+                self._row_draft_fields = None
+
+        def on_map(event):
+            if event.widget is dialog:
+                dialog.grab_set()
+                label.focus_set()
+
+        self._row_dialog = dialog
+        self._row_close_guard = confirm_close
+        self._row_draft_fields = fields
+        dialog.protocol("WM_DELETE_WINDOW", self.request_close_row_form)
+        dialog.bind("<Escape>", on_escape)
+        dialog.bind("<Destroy>", on_destroy, add="+")
+        dialog.bind("<Map>", on_map, add="+")
         actions = self.owner.ttk.Frame(dialog, style="Panel.TFrame")
-        actions.grid(row=4, column=0, columnspan=3, sticky="ew", padx=8, pady=8)
+        actions.grid(row=5, column=0, columnspan=3, sticky="ew", padx=8, pady=8)
         self.owner.ttk.Button(actions, text="Confirm and save", command=save).pack(side="left")
-        self.owner.ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(side="right")
+        self.owner.ttk.Button(actions, text="Cancel", command=self.request_close_row_form).pack(side="right")
 
     def add_row(self):
         self._row_form()
@@ -551,9 +685,12 @@ class LearningDatabaseEditor:
             self.status_var.set(f"Export failed; the database and existing files were preserved. {error}")
 
     def close(self):
+        if not self.request_close_row_form():
+            return False
         if self.tab in self.owner.editor_tabs.tabs():
             self.owner.editor_tabs.forget(self.tab)
         self.owner.database_panels.pop(self.owner._key(self.path), None)
         self.owner._last_editor_tab = self.owner.editor_tabs.select()
         self.owner._editor_tab_changed()
+        return True
 # Signature: OpenAI-Codex_SourceCode04

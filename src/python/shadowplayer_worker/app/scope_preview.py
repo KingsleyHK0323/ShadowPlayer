@@ -6187,8 +6187,12 @@ def main(argv=None, *, _dpi_context_active=False):
     )
     preview_toolbar = ttk.Frame(center, style="Panel.TFrame")
     preview_toolbar.pack(fill="x", pady=(0, 8))
-    preview_start_button = ttk.Button(preview_toolbar, text="Start preview", style="Accent.TButton",
-                                      command=lambda: start_monitoring())
+    preview_start_button = ttk.Button(
+        preview_toolbar, text="Start preview", style="Accent.TButton",
+        command=lambda: start_monitoring() if mask_mode is False else status.set(
+            "Finish or cancel mask selection in Game Monitor before using AI review.",
+        ),
+    )
     preview_start_button.pack(side="left", padx=(0, 5))
     preview_pause_button = ttk.Button(preview_toolbar, text="Pause", command=lambda: pause_monitoring())
     preview_pause_button.pack(side="left", padx=5)
@@ -6938,6 +6942,9 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def _request_visual_source_is_current(
             check_target, check_source, expected_geometry, expected_size, dpi_window):
+        # OpenAI-Codex_SourceCode03: a pending mask invalidates the image's review scope.
+        if mask_mode is not False:
+            return False
         if (check_target is not target or check_source != source_label
                 or expected_geometry is not visual_scope_display_geometry
                 or expected_size != source_size
@@ -11955,6 +11962,9 @@ def main(argv=None, *, _dpi_context_active=False):
         return examples
 
     def update_ai_scope_summary():
+        if mask_mode is not False:
+            ai_scope_summary.set("Finish or cancel mask selection in Game Monitor before using AI review.")
+            return
         if frame is None or source_rect is None or source_label is None:
             ai_scope_summary.set("No selected scope. Return to Game Monitor and explicitly allow one window or choose one display region.")
             return
@@ -11975,27 +11985,26 @@ def main(argv=None, *, _dpi_context_active=False):
         )
 
     def update_ai_buttons():
-        inspect_state = (
-            "normal" if frame is not None and not ai_worker_busy and not ai_review_busy
-            and not historical_review_busy
-            else "disabled"
-        )
+        busy = ai_worker_busy or ai_review_busy or historical_review_busy
+        scope_blocked = busy or mask_mode is not False
+        can_inspect = frame is not None and not scope_blocked
+        inspect_state = "normal" if can_inspect else "disabled"
         ai_inspect_button.configure(state=inspect_state)
         ai_page_inspect_button.configure(state=inspect_state)
         read_state = (
-            "normal" if frame is not None and not ai_worker_busy and not ai_review_busy
-            and not historical_review_busy and ai_config is not None
+            "normal" if can_inspect and ai_config is not None
             and ai_config.modality == "vision" else "disabled"
         )
         ai_read_button.configure(state=read_state)
         ai_page_read_button.configure(state=read_state)
-        busy = ai_worker_busy or ai_review_busy or historical_review_busy
-        vision_scope_review_check.configure(state="disabled" if busy else "normal")
-        ai_page_vision_check.configure(state="disabled" if busy else "normal")
+        consent_state = "disabled" if scope_blocked else "normal"
+        vision_scope_review_check.configure(state=consent_state)
+        ai_page_vision_check.configure(state=consent_state)
+        mask_cancel_button.configure(state="normal" if mask_mode is True else "disabled")
         suggestion = getattr(ai_inspection, "suggestion", None)
         actionable = (
             suggestion is not None and suggestion.action is not None
-            and not ai_reviewed and not busy
+            and not ai_reviewed and not scope_blocked
         )
         accept_state = (
             "normal" if actionable and visual_action_review_is_allowed(
@@ -13512,8 +13521,11 @@ def main(argv=None, *, _dpi_context_active=False):
         )
 
     def begin_visual_region_selection():
-        nonlocal start, crop_mode, mask_mode, visual_region_mode
+        nonlocal start, crop_mode, visual_region_mode
         nonlocal narrow_gesture_snapshot, fixed_crop_snapshot
+        if mask_mode is not False:
+            status.set("Finish or cancel mask selection in Game Monitor before using AI review.")
+            return
         invalidate_digit_strip()
         cancel_bar_measurement_gesture()
         if not _visual_scope_or_clear(require_region=False):
@@ -13527,7 +13539,6 @@ def main(argv=None, *, _dpi_context_active=False):
             status.set("Retain one explicitly authorized image before selecting a visual teaching region.")
             return
         crop_mode = False
-        mask_mode = False
         start = None
         narrow_gesture_snapshot = None
         fixed_crop_snapshot = None
@@ -16550,6 +16561,14 @@ def main(argv=None, *, _dpi_context_active=False):
         if active_page == "learning_data" and learning_tabs.select() != str(learning_content):
             learning_tabs.select(learning_content)
 
+    def navigate_from_imitate_guide(page):
+        if active_page != "imitate":
+            return
+        show_page(page)
+        if (page == "learning_data" and active_page == page
+                and learning_tabs.select() != str(learning_content)):
+            learning_tabs.select(learning_content)
+
     def record_recent_project(path, sample_count):
         nonlocal recent_learning_projects
         try:
@@ -18859,12 +18878,16 @@ def main(argv=None, *, _dpi_context_active=False):
             except (OSError, ValueError, MemoryError) as error:
                 status.set(str(error) + " Click another upper-left point or clear the preview.")
             return
+        if mask_mode:
+            if preview_running or not retained_scope_source_is_current():
+                return
+            narrow_gesture_snapshot = retained_scope_snapshot()
+            start = event.x, event.y
+            return
         if preview_running:
             pause_monitoring()
         invalidate_analysis()
-        narrow_gesture_snapshot = (
-            retained_scope_snapshot() if not mask_mode else None
-        )
+        narrow_gesture_snapshot = retained_scope_snapshot()
         start = event.x, event.y
 
     def drag(event):
@@ -18988,6 +19011,11 @@ def main(argv=None, *, _dpi_context_active=False):
         narrow_gesture_snapshot = None
         first, start = start, None
         canvas.delete("outline")
+        if mask_mode and (
+                preview_running or not retained_scope_source_is_current()
+                or not retained_scope_snapshot_is_current(expected_narrow_snapshot)):
+            status.set("The frame changed. Pause the preview and drag again, or cancel mask selection.")
+            return
         try:
             if visual_region_mode:
                 visual_region_mode = False
@@ -19036,10 +19064,13 @@ def main(argv=None, *, _dpi_context_active=False):
                     "An exclusion mask changed. Select projects and review the masked frame again.",
                     clear_selection=False,
                 )
-                mask_mode = False
                 vision_scope_reviewed.set(False)
                 clear_reading_baseline()
                 show()
+                if mask_mode is not True or frame is not masked:
+                    return
+                mask_mode = False
+                update_ai_buttons()
                 status.set(
                     f"Black exclusion mask {len(vision_masks)} applied to this selected image. "
                     "Review the black overlay, then separately confirm each vision request."
@@ -19059,8 +19090,11 @@ def main(argv=None, *, _dpi_context_active=False):
                 status.set(str(error))
 
     def select_fixed_crop():
-        nonlocal crop_mode, mask_mode, start, visual_region_mode
+        nonlocal crop_mode, start, visual_region_mode
         nonlocal narrow_gesture_snapshot, fixed_crop_snapshot
+        if mask_mode is not False:
+            status.set("Finish or cancel mask selection in Game Monitor before using AI review.")
+            return
         invalidate_digit_strip()
         cancel_bar_measurement_gesture()
         if preview_running:
@@ -19078,7 +19112,6 @@ def main(argv=None, *, _dpi_context_active=False):
         narrow_gesture_snapshot = None
         fixed_crop_snapshot = retained_scope_snapshot()
         crop_mode = True
-        mask_mode = False
         canvas.delete("outline")
         status.set(
             "Click the 480x300 box's upper-left corner, or enter exact x/y offsets below. "
@@ -19104,23 +19137,43 @@ def main(argv=None, *, _dpi_context_active=False):
     def begin_mask_selection():
         nonlocal mask_mode, crop_mode, start, visual_region_mode
         nonlocal narrow_gesture_snapshot, fixed_crop_snapshot
-        invalidate_digit_strip()
-        cancel_bar_measurement_gesture()
-        if preview_running:
-            pause_monitoring()
+        if active_page != "monitor" or mask_mode is not False:
+            return
         if frame is None or photo is None:
             status.set("Retain and select a local image region before adding an exclusion mask.")
             return
-        stop_visual_teaching("Mask selection started. Select the visual region and consent again after applying it.")
-        visual_region_mode = False
-        invalidate_analysis()
-        crop_mode = False
         mask_mode = True
+        ai_review_epoch.invalidate()
+        vision_scope_reviewed.set(False)
+        invalidate_analysis()
+        invalidate_digit_strip()
+        cancel_bar_measurement_gesture()
+        cancel_pending_region_selection()
+        if preview_running:
+            pause_monitoring()
+        if not retained_scope_source_is_current():
+            clear("Foreground or selected-window authorization changed; the previous scope was cleared.")
+            return
+        stop_visual_teaching("Mask selection started. Select the visual region and consent again after applying it.")
+        crop_mode = False
+        visual_region_mode = False
         start = None
         narrow_gesture_snapshot = None
         fixed_crop_snapshot = None
         canvas.delete("outline")
         status.set("Drag over sensitive content to black it out before local analysis or vision. Masks are shown in black.")
+
+    def cancel_mask_selection():
+        nonlocal mask_mode, start, narrow_gesture_snapshot
+        if active_page != "monitor" or mask_mode is not True:
+            return
+        start = None
+        narrow_gesture_snapshot = None
+        canvas.delete("outline")
+        vision_scope_reviewed.set(False)
+        mask_mode = False
+        update_ai_buttons()
+        status.set("Mask selection cancelled. Applied masks were kept. Review the image before giving new vision consent.")
 
     def clear_exclusion_masks():
         if not vision_masks:
@@ -20312,6 +20365,11 @@ def main(argv=None, *, _dpi_context_active=False):
         if purpose == "scope_reading" and ai_config.modality != "vision":
             status.set("Read-only general scope analysis requires explicitly configured vision mode. No provider setting was changed.")
             return
+        if not _request_visual_source_is_current(
+                target, source_label, visual_scope_display_geometry, source_size,
+                primary_display_dpi_window[0]):
+            status.set("The selected image is not ready for AI review.")
+            return
         if ai_config.modality == "vision" and not vision_scope_reviewed.get():
             status.set("Review the selected image and blacked-out exclusions, then check the one-request vision consent box.")
             return
@@ -20463,6 +20521,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 ))
                 and visual_frame_id == request_frame_id
                 and visual_frame_captured_at_ms == request_frame_captured_at_ms
+                and ai_review_epoch.current(review_ticket)
             )
 
         def request_reading_reference_is_current():
@@ -20618,16 +20677,20 @@ def main(argv=None, *, _dpi_context_active=False):
         ai_result_request_token = None
         try:
             ai_text.set("One explicitly confirmed model request is in progress…")
+            if not request_scope_is_current():
+                if finish_ai_request(mailbox):
+                    update_ai_buttons()
+                return
             ai_send_gate.arm(request_token)
             update_ai_buttons()
         except Exception:
             ai_send_gate.revoke(request_token)
             mailbox.cancel()
-            ai_inspection = previous_inspection
-            ai_observation = previous_observation
-            ai_reviewed = previous_reviewed
-            ai_result_request_token = previous_result_request_token
             if finish_ai_request(mailbox):
+                ai_inspection = previous_inspection
+                ai_observation = previous_observation
+                ai_reviewed = previous_reviewed
+                ai_result_request_token = previous_result_request_token
                 try:
                     ai_text.set("The confirmed request could not be prepared. No request was sent; the previous review remains available.")
                     status.set(REVIEW_ERROR)
@@ -20662,9 +20725,10 @@ def main(argv=None, *, _dpi_context_active=False):
                                 ai_send_gate, request_token, api, request_target, request_source,
                                 source_is_current=request_visual_source_is_current,
                             )
-                            if not authorized:
+                            if authorized is not True or not ai_review_epoch.current(review_ticket):
                                 ai_send_gate.revoke(request_token)
-                            return authorized is True
+                                return False
+                            return True
                         except Exception:
                             ai_send_gate.revoke(request_token)
                             return False
@@ -22097,11 +22161,15 @@ def main(argv=None, *, _dpi_context_active=False):
         ttk.Label(toolbar_top, text="A selected region can contain overlapping windows.").pack(side="left", padx=4)
     monitor_tool_buttons = []
     for label, command in (("Mask next drag", begin_mask_selection),
+                           ("Cancel mask selection", cancel_mask_selection),
                            ("Stop and re-select to clear masks", clear_exclusion_masks),
                            ("Select 480x300 crop", select_fixed_crop),
                            ("Analyze Signal Catch", analyze),
                            ("Apply x/y crop", select_crop_offsets)):
         button = ttk.Button(monitor_tools.body, text=label, command=command)
+        if command is cancel_mask_selection:
+            mask_cancel_button = button
+            mask_cancel_button.configure(state="disabled")
         button.pack(fill="x", pady=2)
         monitor_tool_buttons.append(button)
     for label, command in (("Load local learning ZIP…", load_model), ("Clear (Esc)", clear)):
@@ -22291,9 +22359,11 @@ def main(argv=None, *, _dpi_context_active=False):
         "navigate_to_page": show_page,
         "round_stopped": source_policy_round_stopped,
     }
-    imitate_options.update(_embedded_canvas_capture_options(
-        sys.platform, api, enabled=linux_canvas_available,
-    ))
+    # Only the explicit Imitate guide opens the workspace tab; the shell keeps its tab history.
+    imitate_options.update(
+        _embedded_canvas_capture_options(sys.platform, api, enabled=linux_canvas_available),
+        navigate_to_page=navigate_from_imitate_guide,
+    )
     imitate_controller = create_embedded_play(imitate_game_host, model, **imitate_options)
     bind_imitate_game_focus_widgets(
         imitate_game_host, callback=schedule_imitate_focus_reveal,

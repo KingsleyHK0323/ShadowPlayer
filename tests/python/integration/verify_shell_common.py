@@ -889,6 +889,39 @@ def _check_home_legal_links(root, labels, initial):
         root.update()
 
 
+# OpenAI-Codex_SourceCode01
+def _check_navigation_icon_sizes(root, nav, dpi_factor, style, padding):
+    size = min(80, max(15, round(20 * dpi_factor)))
+    expected = (size + round(size / 5), size)
+    icon_names = set()
+    for item in nav.values():
+        images = root.tk.splitlist(item.cget("image"))
+        if (str(item.cget("compound")) != "left" or len(images) != 3
+                or str(images[1]) != "disabled"):
+            raise ShellCheckFailure("SHELL_NAVIGATION", "ICON_COMPOUND_OR_STATE", root)
+        for name in (images[0], images[2]):
+            if name in icon_names:
+                raise ShellCheckFailure("SHELL_NAVIGATION", "ICON_IMAGE_REUSED", root)
+            icon_names.add(name)
+            dimensions = tuple(int(root.tk.call("image", axis, name)) for axis in ("width", "height"))
+            if dimensions != expected:
+                raise ShellCheckFailure(
+                    "SHELL_NAVIGATION", "ICON_SCALE_MISMATCH", root, geometry=(*dimensions, *expected),
+                )
+
+        font = style.lookup(item.cget("style") or "TButton", "font") or "TkDefaultFont"
+        lines = displayed_text(item).split("\n")
+        caption_width = max(int(root.tk.call("font", "measure", font, line)) for line in lines)
+        line_height = int(root.tk.call("font", "metrics", font, "-linespace"))
+        minimum_width = expected[0] + caption_width + 2 * padding[0]
+        minimum_height = max(size, len(lines) * line_height) + 2 * padding[1]
+        if item.winfo_width() < minimum_width or item.winfo_height() < minimum_height:
+            raise ShellCheckFailure(
+                "SHELL_NAVIGATION", "ICON_OR_CAPTION_CLIPPED", root,
+                geometry=(item.winfo_width(), item.winfo_height(), minimum_width, minimum_height),
+            )
+
+
 def check_shell_layout(root, labels, settings_label):
     """Exercise navigation focus at narrow and wide sizes and larger Tk scale."""
     from tkinter import ttk
@@ -940,6 +973,7 @@ def check_shell_layout(root, labels, settings_label):
                 _exercise_scaled_narrow_navigation(root, nav, initial)
             else:
                 open_navigation(root, nav[initial])
+            _check_navigation_icon_sizes(root, nav, dpi_factor, style, padding)
             settings = button(
                 nav[initial].master, _shell_caption(settings_label), direct=True, allow_wrap=True,
             )

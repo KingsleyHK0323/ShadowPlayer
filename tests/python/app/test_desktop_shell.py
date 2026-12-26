@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
-from shadowplayer_worker.app import desktop_shell
+from shadowplayer_worker.app import desktop_shell, navigation_icons
 from shadowplayer_worker.app.desktop_shell import (
     UpdatePermissionState, configure_window, navigation_is_narrow, reveal_fraction, shell_text, wrap_display_text, update_permission_from_document,
     update_failure_text, update_permission_status, update_platform, update_text, window_size,
@@ -94,6 +94,112 @@ class ScrollPageTests(unittest.TestCase):
         self.assertEqual(page.horizontal.grid_remove.call_count, 2)
         page.canvas.itemconfigure.assert_called_with(1, width=640)
         page.canvas.configure.assert_called_with(scrollregion=(0, 0, 510, 800))
+
+
+# OpenAI-Codex_SourceCode01
+class NavigationIconTests(unittest.TestCase):
+    def test_all_six_vectors_render_at_the_designed_pixel_sizes(self):
+        self.assertEqual(
+            tuple(navigation_icons.PATHS),
+            ("home", "monitor", "teach", "imitate", "ai_assist", "learning_data"),
+        )
+        for scale, expected_size in ((1, 20), (1.25, 25), (1.5, 30), (2, 40)):
+            with self.subTest(scale=scale):
+                self.assertEqual(navigation_icons.icon_size(scale), expected_size)
+                artwork = set()
+                for page in navigation_icons.PATHS:
+                    with navigation_icons._draw_mask(page, expected_size) as mask:
+                        self.assertEqual(mask.size, (expected_size + round(expected_size / 5), expected_size))
+                        minimum, maximum = mask.getextrema()
+                        self.assertEqual(minimum, 0)
+                        self.assertGreaterEqual(maximum, 192)
+                        self.assertLessEqual(mask.getbbox()[2], expected_size)
+                        artwork.add(mask.tobytes())
+                self.assertEqual(len(artwork), 6)
+
+    def test_photo_pair_keeps_the_same_shape_with_themed_disabled_ink(self):
+        root = Mock()
+
+        def read_photo(raster, *, master):
+            self.assertIs(master, root)
+            self.assertEqual(raster.size, (29, 24))
+            return raster.getpixel((3, 11))
+
+        with patch.object(navigation_icons.ImageTk, "PhotoImage", side_effect=read_photo):
+            normal, disabled = navigation_icons.make_navigation_images(root, "monitor", 24)
+        self.assertEqual(normal[:3], (244, 248, 250))
+        self.assertEqual(disabled[:3], (130, 145, 152))
+        self.assertEqual(normal[3], disabled[3])
+        self.assertGreaterEqual(normal[3], 192)
+
+    def test_resize_reuses_images_until_pixel_size_changes_and_releases_them(self):
+        shell = object.__new__(desktop_shell.DesktopShell)
+        shell.root = Mock()
+        shell._nav_content = Mock()
+        shell._nav_icon_size = None
+        shell._nav_images = {}
+        shell._nav_attached_images = {}
+        button = Mock()
+        image_width = 0
+
+        def configure(*, image, compound=None):
+            nonlocal image_width
+            image_width = int(image[0]) if image else 0
+            if image:
+                self.assertEqual(compound, "left")
+                self.assertEqual(image[1], "disabled")
+
+        class Photo:
+            def __init__(self, width):
+                self._width = width
+
+            def width(self):
+                return self._width
+
+            def __str__(self):
+                return str(self._width)
+
+        def make_images(_root, _page, size):
+            width = navigation_icons.image_width(size)
+            return Photo(width), Photo(width)
+
+        button.configure.side_effect = configure
+        button.winfo_reqwidth.side_effect = lambda: 76 + image_width
+
+        def fit(width, scale):
+            return shell._navigation_button_padding(button, "home", width, 48, 12, scale)
+
+        with patch.object(navigation_icons, "make_navigation_images", side_effect=make_images) as render:
+            self.assertEqual(fit(140, 1), 60)
+            first_images = shell._nav_attached_images[button]
+            fit(130, 1)
+            fit(150, 1.01)
+            self.assertEqual(render.call_count, 1)
+            self.assertIs(shell._nav_attached_images[button], first_images)
+            self.assertEqual(fit(60, 1), 32)
+            self.assertEqual(image_width, 0)
+            fit(140, 1)
+            self.assertEqual(render.call_count, 1)
+            self.assertIs(shell._nav_attached_images[button], first_images)
+            fit(240, 2)
+            self.assertEqual(render.call_count, 2)
+            self.assertEqual(image_width, 48)
+            self.assertIsNot(shell._nav_attached_images[button], first_images)
+
+        shell._release_navigation_icons(Mock(widget=button))
+        self.assertTrue(shell._nav_attached_images)
+        shell._release_navigation_icons(Mock(widget=shell._nav_content))
+        self.assertEqual(shell._nav_attached_images, {})
+        self.assertEqual(shell._nav_images, {})
+
+    def test_zero_width_does_not_request_navigation_layout(self):
+        class Frame:
+            def winfo_children(self):
+                raise AssertionError("A provisional zero-width canvas must not reflow its children")
+
+        shell = object.__new__(desktop_shell.DesktopShell)
+        with patch.object(desktop_shell.ttk, "Frame", Frame):
+            shell._reflow_children(Frame(), 0)
 
 
 class DesktopShellGeometryTests(unittest.TestCase):
@@ -196,6 +302,7 @@ class DesktopShellGeometryTests(unittest.TestCase):
         shell = object.__new__(desktop_shell.DesktopShell)
         shell.root = Mock()
         shell.root.winfo_fpixels.return_value = 192
+        shell._nav_content = None
         shell._localized = [(button, "Settings")]
         shell._language = "en-US"
         frame = ButtonsFrame()

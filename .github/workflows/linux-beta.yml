@@ -1,5 +1,6 @@
 # Authored by: OpenAI-Codex_LinuxCI
 # Modified by: OpenAI-Codex_GitHubREPOManager02
+# Modified by: OpenAI-Codex_GitHubREPOManager01
 name: Linux beta candidate
 
 on:
@@ -348,6 +349,300 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  linux-xwayland-shell:
+    name: Linux XWayland fractional shell geometry
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Check out the exact source commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify hosted source and XWayland check inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == 'KingsleyHK0323/ShadowPlayer' && "$GITHUB_REF" == 'refs/heads/Source_Code' ]]
+          [[ "$GITHUB_ACTIONS" == 'true' && "$RUNNER_ENVIRONMENT" == 'github-hosted' ]]
+          [[ "$RUNNER_OS" == 'Linux' && "$RUNNER_ARCH" == 'X64' ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          grep -Eq '^ID="?ubuntu"?$' /etc/os-release
+          grep -Eq '^VERSION_ID="?24\.04"?$' /etc/os-release
+          for path in tests/python/integration/verify_linux_xwayland.py packaging/linux/dependencies.py; do
+            [[ -f "$path" && ! -L "$path" ]] || { printf 'Required XWayland input is missing or unsafe: %s\n' "$path" >&2; exit 1; }
+          done
+
+      - name: Set up Python 3.14.11 x64
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: 3.14.11
+          architecture: x64
+
+      - name: Install the headless desktop stack from signed Ubuntu Noble indexes
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Match the ownership, mode and _apt readability checks used by the packaging job.
+          fail_apt_trust() { printf '::error::XWayland APT trust check failed (%s).\n' "$1"; exit 1; }
+          keyring=/etc/apt/trusted.gpg.d/ubuntu-keyring-2018-archive.gpg
+          [[ -z "${APT_CONFIG:-}" ]] || fail_apt_trust apt-config
+          for trust_path in / /etc /etc/apt /etc/apt/apt.conf.d /etc/apt/trusted.gpg.d /var /var/lib /var/lib/apt "$keyring"; do
+            [[ ! -L "$trust_path" ]] || fail_apt_trust apt-trust-path
+            if [[ "$trust_path" == "$keyring" ]]; then
+              [[ -f "$trust_path" && -r "$trust_path" ]] || fail_apt_trust apt-keyring-read
+            else
+              [[ -d "$trust_path" && -x "$trust_path" ]] || fail_apt_trust apt-trust-path
+            fi
+            owner_mode="$(stat -c '%u:%a' -- "$trust_path" 2>/dev/null)" || fail_apt_trust apt-trust-mode
+            [[ "$owner_mode" =~ ^0:([0-7]{3,4})$ ]] && (( (8#${BASH_REMATCH[1]} & 8#022) == 0 )) || fail_apt_trust apt-trust-mode
+          done
+          sudo -n -u _apt -- /usr/bin/test -r "$keyring" || fail_apt_trust apt-keyring-read
+          apt_root="$(sudo -n mktemp -d /var/lib/apt/shadowplayer-xwayland.XXXXXXXX)"
+          sudo -n chmod 0755 "$apt_root"
+          sudo -n install -d -m 0755 "$apt_root/lists" "$apt_root/archives"
+          sudo -n /usr/bin/tee "$apt_root/noble.sources" >/dev/null <<'SOURCES'
+          Types: deb
+          URIs: https://archive.ubuntu.com/ubuntu
+          Suites: noble noble-updates
+          Components: main universe
+          Architectures: amd64
+          Signed-By: /etc/apt/trusted.gpg.d/ubuntu-keyring-2018-archive.gpg F6ECB3762474EDA9D21B7022871920D1991BC93C
+
+          Types: deb
+          URIs: https://security.ubuntu.com/ubuntu
+          Suites: noble-security
+          Components: main universe
+          Architectures: amd64
+          Signed-By: /etc/apt/trusted.gpg.d/ubuntu-keyring-2018-archive.gpg F6ECB3762474EDA9D21B7022871920D1991BC93C
+          SOURCES
+          apt_options=(
+            -o "Dir::Etc::sourcelist=$apt_root/noble.sources" -o Dir::Etc::sourceparts=-
+            -o Dir::Etc::preferences=/dev/null -o Dir::Etc::preferencesparts=-
+            -o "Dir::State::lists=$apt_root/lists" -o "Dir::Cache::archives=$apt_root/archives"
+            -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=
+            -o Acquire::AllowInsecureRepositories=false -o Acquire::AllowDowngradeToInsecureRepositories=false
+            -o Acquire::Check-Valid-Until=true -o APT::Get::AllowUnauthenticated=false
+          )
+          sudo -n /usr/bin/apt-get "${apt_options[@]}" update --error-on=any
+          sudo -n /usr/bin/apt-get "${apt_options[@]}" install --no-remove --no-install-recommends --yes \
+            sway xwayland x11-utils dbus-x11 libtk8.6 libtcl8.6 fonts-dejavu-core fonts-noto-cjk
+
+      - name: Prepare and verify the isolated hash-locked Linux Python environment
+        id: xwayland_python
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset LD_LIBRARY_PATH
+          fail_preflight() { printf '::error::XWayland preparation failed (%s).\n' "$1"; exit 1; }
+          for binary in /usr/bin/sway /usr/bin/swaymsg /usr/bin/Xwayland /usr/bin/xdpyinfo /usr/bin/dbus-run-session; do
+            [[ -x "$binary" ]] || fail_preflight host-tool-unavailable
+            libraries="$(LC_ALL=C /usr/bin/ldd "$binary" 2>/dev/null)" || fail_preflight host-shared-library
+            [[ "$libraries" != *'=> not found'* ]] || fail_preflight host-shared-library
+          done
+
+          # Use only the pinned setup-python toolcache prefix.
+          tool_cache="${RUNNER_TOOL_CACHE:-}"
+          [[ "$tool_cache" =~ ^/[A-Za-z0-9_/.-]+$ && "$tool_cache" == "$(realpath -e -- "$tool_cache" 2>/dev/null)" ]] || fail_preflight python-toolcache
+          python_prefix="$tool_cache/Python/3.14.11/x64"
+          python_lib="$python_prefix/lib"
+          [[ "${pythonLocation:-}" == "$python_prefix" && -d "$python_lib" && "$python_lib" == "$(realpath -e -- "$python_lib" 2>/dev/null)" ]] || fail_preflight python-toolcache
+          base_python="$python_prefix/bin/python"
+          resolved_python="$(realpath -e -- "$base_python" 2>/dev/null)" || fail_preflight python-toolcache
+          [[ "$resolved_python" == "$python_prefix/bin/"* && -x "$base_python" ]] || fail_preflight python-toolcache
+          /usr/bin/env LD_LIBRARY_PATH="$python_lib" "$base_python" -B -c 'import sys; sys.exit(sys.version_info[:3] != (3, 14, 11))' >/dev/null 2>&1 || fail_preflight python-runtime
+          [[ "$RUNNER_TEMP" == /* && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]] || fail_preflight venv-path
+          venv="$RUNNER_TEMP/shadowplayer-linux-venv-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          [[ ! -e "$venv" && ! -L "$venv" ]] || fail_preflight venv-path
+          /usr/bin/env LD_LIBRARY_PATH="$python_lib" "$base_python" -B -m venv "$venv" >/dev/null 2>&1 || fail_preflight venv-create
+          /usr/bin/env LD_LIBRARY_PATH="$python_lib" "$venv/bin/python" -B - "$base_python" "$venv" >/dev/null 2>&1 <<'PY' || fail_preflight python-tk-runtime
+          import _tkinter
+          import pathlib
+          import sys
+          import tkinter
+
+          base_python, venv = map(pathlib.Path, sys.argv[1:])
+          if (sys.prefix == sys.base_prefix
+                  or pathlib.Path(sys.prefix).resolve() != venv.resolve()
+                  or pathlib.Path(sys._base_executable).resolve() != base_python.resolve()
+                  or tuple(sys.version_info[:3]) != (3, 14, 11)
+                  or str(tkinter.TclVersion) != str(_tkinter.TCL_VERSION)
+                  or str(tkinter.TkVersion) != str(_tkinter.TK_VERSION)):
+              raise SystemExit("The isolated Python or Tcl/Tk identity is invalid.")
+          tkinter.Tcl().eval("info patchlevel")
+          PY
+          /usr/bin/env LD_LIBRARY_PATH="$python_lib" "$venv/bin/python" -B packaging/linux/dependencies.py
+          printf 'library_dir=%s\n' "$python_lib" >> "$GITHUB_OUTPUT"
+
+      - name: Verify six shell pages under both XWayland output scales
+        env:
+          XWAYLAND_PYTHON_LIB: ${{ steps.xwayland_python.outputs.library_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset LD_LIBRARY_PATH
+          umask 077
+          python_lib="$XWAYLAND_PYTHON_LIB"
+          [[ -d "$python_lib" && "$python_lib" == "$RUNNER_TOOL_CACHE/Python/3.14.11/x64/lib" &&
+            "$python_lib" == "$(realpath -e -- "$python_lib" 2>/dev/null)" ]] || {
+            printf '%s\n' '::error::XWayland preparation failed (python-toolcache).'
+            exit 1
+          }
+          runner_uid="$(id -u)"
+          runner_gid="$(id -g)"
+          [[ "$runner_uid" != 0 && "$RUNNER_TEMP" == /* && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]]
+          [[ "$RUNNER_TEMP" == "$(realpath -e -- "$RUNNER_TEMP")" && "$GITHUB_WORKSPACE" == "$(pwd -P)" ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,19}$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,7}$ ]]
+          venv="$RUNNER_TEMP/shadowplayer-linux-venv-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          [[ -d "$venv" && ! -L "$venv" && -x "$venv/bin/python" ]]
+          work="$(mktemp -d "$RUNNER_TEMP/spxw.XXXXXXXX")"
+          [[ "$work" =~ ^/[A-Za-z0-9_./-]+$ && "$work" == "$RUNNER_TEMP/"* ]]
+          install -d -m 700 "$work/home" "$work/runtime" "$work/config" "$work/cache" "$work/data" "$work/state"
+          expected='LINUX_XWAYLAND_UI_OK scales=125,150 logical_sizes=1536x864,1280x720 pages=6'
+          {
+            printf 'xwayland force\n'
+            printf 'exec /bin/bash "%s/verify.sh"\n' "$work"
+          } > "$work/sway.conf"
+          cat > "$work/start-sway.sh" <<'BASH'
+          set -euo pipefail
+          umask 077
+          set -o noclobber
+          [[ "$EUID" != 0 ]]
+          printf '%s\n' sway-start > "$SHADOWPLAYER_XWAYLAND_WORK/session-stage"
+          exec /usr/bin/sway --config "$SHADOWPLAYER_XWAYLAND_WORK/sway.conf"
+          BASH
+          cat > "$work/verify.sh" <<'BASH'
+          set -euo pipefail
+          umask 077
+          set -o noclobber
+          work="$SHADOWPLAYER_XWAYLAND_WORK"
+          result=runner-identity
+          finish() {
+            local status=$?
+            trap - EXIT
+            printf '%s\n' "$result" > "$work/result"
+            if [[ -S "${SWAYSOCK:-}" && -O "$SWAYSOCK" && "${SWAYSOCK%/*}" == "$XDG_RUNTIME_DIR" ]]; then
+              /usr/bin/timeout --kill-after=2s 5s /usr/bin/swaymsg -s "$SWAYSOCK" -q exit >/dev/null 2>&1 || true
+            fi
+            exit "$status"
+          }
+          trap finish EXIT
+          [[ "$EUID" != 0 ]]
+          result=sway-socket-unavailable
+          [[ -S "${SWAYSOCK:-}" && -O "$SWAYSOCK" && "${SWAYSOCK%/*}" == "$XDG_RUNTIME_DIR" ]]
+          result=wayland-socket-unavailable
+          [[ "$WAYLAND_DISPLAY" =~ ^wayland-[0-9]{1,6}$ && -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && -O "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]
+          result=xwayland-display-unavailable
+          [[ "$DISPLAY" =~ ^:[0-9]{1,6}(\.0)?$ ]]
+          result=checkout-unavailable
+          cd -- "$GITHUB_WORKSPACE"
+          result=display-not-ready
+          ready=false
+          for attempt in {1..12}; do
+            if /usr/bin/timeout --kill-after=1s 1s /usr/bin/xdpyinfo >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            sleep 0.25
+          done
+          [[ "$ready" == true ]]
+          result=test-exit
+          status=0
+          /usr/bin/timeout --foreground --signal=TERM --kill-after=5s 120s \
+            /usr/bin/env LD_LIBRARY_PATH="$SHADOWPLAYER_XWAYLAND_PYTHON_LIB" \
+            "$VIRTUAL_ENV/bin/python" -B tests/python/integration/verify_linux_xwayland.py \
+            > "$work/test.stdout" 2> "$work/test.stderr" || status=$?
+          if [[ "$status" == 124 || "$status" == 137 ]]; then result=test-timeout; fi
+          [[ "$status" == 0 ]]
+          result=success-record
+          cmp -s "$work/test.stdout" <(printf '%s\n' "$SHADOWPLAYER_XWAYLAND_EXPECTED")
+          result=ok
+          BASH
+
+          # Only the namespace setup is privileged. Sway and its children run without root or network.
+          session_status=0
+          sudo -n /usr/bin/unshare --net --pid --mount-proc --kill-child=SIGKILL -- \
+            /usr/bin/setpriv --reuid "$runner_uid" --regid "$runner_gid" --clear-groups --no-new-privs \
+            /usr/bin/env -i \
+              PATH="$venv/bin:/usr/bin:/bin" LC_ALL=C.UTF-8 \
+              HOME="$work/home" XDG_RUNTIME_DIR="$work/runtime" XDG_CONFIG_HOME="$work/config" \
+              XDG_CACHE_HOME="$work/cache" XDG_DATA_HOME="$work/data" XDG_STATE_HOME="$work/state" \
+              XDG_SESSION_TYPE=wayland WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1 \
+              GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_REF="$GITHUB_REF" \
+              GITHUB_SHA="$GITHUB_SHA" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" RUNNER_OS="$RUNNER_OS" \
+              GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+              RUNNER_TEMP="$RUNNER_TEMP" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_ARCH="$RUNNER_ARCH" \
+              PYTHONPATH="$GITHUB_WORKSPACE/src/python" PYTHONDONTWRITEBYTECODE=1 \
+              VIRTUAL_ENV="$venv" SHADOWPLAYER_XWAYLAND_WORK="$work" SHADOWPLAYER_XWAYLAND_PYTHON_LIB="$python_lib" \
+              SHADOWPLAYER_XWAYLAND_EXPECTED="$expected" \
+              /usr/bin/timeout --signal=TERM --kill-after=8s 180s \
+              /usr/bin/dbus-run-session -- /bin/bash "$work/start-sway.sh" \
+            > "$work/session.log" 2>&1 || session_status=$?
+
+          # OpenAI-Codex_GitHubREPOManager01
+          emit_probe_failure() {
+            local file="$work/test.stderr" size markers record code
+            [[ -f "$file" && ! -L "$file" ]] || return 1
+            size="$(stat -c '%s' -- "$file")" || return 1
+            [[ "$size" =~ ^[0-9]+$ && "$size" -le 16384 ]] || return 1
+            markers="$(LC_ALL=C /usr/bin/grep -ac '^LINUX_XWAYLAND_UI_FAILED' -- "$file")" || return 1
+            [[ "$markers" == 1 ]] || return 1
+            record="$(LC_ALL=C /usr/bin/grep -axE 'LINUX_XWAYLAND_UI_FAILED code=[A-Z0-9_]+' -- "$file")" || return 1
+            code="${record#LINUX_XWAYLAND_UI_FAILED code=}"
+            # Keep in sync with the fixed failure codes in verify_linux_xwayland.py.
+            case "$code" in
+              CALLBACK_SEQUENCE|CONTROL_CAPTION|CONTROL_FOCUS|CONTROL_NOT_AVAILABLE|\
+              CONTROL_OUTSIDE_VIEWPORT|CONTROL_OWNERSHIP|CONTROL_TEXT_CLIPPED|DISPLAY_IDENTITY|\
+              HOME_DIRECTORY|HOST_IDENTITY|ISOLATION_PATH|ISOLATION_PERMISSIONS|\
+              OUTPUT_COMMAND_REJECTED|OUTPUT_NOT_ISOLATED|OUTPUT_OR_FOCUS_CHANGED|\
+              OUTPUT_SCALE_OR_GEOMETRY|PAGE_CONTROL_IDENTITY|PAGE_IDENTITY|PAGE_LABEL_CONTRACT|\
+              PAGE_SELECTION|PROBE_CANCELLED|PROBE_ERROR|PROBE_TIMEOUT|RUNNER_TEMP|\
+              RUNTIME_DIRECTORY|RUN_IDENTITY|SWAY_FOREIGN_VIEW|SWAY_IPC_DATA|SWAY_IPC_FAILED|\
+              SWAY_IPC_TIMEOUT|SWAY_IPC_UNAVAILABLE|SWAY_NOT_EMPTY|SWAY_SOCKET|SWAY_SOCKET_PATH|\
+              SWAY_TREE_SHAPE|TAB_UNREACHABLE|TK_CALLBACK_FAILED|TK_DISPLAY_UNAVAILABLE|\
+              UNEXPECTED_ARGUMENT|UNEXPECTED_PROFILE_CALLBACK|VENV_IDENTITY|WAYLAND_SOCKET|\
+              WORKSPACE_IDENTITY|XWAYLAND_VIEW_GEOMETRY|XWAYLAND_VIEW_IDENTITY|\
+              XWAYLAND_VIEW_NOT_ACTIVE|XWAYLAND_VIEW_OUTPUT|XWAYLAND_VIEW_PID)
+                printf 'LINUX_XWAYLAND_UI_FAILED code=%s\n' "$code"
+                ;;
+              *) return 1 ;;
+            esac
+          }
+
+          if [[ "$session_status" == 124 || "$session_status" == 137 ]]; then
+            echo '::error::The isolated XWayland compositor session timed out.'
+            exit 1
+          fi
+          if [[ ! -f "$work/result" || -L "$work/result" ]]; then
+            if [[ -f "$work/session-stage" && ! -L "$work/session-stage" ]] &&
+              cmp -s "$work/session-stage" <(printf '%s\n' sway-start); then
+              echo '::error::XWayland verification failed (sway-or-wrapper-startup).'
+            else
+              echo '::error::XWayland verification failed (namespace-or-dbus-startup).'
+            fi
+            exit 1
+          fi
+          if cmp -s "$work/result" <(printf '%s\n' test-exit); then
+            emit_probe_failure || echo '::error::XWayland verification failed (probe-exit-without-unique-safe-code).'
+            exit 1
+          fi
+          for failure in runner-identity sway-socket-unavailable wayland-socket-unavailable xwayland-display-unavailable \
+            checkout-unavailable display-not-ready test-timeout success-record; do
+            if cmp -s "$work/result" <(printf '%s\n' "$failure"); then
+              printf '::error::XWayland verification failed (%s).\n' "$failure"
+              exit 1
+            fi
+          done
+          if [[ "$session_status" != 0 ]] || ! cmp -s "$work/result" <(printf '%s\n' ok); then
+            echo '::error::The isolated XWayland test result is invalid.'
+            exit 1
+          fi
+          printf '%s\n' "$expected"
+
   windows-exchange:
     name: Windows learning ZIP exchange
     needs: linux-source-and-exchange-export
@@ -477,6 +772,7 @@ jobs:
     needs:
       - linux-source-and-exchange-export
       - windows-exchange
+      - linux-xwayland-shell
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:

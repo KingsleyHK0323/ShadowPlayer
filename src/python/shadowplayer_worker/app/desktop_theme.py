@@ -24,10 +24,15 @@ COLORS = MappingProxyType({
     "accent_ink": "#10272B",
     "focus": "#93F1F7",
     "selection": "#315778",
+    "selection_active": "#3C6689",
+    "selection_pressed": "#254663",
     "danger": "#FFB4AB",
     "danger_active": "#FFD0CA",
+    "danger_pressed": "#F39890",
     "danger_ink": "#381713",
     "readonly": "#26343C",
+    "field_border": "#657982",
+    "readonly_border": "#6A7E87",
     "warning": "#FFCE8D",
     "success": "#94F8BF",
 })
@@ -125,19 +130,21 @@ def apply_desktop_theme(root, locale="en"):
               foreground=[("disabled", c["disabled"])],
               bordercolor=[("focus", c["focus"])],
               lightcolor=[("focus", c["focus"])], darkcolor=[("focus", c["focus"])])
-    for name, base, active, ink in (
-        ("Primary.TButton", "accent", "accent_active", "accent_ink"),
-        ("Accent.TButton", "accent", "accent_active", "accent_ink"),
-        ("Sensitive.TButton", "danger", "danger_active", "danger_ink"),
+    for name, base, active, pressed, ink in (
+        ("Primary.TButton", "accent", "accent_active", "accent_active", "accent_ink"),
+        ("Accent.TButton", "accent", "accent_active", "accent_active", "accent_ink"),
+        ("Sensitive.TButton", "danger", "danger_active", "danger_pressed", "danger_ink"),
     ):
         style.configure(name, background=c[base], foreground=c[ink],
                         bordercolor=c[base], focuscolor=c[ink], font=section)
-        style.map(name, background=[("disabled", c["panel"]), ("pressed", c[active]),
+        border_states = [("focus", c["text"])]
+        if name == "Sensitive.TButton":
+            border_states.insert(0, ("disabled", c["border"]))
+        style.map(name, background=[("disabled", c["panel"]), ("pressed", c[pressed]),
                                     ("active", c[active])],
                   foreground=[("disabled", c["disabled"]), ("!disabled", c[ink])],
                   focuscolor=[("disabled", c["disabled"])],
-                  bordercolor=[("focus", c["text"])],
-                  lightcolor=[("focus", c["text"])], darkcolor=[("focus", c["text"])])
+                  bordercolor=border_states, lightcolor=border_states, darkcolor=border_states)
 
     # Navigation selection persists after focus moves. Use a separate focus
     # border so keyboard position remains visible on the selected page.
@@ -145,22 +152,31 @@ def apply_desktop_theme(root, locale="en"):
                     foreground=c["text"], bordercolor=c["accent"],
                     lightcolor=c["accent"], darkcolor=c["accent"],
                     focuscolor=c["text"], font=section)
+    nav_border_states = [
+        ("disabled", c["border"]), ("focus", c["text"]), ("!focus", c["accent"]),
+    ]
     style.map("SelectedNav.TButton",
-              background=[("disabled", c["panel"]), ("pressed", c["readonly"]),
-                          ("active", c["selection"])],
+              background=[("disabled", c["panel"]), ("pressed", c["selection_pressed"]),
+                          ("active", c["selection_active"])],
               foreground=[("disabled", c["disabled"]), ("!disabled", c["text"])],
-              bordercolor=[("focus", c["text"]), ("!focus", c["accent"])],
-              lightcolor=[("focus", c["text"]), ("!focus", c["accent"])],
-              darkcolor=[("focus", c["text"]), ("!focus", c["accent"])])
+              focuscolor=[("disabled", c["border"])],
+              bordercolor=nav_border_states, lightcolor=nav_border_states, darkcolor=nav_border_states)
 
+    # The readonly fill needs a lighter resting border to keep 3:1 contrast.
+    field_border_states = [
+        ("disabled", c["border"]), ("focus", c["focus"]), ("readonly", c["readonly_border"]),
+    ]
     for name in ("TEntry", "Readonly.TEntry", "TCombobox"):
-        style.configure(name, fieldbackground=c["field"], background=c["raised"],
-                        foreground=c["text"], bordercolor=c["border"],
+        readonly_style = name == "Readonly.TEntry"
+        fill = c["readonly"] if readonly_style else c["field"]
+        edge = c["readonly_border"] if readonly_style else c["field_border"]
+        style.configure(name, fieldbackground=fill, background=c["raised"],
+                        foreground=c["text"], bordercolor=edge, lightcolor=edge, darkcolor=edge,
                         insertcolor=c["text"], padding=(px(8), px(6)))
         style.map(name, fieldbackground=[("disabled", c["panel"]), ("readonly", c["readonly"])],
                   foreground=[("disabled", c["disabled"]), ("readonly", c["text"])],
-                  bordercolor=[("focus", c["focus"])])
-    style.configure("Readonly.TEntry", fieldbackground=c["readonly"])
+                  bordercolor=field_border_states, lightcolor=field_border_states,
+                  darkcolor=field_border_states)
     for name in ("TCheckbutton", "TRadiobutton"):
         style.configure(name, background=c["panel"], foreground=c["text"], focuscolor=c["focus"])
         style.map(name, foreground=[("disabled", c["disabled"])],
@@ -182,3 +198,4 @@ def apply_desktop_theme(root, locale="en"):
 
 
 # OpenAI-Codex_VS-Designer01
+# OpenAI-Codex_SourceCode05

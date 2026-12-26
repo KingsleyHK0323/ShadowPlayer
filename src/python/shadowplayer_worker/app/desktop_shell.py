@@ -9,6 +9,7 @@ from tkinter import ttk
 import unicodedata
 
 from shadowplayer_worker.app import display_language as language
+from shadowplayer_worker.app import navigation_icons
 from shadowplayer_worker.privacy import privacy_notice
 
 # Signature: OpenAI-Codex_SourceCode05
@@ -187,6 +188,10 @@ class DesktopShell:
         self._wrap_limits = {}
         self.page_frames = {}
         self.nav_buttons = {}
+        self._nav_icon_pages = {}
+        self._nav_icon_size = None
+        self._nav_images = {}
+        self._nav_attached_images = {}
         self.shell = ttk.Frame(root, style="App.TFrame")
         self.shell.pack(fill="both", expand=True)
         self.shell.columnconfigure(1, weight=1)
@@ -225,11 +230,19 @@ class DesktopShell:
             self._reflow_children(self._nav_content, event.width)
 
         self._nav_canvas.bind("<Configure>", resize_navigation_viewport, add="+")
+        self._nav_canvas.bind(
+            "<Map>",
+            lambda event: self._reflow_children(self._nav_content, event.widget.winfo_width()),
+            add="+",
+        )
+        self._nav_content.bind("<Destroy>", self._release_navigation_icons, add="+")
         self.sidebar.bind("<<ThemeChanged>>", self._on_navigation_theme, add="+")
         for page, label in page_labels.items():
             button = ttk.Button(self._nav_content, text=label, command=lambda key=page: on_page(key))
             button.pack(fill="x", pady=2)
             self.nav_buttons[page] = button
+            if page in navigation_icons.PATHS:
+                self._nav_icon_pages[button] = page
             self.localize(button, label, self._language)
         settings_button = ttk.Button(self._nav_content, text="Settings", command=on_settings)
         settings_button.pack(fill="x", pady=(8, 2))
@@ -282,6 +295,40 @@ class DesktopShell:
         if event.widget is self.sidebar:
             self._resize_navigation(self.root.winfo_width())
             self._reflow_children(self._nav_content, self._nav_canvas.winfo_width())
+
+    # OpenAI-Codex_SourceCode01
+    def _release_navigation_icons(self, event):
+        if event.widget is self._nav_content:
+            self._nav_attached_images.clear()
+            self._nav_images.clear()
+
+    def _navigation_button_padding(self, button, page, width, caption_width, glyph_width, scale):
+        size = navigation_icons.icon_size(scale)
+        if size != self._nav_icon_size:
+            self._nav_icon_size = size
+            self._nav_images.clear()
+
+        attached = self._nav_attached_images.get(button)
+        attached_width = attached[0].width() if attached else 0
+        minimum_padding = round(32 * scale)
+        measured_padding = button.winfo_reqwidth() - caption_width - attached_width
+        # Leave space for native button chrome as well as the padded image.
+        image_padding = max(round(36 * scale), measured_padding) + navigation_icons.image_width(size)
+        if width - image_padding < glyph_width:
+            if attached:
+                button.configure(image="")
+                del self._nav_attached_images[button]
+            return max(minimum_padding, button.winfo_reqwidth() - caption_width)
+
+        images = self._nav_images.get(page)
+        if images is None:
+            images = navigation_icons.make_navigation_images(self.root, page, size)
+            self._nav_images[page] = images
+        if images is not attached:
+            normal, disabled = images
+            button.configure(image=(str(normal), "disabled", str(disabled)), compound="left")
+            self._nav_attached_images[button] = images
+        return max(image_padding, button.winfo_reqwidth() - caption_width)
 
     def _sync_navigation_scroll(self, _event):
         try:
@@ -369,6 +416,8 @@ class DesktopShell:
         self._active = page
         for key, button in self.nav_buttons.items():
             button.configure(style="SelectedNav.TButton" if key == page else "TButton")
+        if self._nav_canvas.winfo_viewable() == 1:
+            self._reflow_children(self._nav_content, self._nav_canvas.winfo_width())
         # Keep keyboard activation on navigation, including the initial page.
         focus_target = self.nav_buttons[page] if self._nav_visible else self._nav_toggle
         focus_target.focus_set()
@@ -408,10 +457,19 @@ class DesktopShell:
 
                     current = child.cget("text")
                     caption_width = max(map(measure, current.split("\n")))
-                    padding = max(round(32 * self._scale()), child.winfo_reqwidth() - caption_width)
-                    label = wrap_display_text(
-                        shell_text(source, self._language), max(1, width - padding), measure,
-                    )
+                    scale = self._scale()
+                    caption = shell_text(source, self._language)
+                    page = self._nav_icon_pages.get(child) if widget is self._nav_content else None
+                    if page is None:
+                        padding = max(round(32 * scale), child.winfo_reqwidth() - caption_width)
+                    else:
+                        glyph_width = max(
+                            (measure(char) for char in set(caption) if not char.isspace()), default=1,
+                        )
+                        padding = self._navigation_button_padding(
+                            child, page, width, caption_width, glyph_width, scale,
+                        )
+                    label = wrap_display_text(caption, max(1, width - padding), measure)
                     if current != label:
                         child.configure(text=label)
                     continue

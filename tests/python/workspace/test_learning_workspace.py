@@ -21,6 +21,7 @@ from shadowplayer_worker.workspace.learning_workspace import (
     create_file,
     create_folder,
     diff_text,
+    ensure_formatted_document_fits,
     export_entries,
     export_folder,
     export_file,
@@ -225,6 +226,33 @@ class LearningWorkspaceTests(unittest.TestCase):
             entry.relative for entry in scan_workspace(self.root, filter_kind="zip").entries
         })
 
+    # OpenAI-Codex_SourceCode04
+    def test_scan_reports_root_listing_failure_without_exposing_the_error(self):
+        with patch.object(Path, "iterdir", side_effect=PermissionError("synthetic private path")):
+            with self.assertRaises(WorkspaceError) as result:
+                scan_workspace(self.root)
+        self.assertEqual(
+            str(result.exception), "This workspace folder could not be read. Refresh to try again.",
+        )
+        self.assertTrue(result.exception.__suppress_context__)
+        self.assertEqual(scan_workspace(self.root).entries, ())
+
+    def test_scan_skips_an_unreadable_child_and_keeps_readable_entries(self):
+        child = self.root / "restricted"
+        child.mkdir()
+        (self.root / "readable.json").write_text("{}", encoding="utf-8")
+        original = Path.iterdir
+
+        def list_folder(path):
+            if path == child:
+                raise PermissionError("synthetic private path")
+            return original(path)
+
+        with patch.object(Path, "iterdir", list_folder):
+            listing = scan_workspace(self.root)
+        self.assertEqual({entry.relative for entry in listing.entries}, {"restricted", "readable.json"})
+        self.assertEqual(listing.skipped_links, 1)
+
     def test_links_are_not_followed_or_opened(self):
         outside = self.base / "outside.json"
         outside.write_text('{"safe":true}', encoding="utf-8")
@@ -249,7 +277,139 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertEqual(formatted.splitlines()[2], '{"also": }')
         json_issues = validate_document_text('{"broken": }', ".json")
         self.assertEqual(len(json_issues), 1)
-        self.assertEqual(json_issues[0].line, 1)
+        self.assertEqual((json_issues[0].line, json_issues[0].column), (1, 12))
+        with self.assertRaisesRegex(ValueError, "^Invalid JSON syntax at line 1, column 12$"):
+            format_document_text('{"broken": }', ".json")
+
+    # OpenAI-Codex_SourceCode05
+    def test_jsonl_uses_physical_rows_for_format_validation_and_integrity(self):
+        value = "a\u2028b\u0085c\u2029d"
+        first = '{ "text": "' + value + '" }'
+        invalid_space = "\u2028"
+        broken = '{"broken": }'
+        text = f'{first}\r\n\t \r{invalid_space}\r\n{broken}\r{{ "next": 1 }}\r'
+        issues = validate_document_text(text, ".jsonl")
+        self.assertEqual([(issue.line, issue.column) for issue in issues], [(3, 1), (4, 12)])
+        formatted = format_document_text(text, ".jsonl")
+        self.assertEqual(
+            formatted.split("\n"),
+            ['{"text":"' + value + '"}', "\t ", invalid_space, broken, '{"next":1}', ""],
+        )
+        path = self.root / "unicode-rows.jsonl"
+        original = text.encode("utf-8")
+        path.write_bytes(original)
+        report = check_file_integrity(self.root, path)
+        self.assertFalse(report["valid"])
+        self.assertEqual(report["record_count"], 4)
+        self.assertEqual(len(report["issues"]), 2)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_json_rejects_duplicate_keys_nonfinite_numbers_and_nesting_limits(self):
+        private_key = "private-payload"
+        nesting = sys.getrecursionlimit() + 32
+        cases = (
+            (r'{"nested":{"private-payload":1,"private-\u0070ayload":2}}', "duplicate key"),
+            ('{"n": NaN}', "Non-finite"),
+            ('{"n": Infinity}', "Non-finite"),
+            ('{"n": -Infinity}', "Non-finite"),
+            ('{"n": 1e999}', "Non-finite"),
+            ("[" * nesting + "0" + "]" * nesting, "nesting"),
+        )
+        for text, reason in cases:
+            with self.subTest(reason=reason):
+                issues = validate_document_text(text, ".json")
+                self.assertEqual(len(issues), 1)
+                self.assertIn(reason, issues[0].message)
+                self.assertNotIn(private_key, issues[0].message)
+                with self.assertRaisesRegex(ValueError, reason) as raised:
+                    format_document_text(text, ".json")
+                self.assertNotIn(private_key, str(raised.exception))
+                self.assertEqual(format_document_text(text + "\n", ".jsonl"), text + "\n")
+
+    def test_json_large_integer_decoder_error_is_a_safe_validation_issue(self):
+        digit_limit = sys.get_int_max_str_digits()
+        if 0 < digit_limit <= sys.int_info.default_max_str_digits:
+            oversized = "9" * (digit_limit + 1)
+            self.assertIn("supported limits", validate_document_text(oversized, ".json")[0].message)
+            self.assertEqual(format_document_text(oversized + "\n", ".jsonl"), oversized + "\n")
+        with patch.object(workspace_api.json, "loads", side_effect=ValueError("private-path")):
+            issues = validate_document_text('{"n": 1}', ".json")
+            self.assertEqual(len(issues), 1)
+            self.assertEqual((issues[0].line, issues[0].column), (1, 1))
+            self.assertIn("supported limits", issues[0].message)
+            self.assertNotIn("private-path", issues[0].message)
+            with self.assertRaisesRegex(ValueError, "^A JSON number exceeds the supported limits$"):
+                format_document_text('{"n": 1}', ".json")
+
+    def test_json_format_refuses_numeric_value_loss_and_keeps_original_jsonl_rows(self):
+        for literal in ("1.000000000000000000001", "1e-500"):
+            with self.subTest(literal=literal):
+                row = f'{{ "value": {literal} }}'
+                self.assertEqual(validate_document_text(row, ".json"), ())
+                with self.assertRaisesRegex(ValueError, "lose precision"):
+                    format_document_text(row, ".json")
+                self.assertEqual(
+                    format_document_text(row + '\n{ "safe": 0.1 }\n', ".jsonl"),
+                    row + '\n{"safe":0.1}\n',
+                )
+        escaped = r'{ "text": "\ud800" }'
+        self.assertEqual(format_document_text(escaped, ".jsonl"), r'{"text":"\ud800"}')
+
+    # OpenAI-Codex_SourceCode05
+    def test_pretty_json_counts_utf8_bytes_and_final_newline_before_returning(self):
+        original = '["\u754c"]\n'
+        expected = '[\n  "\u754c"\n]\n'
+        budget = len(expected.encode("utf-8"))
+        with patch.object(workspace_api, "MAX_DATA_BYTES", budget):
+            self.assertEqual(format_document_text(original, ".json"), expected)
+        for insufficient_budget in (budget - 1, len(expected)):
+            with self.subTest(budget=insufficient_budget), patch.object(
+                workspace_api, "MAX_DATA_BYTES", insufficient_budget,
+            ):
+                with self.assertRaisesRegex(WorkspaceError, "^Formatted text exceeds"):
+                    format_document_text(original, ".json")
+
+    def test_json_encoder_stops_consuming_chunks_at_the_byte_limit(self):
+        def chunks(_encoder, _value):
+            yield "["
+            yield " " * 8
+            self.fail("The encoder was consumed beyond the size limit")
+
+        with (
+            patch.object(workspace_api, "MAX_DATA_BYTES", 8),
+            patch.object(workspace_api.json.JSONEncoder, "iterencode", new=chunks),
+        ):
+            with self.assertRaisesRegex(WorkspaceError, "^Formatted text exceeds"):
+                format_document_text("[0]", ".json")
+
+    def test_jsonl_limit_includes_preserved_rows_and_separators(self):
+        original = '{ "v": "\u00e9" }\r\nnot-json-\u754c\r\n'
+        expected = '{"v":"\u00e9"}\nnot-json-\u754c\n'
+        budget = len(expected.encode("utf-8"))
+        with patch.object(workspace_api, "MAX_DATA_BYTES", budget):
+            self.assertEqual(format_document_text(original, ".jsonl"), expected)
+        for insufficient_budget in (budget - 1, budget - 2):
+            with self.subTest(budget=insufficient_budget), patch.object(
+                workspace_api, "MAX_DATA_BYTES", insufficient_budget,
+            ):
+                with self.assertRaisesRegex(WorkspaceError, "^Formatted text exceeds"):
+                    format_document_text(original, ".jsonl")
+
+    def test_formatted_save_budget_counts_original_crlf_and_utf8_bom(self):
+        path = self.root / "encoded-budget.json"
+        original = b'\xef\xbb\xbf{"text":"old"}\r\n'
+        path.write_bytes(original)
+        document = open_document(self.root, path)
+        self.assertTrue(document.utf8_bom)
+        self.assertEqual(document.newline, "\r\n")
+        formatted = '{\n  "text": "\u00e9"\n}\n'
+        budget = len(b"\xef\xbb\xbf" + formatted.replace("\n", "\r\n").encode("utf-8"))
+        with patch.object(workspace_api, "MAX_DATA_BYTES", budget):
+            self.assertIsNone(ensure_formatted_document_fits(document, formatted))
+        with patch.object(workspace_api, "MAX_DATA_BYTES", budget - 1):
+            with self.assertRaisesRegex(WorkspaceError, "cannot be saved$"):
+                ensure_formatted_document_fits(document, formatted)
+        self.assertEqual(path.read_bytes(), original)
 
     def test_malformed_json_and_jsonl_open_and_save_as_plain_text(self):
         json_path = self.root / "broken.json"
@@ -1016,6 +1176,7 @@ class LearningWorkspaceTests(unittest.TestCase):
         second = {"editor": FakeEditor("draft two"), "document": SimpleNamespace(text="saved two")}
         panel = object.__new__(LearningWorkspacePanel)
         panel.documents = {"one": first, "two": second}
+        panel.database_panels = {}
         panel.messagebox = SimpleNamespace(askyesnocancel=lambda *args, **kwargs: None)
         panel._parent = lambda: None
 

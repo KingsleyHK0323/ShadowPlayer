@@ -12,6 +12,12 @@ The planned tag is `Snapshot-v1.0.2`. The published Windows x64 Snapshot remains
 - Check Linux package inventory paths from their own filesystem roots so cross-drive checks on Windows use the intended files.
 - Allow trusted `Source_Code` pushes to upload the verified source SBOM for manual review. Keep the commit-specific GitHub Actions artifact for three days, outside Release attachments. Installation acceptance and the installed-file inventory require separate evidence.
 - Retain the Imitate focus callback across test resets. During Teach export checks, wait for the preview controls to appear and Cancel to receive focus, then verify reachability.
+- Pause image authorisation as soon as mask selection starts. Apply or cancel the mask, review the image and confirm the next one-time request. Cancelling keeps existing masks. Data already sent off the device cannot be recalled.
+- Open the Learning data workspace directly from the missing-file action in Imitate. Keep SQLite row drafts by default, show input errors in the form, clear stale JSON and JSONL validation after edits, and flag unreadable game folders.
+- Keep JSON and JSONL editable and saveable as text. Reject duplicate keys and non-finite numbers during validation, and refuse formatting that would lose numeric precision. Split JSONL records only at CR or LF and preserve rows that cannot be safely formatted.
+- Add deadline diagnostics to the hosted Windows shell checks. Keep each phase within 20 seconds and the full check within 90 seconds. The Provider dialog check retains its 5-second limit. <!-- OpenAI-Codex_SourceCode04 -->
+- Add vector icons to the six desktop navigation buttons. Keep their text labels at narrow widths and improve contrast for focus outlines and input field borders.
+- Plan separate GitHub-hosted Sway XWayland checks at 125% and 150% scaling for window ownership, six-page navigation, keyboard focus and text visibility. Keep the existing X11 checks. Native GNOME and KDE Wayland sessions and physical hardware remain unverified. <!-- OpenAI-Codex_SourceCode04 -->
 
 <!-- Signature: OpenAI-Codex_SourceCode01 -->
 

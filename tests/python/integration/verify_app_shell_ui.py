@@ -8,16 +8,19 @@ OpenAI-Codex
 OpenAI-Codex_SourceCode02
 OpenAI-Codex_SourceCode04
 OpenAI-Codex_SourceCode01
+OpenAI-Codex_SourceCode03
 """
 
 from __future__ import annotations
 
 from contextlib import ExitStack
 from enum import Enum
+from math import ceil
 import os
 from pathlib import Path
 import sys
 import tempfile
+from threading import Timer
 import time
 import traceback
 
@@ -45,7 +48,8 @@ EXPECTED_PROVIDER_LABELS = (
     "Ollama Cloud",
     "Ollama local",
 )
-UI_TIMEOUT_MS = 20_000
+UI_PHASE_TIMEOUT_MS = 20_000
+UI_TOTAL_TIMEOUT_MS = 90_000
 
 # Map only fixed host codes to non-sensitive hosted-test markers.
 PRACTICE_HOST_ERROR_MARKERS = {
@@ -77,6 +81,7 @@ class _CheckFailure(RuntimeError):
 # OpenAI-Codex_SourceCode05
 class _DriverPhase(Enum):
     STARTUP = "STARTUP"
+    NATIVE_CAPTURE = "NATIVE_CAPTURE"
     HOME = "HOME"
     HOME_STEPS = "HOME_STEPS"
     SETTINGS_LAYOUT = "SETTINGS_LAYOUT"
@@ -89,6 +94,45 @@ class _DriverPhase(Enum):
     LEARNING_DATA = "LEARNING_DATA"
     HOME_RETURN = "HOME_RETURN"
     SHUTDOWN = "SHUTDOWN"
+
+
+class _UiBudget:
+    """Track elapsed time even when Tk cannot dispatch a timeout callback."""
+
+    def __init__(self, *, clock=time.monotonic):
+        self._clock = clock
+        now = clock()
+        self.total_deadline = now + UI_TOTAL_TIMEOUT_MS / 1000
+        self.phase_window = (_DriverPhase.STARTUP, now + UI_PHASE_TIMEOUT_MS / 1000)
+
+    @property
+    def phase(self):
+        return self.phase_window[0]
+
+    def enter(self, phase):
+        now = self._clock()
+        failure = self.expired(now)
+        if failure is not None:
+            raise failure
+        self.phase_window = (phase, now + UI_PHASE_TIMEOUT_MS / 1000)
+
+    def remaining_ms(self):
+        deadline = min(self.total_deadline, self.phase_window[1])
+        return max(0, ceil((deadline - self._clock()) * 1000))
+
+    def expired(self, now=None):
+        now = self._clock() if now is None else now
+        phase, phase_deadline = self.phase_window
+        if now >= self.total_deadline:
+            return _CheckFailure(phase.value, "UI_TOTAL_TIMEOUT", sys._getframe().f_lineno)
+        if now >= phase_deadline:
+            return _CheckFailure(phase.value, "UI_PHASE_TIMEOUT", sys._getframe().f_lineno)
+        return None
+
+    def check(self):
+        failure = self.expired()
+        if failure is not None:
+            raise failure
 
 
 _DRIVER_MODULES = {
@@ -159,7 +203,8 @@ def _last_traceback_line(tb) -> int:
 
 def _emit_failure(stage: str, code: str, line: int, *, driver_failure: _DriverFailure | None = None) -> int:
     context = "" if driver_failure is None else driver_failure.diagnostic_fields()
-    print(f"APP_SHELL_UI_FAILED stage={stage} code={code} line={line}{context}", file=sys.stderr)
+    print(f"APP_SHELL_UI_FAILED stage={stage} code={code} line={line}{context}",
+          file=sys.stderr, flush=True)
     return 1
 
 
@@ -954,24 +999,37 @@ def _check_provider_dialog(
     )
     completed = tk.BooleanVar(master=root, value=False)
     deadline = time.monotonic() + 5.0
+    pending_poll = deadline_timer = None
+    matched = False
 
     def wait_for_local_diagnostic():
-        if (str(root.getvar(local_status_variable)) == expected_diagnostic
-                or time.monotonic() >= deadline):
+        nonlocal pending_poll, matched
+        pending_poll = None
+        if state["failure"] is not None or time.monotonic() >= deadline:
             completed.set(True)
             return
-        root.after(10, wait_for_local_diagnostic)
+        matched = str(root.getvar(local_status_variable)) == expected_diagnostic
+        if matched:
+            completed.set(True)
+        else:
+            pending_poll = root.after(10, wait_for_local_diagnostic)
 
     try:
         local_patch.start()
+        deadline_timer = root.after(5000, lambda: completed.set(True))
         list_buttons[0].invoke()
-        root.after(0, wait_for_local_diagnostic)
-        root.wait_variable(completed)
+        if not completed.get():
+            pending_poll = root.after(0, wait_for_local_diagnostic)
+            root.wait_variable(completed)
     finally:
         local_patch.stop()
+        for timer in (pending_poll, deadline_timer):
+            if timer is not None:
+                root.after_cancel(timer)
     root.update_idletasks()
     _check(state["failure"] is None,
            "PROVIDER_DIALOG", "LOCAL_MODEL_FAILURE_CALLBACK_ERROR")
+    _check(matched, "PROVIDER_DIALOG", "LOCAL_MODEL_FAILURE_DIAGNOSTIC_TIMEOUT")
     local_diagnostic = str(root.getvar(local_status_variable))
     _check(local_diagnostic == expected_diagnostic and raw_error_sentinel not in local_diagnostic,
            "PROVIDER_DIALOG", "LOCAL_MODEL_FAILURE_DIAGNOSTIC_UNSAFE")
@@ -1536,7 +1594,7 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
             )
 
 
-def _run_ui(runner_temp: Path, source_root: Path) -> int:
+def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from verify_shell_common import (
         SELECTED_STYLE, check_home_steps, check_shell_layout, check_update_refusal, declined_update_checks,
@@ -1560,7 +1618,9 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
     except Exception as error:
         return _emit_failure("IMPORT", "APP_IMPORT_FAILED", _last_traceback_line(error.__traceback__))
 
+    budget.enter(_DriverPhase.NATIVE_CAPTURE)
     _verify_native_practice_capture(tk, scope_preview, practice_host, practice_target)
+    budget.enter(_DriverPhase.STARTUP)
 
     state = {
         "failure": None,
@@ -1694,20 +1754,59 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
 
     def report_callback_exception(root, exc_type, exc_value, tb) -> None:
         _record_callback_error(state, exc_type, exc_value, tb)
-        owner = state["root"]
-        destroy_after_failure(owner if owner is not None else root)
+        # Keep the independent timeout callbacks alive while a nested Tk wait unwinds.
+        if not state["driver_started"] or state["driver_finished"]:
+            owner = state["root"]
+            destroy_after_failure(owner if owner is not None else root)
+
+    phase_timer = None
+
+    def cancel_phase_timer(root) -> None:
+        nonlocal phase_timer
+        token, phase_timer = phase_timer, None
+        if token is not None:
+            try:
+                root.after_cancel(token)
+            except tk.TclError:
+                pass  # The root already destroyed its Tcl commands.
+
+    def schedule_phase_timer(root) -> None:
+        nonlocal phase_timer
+        cancel_phase_timer(root)
+        window = budget.phase_window
+
+        def timeout():
+            nonlocal phase_timer
+            if window is not budget.phase_window:
+                return
+            phase_timer = None
+            failure = budget.expired()
+            if failure is None:
+                schedule_phase_timer(root)
+                return
+            _remember_failure(state, failure)
+            if not state["driver_started"]:
+                destroy_after_failure(root)
+
+        phase_timer = root.after(budget.remaining_ms(), timeout)
+
+    def enter_phase(root, phase) -> None:
+        if state["failure"] is not None:
+            raise state["failure"]
+        budget.enter(phase)
+        schedule_phase_timer(root)
 
     def drive(root) -> None:
         state["driver_started"] = True
-        phase = _DriverPhase.STARTUP
 
         try:
+            budget.check()
             root.update_idletasks()
             _check(root.winfo_exists() == 1, "STARTUP", "ROOT_NOT_CREATED")
             _check(tuple(scope_preview.APP_PAGE_LABELS.values()) == EXPECTED_PAGE_LABELS,
                    "NAVIGATION", "PAGE_LABEL_SET_CHANGED")
 
-            phase = _DriverPhase.HOME
+            enter_phase(root, _DriverPhase.HOME)
             navigation = shell_navigation(root, EXPECTED_PAGE_LABELS)
 
             def selected_pages():
@@ -1718,11 +1817,11 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
 
             _check(selected_pages() == ("Home",), "NAVIGATION", "HOME_NOT_SELECTED")
             state["page_trace"].append("Home")
-            phase = _DriverPhase.HOME_STEPS
+            enter_phase(root, _DriverPhase.HOME_STEPS)
             check_home_steps(root, EXPECTED_PAGE_LABELS)
-            phase = _DriverPhase.SETTINGS_LAYOUT
+            enter_phase(root, _DriverPhase.SETTINGS_LAYOUT)
             check_shell_layout(root, EXPECTED_PAGE_LABELS, "Settings")
-            phase = _DriverPhase.UPDATE_REFUSAL
+            enter_phase(root, _DriverPhase.UPDATE_REFUSAL)
             check_update_refusal(root)
 
             page_phases = {
@@ -1733,7 +1832,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
                 "Learning data": _DriverPhase.LEARNING_DATA,
             }
             for label in EXPECTED_PAGE_LABELS[1:]:
-                phase = page_phases[label]
+                enter_phase(root, page_phases[label])
                 open_navigation(root, navigation[label])
                 reveal(root, navigation[label])
                 navigation[label].invoke()
@@ -1785,7 +1884,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
                     configure_matches = _buttons(ai_page, "Configure AI…")
                     _check(len(configure_matches) == 1,
                            "PROVIDER_DIALOG", "CONFIGURE_BUTTON_NOT_UNIQUE")
-                    phase = _DriverPhase.PROVIDER_DIALOG
+                    enter_phase(root, _DriverPhase.PROVIDER_DIALOG)
                     configure_matches[0].invoke()
                     root.update_idletasks()
                     _check(state["failure"] is None,
@@ -1794,7 +1893,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
                         root, state, ai_assist, scope_preview, ollama_local, tk, patch,
                     )
 
-            phase = _DriverPhase.HOME_RETURN
+            enter_phase(root, _DriverPhase.HOME_RETURN)
             open_navigation(root, navigation["Home"])
             reveal(root, navigation["Home"])
             navigation["Home"].invoke()
@@ -1813,29 +1912,23 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
 
             _check(not state["blocked_calls"], "ISOLATION", "BLOCKED_SIDE_EFFECT_ATTEMPTED")
 
-            phase = _DriverPhase.SHUTDOWN
+            enter_phase(root, _DriverPhase.SHUTDOWN)
             close_command = root.protocol("WM_DELETE_WINDOW")
             _check(isinstance(close_command, str) and bool(close_command),
                    "SHUTDOWN", "CLOSE_PROTOCOL_MISSING")
             root.tk.call(close_command)
             _check(state["root_destroyed"] is True,
                    "SHUTDOWN", "CONTROLLED_CLOSE_FAILED")
+            budget.check()
             state["driver_finished"] = True
         except _CheckFailure as error:
             _remember_failure(state, error)
             destroy_after_failure(root)
         except Exception as error:
-            _remember_failure(state, _DriverFailure(error, phase, tk.TclError))
+            _remember_failure(state, _DriverFailure(error, budget.phase, tk.TclError))
             destroy_after_failure(root)
-
-    def timeout(root) -> None:
-        if state["driver_finished"]:
-            return
-        if state["failure"] is None:
-            state["failure"] = _CheckFailure(
-                "MAINLOOP", "UI_TIMEOUT", sys._getframe().f_lineno,
-            )
-        destroy_after_failure(root)
+        finally:
+            cancel_phase_timer(root)
 
     original_mainloop = tk.Tk.mainloop
 
@@ -1845,11 +1938,20 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
         def remember_root_destroy(event) -> None:
             if event.widget is root:
                 state["root_destroyed"] = True
+                cancel_phase_timer(root)
 
         root.bind("<Destroy>", remember_root_destroy, add="+")
-        root.after(0, lambda: drive(root))
-        root.after(UI_TIMEOUT_MS, lambda: timeout(root))
-        return original_mainloop(root, n)
+        schedule_phase_timer(root)
+        driver_timer = root.after(0, lambda: drive(root))
+        try:
+            return original_mainloop(root, n)
+        finally:
+            cancel_phase_timer(root)
+            if not state["driver_started"]:
+                try:
+                    root.after_cancel(driver_timer)
+                except tk.TclError:
+                    pass
 
     with tempfile.TemporaryDirectory(
         prefix="shadowplayer-app-shell-ui-", dir=str(runner_temp),
@@ -1921,9 +2023,24 @@ def main() -> int:
     try:
         runner_temp = _validate_host()
         source_root = Path(__file__).resolve().parents[3]
-        result = _run_ui(runner_temp, source_root)
-        if result != 0:
-            return result
+        budget = _UiBudget()
+
+        def hard_timeout():
+            # A blocked native call cannot run Tk's timers. End this hosted verifier
+            # at the total deadline without calling Tk from the watchdog thread.
+            os._exit(_emit_failure(budget.phase.value, "UI_TOTAL_TIMEOUT",
+                                   sys._getframe().f_lineno))
+
+        watchdog = Timer(max(0.0, budget.total_deadline - time.monotonic()), hard_timeout)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            result = _run_ui(runner_temp, source_root, budget)
+            if result != 0:
+                return result
+            budget.check()
+        finally:
+            watchdog.cancel()
     except _CheckFailure as error:
         driver_failure = error if isinstance(error, _DriverFailure) else None
         return _emit_failure(error.stage, error.code, error.line, driver_failure=driver_failure)

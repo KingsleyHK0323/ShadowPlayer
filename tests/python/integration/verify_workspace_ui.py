@@ -2,6 +2,7 @@
 
 OpenAI-Codex
 OpenAI-Codex_SourceCode01
+OpenAI-Codex_SourceCode02
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 
 class VerificationFailure(AssertionError):
@@ -123,7 +125,7 @@ class ControlledDialogs:
         self.directories: deque[tuple[str, str]] = deque()
         self.strings: deque[tuple[str, str | None]] = deque()
         self.open_files: deque[tuple[str, str]] = deque()
-        self.confirmations: deque[tuple[str, bool]] = deque()
+        self.confirmations: deque[tuple[str, tuple[bool, str | None]]] = deque()
         self.unsaved_answers: deque[tuple[str, bool | None]] = deque()
         self.unexpected: list[str] = []
 
@@ -146,8 +148,8 @@ class ControlledDialogs:
     def expect_open_file(self, title: str, answer: str) -> None:
         self.open_files.append((title, answer))
 
-    def expect_confirmation(self, title: str, answer: bool) -> None:
-        self.confirmations.append((title, answer))
+    def expect_confirmation(self, title: str, answer: bool, *, default: str | None = None) -> None:
+        self.confirmations.append((title, (answer, default)))
 
     def expect_unsaved_answer(self, title: str, answer: bool | None) -> None:
         self.unsaved_answers.append((title, answer))
@@ -165,8 +167,12 @@ class ControlledDialogs:
             self.open_files, _kwargs.get("title"), "unexpected_open_file_dialog",
         )
 
-    def askyesno(self, title, *_args, **_kwargs):
-        return self._take(self.confirmations, title, "unexpected_confirmation_dialog")
+    def askyesno(self, title, *_args, **kwargs):
+        answer, default = self._take(self.confirmations, title, "unexpected_confirmation_dialog")
+        if default is not None and kwargs.get("default") != default:
+            self.unexpected.append("unexpected_confirmation_default")
+            raise VerificationFailure("unexpected_confirmation_default")
+        return answer
 
     def askyesnocancel(self, title, *_args, **_kwargs):
         return self._take(self.unsaved_answers, title, "unexpected_unsaved_dialog")
@@ -327,6 +333,46 @@ def fill_row_form(dialog, entries, payload_widget, label: str, kind: str, payloa
         entry.insert(0, value)
     payload_widget.delete("1.0", "end")
     payload_widget.insert("1.0", payload)
+
+
+def row_form_values(dialog, entries, payload) -> tuple[str, ...]:
+    require(dialog.winfo_exists() and dialog.winfo_viewable(), "sqlite_draft_form_not_visible")
+    return tuple(entry.get() for entry in entries) + (payload.get("1.0", "end-1c"),)
+
+
+def request_row_form_close(root, dialog, payload, method: str) -> None:
+    if method == "escape":
+        payload.focus_force()
+        wait_until(root, lambda: payload.focus_get() is payload, "sqlite_draft_escape_focus_missing")
+        payload.event_generate("<Escape>", when="tail")
+    elif method == "window-manager":
+        command = dialog.protocol("WM_DELETE_WINDOW")
+        require(bool(command), "sqlite_draft_close_protocol_missing")
+        dialog.tk.call(command)
+    elif method == "cancel":
+        click(find_button(dialog, "Cancel"), root, "sqlite_draft_cancel_button_unreachable")
+        return
+    pump(root)
+
+
+def verify_row_draft_close(
+    root, dialogs, dialog, entries, payload, *, discard_via: str, unchanged,
+) -> None:
+    original_draft = row_form_values(dialog, entries, payload)
+    for method in ("escape", "window-manager", "cancel"):
+        dialogs.expect_confirmation("Discard unsaved row changes?", False, default="no")
+        request_row_form_close(root, dialog, payload, method)
+        require(not dialogs.confirmations, "sqlite_draft_keep_confirmation_not_shown")
+        require(
+            row_form_values(dialog, entries, payload) == original_draft and unchanged(),
+            "sqlite_draft_keep_changed_form_disk_or_steps",
+        )
+    dialogs.expect_confirmation("Discard unsaved row changes?", True, default="no")
+    request_row_form_close(root, dialog, payload, discard_via)
+    require(
+        not dialogs.confirmations and not dialog.winfo_exists() and unchanged(),
+        "sqlite_draft_discard_changed_disk_or_steps",
+    )
 
 
 def rows_in_steps_view(view) -> tuple[tuple, ...]:
@@ -538,6 +584,40 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             lambda: len(history.for_game(game_a, scope="draft")) >= 3,
             "json_draft_step_not_recorded",
         )
+        profile_bytes_before_validation = file_json.read_bytes()
+        require(state_json["dirty"], "json_validation_fixture_is_not_dirty")
+        click(panel._more_actions_button, root, "json_validation_actions_unreachable")
+        validate = panel.action_buttons["Validate"]
+        click(validate, root, "json_validate_button_unreachable")
+        require(
+            state_json["dirty"] and state_json["validation"].get() == "Valid JSON."
+            and panel.status_var.get() == "Valid JSON.",
+            "dirty_json_validation_not_shown",
+        )
+        validation_stale = "Text changed. Validate again to check syntax."
+        malformed_profile = '{"profile":'
+        profile_editor = state_json["editor"]
+        profile_editor.delete("1.0", "end")
+        profile_editor.insert("1.0", malformed_profile)
+        wait_until(
+            root,
+            lambda: state_json["dirty"] and state_json["validation"].get() == validation_stale
+            and panel.status_var.get() == validation_stale,
+            "dirty_json_kept_stale_validation",
+        )
+        require(
+            profile_editor.get("1.0", "end-1c") == malformed_profile
+            and file_json.read_bytes() == profile_bytes_before_validation,
+            "json_validation_changed_draft_or_disk",
+        )
+        click(validate, root, "json_revalidate_button_unreachable")
+        require(
+            state_json["validation"].get().startswith("Invalid text"),
+            "changed_json_validation_did_not_recheck_draft",
+        )
+        profile_editor.delete("1.0", "end")
+        profile_editor.insert("1.0", profile_text)
+        click(panel._more_actions_button, root, "json_validation_actions_unreachable")
         click(panel.action_buttons["Save"], root, "save_button_unreachable")
         require(file_json.read_bytes() == profile_text.encode("utf-8"), "json_save_not_written")
         require(
@@ -568,7 +648,64 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             "dirty_editor_switch_did_not_use_expected_cancel_answer",
         )
 
-        select_root(panel, root_a, root)
+        workspace = learning_workspace_ui.workspace
+        real_iterdir = Path.iterdir
+
+        def fail_synthetic_root_listing(directory):
+            if directory == root_a:
+                raise OSError("synthetic_root_scan_detail")
+            return real_iterdir(directory)
+
+        original_scope = panel.scope_var.get()
+        scope_refresh = find_button(panel.shell, "Refresh")
+        panel.scope_var.set("All open roots")
+        try:
+            with patch.object(Path, "iterdir", fail_synthetic_root_listing):
+                try:
+                    workspace.scan_workspace(root_a)
+                except workspace.WorkspaceError as error:
+                    require(
+                        str(error) == "This workspace folder could not be read. Refresh to try again.",
+                        "root_scan_error_exposed_unexpected_detail",
+                    )
+                else:
+                    require(False, "root_listing_failure_was_treated_as_a_partial_scan")
+                click(scope_refresh, root, "workspace_scan_error_refresh_unreachable")
+                scanned_files = {
+                    (game_root, file_path)
+                    for game_root, file_path, is_directory in panel.path_by_iid.values()
+                    if not is_directory
+                }
+                root_a_row = panel.root_iid_by_path.get(panel._key(root_a))
+                root_b_row = panel.root_iid_by_path.get(panel._key(root_b))
+                require(
+                    root_a_row is not None and root_b_row is not None
+                    and (root_a, file_a) not in scanned_files
+                    and (root_b, file_b) in scanned_files,
+                    "root_scan_error_hid_healthy_workspace_or_exposed_failed_entries",
+                )
+                require(
+                    panel.tree.item(root_a_row, "values")[1] == "Unreadable root"
+                    and panel.tree.item(root_b_row, "values")[1] == "Selected root",
+                    "root_scan_error_not_distinguished_in_tree",
+                )
+                select_root(panel, root_a, root)
+                require(
+                    panel.details_var.get() == "This workspace folder could not be read. Refresh to try again.",
+                    "root_scan_error_not_safely_reported",
+                )
+        finally:
+            panel.scope_var.set(original_scope)
+
+        click(scope_refresh, root, "workspace_scan_recovery_refresh_unreachable")
+        root_a_row = panel.root_iid_by_path[panel._key(root_a)]
+        require(
+            panel.active_root == root_a
+            and panel.tree.item(root_a_row, "values")[1] == "Selected root"
+            and panel.details_var.get() != "This workspace folder could not be read. Refresh to try again."
+            and (root_a, file_a, False) in panel.path_by_iid.values(),
+            "workspace_root_scan_did_not_recover",
+        )
         dialogs.expect_string("Create SQLite database", "training.sqlite3")
         click(
             panel.action_buttons["Create SQLite database…"], root,
@@ -582,6 +719,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         require(type(database_panel.document.rows) is tuple, "sqlite_document_contract_invalid")
 
         initial_history_count = len(history.for_game(game_a))
+        initial_database_bytes = database_path.read_bytes()
         dialog, entries, payload = open_row_form(root, database_panel, "Add row…")
         fill_row_form(dialog, entries, payload, "cancelled", "synthetic", '{"value":0}')
         dialogs.expect_confirmation("Confirm database change", False)
@@ -594,10 +732,18 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             and len(history.for_game(game_a)) == initial_history_count,
             "cancelled_sqlite_insert_changed_data_or_steps",
         )
-        click(find_button(dialog, "Cancel"), root)
+        verify_row_draft_close(
+            root, dialogs, dialog, entries, payload,
+            discard_via="escape",
+            unchanged=lambda: database_path.read_bytes() == initial_database_bytes
+            and not database_panel.document.rows
+            and len(history.for_game(game_a)) == initial_history_count,
+        )
 
         dialog, entries, payload = open_row_form(root, database_panel, "Add row…")
         fill_row_form(dialog, entries, payload, "invalid", "synthetic", "{invalid")
+        form_status = dialog.nametowidget("row_form_status")
+        require(not form_status.cget("text"), "sqlite_form_started_with_a_stale_error")
         database_bytes_before_invalid = database_path.read_bytes()
         click(
             find_button(dialog, "Confirm and save"), root,
@@ -609,8 +755,25 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             and len(history.for_game(game_a)) == initial_history_count,
             "invalid_sqlite_form_changed_data_or_steps",
         )
-        require("failed" in database_panel.status_var.get().casefold(), "invalid_sqlite_form_not_reported")
+        require(
+            row_form_values(dialog, entries, payload) == ("invalid", "synthetic", "{invalid"),
+            "invalid_sqlite_form_lost_entered_values",
+        )
+        form_error = "Enter valid JSON data within the database size limit. Your draft is still open."
+        require(
+            form_status.winfo_viewable() and form_status.cget("text") == form_error
+            and database_panel.status_var.get() == form_error,
+            "invalid_sqlite_form_error_not_visible",
+        )
+        dialogs.expect_confirmation("Discard unsaved row changes?", True, default="no")
         click(find_button(dialog, "Cancel"), root)
+        require(
+            not dialogs.confirmations and not dialog.winfo_exists()
+            and database_path.read_bytes() == database_bytes_before_invalid
+            and not database_panel.document.rows
+            and len(history.for_game(game_a)) == initial_history_count,
+            "invalid_sqlite_form_discard_changed_disk_or_steps",
+        )
 
         dialog, entries, payload = open_row_form(root, database_panel, "Add row…")
         fill_row_form(dialog, entries, payload, "synthetic row", "sample", '{"value":1}')
@@ -648,6 +811,23 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         row = database_panel.document.rows[0]
         database_panel.tree.selection_set(str(row.id))
         dialog, entries, payload = open_row_form(root, database_panel, "Edit row…")
+        fill_row_form(dialog, entries, payload, row.label, row.kind, '{"value":2}')
+        rows_before_draft_update = database_panel.document.rows
+        bytes_before_draft_update = database_path.read_bytes()
+        steps_before_draft_update = len(history.for_game(game_a))
+        verify_row_draft_close(
+            root, dialogs, dialog, entries, payload,
+            discard_via="window-manager",
+            unchanged=lambda: database_path.read_bytes() == bytes_before_draft_update
+            and database_panel.document.rows == rows_before_draft_update
+            and len(history.for_game(game_a)) == steps_before_draft_update,
+        )
+        database_panel.tree.selection_set(str(row.id))
+        dialog, entries, payload = open_row_form(root, database_panel, "Edit row…")
+        require(
+            row_form_values(dialog, entries, payload) == (row.label, row.kind, row.payload),
+            "sqlite_discarded_update_reappeared",
+        )
         fill_row_form(dialog, entries, payload, row.label, row.kind, '{"value":2}')
         dialogs.expect_confirmation("Confirm database change", True)
         click(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 import difflib
 import hashlib
 import json
@@ -399,6 +400,11 @@ def _encode_document(text: str, newline: str, bom: bool) -> bytes:
     return data
 
 
+def ensure_formatted_document_fits(document: WorkspaceDocument, text: str) -> None:
+    """Check the save limit with the document's original newline and BOM."""
+    _encode_document(text, document.newline, document.utf8_bom)
+
+
 def normalize_newlines(text: str) -> str:
     """Compare editor text without treating platform newline normalization as an edit."""
     return text.replace("\r\n", "\n").replace("\r", "\n")
@@ -489,53 +495,151 @@ def save_document(
     )
 
 
-def validate_document_text(text: str, suffix: str) -> tuple[ValidationIssue, ...]:
-    """Return JSON or per-line JSONL errors without hiding malformed rows."""
-    suffix = suffix.casefold()
+# OpenAI-Codex_SourceCode05
+class _DocumentJSONError(ValueError):
+    """A fixed diagnostic for a JSON value rejected by the workspace parser."""
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DocumentJSONError("JSON object contains a duplicate key")
+        result[key] = value
+    return result
+
+
+def _reject_nonfinite_json(_token):
+    raise _DocumentJSONError("Non-finite JSON numbers are not supported")
+
+
+def _load_document_json(text: str, *, for_format: bool = False):
+    def parse_float(token):
+        value = float(token)
+        if not isfinite(value):
+            _reject_nonfinite_json(token)
+        if for_format:
+            try:
+                # The JSON encoder writes the float's repr, which must preserve the original value.
+                exact = Decimal(token) == Decimal(repr(value))
+            except InvalidOperation:
+                exact = False
+            if not exact:
+                raise _DocumentJSONError("A JSON number would lose precision during formatting")
+        return value
+
+    try:
+        return json.loads(
+            text, object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_nonfinite_json, parse_float=parse_float,
+        )
+    except (json.JSONDecodeError, _DocumentJSONError):
+        raise
+    except RecursionError:
+        raise _DocumentJSONError("JSON nesting exceeds the supported depth") from None
+    except ValueError:
+        raise _DocumentJSONError("A JSON number exceeds the supported limits") from None
+
+
+def _jsonl_rows(text: str):
+    for row in normalize_newlines(text).split("\n"):
+        yield row, not row.strip(" \t")
+
+
+def _validate_json_value(text: str, record_line: int | None = None):
+    try:
+        return _load_document_json(text), None
+    except json.JSONDecodeError as error:
+        line = error.lineno if record_line is None else record_line
+        return None, ValidationIssue(line, error.colno, "Invalid JSON syntax")
+    except _DocumentJSONError as error:
+        # Decoder hooks have no token offset. Report the start of the document or record.
+        return None, ValidationIssue(1 if record_line is None else record_line, 1, str(error))
+
+
+def _inspect_document(text: str, suffix: str) -> tuple[tuple[ValidationIssue, ...], int]:
     if suffix == ".json":
-        try:
-            json.loads(text)
-        except json.JSONDecodeError as error:
-            return (ValidationIssue(error.lineno, error.colno, error.msg),)
-        return ()
+        value, issue = _validate_json_value(normalize_newlines(text))
+        if issue is not None:
+            return (issue,), 0
+        return (), len(value) if isinstance(value, list) else 1
     if suffix != ".jsonl":
         raise WorkspaceError("Choose a JSON or JSONL document")
     issues = []
-    for line_number, line in enumerate(text.splitlines(), 1):
-        if not line.strip():
+    record_count = 0
+    for line_number, (row, blank) in enumerate(_jsonl_rows(text), 1):
+        if blank:
             continue
+        record_count += 1
+        _, issue = _validate_json_value(row, line_number)
+        if issue is not None:
+            issues.append(issue)
+    return tuple(issues), record_count
+
+
+def validate_document_text(text: str, suffix: str) -> tuple[ValidationIssue, ...]:
+    """Return JSON or per-line JSONL errors without hiding malformed rows."""
+    issues, _ = _inspect_document(text, suffix.casefold())
+    return issues
+
+
+# OpenAI-Codex_SourceCode05
+def _append_formatted_bytes(output: bytearray, chunk: str, *, errors: str = "strict") -> None:
+    remaining = MAX_DATA_BYTES - len(output)
+    if len(chunk) <= remaining:
         try:
-            json.loads(line)
-        except json.JSONDecodeError as error:
-            issues.append(ValidationIssue(line_number, error.colno, error.msg))
-    return tuple(issues)
+            payload = chunk.encode("utf-8", errors=errors)
+        except UnicodeEncodeError:
+            raise WorkspaceError("Formatted text is not valid UTF-8") from None
+        if len(payload) <= remaining:
+            output.extend(payload)
+            return
+    raise WorkspaceError("Formatted text exceeds the workspace file size limit")
+
+
+def _append_json_value(output: bytearray, text: str, *, indent=None, separators=None) -> None:
+    value = _load_document_json(text, for_format=True)
+    encoder = json.JSONEncoder(
+        ensure_ascii=False, allow_nan=False, indent=indent, separators=separators,
+    )
+    try:
+        for chunk in encoder.iterencode(value):
+            # Preserve isolated surrogate escapes without sending invalid Unicode to Tk.
+            _append_formatted_bytes(output, chunk, errors="backslashreplace")
+    except WorkspaceError:
+        raise
+    except (ValueError, RecursionError):
+        raise _DocumentJSONError("The JSON value exceeds the formatting limits") from None
 
 
 def format_document_text(text: str, suffix: str) -> str:
-    """Format JSON or valid JSONL rows while preserving invalid JSONL lines."""
+    """Format JSON or JSONL within the workspace's UTF-8 byte limit."""
     suffix = suffix.casefold()
     trailing_newline = text.endswith(("\n", "\r"))
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    output = bytearray()
     if suffix == ".json":
-        formatted = json.dumps(json.loads(normalized), ensure_ascii=False, indent=2)
+        try:
+            _append_json_value(output, normalize_newlines(text), indent=2)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"Invalid JSON syntax at line {error.lineno}, column {error.colno}") from None
     elif suffix == ".jsonl":
-        rows = []
-        for line in normalized.split("\n"):
-            if not line.strip():
-                rows.append(line)
+        for index, (row, blank) in enumerate(_jsonl_rows(text)):
+            if index:
+                _append_formatted_bytes(output, "\n")
+            if blank:
+                _append_formatted_bytes(output, row)
                 continue
+            row_start = len(output)
             try:
-                value = json.loads(line)
-            except json.JSONDecodeError:
-                rows.append(line)
-            else:
-                rows.append(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
-        formatted = "\n".join(rows)
+                _append_json_value(output, row, separators=(",", ":"))
+            except (json.JSONDecodeError, _DocumentJSONError):
+                del output[row_start:]
+                _append_formatted_bytes(output, row)
     else:
         raise WorkspaceError("Choose a JSON or JSONL document")
-    if trailing_newline and not formatted.endswith("\n"):
-        formatted += "\n"
-    return formatted
+    if trailing_newline and not output.endswith(b"\n"):
+        _append_formatted_bytes(output, "\n")
+    return output.decode("utf-8")
 
 
 def create_file(
@@ -1518,6 +1622,9 @@ def scan_workspace(
             folder = resolve_in_root(canonical_root, folder)
             children = sorted(folder.iterdir(), key=lambda item: item.name.casefold())
         except (OSError, WorkspaceError):
+            # OpenAI-Codex_SourceCode04: An unreadable root is not an empty listing.
+            if folder == canonical_root:
+                raise WorkspaceError("This workspace folder could not be read. Refresh to try again.") from None
             skipped_links += 1
             continue
         for child in children:
@@ -1703,16 +1810,12 @@ def check_file_integrity(
         except UnicodeDecodeError:
             result["issues"] = ("File is not valid UTF-8",)
             return result
-        issues = validate_document_text(text, suffix)
+        issues, record_count = _inspect_document(text, suffix)
         result["issues"] = tuple(
             f"line {issue.line}, column {issue.column}: {issue.message}" for issue in issues
         )
         result["valid"] = not issues
-        if suffix == ".jsonl":
-            result["record_count"] = sum(1 for line in text.splitlines() if line.strip())
-        elif not issues:
-            value = json.loads(text)
-            result["record_count"] = len(value) if isinstance(value, list) else 1
+        result["record_count"] = record_count
         return result
 
     try:

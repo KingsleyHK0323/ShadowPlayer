@@ -1,0 +1,157 @@
+"""Headless checks for ttk theme states. OpenAI-Codex_SourceCode05."""
+
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+
+from shadowplayer_worker.app import desktop_theme
+
+
+def _luminance(hex_color):
+    linear = []
+    for offset in (1, 3, 5):
+        channel = int(hex_color[offset:offset + 2], 16) / 255
+        linear.append(
+            channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+        )
+    red, green, blue = linear
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def _contrast(first, second):
+    darker, lighter = sorted((_luminance(first), _luminance(second)))
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+class _StyleRecorder:
+    """Record style calls and resolve the first applicable ttk state map entry."""
+
+    def __init__(self):
+        self.defaults = {}
+        self.maps = {}
+        self.theme = None
+
+    def theme_names(self):
+        return ("clam",)
+
+    def theme_use(self, name):
+        self.theme = name
+
+    def configure(self, name, **options):
+        self.defaults.setdefault(name, {}).update(options)
+
+    def map(self, name, **options):
+        self.maps.setdefault(name, {}).update(options)
+
+    def lookup(self, name, option, states=()):
+        lineage = [name]
+        while "." in name and name != ".":
+            name = name.split(".", 1)[1]
+            lineage.append(name)
+        if lineage[-1] != ".":
+            lineage.append(".")
+
+        for style in lineage:
+            if option not in self.maps.get(style, {}):
+                continue
+            for *required, value in self.maps[style][option]:
+                if all(
+                    state[1:] not in states if state.startswith("!") else state in states
+                    for state in required
+                ):
+                    return value
+            break
+        for style in lineage:
+            if option in self.defaults.get(style, {}):
+                return self.defaults[style][option]
+        raise KeyError(option)
+
+
+class DesktopThemeStateTests(unittest.TestCase):
+    def setUp(self):
+        self.style = _StyleRecorder()
+        self.colors = desktop_theme.COLORS
+        root = Mock()
+        root.winfo_fpixels.return_value = 96.0
+        with (
+            patch.object(desktop_theme.ttk, "Style", return_value=self.style),
+            patch.object(desktop_theme.tkfont, "families", return_value=("DejaVu Sans",)),
+        ):
+            desktop_theme.apply_desktop_theme(root)
+        self.assertEqual(self.style.theme, "clam")
+
+    def assert_border(self, name, states, color):
+        for option in ("bordercolor", "lightcolor", "darkcolor"):
+            self.assertEqual(self.style.lookup(name, option, states), color, option)
+
+    def test_selected_navigation_hover_press_focus_and_disabled_precedence(self):
+        name = "SelectedNav.TButton"
+        cases = (
+            ((), "#315778"),
+            (("active",), "#3C6689"),
+            (("active", "pressed", "focus"), "#254663"),
+            (("active", "pressed", "focus", "disabled"), self.colors["panel"]),
+        )
+        for states, expected in cases:
+            with self.subTest(states=states):
+                background = self.style.lookup(name, "background", states)
+                self.assertEqual(background, expected)
+                self.assertGreaterEqual(
+                    _contrast(self.style.lookup(name, "foreground", states), background), 4.5,
+                )
+        self.assert_border(name, ("active",), self.colors["accent"])
+        self.assert_border(name, ("active", "focus"), self.colors["text"])
+        disabled_focus = ("disabled", "active", "pressed", "focus")
+        self.assert_border(name, disabled_focus, self.colors["border"])
+        self.assertEqual(self.style.lookup(name, "focuscolor", disabled_focus), self.colors["border"])
+
+    def test_field_edges_follow_readonly_focus_and_disabled_precedence(self):
+        for name in ("TEntry", "Readonly.TEntry", "TCombobox"):
+            default_edge = "#6A7E87" if name == "Readonly.TEntry" else "#657982"
+            cases = (
+                ((), default_edge),
+                (("readonly",), "#6A7E87"),
+                (("focus",), self.colors["focus"]),
+                (("readonly", "focus"), self.colors["focus"]),
+                (("disabled", "readonly", "focus"), self.colors["border"]),
+            )
+            for states, edge in cases:
+                with self.subTest(style=name, states=states):
+                    self.assert_border(name, states, edge)
+                    fill = self.style.lookup(name, "fieldbackground", states)
+                    ink = self.style.lookup(name, "foreground", states)
+                    self.assertGreaterEqual(_contrast(ink, fill), 4.5)
+                    if "disabled" in states:
+                        self.assertEqual(fill, self.colors["panel"])
+                    else:
+                        for adjacent in (fill, self.colors["panel"], self.colors["raised"]):
+                            self.assertGreaterEqual(_contrast(edge, adjacent), 3.0)
+
+    def test_sensitive_button_retains_dark_ink_and_focus_line_during_press(self):
+        name = "Sensitive.TButton"
+        pressed = ("active", "pressed", "focus")
+        disabled = (*pressed, "disabled")
+        for states, expected_fill in (
+            ((), self.colors["danger"]),
+            (("active",), self.colors["danger_active"]),
+            (pressed, "#F39890"),
+            (disabled, self.colors["panel"]),
+        ):
+            with self.subTest(states=states):
+                fill = self.style.lookup(name, "background", states)
+                ink = self.style.lookup(name, "foreground", states)
+                self.assertEqual(fill, expected_fill)
+                self.assertEqual(
+                    ink, self.colors["disabled" if "disabled" in states else "danger_ink"],
+                )
+                self.assertGreaterEqual(_contrast(ink, fill), 4.5)
+        self.assertEqual(self.style.lookup(name, "focuscolor", pressed), self.colors["danger_ink"])
+        self.assert_border(name, pressed, self.colors["text"])
+        self.assert_border(name, disabled, self.colors["border"])
+
+
+if __name__ == "__main__":
+    unittest.main()

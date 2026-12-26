@@ -642,6 +642,33 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
     ),
 
     # Retained-frame crop, mask and scope handling
+    # OpenAI-Codex_SourceCode03
+    "Mask next drag": ("Mask next drag", "遮罩下次拖曳區域", "遮罩下次拖曳區域", "遮罩下次拖动区域"),
+    "Cancel mask selection": ("Cancel mask selection", "取消選取遮罩", "取消選取遮罩", "取消选择遮罩"),
+    "Finish or cancel mask selection in Game Monitor before using AI review.": (
+        "Finish or cancel mask selection in Game Monitor before using AI review.",
+        "使用 AI 檢視前，請在遊戲監察完成或取消遮罩選取。",
+        "使用 AI 檢視前，請在遊戲監控完成或取消遮罩選取。",
+        "使用 AI 检查前，请在游戏监控完成或取消遮罩选择。",
+    ),
+    "The selected image is not ready for AI review.": (
+        "The selected image is not ready for AI review.",
+        "所選影像尚未可供 AI 檢視。",
+        "所選影像尚未準備好供 AI 檢視。",
+        "所选图像尚未准备好供 AI 检查。",
+    ),
+    "The frame changed. Pause the preview and drag again, or cancel mask selection.": (
+        "The frame changed. Pause the preview and drag again, or cancel mask selection.",
+        "影格已變更。請暫停預覽後再次拖曳，或取消選取遮罩。",
+        "影格已變更。請暫停預覽後再次拖曳，或取消選取遮罩。",
+        "画面帧已改变。请暂停预览后重新拖动，或取消选择遮罩。",
+    ),
+    "Mask selection cancelled. Applied masks were kept. Review the image before giving new vision consent.": (
+        "Mask selection cancelled. Applied masks were kept. Review the image before giving new vision consent.",
+        "已取消選取遮罩，並保留已套用的遮罩。重新授權 AI 視覺檢視前，請先檢視影像。",
+        "已取消選取遮罩，並保留已套用的遮罩。重新同意 AI 視覺檢視前，請先檢視影像。",
+        "已取消选择遮罩，并保留已应用的遮罩。重新同意 AI 视觉检查前，请先查看图像。",
+    ),
     "The selected scope was cleared safely after a display cleanup error.": (
         "The selected scope was cleared safely after a display cleanup error.",
         "顯示清理發生錯誤後，已安全清除所選範圍。",

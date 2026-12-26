@@ -5,10 +5,18 @@ from __future__ import annotations
 from datetime import datetime
 import os
 from pathlib import Path, PurePosixPath
+import stat
 from collections import deque
 
 # OpenAI-Codex_SourceCode04
+# OpenAI-Codex_SourceCode02
 _WORKSPACE_LABELS = {
+    "Drafts changed during confirmation. Review them and try again.": (
+        "Drafts changed during confirmation. Review them and try again.",
+        "草稿在確認期間已變更。請覆核草稿後再試。",
+        "草稿在確認期間已變更。請檢查草稿後再試。",
+        "草稿在确认期间已更改。请检查草稿后重试。",
+    ),
     "Show file tree": ("Show file tree", "顯示檔案樹", "顯示檔案樹", "显示文件树"),
     "Show editor": ("Show editor", "顯示編輯器", "顯示編輯器", "显示编辑器"),
     "Show more actions": ("Show more actions", "顯示更多操作", "顯示更多操作", "显示更多操作"),
@@ -21,6 +29,102 @@ _WORKSPACE_LABELS = {
         "這是最後確認。取消可保留所選資料。",
         "這是最後一次確認。取消即可保留所選資料。",
         "这是最后一次确认。取消可保留所选数据。",
+    ),
+    "Discard unsaved row changes?": (
+        "Discard unsaved row changes?",
+        "捨棄尚未儲存的資料列變更？",
+        "捨棄尚未儲存的資料列變更？",
+        "放弃尚未保存的数据行更改？",
+    ),
+    "Choose No to keep editing this SQLite row.": (
+        "Choose No to keep editing this SQLite row.",
+        "選擇「否」以繼續編輯這筆 SQLite 資料列。",
+        "選擇「否」以繼續編輯這筆 SQLite 資料列。",
+        "选择“否”以继续编辑此 SQLite 数据行。",
+    ),
+    "Discard confirmation failed. Your draft is still open.": (
+        "Discard confirmation failed. Your draft is still open.",
+        "無法確認捨棄。草稿仍保持開啟。",
+        "無法確認捨棄。草稿仍保持開啟。",
+        "无法确认放弃。草稿仍处于打开状态。",
+    ),
+    "The database could not be checked. Review the current page and try again.": (
+        "The database could not be checked. Review the current page and try again.",
+        "無法檢查資料庫。請覆核目前頁面後再試。",
+        "無法檢查資料庫。請檢查目前頁面後再試。",
+        "无法检查数据库。请检查当前页面后重试。",
+    ),
+    "This database view changed during confirmation. Review the current page and try again.": (
+        "This database view changed during confirmation. Review the current page and try again.",
+        "確認期間資料庫檢視已變更。請覆核目前頁面後再試。",
+        "確認期間資料庫檢視已變更。請檢查目前頁面後再試。",
+        "确认期间数据库视图已更改。请检查当前页面后重试。",
+    ),
+    "Enter a label with 1 to {0} printable characters.": (
+        "Enter a label with 1 to {0} printable characters.",
+        "請輸入 1 至 {0} 個可列印字元的標籤。",
+        "請輸入含 1 至 {0} 個可列印字元的標籤。",
+        "请输入包含 1 至 {0} 个可打印字符的标签。",
+    ),
+    "Enter a type or category with 1 to {0} printable characters.": (
+        "Enter a type or category with 1 to {0} printable characters.",
+        "請輸入 1 至 {0} 個可列印字元的類型或分類。",
+        "請輸入含 1 至 {0} 個可列印字元的類型或類別。",
+        "请输入包含 1 至 {0} 个可打印字符的类型或类别。",
+    ),
+    "Enter valid JSON data within the database size limit. Your draft is still open.": (
+        "Enter valid JSON data within the database size limit. Your draft is still open.",
+        "請輸入有效且不超過資料庫大小上限的 JSON 資料。草稿仍保持開啟。",
+        "請輸入有效且未超過資料庫大小上限的 JSON 資料。草稿仍保持開啟。",
+        "请输入有效且不超过数据库大小上限的 JSON 数据。草稿仍处于打开状态。",
+    ),
+    "Row change confirmation failed. Your draft is still open.": (
+        "Row change confirmation failed. Your draft is still open.",
+        "無法確認資料列變更。草稿仍保持開啟。",
+        "無法確認資料列變更。草稿仍保持開啟。",
+        "无法确认数据行更改。草稿仍处于打开状态。",
+    ),
+    "Row change cancelled. Your draft is still open.": (
+        "Row change cancelled. Your draft is still open.",
+        "已取消資料列變更。草稿仍保持開啟。",
+        "已取消資料列變更。草稿仍保持開啟。",
+        "已取消数据行更改。草稿仍处于打开状态。",
+    ),
+    "The draft changed during confirmation. Review it and try again.": (
+        "The draft changed during confirmation. Review it and try again.",
+        "草稿在確認期間已變更。請覆核後再試。",
+        "草稿在確認期間已變更。請檢查後再試。",
+        "草稿在确认期间已更改。请检查后重试。",
+    ),
+    "The database row could not be saved. Your draft is still open.": (
+        "The database row could not be saved. Your draft is still open.",
+        "未能儲存資料庫資料列。草稿仍保持開啟。",
+        "無法儲存資料庫資料列。草稿仍保持開啟。",
+        "无法保存数据库数据行。草稿仍处于打开状态。",
+    ),
+    "No database values changed; no backup or Step was created.": (
+        "No database values changed; no backup or Step was created.",
+        "資料庫值沒有變更；沒有建立備份或步驟。",
+        "資料庫值沒有變更；沒有建立備份或步驟。",
+        "数据库值未更改；未创建备份或步骤。",
+    ),
+    "Text changed. Validate again to check syntax.": (
+        "Text changed. Validate again to check syntax.",
+        "文字已變更。請再次驗證語法。",
+        "文字已變更。請再次驗證語法。",
+        "文本已更改。请再次验证语法。",
+    ),
+    "Unreadable root": (
+        "Unreadable root",
+        "無法讀取的根目錄",
+        "無法讀取的根目錄",
+        "无法读取的根目录",
+    ),
+    "This workspace folder could not be read. Refresh to try again.": (
+        "This workspace folder could not be read. Refresh to try again.",
+        "無法讀取此工作區資料夾。請重新整理再試。",
+        "無法讀取此工作區資料夾。請重新整理後再試。",
+        "无法读取此工作区文件夹。请刷新后重试。",
     ),
 }
 
@@ -241,6 +345,108 @@ from shadowplayer_worker.workspace import learning_workspace as workspace
 from shadowplayer_worker.workspace.learning_workspace_drop import NativeFileDropTarget
 
 
+class _DraftConfirmation:
+    """Keep one in-memory approval scope across nested modal event loops."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.shell = owner.shell
+        self.notebook = owner.editor_tabs
+        self.tab = self.notebook.select()
+        self.root = owner.active_root
+        self.roots = tuple(owner.roots)
+        self.views = owner._selected_views()
+        self.text_drafts = {
+            key: (state, state["document"], state["editor"], state["tab"], owner._editor_text(state))
+            for key, state in owner.documents.items()
+        }
+        self.row_drafts = {
+            key: (panel, panel.document, panel.tab, *panel._row_form_snapshot())
+            for key, panel in owner.database_panels.items()
+        }
+
+    def changed(self):
+        self.owner._set_status(_workspace_label(
+            "Drafts changed during confirmation. Review them and try again."
+        ))
+        return False
+
+    def current(self):
+        owner = self.owner
+        if owner.shell is not self.shell or not self.shell.winfo_exists():
+            return False
+        if (owner.active_root != self.root or tuple(owner.roots) != self.roots
+                or owner.editor_tabs is not self.notebook or self.notebook.select() != self.tab
+                or owner._selected_views() != self.views
+                or owner.documents.keys() != self.text_drafts.keys()
+                or owner.database_panels.keys() != self.row_drafts.keys()):
+            return self.changed()
+        for key, (state, document, editor, tab, text) in self.text_drafts.items():
+            if (owner.documents[key] is not state or state["document"] is not document
+                    or state["editor"] is not editor or state["tab"] != tab
+                    or owner._editor_text(state) != text):
+                return self.changed()
+        for key, (panel, document, tab, dialog, fields) in self.row_drafts.items():
+            if (owner.database_panels[key] is not panel or panel.document is not document
+                    or panel.tab != tab):
+                return self.changed()
+            current_dialog, current_fields = panel._row_form_snapshot()
+            if current_dialog is not dialog or current_fields != fields:
+                return self.changed()
+        return True
+
+    def resolve(self, states, panels, message, *, target_current=None, defer_discard=False):
+        owner = self.owner
+        approved_states = {id(state) for state in states}
+        approved_panels = {id(panel) for panel in panels}
+
+        def current():
+            return self.current() and (target_current is None or target_current())
+
+        if not current():
+            return False
+        rows = tuple(key for key, (panel, _doc, _tab, dialog, _fields) in self.row_drafts.items()
+                     if dialog is not None and id(panel) in approved_panels)
+        for key in rows:
+            panel = self.row_drafts[key][0]
+            if not current() or not panel.confirm_row_form_close() or not current():
+                return False
+
+        dirty = tuple(key for key, (state, document, _editor, _tab, text) in self.text_drafts.items()
+                      if id(state) in approved_states
+                      and workspace.normalize_newlines(text) != workspace.normalize_newlines(document.text))
+        if dirty:
+            if not current():
+                return False
+            answer = owner._ask_unsaved(len(dirty), message)
+            if (answer is not True and answer is not False) or not current():
+                return False
+            for key in dirty:
+                state, document, editor, tab, text = self.text_drafts[key]
+                if answer is True:
+                    if not owner._save_state(state, before_commit=current):
+                        return False
+                    saved = state["document"]
+                    if (saved.path != document.path or saved.root != document.root
+                            or workspace.normalize_newlines(saved.text) != workspace.normalize_newlines(text)):
+                        return self.changed()
+                    self.text_drafts[key] = (state, saved, editor, tab, text)
+                elif not defer_discard:
+                    if not owner._replace_editor_text(state, document.text, before_commit=current):
+                        return False
+                    self.text_drafts[key] = (state, document, editor, tab, document.text)
+                if not current():
+                    return False
+
+        for key in rows:
+            if not current():
+                return False
+            panel, document, tab, _dialog, _fields = self.row_drafts[key]
+            panel._dismiss_row_form()
+            self.row_drafts[key] = (panel, document, tab, None, None)
+        return current()
+
+
 class LearningWorkspacePanel:
     """Manage explicitly selected roots and keep each open text buffer independent."""
 
@@ -272,6 +478,9 @@ class LearningWorkspacePanel:
         self.path_by_iid = {}
         self.kind_by_iid = {}
         self.root_iid_by_path = {}
+        self._unreadable_root_keys = set()
+        self._validation_status_state = None
+        self._confirming_pending_changes = False
         self.root_node_paths = {}
         self.checked_paths = set()
         self._last_editor_tab = None
@@ -289,6 +498,7 @@ class LearningWorkspacePanel:
         self.selection_mode_var = tk.BooleanVar(value=False)
         self.action_hint_var = tk.StringVar(value="Add a root or select a file or folder to enable workspace actions.")
         self._build(parent)
+        self.tree._shadowplayer_refresh_choice_labels = self._refresh_root_scan_labels
         self.file_drop_target = NativeFileDropTarget(
             self.tree, self.handle_drop, on_error=self._set_status,
         )
@@ -972,7 +1182,10 @@ class LearningWorkspacePanel:
                 "{0} selected · batch move, export, and recoverable delete require one root and non-overlapping paths."
             ).format(len(views)))
         elif selected[1] == selected_root:
-            self._set_details("Workspace root selected. Choose Analyze data for bounded read-only statistics.")
+            if self._key(selected_root) in self._unreadable_root_keys:
+                self._set_details(_workspace_label("This workspace folder could not be read. Refresh to try again."))
+            else:
+                self._set_details("Workspace root selected. Choose Analyze data for bounded read-only statistics.")
         elif selected[2]:
             self._set_details(f"Folder selected: {selected[1].name}. Folder transfers validate every nested path and refuse links, secrets, unsupported files, and overwrites.")
         elif selected[1].suffix.casefold() == ".zip":
@@ -1240,17 +1453,19 @@ class LearningWorkspacePanel:
         ))
 
     def close_root(self):
-        if self.active_root is None:
-            return
+        if self.active_root is not None:
+            self._run_draft_action(self._close_current_root)
+
+    def _close_current_root(self, confirmation):
         root = self.active_root
-        states = [state for state in self.documents.values() if state["document"].root == root]
-        if not self._resolve_unsaved(states, "Close this selected root?" ):
+        states = tuple(state for state in self.documents.values() if state["document"].root == root)
+        panels = tuple(panel for panel in self.database_panels.values() if panel.root == root)
+        if not confirmation.resolve(states, panels, "Close this selected root?"):
             return
-        for state in tuple(states):
+        for state in states:
             self._close_state_now(state)
-        for panel in tuple(self.database_panels.values()):
-            if panel.root == root:
-                panel.close()
+        for panel in panels:
+            panel.close()
         root_key = self._key(root)
         game_id = self.game_ids_by_root.get(root_key)
         if game_id is None:
@@ -1274,6 +1489,22 @@ class LearningWorkspacePanel:
         self.refresh_tree(select_root=self.active_root)
         self._set_status("The root was closed for this session; no files were removed.")
 
+    def _refresh_root_scan_labels(self, code=None):
+        for root_key, iid in self.root_iid_by_path.items():
+            kind = (_workspace_label("Unreadable root", code) if root_key in self._unreadable_root_keys
+                    else language.text("Selected root", code))
+            self.tree.item(iid, values=("", kind, "", ""))
+
+        detail_key = "This workspace folder could not be read. Refresh to try again."
+        selected = self._selected_view()
+        if selected and selected[0] == selected[1] and self._key(selected[0]) in self._unreadable_root_keys:
+            self._set_details(_workspace_label(detail_key, code))
+        elif self.details_var.get() in (detail_key, *_WORKSPACE_LABELS[detail_key]):
+            detail = ("Workspace root selected. Choose Analyze data for bounded read-only statistics."
+                      if selected and selected[0] == selected[1] else
+                      "Select Analyze data to summarize this root, or Inspect / verify to check a selected file or model ZIP.")
+            self._set_details(language.text(detail, code))
+
     def refresh_tree(self, select_root=None):
         previous = self._selected_view()
         previous_path = previous[1] if previous else None
@@ -1283,6 +1514,7 @@ class LearningWorkspacePanel:
         self.path_by_iid.clear()
         self.kind_by_iid.clear()
         self.root_iid_by_path.clear()
+        self._unreadable_root_keys.intersection_update(self._key(root) for root in self.roots)
         query = self.query_var.get()
         filter_kind = {
             "All files": "all", "JSON": "json", "JSONL": "jsonl",
@@ -1298,21 +1530,25 @@ class LearningWorkspacePanel:
         selected_iid = None
         for index, root in enumerate(self.roots):
             root_iid = f"root:{index}"
-            self.root_iid_by_path[self._key(root)] = root_iid
+            root_key = self._key(root)
+            self.root_iid_by_path[root_key] = root_iid
             self.path_by_iid[root_iid] = (root, root, True)
             self.kind_by_iid[root_iid] = "root"
             root_label = self._root_display_label(root)
             self.tree.insert("", "end", iid=root_iid, text=root_label,
                              values=("", "Selected root", "", ""), open=True)
+            if previous_path == root or (select_root == root and selected_iid is None):
+                selected_iid = root_iid
             if root not in roots_to_scan:
                 continue
             try:
                 listing = workspace.scan_workspace(
                     root, query=query, filter_kind=filter_kind, sort_by=sort_by, limit=5_000,
                 )
-            except (OSError, ValueError) as error:
-                skipped += 1
+            except (OSError, ValueError):
+                self._unreadable_root_keys.add(root_key)
                 continue
+            self._unreadable_root_keys.discard(root_key)
             skipped += listing.skipped_links
             skipped_sensitive += listing.skipped_sensitive
             if listing.truncated:
@@ -1349,8 +1585,6 @@ class LearningWorkspacePanel:
                     if previous_path and entry.path == previous_path:
                         selected_iid = iid
 
-            if select_root == root and selected_iid is None:
-                selected_iid = root_iid
         if selected_iid and selected_iid in self.tree.get_children(""):
             self.tree.selection_set(selected_iid)
         elif selected_iid and self.tree.exists(selected_iid):
@@ -1358,6 +1592,7 @@ class LearningWorkspacePanel:
             self.tree.see(selected_iid)
         elif self.active_root in self.roots:
             self.tree.selection_set(self.root_iid_by_path[self._key(self.active_root)])
+        self._refresh_root_scan_labels()
         if truncated_roots or skipped or skipped_sensitive:
             details = []
             if skipped:
@@ -1457,6 +1692,8 @@ class LearningWorkspacePanel:
             numbers.yview_moveto(editor.yview()[0])
 
         def changed(_event=None):
+            if not editor.edit_modified():
+                return
             editor.edit_modified(False)
             self._sync_dirty(state)
             update_numbers()
@@ -1522,13 +1759,19 @@ class LearningWorkspacePanel:
 
     def _sync_dirty(self, state):
         was_dirty = state["dirty"]
-        state["dirty"] = (
-            workspace.normalize_newlines(self._editor_text(state))
-            != workspace.normalize_newlines(state["document"].text)
-        )
-        if state["dirty"] and not was_dirty:
+        text = workspace.normalize_newlines(self._editor_text(state))
+        state["dirty"] = text != workspace.normalize_newlines(state["document"].text)
+        validated = state.get("validated_text")
+        stale = validated is not None and text != validated
+        if stale:
+            del state["validated_text"]
+            notice = _workspace_label("Text changed. Validate again to check syntax.")
+            state["validation"].set(notice)
+            if getattr(self, "_validation_status_state", None) is state:
+                self._set_status(notice)
+        elif state["dirty"] and not was_dirty:
             state["validation"].set("Unsaved learning data")
-        elif was_dirty and not state["dirty"]:
+        if was_dirty and not state["dirty"]:
             state["validation"].set("No changes to save. The file bytes and existing recovery history were preserved.")
         doc = state["document"]
         relative_name = doc.path.relative_to(doc.root).as_posix()
@@ -1536,18 +1779,23 @@ class LearningWorkspacePanel:
         self.editor_tabs.tab(state["tab"], text=title)
         self._update_controls()
 
-    def _replace_editor_text(self, state, value):
+    def _replace_editor_text(self, state, value, *, before_commit=None):
         self._record_draft_step(state)
+        if before_commit is not None and not before_commit():
+            return False
         editor = state["editor"]
         editor.delete("1.0", "end")
         editor.insert("1.0", value)
         editor.edit_modified(False)
         state["draft_step_before"] = value
         self._sync_dirty(state)
+        return True
 
-    def _save_state(self, state):
+    def _save_state(self, state, *, before_commit=None):
         previous = state["document"]
         self._record_draft_step(state)
+        if before_commit is not None and not before_commit():
+            return False
         try:
             saved = workspace.save_document(
                 previous.root, previous, self._editor_text(state),
@@ -1556,6 +1804,7 @@ class LearningWorkspacePanel:
             self._set_status(f"Save failed; your editor text is still open. {error}")
             return False
         state["document"] = saved
+        state.pop("validated_text", None)
         self._sync_dirty(state)
         if saved.snapshot == previous.snapshot:
             state["validation"].set(
@@ -1618,25 +1867,12 @@ class LearningWorkspacePanel:
         state["draft_step_before"] = after_text
         self._set_status(f"{label} applied to the current editor buffer; use Save to write it.")
 
-    def _resolve_unsaved(self, states, message):
-        dirty = [state for state in states if self._is_dirty(state)]
-        if not dirty:
-            return True
-        answer = self.messagebox.askyesnocancel(
+    def _ask_unsaved(self, count, message):
+        return self.messagebox.askyesnocancel(
             "Unsaved learning data",
-            f"{message}\n\nYes: save all {len(dirty)} edited file(s).\nNo: discard unsaved text and continue.\nCancel: keep editing.",
+            f"{message}\n\nYes: save all {count} edited file(s).\nNo: discard unsaved text and continue.\nCancel: keep editing.",
             parent=self._parent(), default="cancel",
         )
-        if answer is None:
-            return False
-        if answer:
-            for state in dirty:
-                if not self._save_state(state):
-                    return False
-        else:
-            for state in dirty:
-                self._replace_editor_text(state, state["document"].text)
-        return True
 
     def _parent(self):
         return self.shell.winfo_toplevel()
@@ -1662,8 +1898,22 @@ class LearningWorkspacePanel:
             != workspace.normalize_newlines(state["document"].text)
         )
 
+    def _run_draft_action(self, action):
+        if self._confirming_pending_changes:
+            return False
+        self._confirming_pending_changes = True
+        try:
+            return action(_DraftConfirmation(self))
+        except self.tk.TclError:
+            return False  # A widget or its interpreter closed during confirmation.
+        finally:
+            self._confirming_pending_changes = False
+
     def confirm_pending_changes(self):
-        return self._resolve_unsaved(tuple(self.documents.values()), "Leave the Learning data page or close ShadowPlayer?")
+        return self._run_draft_action(lambda confirmation: confirmation.resolve(
+            self.documents.values(), self.database_panels.values(),
+            "Leave the Learning data page or close ShadowPlayer?",
+        ))
 
     def _current_path_for_state(self, state):
         try:
@@ -1677,6 +1927,8 @@ class LearningWorkspacePanel:
         return True
 
     def _close_state_now(self, state):
+        if getattr(self, "_validation_status_state", None) is state:
+            self._validation_status_state = None
         self._cancel_draft_step_timer(state)
         self.documents.pop(self._key(state["document"].path), None)
         self.states_by_tab.pop(state["tab"], None)
@@ -1686,13 +1938,17 @@ class LearningWorkspacePanel:
         self._update_controls()
 
     def close_current_tab(self):
+        self._run_draft_action(self._close_current_tab)
+
+    def _close_current_tab(self, confirmation):
         state = self._current_state()
         if not state:
             selected_tab = self.editor_tabs.select()
             panel = self._database_panel_for_tab(selected_tab)
             view = self._steps_view_for_tab(selected_tab)
             if panel is not None:
-                panel.close()
+                if not confirmation.resolve((), (panel,), "Close this database tab?") or not panel.close():
+                    return
                 self._show_empty_editor()
                 self._set_status("Database tab closed; the database file and other game tabs were unchanged.")
                 return
@@ -1702,7 +1958,7 @@ class LearningWorkspacePanel:
                 self._set_status("Steps tab closed; in-memory history remains until this game folder closes.")
                 return
             return
-        if not self._resolve_unsaved((state,), "Close this editor tab?"):
+        if not confirmation.resolve((state,), (), "Close this editor tab?"):
             return
         self._close_state_now(state)
         self._last_editor_tab = self.editor_tabs.select()
@@ -1728,6 +1984,7 @@ class LearningWorkspacePanel:
             self._set_status(f"Reload failed; the current editor text remains open. {error}")
             return
         state["document"] = reloaded
+        state.pop("validated_text", None)
         self._replace_editor_text(state, reloaded.text)
         state["validation"].set("Reloaded after validation-free text read; use Validate to inspect syntax.")
         self._set_status(f"Reloaded {reloaded.path} from disk.")
@@ -1736,9 +1993,8 @@ class LearningWorkspacePanel:
         state = self._current_state()
         if not state:
             return
-        issues = workspace.validate_document_text(
-            self._editor_text(state), state["document"].path.suffix,
-        )
+        text = self._editor_text(state)
+        issues = workspace.validate_document_text(text, state["document"].path.suffix)
         if issues:
             detail = "; ".join(
                 f"line {issue.line}, column {issue.column}: {issue.message}"
@@ -1747,20 +2003,21 @@ class LearningWorkspacePanel:
             if len(issues) > 10:
                 detail += f"; {len(issues) - 10} more errors"
             state["validation"].set("Invalid text — " + detail)
-            self._set_status(state["validation"].get())
         else:
             state["validation"].set("Valid JSON." if state["document"].path.suffix.casefold() == ".json"
                                      else "Every nonblank JSONL line is valid.")
-            self._set_status(state["validation"].get())
+        state["validated_text"] = workspace.normalize_newlines(text)
+        self._set_status(state["validation"].get())
+        self._validation_status_state = state
 
     def format_current(self):
         state = self._current_state()
         if not state:
             return
-        self._record_draft_step(state)
         try:
             original = self._editor_text(state)
             formatted = workspace.format_document_text(original, state["document"].path.suffix)
+            workspace.ensure_formatted_document_fits(state["document"], formatted)
         except (OSError, ValueError) as error:
             self._set_status(f"Format was not applied; the editor text is unchanged. {error}")
             return
@@ -1777,6 +2034,7 @@ class LearningWorkspacePanel:
                 before, after, scope="draft", count=1,
             )
         issues = workspace.validate_document_text(formatted, state["document"].path.suffix)
+        state["validated_text"] = workspace.normalize_newlines(formatted)
         state["validation"].set(
             f"Formatted valid rows; kept {len(issues)} malformed line(s) unchanged."
             if issues else "Formatted in the editor buffer; Save to write the file."
@@ -2344,6 +2602,9 @@ class LearningWorkspacePanel:
             self._set_status(str(error))
 
     def delete_selected(self):
+        self._run_draft_action(self._move_selected_to_recovery)
+
+    def _move_selected_to_recovery(self, confirmation):
         try:
             views = self._selected_views()
             if not views:
@@ -2358,7 +2619,27 @@ class LearningWorkspacePanel:
                 for path in paths
                 for state in self._affected_states(root, path)
             }.values())
-            if not all(self._current_path_for_state(state) for state in states):
+            open_paths = {state["document"].path for state in states}
+            closed_paths = tuple(path for path in paths if path not in open_paths)
+
+            def recovery_stamp(path):
+                info = path.lstat()
+                identity = info.st_dev, info.st_ino, info.st_mode
+                if stat.S_ISREG(info.st_mode):
+                    return (*identity, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                return identity
+
+            target_stamps = {path: recovery_stamp(path) for path in (root, *closed_paths)}
+
+            def target_current():
+                if self.active_root != root or self._selected_views() != views:
+                    return confirmation.changed()
+                self._ensure_database_tabs_closed(root, paths)
+                if any(recovery_stamp(path) != stamp for path, stamp in target_stamps.items()):
+                    return confirmation.changed()
+                return all(self._current_path_for_state(state) for state in states)
+
+            if not confirmation.current() or not target_current():
                 return
             preview = "\n".join(str(path) for path in paths[:8])
             if len(paths) > 8:
@@ -2369,21 +2650,22 @@ class LearningWorkspacePanel:
                 parent=self._parent(), default="no",
             ) is not True:
                 return
+            if not confirmation.current() or not target_current():
+                return
             if not _confirm_final_removal(self.messagebox, self._parent()):
                 return
-            if not self._resolve_unsaved(
-                states,
+            if not confirmation.resolve(
+                states, (),
                 "Save edited files into recovery first, or discard their unsaved text and recover the last saved versions?",
+                target_current=target_current, defer_discard=True,
             ):
                 return
-            if not all(self._current_path_for_state(state) for state in states):
-                return
-            if self.active_root != root or self._selected_views() != views:
-                raise workspace.WorkspaceConflict("The selected game or items changed during recovery confirmation")
-            self._ensure_database_tabs_closed(root, paths)
             self._register_current_root(root)
+            if not confirmation.current() or not target_current():
+                return
             if workspace.plan_trash_entries(root, tuple(view[1] for view in views)) != paths:
-                raise workspace.WorkspaceConflict("The recovery preview changed; review the current items again")
+                confirmation.changed()
+                return
             trashed = workspace.trash_entries(root, paths)
             changes = tuple((path.relative_to(root).as_posix(), None) for path in paths)
             self._record_paths_step(
@@ -2391,7 +2673,9 @@ class LearningWorkspacePanel:
                 count=len(trashed),
             )
             self.checked_paths.clear()
-            for state in tuple(states):
+            for state in states:
+                if self._is_dirty(state):
+                    self._record_draft_step(state)
                 self._close_state_now(state)
             self.refresh_tree(select_root=root)
             self._set_status(language.text(
@@ -2743,6 +3027,7 @@ class LearningWorkspacePanel:
             self._set_status(str(error))
 
     def _set_status(self, message):
+        self._validation_status_state = None
         warning = getattr(self, "_pending_step_warning", None)
         if warning:
             message = f"{message} {warning}"
