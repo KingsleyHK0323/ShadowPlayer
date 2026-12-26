@@ -1461,18 +1461,24 @@ def visible_vision_pixel_count(frame_size, masks):
     return visible
 
 
-def _safe_visual_display_text(value):
-    """Hide invisible-only text and remove format/control characters from display."""
+def _safe_visual_display_text(value, *, preserve_boundaries=True):
+    """Render safe single-line text, with compact matching available for secret checks."""
     if not isinstance(value, str):
         return "[Invalid text omitted]"
-    visible = "".join(
-        character for character in value
-        if unicodedata.category(character) not in ("Cf", "Cs")
-        and unicodedata.category(character) not in ("Cc", "Zl", "Zp")
-    )
+    # OpenAI-Codex_SourceCode03: keep visible field boundaries without admitting controls.
+    visible = []
+    in_separator_run = False
+    for character in value:
+        if preserve_boundaries and character in "\r\n\t\v\f\x85\u2028\u2029":
+            if not in_separator_run:
+                visible.append(" ")
+            in_separator_run = True
+        elif unicodedata.category(character) not in ("Cf", "Cs", "Cc", "Zl", "Zp"):
+            visible.append(character)
+            in_separator_run = False
     if not any(not character.isspace() for character in visible):
         return "[No visible text]"
-    return visible
+    return "".join(visible)
 
 
 def _safe_visual_value(value):
@@ -2735,8 +2741,29 @@ def format_local_frame_comparison(
     ))
 
 
-def format_package_preview(plan, *, maximum_rows=3):
+# OpenAI-Codex_SourceCode02: insert ZIP facts only after translating owned templates.
+def _zip_renderer(translate):
+    def render(template, *values):
+        if translate is not None:
+            template = translate(template)
+        return template.format(*values)
+    return render
+
+
+def _zip_review_status(review_rows, render):
+    return render(
+        "Round status and AI mode will be included. {0} completed, {1} interrupted, "
+        "{2} not recorded. AI modes include {3} local, {4} cloud and {5} not recorded. "
+        "Older app versions cannot read v8.",
+        sum(row[0] is True for row in review_rows), sum(row[0] is False for row in review_rows),
+        sum(row[0] is None for row in review_rows), sum(row[1] == "local" for row in review_rows),
+        sum(row[1] == "cloud" for row in review_rows), sum(row[1] == "unknown" for row in review_rows),
+    )
+
+
+def format_package_preview(plan, *, maximum_rows=3, translate=None, include_integrity_details=True):
     """Build a bounded, human-readable preview from the exact local package plan."""
+    render = _zip_renderer(translate)
     if type(maximum_rows) is not int or not 1 <= maximum_rows <= 5:
         raise ValueError("The preview row limit must be from one through five")
     try:
@@ -2755,85 +2782,78 @@ def format_package_preview(plan, *, maximum_rows=3):
     if (type(plan.size_bytes) is not int or type(plan.sha256) is not str
             or not isinstance(rows, list) or type(manifest.get("count")) is not int):
         raise ValueError("The package preview is invalid")
-    lines = [
-        "Review the exact local ZIP snapshot below. Nothing is saved until you confirm.",
-        f"Archive: {plan.size_bytes:,} bytes · SHA-256 {plan.sha256}",
-    ]
+    lines = [render("Review the exact local ZIP snapshot below. Nothing is saved until you confirm.")]
+    if include_integrity_details:
+        lines.append(render("Archive: {0} bytes · SHA-256 {1}", f"{plan.size_bytes:,}", plan.sha256))
     if review_manifest is not None:
-        lines.append(f"Format v8 preserves the numeric project from v{manifest['version']}.")
-        review_rows = review_manifest["review_rows"]
-        lines.append(
-            "Round status and AI mode will be included. "
-            f"{sum(row[0] is True for row in review_rows)} completed, "
-            f"{sum(row[0] is False for row in review_rows)} interrupted, "
-            f"{sum(row[0] is None for row in review_rows)} not recorded. "
-            f"AI modes include {sum(row[1] == 'local' for row in review_rows)} local, "
-            f"{sum(row[1] == 'cloud' for row in review_rows)} cloud and "
-            f"{sum(row[1] == 'unknown' for row in review_rows)} not recorded. "
-            "Older app versions cannot read v8."
-        )
+        lines.append(render("Format v8 preserves the numeric project from v{0}.", manifest["version"]))
+        lines.append(_zip_review_status(review_manifest["review_rows"], render))
     for name in ("manifest.json", "samples.json"):
         entry = entries.get(name)
         if entry is None:
             raise ValueError("The package preview is missing a required entry")
-        lines.append(f"{name}: {entry.size_bytes:,} bytes · SHA-256 {entry.sha256}")
+        if include_integrity_details:
+            lines.append(render("{0}: {1} bytes · SHA-256 {2}", name, f"{entry.size_bytes:,}", entry.sha256))
     lines.extend((
-        f"Format: v{manifest.get('version')} · algorithm {manifest.get('algorithm')} · "
-        f"{manifest['count']} demonstration row(s)",
-        "Fields: elapsed_seconds, dx, dy, action. The package contains numeric demonstrations and "
-        "local model data; it contains no screenshots, API keys, device identifiers, or operation log.",
-        f"Recorded source category: {provenance.get('source_category', 'unknown')}; "
-        f"export consent scope: {provenance.get('consent_scope', 'unknown')}.",
+        render("Format: v{0} · algorithm {1} · {2} demonstration row(s)",
+               manifest.get("version"), manifest.get("algorithm"), manifest["count"]),
+        render("Fields: elapsed_seconds, dx, dy, action. The package contains numeric demonstrations and "
+               "local model data; it contains no screenshots, API keys, device identifiers, or operation log."),
+        render("Recorded source category: {0}; export consent scope: {1}.",
+               provenance.get("source_category", "unknown"), provenance.get("consent_scope", "unknown")),
     ))
-    if manifest.get("version") == 5:
+    temporal_format = manifest.get("version") == 5
+    if temporal_format:
         temporal = manifest.get("temporal", {})
         counts = manifest.get("sample_counts", {})
         if temporal.get("count", 0):
-            lines.append(
-                f"Opt-in temporal policy: {temporal.get('algorithm', 'unknown')} · "
-                f"{temporal.get('count', 0)} sequential demonstration row(s). "
-                "It is stored beside the PlayStyle model and is never selected automatically."
-            )
+            lines.append(render(
+                "Opt-in temporal policy: {0} · {1} sequential demonstration row(s). "
+                "It is stored beside the PlayStyle model and is never selected automatically.",
+                temporal.get("algorithm", "unknown"), temporal.get("count", 0),
+            ))
         else:
-            lines.append(
-                "This v5 package preserves per-sample provenance but does not include a temporal policy."
-            )
-        lines.append(
-            f"Examples: {counts.get('total', len(rows))} total · "
-            f"{counts.get('other_sources', 0)} non-AI · "
-            f"{counts.get('reviewed_ai_annotation', 0)} explicitly reviewed AI label(s)."
-        )
-        lines.append(
+            lines.append(render("This v5 package preserves per-sample provenance but does not include a temporal policy."))
+        lines.append(render(
+            "Examples: {0} total · {1} non-AI · {2} explicitly reviewed AI label(s).",
+            counts.get("total", len(rows)), counts.get("other_sources", 0),
+            counts.get("reviewed_ai_annotation", 0),
+        ))
+        lines.append(render(
             "The chronological holdout below evaluates only the PlayStyle model; "
             "the temporal policy has not been separately evaluated in this package."
-        )
+        ))
     if evaluation.get("status") == "available":
-        lines.append(
-            ("Internal chronological PlayStyle holdout: " if manifest.get("version") == 5
-             else "Internal chronological holdout: ") +
-            f"{evaluation.get('train_count')} train / {evaluation.get('test_count')} test, "
-            f"{evaluation.get('unknown_count')} unknown; MAE "
-            f"{evaluation.get('mae_x10000', 'unreported')}/10000."
+        evaluation_template = (
+            "Internal chronological PlayStyle holdout: {0} train / {1} test, {2} unknown; MAE {3}/10000."
+            if temporal_format else
+            "Internal chronological holdout: {0} train / {1} test, {2} unknown; MAE {3}/10000."
         )
+        lines.append(render(
+            evaluation_template, evaluation.get("train_count"), evaluation.get("test_count"),
+            evaluation.get("unknown_count"), evaluation.get("mae_x10000", "unreported"),
+        ))
     else:
-        lines.append(
-            ("Internal chronological PlayStyle holdout unavailable: "
-             if manifest.get("version") == 5 else "Internal chronological holdout unavailable: ") +
-            f"{evaluation.get('reason', 'reason not recorded')}."
+        evaluation_template = (
+            "Internal chronological PlayStyle holdout unavailable: {0}."
+            if temporal_format else "Internal chronological holdout unavailable: {0}."
         )
-    lines.append(f"Sample preview (first {min(maximum_rows, len(rows))} row(s) only):")
+        lines.append(render(evaluation_template, evaluation.get("reason", "reason not recorded")))
+    lines.append(render("Sample preview (first {0} row(s) only):", min(maximum_rows, len(rows))))
     lines.extend(json.dumps(row, ensure_ascii=True, separators=(",", ":")) for row in rows[:maximum_rows])
     if len(rows) > maximum_rows:
-        lines.append(f"{len(rows) - maximum_rows} remaining row(s) are not shown here.")
-    lines.append("Inspect the selected values before sharing; ZIP exports are not encrypted.")
+        lines.append(render("{0} remaining row(s) are not shown here.", len(rows) - maximum_rows))
+    lines.append(render("Inspect the selected values before sharing; ZIP exports are not encrypted."))
     return "\n".join(lines)
 
 
 # Local ZIP review: OpenAI-Codex_SourceCode05
-def learning_zip_preview_details(plan, text):
-    """Fold integrity details only after checking them against the exact ZIP bytes."""
+def learning_zip_preview_details(plan, text, *, translate=None, summary_only=False):
+    """Verify the exact ZIP bytes and render their integrity details separately."""
     import io
     from zipfile import BadZipFile, ZipFile
+
+    render = _zip_renderer(translate)
 
     try:
         data = plan.data
@@ -2846,7 +2866,7 @@ def learning_zip_preview_details(plan, text):
         if (not names or len(set(names)) != len(names)
                 or any(type(name) is not str for name in names)):
             raise ValueError("The learning ZIP entries are invalid")
-        details = [f"Archive: {plan.size_bytes:,} bytes · SHA-256 {plan.sha256}"]
+        details = [render("Archive: {0} bytes · SHA-256 {1}", f"{plan.size_bytes:,}", plan.sha256)]
         with ZipFile(io.BytesIO(data)) as archive:
             infos = archive.infolist()
             if len(infos) != len(names) or {info.filename for info in infos} != set(names):
@@ -2858,29 +2878,29 @@ def learning_zip_preview_details(plan, text):
                         or type(entry.sha256) is not str
                         or hashlib.sha256(archive.read(info)).hexdigest() != entry.sha256):
                     raise ValueError("A learning ZIP entry does not match its preview")
-                details.append(f"{entry.name}: {entry.size_bytes:,} bytes · SHA-256 {entry.sha256}")
+                details.append(render("{0}: {1} bytes · SHA-256 {2}",
+                                      entry.name, f"{entry.size_bytes:,}", entry.sha256))
     except (AttributeError, KeyError, TypeError, BadZipFile, OSError, RuntimeError) as error:
         raise ValueError("The learning ZIP preview could not be verified") from error
-    prefixes = ("Archive: ",) + tuple(
-        prefix for name in names for prefix in (f"{name}: ", f"- {name}: ")
-    )
-    summary = "\n".join(line for line in text.splitlines() if not line.startswith(prefixes))
-    return summary, "\n".join(details)
+    if not summary_only:
+        # Keep folding the legacy English format for callers that supply a mixed preview.
+        prefixes = ("Archive: ",) + tuple(
+            prefix for name in names for prefix in (f"{name}: ", f"- {name}: ")
+        )
+        text = "\n".join(line for line in text.splitlines() if not line.startswith(prefixes))
+    return text, "\n".join(details)
+
+
+def zip_preview_translator():
+    """Capture one display language for the app-owned text of a ZIP confirmation."""
+    from shadowplayer_worker.app import display_language
+
+    code = display_language.current()
+    return lambda template: display_language.text(template, code)
 
 
 def zip_preview_label(source):
-    from shadowplayer_worker.app import display_language
-    labels = {
-        "Show SHA-256 details": ("顯示 SHA-256 詳情", "顯示 SHA-256 詳細資料", "显示 SHA-256 详情"),
-        "Hide SHA-256 details": ("隱藏 SHA-256 詳情", "隱藏 SHA-256 詳細資料", "隐藏 SHA-256 详情"),
-        "Export could not start. No files were saved.": (
-            "無法開始匯出，沒有儲存檔案。", "無法開始匯出，未儲存檔案。", "无法开始导出，未保存文件。",
-        ),
-        "The learning ZIP preview could not be verified; no files were saved.": ("無法核實學習 ZIP 預覽，沒有儲存檔案。", "無法驗證學習 ZIP 預覽，未儲存檔案。", "无法验证学习 ZIP 预览，未保存文件。"),
-        "The visual ZIP preview could not be verified; no file was written.": ("無法核實視覺 ZIP 預覽，沒有寫入檔案。", "無法驗證視覺 ZIP 預覽，未寫入檔案。", "无法验证视觉 ZIP 预览，未写入文件。"),
-    }
-    index = {"zh-HK": 0, "zh-TW": 1, "zh-CN": 2}.get(display_language.current())
-    return labels[source][index] if index is not None else source
+    return zip_preview_translator()(source)
 
 
 def format_visual_example_action(action, input_source):
@@ -2952,7 +2972,8 @@ def visual_bundle_project_groups(candidate):
     return ()
 
 
-def format_visual_bundle_preview(plan, examples=None, *, configured_secrets=()):
+def format_visual_bundle_preview(plan, examples=None, *, configured_secrets=(), translate=None,
+                                 include_integrity_details=True):
     """Summarize validated v6 or v7 rows without exposing feature grids."""
     import io
     import hashlib
@@ -3021,23 +3042,13 @@ def format_visual_bundle_preview(plan, examples=None, *, configured_secrets=()):
         raise ValueError(
             "A reviewed visual label matches a currently configured secret; remove or relabel it before export."
         )
-    lines = [
-        f"Review this exact v{outer_version} local ZIP snapshot. It is not saved until you confirm.",
-        f"Archive: {plan.size_bytes:,} bytes · SHA-256 {plan.sha256}",
-        "Entries:",
-    ]
+    render = _zip_renderer(translate)
+    lines = [render("Review this exact v{0} local ZIP snapshot. It is not saved until you confirm.", outer_version)]
+    if include_integrity_details:
+        lines.extend((render("Archive: {0} bytes · SHA-256 {1}", f"{plan.size_bytes:,}", plan.sha256),
+                      render("Entries:")))
     if review_manifest is not None:
-        review_rows = review_manifest["review_rows"]
-        lines.append(
-            "Round status and AI mode will be included. "
-            f"{sum(row[0] is True for row in review_rows)} completed, "
-            f"{sum(row[0] is False for row in review_rows)} interrupted, "
-            f"{sum(row[0] is None for row in review_rows)} not recorded. "
-            f"AI modes include {sum(row[1] == 'local' for row in review_rows)} local, "
-            f"{sum(row[1] == 'cloud' for row in review_rows)} cloud and "
-            f"{sum(row[1] == 'unknown' for row in review_rows)} not recorded. "
-            "Older app versions cannot read v8."
-        )
+        lines.append(_zip_review_status(review_manifest["review_rows"], render))
     for name in ("manifest.json", "samples.json"):
         entry = entry_map[name]
         content = actual_entries[name]
@@ -3046,28 +3057,32 @@ def format_visual_bundle_preview(plan, examples=None, *, configured_secrets=()):
                 or entry.size_bytes != len(content)
                 or entry.sha256 != hashlib.sha256(content).hexdigest()):
             raise ValueError("The visual bundle entry preview is invalid")
-        lines.append(f"- {name}: {entry.size_bytes:,} bytes · SHA-256 {entry.sha256}")
+        if include_integrity_details:
+            lines.append("- " + render("{0}: {1} bytes · SHA-256 {2}", name, f"{entry.size_bytes:,}", entry.sha256))
     labels = sorted({row.confirmed_label for row in rows})
     actions = sorted({format_visual_example_action(row.action, row.input_source) for row in rows})
+    fields = render(
+        "Fields: reduced brightness and colour grids, aspect/contrast summaries, confirmed label, "
+        "normalized selected-region bounds, per-segment relative milliseconds, segment, action and input source."
+    )
     if version == 6:
         groups = group_visual_examples(rows)
         lines.extend((
-            f"Format: v6 · {actual_counts['play_style']} PlayStyle row(s) · "
-            f"{actual_counts['temporal']} temporal row(s) · {len(rows)} visual example(s) · "
-            f"{len(groups)} region group(s).",
-            "Fields: reduced brightness and colour grids, aspect/contrast summaries, confirmed label, "
-            "normalized selected-region bounds, per-segment relative milliseconds, segment, action and input source.",
-            "Labels: " + ", ".join(labels[:12]) + (f"; and {len(labels) - 12} more" if len(labels) > 12 else "."),
-            "Action labels: " + "; ".join(actions[:8]) + (f"; and {len(actions) - 8} more" if len(actions) > 8 else "."),
+            render("Format: v6 · {0} PlayStyle row(s) · {1} temporal row(s) · {2} visual example(s) · {3} region group(s).",
+                   actual_counts["play_style"], actual_counts["temporal"], len(rows), len(groups)),
+            fields,
+            render("Labels: {0}", ", ".join(labels[:12]))
+            + (render("; and {0} more", len(labels) - 12) if len(labels) > 12 else "."),
+            render("Action labels: {0}", "; ".join(actions[:8]))
+            + (render("; and {0} more", len(actions) - 8) if len(actions) > 8 else "."),
         ))
     else:
         lines.extend((
-            f"Format: v7 · {actual_counts['play_style']} PlayStyle row(s) · "
-            f"{actual_counts['temporal']} temporal row(s) · {len(project_rows)} independent visual project(s) · "
-            f"{len(rows)} visual example(s).",
-            "Each project keeps its own region, labels, actions, relative times, segments and input sources.",
-            "Fields: reduced brightness and colour grids, aspect/contrast summaries, confirmed label, "
-            "normalized selected-region bounds, per-segment relative milliseconds, segment, action and input source.",
+            render("Format: v7 · {0} PlayStyle row(s) · {1} temporal row(s) · "
+                   "{2} independent visual project(s) · {3} visual example(s).",
+                   actual_counts["play_style"], actual_counts["temporal"], len(project_rows), len(rows)),
+            render("Each project keeps its own region, labels, actions, relative times, segments and input sources."),
+            fields,
         ))
         for index, project in enumerate(project_rows, 1):
             project_labels = sorted({row.confirmed_label for row in project})
@@ -3077,45 +3092,45 @@ def format_visual_bundle_preview(plan, examples=None, *, configured_secrets=()):
                 source_counts[row.input_source] = source_counts.get(row.input_source, 0) + 1
             label_text = ", ".join(project_labels[:8])
             if len(project_labels) > 8:
-                label_text += f", and {len(project_labels) - 8} more"
+                label_text += render(", and {0} more", len(project_labels) - 8)
             action_text = "; ".join(project_actions[:6])
             if len(project_actions) > 6:
-                action_text += f"; and {len(project_actions) - 6} more"
+                action_text += render("; and {0} more", len(project_actions) - 6)
             source_text = ", ".join(f"{name} {count}" for name, count in sorted(source_counts.items()))
-            lines.append(
-                f"Visual project {index}: {len(project)} example(s) · {len(project_labels)} label(s) · "
-                f"labels {label_text} · actions {action_text} · sources {source_text}."
-            )
+            lines.append(render(
+                "Visual project {0}: {1} example(s) · {2} label(s) · labels {3} · actions {4} · sources {5}.",
+                index, len(project), len(project_labels), label_text, action_text, source_text,
+            ))
     lines.extend((
-        f"Source category: {actual_provenance['source_category']} (describes PlayStyle rows only); "
-        f"consent scope: {actual_provenance['consent_scope']}.",
-        "The selected region's reduced numeric values and labels may reveal visible details. "
-        "Original images, unselected areas, window titles, file paths, API keys and device IDs are not included. "
-        "ZIPs are not encrypted and no capture, input or AI permission is restored by loading.",
-        "Visual model evaluation is unavailable for this bundle; the saved rows are user-reviewed examples, not a live model result.",
+        render("Source category: {0} (describes PlayStyle rows only); consent scope: {1}.",
+               actual_provenance["source_category"], actual_provenance["consent_scope"]),
+        render("The selected region's reduced numeric values and labels may reveal visible details. "
+               "Original images, unselected areas, window titles, file paths, API keys and device IDs are not included. "
+               "ZIPs are not encrypted and no capture, input or AI permission is restored by loading."),
+        render("Visual model evaluation is unavailable for this bundle; "
+               "the saved rows are user-reviewed examples, not a live model result."),
     ))
     return "\n".join(lines)
 
 
 def format_learning_candidate_preview(
-        candidate, filename, selected_strategy, *, configured_secrets=()):
+        candidate, filename, selected_strategy, *, configured_secrets=(), translate=None):
     """Describe a validated v1-v8 package before active model or scope changes."""
+    render = _zip_renderer(translate)
     name = _safe_configured_text(Path(filename).name, configured_secrets)
-    review_notice = ""
     review_rows = getattr(candidate, "review_provenance", None)
     if review_rows is not None:
-        review_notice = (
-            f"Review validated v8 from v{candidate.review_base_version}. "
-            f"{sum(row[0] is True for row in review_rows)} completed, "
-            f"{sum(row[0] is False for row in review_rows)} interrupted and "
-            f"{sum(row[0] is None for row in review_rows)} with unknown round status. "
-            f"AI modes include {sum(row[1] == 'local' for row in review_rows)} local, "
-            f"{sum(row[1] == 'cloud' for row in review_rows)} cloud and "
-            f"{sum(row[1] == 'unknown' for row in review_rows)} not recorded. "
-            "These fields are unverified claims from the saved file.\n\n"
+        review_notice = render(
+            "Review validated v8 from v{0}. {1} completed, {2} interrupted and {3} with unknown round status. "
+            "AI modes include {4} local, {5} cloud and {6} not recorded. "
+            "These fields are unverified claims from the saved file.\n\n",
+            candidate.review_base_version, sum(row[0] is True for row in review_rows),
+            sum(row[0] is False for row in review_rows), sum(row[0] is None for row in review_rows),
+            sum(row[1] == "local" for row in review_rows), sum(row[1] == "cloud" for row in review_rows),
+            sum(row[1] == "unknown" for row in review_rows),
         )
     else:
-        review_notice = "Per-row round status and AI mode were not recorded in this format.\n\n"
+        review_notice = render("Per-row round status and AI mode were not recorded in this format.\n\n")
     if (hasattr(candidate, "visual_projects")
             and hasattr(candidate, "play_style")
             and hasattr(candidate, "temporal_policy")
@@ -3133,22 +3148,23 @@ def format_learning_candidate_preview(
         project_lines = []
         for index, rows in enumerate(projects, 1):
             labels = len({row.confirmed_label for row in rows})
-            project_lines.append(
-                f"Visual project {index}: {len(rows)} reviewed row(s), {labels} confirmed label(s)."
-            )
+            project_lines.append(render(
+                "Visual project {0}: {1} reviewed row(s), {2} confirmed label(s).", index, len(rows), labels,
+            ))
+        edition = render("v8 with v7 projects" if review_rows is not None else "v7 multi-project")
         return review_notice + "\n".join((
-            f"Review validated {'v8 with v7 projects' if review_rows is not None else 'v7 multi-project'} learning bundle: {name}",
-            f"PlayStyle: {play_style.sample_count if play_style is not None else 0} row(s).",
-            f"Temporal mapping: {len(temporal_rows)} row(s); temporal policy: "
-            f"{'included' if candidate.temporal_policy is not None else 'not included'}.",
-            f"Visual projects: {len(projects)} independent project(s) · "
-            f"{sum(len(rows) for rows in projects)} reviewed row(s).",
+            render("Review validated {0} learning bundle: {1}", edition, name),
+            render("PlayStyle: {0} row(s).", play_style.sample_count if play_style is not None else 0),
+            render("Temporal mapping: {0} row(s); temporal policy: {1}.", len(temporal_rows),
+                   render("included" if candidate.temporal_policy is not None else "not included")),
+            render("Visual projects: {0} independent project(s) · {1} reviewed row(s).",
+                   len(projects), sum(len(rows) for rows in projects)),
             *project_lines,
-            "Algorithms: " + (", ".join(algorithms) if algorithms else "not recorded"),
-            f"PlayStyle source category: {candidate.provenance.source_category}; "
-            f"export scope: {candidate.provenance.consent_scope}.",
-            f"Current selected imitation strategy remains {selected_strategy}; loading will not switch it.",
-            "Loading does not restore capture, input or AI permission. Existing files are not changed.",
+            render("Algorithms: {0}", ", ".join(algorithms) if algorithms else render("not recorded")),
+            render("PlayStyle source category: {0}; export scope: {1}.",
+                   candidate.provenance.source_category, candidate.provenance.consent_scope),
+            render("Current selected imitation strategy remains {0}; loading will not switch it.", selected_strategy),
+            render("Loading does not restore capture, input or AI permission. Existing files are not changed."),
         ))
     if (hasattr(candidate, "play_style")
             and hasattr(candidate, "temporal_policy")
@@ -3167,30 +3183,31 @@ def format_learning_candidate_preview(
         groups = group_visual_examples(visual_rows) if visual_rows else ()
         labels = _learning_preview_visual_labels(visual_rows)
         algorithms = tuple(getattr(provenance, "algorithms", ()))
+        edition = render("v8 with v6 visual data") if review_rows is not None else "v6"
         return review_notice + "\n".join((
-            f"Review validated {'v8 with v6 visual data' if review_rows is not None else 'v6'} learning bundle: {name}",
-            f"PlayStyle: {play_style.sample_count if play_style is not None else 0} row(s).",
-            f"Temporal mapping: {len(temporal_rows)} row(s); temporal policy: "
-            f"{'included' if candidate.temporal_policy is not None else 'not included'}.",
-            f"Visual teaching: {len(visual_rows)} reviewed example(s) across {len(groups)} region group(s).",
-            f"Visual labels: {labels}",
-            "Algorithms: " + (", ".join(algorithms) if algorithms else "not recorded"),
-            f"PlayStyle source category: {provenance.source_category}; "
-            f"export scope: {provenance.consent_scope}.",
-            f"Current selected imitation strategy remains {selected_strategy}; loading will not switch it.",
-            "Only confirmed rows and reduced numeric features are included. The ZIP is not encrypted. "
-            "Loading does not restore capture, input or AI permission.",
+            render("Review validated {0} learning bundle: {1}", edition, name),
+            render("PlayStyle: {0} row(s).", play_style.sample_count if play_style is not None else 0),
+            render("Temporal mapping: {0} row(s); temporal policy: {1}.", len(temporal_rows),
+                   render("included" if candidate.temporal_policy is not None else "not included")),
+            render("Visual teaching: {0} reviewed example(s) across {1} region group(s).", len(visual_rows), len(groups)),
+            render("Visual labels: {0}", labels),
+            render("Algorithms: {0}", ", ".join(algorithms) if algorithms else render("not recorded")),
+            render("PlayStyle source category: {0}; export scope: {1}.",
+                   provenance.source_category, provenance.consent_scope),
+            render("Current selected imitation strategy remains {0}; loading will not switch it.", selected_strategy),
+            render("Only confirmed rows and reduced numeric features are included. The ZIP is not encrypted. "
+                   "Loading does not restore capture, input or AI permission."),
         ))
     version = getattr(candidate, "package_version", None)
-    version_text = f"v{version}" if type(version) is int else "legacy compatible format"
+    version_text = f"v{version}" if type(version) is int else render("legacy compatible format")
     sample_count = getattr(candidate, "sample_count", None)
     if type(sample_count) is not int or sample_count < 0:
         raise ValueError("The validated learning package has no supported PlayStyle data")
     return review_notice + "\n".join((
-        f"Review validated local learning package: {name} · {version_text}",
-        f"PlayStyle: {sample_count} sample(s).",
-        f"Current selected imitation strategy remains {selected_strategy}; loading will not switch it.",
-        "Loading does not restore capture, input or AI permission. Existing files are not changed.",
+        render("Review validated local learning package: {0} · {1}", name, version_text),
+        render("PlayStyle: {0} sample(s).", sample_count),
+        render("Current selected imitation strategy remains {0}; loading will not switch it.", selected_strategy),
+        render("Loading does not restore capture, input or AI permission. Existing files are not changed."),
     ))
 
 
@@ -3204,12 +3221,13 @@ def _learning_preview_visual_labels(rows):
     return (", ".join(visible) or "none") + (" …" if len(labels) > 12 else "")
 
 
-def learning_zip_import_preview(review, text):
+def learning_zip_import_preview(review, text, *, translate=None):
     """Pair the summary with metadata from the same validated import snapshot."""
-    summary = f"{text}\n\nZIP format: v{review.version} · {review.size_bytes:,} bytes"
-    details = [f"Archive: {review.size_bytes:,} bytes · SHA-256 {review.sha256}"]
+    render = _zip_renderer(translate)
+    summary = f"{text}\n\n" + render("ZIP format: v{0} · {1} bytes", review.version, f"{review.size_bytes:,}")
+    details = [render("Archive: {0} bytes · SHA-256 {1}", f"{review.size_bytes:,}", review.sha256)]
     details.extend(
-        f"{entry.name}: {entry.size_bytes:,} bytes · SHA-256 {entry.sha256}"
+        render("{0}: {1} bytes · SHA-256 {2}", entry.name, f"{entry.size_bytes:,}", entry.sha256)
         for entry in review.entries
     )
     return summary, "\n".join(details)
@@ -5024,14 +5042,17 @@ def _contains_configured_secret(values, configured_secrets) -> bool:
 
 
 def visual_response_contains_configured_secret(result, configured_secrets) -> bool:
-    """Reject configured secrets both before and after visual display sanitization."""
+    """Reject configured secrets in raw, displayed, and compact text."""
     if not configured_secrets:
         return False
     values = []
 
     def add_text(value):
         if isinstance(value, str):
-            values.extend((value, _safe_visual_display_text(value)))
+            values.extend((
+                value, _safe_visual_display_text(value),
+                _safe_visual_display_text(value, preserve_boundaries=False),
+            ))
 
     try:
         for row in getattr(result, "text", ()):
@@ -5850,6 +5871,7 @@ def main(argv=None, *, _dpi_context_active=False):
     )
     root = registered_tk.Tk() if registered_tk is not None else tk.Tk()
     language_controller = language_ui.install(root)
+    native_messagebox = messagebox
     messagebox = language_ui.localized_dialogs(messagebox)
     simpledialog = language_ui.localized_dialogs(simpledialog)
     filedialog = language_ui.localized_dialogs(filedialog)
@@ -14043,6 +14065,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 and context["source"] == "mouse"
                 and context["frame_id"] == visual_frame_id
                 and context.get("mouse_action_attempted_frame_id") != visual_frame_id
+                and context.get("recorded_frame_id") != visual_frame_id
                 and visual_mouse_click_consumed_frame_id != visual_frame_id
                 and frame is not None
                 and photo is not None
@@ -14852,6 +14875,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 and visual_project.recorder.state == "recording"
                 and context is not None
                 and context["frame_id"] == visual_frame_id
+                and context.get("recorded_frame_id") != visual_frame_id
                 and frame is not None
                 and visual_frame_captured_at_ms is not None
                 and (visual_scope_mode != "one_shot_region"
@@ -14892,6 +14916,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 and context["source"] == "mouse"
                 and context["frame_id"] == visual_frame_id
                 and context.get("mouse_action_attempted_frame_id") != visual_frame_id
+                and context.get("recorded_frame_id") != visual_frame_id
                 and frame is not None
                 and visual_frame_captured_at_ms is not None
                 and one_shot_current
@@ -14976,6 +15001,22 @@ def main(argv=None, *, _dpi_context_active=False):
             update_mouse_record_controls()
 
     def capture_visual_example(*, mouse_action=None, mouse_strength_percent=None):
+        # OpenAI-Codex_SourceCode05
+        def wait_for_new_visual_frame(context, scope, frame_id):
+            if (visual_scope_mode != "selected_window"
+                    or context.get("recorded_frame_id") != frame_id):
+                return False
+            from shadowplayer_worker.teaching.visual_teaching_session import MAX_ALIGNED_FRAME_AGE_MS
+
+            now_ms = scope["now_ms"]
+            if (now_ms < context["recorded_at_ms"]
+                    or not 0 <= now_ms - context["captured"] <= MAX_ALIGNED_FRAME_AGE_MS
+                    or not visual_project.action_alignment.owns(context["ticket"])):
+                return False
+            status.set("This visual example was already recorded from the displayed frame. Wait for a new frame.")
+            update_mouse_record_controls()
+            return True
+
         cancel_visual_mouse_click()
         mouse_context = visual_alignment_context
         mouse_frame_id = visual_frame_id
@@ -15071,6 +15112,8 @@ def main(argv=None, *, _dpi_context_active=False):
                         and visual_frame_id == mouse_frame_id):
                     status.set("The displayed frame is no longer current. Wait for a new authorized frame.")
                 return
+            if wait_for_new_visual_frame(context, current_scope, current_id):
+                return
             if (mouse_input_requested
                     and (context is not mouse_context
                          or context.get("mouse_action_attempted_frame_id") == current_id)):
@@ -15106,6 +15149,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 if not mouse_input_requested or context is visual_alignment_context:
                     status.set("The visual selection changed. No example was recorded.")
                 return
+            if wait_for_new_visual_frame(context, scope, current_id):
+                return
             capture_values = dict(
                 action_ticket=context["ticket"], action_scope_token=context["token"],
                 action_captured_at_ms=context["captured"], action_now_ms=scope["now_ms"],
@@ -15134,6 +15179,9 @@ def main(argv=None, *, _dpi_context_active=False):
                     capture_values["mouse_action"] = mouse_action
                 context["mouse_action_attempted_frame_id"] = current_id
             row = visual_project.capture_aligned(current_frame, **capture_values)
+            if visual_scope_mode == "selected_window":
+                context["recorded_frame_id"] = current_id
+                context["recorded_at_ms"] = capture_values["action_now_ms"]
             invalidate_teach_round_state(
                 "Visual teaching data changed. Supplement plans and undo were invalidated."
             )
@@ -15473,6 +15521,7 @@ def main(argv=None, *, _dpi_context_active=False):
             report("The selected visual project or workspace changed while capture was stopped; no file was exported.")
             return
         context = capture_export_context(**watch)
+        translate = zip_preview_translator()
         try:
             if _contains_configured_secret(
                     [row.confirmed_label for row in rows], current_configured_secrets()):
@@ -15483,6 +15532,7 @@ def main(argv=None, *, _dpi_context_active=False):
             )
             preview = format_visual_bundle_preview(
                 plan, rows, configured_secrets=current_configured_secrets(),
+                translate=translate, include_integrity_details=False,
             )
         except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
             report("Visual bundle preview failed; no file was written. Review the selected labels and try again.")
@@ -15506,13 +15556,14 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         try:
             summary, hashes = learning_zip_preview_details(
-                plan, f"Destination: {Path(path).name}\n\n{preview}",
+                plan, translate("Destination: {0}\n\n{1}").format(Path(path).name, preview),
+                translate=translate, summary_only=True,
             )
         except (ValueError, TypeError, MemoryError):
             report(zip_preview_label("The visual ZIP preview could not be verified; no file was written."))
             return
         confirmed = confirm_scrolled_preview(
-            tk, ttk, root, "Confirm local visual bundle export", summary, hash_details=hashes,
+            tk, ttk, root, translate("Confirm local visual bundle export"), summary, hash_details=hashes,
         )
         if not export_context_is_current(watch, context):
             report("The visual project or workspace changed during confirmation; no file was written.")
@@ -15578,12 +15629,13 @@ def main(argv=None, *, _dpi_context_active=False):
             is_v7 = (getattr(candidate, "review_base_version", None) == 7
                      or getattr(getattr(candidate, "provenance", None), "package_version", None) == 7)
             rows_count = sum(len(rows) for rows in project_rows)
+            translate = zip_preview_translator()
             if is_v7:
                 prepared = _prepare_visual_project_import(project_rows)
                 preview_text = format_learning_candidate_preview(
                     candidate, path, imitation_strategy.get(),
-                    configured_secrets=configured_secrets,
-                ) + "\nOnly visual projects are imported. The active models are kept."
+                    configured_secrets=configured_secrets, translate=translate,
+                ) + "\n" + translate("Only visual projects are imported. The active models are kept.")
             else:
                 rows = project_rows[0]
                 if not rows:
@@ -15596,15 +15648,13 @@ def main(argv=None, *, _dpi_context_active=False):
                 prepared = _prepare_visual_import(rows)
                 labels = _learning_preview_visual_labels(rows)
                 name = _safe_configured_text(Path(path).name, configured_secrets)
-                preview_text = (
-                    f"{name}\n"
-                    f"Import {len(rows)} validated visual example(s) into {len(prepared)} review project(s)?\n"
-                    f"Labels: {labels}\n"
+                preview_text = name + "\n" + translate(
+                    "Import {0} validated visual example(s) into {1} review project(s)?\nLabels: {2}\n"
                     "The visual rows are review data only. No PlayStyle or temporal model is activated by this action. "
                     "No capture, input or AI permission is restored."
-                )
-            summary, hashes = learning_zip_import_preview(review, preview_text)
-            title = "Review v7 visual projects" if is_v7 else "Review visual learning bundle"
+                ).format(len(rows), len(prepared), labels)
+            summary, hashes = learning_zip_import_preview(review, preview_text, translate=translate)
+            title = translate("Review v7 visual projects" if is_v7 else "Review visual learning bundle")
             accepted = confirm_scrolled_preview(tk, ttk, root, title, summary, hash_details=hashes)
         except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
             status.set(
@@ -17592,6 +17642,7 @@ def main(argv=None, *, _dpi_context_active=False):
         if learning_replacement_snapshot()[:2] != base[:2]:
             status.set("The learning data changed before review. Open the ZIP again.")
             return False
+        translate = zip_preview_translator()
         candidate = review.project
         is_visual_bundle = (
             hasattr(candidate, "play_style") and hasattr(candidate, "temporal_policy")
@@ -17608,14 +17659,14 @@ def main(argv=None, *, _dpi_context_active=False):
             if candidate.play_style is None and not projects:
                 status.set("The bundle contains no learning data to import.")
                 return False
-            title = f"Review validated v{review.version} learning bundle"
+            title = translate("Review validated v{0} learning bundle").format(review.version)
         else:
-            title = "Replace local learning data"
+            title = translate("Replace local learning data")
         preview = format_learning_candidate_preview(
             candidate, path, imitation_strategy.get(),
-            configured_secrets=current_configured_secrets(),
+            configured_secrets=current_configured_secrets(), translate=translate,
         )
-        summary, hashes = learning_zip_import_preview(review, preview)
+        summary, hashes = learning_zip_import_preview(review, preview, translate=translate)
         confirmed = confirm_scrolled_preview(tk, ttk, root, title, summary, hash_details=hashes)
         if confirmed is not True:
             status.set("Learning ZIP load cancelled. The current learning data was kept.")
@@ -19966,8 +20017,18 @@ def main(argv=None, *, _dpi_context_active=False):
             except Exception:
                 return True
 
+        def clear_local_lookup_worker():
+            local_lookup_busy[0] = False
+            local_lookup_cancel[0] = None
+            local_lookup_queue[0] = None
+            local_lookup_thread[0] = None
+            local_lookup_after[0] = None
+
         def finish_local_lookup(token, operation, snapshot, cancel_event, result_queue, thread):
             nonlocal ai_config
+            if (local_lookup_thread[0] is not thread or local_lookup_queue[0] is not result_queue
+                    or local_lookup_cancel[0] is not cancel_event):
+                return
             if thread.is_alive():
                 try:
                     local_lookup_after[0] = root.after(
@@ -19977,12 +20038,11 @@ def main(argv=None, *, _dpi_context_active=False):
                     )
                 except Exception:
                     cancel_event.set()
+                    clear_local_lookup_worker()
+                    if dialog_is_current():
+                        local_model_status.set("The local model check could not be completed.")
                 return
-            local_lookup_busy[0] = False
-            local_lookup_cancel[0] = None
-            local_lookup_queue[0] = None
-            local_lookup_thread[0] = None
-            local_lookup_after[0] = None
+            clear_local_lookup_worker()
             try:
                 outcome, value = result_queue.get_nowait()
             except Empty:
@@ -20076,73 +20136,83 @@ def main(argv=None, *, _dpi_context_active=False):
             if local_lookup_busy[0]:
                 local_model_status.set("A local model check is still finishing. Wait before starting another.")
                 return
-            if not ollama_local_discovery_slots.acquire(blocking=False):
-                local_model_status.set("A local model check is still finishing. Wait before starting another.")
-                return
             if operation == "use":
                 selected = local_model_choice.get()
                 matches = tuple(item for item in local_model_candidates[0] if item.name == selected)
                 if len(matches) != 1 or identity is not matches[0]:
-                    ollama_local_discovery_slots.release()
                     local_model_status.set("List installed local models and select one before using it.")
                     return
                 identity = matches[0]
-            else:
-                if operation == "verify_typed":
-                    typed_model_value = model_name.get().strip()
-                    if not typed_model_value:
-                        ollama_local_discovery_slots.release()
-                        local_model_status.set("Type a model ID before verifying it.")
-                        return
-                else:
-                    typed_model_value = None
-                invalidate_local_lookup()
-            local_lookup_serial[0] += 1
-            token = local_lookup_serial[0]
+            elif operation == "verify_typed":
+                typed_model_value = model_name.get().strip()
+                if not typed_model_value:
+                    local_model_status.set("Type a model ID before verifying it.")
+                    return
+
             cancel_event = Event()
             result_queue = Queue(maxsize=1)
-            snapshot = local_lookup_snapshot()
-            endpoint_value = endpoint.get()
-            modality_value = modality.get()
-            local_lookup_cancel[0] = cancel_event
-            local_lookup_busy[0] = True
-            local_lookup_queue[0] = result_queue
-            local_model_proof[0] = None
-            local_model_status.set(
-                "Checking local model metadata only. No prompt, image or game data is sent."
-            )
-
-            def worker():
-                try:
-                    current = lambda: not cancel_event.is_set() and local_lookup_serial[0] == token
-                    client = OllamaLocalClient()
-                    if operation == "list":
-                        value = client.list_models(endpoint_value, is_current=current)
-                    elif operation == "verify_typed":
-                        value = client.verify_model(
-                            endpoint_value, typed_model_value, modality_value,
-                            is_current=current,
-                        )
-                    else:
-                        value = client.verify_model(
-                            endpoint_value, identity.name, modality_value,
-                            expected_identity=identity, is_current=current,
-                        )
-                    result = ("ok", value)
-                except OllamaLocalError as error:
-                    result = ("error", str(error))
-                except Exception:
-                    result = ("error", "The local model check could not be completed.")
-                try:
-                    result_queue.put_nowait(result)
-                except Exception:
-                    pass
-                finally:
-                    ollama_local_discovery_slots.release()
-
-            thread = Thread(target=worker, name="shadowplayer-ollama-local-check", daemon=True)
-            local_lookup_thread[0] = thread
+            handoff_lock = Lock()
+            if not ollama_local_discovery_slots.acquire(blocking=False):
+                local_model_status.set("A local model check is still finishing. Wait before starting another.")
+                return
+            # OpenAI-Codex_SourceCode05: only the side that claims the lease can release it.
+            handoff_pending = True
             try:
+                if operation != "use":
+                    invalidate_local_lookup()
+                local_lookup_serial[0] += 1
+                token = local_lookup_serial[0]
+                snapshot = local_lookup_snapshot()
+                endpoint_value = endpoint.get()
+                modality_value = modality.get()
+                local_lookup_cancel[0] = cancel_event
+                local_lookup_busy[0] = True
+                local_lookup_queue[0] = result_queue
+                local_model_proof[0] = None
+                local_model_status.set(
+                    "Checking local model metadata only. No prompt, image or game data is sent."
+                )
+
+                def worker():
+                    nonlocal handoff_pending
+                    with handoff_lock:
+                        if not handoff_pending:
+                            return
+                        handoff_pending = False
+                    try:
+                        def current():
+                            return not cancel_event.is_set() and local_lookup_serial[0] == token
+
+                        if not current():
+                            return
+                        try:
+                            client = OllamaLocalClient()
+                            if operation == "list":
+                                value = client.list_models(endpoint_value, is_current=current)
+                            elif operation == "verify_typed":
+                                value = client.verify_model(
+                                    endpoint_value, typed_model_value, modality_value,
+                                    is_current=current,
+                                )
+                            else:
+                                value = client.verify_model(
+                                    endpoint_value, identity.name, modality_value,
+                                    expected_identity=identity, is_current=current,
+                                )
+                            result = ("ok", value)
+                        except OllamaLocalError as error:
+                            result = ("error", str(error))
+                        except Exception:
+                            result = ("error", "The local model check could not be completed.")
+                        try:
+                            result_queue.put_nowait(result)
+                        except Exception:
+                            pass
+                    finally:
+                        ollama_local_discovery_slots.release()
+
+                thread = Thread(target=worker, name="shadowplayer-ollama-local-check", daemon=True)
+                local_lookup_thread[0] = thread
                 local_lookup_after[0] = root.after(
                     40, lambda: finish_local_lookup(
                         token, operation, snapshot, cancel_event, result_queue, thread,
@@ -20151,17 +20221,17 @@ def main(argv=None, *, _dpi_context_active=False):
                 thread.start()
             except Exception:
                 cancel_event.set()
-                if local_lookup_after[0] is not None:
+                with handoff_lock:
+                    if handoff_pending:
+                        handoff_pending = False
+                        ollama_local_discovery_slots.release()
+                scheduled = local_lookup_after[0]
+                clear_local_lookup_worker()
+                if scheduled is not None:
                     try:
-                        root.after_cancel(local_lookup_after[0])
+                        root.after_cancel(scheduled)
                     except Exception:
                         pass
-                    local_lookup_after[0] = None
-                if not thread.is_alive():
-                    ollama_local_discovery_slots.release()
-                local_lookup_busy[0] = False
-                local_lookup_cancel[0] = None
-                local_lookup_thread[0] = None
                 local_model_status.set("The local model check could not be started. No model was selected.")
 
         def list_installed_local_models():
@@ -21590,6 +21660,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 reason, _safe_visual_display_text(reason),
                 review_suggestion.reason,
                 _safe_visual_display_text(review_suggestion.reason),
+                _safe_visual_display_text(reason, preserve_boundaries=False),
+                _safe_visual_display_text(review_suggestion.reason, preserve_boundaries=False),
             ]
             if review_config is not None:
                 sensitive_values.extend((review_config.model, review_config.endpoint))
@@ -21659,6 +21731,8 @@ def main(argv=None, *, _dpi_context_active=False):
                     reason, _safe_visual_display_text(reason),
                     review_suggestion.reason,
                     _safe_visual_display_text(review_suggestion.reason),
+                    _safe_visual_display_text(reason, preserve_boundaries=False),
+                    _safe_visual_display_text(review_suggestion.reason, preserve_boundaries=False),
                 ]
                 if review_config is not None:
                     post_stop_secrets.extend((review_config.model, review_config.endpoint))
@@ -21722,6 +21796,8 @@ def main(argv=None, *, _dpi_context_active=False):
                     reason, _safe_visual_display_text(reason),
                     review_suggestion.reason,
                     _safe_visual_display_text(review_suggestion.reason),
+                    _safe_visual_display_text(reason, preserve_boundaries=False),
+                    _safe_visual_display_text(review_suggestion.reason, preserve_boundaries=False),
                 ]
                 if review_config is not None:
                     post_sync_values.extend((review_config.model, review_config.endpoint))
@@ -21872,8 +21948,10 @@ def main(argv=None, *, _dpi_context_active=False):
                 model, review_examples, selected, excluded_ids=excluded,
                 include_review=numeric_selection_review_choice.get(),
             )
-            preview_text, _, _ = format_numeric_selection_preview(selection).partition("\nZIP entries\n")
-            preview_text = preview_text.removesuffix(f" · SHA-256 {selection.package.sha256}")
+            translate = zip_preview_translator()
+            preview_text = format_numeric_selection_preview(
+                selection, translate=translate, include_integrity_details=False,
+            )
         except (OSError, ValueError, TypeError, RuntimeError, MemoryError) as error:
             status.set("The selected examples cannot be exported. " + str(error))
             return
@@ -21897,10 +21975,11 @@ def main(argv=None, *, _dpi_context_active=False):
                 status.set("That file already exists. Choose a new name.")
                 return
             summary, hashes = learning_zip_preview_details(
-                selection.package, f"Destination {destination.name}\n\n{preview_text}",
+                selection.package, translate("Destination {0}").format(destination.name) + "\n\n" + preview_text,
+                translate=translate, summary_only=True,
             )
             confirmed = confirm_scrolled_preview(
-                tk, ttk, root, "Review selected numeric examples", summary, hash_details=hashes,
+                tk, ttk, root, translate("Review selected numeric examples"), summary, hash_details=hashes,
             )
             if confirmed is not True:
                 status.set("Export cancelled. No copy was saved.")
@@ -21929,6 +22008,7 @@ def main(argv=None, *, _dpi_context_active=False):
         import hashlib
         from pathlib import Path
 
+        translate = zip_preview_translator()
         try:
             selected_visual_snapshot = visual_project_export_snapshot(
                 visual_projects,
@@ -21991,18 +22071,22 @@ def main(argv=None, *, _dpi_context_active=False):
         log_secret_snapshot = tuple(current_configured_secrets()) if wants_log else ()
         log_bytes = None
         log_preview = ""
+        log_integrity = ""
         if wants_log:
             try:
                 log_bytes = prepare_monitor_log_bytes(
                     log_entries_snapshot, log_reviews_snapshot,
                     configured_secrets=log_secret_snapshot,
                 )
-                log_preview = (
-                    f"Selected output: operation/review log (.json) · "
-                    f"{len(log_entries_snapshot)} status event(s) · "
-                    f"{len(log_reviews_snapshot)} review record(s) · "
-                    f"{len(log_bytes):,} bytes · SHA-256 {hashlib.sha256(log_bytes).hexdigest()}.\n"
+                log_preview = translate(
+                    "Selected output: operation/review log (.json) · {0} status event(s) · "
+                    "{1} review record(s) · {2} bytes."
+                ).format(len(log_entries_snapshot), len(log_reviews_snapshot), f"{len(log_bytes):,}")
+                log_preview += "\n" + translate(
                     "This is separate from the learning ZIP and contains only the frozen entries above."
+                )
+                log_integrity = translate("Operation/review log (.json) · SHA-256 {0}").format(
+                    hashlib.sha256(log_bytes).hexdigest(),
                 )
             except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
                 report("Operation log preview failed; no files were saved. Check the selected log data and try again.")
@@ -22085,10 +22169,11 @@ def main(argv=None, *, _dpi_context_active=False):
                         package_plan,
                         visual_groups if len(visual_groups) > 1 else visual_groups[0],
                         configured_secrets=current_configured_secrets(),
+                        translate=translate, include_integrity_details=False,
                     )
                     if not include_play_style and wants_play_style:
-                        package_review += (
-                            "\n\nThe selected ZIP contains only the reviewed visual projects; "
+                        package_review += "\n\n" + translate(
+                            "The selected ZIP contains only the reviewed visual projects; "
                             "no trained PlayStyle model was included."
                         )
                 else:
@@ -22108,7 +22193,9 @@ def main(argv=None, *, _dpi_context_active=False):
                             model, source_category=category,
                             consent_scope="this_local_export_only",
                         )
-                    package_review = format_package_preview(package_plan)
+                    package_review = format_package_preview(
+                        package_plan, translate=translate, include_integrity_details=False,
+                    )
                 if include_review:
                     package_plan = prepare_review_provenance_preview(package_plan, review_examples)
                     if visual_groups:
@@ -22116,43 +22203,44 @@ def main(argv=None, *, _dpi_context_active=False):
                             package_plan,
                             visual_groups if len(visual_groups) > 1 else visual_groups[0],
                             configured_secrets=current_configured_secrets(),
+                            translate=translate, include_integrity_details=False,
                         )
                     else:
-                        package_review = format_package_preview(package_plan)
+                        package_review = format_package_preview(
+                            package_plan, translate=translate, include_integrity_details=False,
+                        )
             except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
                 report("Learning ZIP preview failed; no files were saved. Recorded, trained and reviewed rows must match.")
                 return
 
             if include_play_style:
-                package_review += (
-                    "\n\nSelected output: learning ZIP (.zip). The current ZIP format keeps the trained "
+                package_review += "\n\n" + translate(
+                    "Selected output: learning ZIP (.zip). The current ZIP format keeps the trained "
                     "model and numeric learning rows together; they cannot be separated. "
                     "Pending or unreviewed Teach rows are excluded and must be reviewed separately."
                 )
                 if known_round_flags and not include_review:
-                    package_review += (
-                        f"\nKnown Teach round-status rows: {known_round_flags} "
-                        f"({known_interrupted} known interrupted). ZIP versions 1–7 do not store each "
+                    package_review += "\n" + translate(
+                        "Known Teach round-status rows: {0} ({1} known interrupted). ZIP versions 1–7 do not store each "
                         "row's round-completion flag; completion status is unknown after reload."
-                    )
+                    ).format(known_round_flags, known_interrupted)
                 if contains_ai_rows and not include_review:
-                    package_review += (
-                        "\nReviewed AI annotations retain their source category in an ordinary learning ZIP, "
+                    package_review += "\n" + translate(
+                        "Reviewed AI annotations retain their source category in an ordinary learning ZIP, "
                         "but their local/cloud mode reloads as unknown. Use Learning data > Preview and export "
                         "comparison set to preserve known modes for comparison; that file does not save a model."
                     )
             if log_bytes is not None:
-                package_review += (
-                    "\n\nA separate operation/review log (.json) is also selected. It may contain "
+                package_review += "\n\n" + translate(
+                    "A separate operation/review log (.json) is also selected. It may contain "
                     "timestamps, status, selected rectangle coordinates, model names, and review reasons. "
-                    "Inspect it before sharing; it is not part of the learning ZIP.\n" + log_preview
-                )
+                    "Inspect it before sharing; it is not part of the learning ZIP."
+                ) + "\n" + log_preview
         elif log_bytes is not None:
-            package_review = (
+            package_review = translate(
                 "Save only the separate local operation/review log (.json)? It may contain timestamps, "
-                "status, selected rectangle coordinates, model names, and review reasons. Inspect it before sharing.\n\n"
-                + log_preview
-            )
+                "status, selected rectangle coordinates, model names, and review reasons. Inspect it before sharing."
+            ) + "\n\n" + log_preview + "\n" + log_integrity
 
         if not export_context_is_current(log_watch, context):
             report("The selected export content changed during preview; no files were saved.")
@@ -22211,28 +22299,34 @@ def main(argv=None, *, _dpi_context_active=False):
             return
 
         if package_path is not None:
-            package_review = (
-                f"Destination: {package_path.name} (.zip)\n\n" + package_review
+            package_review = translate("Destination: {0}\n\n{1}").format(
+                f"{package_path.name} (.zip)", package_review,
             )
         if log_path is not None and package_path is None:
-            package_review = f"Destination: {log_path.name} (.json)\n\n" + package_review
+            package_review = translate("Destination: {0}\n\n{1}").format(
+                f"{log_path.name} (.json)", package_review,
+            )
         elif log_path is not None:
-            package_review += f"\nSelected JSON destination: {log_path.name} (.json)."
+            package_review += "\n" + translate("Selected JSON destination: {0} (.json).").format(log_path.name)
         if not export_context_is_current(log_watch, context):
             report("The selected export data or workspace changed before confirmation; no files were saved.")
             return
+        title = translate("Review local export")
         if package_plan is not None:
             try:
-                summary, hashes = learning_zip_preview_details(package_plan, package_review)
+                summary, hashes = learning_zip_preview_details(
+                    package_plan, package_review, translate=translate, summary_only=True,
+                )
             except (ValueError, TypeError, MemoryError):
                 report(zip_preview_label("The learning ZIP preview could not be verified; no files were saved."))
                 return
-            confirmed = confirm_scrolled_preview(
-                tk, ttk, root, "Review local export", summary, hash_details=hashes,
-            )
+            if log_bytes is not None:
+                hashes += "\n" + log_integrity
+            confirmed = confirm_scrolled_preview(tk, ttk, root, title, summary, hash_details=hashes)
         else:
-            confirmed = messagebox.askokcancel(
-                "Review local export", package_review, parent=root, default=messagebox.CANCEL,
+            # Translate the captions above without sending rendered file details through a second lookup.
+            confirmed = native_messagebox.askokcancel(
+                title, package_review, parent=root, default=native_messagebox.CANCEL,
             )
         if not export_context_is_current(log_watch, context):
             report("The selected export data, review ledger, or workspace changed during confirmation; no files were saved.")

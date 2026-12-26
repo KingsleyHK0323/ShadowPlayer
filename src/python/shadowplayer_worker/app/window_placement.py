@@ -300,8 +300,23 @@ def _apply_dialog_geometry(dialog, geometry, width, height):
     return True
 
 
+def _has_mapped_transient_owner(root, dialog):
+    try:
+        tk = root.tk
+        return (
+            root is not dialog
+            and tk is not None
+            and dialog.tk is tk
+            and root.winfo_ismapped() == 1
+            and str(dialog.transient()) == str(root)
+        )
+    except Exception:
+        # Tk can no longer verify the relationship if either window was destroyed.
+        return False
+
+
 def configure_settings_dialog(root, dialog, *, linux_api=None) -> None:
-    """Place the current Settings dialog or let the previous screen-based layout apply."""
+    """Place Settings using the verified work area or size it for the fallback."""
     from shadowplayer_worker.privacy.privacy_notice import notice_dialog_geometry
 
     work_area = None
@@ -316,10 +331,11 @@ def configure_settings_dialog(root, dialog, *, linux_api=None) -> None:
 
             work_area = settings_work_area(root, linux_api)
     except Exception:
-        # Platform geometry is optional. A missing or failed provider leaves the old layout.
+        # Platform geometry is optional. A missing or failed provider uses the fallback.
         pass
 
-    if _valid_rect(work_area):
+    has_work_area = _valid_rect(work_area)
+    if has_work_area:
         width = work_area[2] - work_area[0]
         height = work_area[3] - work_area[1]
         if width >= 320 and height >= 320:
@@ -350,4 +366,9 @@ def configure_settings_dialog(root, dialog, *, linux_api=None) -> None:
         if min(width, height) <= 1:
             return
         left, top = (screen_width - width) // 2, (screen_height - height) // 2
-    _apply_dialog_geometry(dialog, f"{width}x{height}+{left}+{top}", width, height)
+    geometry = f"{width}x{height}"
+    # Without verified coordinates, let the window manager place an owned transient.
+    if (has_work_area or sys.platform not in ("win32", "linux")
+            or not _has_mapped_transient_owner(root, dialog)):
+        geometry += f"+{left}+{top}"
+    _apply_dialog_geometry(dialog, geometry, width, height)

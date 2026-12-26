@@ -26,6 +26,12 @@ _MSI_ORIGINAL_SOURCE = (
     "the official MSI for the installed version. Do not rename an MSI from another version. "
     "This may not resolve the issue.")
 
+_OFFER_DETAILS = (
+    "Source: {0}\nVersion: {1}\nPublisher: KingsleyHK0323 (unsigned)\n"
+    "File: {2}\nSize: {3} bytes\nSHA-256: {4}"
+)
+
+
 # Each row is en-US, en-GB, zh-HK, zh-TW, zh-CN.
 MESSAGES = {
     "Software updates": ("Software updates", "Software updates", "軟件更新", "軟體更新", "软件更新"),
@@ -134,7 +140,7 @@ MESSAGES = {
         "有較新的發行版本。此平台目前尚無可驗證的套件。",
         "有较新的发行版本。此平台暂未提供可验证的软件包。"),
     "Update verification failed or was cancelled.": ("Update verification failed or was cancelled.", "Update verification failed or was cancelled.", "更新核實失敗或已取消。", "更新核實失敗或已取消。", "更新核实失败或已取消。"),
-    "Source: {0}\nVersion: {1}\nPublisher: KingsleyHK0323 (unsigned)\nFile: {2}\nSize: {3} bytes\nSHA-256: {4}": (
+    _OFFER_DETAILS: (
         "Source: {0}\nVersion: {1}\nPublisher: KingsleyHK0323 (unsigned)\nFile: {2}\nSize: {3} bytes\nSHA-256: {4}",
         "Source: {0}\nVersion: {1}\nPublisher: KingsleyHK0323 (unsigned)\nFile: {2}\nSize: {3} bytes\nSHA-256: {4}",
         "來源：{0}\n版本：{1}\n發行者：KingsleyHK0323（未簽署）\n檔案：{2}\n大小：{3} 位元組\nSHA-256：{4}",
@@ -166,6 +172,7 @@ MESSAGES = {
         "封存檔已核實。關閉 ShadowPlayer 後，解壓至新資料夾並手動替換安裝。",
         "封存檔已核實。關閉 ShadowPlayer 後，解壓縮至新資料夾並手動替換安裝。",
         "压缩包已核实。关闭 ShadowPlayer 后，解压到新文件夹并手动替换安装。"),
+    "No": ("No", "No", "否", "否", "否"),
     "Cancel": ("Cancel", "Cancel", "取消", "取消", "取消"),
     "Close": ("Close", "Close", "關閉", "關閉", "关闭"),
 }
@@ -188,6 +195,104 @@ def _wait_for_exit(process, cancelled):
         except TimeoutExpired:
             continue
     return None
+
+
+def _ask_package_confirmation(parent, title, message, *, action_text, no_text):
+    """Show the complete package review with a scrollable, read-only text area."""
+    import tkinter as tk
+    from tkinter import ttk
+
+    # OpenAI-Codex_SourceCode01: keep both decisions outside the scrolling details.
+    try:
+        previous_focus = parent.focus_displayof()
+        previous_grab = parent.grab_current()
+        if previous_grab is not None and previous_grab.grab_status() != "local":
+            return False
+        dialog = tk.Toplevel(parent)
+    except tk.TclError:
+        return False
+    accepted = False
+    ready = False
+
+    def decline(_event=None):
+        dialog.destroy()
+        return "break"
+
+    def accept(_event=None):
+        nonlocal accepted
+        accepted = ready
+        dialog.destroy()
+        return "break"
+
+    try:
+        dialog.title(title)
+        dialog.transient(parent)
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill="both", expand=True)
+        footer = ttk.Frame(frame)
+        footer.pack(side="bottom", fill="x", pady=(8, 0))
+        cancel = ttk.Button(footer, name="package_review_no", text=no_text,
+                            command=decline, default="active")
+        cancel.pack(fill="x", pady=(0, 4))
+        proceed = ttk.Button(footer, name="package_review_accept", text=action_text, command=accept)
+        proceed.pack(fill="x")
+
+        body = ttk.Frame(frame)
+        body.pack(fill="both", expand=True)
+        summary = tk.Text(body, name="package_review_text", width=42, height=12,
+                          wrap="char", padx=6, pady=6, takefocus=True)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=summary.yview)
+        scrollbar.pack(side="right", fill="y")
+        summary.pack(side="left", fill="both", expand=True)
+        summary.configure(yscrollcommand=scrollbar.set)
+        summary.insert("1.0", message)
+        summary.configure(state="disabled")
+
+        def scroll(distance, unit):
+            summary.yview_scroll(distance, unit)
+            return "break"
+
+        def move_focus(backward=False):
+            (summary.tk_focusPrev() if backward else summary.tk_focusNext()).focus_set()
+            return "break"
+
+        summary.bind("<Tab>", lambda _event: move_focus())
+        summary.bind("<Shift-Tab>", lambda _event: move_focus(backward=True))
+        summary.bind("<ISO_Left_Tab>", lambda _event: move_focus(backward=True))
+        for key, distance, unit in (("<Prior>", -1, "pages"), ("<Next>", 1, "pages"),
+                                    ("<Up>", -1, "units"), ("<Down>", 1, "units")):
+            summary.bind(key, lambda _event, step=distance, count=unit: scroll(step, count))
+        dialog.bind("<Escape>", decline)
+        dialog.bind("<Return>", decline)
+        proceed.bind("<Return>", accept)
+        dialog.protocol("WM_DELETE_WINDOW", decline)
+
+        dialog.update_idletasks()
+        max_width, max_height = dialog.maxsize()
+        dialog.minsize(min(max_width, footer.winfo_reqwidth() + 24),
+                       min(max_height, footer.winfo_reqheight() + 104))
+        if not dialog.winfo_viewable():
+            dialog.wait_visibility()
+        dialog.grab_set()
+        cancel.focus_set()
+        ready = True
+        parent.wait_window(dialog)
+    except tk.TclError:
+        return False
+    finally:
+        try:
+            if dialog.winfo_exists():
+                dialog.destroy()
+            if (previous_grab is not None and parent.winfo_exists() and previous_grab.winfo_viewable()
+                    and parent.grab_current() is None):
+                previous_grab.grab_set()
+            if (parent.winfo_exists() and previous_focus is not None and previous_focus.winfo_viewable()
+                    and previous_focus.winfo_toplevel() is parent
+                    and parent.focus_displayof() in (None, parent)):
+                previous_focus.focus_set()
+        except (tk.TclError, KeyError):
+            pass  # The owner may have closed while the confirmation was visible.
+    return accepted and bool(parent.winfo_exists())
 
 
 def open_update_dialog(parent, *, current_version, platform, channel, language=None,
@@ -434,6 +539,19 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
         return modal(lambda: messagebox.askyesno(
             tr("Software updates"), message, parent=window, default="no"))
 
+    def offer_details(offer):
+        return (f"https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/{offer.tag}",
+                offer.version, offer.name, offer.size, offer.sha256)
+
+    def confirm_offer(offer, question, action):
+        code = locale_code()
+        details = translate(_OFFER_DETAILS, code).format(*offer_details(offer))
+        message = f"{details}\n\n{translate(question, code)}"
+        return modal(lambda: _ask_package_confirmation(
+            window, translate("Software updates", code), message,
+            action_text=translate(action, code), no_text=translate("No", code),
+        )) is True
+
     def submit(operation, function):
         generation = state["generation"]
         if unavailable() or not current(generation):
@@ -466,13 +584,15 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
     def download():
         generation = state["generation"]
         offer = state["offer"]
-        if not current(generation) or unavailable() or not offer or state["verified"]:
+        if (not current(generation) or unavailable() or not offer or state["verified"]
+                or offer.kind != state["selection"]):
             return
-        if not confirm(tr("Download this file to a folder you choose?")) or not current(generation):
+        approved = confirm_offer(offer, "Download this file to a folder you choose?", "Download")
+        if not current(generation) or not approved or state["offer"] is not offer:
             return
         folder = modal(lambda: filedialog.askdirectory(
             parent=window, title=tr("Choose download folder"), mustexist=True))
-        if not current(generation) or not folder:
+        if not current(generation) or not folder or state["offer"] is not offer:
             return
         set_status("Downloading and verifying…")
         submit("download", lambda: service.download(offer, folder, consent=True, cancel=cancelled))
@@ -482,18 +602,18 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
         verified = state["verified"]
         if not current(generation) or unavailable() or not can_open_verified(verified):
             return
-        if not confirm(tr("Open the verified installer now?")) or not current(generation):
+        offer = verified.offer
+        if state["offer"] is not offer:
+            return
+        approved = confirm_offer(offer, "Open the verified installer now?", "Open installer")
+        if (not current(generation) or not approved or state["verified"] is not verified
+                or state["offer"] is not offer):
             return
         submit("install", lambda: service.install(verified, consent=True, cancel=cancelled))
 
     def show_offer(value):
         set_status(*(package_guidance(value.kind) or ("Software updates",)))
-        set_details(
-            "Source: {0}\nVersion: {1}\nPublisher: KingsleyHK0323 (unsigned)\n"
-            "File: {2}\nSize: {3} bytes\nSHA-256: {4}",
-            f"https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/{value.tag}",
-            value.version, value.name, value.size, value.sha256,
-        )
+        set_details(_OFFER_DETAILS, *offer_details(value))
 
     def selection_changed(*_args):
         chosen = selected_package.get()

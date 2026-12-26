@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
 import math
@@ -771,6 +771,7 @@ def review_scope_reading_scene(
                 ambiguous_scene_indices.update(indices)
 
     by_key = {(item.kind, item.index): item for item in verification.observations}
+    event_overrides: dict[int, VerifiedObservation] = {}
     located = []
     needs_review = []
     reported_kinds = set()
@@ -801,6 +802,22 @@ def review_scope_reading_scene(
             item.confidence, tuple(reasons),
         )
         (located if status == "located" else needs_review).append(record)
+        # OpenAI-Codex_SourceCode03: carry scene review decisions into the pixel view and locator.
+        if status == "needs_review" and (item.adoptable or item.reasons != record.reasons):
+            event_overrides[index] = replace(item, adoptable=False, reasons=record.reasons)
+
+    if event_overrides:
+        observations = tuple(
+            event_overrides.get(item.index, item) if item.kind == "event" else item
+            for item in verification.observations
+        )
+        verification = replace(
+            verification,
+            observations=observations,
+            evidence_sufficient=not verification.conflicts and any(
+                item.adoptable for item in observations
+            ),
+        )
     unreported_kinds = tuple(sorted(SCENE_REPORTABLE_KINDS - reported_kinds))
     return ScopeSceneReview(
         tuple(located), tuple(needs_review), unreported_kinds,

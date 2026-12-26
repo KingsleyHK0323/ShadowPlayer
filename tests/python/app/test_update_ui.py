@@ -247,6 +247,11 @@ class UpdateUITests(unittest.TestCase):
             Frame=Widget, Label=Widget, Button=Widget, Radiobutton=Widget, Scrollbar=Widget)
         tk.messagebox = types.SimpleNamespace(askyesno=self.ask)
         tk.filedialog = types.SimpleNamespace(askdirectory=self.folder)
+        # Keep the existing modal stubs and their ordered consent assertions.
+        self.package_prompt = ui._ask_package_confirmation
+        prompt = patch.object(ui, "_ask_package_confirmation", side_effect=self.ask_package)
+        self.package_confirmation = prompt.start()
+        self.addCleanup(prompt.stop)
         modules = patch.dict(sys.modules, {"tkinter": tk})
         modules.start()
         self.addCleanup(modules.stop)
@@ -261,6 +266,9 @@ class UpdateUITests(unittest.TestCase):
         self.service.check.return_value = self.offer
         self.service.download.return_value = self.verified
         self.service.install.return_value = Mock(wait=Mock(return_value=0))
+
+    def ask_package(self, parent, title, message, *, action_text, no_text):
+        return self.ask(title, message, parent=parent, default="no")
 
     def button(self, key):
         return next(w for w in self.root.widgets if w.options.get("text") == key
@@ -1690,11 +1698,159 @@ class UpdateUITests(unittest.TestCase):
         self.assertIs(self.service.install.call_args.kwargs["consent"], True)
         self.assertEqual(
             [call.args[1] for call in self.ask.call_args_list],
-            ["Download this file to a folder you choose?", "Open the verified installer now?",
-             "Open the verified installer now?"],
+            [
+                "Source: https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.2\n"
+                "Version: 1.0.2\nPublisher: KingsleyHK0323 (unsigned)\n"
+                f"File: synthetic.deb\nSize: 10 bytes\nSHA-256: {'a' * 64}\n\n{action}"
+                for action in ("Download this file to a folder you choose?",
+                               "Open the verified installer now?", "Open the verified installer now?")
+            ],
         )
         self.assertTrue(all(call.kwargs["default"] == "no" for call in self.ask.call_args_list))
         self.button("Cancel").invoke()
+
+    def test_package_prompts_repeat_the_same_review_in_each_language_before_dispatch(self):
+        # OpenAI-Codex_SourceCode01
+        self.offer.name = "ShadowPlayer_1.0.2_x64-setup.exe"
+        self.verified.path = Path("synthetic-folder") / self.offer.name
+        labels = {
+            "en-US": ("Source: ", "Version: ", "Publisher: KingsleyHK0323 (unsigned)", "File: ", "Size: 10 bytes"),
+            "en-GB": ("Source: ", "Version: ", "Publisher: KingsleyHK0323 (unsigned)", "File: ", "Size: 10 bytes"),
+            "zh-HK": ("來源：", "版本：", "發行者：KingsleyHK0323（未簽署）", "檔案：", "大小：10 位元組"),
+            "zh-TW": ("來源：", "版本：", "發行者：KingsleyHK0323（未簽署）", "檔案：", "大小：10 位元組"),
+            "zh-CN": ("来源：", "版本：", "发布者：KingsleyHK0323（未签名）", "文件：", "大小：10 字节"),
+        }
+        actions = ("Download this file to a folder you choose?", "Open the verified installer now?")
+        for language, (source, version, publisher, filename, size) in labels.items():
+            with self.subTest(language=language):
+                self.root.widgets.clear()
+                self.ask.reset_mock()
+                self.folder.reset_mock()
+                self.service.reset_mock()
+                self.package_confirmation.reset_mock()
+                self.ask.side_effect = [False, True, False, True]
+                order = Mock()
+                order.attach_mock(self.ask, "ask")
+                order.attach_mock(self.folder, "folder")
+                order.attach_mock(self.service.download, "download")
+                order.attach_mock(self.service.install, "install")
+
+                window = ui.open_update_dialog(
+                    self.root, current_version="1.0.1", platform="windows", channel="release",
+                    language=language, service=self.service, kind="setup", _offer=self.offer,
+                )
+                window.run_idle()
+                download = self.button(ui.translate("Download", language))
+                install = self.button(ui.translate("Open installer", language))
+                download.invoke()
+                self.folder.assert_not_called()
+                self.service.download.assert_not_called()
+                download.invoke()
+                window.tick()
+                install.invoke()
+                self.service.install.assert_not_called()
+                install.invoke()
+
+                expected_details = (
+                    f"{source}https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.2\n"
+                    f"{version}1.0.2\n{publisher}\n{filename}{self.offer.name}\n{size}\n"
+                    f"SHA-256: {'a' * 64}"
+                )
+                calls = self.package_confirmation.call_args_list
+                self.assertEqual(
+                    [call.args[2] for call in calls],
+                    [f"{expected_details}\n\n{ui.translate(action, language)}"
+                     for action in (actions[0], actions[0], actions[1], actions[1])],
+                )
+                self.assertEqual(
+                    [call.kwargs["action_text"] for call in calls],
+                    [ui.translate(action, language)
+                     for action in ("Download", "Download", "Open installer", "Open installer")],
+                )
+                self.assertTrue(all(
+                    call.args[0] is window and call.kwargs["no_text"] ==
+                    ("No" if language.startswith("en-") else "否") for call in calls
+                ))
+                self.assertTrue(all(call.kwargs["default"] == "no" for call in self.ask.call_args_list))
+                self.assertEqual([call[0] for call in order.mock_calls],
+                                 ["ask", "ask", "folder", "download", "ask", "ask", "install"])
+                self.assertIs(self.service.download.call_args.args[0], self.offer)
+                self.assertIs(self.service.install.call_args.args[0], self.verified)
+                self.assertTrue(all(str(self.verified.path) not in call.args[2] for call in calls))
+                self.button(ui.translate("Cancel", language)).invoke()
+
+    def test_installer_review_cannot_dispatch_after_revocation_or_closing(self):
+        for interruption in ("revoke", "close"):
+            with self.subTest(interruption=interruption):
+                self.root.widgets.clear()
+                self.ask.reset_mock(side_effect=True)
+                self.service.reset_mock()
+                allowed = [True]
+                window = ui.open_update_dialog(
+                    self.root, current_version="1.0.1", platform="windows", channel="release",
+                    language="en-US", service=self.service, kind="setup", _offer=self.offer,
+                    permission_current=lambda: allowed[0],
+                )
+                window.run_idle()
+                self.button("Download").invoke()
+                window.tick()
+
+                def interrupt(*_args, **_kwargs):
+                    if interruption == "revoke":
+                        allowed[0] = False
+                    else:
+                        self.button("Cancel").invoke()
+                    return True
+
+                self.ask.side_effect = interrupt
+                self.button("Open installer").invoke()
+                self.assertEqual(self.ask.call_count, 2)
+                self.assertTrue(window.closed)
+                self.service.download.assert_called_once()
+                self.service.install.assert_not_called()
+
+    def test_package_review_keeps_unbroken_text_scrollable_and_defaults_to_no(self):
+        parent = Window(self.root)
+        parent.grab_current = Mock(return_value=None)
+        dialog = Window(parent)
+        dialog.destroy = Mock(side_effect=lambda: setattr(dialog, "closed", True))
+        dialog.update_idletasks = Mock()
+        dialog.grab_set = Mock()
+        message = "Source: https://example.invalid/" + "long-path/" * 12 + "\nSHA-256: " + "a" * 64
+        tkinter = sys.modules["tkinter"]
+
+        class Summary(Widget):
+            insert = Mock()
+            yview = Mock()
+            yview_scroll = Mock()
+
+        def use_default(target):
+            self.assertIs(target, dialog)
+            summary = next(w for w in self.root.widgets if w.options.get("name") == "package_review_text")
+            cancel = next(w for w in self.root.widgets if w.options.get("name") == "package_review_no")
+            proceed = next(w for w in self.root.widgets if w.options.get("name") == "package_review_accept")
+            self.assertEqual(summary.options["wrap"], "char")
+            self.assertEqual(summary.options["state"], "disabled")
+            self.assertTrue(summary.options["takefocus"])
+            summary.insert.assert_called_once_with("1.0", message)
+            summary.bindings["<Next>"](None)
+            summary.yview_scroll.assert_called_once_with(1, "pages")
+            self.assertEqual(cancel.options["default"], "active")
+            self.assertTrue(cancel.focused)
+            self.assertFalse(proceed.focused)
+            self.assertIs(cancel.parent, proceed.parent)
+            self.assertIsNot(cancel.parent, summary.parent)
+            self.assertEqual(dialog.bindings["<Return>"](None), "break")
+
+        parent.wait_window = use_default
+        with (
+            patch.object(tkinter, "Toplevel", return_value=dialog),
+            patch.object(tkinter, "Text", Summary, create=True),
+        ):
+            self.assertFalse(self.package_prompt(parent, "Software updates", message,
+                                                 action_text="Download", no_text="No"))
+        self.assertTrue(dialog.closed)
+        dialog.grab_set.assert_called_once()
 
     def test_tar_is_manual_and_never_offers_install(self):
         self.offer.kind = "tar"

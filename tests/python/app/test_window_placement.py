@@ -284,6 +284,12 @@ class ConfigureSettingsDialogTests(unittest.TestCase):
     def dialog(width=1920, height=1080):
         return Mock(winfo_screenwidth=Mock(return_value=width), winfo_screenheight=Mock(return_value=height))
 
+    def transient_dialog(self, root, width=1920, height=1080):
+        dialog = self.dialog(width, height)
+        dialog.tk = root.tk
+        dialog.transient.return_value = str(root)
+        return dialog
+
     def test_cross_monitor_windows_root_uses_its_verified_negative_work_area(self):
         client = (-400, 100, 100, 700)
         root = fake_root(client)
@@ -291,7 +297,7 @@ class ConfigureSettingsDialogTests(unittest.TestCase):
         reader = Mock()
         reader.read.return_value = (client, (-1920, 0, 0, 1080), (-1920, 40, 0, 1080))
         reader.settings_frame_size.return_value = (16, 40)
-        dialog = self.dialog()
+        dialog = self.transient_dialog(root)
         with patch.object(placement.sys, "platform", "win32"), patch.object(
             placement, "_Win32WorkAreaApi", return_value=reader,
         ):
@@ -394,7 +400,7 @@ class ConfigureSettingsDialogTests(unittest.TestCase):
 
         root = fake_root((-1700, 80, -900, 680))
         root.tk.call.side_effect = ("win32", "8.6.15")
-        dialog = self.dialog()
+        dialog = self.transient_dialog(root)
         dialog.geometry.side_effect = (RuntimeError("synthetic Tk rejection"), None)
         with patch.object(placement.sys, "platform", "win32"), patch.object(
             placement, "_windows_settings_work_area", return_value=((-1920, 40, 0, 1080), (16, 40)),
@@ -404,6 +410,71 @@ class ConfigureSettingsDialogTests(unittest.TestCase):
             call("1024x820+-1480+130"), call("1024x820+448+130"),
         ])
         dialog.minsize.assert_called_once_with(320, 320)
+
+    def test_mapped_transient_keeps_position_with_the_window_manager_on_each_platform(self):
+        linux_api = object()
+        helper = ModuleType("shadowplayer_worker.app.linux_work_area")
+        helper.settings_work_area = Mock(side_effect=OSError("synthetic unavailable work area"))
+        # Both secondary-monitor owners report the same screen dimensions as the primary.
+        for platform, owner_rect in (
+            ("win32", (-1700, 80, -900, 680)),
+            ("linux", (2050, 80, 2850, 680)),
+        ):
+            with self.subTest(platform=platform):
+                root = fake_root(owner_rect)
+                dialog = self.transient_dialog(root)
+                with patch.object(placement.sys, "platform", platform), patch.object(
+                    placement, "_windows_settings_work_area", return_value=None,
+                ) as windows_area, patch.dict(sys.modules, {helper.__name__: helper}):
+                    placement.configure_settings_dialog(root, dialog, linux_api=linux_api)
+                self.assertEqual(dialog.method_calls, [
+                    call.winfo_screenwidth(),
+                    call.winfo_screenheight(),
+                    call.transient(),
+                    call.geometry("1024x820"),
+                    call.minsize(320, 320),
+                ])
+                if platform == "win32":
+                    windows_area.assert_called_once_with(root)
+                else:
+                    windows_area.assert_not_called()
+                    helper.settings_work_area.assert_called_once_with(root, linux_api)
+
+    def test_missing_mismatched_or_unmapped_transient_owner_uses_screen_center(self):
+        for reason in ("other_owner", "no_owner", "other_interpreter", "unmapped", "query_failed"):
+            with self.subTest(reason=reason):
+                root = fake_root((2050, 80, 2850, 680), mapped=int(reason != "unmapped"))
+                dialog = self.transient_dialog(root)
+                if reason == "other_owner":
+                    dialog.transient.return_value = ".other"
+                elif reason == "no_owner":
+                    dialog.transient.return_value = ""
+                elif reason == "other_interpreter":
+                    dialog.tk = object()
+                elif reason == "query_failed":
+                    dialog.transient.side_effect = RuntimeError("synthetic Tk rejection")
+                with patch.object(placement.sys, "platform", "linux"):
+                    placement.configure_settings_dialog(root, dialog)
+                dialog.geometry.assert_called_once_with("1024x820+448+130")
+                dialog.minsize.assert_called_once_with(320, 320)
+                if reason in ("other_interpreter", "unmapped"):
+                    dialog.transient.assert_not_called()
+                else:
+                    dialog.transient.assert_called_once_with()
+
+    def test_tiny_transient_screen_preserves_clearance_without_forcing_position(self):
+        root = fake_root((2050, 80, 2250, 260))
+        with patch.object(placement.sys, "platform", "linux"):
+            small = self.transient_dialog(root, 300, 280)
+            placement.configure_settings_dialog(root, small)
+            small.geometry.assert_called_once_with("260x220")
+            small.minsize.assert_called_once_with(260, 220)
+
+            no_clearance = self.transient_dialog(root, 26, 30)
+            placement.configure_settings_dialog(root, no_clearance)
+            no_clearance.transient.assert_not_called()
+            no_clearance.geometry.assert_not_called()
+            no_clearance.minsize.assert_not_called()
 
     def test_tiny_screen_uses_fitting_size_or_leaves_the_window_manager_in_control(self):
         root = fake_root((0, 0, 300, 280), mapped=0)

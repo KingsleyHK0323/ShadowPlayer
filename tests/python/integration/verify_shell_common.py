@@ -2060,8 +2060,13 @@ def _check_manual_update_flow(root, language):
     title = translate("Software updates")
     check_prompt = (translate("Allow a GitHub release check?") + "\n"
                     + translate("GitHub will receive a request. No account token is sent."))
-    download_prompt = translate("Download this file to a folder you choose?")
-    install_prompt = translate("Open the verified installer now?")
+    expected_details = (
+        "Source: https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v9.8.7\n"
+        f"Version: 9.8.7\nPublisher: KingsleyHK0323 (unsigned)\n"
+        f"File: {filename}\nSize: 2468 bytes\nSHA-256: {offer.sha256}"
+    )
+    download_prompt = expected_details + "\n\n" + translate("Download this file to a folder you choose?")
+    install_prompt = expected_details + "\n\n" + translate("Open the verified installer now?")
     prompts = deque((
         (check_prompt, False, ()),
         (check_prompt, True, ()),
@@ -2119,7 +2124,7 @@ def _check_manual_update_flow(root, language):
         raise AssertionError("Hosted update attempted a native operation")
 
     def ask(title_value, message, *, parent, default):
-        if (not prompts or title_value != title or not dialogs
+        if (not prompts or title_value != title or not dialogs or message != check_prompt
                 or parent is not dialogs[-1] or default != "no"):
             raise AssertionError("Unexpected hosted update confirmation")
         expected, result, before = prompts.popleft()
@@ -2239,6 +2244,91 @@ def _check_manual_update_flow(root, language):
             return any(item.winfo_class() == "TLabel" and item.winfo_viewable()
                        and displayed_text(item) == text for item in widgets(dialog))
 
+        def review_package(owner, action, expected_message):
+            # OpenAI-Codex_SourceCode01: drive the real modal while its owner waits.
+            if not prompts or owner is not dialogs[-1]:
+                raise AssertionError("Unexpected hosted package review")
+            expected, approve, before = prompts.popleft()
+            if expected != expected_message or tuple(calls) != before:
+                raise AssertionError("Hosted update acted before its package review")
+            existing = set(owner.winfo_children())
+            deadline = time.monotonic() + 2.5
+            pending = None
+            failure = None
+            answered = False
+
+            def owned_reviews():
+                return [item for item in owner.winfo_children() if item not in existing
+                        and isinstance(item, tk.Toplevel) and item.master is owner]
+
+            def named_control(review, name, kind):
+                matches = [item for item in widgets(review) if item.winfo_toplevel() is review
+                           and item.winfo_name() == name and item.winfo_class() == kind]
+                if len(matches) != 1:
+                    raise AssertionError("Hosted package review control is missing or ambiguous")
+                return matches[0]
+
+            def answer():
+                nonlocal pending, failure, answered
+                pending = None
+                reviews = []
+                try:
+                    if not owner.winfo_exists():
+                        raise AssertionError("Hosted package review owner was closed")
+                    reviews = owned_reviews()
+                    if len(reviews) > 1:
+                        raise AssertionError("Hosted package review is not unique")
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("Hosted package review did not become ready")
+                    if not reviews or not reviews[0].winfo_viewable():
+                        pending = root.after(10, answer)
+                        return
+                    review = reviews[0]
+                    if review.title() != title or str(review.transient()) != str(owner):
+                        raise AssertionError("Hosted package review has an unexpected owner or title")
+                    summary = named_control(review, "package_review_text", "Text")
+                    no = named_control(review, "package_review_no", "TButton")
+                    yes = named_control(review, "package_review_accept", "TButton")
+                    if (review.grab_current() is not review or review.focus_get() is not no
+                            or not all(item.winfo_viewable() for item in (summary, no, yes))):
+                        pending = root.after(10, answer)
+                        return
+                    if (summary.get("1.0", "end-1c") != expected or str(summary.cget("state")) != "disabled"
+                            or str(summary.cget("wrap")) != "char"
+                            or displayed_text(no) != translate("No") or str(no.cget("default")) != "active"
+                            or displayed_text(yes) != displayed_text(action)
+                            or not enabled(no) or not enabled(yes) or tuple(calls) != before):
+                        raise AssertionError("Hosted package review changed the verified details or default decision")
+                    if approve:
+                        yes.invoke()
+                    else:
+                        no.event_generate("<KeyPress-Return>", when="now")
+                    if review.winfo_exists():
+                        raise AssertionError("Hosted package review did not dismiss after the decision")
+                    answered = True
+                except Exception as error:
+                    failure = (error if isinstance(error, AssertionError) else
+                               AssertionError("Unexpected hosted package review exception"))
+                    if not reviews and owner.winfo_exists():
+                        owner.destroy()
+                    for review in reviews:
+                        if review.winfo_exists():
+                            review.destroy()
+
+            pending = root.after(0, answer)
+            try:
+                action.invoke()
+            finally:
+                if pending is not None:
+                    root.after_cancel(pending)
+                if owner.winfo_exists():
+                    for review in owned_reviews():
+                        review.destroy()
+            if failure is not None:
+                raise failure
+            if not answered:
+                raise AssertionError("Hosted update did not show a package review")
+
         with (
             patch.object(update_ui, "open_update_dialog", observe_dialog),
             patch.object(update_ui, "UpdateService", side_effect=lambda: service),
@@ -2266,29 +2356,24 @@ def _check_manual_update_flow(root, language):
                 if not enabled(check) or enabled(download) or enabled(install) or calls or workers:
                     raise AssertionError("Update actions were enabled before a release check")
                 check.invoke()
-                expected_details = (
-                    "Source: https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v9.8.7\n"
-                    f"Version: 9.8.7\nPublisher: KingsleyHK0323 (unsigned)\n"
-                    f"File: {filename}\nSize: 2468 bytes\nSHA-256: {offer.sha256}"
-                )
                 _wait_for_update_ui(root, lambda: contains_label(dialog, expected_details))
                 if calls != ["check"] or len(workers) != 1 or not enabled(download) or enabled(install):
                     raise AssertionError("A confirmed release check started a second action")
 
-                download.invoke()
+                review_package(dialog, download, download_prompt)
                 if calls != ["check"] or len(workers) != 1 or chosen_folders or not enabled(download):
                     raise AssertionError("Refusing download reached the folder or worker")
-                download.invoke()
+                review_package(dialog, download, download_prompt)
                 if (calls != ["check"] or len(workers) != 1
                         or chosen_folders != [""] or not enabled(download) or enabled(install)):
                     raise AssertionError("Cancelling folder selection reached the download worker")
-                download.invoke()
+                review_package(dialog, download, download_prompt)
                 _wait_for_update_ui(root, lambda: enabled(install))
                 if (calls != ["check", "download"] or len(workers) != 2 or enabled(download)
                         or not contains_label(dialog, str(verified.path)) or tuple(folder.iterdir())):
                     raise AssertionError("The synthetic verified download was not displayed safely")
 
-                install.invoke()
+                review_package(dialog, install, install_prompt)
                 if calls != ["check", "download"] or len(workers) != 2:
                     raise AssertionError("Refusing installer confirmation reached the install worker")
                 button(dialog, translate("Cancel")).invoke()
@@ -2324,13 +2409,13 @@ def _check_manual_update_flow(root, language):
                 if calls != ["check"] or len(workers) != 1 or not enabled(download) or enabled(install):
                     raise AssertionError("Affirmative release check bypassed a confirmation")
 
-                download.invoke()
+                review_package(dialog, download, download_prompt)
                 _wait_for_update_ui(root, lambda: enabled(install))
                 if (calls != ["check", "download"] or len(workers) != 2 or service.handoffs
                         or enabled(download) or not contains_label(dialog, str(verified.path))):
                     raise AssertionError("Verified download bypassed installer confirmation")
 
-                install.invoke()
+                review_package(dialog, install, install_prompt)
                 if enabled(install) or enabled(download):
                     raise AssertionError("Update commands remained enabled during handoff")
                 install.invoke()

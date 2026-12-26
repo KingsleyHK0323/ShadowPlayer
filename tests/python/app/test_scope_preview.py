@@ -3392,6 +3392,7 @@ class ScopeTests(unittest.TestCase):
     def test_reviewed_zip_paths_require_confirmation_and_apply_only_the_reviewed_project(self):
         # OpenAI-Codex_SourceCode05
         from zipfile import ZipFile
+        from shadowplayer_worker.app import display_language
         from shadowplayer_worker.learning import learning_package as package
         from shadowplayer_worker.learning.learning_review import examples_from_rows
 
@@ -3449,11 +3450,22 @@ class ScopeTests(unittest.TestCase):
             ("load_visual_project", v7, 7, "Review v7 visual projects", "accept"),
             ("load_visual_project", v4, 4, None, "no-visual-projects"),
         )
-        for entry, plan, version, prompt, decision in cases:
-            with self.subTest(entry=entry, version=version, decision=decision):
+        # Keep every original case and repeat cancellation and visual-only import across locales.
+        localized_cases = tuple((case, code) for case in (cases[7], cases[9])
+                                for code in display_language.LANGUAGE_NAMES if code != "en-US")
+        for (entry, plan, version, prompt, decision), locale in (
+            tuple((case, "en-US") for case in cases) + localized_cases
+        ):
+            with self.subTest(entry=entry, version=version, decision=decision, locale=locale):
                 with tempfile.TemporaryDirectory() as directory:
                     path = Path(directory) / "synthetic.zip"
                     path.write_bytes(plan.data)
+
+                    def translate(template):
+                        self.assertNotIn(path.name, template)
+                        self.assertNotIn(plan.sha256, template)
+                        return display_language.text(template, locale)
+
                     root = object()
                     current_model = object()
                     current_projects = (object(),)
@@ -3476,6 +3488,7 @@ class ScopeTests(unittest.TestCase):
                         imitation_strategy=SimpleNamespace(get=Mock(return_value="PlayStyle")),
                         format_learning_candidate_preview=format_learning_candidate_preview,
                         learning_zip_import_preview=scope_module.learning_zip_import_preview,
+                        zip_preview_translator=lambda: translate,
                         current_configured_secrets=Mock(return_value=()),
                         _contains_configured_secret=scope_module._contains_configured_secret,
                         _safe_configured_text=scope_module._safe_configured_text,
@@ -3514,21 +3527,25 @@ class ScopeTests(unittest.TestCase):
                         self.assertIs(tk, env["tk"])
                         self.assertIs(ttk, env["ttk"])
                         self.assertIs(parent, root)
-                        self.assertEqual(title, prompt)
+                        self.assertEqual(title, translate(prompt))
                         self.assertEqual(reviewed[0].version, version)
                         self.assertIn(path.name, summary)
-                        self.assertIn(f"ZIP format: v{version} · {len(plan.data):,} bytes", summary)
+                        self.assertIn(translate("ZIP format: v{0} · {1} bytes").format(
+                            version, f"{len(plan.data):,}",
+                        ), summary)
                         if version in (4, 5):
-                            self.assertIn(f"PlayStyle: {model.sample_count} sample(s).", summary)
+                            self.assertIn(translate("PlayStyle: {0} sample(s).").format(model.sample_count), summary)
                         self.assertNotIn(str(path.parent), summary)
                         self.assertNotIn("SHA-256", summary)
                         self.assertNotIn(plan.sha256, summary)
-                        self.assertEqual(hash_details.splitlines()[0],
-                                         f"Archive: {len(plan.data):,} bytes · SHA-256 {plan.sha256}")
+                        self.assertEqual(hash_details.splitlines()[0], translate(
+                            "Archive: {0} bytes · SHA-256 {1}",
+                        ).format(f"{len(plan.data):,}", plan.sha256))
                         with ZipFile(BytesIO(plan.data)) as archive:
                             self.assertCountEqual(hash_details.splitlines()[1:], (
-                                f"{name}: {len(archive.read(name)):,} bytes · SHA-256 "
-                                f"{hashlib.sha256(archive.read(name)).hexdigest()}"
+                                translate("{0}: {1} bytes · SHA-256 {2}").format(
+                                    name, f"{len(archive.read(name)):,}", hashlib.sha256(archive.read(name)).hexdigest(),
+                                )
                                 for name in archive.namelist()
                             ))
                         if decision == "replaced-file":
@@ -3605,6 +3622,22 @@ class ScopeTests(unittest.TestCase):
             configured_secrets=("synthetic-secret-marker",),
         )
         self.assertNotIn("synthetic-secret-marker", summary)
+
+        from shadowplayer_worker.app import display_language
+
+        for locale in display_language.LANGUAGE_NAMES:
+            with self.subTest(locale=locale):
+                def translate(template):
+                    self.assertNotIn("synthetic-secret-marker", template)
+                    self.assertNotIn(".zip", template)
+                    return display_language.text(template, locale)
+
+                translated = format_learning_candidate_preview(
+                    candidate, "synthetic-secret-marker.zip", "PlayStyle",
+                    configured_secrets=("synthetic-secret-marker",), translate=translate,
+                )
+                self.assertNotIn("synthetic-secret-marker", translated)
+                self.assertIn(translate("PlayStyle: {0} sample(s).").format(20), translated)
 
     def test_old_and_reviewed_learning_zip_loaders_share_the_local_path_guard(self):
         for reader in (scope_module.load_local_learning_package, scope_module._load_local_learning_review):
@@ -4075,6 +4108,7 @@ class ScopeTests(unittest.TestCase):
         # OpenAI-Codex_SourceCode05
         from hashlib import sha256
         from textwrap import indent
+        from shadowplayer_worker.app import display_language
 
         source = Path(scope_module.__file__)
         tree = ast.parse(source.read_text(encoding="utf-8"))
@@ -4118,9 +4152,10 @@ class ScopeTests(unittest.TestCase):
                         prepare_learning_bundle_preview=lambda *_args, **_kwargs: plan,
                         format_visual_bundle_preview=lambda *_args, **_kwargs: "Reviewed ZIP",
                         current_configured_secrets=tuple, _contains_configured_secret=lambda *_: False,
-                        learning_zip_preview_details=lambda *_: ("Review", "Hash"),
+                        learning_zip_preview_details=lambda *_args, **_kwargs: ("Review", "Hash"),
                         confirm_scrolled_preview=lambda *_args, **_kwargs: confirmed,
                         zip_preview_label=lambda message: message,
+                        zip_preview_translator=lambda: lambda template: template,
                         filedialog=SimpleNamespace(asksaveasfilename=lambda **_: destination),
                         root=None, tk=None, ttk=None, save_package_preview=save,
                         verify_exported_bytes=lambda *_: readback, record_recent_project=recent,
@@ -4133,6 +4168,59 @@ class ScopeTests(unittest.TestCase):
                     self.assertIn(expected, local.set.call_args.args[0])
                     self.assertEqual(save.call_count, writes)
                     self.assertEqual(recent.call_count, int(ready and confirmed and readback == "verified"))
+
+            # The log-only path asks with translated captions and opaque file facts.
+            log_destination = Path(directory) / "colour {0} 審核.json"
+            log_bytes = b'{"synthetic":true}'
+            digest = sha256(log_bytes).hexdigest()
+            native_dialog = Mock(return_value=False)
+            raw_model_write = Mock()
+            log_write = Mock()
+            for locale in display_language.LANGUAGE_NAMES:
+                with self.subTest(log_locale=locale):
+                    native_dialog.reset_mock()
+
+                    def translate(template):
+                        self.assertNotIn(log_destination.name, template)
+                        self.assertNotIn(digest, template)
+                        return display_language.text(template, locale)
+
+                    status = Mock()
+                    root = object()
+                    log_capture = Mock(return_value=log_bytes)
+                    env = dict(
+                        status=status, visual_project_export_snapshot=lambda *_: (),
+                        visual_projects={}, visual_export_tree=None, export_training=option_off,
+                        export_model=option_off, export_review_provenance=option_off,
+                        export_log=SimpleNamespace(get=lambda: True), model=None,
+                        capture_export_context=lambda **_: object(),
+                        prepare_learning_file_dialog=lambda: True, export_context_is_current=lambda *_: True,
+                        current_configured_secrets=tuple, log_lines=("synthetic event",),
+                        ai_reviews=SimpleNamespace(records=()), prepare_monitor_log_bytes=log_capture,
+                        root=root, filedialog=SimpleNamespace(asksaveasfilename=Mock(return_value=str(log_destination))),
+                        zip_preview_translator=lambda: translate,
+                        native_messagebox=SimpleNamespace(askokcancel=native_dialog, CANCEL="cancel"),
+                        messagebox=SimpleNamespace(askokcancel=Mock(side_effect=AssertionError)),
+                        save_package_preview=raw_model_write, write_verified_exclusive=log_write,
+                    )
+                    exec(compiled, env)
+                    env["make_export"]()()
+                    native_dialog.assert_called_once()
+                    title, summary = native_dialog.call_args.args
+                    self.assertEqual(title, translate("Review local export"))
+                    self.assertIn(log_destination.name, summary)
+                    self.assertIn(translate(
+                        "Save only the separate local operation/review log (.json)? It may contain timestamps, "
+                        "status, selected rectangle coordinates, model names, and review reasons. Inspect it before sharing."
+                    ), summary)
+                    self.assertIn(digest, summary)
+                    self.assertEqual(native_dialog.call_args.kwargs, {"parent": root, "default": "cancel"})
+                    log_capture.assert_called_once_with(("synthetic event",), (), configured_secrets=())
+                    env["messagebox"].askokcancel.assert_not_called()
+                    raw_model_write.assert_not_called()
+                    log_write.assert_not_called()
+                    self.assertFalse(log_destination.exists())
+                    self.assertEqual(status.set.call_args.args[0], "Export cancelled. No files were saved.")
 
     def test_startup_update_waits_for_an_idle_visible_home_window(self):
         # OpenAI-Codex_SourceCode05
@@ -5387,11 +5475,13 @@ class ScopeTests(unittest.TestCase):
 
     def test_selected_numeric_zip_folds_details_and_writes_only_the_confirmed_exact_plan(self):
         # OpenAI-Codex_SourceCode05
+        from functools import wraps
+        from itertools import product
+        from shadowplayer_worker.app import display_language
         from shadowplayer_worker.perception.numeric_selection import format_numeric_selection_preview
-
         source = ast.parse(inspect.getsource(scope_module.main))
-        callback = next(node for node in ast.walk(source)
-                        if isinstance(node, ast.FunctionDef) and node.name == "export_numeric_selection")
+        callbacks = {node.name: node for node in ast.walk(source) if isinstance(node, ast.FunctionDef)}
+        callbacks_to_compile = [callbacks[name] for name in ("run_one_export_at_a_time", "export_numeric_selection")]
         model = PlayStyle()
         for index in range(20):
             action = -1 if index < 10 else 1
@@ -5404,22 +5494,31 @@ class ScopeTests(unittest.TestCase):
             reloaded_prediction=(-1, "supported"), review_fields=None,
             selected_count=20, total_count=20,
         )
-        for decision in ("cancel", "accept", "destination-changed"):
-            with self.subTest(decision=decision), tempfile.TemporaryDirectory() as directory:
-                path = Path(directory) / "numeric-copy.zip"
+        for decision, locale in product(("cancel", "accept", "destination-changed"), display_language.LANGUAGE_NAMES):
+            with self.subTest(decision=decision, locale=locale), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "colour {0} 數值.zip"
+
+                def translate(template):
+                    for fact in (path.name, plan.sha256, *(member.sha256 for member in plan.entries)):
+                        self.assertNotIn(fact, template)
+                    return display_language.text(template, locale)
 
                 def confirm(_tk, _ttk, _root, title, summary, *, hash_details):
-                    self.assertEqual(title, "Review selected numeric examples")
+                    self.assertEqual(title, translate("Review selected numeric examples"))
+                    self.assertTrue(env["export_operation_active"][0])
+                    self.assertIs(_root, env["root"])
+                    self.assertIsNone(env["export_numeric_selection"]())
                     self.assertFalse(path.exists())
                     self.assertIn(path.name, summary)
-                    self.assertIn("ZIP v4", summary)
+                    self.assertIn(translate("ZIP v{0} · {1} bytes").format(4, len(plan.data)), summary)
                     self.assertNotIn("SHA-256", summary)
-                    self.assertIn(f"Archive: {len(plan.data):,} bytes · SHA-256 {plan.sha256}", hash_details)
+                    self.assertIn(translate("Archive: {0} bytes · SHA-256 {1}").format(
+                        f"{len(plan.data):,}", plan.sha256,
+                    ), hash_details)
                     for member in plan.entries:
-                        self.assertIn(
-                            f"{member.name}: {member.size_bytes:,} bytes · SHA-256 {member.sha256}",
-                            hash_details,
-                        )
+                        self.assertIn(translate("{0}: {1} bytes · SHA-256 {2}").format(
+                            member.name, f"{member.size_bytes:,}", member.sha256,
+                        ), hash_details)
                     if decision == "destination-changed":
                         path.write_bytes(b"keep existing file")
                     return decision != "cancel"
@@ -5435,29 +5534,53 @@ class ScopeTests(unittest.TestCase):
                     export_context_is_current=Mock(return_value=True),
                     comparison_holdout_for_selection=Mock(return_value=()),
                     prepare_numeric_selection=Mock(return_value=selection),
-                    numeric_selection_review_choice=SimpleNamespace(get=lambda: False),
+                    numeric_selection_review_choice=SimpleNamespace(get=lambda: False, set=Mock()),
+                    wraps=wraps, export_operation_active=[False],
+                    export_button=Mock(), learning_export_button=Mock(), export_comparison_button=Mock(),
+                    visual_export_button=Mock(), export_numeric_button=Mock(),
+                    visual_project=SimpleNamespace(examples=()),
+                    update_export_button=Mock(), update_review_selection_controls=Mock(),
                     format_numeric_selection_preview=format_numeric_selection_preview,
                     status=SimpleNamespace(set=Mock()), tk=object(), ttk=object(), root=object(),
                     filedialog=SimpleNamespace(asksaveasfilename=Mock(return_value=str(path))), Path=Path,
                     learning_zip_preview_details=scope_module.learning_zip_preview_details,
+                    zip_preview_translator=lambda: translate,
                     confirm_scrolled_preview=Mock(side_effect=confirm),
                     save_package_preview=Mock(wraps=save_package_preview),
                     verify_exported_bytes=Mock(wraps=verify_exported_bytes),
                 )
-                exec(compile(ast.Module(body=[callback], type_ignores=[]), "<scope callback>", "exec"), env)
+                exec(compile(ast.Module(body=callbacks_to_compile, type_ignores=[]),
+                             "<scope callback>", "exec"), env)
                 env["export_numeric_selection"]()
                 env["confirm_scrolled_preview"].assert_called_once()
+                self.assertFalse(env["export_operation_active"][0])
+                env["numeric_selection_review_choice"].set.assert_called_once_with(False)
+                env["update_review_selection_controls"].assert_called_once_with(invalidate=False)
+                env["export_numeric_button"].configure.assert_called_once_with(state="disabled")
+                env["prepare_numeric_selection"].assert_called_once_with(
+                    model, (), ("1",), excluded_ids=(), include_review=False,
+                )
+                env["filedialog"].asksaveasfilename.assert_called_once_with(
+                    parent=env["root"], title="Export selected examples",
+                    filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
+                    defaultextension=".zip", confirmoverwrite=False,
+                )
                 if decision == "accept":
                     self.assertIs(env["save_package_preview"].call_args.args[0], plan)
                     env["save_package_preview"].assert_called_once_with(plan, path)
                     env["verify_exported_bytes"].assert_called_once_with(path, plan.data)
+                    self.assertIn("saved and verified", env["status"].set.call_args.args[0])
                     self.assertEqual(path.read_bytes(), plan.data)
                 else:
                     env["save_package_preview"].assert_not_called()
                     env["verify_exported_bytes"].assert_not_called()
                     if decision == "cancel":
+                        env["status"].set.assert_called_with("Export cancelled. No copy was saved.")
                         self.assertFalse(path.exists())
                     else:
+                        env["status"].set.assert_called_with(
+                            "The selection or destination changed. No copy was saved.",
+                        )
                         self.assertEqual(path.read_bytes(), b"keep existing file")
 
     def test_learning_zip_confirmation_defaults_to_cancel_and_preserves_write_gates(self):
@@ -5503,6 +5626,9 @@ class ScopeTests(unittest.TestCase):
         self.assertLess(line_for("prepare_package_preview"), line_for("format_package_preview"))
         self.assertLess(line_for("format_package_preview"), line_for("askokcancel"))
         self.assertLess(line_for("askokcancel"), line_for("save_package_preview"))
+        self.assertLess(line_for("format_package_preview"), line_for("learning_zip_preview_details"))
+        self.assertLess(line_for("learning_zip_preview_details"), line_for("confirm_scrolled_preview"))
+        self.assertLess(line_for("confirm_scrolled_preview"), line_for("save_package_preview"))
         preview_call = next(node for node in calls
                             if isinstance(node.func, ast.Name)
                             and node.func.id == "prepare_package_preview")
@@ -8823,12 +8949,12 @@ class ScopeTests(unittest.TestCase):
             ai_config_label=FakeVar(), status=FakeVar(),
             invalidate_analysis=Mock(), clear_reading_baseline=Mock(), update_ai_buttons=Mock(),
             messagebox=SimpleNamespace(showerror=Mock()),
-            OllamaLocalClient=lambda: fake_client,
+            OllamaLocalClient=Mock(return_value=fake_client),
             VerifiedLocalModel=VerifiedLocalModel,
             ollama_local_discovery_slots=BoundedSemaphore(1),
             _contains_configured_secret=scope_module._contains_configured_secret,
             current_configured_secrets=lambda: (),
-            Empty=Empty, Queue=Queue, Thread=ImmediateThread, Event=Event,
+            Empty=Empty, Queue=Queue, Thread=ImmediateThread, Event=Event, Lock=Lock,
             BoundedSemaphore=BoundedSemaphore,
             linux_api=None,
             _create_ai_provider_viewport=lambda *_args: (object(), Widget()),
@@ -8863,7 +8989,103 @@ class ScopeTests(unittest.TestCase):
         list_button = next(widget for widget in reversed(widgets)
                            if widget.options.get("text") == "List installed local models")
         self.assertEqual(list_button.options["state"], "normal")
+        lookup = inspect.getclosurevars(list_button.options["command"]).nonlocals["start_local_lookup"]
+        lookup_state = inspect.getclosurevars(lookup).nonlocals
+
+        def assert_lookup_reset():
+            self.assertIs(lookup_state["local_lookup_busy"][0], False)
+            for name in ("local_lookup_after", "local_lookup_queue", "local_lookup_cancel", "local_lookup_thread"):
+                self.assertIsNone(lookup_state[name][0], name)
+            self.assertEqual(fake_root.callbacks, {})
+            self.assertIsNone(get_config())
+            self.assertIsNone(get_proof())
+
+        def assert_lease_available():
+            slots = env["ollama_local_discovery_slots"]
+            self.assertTrue(slots.acquire(blocking=False))
+            self.assertFalse(slots.acquire(blocking=False))
+            slots.release()
+
+        # OpenAI-Codex_SourceCode05: exercise the same UI command without a real worker or endpoint.
+        env["Thread"] = Mock(side_effect=RuntimeError("synthetic constructor failure"))
         list_button.options["command"]()
+        env["Thread"].assert_called_once()
+        env["OllamaLocalClient"].assert_not_called()
+        self.assertEqual(events, [])
+        assert_lookup_reset()
+        assert_lease_available()
+
+        env["Thread"] = ImmediateThread
+        with patch.object(fake_root, "after", side_effect=RuntimeError("synthetic scheduler failure")):
+            list_button.options["command"]()
+        env["OllamaLocalClient"].assert_not_called()
+        self.assertEqual(events, [])
+        assert_lookup_reset()
+        assert_lease_available()
+
+        stale_callbacks = []
+        late_workers = []
+
+        class DelayedFailThread(ImmediateThread):
+            def start(self):
+                stale_callbacks.extend(fake_root.callbacks.values())
+                late_workers.append(self.target)
+                raise RuntimeError("synthetic start failure before handoff")
+
+        env["Thread"] = DelayedFailThread
+        list_button.options["command"]()
+        assert_lookup_reset()
+        self.assertEqual(len(stale_callbacks), 1)
+        self.assertEqual(len(late_workers), 1)
+        late_workers[0]()
+        env["OllamaLocalClient"].assert_not_called()
+        assert_lease_available()
+
+        class FinishedBeforeStartRaised(ImmediateThread):
+            def start(self):
+                self.target()
+                raise RuntimeError("synthetic start failure after worker released the lease")
+
+        env["Thread"] = FinishedBeforeStartRaised
+        list_button.options["command"]()
+        self.assertEqual([item[0] for item in events], ["list"])
+        self.assertFalse(any(widget.options.get("values") == (identity.name,) for widget in widgets))
+        assert_lookup_reset()
+        assert_lease_available()
+        events.clear()
+        env["OllamaLocalClient"].reset_mock()
+
+        deferred = []
+
+        class DeferredThread(ImmediateThread):
+            def start(self):
+                self.started = True
+                deferred.append(self.target)
+
+            def is_alive(self):
+                return self.started
+
+        env["Thread"] = DeferredThread
+        list_button.options["command"]()
+        with patch.object(fake_root, "after", side_effect=RuntimeError("synthetic poll reschedule failure")):
+            fake_root.run_next()
+        assert_lookup_reset()
+        self.assertFalse(env["ollama_local_discovery_slots"].acquire(blocking=False))
+        self.assertEqual(len(deferred), 1)
+        deferred[0]()
+        env["OllamaLocalClient"].assert_not_called()
+        assert_lease_available()
+
+        env["Thread"] = ImmediateThread
+        list_button.options["command"]()
+        retry_queue = lookup_state["local_lookup_queue"][0]
+        retry_after = lookup_state["local_lookup_after"][0]
+        self.assertIsNotNone(retry_queue)
+        self.assertIsNotNone(retry_after)
+        stale_callbacks[0]()
+        self.assertIs(lookup_state["local_lookup_busy"][0], True)
+        self.assertIs(lookup_state["local_lookup_queue"][0], retry_queue)
+        self.assertEqual(lookup_state["local_lookup_after"][0], retry_after)
         fake_root.run_next()
         local_box = next(widget for widget in reversed(widgets)
                          if widget.options.get("values") == (identity.name,))
@@ -12007,6 +12229,63 @@ class VisualKeyboardInputCallbackTests(unittest.TestCase):
         fixture.state["visual_frame_captured_at_ms"] = frame_id * 10
         fixture.clock[0] = 1.0 + frame_id / 100.0
         self.assertTrue(fixture.callbacks["bind_visual_alignment_frame"]())
+
+    def test_record_shown_example_waits_for_new_selected_window_frame_and_respects_revocation(self):
+        # OpenAI-Codex_SourceCode05
+        from shadowplayer_worker.teaching.visual_teaching_runtime import VisualTeachingFrameLedger
+
+        fixture = self._fixture(scope_mode="selected_window")
+        fixture.state["visual_frame_ledger"] = VisualTeachingFrameLedger()
+        record = fixture.callbacks["capture_visual_example"]
+        buttons = fixture.callbacks["update_mouse_record_controls"]
+        button = fixture.state["visual_record_button"]
+        context = fixture.state["visual_alignment_context"]
+        buttons()
+        self.assertEqual(button.state, "normal")
+
+        record()
+        self.assertEqual(len(fixture.project.examples), 1)
+        first = fixture.project.examples
+        self.assertEqual(button.state, "disabled")
+        record()
+        self.assertIs(fixture.project.examples, first)
+        self.assertIn("Wait for a new frame", fixture.state["status"].set.call_args.args[0])
+        self.assertIs(fixture.state["visual_alignment_context"], context)
+        self.assertTrue(fixture.project.action_alignment.owns(context["ticket"]))
+        self.assertEqual(fixture.project.recorder.state, "recording")
+        self.assertTrue(fixture.consent[0])
+        fixture.state["stop_visual_teaching"].assert_not_called()
+        fixture.state["invalidate_teach_round_state"].assert_called_once()
+
+        self._advance_frame(fixture, 2)
+        buttons()
+        self.assertEqual(button.state, "normal")
+        record()
+        self.assertEqual(len(fixture.project.examples), 2)
+        self.assertEqual(button.state, "disabled")
+
+        self._advance_frame(fixture, 3)
+        fixture.consent[0] = False
+        buttons()
+        self.assertEqual(button.state, "disabled")
+        record()
+        self.assertEqual(len(fixture.project.examples), 2)
+        self.assertFalse(fixture.consent[0])
+        self.assertEqual(fixture.state["invalidate_teach_round_state"].call_count, 2)
+
+    def test_expired_recorded_frame_still_takes_the_existing_permission_failure_path(self):
+        from shadowplayer_worker.teaching.visual_teaching_session import MAX_ALIGNED_FRAME_AGE_MS
+
+        fixture = self._fixture(scope_mode="selected_window")
+        record = fixture.callbacks["capture_visual_example"]
+        record()
+        self.assertEqual(len(fixture.project.examples), 1)
+        fixture.clock[0] += (MAX_ALIGNED_FRAME_AGE_MS + 2) / 1000
+        record()
+        self.assertEqual(len(fixture.project.examples), 1)
+        fixture.state["stop_visual_teaching"].assert_called_once_with(
+            "The region or frame permission was invalidated; select it again.",
+        )
 
     def test_direction_started_after_displayed_frame_is_recorded_only_on_next_frame(self):
         fixture = self._fixture(scope_mode="selected_window")

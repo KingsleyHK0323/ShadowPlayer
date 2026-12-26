@@ -269,38 +269,55 @@ def prepare_numeric_selection(policy, examples, selected_ids, *, excluded_ids=()
                             candidate.recorded_samples()[-1][0])
 
 
-def format_numeric_selection_preview(selection):
-    """Describe the frozen copy without listing source rows or other project data."""
+# OpenAI-Codex_SourceCode02: translate preview templates before inserting package facts.
+def format_numeric_selection_preview(selection, *, translate=None,
+                                     include_integrity_details=True):
+    """Describe the frozen copy, optionally leaving integrity details to the caller."""
+    def render(template, *values):
+        if translate is not None:
+            template = translate(template)
+        return template.format(*values)
+
     package = selection.package
     sources = ", ".join(f"{source.replace('_', ' ')} {count}"
                         for source, count in selection.source_counts)
     action, reason = selection.reloaded_prediction
-    prediction = "Unknown" if action is None else f"{type(action).__name__} {action}"
-    entries = "\n".join(f"{entry.name} · {entry.size_bytes} bytes · SHA-256 {entry.sha256}"
-                        for entry in package.entries)
-    if selection.review_fields is None:
-        review_text = "This selection may contain part of a round. Round status and AI mode are not stored in this ZIP.\n"
+    prediction = render("Unknown") if action is None else f"{type(action).__name__} {action}"
+    lines = [
+        render("Export {0} of {1} numeric examples as a separate PlayStyle copy.",
+               selection.selected_count, selection.total_count),
+        render("Sources {0}.", sources),
+        render("The active model and strategy stay unchanged. No Temporal model, visual projects, "
+               "logs or unselected rows are included."),
+    ]
+    fields = selection.review_fields
+    if fields is None:
+        lines.append(render("This selection may contain part of a round. "
+                            "Round status and AI mode are not stored in this ZIP."))
     else:
-        fields = selection.review_fields
-        review_text = (
-            "Status describes the original round, which may be only partly selected.\n"
-            f"Non-AI round status among {len(fields)} selected rows: "
-            f"completed {sum(c is True for c, m in fields)}, "
-            f"interrupted {sum(c is False for c, m in fields)}, "
-            f"not recorded {sum(c is None and m is None for c, m in fields)}.\n"
-            f"Reviewed AI among {len(fields)} selected rows: "
-            f"local {sum(m == 'local' for c, m in fields)}, "
-            f"cloud {sum(m == 'cloud' for c, m in fields)}, "
-            f"not recorded {sum(m == 'unknown' for c, m in fields)}.\n"
-            f"Relative time runs from 0 to {selection.duration_seconds} seconds. "
-            "This does not establish a complete selected round.\n"
-        )
-    return (
-        f"Export {selection.selected_count} of {selection.total_count} numeric examples as a separate PlayStyle copy.\n"
-        f"Sources {sources}.\n"
-        "The active model and strategy stay unchanged. No Temporal model, visual projects, logs or unselected rows are included.\n"
-        + review_text
-        + f"First selected position prediction after reload {prediction} ({reason}). The copy matched before saving.\n"
-        + f"ZIP v{package.manifest['version']} · {package.size_bytes} bytes · SHA-256 {package.sha256}\n"
-        + f"ZIP entries\n{entries}"
-    )
+        lines.extend((
+            render("Status describes the original round, which may be only partly selected."),
+            render("Non-AI round status among {0} selected rows: completed {1}, interrupted {2}, "
+                   "not recorded {3}.",
+                   len(fields), sum(c is True for c, m in fields),
+                   sum(c is False for c, m in fields),
+                   sum(c is None and m is None for c, m in fields)),
+            render("Reviewed AI among {0} selected rows: local {1}, cloud {2}, not recorded {3}.",
+                   len(fields), sum(m == "local" for c, m in fields),
+                   sum(m == "cloud" for c, m in fields), sum(m == "unknown" for c, m in fields)),
+            render("Relative time runs from 0 to {0} seconds. This does not establish "
+                   "a complete selected round.", selection.duration_seconds),
+        ))
+    lines.append(render("First selected position prediction after reload {0} ({1}). "
+                        "The copy matched before saving.", prediction, reason))
+    version = package.manifest["version"]
+    if not include_integrity_details:
+        lines.append(render("ZIP v{0} · {1} bytes", version, package.size_bytes))
+        return "\n".join(lines)
+    lines.extend((
+        render("ZIP v{0} · {1} bytes · SHA-256 {2}", version, package.size_bytes, package.sha256),
+        render("ZIP entries"),
+        "\n".join(render("{0} · {1} bytes · SHA-256 {2}", entry.name, entry.size_bytes, entry.sha256)
+                  for entry in package.entries),
+    ))
+    return "\n".join(lines)

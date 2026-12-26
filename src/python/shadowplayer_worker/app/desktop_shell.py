@@ -16,6 +16,9 @@ from shadowplayer_worker.privacy import privacy_notice
 # Signature: OpenAI-Codex_SourceCode04
 
 _BUTTON_METRIC_TEXT = "MMMMMMMMMMMMMMMM"
+_SIDEBAR_PAD_X = (8, 4)
+_SIDEBAR_PADDING = 8
+_BRAND_ICON_GAP = 6
 
 
 def window_size(requested, screen):
@@ -184,6 +187,7 @@ class DesktopShell:
         self._nav_visible = True
         self._nav_manually_set = False
         self._sidebar_width = None
+        self._sidebar_request = None
         self._language = language.current()
         self._scroll_pages = {}
         self._hosts = {}
@@ -209,24 +213,30 @@ class DesktopShell:
             command=self._toggle_navigation,
         )
         self._nav_toggle.pack(side="left")
-        self.sidebar = ttk.Frame(self.shell, style="Panel.TFrame", padding=8)
-        self.sidebar.grid(row=1, column=0, sticky="nsew", padx=(8, 4), pady=8)
+        self.sidebar = ttk.Frame(self.shell, style="Panel.TFrame", padding=_SIDEBAR_PADDING, width=1)
+        self.sidebar.grid(row=1, column=0, sticky="nsew", padx=_SIDEBAR_PAD_X, pady=8)
+        # The sidebar's capped request owns its width. Its children fill the space it receives.
+        self.sidebar.grid_propagate(False)
         self.sidebar.columnconfigure(0, weight=1)
         self.sidebar.rowconfigure(1, weight=1)
-        brand = ttk.Frame(self.sidebar, style="Panel.TFrame")
-        brand.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        self._brand = ttk.Frame(self.sidebar, style="Panel.TFrame")
+        self._brand.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        self._brand_icon = None
         if icon is not None:
-            ttk.Label(brand, image=icon).pack(side="left", padx=(0, 6))
-        ttk.Label(brand, text="SHADOWPLAYER", style="Section.TLabel").pack(side="left")
+            self._brand_icon = ttk.Label(self._brand, image=icon)
+            self._brand_icon.grid(row=0, column=0, sticky="w", padx=(0, _BRAND_ICON_GAP))
+        self._brand_label = ttk.Label(self._brand, text="SHADOWPLAYER", style="Section.TLabel")
+        self._brand_label.grid(row=0, column=1, sticky="w")
+        self._brand.bind("<Configure>", lambda event: self._fit_sidebar_brand(event.width), add="+")
         nav_area = ttk.Frame(self.sidebar, style="Panel.TFrame")
         nav_area.grid(row=1, column=0, sticky="nsew")
         nav_area.rowconfigure(0, weight=1)
         nav_area.columnconfigure(0, weight=1)
         self._nav_canvas = tk.Canvas(nav_area, background="#101519", highlightthickness=0, width=160)
         self._nav_canvas.grid(row=0, column=0, sticky="nsew")
-        nav_bar = ttk.Scrollbar(nav_area, orient="vertical", command=self._nav_canvas.yview)
-        nav_bar.grid(row=0, column=1, sticky="ns")
-        self._nav_canvas.configure(yscrollcommand=nav_bar.set)
+        self._nav_bar = ttk.Scrollbar(nav_area, orient="vertical", command=self._nav_canvas.yview)
+        self._nav_bar.grid(row=0, column=1, sticky="ns")
+        self._nav_canvas.configure(yscrollcommand=self._nav_bar.set)
         self._nav_content = ttk.Frame(self._nav_canvas, style="Panel.TFrame")
         self._nav_item = self._nav_canvas.create_window(0, 0, anchor="nw", window=self._nav_content)
         self._nav_content.bind("<Configure>", self._sync_navigation_scroll, add="+")
@@ -250,7 +260,10 @@ class DesktopShell:
         settings_button = ttk.Button(self._nav_content, text="Settings", width=0, command=on_settings)
         settings_button.pack(fill="x", pady=(8, 2))
         self.localize(settings_button, "Settings", self._language)
-        ttk.Button(self._nav_content, text="KingsleyHK0323  ↗", command=on_profile).pack(fill="x", pady=2)
+        profile_caption = "KingsleyHK0323  ↗"
+        profile_button = ttk.Button(self._nav_content, text=profile_caption, width=0, command=on_profile)
+        profile_button.pack(fill="x", pady=2)
+        self.localize(profile_button, profile_caption, self._language)
         # Measure native padding without the live caption or its minimum character width.
         # The probe is unmanaged, so changing its request cannot resize the sidebar.
         self._button_sizing_probe = ttk.Button(
@@ -280,7 +293,7 @@ class DesktopShell:
         # OpenAI-Codex_SourceCode03: resizing must respect an explicit sidebar choice.
         self._nav_manually_set = True
         self._nav_visible = not self._nav_visible
-        self._layout_navigation()
+        self._layout_navigation(self.root.winfo_width())
 
     def _resize_navigation(self, width):
         if width <= 1:
@@ -289,15 +302,51 @@ class DesktopShell:
             visible = not navigation_is_narrow(width, self._scale())
             if visible != self._nav_visible:
                 self._nav_visible = visible
-                self._layout_navigation()
+                self._layout_navigation(width)
                 return
-        self._resize_sidebar_column()
+        self._resize_sidebar_column(width)
 
-    def _resize_sidebar_column(self):
-        width = round(180 * self._scale()) if self._nav_visible else 0
-        if width != self._sidebar_width:
-            self._sidebar_width = width
-            self.shell.columnconfigure(0, minsize=width)
+    def _resize_sidebar_column(self, available_width):
+        minimum = 0
+        if self._nav_visible:
+            if available_width <= 1:
+                return
+            # Keep at least half the window for the current page, even at high DPI.
+            cap = available_width // 2
+            minimum = min(round(180 * self._scale()), cap)
+            padx = _SIDEBAR_PAD_X if cap > 2 * sum(_SIDEBAR_PAD_X) else (0, 0)
+            # These natural requests do not depend on the last canvas layout or wordmark visibility.
+            scroll_width = self._nav_canvas.winfo_reqwidth() + self._nav_bar.winfo_reqwidth()
+            content_width = max(scroll_width, sum(self._sidebar_brand_widths()))
+            natural_width = content_width + 2 * _SIDEBAR_PADDING + sum(padx)
+            frame_width = min(cap, max(minimum, natural_width)) - sum(padx)
+            request = (frame_width, padx)
+            if request != self._sidebar_request:
+                self.sidebar.configure(width=frame_width)
+                self.sidebar.grid_configure(padx=padx)
+                self._sidebar_request = request
+            self._fit_sidebar_brand(self._brand.winfo_width())
+        if minimum != self._sidebar_width:
+            self._sidebar_width = minimum
+            self.shell.columnconfigure(0, minsize=minimum)
+
+    def _sidebar_brand_widths(self):
+        icon = self._brand_icon
+        icon_width = icon.winfo_reqwidth() + _BRAND_ICON_GAP if icon is not None else 0
+        return icon_width, self._brand_label.winfo_reqwidth()
+
+    def _fit_sidebar_brand(self, width):
+        if width <= 1:
+            return
+        icon_width, label_width = self._sidebar_brand_widths()
+        show_icon = self._brand_icon is not None and icon_width <= width
+        show_label = label_width + (icon_width if show_icon else 0) <= width
+        for widget, show in ((self._brand_icon, show_icon), (self._brand_label, show_label)):
+            if widget is not None and show != (widget.winfo_manager() == "grid"):
+                if show:
+                    widget.grid()
+                else:
+                    widget.grid_remove()
 
     def _resize_navigation_viewport(self, event):
         if event.width > 1 and event.width != self._nav_viewport_width:
@@ -372,7 +421,7 @@ class DesktopShell:
         except (KeyError, tk.TclError):
             pass
 
-    def _layout_navigation(self):
+    def _layout_navigation(self, width):
         self._nav_toggle.configure(text=shell_text(
             "Collapse navigation" if self._nav_visible else "Expand navigation", self._language,
         ))
@@ -388,7 +437,7 @@ class DesktopShell:
                 pass
             self.sidebar.grid_remove()
             self.host.grid_configure(column=0, columnspan=2, padx=8)
-        self._resize_sidebar_column()
+        self._resize_sidebar_column(width)
 
     def responsive_pair(self, parent, first, second, *, footer=None):
         """Stack the Home section navigation above its content when space is limited."""
@@ -468,7 +517,7 @@ class DesktopShell:
 
     def _on_configure(self, event):
         widget = event.widget
-        if widget is self.root:
+        if widget is self.root or widget is self.shell:
             self._resize_navigation(event.width)
             if self._nav_canvas.winfo_viewable() == 1 and self._nav_layout_scale != self._scale():
                 self._reflow_children(self._nav_content, self._nav_canvas.winfo_width())

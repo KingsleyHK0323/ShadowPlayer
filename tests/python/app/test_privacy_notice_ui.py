@@ -138,6 +138,8 @@ class _NoticeWidget:
         self.contents = ""
         self.window = None
         self.last_fraction = None
+        self.last_scroll = None
+        self.view_top = 0
         self.title_value = ""
         self.on_loop = None
         if parent is not None:
@@ -206,8 +208,8 @@ class _NoticeWidget:
         self.window = options["window"]
         return 1
 
-    def itemconfigure(self, *_args, **_options):
-        pass
+    def itemconfigure(self, _item, **options):
+        self.window_options = options
 
     def bbox(self, _item):
         return (0, 0, 320, 600)
@@ -218,11 +220,22 @@ class _NoticeWidget:
     def set(self, *_args):
         pass
 
-    def canvasy(self, _value):
-        return 0
+    def canvasy(self, value):
+        return self.view_top + value - self.options["highlightthickness"]
+
+    def _scroll_height(self):
+        return max(1, self.height - 2 * self.options["highlightthickness"])
+
+    def _scroll_to(self, top):
+        self.view_top = max(0, min(top, self.window.height - self._scroll_height()))
 
     def yview_moveto(self, fraction):
         self.last_fraction = fraction
+        self._scroll_to(round(fraction * self.window.height))
+
+    def yview_scroll(self, count, units):
+        self.last_scroll = (count, units)
+        self._scroll_to(self.view_top + count * int(0.9 * self._scroll_height()))
 
     def current(self, index):
         self.choice = self.options["values"][index]
@@ -321,6 +334,93 @@ class NoticeGuidanceInteractionTests(unittest.TestCase):
         self.assertEqual(result, (False, False))
         select.assert_called_once_with("zh-HK")
         self.assertEqual(theme.call_args.args[1], "zh-HK")
+
+    # OpenAI-Codex_SourceCode03: exercise the real notice callbacks with a short simulated viewport.
+    def test_outer_notice_keys_preserve_full_text_language_and_cancel(self):
+        def interact(root, widgets):
+            canvas = next(widget for widget in widgets if widget.kind == "Canvas")
+            reader = next(widget for widget in widgets if widget.kind == "Text")
+            selector = next(widget for widget in widgets if widget.kind == "Combobox")
+            agree, remember = [widget for widget in widgets if widget.kind == "Checkbutton"]
+            cancel = self._widget(widgets, "Button", "Cancel")
+            proceed = self._widget(widgets, "Button", "Continue")
+            self.assertIs(root.after_callback.__self__, cancel)
+            self.assertIs(canvas.options["takefocus"], True)
+            self.assertGreater(canvas.options["highlightthickness"], 0)
+            self.assertEqual(canvas.options["highlightcolor"], notice_ui.COLORS["focus"])
+            self.assertNotEqual(canvas.options["highlightcolor"], canvas.options["highlightbackground"])
+
+            canvas.height = 100
+            canvas.window.height = 600
+            canvas.bindings["<Configure>"](SimpleNamespace(width=360))
+            self.assertEqual(canvas.window_options["width"], 356)
+            self.assertNotIn("<Tab>", canvas.bindings)
+            self.assertNotIn("<Shift-Tab>", canvas.bindings)
+            self.assertNotIn("<Escape>", canvas.bindings)
+            self.assertIn("<Tab>", reader.bindings)
+            self.assertIn("<Shift-Tab>", reader.bindings)
+
+            def press(key):
+                sequence = f"<{key}>"
+                for widget in (reader, root, selector, agree, remember):
+                    self.assertNotIn(sequence, widget.bindings)
+                self.assertEqual(
+                    canvas.bindings[sequence](SimpleNamespace(keysym=key, widget=canvas)),
+                    "break",
+                )
+
+            english_summary = notice_ui._notice_guidance("en-US")[1]
+            summary = self._widget(widgets, "Label", english_summary)
+            english_text = reader.contents
+            press("Next")
+            self.assertEqual(canvas.last_scroll, (1, "pages"))
+            after_next = canvas.view_top
+            self.assertGreater(after_next, 0)
+            press("Prior")
+            self.assertEqual(canvas.last_scroll, (-1, "pages"))
+            self.assertLess(canvas.view_top, after_next)
+            press("End")
+            self.assertEqual(canvas.last_fraction, 1.0)
+            self.assertEqual(canvas.view_top, 504)
+            press("Home")
+            self.assertEqual(canvas.last_fraction, 0.0)
+            self.assertEqual(canvas.view_top, 0)
+            self.assertEqual(summary.options["text"], english_summary)
+            self.assertEqual(reader.contents, english_text)
+            self.assertEqual(notice_ui.language.current(), "en-US")
+
+            self._widget(widgets, "Button", "Show full notice").options["command"]()
+            selector.current(notice_ui._DISPLAY_LANGUAGE_CODES.index("zh-HK"))
+            selector.bindings["<<ComboboxSelected>>"]()
+            self._widget(widgets, "Button", "A+").options["command"]()
+            localized_text = reader.contents
+            self.assertNotEqual(localized_text, english_text)
+            self.assertEqual(
+                localized_text,
+                notice_ui._localized_disclosure_text(notice_ui.datetime.now().year, "zh-HK"),
+            )
+            self.assertEqual(root.font.configure.call_args.kwargs["size"], 13)
+
+            canvas.window.height = 900
+            press("End")
+            self.assertEqual(canvas.view_top, 804)
+            press("Prior")
+            self.assertLess(canvas.view_top, 804)
+            self.assertEqual(summary.options["text"], notice_ui._notice_guidance("zh-HK")[1])
+            self.assertEqual(reader.contents, localized_text)
+            self.assertEqual(reader.options["state"], "disabled")
+            self.assertEqual(notice_ui.language.current(), "zh-HK")
+            self.assertFalse(agree.options["variable"].get())
+            self.assertFalse(remember.options["variable"].get())
+            self.assertEqual(proceed.options["state"], "disabled")
+            self.assertEqual(root.bindings["<Escape>"](), "break")
+            self.assertTrue(root.destroyed)
+
+        link_open = Mock()
+        result, select, _theme = self._run_notice(interact, link_open=link_open)
+        self.assertEqual(result, (False, False))
+        select.assert_called_once_with("zh-HK")
+        link_open.assert_not_called()
 
     def test_language_changes_refresh_actions_without_changing_decisions(self):
         def interact(root, widgets):

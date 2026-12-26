@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 from io import BytesIO
 import json
 from pathlib import Path
@@ -16,8 +17,10 @@ from PIL import Image, ImageDraw
 _SOURCE_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_SOURCE_ROOT / "src" / "python"))
 
-from shadowplayer_worker.app.scope_preview import AIRequestMailbox
-from shadowplayer_worker.perception import scope_reading
+from shadowplayer_worker.app.scope_preview import (
+    AIRequestMailbox, format_ai_result, visual_response_contains_configured_secret,
+)
+from shadowplayer_worker.perception import observation_locator, scope_reading
 from shadowplayer_worker.perception.scene_history import SceneHistorySession
 from shadowplayer_worker.providers.ai_assist import MultimodalClient, ProviderConfig, ProviderError
 from tests.python.app.test_scene_history_callbacks import _Image, _UIHarness
@@ -111,14 +114,14 @@ def _scene_payload(category, score):
     }
 
 
-def _prepared_masked_png(masks):
-    image = Image.new("RGB", (100, 100), (225, 225, 225))
+def _prepared_masked_png(masks, *, side=100):
+    image = Image.new("RGB", (side, side), (225, 225, 225))
     try:
         draw = ImageDraw.Draw(image)
         for left, top, right, bottom in masks:
             draw.rectangle((left, top, right - 1, bottom - 1), fill=(0, 0, 0))
         return scope_reading.prepare_masked_png(
-            image, mask_applied=True, masks=masks, max_dimension=100,
+            image, mask_applied=True, masks=masks, max_dimension=side,
         )
     finally:
         image.close()
@@ -238,6 +241,7 @@ class SceneReadingMatrixIntegrationTests(unittest.TestCase):
         _assert_transmitted_mask(self, transport.requests[0][0], (_MASK,))
 
         harness = _UIHarness()
+        harness.set_state(vision_masks=(_MASK,))
         _poll_result(harness, first, 101, (prepared.width, prepared.height))
         first_review = harness.rendered[-1][1]["scope_scene_review"]
         self.assertEqual(len(first_review.located), 1)
@@ -259,12 +263,64 @@ class SceneReadingMatrixIntegrationTests(unittest.TestCase):
         self.assertIn("Categories not reported:", harness.scene_text.get())
         self.assertIn("Unreported categories may still be visible.", harness.scene_text.get())
         self.assertNotIn("primary gauge", harness.scene_text.get())
+        history_session = harness.state["scene_history_session"][0]
+
+        # OpenAI-Codex_SourceCode03: use the evidence actually published to both UI consumers.
+        verification = first_review.verification
+        self.assertIs(harness.state["ai_visual_verification"], verification)
+        legacy = scope_reading.verify_scope_reading(
+            first.text, first.events, source_size=(100, 100), png_size=(100, 100), masks=(_MASK,),
+        )
+        formatted = format_ai_result(
+            first, visual_verification=verification, source_size=(100, 100),
+            png_size=(100, 100), scope_scene_review=first_review,
+        )
+        self.assertTrue(verification.evidence_sufficient)
+        self.assertEqual(verification.observations[:2], legacy.observations[:2])
+        for row in verification.observations[2:]:
+            with self.subTest(event=row.index):
+                location = observation_locator.ai_location(
+                    verification, row, modality=first.modality, source_size=(100, 100), masks=(_MASK,),
+                )
+                self.assertEqual(location.box, row.source_box)
+                description = observation_locator.describe_location(location)
+                pixel_line, = (
+                    line for line in formatted.splitlines()
+                    if line.startswith(f"Event {row.index + 1} (")
+                )
+                if row.index == primary.index:
+                    self.assertEqual(row, legacy.observations[row.index + 2])
+                    self.assertIn("located evidence", pixel_line)
+                    self.assertEqual(location.status, "model_reported")
+                else:
+                    scene_item = next(
+                        item for item in first_review.needs_review if item.index == row.index
+                    )
+                    self.assertEqual(row.reasons, scene_item.reasons)
+                    self.assertFalse(row.adoptable)
+                    self.assertIn("manual review", pixel_line)
+                    self.assertNotIn("located evidence", pixel_line)
+                    self.assertIn("Check", description)
+                    expected_status = "low_evidence" if row.index == 2 else "unconfirmed"
+                    self.assertEqual(location.status, expected_status)
+
+        generic_row = legacy.observations[3]
+        self.assertTrue(generic_row.adoptable)
+        self.assertEqual(generic_row.reasons, ())
+        self.assertEqual(observation_locator.ai_location(
+            legacy, generic_row, modality="vision", source_size=(100, 100), masks=(_MASK,),
+        ).status, "model_reported")
+        with self.assertRaisesRegex(ValueError, "not a general scope-reading response"):
+            scope_reading.review_scope_reading_scene(
+                replace(first, modality="vision"), source_size=(100, 100), png_size=(100, 100),
+            )
 
         _set_next_frame(harness, 11, 1010)
         second = _inspect(client, prepared)
         self.assertEqual(second.events[0].scene_kind, "object")
         self.assertEqual(len(transport.requests), 2)
         _poll_result(harness, second, 102, (prepared.width, prepared.height))
+        self.assertIs(harness.state["scene_history_session"][0], history_session)
         second_review = harness.rendered[-1][1]["scope_scene_review"]
         self.assertEqual(second_review.located[0].source_box, (10, 10, 30, 30))
         self.assertEqual(second_review.located[0].png_box, (10, 10, 30, 30))
@@ -274,6 +330,59 @@ class SceneReadingMatrixIntegrationTests(unittest.TestCase):
         self.assertIn("Response-array order does not show event timing.", summary)
         self.assertIn("Unreported categories may still be visible.", summary)
         self.assertNotIn("same-box object claim", summary)
+
+    def test_png_box_conflict_stays_reviewable_and_duplicate_category_keeps_history_rule(self):
+        # Use known source and encoded PNG dimensions with the same projected mask.
+        prepared = _prepared_masked_png(((3, 3, 5, 5),), side=5)
+        payload = {"text": [], "events": [
+            _event("object", "visible shape", "object", (.10, .10, .20, .20), .95, 0),
+            _event("person", "visible shape", "character", (.12, .12, .20, .20), .95, 1),
+            _event("menu A", "visible options", "menu", (.60, .10, .20, .20), .95, 2),
+            _event("menu B", "visible options", "menu", (.60, .10, .20, .20), .95, 3),
+            _event("icon", "visible symbol", "icon", (.10, .55, .10, .15), .95, 4),
+        ]}
+        client, transport = _client((payload,))
+        result = _inspect(client, prepared)
+        harness = _UIHarness()
+        harness.set_state(vision_masks=(_MASK,))
+        _poll_result(harness, result, 105, (prepared.width, prepared.height))
+        self.assertEqual(len(transport.requests), 1)
+        review = harness.rendered[-1][1]["scope_scene_review"]
+        verification = review.verification
+        self.assertEqual(tuple(item.index for item in review.needs_review), (0, 1))
+        self.assertEqual(tuple(item.index for item in review.located), (2, 3, 4))
+        first, second = verification.observations[:2]
+        self.assertNotEqual(first.source_box, second.source_box)
+        self.assertEqual(first.png_box, second.png_box)
+        for item in (first, second):
+            self.assertFalse(item.adoptable)
+            self.assertEqual(item.reasons, ("same-box-category-conflict",))
+        self.assertIn("review needed. Current=menu (2).", harness.scene_text.get())
+        self.assertIn("current frame reported icon.", harness.scene_text.get())
+
+        unresolved = scope_reading.review_scope_reading_scene(
+            replace(result, events=result.events[:2]), source_size=(100, 100),
+            png_size=(5, 5), masks=(_MASK,),
+        )
+        self.assertFalse(unresolved.verification.evidence_sufficient)
+        self.assertEqual(unresolved.located, ())
+        self.assertEqual(unresolved.needs_review, review.needs_review)
+
+        location = observation_locator.ai_location(
+            verification, first, modality=result.modality, source_size=(100, 100),
+            masks=(_MASK,),
+        )
+        self.assertEqual(location.status, "unconfirmed")
+        self.assertEqual(location.box, (10, 10, 30, 30))
+        with Image.new("RGB", (100, 100), (225, 225, 225)) as image:
+            rendered = observation_locator.render_location(image, location)
+            try:
+                self.assertEqual(rendered.viewport, (0, 0, 100, 100))
+                self.assertFalse(rendered.partial)
+                self.assertEqual(rendered.image.getpixel((10, 10)), (255, 220, 0))
+                self.assertEqual(rendered.image.getpixel((80, 80)), (0, 0, 0))
+            finally:
+                rendered.close()
 
     def test_numeric_conflict_prevents_an_otherwise_located_scene_row(self):
         prepared = _prepared_masked_png((_MASK,))
@@ -314,6 +423,11 @@ class SceneReadingMatrixIntegrationTests(unittest.TestCase):
         self.assertEqual(review.located, ())
         self.assertEqual(len(review.needs_review), 1)
         self.assertIn("numeric-conflict-blocks-positive-review", review.needs_review[0].reasons)
+        text_rows = review.verification.observations[:2]
+        self.assertTrue(all(row.reasons == ("numeric-conflict",) for row in text_rows))
+        event = review.verification.observations[-1]
+        self.assertFalse(event.adoptable)
+        self.assertEqual(event.reasons, review.needs_review[0].reasons)
         self.assertIn("Human review is needed for 1 reported region(s).", harness.scene_text.get())
         self.assertNotIn("current frame reported icon", harness.scene_text.get())
 
@@ -375,6 +489,63 @@ class SceneReadingMatrixIntegrationTests(unittest.TestCase):
         self.assertEqual(review.needs_review, ())
         self.assertFalse(review.verification.evidence_sufficient)
         self.assertIsNone(result.suggestion)
+
+    # OpenAI-Codex_SourceCode03: check display boundaries after real response parsing.
+    def test_scope_reading_displays_hidden_whitespace_as_one_space(self):
+        separators = ("\r", "\n", "\r\n", "\t", "\v", "\f", "\u0085", "\u2028", "\u2029", "\r\n\t")
+        raw_text = tuple(f"HP  12{separator}3  OK" for separator in separators)
+        raw_text += ("manual\u202ereview\x1b", "\r\n\t\u2028\u2029\u202e")
+        payload = {
+            "text": [
+                {"text": text, "language": "en", "confidence": 0.98,
+                 "bounds": [0.1, 0.1, 0.2, 0.2]}
+                for text in raw_text
+            ],
+            "events": [
+                _event("Status\r\nmarker", "Top\u0085bottom", "status_bar",
+                       (0.4, 0.1, 0.2, 0.2), 0.98, 0),
+            ],
+        }
+        payload["text"][0]["value"] = "4\t5"
+        prepared = _prepared_masked_png((_MASK,))
+        client, transport = _client((payload,))
+        result = _inspect(client, prepared)
+        png_size = (prepared.width, prepared.height)
+        review = scope_reading.review_scope_reading_scene(
+            result, source_size=(100, 100), png_size=png_size, masks=(_MASK,),
+        )
+        rendered = format_ai_result(
+            result, source_size=(100, 100), png_size=png_size,
+            visual_verification=review.verification, scope_scene_review=review,
+        )
+
+        self.assertEqual(len(transport.requests), 1)
+        self.assertEqual(rendered.count("• HP  12 3  OK [en,"), len(separators))
+        self.assertNotIn("HP  123", rendered)
+        self.assertIn("= 4 5", rendered)
+        self.assertIn("• manualreview [en,", rendered)
+        self.assertIn("• [No visible text] [en,", rendered)
+        self.assertIn("UI event #1: Status marker — Top bottom", rendered)
+        self.assertEqual(tuple(row.text for row in result.text), raw_text)
+        self.assertEqual(result.text[0].value, "4\t5")
+        self.assertEqual((result.events[0].name, result.events[0].meaning),
+                         ("Status\r\nmarker", "Top\u0085bottom"))
+        self.assertEqual(review.verification.conflicts, ())
+
+    def test_scope_display_secret_checks_keep_raw_compact_and_visible_forms(self):
+        payload = {
+            "text": [
+                {"text": "fixture-\r\nmarker", "language": "en", "confidence": 0.98,
+                 "bounds": [0.1, 0.1, 0.2, 0.2]},
+            ],
+            "events": [],
+        }
+        client, _transport = _client((payload,))
+        result = _inspect(client, _prepared_masked_png(()))
+        for synthetic_marker in ("fixture-\r\nmarker", "fixture-marker", "fixture- marker"):
+            with self.subTest(synthetic_marker=synthetic_marker):
+                self.assertTrue(visual_response_contains_configured_secret(result, (synthetic_marker,)))
+        self.assertFalse(visual_response_contains_configured_secret(result, ("other-marker",)))
 
     def test_mask_intersection_discards_parsed_result_before_history(self):
         prepared = _prepared_masked_png((_MASK,))

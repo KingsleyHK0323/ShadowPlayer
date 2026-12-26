@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "src" / "python"))
 
+from shadowplayer_worker.app.scope_preview import learning_zip_preview_details
 from shadowplayer_worker.learning.learning_package import (
     load_learning_project_bytes, prepare_package_preview, save_package_preview,
 )
@@ -292,6 +293,66 @@ class NumericSelectionTests(unittest.TestCase):
         for entry in result.package.entries:
             self.assertIn(entry.name, preview)
 
+    # OpenAI-Codex_SourceCode02: exercise the exact English and translated ZIP previews.
+    def test_numeric_zip_preview_translates_templates_and_preserves_package_facts(self):
+        from shadowplayer_worker.app import display_language as language
+
+        entry = SimpleNamespace(name="colour {0} 示例.json", size_bytes=24, sha256="a" * 64)
+        package = SimpleNamespace(manifest={"version": 8}, size_bytes=2048,
+                                  sha256="b" * 64, entries=(entry,))
+        selection = SimpleNamespace(
+            package=package, source_counts=(("manual_keyboard", 3), ("reviewed_ai_annotation", 3)),
+            selected_count=6, total_count=9, reloaded_prediction=(0.0, "colour {1}"),
+            review_fields=((True, None), (False, None), (None, None),
+                           (None, "local"), (None, "cloud"), (None, "unknown")),
+            duration_seconds=2.5,
+        )
+        expected_summary = (
+            "Export 6 of 9 numeric examples as a separate PlayStyle copy.\n"
+            "Sources manual keyboard 3, reviewed ai annotation 3.\n"
+            "The active model and strategy stay unchanged. No Temporal model, visual projects, "
+            "logs or unselected rows are included.\n"
+            "Status describes the original round, which may be only partly selected.\n"
+            "Non-AI round status among 6 selected rows: completed 1, interrupted 1, not recorded 1.\n"
+            "Reviewed AI among 6 selected rows: local 1, cloud 1, not recorded 1.\n"
+            "Relative time runs from 0 to 2.5 seconds. This does not establish a complete selected round.\n"
+            "First selected position prediction after reload float 0.0 (colour {1}). "
+            "The copy matched before saving.\n"
+            "ZIP v8 · 2048 bytes"
+        )
+        expected = (
+            f"{expected_summary} · SHA-256 {package.sha256}\nZIP entries\n"
+            f"{entry.name} · 24 bytes · SHA-256 {entry.sha256}"
+        )
+        self.assertEqual(format_numeric_selection_preview(selection), expected)
+        self.assertEqual(
+            format_numeric_selection_preview(selection, include_integrity_details=False), expected_summary,
+        )
+        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            with self.subTest(code=code):
+                def translate(template):
+                    for fact in (entry.name, package.sha256, entry.sha256, "colour {1}"):
+                        self.assertNotIn(fact, template)
+                    return language.text(template, code)
+
+                preview = format_numeric_selection_preview(selection, translate=translate)
+                summary = format_numeric_selection_preview(
+                    selection, translate=translate, include_integrity_details=False,
+                )
+                for fact in (entry.name, package.sha256, entry.sha256):
+                    self.assertIn(fact, preview)
+                    self.assertNotIn(fact, summary)
+                self.assertIn("colour {1}", preview)
+                self.assertIn("manual keyboard 3, reviewed ai annotation 3", preview)
+                if code.startswith("en-"):
+                    self.assertEqual(preview, expected)
+                    self.assertEqual(summary, expected_summary)
+                else:
+                    self.assertNotIn("Status describes the original round", preview)
+                    self.assertIn("原始回合" if code == "zh-CN" else "原本的回合", preview)
+                    self.assertIn("ZIP 压缩包条目" if code == "zh-CN" else "ZIP 封存項目", preview)
+                    self.assertIn("ZIP v8 · 2048 字节" if code == "zh-CN" else "ZIP v8 · 2048 位元組", summary)
+
     def test_same_copy_predictions_and_source_counts(self):
         policy, examples = fixture()
         result = prepare_numeric_selection(policy, examples, tuple(x.example_id for x in examples[:15]))
@@ -496,12 +557,15 @@ class ExportCallbackTests(unittest.TestCase):
                         if isinstance(node, ast.FunctionDef) and node.name == "export_numeric_selection")
         function.decorator_list = []
         cls.code = compile(ast.Module(body=[function], type_ignores=[]), "<synthetic callback>", "exec")
+        policy, examples = fixture()
+        cls.synthetic_selection = prepare_numeric_selection(
+            policy, examples, tuple(item.example_id for item in examples[:15]),
+        )
 
     def setup_callback(self, *, change_at=None, confirmed=True, exists=False, readback="verified",
                        selected=("sample-0001", "sample-0002"), examples=(), snapshot=None, policy=None):
         state = {"generation": 0}
-        plan = SimpleNamespace(data=b"synthetic")
-        selection = SimpleNamespace(package=plan)
+        selection = self.synthetic_selection
         status = Mock()
         def change(stage):
             if change_at == stage:
@@ -520,15 +584,15 @@ class ExportCallbackTests(unittest.TestCase):
         def choose(**_kwargs):
             change("path")
             return "synthetic.zip"
-        def confirm(*_args):
+        def confirm(_tk, _ttk, _parent, _title, _summary, *, hash_details):
+            self.assertTrue(hash_details)
             change("confirm")
             return confirmed
         def save(*_args):
             change("write")
         class FakePath:
-            name = "synthetic.zip"
-            def __init__(self, _path):
-                pass
+            def __init__(self, path):
+                self.name = Path(path).name
             def exists(self):
                 return exists
         writer = Mock(side_effect=save)
@@ -541,11 +605,13 @@ class ExportCallbackTests(unittest.TestCase):
                   prepare_learning_file_dialog=preflight, model=policy, review_examples=examples,
                   comparison_holdout_snapshot=snapshot, teach_round_revision=0, status=status,
                   comparison_holdout_for_selection=comparison_holdout_for_selection,
-                  prepare_numeric_selection=prepare, format_numeric_selection_preview=lambda _s: "preview",
+                  prepare_numeric_selection=prepare, format_numeric_selection_preview=format_numeric_selection_preview,
+                  learning_zip_preview_details=learning_zip_preview_details,
+                  zip_preview_translator=lambda: lambda template: template,
                   numeric_selection_review_choice=SimpleNamespace(get=lambda: False),
                   filedialog=SimpleNamespace(asksaveasfilename=choose), Path=FakePath,
                   confirm_scrolled_preview=confirm, tk=None, ttk=None, root=None,
-                  save_package_preview=writer, verify_exported_bytes=lambda *_args: readback)
+                  save_package_preview=writer, verify_exported_bytes=Mock(return_value=readback))
         exec(self.code, ns)
         return ns["export_numeric_selection"], writer, prepare, status
 
@@ -566,7 +632,8 @@ class ExportCallbackTests(unittest.TestCase):
         namespace["numeric_selection_review_choice"] = SimpleNamespace(get=lambda: choice[0])
         namespace["capture_export_context"] = lambda **_kw: choice[0]
         namespace["export_context_is_current"] = lambda _watch, value: value == choice[0]
-        def revoke(*_args):
+        def revoke(_tk, _ttk, _parent, _title, _summary, *, hash_details):
+            self.assertTrue(hash_details)
             choice[0] = False
             return True
         namespace["confirm_scrolled_preview"] = revoke
@@ -614,15 +681,47 @@ class ExportCallbackTests(unittest.TestCase):
         )
         prepare.side_effect = prepare_numeric_selection
         confirm = Mock(return_value=True)
-        callback.__globals__["format_numeric_selection_preview"] = format_numeric_selection_preview
         callback.__globals__["confirm_scrolled_preview"] = confirm
         callback()
         writer.assert_called_once()
-        package = writer.call_args.args[0]
-        self.assertIn(package.sha256, confirm.call_args.args[-1])
+        confirm.assert_called_once()
+        package, destination = writer.call_args.args
+        self.assertEqual(confirm.call_args.args[-2], "Review selected numeric examples")
+        summary = confirm.call_args.args[-1]
+        details = confirm.call_args.kwargs["hash_details"]
+        self.assertTrue(summary.startswith(f"Destination {destination.name}\n\n"))
+        self.assertIn("Export 12 of 24 numeric examples as a separate PlayStyle copy.", summary)
+        self.assertIn(f"ZIP v{package.manifest['version']} · {package.size_bytes} bytes", summary)
+        self.assertNotIn(package.sha256, summary)
+        self.assertIn(f"Archive: {package.size_bytes:,} bytes · SHA-256 {package.sha256}", details)
+        for entry in package.entries:
+            self.assertNotIn(entry.sha256, summary)
+            self.assertIn(f"{entry.name}: {entry.size_bytes:,} bytes · SHA-256 {entry.sha256}", details)
+        callback.__globals__["verify_exported_bytes"].assert_called_once_with(destination, package.data)
         restored = load_learning_project_bytes(package.data)
         self.assertEqual(restored.trained_samples(), policy.trained_samples()[:12])
         self.assertEqual((policy.recorded_samples(), policy.trained_samples(), examples), before)
+
+    # OpenAI-Codex_SourceCode02: a bad archive or entry cannot reach confirmation or writing.
+    def test_unverified_preview_refuses_confirmation_and_write(self):
+        selection = self.synthetic_selection
+        package = selection.package
+        first_entry, *remaining = package.entries
+        damaged_entry = replace(first_entry, sha256="0" * 64)
+        for damaged in (
+            replace(package, sha256="0" * 64),
+            replace(package, entries=(damaged_entry, *remaining)),
+        ):
+            with self.subTest(archive_matches=damaged.sha256 == package.sha256):
+                callback, writer, prepare, status = self.setup_callback()
+                prepare.return_value = replace(selection, package=damaged)
+                confirm = Mock(return_value=True)
+                callback.__globals__["confirm_scrolled_preview"] = confirm
+                callback()
+                confirm.assert_not_called()
+                writer.assert_not_called()
+                callback.__globals__["verify_exported_bytes"].assert_not_called()
+                self.assertIn("The copy could not be confirmed as saved", status.set.call_args.args[0])
 
     def test_comparison_guard_in_export_callback_after_unrelated_changes(self):
         policy = PlayStyle()

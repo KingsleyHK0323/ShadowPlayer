@@ -272,6 +272,44 @@ class DisplayLanguageCoreTests(unittest.TestCase):
                 for translated in translations:
                     self.assertEqual(self._placeholder_signature(translated), expected)
 
+    # OpenAI-Codex_SourceCode02: keep ZIP consent and disclosure keys available to the preview.
+    def test_zip_preview_disclosures_and_integrity_templates_cover_all_languages(self):
+        cases = (
+            (
+                "ZIP format: v{0} · {1} bytes", (8, "2,048"),
+                "ZIP 格式：v8 · 2,048 位元組", "ZIP 格式：v8 · 2,048 位元組",
+                "ZIP 格式：v8 · 2,048 字节",
+            ),
+            (
+                "Only visual projects are imported. The active models are kept.", (),
+                "只會匯入視覺專案，現用模型會保留。", "只會匯入視覺專案，現用模型會保留。",
+                "仅导入视觉项目，保留当前模型。",
+            ),
+            (
+                "Visual examples were rejected; existing projects were kept. "
+                "Teaching consent was revoked and preview remains paused.", (),
+                "視覺示範資料已被拒絕，現有專案已保留。示範權限已撤回，預覽仍然暫停。",
+                "視覺示範資料已遭拒絕，現有專案已保留。示範權限已撤銷，預覽仍然暫停。",
+                "视觉示例数据已被拒绝，现有项目已保留。示范权限已撤销，预览仍然暂停。",
+            ),
+        )
+        for template, values, hong_kong, taiwan, simplified in cases:
+            english = template.format(*values)
+            for code, expected in zip(
+                ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"),
+                (english, english, hong_kong, taiwan, simplified),
+                strict=True,
+            ):
+                with self.subTest(template=template, code=code):
+                    self.assertEqual(language.text(template, code).format(*values), expected)
+
+        name = "colour {0} 原樣.zip"
+        digest = "a" * 64
+        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            detail = language.text("{0} · {1} bytes · SHA-256 {2}", code).format(name, 24, digest)
+            self.assertTrue(detail.startswith(f"{name} · 24 "))
+            self.assertTrue(detail.endswith(f" · SHA-256 {digest}"))
+
     def test_historical_comparison_uses_translated_templates_before_formatting(self):
         from shadowplayer_worker.app.locale_feedback import MESSAGES as feedback_messages
         from shadowplayer_worker.providers.historical_review import (

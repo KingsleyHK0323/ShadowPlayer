@@ -11,6 +11,7 @@ from datetime import datetime
 
 from shadowplayer_worker.app import display_language as language
 from shadowplayer_worker.app import display_language_ui as language_ui
+from shadowplayer_worker.app.desktop_theme import COLORS
 
 try:
     from shadowplayer_worker.privacy.privacy_notice import (
@@ -236,8 +237,13 @@ def _notice_scroller(window, tk, ttk):
     container.grid(row=0, column=0, sticky="nsew")
     container.rowconfigure(0, weight=1)
     container.columnconfigure(0, weight=1)
-    canvas = tk.Canvas(container, highlightthickness=0, borderwidth=0,
-                       background="#101519", takefocus=False, width=1, height=1)
+    # OpenAI-Codex_SourceCode03: make the outer notice an independent keyboard scroll target.
+    focus_inset = 2
+    canvas = tk.Canvas(
+        container, highlightthickness=focus_inset, borderwidth=0,
+        highlightcolor=COLORS["focus"], highlightbackground=COLORS["background"],
+        background=COLORS["background"], takefocus=True, width=1, height=1,
+    )
     scrollbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
     canvas.configure(yscrollcommand=scrollbar.set)
     canvas.grid(row=0, column=0, sticky="nsew")
@@ -248,9 +254,17 @@ def _notice_scroller(window, tk, ttk):
     wrapped = []
 
     def resize(event):
-        canvas.itemconfigure(body_id, width=max(1, event.width))
+        width = max(1, event.width - 2 * focus_inset)
+        canvas.itemconfigure(body_id, width=width)
         for label in wrapped:
-            label.configure(wraplength=max(100, event.width - 40))
+            label.configure(wraplength=max(100, width - 40))
+
+    def scroll_notice(event):
+        if event.keysym in ("Prior", "Next"):
+            canvas.yview_scroll(-1 if event.keysym == "Prior" else 1, "pages")
+        else:
+            canvas.yview_moveto(0.0 if event.keysym == "Home" else 1.0)
+        return "break"
 
     def reveal(event):
         try:
@@ -259,8 +273,8 @@ def _notice_scroller(window, tk, ttk):
                 return
             top = widget.winfo_rooty() - body.winfo_rooty()
             bottom = top + widget.winfo_height()
-            visible_top = canvas.canvasy(0)
-            height = canvas.winfo_height()
+            visible_top = canvas.canvasy(focus_inset)
+            height = max(1, canvas.winfo_height() - 2 * focus_inset)
             total = max(1, body.winfo_height())
             if top < visible_top:
                 canvas.yview_moveto(max(0, top) / total)
@@ -270,6 +284,8 @@ def _notice_scroller(window, tk, ttk):
             return
 
     canvas.bind("<Configure>", resize)
+    for key in ("Prior", "Next", "Home", "End"):
+        canvas.bind(f"<{key}>", scroll_notice)
     body.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
     return body, wrapped, reveal
 

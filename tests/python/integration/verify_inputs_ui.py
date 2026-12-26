@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from enum import Enum
 import os
 from pathlib import Path
 import sys
@@ -76,9 +77,27 @@ def _widget_text(widget) -> str:
         return ""
 
 
-def _find_widget(parent, predicate, description: str):
+# OpenAI-Codex_SourceCode05: construct hosted diagnostics only from fixed control codes.
+class _InputControl(Enum):
+    TEACH_CANVAS = "teach_canvas"
+    INPUT_SETTINGS_BUTTON = "input_settings_button"
+    INPUT_SETTINGS_DIALOG = "input_settings_dialog"
+    SETTINGS_VIEWPORT = "settings_viewport"
+    SOURCE_CHECKBOX = "source_checkbox"
+    APPLY_BUTTON = "apply_button"
+    CANCEL_BUTTON = "cancel_button"
+    CONTROLLER_MAPPING_LABEL = "controller_mapping_label"
+    CONTROLLER_AXIS = "controller_axis"
+    CONTROLLER_MINIMUM = "controller_minimum"
+    ARCADE_MAPPING_LABEL = "arcade_mapping_label"
+    ARCADE_POV = "arcade_pov"
+
+
+def _find_widget(parent, predicate, control: _InputControl):
     matches = [widget for widget in _walk_widgets(parent) if predicate(widget)]
-    _require(len(matches) == 1, f"Expected one reachable {description}, found {len(matches)}")
+    if len(matches) != 1:
+        code = "not_unique" if matches else "not_found"
+        raise _InputCheckFailure(f"find_{control.value}", code, sys._getframe(1).f_lineno)
     return matches[0]
 
 
@@ -137,37 +156,45 @@ def _pump(root, callback_errors, stage) -> None:
     _raise_callback_failure(callback_errors, stage)
 
 
-def _require_inside_dialog(widget, dialog, description: str) -> None:
+def _require_widget_bounds(visible_widget, owner, left, top, right, bottom, *, stage):
+    # Keep Tk queries short-circuited in the same order as the visibility check.
+    if not visible_widget.winfo_viewable():
+        code = "not_viewable"
+    elif not (left >= 0):
+        code = "outside_left"
+    elif not (top >= 0):
+        code = "outside_top"
+    elif not (right <= owner.winfo_width()):
+        code = "outside_right"
+    elif not (bottom <= owner.winfo_height()):
+        code = "outside_bottom"
+    else:
+        return
+    raise _InputCheckFailure(stage, code, sys._getframe(2).f_lineno)
+
+
+def _require_inside_dialog(widget, dialog, control: _InputControl) -> None:
     left = widget.winfo_rootx() - dialog.winfo_rootx()
     top = widget.winfo_rooty() - dialog.winfo_rooty()
     right = left + widget.winfo_width()
     bottom = top + widget.winfo_height()
-    _require(
-        widget.winfo_viewable()
-        and left >= 0 and top >= 0
-        and right <= dialog.winfo_width() and bottom <= dialog.winfo_height(),
-        f"The {description} is not reachable inside the settings dialog",
-    )
+    _require_widget_bounds(widget, dialog, left, top, right, bottom, stage=f"dialog_{control.value}")
 
 
-def _focus_and_require_inside_viewport(root, dialog, viewport, widget, description: str,
+def _focus_and_require_inside_viewport(root, dialog, viewport, widget, control: _InputControl,
                                        callback_errors) -> None:
     widget.focus_set()
     _pump(root, callback_errors, "settings_focus")
     if root.focus_get() is not widget:
         widget.focus_force()
         _pump(root, callback_errors, "settings_focus")
-    _require(root.focus_get() is widget, f"The {description} could not receive Tk focus")
+    if root.focus_get() is not widget:
+        raise _InputCheckFailure(f"focus_{control.value}", "not_focused", sys._getframe(1).f_lineno)
     left = widget.winfo_rootx() - viewport.winfo_rootx()
     top = widget.winfo_rooty() - viewport.winfo_rooty()
     right = left + widget.winfo_width()
     bottom = top + widget.winfo_height()
-    _require(
-        viewport.winfo_viewable()
-        and left >= 0 and top >= 0
-        and right <= viewport.winfo_width() and bottom <= viewport.winfo_height(),
-        f"The focused {description} did not scroll into the visible settings viewport",
-    )
+    _require_widget_bounds(viewport, viewport, left, top, right, bottom, stage=f"viewport_{control.value}")
 
 
 # OpenAI-Codex_SourceCode05: pass simulated snapshots through the real Teach sampler.
@@ -458,7 +485,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
             session = session_instances[0]
 
             canvas = _find_widget(
-                root, lambda widget: widget.winfo_class() == "Canvas", "Teach canvas",
+                root, lambda widget: widget.winfo_class() == "Canvas", _InputControl.TEACH_CANVAS,
             )
             _require(canvas.winfo_viewable(), "The embedded Teach canvas is not mapped")
             key_press_binding = canvas.bind("<KeyPress>")
@@ -473,7 +500,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
                 root,
                 lambda widget: widget.winfo_class() == "Button"
                 and _widget_text(widget) == "Input device settings…",
-                "Input device settings button",
+                _InputControl.INPUT_SETTINGS_BUTTON,
             )
             _require(settings_button.winfo_viewable(),
                      "The Input device settings button is not mapped")
@@ -485,7 +512,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
                     root,
                     lambda widget: widget.winfo_class() == "Toplevel"
                     and widget.title() == "Teach input devices · this session only",
-                    "Teach input settings dialog",
+                    _InputControl.INPUT_SETTINGS_DIALOG,
                 )
                 _require(dialog.winfo_viewable(), "The input settings dialog is not mapped")
                 return dialog
@@ -494,7 +521,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
                 return _find_widget(
                     dialog,
                     lambda widget: widget.winfo_class() == "Canvas",
-                    "scrollable input settings viewport",
+                    _InputControl.SETTINGS_VIEWPORT,
                 )
 
             def resize_dialog_for_small_screen(dialog):
@@ -534,7 +561,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
                         _require(label not in found, f"Duplicate input checkbox for {label}")
                         _focus_and_require_inside_viewport(
                             root, dialog, viewport, widget,
-                            f"{label} checkbox", callback_errors,
+                            _InputControl.SOURCE_CHECKBOX, callback_errors,
                         )
                         found[label] = widget
                 _require(set(found) == set(EXPECTED_UI_SOURCES),
@@ -545,14 +572,14 @@ def _run_hosted_ui_check() -> tuple[str, str]:
                 if bool(widget.instate(("selected",))) != selected:
                     widget.invoke()
 
-            def dialog_button(dialog, label):
+            def dialog_button(dialog, label, control):
                 button = _find_widget(
                     dialog,
                     lambda widget: widget.winfo_class() == "TButton"
                     and _widget_text(widget) == label,
-                    f"{label} button",
+                    control,
                 )
-                _require_inside_dialog(button, dialog, f"{label} button")
+                _require_inside_dialog(button, dialog, control)
                 return button
 
             def controller_axis_widget(dialog):
@@ -560,7 +587,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
                     dialog,
                     lambda widget: widget.winfo_class() == "TLabel"
                     and _widget_text(widget) == "Game controller",
-                    "Game controller mapping label",
+                    _InputControl.CONTROLLER_MAPPING_LABEL,
                 )
                 row = int(source_label.grid_info()["row"])
                 axis_widget = _find_widget(
@@ -569,7 +596,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
                     and widget.master is source_label.master
                     and int(widget.grid_info().get("row", -1)) == row
                     and int(widget.grid_info().get("column", -1)) == 2,
-                    "Game controller axis selector",
+                    _InputControl.CONTROLLER_AXIS,
                 )
                 return axis_widget
 
@@ -581,7 +608,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
                     and widget.master is axis_widget.master
                     and int(widget.grid_info().get("row", -1)) == row
                     and int(widget.grid_info().get("column", -1)) == 3,
-                    "Game controller minimum calibration field",
+                    _InputControl.CONTROLLER_MINIMUM,
                 )
 
             def farthest_mapping_control(dialog):
@@ -589,7 +616,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
                     dialog,
                     lambda widget: widget.winfo_class() == "TLabel"
                     and _widget_text(widget) == "Arcade stick",
-                    "Arcade stick mapping label",
+                    _InputControl.ARCADE_MAPPING_LABEL,
                 )
                 row = int(source_label.grid_info()["row"])
                 return _find_widget(
@@ -598,7 +625,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
                     and widget.master is source_label.master
                     and int(widget.grid_info().get("row", -1)) == row
                     and int(widget.grid_info().get("column", -1)) == 12,
-                    "farthest joystick mapping control",
+                    _InputControl.ARCADE_POV,
                 )
 
             first_dialog = open_settings()
@@ -616,7 +643,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
             viewport = settings_viewport(first_dialog)
             _focus_and_require_inside_viewport(
                 root, first_dialog, viewport, axis_widget,
-                "Game controller Y selector", callback_errors,
+                _InputControl.CONTROLLER_AXIS, callback_errors,
             )
             raw_axis_values = axis_widget.cget("values")
             axis_values = (
@@ -628,7 +655,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
             minimum = controller_minimum_field(first_dialog, axis_widget)
             _focus_and_require_inside_viewport(
                 root, first_dialog, viewport, minimum,
-                "Game controller minimum calibration field", callback_errors,
+                _InputControl.CONTROLLER_MINIMUM, callback_errors,
             )
             _require(minimum.get() == "0", "The initial minimum calibration is incorrect")
             minimum.delete(0, "end")
@@ -636,9 +663,9 @@ def _run_hosted_ui_check() -> tuple[str, str]:
             farthest = farthest_mapping_control(first_dialog)
             _focus_and_require_inside_viewport(
                 root, first_dialog, viewport, farthest,
-                "farthest joystick mapping control", callback_errors,
+                _InputControl.ARCADE_POV, callback_errors,
             )
-            dialog_button(first_dialog, "Apply").invoke()
+            dialog_button(first_dialog, "Apply", _InputControl.APPLY_BUTTON).invoke()
             _pump(root, callback_errors, "settings_apply")
 
             selected_inputs = frozenset(EXPECTED_UI_SOURCES)
@@ -662,7 +689,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
             second_viewport = settings_viewport(second_dialog)
             _focus_and_require_inside_viewport(
                 root, second_dialog, second_viewport, second_axis,
-                "reopened Game controller Y selector", callback_errors,
+                _InputControl.CONTROLLER_AXIS, callback_errors,
             )
             _require(second_axis.get() == "Y",
                      "Reopened settings did not show the applied axis mapping")
@@ -671,13 +698,13 @@ def _run_hosted_ui_check() -> tuple[str, str]:
             second_minimum = controller_minimum_field(second_dialog, second_axis)
             _focus_and_require_inside_viewport(
                 root, second_dialog, second_viewport, second_minimum,
-                "reopened minimum calibration field", callback_errors,
+                _InputControl.CONTROLLER_MINIMUM, callback_errors,
             )
             _require(second_minimum.get() == "100",
                      "Reopened settings did not show the applied minimum calibration")
             second_minimum.delete(0, "end")
             second_minimum.insert(0, "200")
-            dialog_button(second_dialog, "Cancel").invoke()
+            dialog_button(second_dialog, "Cancel", _InputControl.CANCEL_BUTTON).invoke()
             _pump(root, callback_errors, "settings_cancel")
             _require(session.enabled_sources == selected_inputs,
                      "Cancel changed the saved input source selection")
@@ -694,14 +721,14 @@ def _run_hosted_ui_check() -> tuple[str, str]:
             third_axis = controller_axis_widget(third_dialog)
             _focus_and_require_inside_viewport(
                 root, third_dialog, settings_viewport(third_dialog), third_axis,
-                "third-dialog Game controller Y selector", callback_errors,
+                _InputControl.CONTROLLER_AXIS, callback_errors,
             )
             _require(third_axis.get() == "Y",
                      "Cancelled axis edits changed the saved mapping")
             _require(controller_minimum_field(third_dialog, third_axis).get() == "100",
                      "Cancelled minimum edits changed the saved calibration")
             third_sources["Steering wheel"].invoke()
-            dialog_button(third_dialog, "Apply").invoke()
+            dialog_button(third_dialog, "Apply", _InputControl.APPLY_BUTTON).invoke()
             _pump(root, callback_errors, "settings_apply")
             disabled_inputs = selected_inputs - {"Steering wheel"}
             _require(session.enabled_sources == disabled_inputs,
@@ -727,7 +754,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
             _require(not fourth_sources["Steering wheel"].instate(("selected",)),
                      "The disabled steering wheel source was not shown as off")
             set_selected(fourth_sources["Steering wheel"], True)
-            dialog_button(fourth_dialog, "Apply").invoke()
+            dialog_button(fourth_dialog, "Apply", _InputControl.APPLY_BUTTON).invoke()
             _pump(root, callback_errors, "settings_apply")
             _require(session.enabled_sources == selected_inputs,
                      "The steering wheel source could not be enabled again")

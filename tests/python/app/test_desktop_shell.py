@@ -261,17 +261,24 @@ class DesktopShellGeometryTests(unittest.TestCase):
         settings, settings_options = controls["Settings"]
         self.assertEqual(settings_options["width"], probe_options["width"])
         settings.pack.assert_called_once_with(fill="x", pady=(8, 2))
+        profile, profile_options = controls["KingsleyHK0323  ↗"]
+        self.assertEqual(profile_options["width"], probe_options["width"])
+        profile.pack.assert_called_once_with(fill="x", pady=2)
 
     def test_sidebar_preserves_manual_visibility_across_resizing_and_scaling(self):
         # OpenAI-Codex_SourceCode03: exercise the same callbacks used by the Tk bindings.
         root = Mock()
         root.focus_get.return_value = None
         root.winfo_fpixels.return_value = 96
+        frame = Mock(winfo_width=Mock(return_value=1))
+        label = Mock(winfo_reqwidth=Mock(return_value=120))
+        scrollbar = Mock(winfo_reqwidth=Mock(return_value=16))
+        canvas = Mock(winfo_reqwidth=Mock(return_value=160))
         with (
             patch.object(desktop_shell.language, "current", return_value="en-US"),
-            patch.multiple(desktop_shell.ttk, Frame=Mock(), Button=Mock(),
-                           Label=Mock(), Scrollbar=Mock()),
-            patch.object(desktop_shell.tk, "Canvas", Mock()),
+            patch.multiple(desktop_shell.ttk, Frame=Mock(return_value=frame), Button=Mock(),
+                           Label=Mock(return_value=label), Scrollbar=Mock(return_value=scrollbar)),
+            patch.object(desktop_shell.tk, "Canvas", return_value=canvas),
         ):
             shell = desktop_shell.DesktopShell(
                 root, {"monitor": "Game Monitor"}, on_page=Mock(),
@@ -314,6 +321,118 @@ class DesktopShellGeometryTests(unittest.TestCase):
         shell.sidebar.grid_remove.assert_called_once_with()
         shell.shell.columnconfigure.assert_called_with(0, minsize=0)
         shell._nav_toggle.configure.assert_called_with(text="Expand navigation")
+
+    # OpenAI-Codex_SourceCode04
+    def test_manually_expanded_sidebar_caps_both_grid_and_native_requests_at_high_dpi(self):
+        root = Mock()
+        root.focus_get.return_value = None
+        root.winfo_fpixels.return_value = 384
+        frames = {}
+
+        def make_frame(parent, **options):
+            frame = Mock(master=parent, winfo_width=Mock(return_value=1))
+            frames[frame] = options
+            return frame
+
+        canvas = Mock(winfo_reqwidth=Mock(return_value=720))
+        scrollbar = Mock(winfo_reqwidth=Mock(return_value=40))
+        icon = Mock(winfo_reqwidth=Mock(return_value=48))
+        brand = Mock(winfo_reqwidth=Mock(return_value=740))
+        with (
+            patch.multiple(desktop_shell.ttk, Frame=make_frame, Button=Mock(),
+                           Label=Mock(side_effect=(icon, brand)), Scrollbar=Mock(return_value=scrollbar)),
+            patch.object(desktop_shell.tk, "Canvas", return_value=canvas),
+        ):
+            on_page, on_settings, on_profile = Mock(), Mock(), Mock()
+            shell = desktop_shell.DesktopShell(
+                root, {"monitor": "Game Monitor"}, icon=object(),
+                on_page=on_page, on_settings=on_settings, on_profile=on_profile,
+            )
+
+        def resize(width):
+            root.winfo_width.return_value = width
+            shell._on_configure(Mock(widget=root, width=width))
+
+        self.assertEqual(frames[shell.sidebar]["width"], 1)
+        shell.sidebar.grid_propagate.assert_called_once_with(False)
+        resize(1)
+        shell.sidebar.configure.assert_not_called()
+        shell._on_configure(Mock(widget=shell.shell, width=720))
+        self.assertFalse(shell._nav_visible)
+        root.winfo_width.return_value = 720
+        shell._toggle_navigation()
+        self.assertTrue(shell._nav_visible)
+        shell.host.grid_configure.assert_called_with(column=1, columnspan=1, padx=(0, 8))
+        shell.shell.columnconfigure.assert_called_with(0, minsize=360)
+        shell.sidebar.configure.assert_called_once_with(width=348)
+        shell.sidebar.grid_configure.assert_called_once_with(padx=(8, 4))
+
+        resize(720)
+        shell.sidebar.configure.assert_called_once_with(width=348)
+        shell.sidebar.grid_configure.assert_called_once_with(padx=(8, 4))
+        shell.raise_page("monitor")
+        shell.nav_buttons["monitor"].focus_set.assert_called_once_with()
+        shell.nav_buttons["monitor"].configure.assert_called_with(style="SelectedNav.TButton")
+        on_page.assert_not_called()
+        on_settings.assert_not_called()
+        on_profile.assert_not_called()
+
+        resize(520)
+        shell.shell.columnconfigure.assert_called_with(0, minsize=260)
+        shell.sidebar.configure.assert_called_with(width=248)
+        root.winfo_fpixels.return_value = 192
+        resize(720)
+        shell.shell.columnconfigure.assert_called_with(0, minsize=360)
+        shell.sidebar.configure.assert_called_with(width=348)
+        shell._toggle_navigation()
+        self.assertFalse(shell._nav_visible)
+        shell.shell.columnconfigure.assert_called_with(0, minsize=0)
+
+    def test_sidebar_retains_its_native_canvas_request_when_it_fits(self):
+        shell = object.__new__(desktop_shell.DesktopShell)
+        shell.root = Mock(winfo_fpixels=Mock(return_value=96))
+        shell.shell = Mock()
+        shell.sidebar = Mock()
+        shell._sidebar_width = shell._sidebar_request = None
+        shell._nav_visible = True
+        shell._nav_canvas = Mock(winfo_reqwidth=Mock(return_value=160))
+        shell._nav_bar = Mock(winfo_reqwidth=Mock(return_value=16))
+        shell._brand = Mock(winfo_width=Mock(return_value=1))
+        shell._brand_icon = None
+        shell._brand_label = Mock(winfo_reqwidth=Mock(return_value=110))
+
+        shell._resize_sidebar_column(720)
+        shell.shell.columnconfigure.assert_called_once_with(0, minsize=180)
+        shell.sidebar.configure.assert_called_once_with(width=192)
+        shell.sidebar.grid_configure.assert_called_once_with(padx=(8, 4))
+
+    def test_sidebar_wordmark_hides_and_restores_using_unclipped_native_width(self):
+        shell = object.__new__(desktop_shell.DesktopShell)
+
+        def managed_label(width):
+            widget = Mock(winfo_reqwidth=Mock(return_value=width))
+            widget.winfo_manager.return_value = "grid"
+            widget.grid_remove.side_effect = lambda: setattr(widget.winfo_manager, "return_value", "")
+            widget.grid.side_effect = lambda: setattr(widget.winfo_manager, "return_value", "grid")
+            return widget
+
+        icon = shell._brand_icon = managed_label(48)
+        label = shell._brand_label = managed_label(280)
+        shell._fit_sidebar_brand(1)
+        shell._fit_sidebar_brand(334)
+        icon.grid_remove.assert_not_called()
+        label.grid_remove.assert_not_called()
+
+        shell._fit_sidebar_brand(333)
+        shell._fit_sidebar_brand(333)
+        label.grid_remove.assert_called_once_with()
+        icon.grid_remove.assert_not_called()
+
+        shell._fit_sidebar_brand(53)
+        icon.grid_remove.assert_called_once_with()
+        shell._fit_sidebar_brand(334)
+        icon.grid.assert_called_once_with()
+        label.grid.assert_called_once_with()
 
     def test_sidebar_refits_button_text_using_measured_theme_padding(self):
         class ButtonsFrame:
@@ -396,6 +515,7 @@ class DesktopShellGeometryTests(unittest.TestCase):
                 return self.master.winfo_width()
 
         shell.root = Mock(master=None)
+        shell.shell = Mock(master=shell.root)
         shell._nav_canvas = Mock(master=shell.root)
         shell._nav_toggle = Mock()
         shell._nav_content = TestFrame(shell._nav_canvas)
