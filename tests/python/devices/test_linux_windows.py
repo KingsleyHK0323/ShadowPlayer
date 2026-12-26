@@ -572,6 +572,33 @@ class LinuxX11IdentityTests(unittest.TestCase):
         self.assertEqual(x11._registered_application_windows, {10})
         self.assertEqual(display.sync_count, 2)
 
+    def test_decode_uses_python_xlib_connection_info_and_byte_order(self):
+        x11 = object.__new__(LinuxX11Client)
+        x11._X = SimpleNamespace(TrueColor=4, LSBFirst=0, MSBFirst=1)
+        visual = SimpleNamespace(
+            visual_id=1, visual_class=4, red_mask=0xFF0000,
+            green_mask=0x00FF00, blue_mask=0x0000FF,
+        )
+        screen = SimpleNamespace(allowed_depths=[SimpleNamespace(visuals=[visual])])
+        info = SimpleNamespace(
+            pixmap_formats=[SimpleNamespace(depth=24, bits_per_pixel=32, scanline_pad=32)],
+            image_byte_order=0,
+        )
+        # Match python-xlib's public Display -> protocol Display -> info shape.
+        x11._display = SimpleNamespace(
+            display=SimpleNamespace(info=info), screen=lambda: screen,
+        )
+        for order, data in ((0, b"\x03\x02\x01\x00"), (1, b"\x00\x01\x02\x03")):
+            with self.subTest(order=order):
+                info.image_byte_order = order
+                image = x11._decode_image(data, (1, 1), 24, 1)
+                try:
+                    self.assertEqual(image.getpixel((0, 0)), (1, 2, 3))
+                finally:
+                    image.close()
+        info.image_byte_order = 2
+        with self.assertRaises(OSError):
+            x11._decode_image(b"\x03\x02\x01\x00", (1, 1), 24, 1)
     def test_canvas_capture_requires_registered_client_ancestor_and_exact_size(self):
         x11, _display, _app_client, canvas, other = _x11_client()
         self.assertTrue(x11.register_application_window(11))
@@ -737,3 +764,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_SC01
 
 # Signature: OpenAI-Codex_DualFix03_SC01
+# Signature: OpenAI-Codex_DualFix04_SC01

@@ -16,7 +16,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+try:
+    from PIL import Image, ImageDraw
+except (ImportError, OSError):
+    if sys.platform != "linux":
+        raise
+    Image = ImageDraw = None
 
 
 FRAME_WIDTH = 480
@@ -24,6 +29,9 @@ FRAME_HEIGHT = 300
 WINDOW_CLASS_NAME = "ShadowPlayerPracticeV1"
 # The host recognizes this fixed Linux child status without reading stderr.
 LINUX_BACKEND_INIT_EXIT_CODE = 20
+LINUX_IMAGE_DEPENDENCY_EXIT_CODE = 21
+LINUX_BACKEND_DEPENDENCY_EXIT_CODE = 22
+LINUX_DISPLAY_EXIT_CODE = 23
 WINDOW_TITLE = "ShadowPlayer Practice"
 PROTOCOL_VERSION = 1
 MAX_JSONL_BYTES = 512
@@ -65,6 +73,7 @@ EVALUATION_STARTS = (
 ERROR_CODES = frozenset({
     "protocol_error",
     "window_error",
+    "window_tk_error", "window_image_error", "window_map_error", "window_identity_error",
     "launch_timeout",
     "step_timeout",
     "idle_timeout",
@@ -433,12 +442,20 @@ def _stop_response(session: str, sequence: int, code: str) -> dict:
     }
 
 
+class _LinuxDependencyError(OSError):
+    pass
+
+
+class _LinuxDisplayError(OSError):
+    pass
+
+
 def _default_window_api():
     if sys.platform == "win32":
         return ShadowPlayerPracticeV1()
     if sys.platform.startswith("linux"):
         if __package__:
-            from .practice_target_linux import ShadowPlayerPracticeLinuxV1
+            from . import practice_target_linux as backend
         else:
             script_path = Path(__file__).resolve(strict=True)
             module_path = script_path.with_name("practice_target_linux.py").resolve(strict=True)
@@ -449,13 +466,16 @@ def _default_window_api():
             )
             if spec is None or spec.loader is None:
                 raise OSError("The Linux practice backend is unavailable")
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            ShadowPlayerPracticeLinuxV1 = module.ShadowPlayerPracticeLinuxV1
-        return ShadowPlayerPracticeLinuxV1(
-            window_title=WINDOW_TITLE,
-            window_class_name=WINDOW_CLASS_NAME,
-        )
+            backend = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(backend)
+        try:
+            return backend.ShadowPlayerPracticeLinuxV1(
+                window_title=WINDOW_TITLE, window_class_name=WINDOW_CLASS_NAME,
+            )
+        except backend.LinuxPracticeDependencyError:
+            raise _LinuxDependencyError from None
+        except backend.LinuxPracticeDisplayError:
+            raise _LinuxDisplayError from None
     raise OSError("The practice target platform is unsupported")
 
 
@@ -468,8 +488,12 @@ def run_target_process(stdin, stdout, win32_api=None, *, window_api=None) -> int
         api = window_api if window_api is not None else (
             win32_api if win32_api is not None else _default_window_api()
         )
-    except Exception:
+    except Exception as error:
         if sys.platform == "linux" and win32_api is None and window_api is None:
+            if isinstance(error, _LinuxDependencyError):
+                return LINUX_BACKEND_DEPENDENCY_EXIT_CODE
+            if isinstance(error, _LinuxDisplayError):
+                return LINUX_DISPLAY_EXIT_CODE
             return LINUX_BACKEND_INIT_EXIT_CODE
         return 2
     started_at = _monotonic(api)
@@ -567,8 +591,16 @@ def run_target_process(stdin, stdout, win32_api=None, *, window_api=None) -> int
                 image = render_practice_frame(state)
                 try:
                     hwnd = api.open(image)
-                except Exception:
-                    send_stop("window_error", sequence=0, explicit_session=candidate_session)
+                except Exception as error:
+                    code = "window_error"
+                    if sys.platform == "linux":
+                        classify = getattr(api, "open_error_code", None)
+                        if callable(classify):
+                            try:
+                                code = classify(error)
+                            except Exception:
+                                code = "window_error"
+                    send_stop(code, sequence=0, explicit_session=candidate_session)
                     break
                 finally:
                     image.close()
@@ -999,6 +1031,8 @@ def _main(argv=None) -> int:
         return 2
     if not hasattr(sys.stdin, "buffer") or not hasattr(sys.stdout, "buffer"):
         return 2
+    if sys.platform == "linux" and Image is None:
+        return LINUX_IMAGE_DEPENDENCY_EXIT_CODE
     return run_target_process(sys.stdin.buffer, sys.stdout.buffer)
 
 

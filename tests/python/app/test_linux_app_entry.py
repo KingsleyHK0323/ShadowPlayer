@@ -56,7 +56,7 @@ class LinuxAppEntryTests(unittest.TestCase):
         created = registered_tk.Tk()
         title = "ShadowPlayer"
         root.title.return_value = title
-        root.winfo_class.return_value = "ShadowPlayer"
+        root.winfo_class.return_value = "Shadowplayer"
         root.winfo_ismapped.return_value = 1
 
         self.assertIs(created, root)
@@ -73,7 +73,7 @@ class LinuxAppEntryTests(unittest.TestCase):
         api = SimpleNamespace(register_application_window=Mock(return_value=False))
         registered_tk = scope_module._RegisteredTkModule(tkinter_module, api)
         root.title.return_value = "ShadowPlayer"
-        root.winfo_class.return_value = "ShadowPlayer"
+        root.winfo_class.return_value = "Shadowplayer"
         root.winfo_ismapped.return_value = 1
 
         self.assertIs(registered_tk.Tk(), root)
@@ -142,7 +142,7 @@ class LinuxAppEntryTests(unittest.TestCase):
         api = SimpleNamespace(register_application_window=Mock(return_value=True))
         registered_tk = scope_module._RegisteredTkModule(tkinter_module, api)
         root.title.return_value = "ShadowPlayer"
-        root.winfo_class.return_value = "ShadowPlayer"
+        root.winfo_class.return_value = "Shadowplayer"
         root.winfo_ismapped.side_effect = [0, 1]
         root.bind.return_value = "map-binding"
         root.after.return_value = "map-timeout"
@@ -165,7 +165,7 @@ class LinuxAppEntryTests(unittest.TestCase):
         api = SimpleNamespace(register_application_window=Mock(return_value=True))
         registered_tk = scope_module._RegisteredTkModule(tkinter_module, api)
         root.title.return_value = "ShadowPlayer"
-        root.winfo_class.return_value = "ShadowPlayer"
+        root.winfo_class.return_value = "Shadowplayer"
         root.winfo_ismapped.return_value = 0
         root.bind.return_value = "map-binding"
         root.after.return_value = "map-timeout"
@@ -209,7 +209,7 @@ class LinuxAppEntryTests(unittest.TestCase):
         api = FakeLinuxApi()
         registered_tk = scope_module._RegisteredTkModule(tkinter_module, api)
         root.title.return_value = "ShadowPlayer"
-        root.winfo_class.return_value = "ShadowPlayer"
+        root.winfo_class.return_value = "Shadowplayer"
         root.winfo_ismapped.return_value = 1
 
         registered_tk.Tk()

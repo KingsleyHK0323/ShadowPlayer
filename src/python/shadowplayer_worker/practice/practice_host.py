@@ -25,18 +25,29 @@ PROTOCOL_LINE_LIMIT = 512
 PRACTICE_WINDOW_TITLE = "ShadowPlayer Practice"
 PRACTICE_WINDOW_CLASS = "ShadowPlayerPracticeV1"
 LINUX_BACKEND_INIT_EXIT_CODE = 20
+_LINUX_CHILD_EXIT_CODES = {
+    20: "child_backend_error", 21: "child_image_dependency",
+    22: "child_backend_dependency", 23: "child_display_error",
+}
 PRACTICE_CLIENT_SIZE = (480, 300)
 _GROUP_LIMITS = {"training": 45, "dry": 20, "evaluation": 20}
 _SESSION_PATTERN = re.compile(r"[0-9a-f]{32}\Z", re.ASCII)
 _PRACTICE_HOST_ERROR_CODES = frozenset({
     "spawn", "pipe_io", "pipe_eof", "protocol", "identity", "launch_timeout",
     "child_protocol_error", "child_window_error", "child_launch_timeout",
-    "child_backend_error",
+    "child_backend_error", "child_image_dependency",
+    "child_backend_dependency", "child_display_error", "child_early_exit",
+    "child_window_tk_error", "child_window_image_error", "child_window_map_error",
+    "child_window_identity_error",
     "child_step_timeout", "child_idle_timeout", "child_target_closed", "unknown",
 })
 _CHILD_STARTUP_ERROR_CODES = {
     "protocol_error": "child_protocol_error",
     "window_error": "child_window_error",
+    "window_tk_error": "child_window_tk_error",
+    "window_image_error": "child_window_image_error",
+    "window_map_error": "child_window_map_error",
+    "window_identity_error": "child_window_identity_error",
     "launch_timeout": "child_launch_timeout",
     "step_timeout": "child_step_timeout",
     "idle_timeout": "child_idle_timeout",
@@ -869,9 +880,10 @@ class PracticeHost:
                                 exit_code = process.wait(timeout=min(0.1, remaining))
                             except (AttributeError, OSError, subprocess.TimeoutExpired):
                                 pass
-                        if type(exit_code) is int and exit_code == LINUX_BACKEND_INIT_EXIT_CODE:
+                        if type(exit_code) is int:
                             raise PracticeHostError(
-                                "Practice target could not be started.", code="child_backend_error",
+                                "Practice target could not be started.",
+                                code=_LINUX_CHILD_EXIT_CODES.get(exit_code, "child_early_exit"),
                             )
                     raise PracticeHostError(
                         "Practice target protocol error.", code="pipe_eof",

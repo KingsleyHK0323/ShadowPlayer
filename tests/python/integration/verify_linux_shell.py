@@ -193,15 +193,45 @@ def _buttons(root, label: str):
     ]
 
 
+# These are the exact page headings, which may differ from navigation labels.
+PAGE_HEADINGS = {
+    "Game Monitor": ("MONITOR", "Game Monitor"),
+    "Teach": ("TEACH", "Teach · Signal Catch"),
+    "Imitate": ("IMITATE", "Imitate · Signal Catch"),
+    "AI assist": ("AI", "AI assist"),
+    "Learning data": ("LEARNING", "Learning data"),
+}
+
+
 def _page_from_title(root, title: str):
-    matches = [
-        widget for widget in _widgets(root)
-        if widget.winfo_class() == "TLabel"
-        and str(widget.cget("style")) == "Title.TLabel"
-        and str(widget.cget("text")) == title
-    ]
-    _require(len(matches) == 1, "NAVIGATION", "PAGE_TITLE_NOT_UNIQUE")
-    return matches[0].master.master.master
+    def unique_heading(page_label):
+        code, heading = PAGE_HEADINGS[page_label]
+        matches = [
+            widget for widget in _widgets(root)
+            if widget.winfo_class() == "TLabel"
+            and str(widget.cget("style")) == "Title.TLabel"
+            and str(widget.cget("text")) == heading
+        ]
+        if len(matches) != 1:
+            print(
+                f"LINUX_SHELL_PAGE_TITLE_COUNT page={code} count={len(matches)}",
+                file=sys.stderr,
+            )
+        _require(len(matches) == 1, "NAVIGATION", "PAGE_TITLE_NOT_UNIQUE")
+        return matches[0]
+
+    # The Teach header is inside its shell and page, under the shared page host.
+    # Resolve the actual page frame even when a heading is inside a scroll canvas.
+    anchor = unique_heading("Teach")
+    host = anchor.master.master.master.master
+    heading = anchor if title == "Teach" else unique_heading(title)
+    page = heading
+    while page is not root and page is not None and page.master is not host:
+        page = page.master
+    _require(page is not None and page is not root
+             and page.winfo_class() == "TFrame" and page.winfo_manager() == "grid",
+             "NAVIGATION", "PAGE_FRAME_NOT_FOUND")
+    return page
 
 
 def _callback_value(root, expected: str) -> bool:
@@ -546,7 +576,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                                  "AI_SCOPE", "UNAUTHORIZED_ACTION_ENABLED")
                     _require(_callback_value(
                         ai_page,
-                        "No selected scope. Return to Game Monitor and explicitly allow one window first.",
+                        "No selected scope. Return to Game Monitor and explicitly allow one window or choose one display region.",
                     ),
                         "AI_SCOPE", "NO_SCOPE_STATE_NOT_VISIBLE",
                     )
@@ -591,9 +621,12 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
 
                 if label == "Learning data":
                     learning_page = _page_from_title(root, "Learning data")
+                    expected_tabs = ("Learning data workspace", "Visual teaching projects")
                     notebooks = [
                         widget for widget in _widgets(learning_page)
                         if widget.winfo_class() == "TNotebook"
+                        and tuple(str(widget.tab(index, "text"))
+                                  for index in range(widget.index("end"))) == expected_tabs
                     ]
                     _require(len(notebooks) == 1,
                              "LEARNING_DATA", "WORKSPACE_NOTEBOOK_NOT_UNIQUE")
@@ -610,7 +643,10 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                     _require(str(notebook.tab(notebook.select(), "text"))
                              == "Visual teaching projects",
                              "LEARNING_DATA", "VISUAL_PROJECT_TAB_NOT_SELECTED")
-                    create_matches = _buttons(learning_page, "New region project")
+                    visual_tab = notebook.nametowidget(notebook.select())
+                    _require(visual_tab.master is notebook,
+                             "LEARNING_DATA", "VISUAL_PROJECT_TAB_NOT_OWNED")
+                    create_matches = _buttons(visual_tab, "New region project")
                     _require(len(create_matches) == 1,
                              "LEARNING_DATA", "NEW_PROJECT_BUTTON_NOT_UNIQUE")
                     _require(str(create_matches[0].cget("state")) == "normal",
@@ -618,7 +654,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                     create_matches[0].invoke()
                     root.update_idletasks()
                     combo_matches = [
-                        widget for widget in _widgets(learning_page)
+                        widget for widget in _widgets(visual_tab)
                         if widget.winfo_class() == "TCombobox"
                     ]
                     _require(len(combo_matches) == 1,
@@ -822,3 +858,5 @@ if __name__ == "__main__":
     raise SystemExit(main())
 
 # Signature: OpenAI-Codex_linux_launch_qa
+
+# Signature: OpenAI-Codex_SourceCode05

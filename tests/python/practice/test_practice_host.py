@@ -278,7 +278,10 @@ class PracticeHostTests(SyntheticPracticeEnvironment, unittest.TestCase):
         expected = {
             "spawn", "pipe_io", "pipe_eof", "protocol", "identity", "launch_timeout",
             "child_protocol_error", "child_window_error", "child_launch_timeout",
-            "child_backend_error",
+            "child_backend_error", "child_image_dependency",
+            "child_backend_dependency", "child_display_error", "child_early_exit",
+            "child_window_tk_error", "child_window_image_error", "child_window_map_error",
+            "child_window_identity_error",
             "child_step_timeout", "child_idle_timeout", "child_target_closed", "unknown",
         }
         self.assertEqual(practice_host._PRACTICE_HOST_ERROR_CODES, frozenset(expected))
@@ -597,6 +600,10 @@ class PracticeHostTests(SyntheticPracticeEnvironment, unittest.TestCase):
         child_codes = {
             "protocol_error": "child_protocol_error",
             "window_error": "child_window_error",
+            "window_tk_error": "child_window_tk_error",
+            "window_image_error": "child_window_image_error",
+            "window_map_error": "child_window_map_error",
+            "window_identity_error": "child_window_identity_error",
             "launch_timeout": "child_launch_timeout",
             "step_timeout": "child_step_timeout",
             "idle_timeout": "child_idle_timeout",
@@ -886,7 +893,9 @@ class PracticeHostTests(SyntheticPracticeEnvironment, unittest.TestCase):
                     self.assertFalse(practice_host.practice_window_class_matches(value))
 
     def test_linux_backend_init_exit_is_distinct_from_other_pipe_eof(self):
-        for exit_code, expected in ((20, "child_backend_error"), (2, "pipe_eof")):
+        for exit_code, expected in ((20, "child_backend_error"), (21, "child_image_dependency"),
+                                    (22, "child_backend_dependency"), (23, "child_display_error"),
+                                    (2, "child_early_exit")):
             process = MemoryPopen()
 
             def fail_open(_message):

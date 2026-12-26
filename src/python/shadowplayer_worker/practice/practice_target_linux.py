@@ -23,6 +23,20 @@ MAPPING_TIMEOUT_SECONDS = 1.0
 MAPPING_POLL_SECONDS = 0.01
 
 
+class LinuxPracticeDependencyError(OSError):
+    """A required Linux practice module could not be loaded."""
+
+
+class LinuxPracticeDisplayError(OSError):
+    """The authorized X11 display connection could not be opened."""
+
+
+class LinuxPracticeWindowError(OSError):
+    def __init__(self, code):
+        super().__init__("Linux practice window could not be verified")
+        self.code = code
+
+
 class ShadowPlayerPracticeLinuxV1:
     """Provide the shared child protocol with one fixed non-activating X11 window."""
 
@@ -42,23 +56,29 @@ class ShadowPlayerPracticeLinuxV1:
             monotonic if monotonic is not time.monotonic else None,
             sleeper if sleeper is not time.sleep else None,
         ))
-        if tk_module is None:
-            tk_module = importlib.import_module("tkinter")
-        if photo_factory is None:
-            image_tk = importlib.import_module("PIL.ImageTk")
-            photo_factory = image_tk.PhotoImage
-        if (display_factory is None or x_module is None or xatom_module is None):
-            x_display = importlib.import_module("Xlib.display")
-            if display_factory is None:
-                display_factory = x_display.Display
-            if x_module is None:
-                x_module = importlib.import_module("Xlib.X")
-            if xatom_module is None:
-                xatom_module = importlib.import_module("Xlib.Xatom")
+        try:
+            if tk_module is None:
+                tk_module = importlib.import_module("tkinter")
+            if photo_factory is None:
+                image_tk = importlib.import_module("PIL.ImageTk")
+                photo_factory = image_tk.PhotoImage
+            if (display_factory is None or x_module is None or xatom_module is None):
+                x_display = importlib.import_module("Xlib.display")
+                if display_factory is None:
+                    display_factory = x_display.Display
+                if x_module is None:
+                    x_module = importlib.import_module("Xlib.X")
+                if xatom_module is None:
+                    xatom_module = importlib.import_module("Xlib.Xatom")
+        except Exception:
+            raise LinuxPracticeDependencyError("Linux practice dependencies are unavailable") from None
 
         self._tk = tk_module
         self._photo_factory = photo_factory
-        self._display = display_factory()
+        try:
+            self._display = display_factory()
+        except Exception:
+            raise LinuxPracticeDisplayError("Linux practice display is unavailable") from None
         self._x = x_module
         self._xatom = xatom_module
         self._monotonic = monotonic
@@ -72,6 +92,7 @@ class ShadowPlayerPracticeLinuxV1:
         self._tk_inner_xid = None
         self._window_binding = None
         self._closed = False
+        self._opened = False
         self._display_closed = False
         self._real_native_backend = not injected
 
@@ -248,11 +269,16 @@ class ShadowPlayerPracticeLinuxV1:
     def open(self, image):
         from PIL import Image
 
-        if (self._closed or self._root is not None or not isinstance(image, Image.Image)
+        if (self._closed or self._opened or self._root is not None or not isinstance(image, Image.Image)
                 or image.size != FRAME_SIZE or image.mode not in ("RGB", "RGBA")):
             raise OSError("The Linux practice frame is invalid")
-        root = self._tk.Tk(className=self._window_class_name)
+        try:
+            root = self._tk.Tk(className=self._window_class_name)
+        except Exception:
+            self.close()
+            raise LinuxPracticeWindowError("window_tk_error") from None
         self._root = root
+        stage = "window_tk_error"
         try:
             root.withdraw()
             root.title(self._window_title)
@@ -260,6 +286,7 @@ class ShadowPlayerPracticeLinuxV1:
             root.resizable(False, False)
             root.focusmodel("passive")
             root.protocol("WM_DELETE_WINDOW", self._on_user_close)
+            stage = "window_image_error"
             photo = self._photo_factory(image, master=root)
             label = self._tk.Label(
                 root, image=photo, borderwidth=0, highlightthickness=0,
@@ -268,6 +295,7 @@ class ShadowPlayerPracticeLinuxV1:
             label.pack(fill="both", expand=False)
             self._photo = photo
             self._label = label
+            stage = "window_map_error"
             root.update_idletasks()
             xid = root.winfo_id()
             if type(xid) is not int or not 0 < xid < (1 << 32):
@@ -276,6 +304,7 @@ class ShadowPlayerPracticeLinuxV1:
             root.deiconify()
             initial_binding = self._wait_for_mapped_client(root, xid)
             client_xid = initial_binding[0]
+            stage = "window_identity_error"
             self._set_window_properties(xid, client_xid)
             root.update_idletasks()
             root.update()
@@ -286,10 +315,21 @@ class ShadowPlayerPracticeLinuxV1:
                 raise OSError("The Linux practice window could not be verified")
             self._xid = client_xid
             self._window_binding = final_binding
+            self._opened = True
             return client_xid
+        except Exception:
+            self.close()
+            raise LinuxPracticeWindowError(stage) from None
         except BaseException:
             self.close()
             raise
+
+    def open_error_code(self, error):
+        if type(error) is LinuxPracticeWindowError and error.code in (
+            "window_tk_error", "window_image_error", "window_map_error", "window_identity_error",
+        ):
+            return error.code
+        return "window_error"
 
     def update(self, image):
         from PIL import Image
@@ -311,7 +351,12 @@ class ShadowPlayerPracticeLinuxV1:
 
     def pump_messages(self):
         root = self._root
-        if self._closed or root is None:
+        if self._closed:
+            return False
+        if root is None:
+            # Only the initial, never-opened state may wait for the open command.
+            return not self._opened
+        if not self._opened:
             return False
         try:
             root.update()

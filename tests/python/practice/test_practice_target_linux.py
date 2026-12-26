@@ -368,6 +368,74 @@ class PracticeTargetLinuxTests(unittest.TestCase):
                 self.assertEqual(display.window.properties, [])
                 backend.close()
 
+    def test_real_backend_waits_for_open_then_closes_after_handshake(self):
+        import io
+        import json
+        from shadowplayer_worker.practice import practice_target as target
+
+        backend, tk, display, _photos, events = make_backend()
+        request = {"v": 1, "session": "0" * 32, "seq": 0, "op": "open",
+                   "group": "dry", "index": 0}
+        incoming = io.BytesIO((json.dumps(request) + "\n").encode("ascii"))
+        outgoing = io.BytesIO()
+        self.assertTrue(backend.pump_messages())
+        self.assertEqual(target.run_target_process(incoming, outgoing, window_api=backend), 0)
+        reply = json.loads(outgoing.getvalue().decode("ascii"))
+        self.assertEqual((reply["status"], reply["hwnd"], reply["seq"]), ("idle", INNER_XID, 0))
+        self.assertTrue(tk.roots[0].destroyed)
+        self.assertTrue(display.closed)
+        self.assertFalse(backend.pump_messages())
+        self.assertIn(("deiconify",), events)
+
+    def test_open_failure_reports_only_a_fixed_stage_and_closes_resources(self):
+        from PIL import Image
+
+        backend, tk, display, _photos, _events = make_backend()
+        image = Image.new("RGB", WINDOW_SIZE)
+        self.addCleanup(image.close)
+        with patch.object(tk, "Tk", side_effect=OSError("private detail")):
+            with self.assertRaises(OSError) as raised:
+                backend.open(image)
+        self.assertEqual(backend.open_error_code(raised.exception), "window_tk_error")
+        self.assertEqual(backend.open_error_code(OSError("private detail")), "window_error")
+        backend.close()
+        self.assertTrue(display.closed)
+
+        backend, _tk, display, _photos, _events = make_backend()
+        with patch.object(backend, "_wait_for_mapped_client", side_effect=OSError("private detail")):
+            with self.assertRaises(OSError) as raised:
+                backend.open(image)
+        self.assertEqual(backend.open_error_code(raised.exception), "window_map_error")
+        self.assertTrue(display.closed)
+
+        import io
+        import json
+        from shadowplayer_worker.practice import practice_target as target
+
+        backend, tk, display, _photos, _events = make_backend()
+        incoming = io.BytesIO((json.dumps({"v": 1, "session": "0" * 32, "seq": 0,
+                                          "op": "open", "group": "dry", "index": 0}) + "\n").encode("ascii"))
+        outgoing = io.BytesIO()
+        with patch.object(tk, "Tk", side_effect=OSError("private detail")):
+            self.assertEqual(target.run_target_process(incoming, outgoing, window_api=backend), 1)
+        reply = json.loads(outgoing.getvalue().decode("ascii"))
+        self.assertEqual((reply["status"], reply["error"]), ("stopped", "window_tk_error"))
+        self.assertTrue(display.closed)
+
+    def test_lost_root_after_open_cannot_wait_or_reopen(self):
+        from PIL import Image
+
+        backend, tk, _display, _photos, _events = make_backend()
+        image = Image.new("RGB", WINDOW_SIZE)
+        self.addCleanup(image.close)
+        self.assertEqual(backend.open(image), INNER_XID)
+        backend._root = None
+        self.assertFalse(backend.pump_messages())
+        with self.assertRaises(OSError):
+            backend.open(image)
+        tk.roots[0].destroy()
+        backend.close()
+
     def test_tk_class_spelling_is_exact(self):
         for class_name, accepted in (
             ("Shadowplayerpracticev1", True),

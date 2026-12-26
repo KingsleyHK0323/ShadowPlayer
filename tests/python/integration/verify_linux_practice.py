@@ -30,7 +30,10 @@ WINDOW_SIZE = (480, 300)
 _LAUNCH_FAILURE_CODES = frozenset({
     "spawn", "pipe_io", "pipe_eof", "protocol", "identity", "launch_timeout",
     "child_protocol_error", "child_window_error", "child_launch_timeout",
-    "child_backend_error",
+    "child_backend_error", "child_image_dependency",
+    "child_backend_dependency", "child_display_error", "child_early_exit",
+    "child_window_tk_error", "child_window_image_error", "child_window_map_error",
+    "child_window_identity_error",
     "child_step_timeout", "child_idle_timeout", "child_target_closed", "unknown",
 })
 

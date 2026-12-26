@@ -378,9 +378,13 @@ class PracticeProtocolTests(unittest.TestCase):
         self.assertEqual(api.open_calls, 0)
 
     def test_linux_backend_initialization_failure_has_a_fixed_exit_status(self):
-        for platform, expected in (("linux", 20), ("win32", 2)):
-            with self.subTest(platform=platform), patch.object(target.sys, "platform", platform), \
-                    patch.object(target, "_default_window_api", side_effect=OSError("private detail")):
+        for platform, error, expected in (
+            ("linux", OSError(), 20), ("linux", target._LinuxDependencyError(), 22),
+            ("linux", target._LinuxDisplayError(), 23), ("win32", OSError(), 2),
+        ):
+            with self.subTest(platform=platform, expected=expected), \
+                    patch.object(target.sys, "platform", platform), \
+                    patch.object(target, "_default_window_api", side_effect=error):
                 output = io.BytesIO()
                 self.assertEqual(
                     target.run_target_process(io.BytesIO(line(open_message())), output), expected,

@@ -1,5 +1,12 @@
 # Change Log
 
+## Unreleased — Cross-platform validation corrections
+
+- Read X11 pixel format information from the Python Xlib connection and reject unsupported image byte orders.
+- Keep the Linux Practice message pump available before the first open command while retaining bounded window mapping and identity checks.
+- Use the exact Linux Tk class and page heading values in the hosted checks. Correct seven Tk registration test fixtures without changing product names.
+- GitHub validation remains pending. Physical-device and human acceptance remain separate. <!-- OpenAI-Codex_SourceCode04 -->
+
 ## Unreleased — Windows Practice and Linux diagnostics
 
 - Use client-only capture for the explicitly verified first-party Windows Practice child. General window capture is unchanged.

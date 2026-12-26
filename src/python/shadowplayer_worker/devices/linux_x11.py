@@ -870,7 +870,7 @@ class LinuxX11Client:
         width, height = size
         if width * height > MAX_CAPTURE_PIXELS:
             raise ValueError("The X11 image exceeds the capture limit")
-        setup = self._display.get_setup()
+        setup = self._display.display.info
         pixmap_format = next((entry for entry in setup.pixmap_formats
                               if entry.depth == depth), None)
         screen = self._display.screen()
@@ -892,6 +892,8 @@ class LinuxX11Client:
         )
         if not red_mask or not green_mask or not blue_mask:
             raise OSError("The X11 window colour channels are unavailable")
+        if setup.image_byte_order not in (self._X.LSBFirst, self._X.MSBFirst):
+            raise OSError("The X11 window pixel byte order is unsupported")
         order = "little" if setup.image_byte_order == self._X.LSBFirst else "big"
         if bits == 32 and (red_mask, green_mask, blue_mask) == (0xFF0000, 0x00FF00, 0x0000FF):
             raw_mode = "BGRX" if order == "little" else "XRGB"
@@ -1056,3 +1058,4 @@ class LinuxX11Client:
 # Signature: OpenAI-Codex_SC01
 
 # Signature: OpenAI-Codex_DualFix03_SC01
+# Signature: OpenAI-Codex_DualFix04_SC01

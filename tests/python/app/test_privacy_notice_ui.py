@@ -32,7 +32,7 @@ class StartupNoticeWindowRegistrationTests(unittest.TestCase):
         root.title.side_effect = title
         root.winfo_screenwidth.return_value = 1600
         root.winfo_screenheight.return_value = 900
-        root.winfo_class.return_value = "ShadowPlayer"
+        root.winfo_class.return_value = "Shadowplayer"
         root.winfo_ismapped.return_value = 1
         tkinter_module, font_module = self._fake_tkinter_modules()
         tkinter_module.Tk = Mock(return_value=root)
@@ -72,7 +72,7 @@ class StartupNoticeWindowRegistrationTests(unittest.TestCase):
         root.title.side_effect = title
         root.winfo_screenwidth.return_value = 1600
         root.winfo_screenheight.return_value = 900
-        root.winfo_class.return_value = "ShadowPlayer"
+        root.winfo_class.return_value = "Shadowplayer"
         root.winfo_ismapped.return_value = 1
         tkinter_module, font_module = self._fake_tkinter_modules()
         tkinter_module.Tk = Mock(return_value=root)
@@ -102,3 +102,4 @@ if __name__ == "__main__":
 
 # Signature: OpenAI-Codex_AppLinux
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode03
