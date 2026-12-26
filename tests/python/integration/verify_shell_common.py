@@ -1,0 +1,1172 @@
+"""Shared hosted Tk checks for the Windows and Linux desktop shell.
+
+Only the caller's own synthetic application is inspected. No native input,
+screen capture, network request, or installation is performed here.
+"""
+
+from contextlib import contextmanager
+import time
+
+
+SELECTED_STYLE = "SelectedNav.TButton"
+HOME_STEPS = ("1. Teach", "2. Imitate", "3. Review & Export ZIP")
+
+
+@contextmanager
+def declined_update_checks():
+    """Model a prior refusal and reject any unexpected update transport."""
+    from unittest.mock import patch
+    from shadowplayer_worker.app import desktop_shell, update_service
+
+    with patch.object(desktop_shell, "load_update_permission", return_value=False), \
+         patch.object(update_service.HttpTransport, "open",
+                      side_effect=AssertionError("Unexpected update network request")) as network:
+        yield
+        network.assert_not_called()
+
+
+def widgets(parent):
+    for child in parent.winfo_children():
+        yield child
+        yield from widgets(child)
+
+
+def displayed_text(widget):
+    try:
+        variable = str(widget.cget("textvariable"))
+    except Exception:
+        variable = ""
+    return str(widget.getvar(variable) if variable else widget.cget("text"))
+
+
+# OpenAI-Codex_SourceCode01
+def _caption_matches(visible, expected):
+    """Accept inserted line breaks and original spaces wrapped onto separate lines."""
+    lines = visible.replace("\r\n", "\n").split("\n")
+    if len(lines) == 1:
+        return visible == expected
+    if not all(lines):
+        return False
+    offset = 0
+    for index, line in enumerate(lines):
+        if index and expected[offset:offset + 1] == " " and not line.startswith(" "):
+            offset += 1
+        if not expected.startswith(line, offset):
+            return False
+        offset += len(line)
+    return offset == len(expected)
+
+
+def button(parent, label, *, direct=False, allow_wrap=False):
+    children = parent.winfo_children() if direct else widgets(parent)
+    matches = [
+        child for child in children
+        if child.winfo_class() in ("Button", "TButton")
+        and (_caption_matches(displayed_text(child), label) if allow_wrap
+             else displayed_text(child) == label)
+    ]
+    if len(matches) != 1:
+        raise AssertionError("Shell button is missing or ambiguous")
+    return matches[0]
+
+
+def navigation(root, labels):
+    selected = [
+        child for child in widgets(root)
+        if child.winfo_class() == "TButton"
+        and str(child.cget("style")) == SELECTED_STYLE
+    ]
+    if len(selected) != 1:
+        raise AssertionError("The shell must have one selected navigation button")
+    parent = selected[0].master
+    return {label: button(parent, label, direct=True, allow_wrap=True) for label in labels}
+
+
+def _set_navigation_visibility(root, nav_button, visible):
+    from shadowplayer_worker.app import display_language
+    from shadowplayer_worker.app.desktop_shell import shell_text
+
+    code = display_language.current()
+    expanded = shell_text("Collapse navigation", code)
+    collapsed = shell_text("Expand navigation", code)
+    currently_visible = nav_button.winfo_viewable() == 1
+    toggle = button(root, expanded if currently_visible else collapsed)
+    if toggle.winfo_viewable() != 1 or str(toggle.cget("state")) == "disabled":
+        raise AssertionError("Navigation toggle is unavailable")
+    if currently_visible != visible:
+        reveal(root, toggle)
+        toggle.invoke()
+        root.update_idletasks()
+    if ((nav_button.winfo_viewable() == 1) != visible
+            or displayed_text(toggle) != (expanded if visible else collapsed)):
+        raise AssertionError("Navigation visibility and toggle text disagree")
+
+
+def open_navigation(root, nav_button):
+    _set_navigation_visibility(root, nav_button, True)
+
+
+def _inside(widget, ancestor):
+    return (
+        widget.winfo_viewable() == 1
+        and ancestor.winfo_viewable() == 1
+        and widget.winfo_width() > 0 and widget.winfo_height() > 0
+        and ancestor.winfo_rootx() <= widget.winfo_rootx()
+        and ancestor.winfo_rooty() <= widget.winfo_rooty()
+        and widget.winfo_rootx() + widget.winfo_width()
+        <= ancestor.winfo_rootx() + ancestor.winfo_width()
+        and widget.winfo_rooty() + widget.winfo_height()
+        <= ancestor.winfo_rooty() + ancestor.winfo_height()
+    )
+
+
+def reveal(root, widget, *, focus=False):
+    """Scroll real canvas ancestors and check the target's client bounds."""
+    top = widget.winfo_toplevel()
+    if top is not root:
+        raise AssertionError("Target is outside the requested window")
+    ancestors = []
+    parent = widget.master
+    while parent is not None and parent is not root:
+        ancestors.append(parent)
+        parent = parent.master
+    if parent is not root:
+        raise AssertionError("Target has no window ancestor")
+    if focus:
+        widget.focus_set()
+    for canvas in (item for item in ancestors if item.winfo_class() == "Canvas"):
+        root.update_idletasks()
+        if not canvas.winfo_viewable():
+            raise AssertionError("Target canvas is hidden")
+        region = canvas.tk.splitlist(canvas.cget("scrollregion"))
+        if len(region) != 4:
+            region = canvas.bbox("all")
+        if not region:
+            raise AssertionError("Target canvas has no content bounds")
+        left, top_y, right, bottom = map(float, region)
+        if right <= left or bottom <= top_y:
+            raise AssertionError("Target canvas has invalid content bounds")
+        x = canvas.canvasx(widget.winfo_rootx() - canvas.winfo_rootx())
+        y = canvas.canvasy(widget.winfo_rooty() - canvas.winfo_rooty())
+        x0, y0 = canvas.canvasx(0), canvas.canvasy(0)
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        if x < x0:
+            x0 = x
+        elif x + widget.winfo_width() > x0 + width:
+            x0 = x + widget.winfo_width() - width
+        if y < y0:
+            y0 = y
+        elif y + widget.winfo_height() > y0 + height:
+            y0 = y + widget.winfo_height() - height
+        canvas.xview_moveto(max(0.0, min(1.0, (x0 - left) / (right - left))))
+        canvas.yview_moveto(max(0.0, min(1.0, (y0 - top_y) / (bottom - top_y))))
+    root.update_idletasks()
+    if not all(_inside(widget, ancestor) for ancestor in (*ancestors, root)):
+        raise AssertionError("Target is clipped by an ancestor")
+
+
+def check_home_steps(root, labels, step_labels=HOME_STEPS):
+    nav = navigation(root, labels)
+    open_navigation(root, nav["Home"])
+    nav["Home"].invoke()
+    root.update_idletasks()
+    for step, destination in zip(step_labels, ("Teach", "Imitate", "Learning data"), strict=True):
+        target = button(root, step)
+        reveal(root, target)
+        target.invoke()
+        root.update_idletasks()
+        nav = navigation(root, labels)
+        if str(nav[destination].cget("style")) != SELECTED_STYLE:
+            raise AssertionError("Home step did not open its intended page")
+        open_navigation(root, nav["Home"])
+        nav["Home"].invoke()
+        root.update_idletasks()
+    if str(navigation(root, labels)["Home"].cget("style")) != SELECTED_STYLE:
+        raise AssertionError("Home was not restored")
+
+
+def _resize(root, width, height, *, geometry=None):
+    root.geometry(geometry if geometry is not None else f"{width}x{height}")
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        root.update()
+        if (root.winfo_width(), root.winfo_height()) == (width, height):
+            root.update_idletasks()
+            return
+    raise AssertionError("Requested shell client size was not applied")
+
+
+def _tab_traversal(root, *, stop_at=None, on_focus=None):
+    """Send Tk Tab events to actual focus and require a complete, bounded cycle."""
+    visited = set()
+    limit = sum(1 for _item in widgets(root)) + 2
+    for _ in range(limit):
+        previous = root.focus_get()
+        if previous is None or previous.winfo_toplevel() is not root:
+            raise AssertionError("Tab traversal lost focus in the hosted shell")
+        previous.event_generate("<KeyPress-Tab>", when="tail")
+        root.update()
+        current = root.focus_get()
+        if (current is None or current is previous or current.winfo_toplevel() is not root
+                or not current.winfo_viewable()):
+            raise AssertionError("Tab did not move focus to a viewable shell control")
+        if on_focus is not None:
+            on_focus(current)
+        if current is stop_at:
+            return visited
+        if current in visited:
+            if stop_at is None:
+                return visited
+            raise AssertionError("Tab could not reach the requested navigation control")
+        visited.add(current)
+    raise AssertionError("Tab traversal did not complete a shell focus cycle")
+
+
+def _page_hosts(home_control, teach_control, page_count):
+    """Find the two controls' distinct page frames in their common page host."""
+    def parents(widget):
+        while widget is not None:
+            yield widget
+            widget = widget.master
+
+    home_branch = tuple(parents(home_control))
+    teach_branch = tuple(parents(teach_control))
+    host = next((item for item in home_branch if item in teach_branch), None)
+    if host is None or host in (home_control, teach_control):
+        raise AssertionError("Home and Teach controls do not belong to different pages")
+    home_page = home_branch[home_branch.index(host) - 1]
+    teach_page = teach_branch[teach_branch.index(host) - 1]
+    pages = tuple(host.winfo_children())
+    if len(pages) != page_count or any(page.winfo_class() != "TFrame" for page in pages):
+        raise AssertionError("The shell page host does not contain the expected page frames")
+    return home_page, teach_page, pages
+
+
+def _check_active_page_tab_order(root, labels, initial):
+    """Exercise normal Tab routing before and after activating a different page."""
+    nav = navigation(root, labels)
+
+    def activate(label):
+        nav[label].invoke()
+        root.update()
+        if str(nav[label].cget("style")) != SELECTED_STYLE:
+            raise AssertionError("Page navigation did not select the intended page")
+
+    def named_control(label):
+        matches = [item for item in widgets(root) if item.winfo_class() in ("TButton", "Button")
+                   and " ".join(displayed_text(item).split()) == label]
+        if len(matches) != 1:
+            raise AssertionError("A page focus witness is missing or ambiguous")
+        return matches[0]
+
+    def check_page(active, pages, *, required=None):
+        visited = _tab_traversal(root)
+        if required is not None and required not in visited:
+            raise AssertionError("Tab did not reach the active Home update button")
+        reached = set()
+        for item in visited:
+            while item is not root and item is not None:
+                if item in pages:
+                    reached.add(item)
+                    break
+                item = item.master
+        if active not in reached:
+            raise AssertionError("Tab never entered the active shell page")
+        if reached != {active}:
+            raise AssertionError("Tab entered a background shell page")
+
+    try:
+        if initial != "Home":
+            activate("Home")
+        home_control = named_control("Check for updates…")
+        teach_control = named_control("Start Teach")
+        home_page, teach_page, pages = _page_hosts(home_control, teach_control, len(labels))
+        root.focus_force()  # Activate only the hosted test's own Tk toplevel.
+        root.update()
+        check_page(home_page, pages, required=home_control)
+        _tab_traversal(root, stop_at=nav["Teach"])
+        activate("Teach")
+        check_page(teach_page, pages)
+        _tab_traversal(root, stop_at=nav["Home"])
+        activate("Home")
+        check_page(home_page, pages, required=home_control)
+    finally:
+        if str(nav[initial].cget("style")) != SELECTED_STYLE:
+            activate(initial)
+
+
+def _exercise_scaled_narrow_navigation(root, nav, initial):
+    """Open the collapsed sidebar through its real keyboard focus route."""
+    from shadowplayer_worker.app import display_language
+    from shadowplayer_worker.app.desktop_shell import shell_text
+
+    code = display_language.current()
+    toggle = button(root, shell_text("Expand navigation", code))
+    reveal(root, toggle)
+    root.focus_force()  # Activate only the hosted test's own Tk toplevel.
+    root.update()
+    collapsed_order = _tab_traversal(root)
+    if toggle not in collapsed_order or any(item in collapsed_order for item in nav.values()):
+        raise AssertionError("Collapsed navigation was reachable or its toggle was skipped")
+    _tab_traversal(root, stop_at=toggle)
+    toggle.invoke()
+    root.update_idletasks()
+    if (not nav[initial].winfo_viewable()
+            or displayed_text(toggle) != shell_text("Collapse navigation", code)):
+        raise AssertionError("Keyboard navigation did not expand the narrow sidebar")
+    if not set(nav.values()).issubset(_tab_traversal(root)):
+        raise AssertionError("Expanded narrow navigation was not reachable by Tab")
+    reveal(root, nav[initial])
+
+
+def _check_settings_actions(dialog, canvas, top):
+    """Verify real keyboard reachability without activating any Settings action."""
+    from shadowplayer_worker.app import display_language
+    from shadowplayer_worker.app.desktop_shell import update_text
+
+    language = display_language.current()
+    save = button(dialog, display_language.text("Save", language), allow_wrap=True)
+    close = button(dialog, display_language.text("Close", language), allow_wrap=True)
+    manual = button(
+        dialog, update_text("Check for updates and manage automatic checks…", language),
+        allow_wrap=True,
+    )
+    actions = (save, close, manual)
+    ancestors = {}
+    for action in actions:
+        if action.winfo_class() != "TButton" or action.winfo_toplevel() is not dialog:
+            raise AssertionError("Settings action does not belong to the owned dialog")
+        parents = []
+        parent = action.master
+        while parent is not None and parent is not dialog:
+            parents.append(parent)
+            parent = parent.master
+        if parent is not dialog:
+            raise AssertionError("Settings action has no owned ancestor chain")
+        ancestors[action] = (*parents, dialog)
+
+    if (len(ancestors) != 3 or save.master is not close.master
+            or canvas in ancestors[save] or canvas in ancestors[close]
+            or canvas not in ancestors[manual]):
+        raise AssertionError("Settings actions are not in their expected footer and viewport")
+    inset = sum(canvas.winfo_pixels(canvas.cget(option))
+                for option in ("highlightthickness", "borderwidth"))
+
+    def manual_visible():
+        left = manual.winfo_rootx() - canvas.winfo_rootx()
+        upper = manual.winfo_rooty() - canvas.winfo_rooty()
+        return (
+            _inside(manual, canvas)
+            and inset <= left <= canvas.winfo_width() - inset - manual.winfo_width()
+            and inset <= upper <= canvas.winfo_height() - inset - manual.winfo_height()
+        )
+
+    clipped_at_top = not manual_visible()
+    reached = set()
+
+    def observe_focus(action):
+        if action not in ancestors:
+            return
+        if action.instate(("disabled",)) or not all(
+            _inside(action, parent) for parent in ancestors[action]
+        ):
+            raise AssertionError("Tab reached a disabled or clipped Settings action")
+        if action is manual:
+            if not manual_visible():
+                raise AssertionError("Tab did not reveal the manual update action in the viewport")
+            if clipped_at_top and canvas.yview()[0] <= top[0]:
+                raise AssertionError("Settings keyboard navigation did not scroll to the update action")
+        reached.add(action)
+
+    _tab_traversal(dialog, stop_at=canvas, on_focus=observe_focus)
+    if reached != set(actions) or dialog.focus_get() is not canvas:
+        raise AssertionError("Tab did not reach Save, Close and manual update and return to Settings")
+
+
+def _check_settings_canvas(root, dialog):
+    """Check the real Settings viewport at the same narrow client size."""
+    from shadowplayer_worker.app.desktop_theme import COLORS
+
+    _resize(dialog, root.winfo_width(), root.winfo_height())
+    viewports = [item for item in widgets(dialog) if item.winfo_class() == "Canvas"
+                 and item.winfo_toplevel() is dialog and item.winfo_viewable()]
+    if len(viewports) != 1:
+        raise AssertionError("The Settings scroll viewport is missing or ambiguous")
+    canvas = viewports[0]
+    _wait_for_update_ui(root, lambda: root.focus_get() is canvas,
+                        failure="Settings did not focus its scroll viewport")
+    if (not _inside(canvas, dialog) or not _inside(canvas, canvas.master)
+            or not canvas.tk.getboolean(canvas.cget("takefocus"))
+            or canvas.winfo_pixels(canvas.cget("highlightthickness")) < 1):
+        raise AssertionError("The focused Settings viewport has no visible outline")
+    focus_colour = canvas.winfo_rgb(canvas.cget("highlightcolor"))
+    if (focus_colour != canvas.winfo_rgb(COLORS["focus"])
+            or focus_colour == canvas.winfo_rgb(canvas.cget("highlightbackground"))
+            or focus_colour == canvas.winfo_rgb(canvas.cget("background"))):
+        raise AssertionError("The Settings focus outline does not contrast with its background")
+
+    canvas.event_generate("<KeyPress-Prior>", when="tail")
+    root.update()
+    top = canvas.yview()
+    if top[0] != 0.0 or top[1] >= 1.0:
+        raise AssertionError("The narrow Settings case did not exercise scrolling")
+    canvas.event_generate("<KeyPress-Next>", when="tail")
+    root.update()
+    if canvas.yview()[0] <= top[0] or root.focus_get() is not canvas:
+        raise AssertionError("Page Down did not scroll the focused Settings viewport")
+    canvas.event_generate("<KeyPress-Prior>", when="tail")
+    root.update()
+    if canvas.yview() != top or root.focus_get() is not canvas:
+        raise AssertionError("Page Up did not restore the Settings viewport")
+    _check_settings_actions(dialog, canvas, top)
+    canvas.event_generate("<KeyPress-Escape>", when="tail")
+    _wait_for_update_ui(root, lambda: not dialog.winfo_exists(),
+                        failure="Escape did not close the Settings dialog")
+
+
+def _check_scaled_narrow_settings(root, active_nav, settings_label):
+    """Reach Settings through Tab and open it without saving any preferences."""
+    settings = button(active_nav.master, settings_label, direct=True, allow_wrap=True)
+    sidebar = settings.master.master
+    if sidebar.winfo_class() != "Canvas" or not sidebar.winfo_viewable():
+        raise AssertionError("The Settings button has no visible navigation viewport")
+    original_scroll = sidebar.yview()[0]
+    original_focus = root.focus_get()
+    dialog = None
+    try:
+        active_nav.focus_set()
+        root.update()
+        if root.focus_get() is not active_nav:
+            raise AssertionError("The active navigation button could not receive focus")
+        sidebar.yview_moveto(0.0)
+        root.update_idletasks()
+        top = sidebar.yview()[0]
+        clipped_at_top = not _inside(settings, sidebar)
+        _tab_traversal(root, stop_at=settings)
+        if not _inside(settings, sidebar) or not _inside(settings, root):
+            raise AssertionError("Tab focused a clipped Settings button")
+        if clipped_at_top and sidebar.yview()[0] <= top:
+            raise AssertionError("Focusing Settings did not scroll the navigation")
+
+        existing = set(root.winfo_children())
+        settings.invoke()
+        root.update()
+        opened = [item for item in root.winfo_children()
+                  if item not in existing and item.winfo_toplevel() is item]
+        if len(opened) != 1:
+            raise AssertionError("Settings did not open one owned dialog")
+        dialog = opened[0]
+        _check_settings_canvas(root, dialog)
+    finally:
+        if dialog is not None and dialog.winfo_exists():
+            dialog.destroy()
+        if original_focus is not None and original_focus.winfo_viewable():
+            original_focus.focus_set()
+        root.update()
+        sidebar.yview_moveto(original_scroll)
+        root.update_idletasks()
+
+
+def _button_padding(root, style):
+    return tuple(root.winfo_pixels(value)
+                 for value in root.tk.splitlist(style.lookup("TButton", "padding")))
+
+
+def _check_settings_button_size(settings, style, padding):
+    # Measure the real caption with Tk's effective font, independently of the theme code.
+    font = style.lookup(settings.cget("style") or "TButton", "font") or "TkDefaultFont"
+    lines = displayed_text(settings).split("\n")
+    text_width = max(int(settings.tk.call("font", "measure", font, line)) for line in lines)
+    line_height = int(settings.tk.call("font", "metrics", font, "-linespace"))
+    minimum_width = text_width + 2 * padding[0]
+    minimum_height = len(lines) * line_height + 2 * padding[1]
+    if (settings.winfo_reqwidth() < minimum_width or settings.winfo_width() < minimum_width
+            or settings.winfo_reqheight() < minimum_height or settings.winfo_height() < minimum_height):
+        raise AssertionError("The scaled Settings button does not fit its text and padding")
+
+
+def _theme_dimensions(root, style):
+    return (
+        _button_padding(root, style),
+        tuple(map(str, root.tk.splitlist(style.lookup("TButton", "font")))),
+        root.winfo_pixels(style.lookup("Workspace.Treeview", "rowheight")),
+    )
+
+
+def check_shell_layout(root, labels, settings_label):
+    """Exercise navigation focus at narrow and wide sizes and larger Tk scale."""
+    from tkinter import ttk
+    from shadowplayer_worker.app import desktop_theme, display_language
+
+    geometry, maxsize = root.geometry(), root.maxsize()
+    original_size = (root.winfo_width(), root.winfo_height())
+    scaling = float(root.tk.call("tk", "scaling"))
+    original_language = display_language.current()
+    style = ttk.Style(root)
+    original_theme = style.theme_use()
+    original_dimensions = _theme_dimensions(root, style)
+    initial_nav = navigation(root, labels)
+    initial = next(label for label, item in initial_nav.items()
+                   if str(item.cget("style")) == SELECTED_STYLE)
+    initial_visibility = initial_nav[initial].winfo_viewable() == 1
+    normal_narrow_pixels = None
+    previous_factor, previous_padding = 1.0, original_dimensions[0]
+    try:
+        root.maxsize(max(maxsize[0], 1600), max(maxsize[1], 900))
+        for width, height, factor in (
+            (720, 540, 1.0), (850, 540, 1.0), (720, 540, 2.0),
+            (1180, 760, 1.25), (1180, 760, 1.5), (1600, 900, 1.0), (1600, 900, 2.0),
+            (720, 540, 1.0),
+        ):
+            root.tk.call("tk", "scaling", scaling * factor)
+            actual = float(root.tk.call("tk", "scaling"))
+            if abs(actual - scaling * factor) > max(0.02, scaling * factor * 0.01):
+                raise AssertionError("Requested Tk scaling was not applied")
+            desktop_theme.apply_desktop_theme(root, locale=display_language.current())
+            _resize(root, width, height)
+            # The 96-DPI design uses 12 by 8 pixels of button padding per edge.
+            dpi_factor = max(0.75, root.winfo_fpixels("1i") / 96)
+            expected_padding = (round(12 * dpi_factor), round(8 * dpi_factor))
+            padding = _button_padding(root, style)
+            if padding != expected_padding:
+                raise AssertionError("Actual button padding did not match the requested display scale")
+            if factor != previous_factor and any(
+                (value - previous) * (factor - previous_factor) <= 0
+                for value, previous in zip(padding, previous_padding)
+            ):
+                raise AssertionError("Button padding did not change with Tk scaling")
+            previous_factor, previous_padding = factor, padding
+            if display_language.current() != original_language:
+                raise AssertionError("Scaling changed the display language")
+            nav = navigation(root, labels)
+            _set_navigation_visibility(root, nav[initial], False)
+            if (width, factor) == (720, 2.0):
+                _exercise_scaled_narrow_navigation(root, nav, initial)
+            else:
+                open_navigation(root, nav[initial])
+            settings = button(nav[initial].master, settings_label, direct=True, allow_wrap=True)
+            _check_settings_button_size(settings, style, padding)
+            if width == 720 or (width, factor) in ((1180, 1.5), (1600, 2.0)):
+                _check_active_page_tab_order(root, labels, initial)
+            if (width, factor) == (720, 1.0):
+                pixels = root.winfo_fpixels("1i")
+                if normal_narrow_pixels is None:
+                    normal_narrow_pixels = pixels
+                elif abs(pixels - normal_narrow_pixels) > 1.0:
+                    raise AssertionError("Narrow window pixel scaling did not return to baseline")
+            if width == 720:
+                if (height, factor) == (540, 2.0):
+                    _check_scaled_narrow_settings(root, nav[initial], settings_label)
+                    if str(nav[initial].cget("style")) != SELECTED_STYLE:
+                        raise AssertionError("Settings changed the active page")
+                continue  # Keep the existing navigation geometry cases below.
+            root.focus_force()  # Only the hosted test's own Tk window.
+            for item in (*nav.values(), settings):
+                reveal(root, item, focus=True)
+                root.update()
+                if root.focus_get() is not item:
+                    raise AssertionError("Navigation focus did not reach the control")
+            if str(nav[initial].cget("style")) != SELECTED_STYLE:
+                raise AssertionError("Focus or resizing changed the active page")
+    finally:
+        root.tk.call("tk", "scaling", scaling)
+        if display_language.current() != original_language:
+            display_language.select(original_language)
+        desktop_theme.apply_desktop_theme(root, locale=original_language)
+        if style.theme_use() != original_theme:
+            style.theme_use(original_theme)
+        root.maxsize(max(maxsize[0], 1600), max(maxsize[1], 900))
+        _resize(root, *original_size, geometry=geometry)
+        root.maxsize(*maxsize)
+        _set_navigation_visibility(root, initial_nav[initial], initial_visibility)
+        if abs(float(root.tk.call("tk", "scaling")) - scaling) > max(0.02, scaling * 0.01):
+            raise AssertionError("Tk scaling was not restored")
+        if (display_language.current() != original_language
+                or _theme_dimensions(root, style) != original_dimensions):
+            raise AssertionError("The shell theme dimensions or display language were not restored")
+        if (root.winfo_width(), root.winfo_height()) != original_size or root.maxsize() != maxsize:
+            raise AssertionError("Shell client size or maximum was not restored")
+    if str(navigation(root, labels)[initial].cget("style")) != SELECTED_STYLE:
+        raise AssertionError("Shell page changed during layout checks")
+
+
+def check_update_refusal(root, language="en-US"):
+    """Run the actual startup consent callback with a transport that must not run."""
+    from unittest.mock import patch
+    from shadowplayer_worker.app import update_ui
+
+    class DeniedService:
+        def __init__(self):
+            self.calls = []
+
+        def check(self, *args, **kwargs):
+            self.calls.append("check")
+            raise AssertionError("Update check ran without consent")
+
+    service = DeniedService()
+    decisions = []
+    with patch("tkinter.messagebox.askyesno", return_value=False) as prompt, \
+         patch.object(update_ui, "Thread", side_effect=AssertionError("Unexpected update worker")) as worker:
+        cancel = update_ui.check_on_startup(
+            root, current_version="1.0.1", platform="windows", channel="snapshot",
+            permission=None, on_permission=decisions.append, language=language, service=service,
+            permission_current=lambda: False,
+        )
+        root.update_idletasks()
+        cancel()
+        update_ui.check_on_startup(
+            root, current_version="1.0.1", platform="windows", channel="snapshot",
+            permission=False, on_permission=decisions.append, language=language, service=service,
+        )()
+        root.update_idletasks()
+    if decisions != [False] or prompt.call_count != 1 or worker.called or service.calls:
+        raise AssertionError("Update refusal did not close the authorization path")
+    _check_manual_update_flow(root, language)
+    _check_deferred_startup_update(root, language)
+
+
+def _wait_for_update_ui(root, ready, *, failure="Hosted update dialog did not consume its synthetic result"):
+    """Pump Tk with a bounded timer while the hosted UI reaches the expected state."""
+    import tkinter as tk
+
+    finished = tk.BooleanVar(master=root, value=False)
+    pending = None
+    matched = False
+
+    def poll():
+        nonlocal pending, matched
+        pending = None
+        matched = ready()
+        if matched:
+            finished.set(True)
+        else:
+            pending = root.after(10, poll)
+
+    timeout = root.after(2500, lambda: finished.set(True))
+    pending = root.after_idle(poll)
+    try:
+        root.wait_variable(finished)
+    finally:
+        root.after_cancel(timeout)
+        if pending is not None:
+            root.after_cancel(pending)
+    if not matched:
+        raise AssertionError(failure)
+
+
+def _update_dialog_owns_focus(root, dialog):
+    focused = root.focus_get()
+    return focused is not None and focused.winfo_toplevel() is dialog
+
+
+def _pending_update_timers(root, tokens):
+    pending = set(root.tk.splitlist(root.tk.call("after", "info")))
+    return pending.intersection(tokens)
+
+
+def _require_no_update_timers(root, tokens):
+    if _pending_update_timers(root, tokens):
+        raise AssertionError("The product close left a pending update timer")
+
+
+def _discard_update_timers(root, tokens):
+    for token in _pending_update_timers(root, tokens):
+        root.after_cancel(token)
+
+
+def _check_deferred_startup_update(root, language):
+    """Exercise the real startup scheduler while ordinary Tk navigation owns focus."""
+    import sys
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+    from unittest.mock import patch
+    from shadowplayer_worker.app import update_service, update_ui
+
+    platform, kind, filename = {
+        "win32": ("windows", "setup", "ShadowPlayer_9.8.7_x64-setup.exe"),
+        "linux": ("linux", "deb", "ShadowPlayer_9.8.7_amd64.deb"),
+    }[sys.platform]
+    offer = update_service.Offer(
+        tag="Snapshot-v9.8.7", version="9.8.7", channel="snapshot", platform=platform, kind=kind,
+        name=filename, size=2468, sha256="abcd" * 16,
+        url=f"https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v9.8.7/{filename}",
+    )
+    actions = navigation(root, ("Home", "Teach"))
+    translate = lambda key: update_ui.translate(key, language)
+    title = translate("Software updates")
+    expected_prompt = (
+        translate("Allow automatic GitHub release checks at startup? Change this in Settings.")
+        + "\n" + translate("GitHub will receive a request. No account token is sent.")
+    )
+    prompts, decisions, calls, dialogs = [], [], [], []
+    workers, offer_attempts = [], []
+    blocked = {"before_check": 0, "after_check": 0}
+    startup_timers, dialog_timers, test_timers = set(), set(), set()
+    original_parent_after = root.after
+    original_window_after = tk.Toplevel.after
+    original_open = update_ui.open_update_dialog
+    opening = False
+    cancel = None
+
+    def selected(label):
+        return str(actions[label].cget("style")) == SELECTED_STYLE
+
+    def home_has_focus():
+        focused = root.focus_get()
+        return (selected("Home") and focused is not None and focused.winfo_toplevel() is root
+                and root.grab_current() is None)
+
+    def can_present():
+        ready = home_has_focus()
+        if not ready:
+            blocked["after_check" if calls else "before_check"] += 1
+        return ready
+
+    def visit(label, *, by_keyboard=True):
+        target = actions[label]
+        open_navigation(root, target)
+        reveal(root, target)
+        if by_keyboard and root.focus_get() is not target:
+            _tab_traversal(root, stop_at=target)
+        target.invoke()
+        root.update_idletasks()
+        if not selected(label):
+            raise AssertionError("Startup update test could not select the required page")
+
+    def observe_parent_after(delay, callback=None, *args):
+        token = original_parent_after(delay, callback, *args)
+        if getattr(callback, "__module__", None) == update_ui.__name__:
+            startup_timers.add(token)
+        return token
+
+    def observe_window_after(window, delay, callback=None, *args):
+        token = original_window_after(window, delay, callback, *args)
+        if callback is not None and window.master is root and (opening or window in dialogs):
+            dialog_timers.add(token)
+        return token
+
+    def observe_offer(parent, **kwargs):
+        nonlocal opening
+        offer_attempts.append(True)
+        if (parent is not root or len(offer_attempts) != 1 or not home_has_focus()
+                or kwargs.get("platform") != platform or kwargs.get("kind") != kind
+                or kwargs.get("_offer") is not offer):
+            raise AssertionError("Startup offer was repeated or presented outside Home")
+        opening = True
+        try:
+            dialog = original_open(parent, **kwargs)
+        finally:
+            opening = False
+        dialogs.append(dialog)
+        return dialog
+
+    def ask(title_value, message, *, parent, default):
+        prompts.append(True)
+        if (len(prompts) != 1 or calls or not home_has_focus() or parent is not root or default != "no"
+                or title_value != title or message != expected_prompt):
+            raise AssertionError("Startup consent appeared before Home or appeared twice")
+        # The product transfers the result on a later Tk poll. Leave Home at
+        # idle after the explicit consent but before that result is presented.
+        test_timers.add(root.after_idle(lambda: visit("Teach", by_keyboard=False)))
+        return True
+
+    def forbid(*_args, **_kwargs):
+        raise AssertionError("Deferred startup fixture attempted a native operation")
+
+    class StartupService:
+        def check(self, current, *, platform, channel, kind, consent, cancel):
+            calls.append("check")
+            if (calls != ["check"] or decisions != [True] or (current, platform, channel, kind)
+                    != ("1.0.1", offer.platform, offer.channel, offer.kind)
+                    or consent is not True or cancel.is_set()):
+                raise AssertionError("Deferred startup issued an unexpected release check")
+            return offer
+
+        def download(self, *_args, **_kwargs):
+            calls.append("download")
+            return forbid()
+
+        def install(self, *_args, **_kwargs):
+            calls.append("install")
+            return forbid()
+
+    class InlineWorker:
+        def __init__(self, *, target, daemon):
+            if not callable(target) or daemon is not True or workers:
+                raise AssertionError("Deferred startup attempted an extra worker")
+            workers.append(self)
+            self.target = target
+            self.started = False
+
+        def start(self):
+            if self.started:
+                raise AssertionError("Deferred startup restarted a worker")
+            self.started = True
+            self.target()
+
+    with (
+        patch.object(root, "after", observe_parent_after),
+        patch.object(tk.Toplevel, "after", observe_window_after),
+        patch.object(update_ui, "open_update_dialog", observe_offer),
+        patch.object(update_ui, "Thread", InlineWorker),
+        patch.object(messagebox, "askyesno", side_effect=ask),
+        patch.object(filedialog, "askdirectory", side_effect=forbid) as directory_picker,
+        patch.object(update_service.HttpTransport, "open", side_effect=forbid) as network,
+        patch.object(update_service, "launch_installer", side_effect=forbid) as launch,
+    ):
+        try:
+            visit("Teach")
+            cancel = update_ui.check_on_startup(
+                root, current_version="1.0.1", platform=platform, channel="snapshot",
+                permission=None, on_permission=decisions.append, language=language,
+                service=StartupService(), kind=kind,
+                permission_current=lambda: decisions == [True], can_present=can_present,
+            )
+            _wait_for_update_ui(root, lambda: blocked["before_check"] >= 2)
+            if not selected("Teach") or prompts or decisions or workers or calls or offer_attempts:
+                raise AssertionError("Startup acted while initial presentation was deferred")
+
+            visit("Home")
+            _wait_for_update_ui(root, lambda: blocked["after_check"] >= 2)
+            if (not selected("Teach") or prompts != [True] or decisions != [True]
+                    or calls != ["check"] or len(workers) != 1 or offer_attempts):
+                raise AssertionError("Startup began a second check or exposed its deferred offer")
+
+            visit("Home")
+            opener = root.focus_get()
+            if opener is not actions["Home"]:
+                raise AssertionError("Startup did not regain real Home navigation focus")
+            _wait_for_update_ui(root, lambda: len(dialogs) == 1 and dialogs[0].winfo_viewable())
+            dialog = dialogs[0]
+            _wait_for_update_ui(root, lambda: _update_dialog_owns_focus(root, dialog))
+            download = button(dialog, translate("Download"))
+            install = button(dialog, translate("Open installer"))
+            if (dialog.title() != title or download.instate(("disabled",))
+                    or not install.instate(("disabled",))):
+                raise AssertionError("Deferred startup offer exposed the wrong actions")
+            if not any(
+                item.winfo_class() == "TLabel" and item.winfo_viewable()
+                and f"Version: {offer.version}\n" in displayed_text(item)
+                and f"SHA-256: {offer.sha256}" in displayed_text(item)
+                for item in widgets(dialog)
+            ):
+                raise AssertionError("Deferred startup offer lost its verified summary")
+            button(dialog, translate("Cancel")).invoke()
+            if dialog.winfo_exists():
+                raise AssertionError("Deferred startup offer did not close")
+            _require_no_update_timers(root, startup_timers | dialog_timers)
+            _wait_for_update_ui(root, lambda: root.focus_get() is opener)
+            _require_no_update_timers(root, startup_timers | dialog_timers)
+            if (not selected("Home") or prompts != [True] or decisions != [True]
+                    or calls != ["check"] or len(workers) != 1 or offer_attempts != [True]
+                    or len(dialogs) != 1):
+                raise AssertionError("Resuming Home repeated the startup prompt, check or offer")
+            directory_picker.assert_not_called()
+            network.assert_not_called()
+            launch.assert_not_called()
+        finally:
+            # Cancel the fixture after the ordinary close has been judged.
+            if cancel is not None:
+                cancel()
+            for dialog in reversed(dialogs):
+                if dialog.winfo_exists():
+                    dialog.destroy()
+            _discard_update_timers(root, startup_timers | dialog_timers | test_timers)
+
+
+def _check_manual_update_flow(root, language):
+    """Use the live Home entry and Tk dialog with no native worker or file effects."""
+    from collections import deque
+    import os
+    from pathlib import Path
+    import sys
+    import tempfile
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+    from unittest.mock import patch
+    from shadowplayer_worker.app import desktop_shell, update_service, update_ui
+
+    platform, kind, format_labels, filename = {
+        "win32": ("windows", "setup", ("Windows setup (EXE)", "Windows Installer (MSI)"),
+                  "ShadowPlayer_9.8.7_x64-setup.exe"),
+        "linux": ("linux", "deb", ("Debian package (DEB)", "Linux archive (tar.gz)"),
+                  "ShadowPlayer_9.8.7_amd64.deb"),
+    }[sys.platform]
+    runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+    if not runner_temp.is_dir() or not root.winfo_viewable():
+        raise AssertionError("Hosted update fixture is unavailable")
+    selected_home = navigation(root, ("Home",))["Home"]
+    if str(selected_home.cget("style")) != SELECTED_STYLE:
+        raise AssertionError("Hosted update check must start from Home")
+    previous_focus = root.focus_get()
+    if previous_focus is not None and previous_focus.winfo_toplevel() is not root:
+        raise AssertionError("Hosted update check started with focus outside the main window")
+    offer = update_service.Offer(
+        tag="Snapshot-v9.8.7", version="9.8.7", channel="snapshot", platform=platform, kind=kind,
+        name=filename, size=2468, sha256="abcd" * 16,
+        url=f"https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v9.8.7/{filename}",
+    )
+    translate = lambda key: update_ui.translate(key, language)
+    title = translate("Software updates")
+    check_prompt = (translate("Allow a GitHub release check?") + "\n"
+                    + translate("GitHub will receive a request. No account token is sent."))
+    download_prompt = translate("Download this file to a folder you choose?")
+    install_prompt = translate("Open the verified installer now?")
+    prompts = deque((
+        (check_prompt, False, ()),
+        (check_prompt, True, ()),
+        (download_prompt, False, ("check",)),
+        (download_prompt, True, ("check",)),
+        (download_prompt, True, ("check",)),
+        (install_prompt, False, ("check", "download")),
+    ))
+    calls = []
+    workers = []
+    dialogs = []
+    timers = {}
+    parent_timers = set()
+    opening = False
+    chosen_folders = []
+    original_dialog = update_ui.open_update_dialog
+    original_after = tk.Toplevel.after
+    original_parent_after = root.after
+
+    def observe_parent_after(delay, callback=None, *args):
+        token = original_parent_after(delay, callback, *args)
+        if getattr(callback, "__module__", None) == update_ui.__name__:
+            parent_timers.add(token)
+        return token
+
+    def observe_after(window, delay, callback=None, *args):
+        token = original_after(window, delay, callback, *args)
+        if callback is not None and window.master is root and (opening or window in dialogs):
+            timers.setdefault(window, set()).add(token)
+        return token
+
+    def check_closed(window, opener):
+        if window.winfo_exists():
+            raise AssertionError("Manual update window did not close")
+        tokens = parent_timers.union(timers.get(window, ()))
+        _require_no_update_timers(root, tokens)
+        _wait_for_update_ui(root, lambda: root.focus_get() is opener)
+        _require_no_update_timers(root, parent_timers.union(timers.get(window, ())))
+
+    def observe_dialog(parent, **kwargs):
+        nonlocal opening
+        if parent is not root or kwargs.get("platform") != platform or kwargs.get("channel") != "snapshot":
+            raise AssertionError("Home opened an update dialog with an unexpected identity")
+        if kwargs.get("service") is not None or kwargs.get("kind") is not None:
+            raise AssertionError("Manual update dialog did not use its default package selection")
+        opening = True
+        try:
+            window = original_dialog(parent, **kwargs)
+        finally:
+            opening = False
+        dialogs.append(window)
+        return window
+
+    def no_native_operation(*_args, **_kwargs):
+        raise AssertionError("Hosted update attempted a native operation")
+
+    def ask(title_value, message, *, parent, default):
+        if (not prompts or title_value != title or not dialogs
+                or parent is not dialogs[-1] or default != "no"):
+            raise AssertionError("Unexpected hosted update confirmation")
+        expected, result, before = prompts.popleft()
+        if message != expected or tuple(calls) != before:
+            raise AssertionError("Hosted update acted before its confirmation")
+        return result
+
+    class InlineWorker:
+        def __init__(self, *, target, daemon):
+            if daemon is not True or not callable(target):
+                raise AssertionError("Unexpected hosted update worker")
+            self.target = target
+            self.started = False
+            workers.append(self)
+
+        def start(self):
+            if self.started:
+                raise AssertionError("Hosted update worker started twice")
+            self.started = True
+            self.target()
+
+    with tempfile.TemporaryDirectory(prefix="shadowplayer-ui-update-", dir=runner_temp) as temporary:
+        folder = Path(temporary).resolve(strict=True)
+        if folder.parent != runner_temp or tuple(folder.iterdir()):
+            raise AssertionError("Hosted update fixture is outside runner isolation")
+        verified = update_service.Verified(offer=offer, path=folder / filename)
+        folder_answers = deque(("", str(folder)))
+
+        def choose_folder(*, parent, title, mustexist):
+            if (not folder_answers or parent is not dialogs[-1] or mustexist is not True
+                    or title != translate("Choose download folder") or calls != ["check"]):
+                raise AssertionError("Unexpected hosted update folder selection")
+            value = folder_answers.popleft()
+            chosen_folders.append(value)
+            return value
+
+        class SyntheticService:
+            def check(self, current, *, platform, channel, kind, consent, cancel):
+                if ((platform, channel, kind) != (offer.platform, offer.channel, offer.kind)
+                        or not isinstance(current, str) or not current or current == offer.version
+                        or consent is not True or cancel.is_set() or calls):
+                    raise AssertionError("Synthetic update check received an invalid request")
+                calls.append("check")
+                return offer
+
+            def download(self, current_offer, destination, *, consent, cancel):
+                if (current_offer is not offer or destination != str(folder)
+                        or consent is not True or cancel.is_set() or calls != ["check"]
+                        or chosen_folders != ["", str(folder)] or tuple(folder.iterdir())):
+                    raise AssertionError("Synthetic download received an invalid request")
+                calls.append("download")
+                return verified
+
+            def install(self, *_args, **_kwargs):
+                calls.append("install")
+                return no_native_operation()
+
+        service = SyntheticService()
+
+        def open_from_home():
+            # Wrapping can insert a newline without changing the button's label.
+            home_label = desktop_shell.update_text("Check for updates…", language)
+            matches = [item for item in widgets(root)
+                       if item.winfo_class() == "TButton" and item.winfo_viewable()
+                       and " ".join(displayed_text(item).split()) == home_label]
+            if len(matches) != 1:
+                raise AssertionError("Home update entry is missing or ambiguous")
+            home_button = matches[0]
+            reveal(root, home_button)
+            if root.focus_get() is not home_button:
+                _tab_traversal(root, stop_at=home_button)
+            opened_before = len(dialogs)
+            home_button.invoke()
+            root.update()
+            if len(dialogs) != opened_before + 1 or dialogs[-1].title() != title:
+                raise AssertionError("Home did not open the real update dialog")
+            dialog = dialogs[-1]
+            _wait_for_update_ui(root, lambda: _update_dialog_owns_focus(root, dialog))
+            radios = [item for item in widgets(dialog) if item.winfo_class() == "TRadiobutton"]
+            if (len(radios) != 2 or tuple(displayed_text(item) for item in radios)
+                    != tuple(translate(label) for label in format_labels)
+                    or str(radios[0].cget("value")) != kind
+                    or str(dialog.getvar(radios[0].cget("variable"))) != kind
+                    or radios[0].cget("variable") != radios[1].cget("variable")):
+                raise AssertionError("Update dialog selected the wrong default package")
+            return dialog, home_button
+
+        def enabled(control):
+            return not control.instate(("disabled",))
+
+        def contains_label(dialog, text):
+            return any(item.winfo_class() == "TLabel" and item.winfo_viewable()
+                       and displayed_text(item) == text for item in widgets(dialog))
+
+        with (
+            patch.object(update_ui, "open_update_dialog", observe_dialog),
+            patch.object(update_ui, "UpdateService", return_value=service),
+            patch.object(update_ui, "Thread", InlineWorker),
+            patch.object(update_service.HttpTransport, "open", side_effect=no_native_operation) as network,
+            patch.object(update_service, "launch_installer", side_effect=no_native_operation) as launch,
+            patch.object(messagebox, "askyesno", side_effect=ask),
+            patch.object(filedialog, "askdirectory", side_effect=choose_folder),
+            patch.object(root, "after", observe_parent_after),
+            patch.object(tk.Toplevel, "after", observe_after),
+        ):
+            try:
+                rejected, rejected_opener = open_from_home()
+                if calls or workers:
+                    raise AssertionError("Opening the update dialog started an operation")
+                button(rejected, translate("Check selected package")).invoke()
+                if calls or workers:
+                    raise AssertionError("Refusing the release check started an operation")
+                check_closed(rejected, rejected_opener)
+
+                dialog, opener = open_from_home()
+                check = button(dialog, translate("Check selected package"))
+                download = button(dialog, translate("Download"))
+                install = button(dialog, translate("Open installer"))
+                if not enabled(check) or enabled(download) or enabled(install) or calls or workers:
+                    raise AssertionError("Update actions were enabled before a release check")
+                check.invoke()
+                expected_details = (
+                    "Source: https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v9.8.7\n"
+                    f"Version: 9.8.7\nPublisher: KingsleyHK0323 (unsigned)\n"
+                    f"File: {filename}\nSize: 2468 bytes\nSHA-256: {offer.sha256}"
+                )
+                _wait_for_update_ui(root, lambda: contains_label(dialog, expected_details))
+                if calls != ["check"] or len(workers) != 1 or not enabled(download) or enabled(install):
+                    raise AssertionError("A confirmed release check started a second action")
+
+                download.invoke()
+                if calls != ["check"] or len(workers) != 1 or chosen_folders or not enabled(download):
+                    raise AssertionError("Refusing download reached the folder or worker")
+                download.invoke()
+                if (calls != ["check"] or len(workers) != 1
+                        or chosen_folders != [""] or not enabled(download) or enabled(install)):
+                    raise AssertionError("Cancelling folder selection reached the download worker")
+                download.invoke()
+                _wait_for_update_ui(root, lambda: enabled(install))
+                if (calls != ["check", "download"] or len(workers) != 2 or enabled(download)
+                        or not contains_label(dialog, str(verified.path)) or tuple(folder.iterdir())):
+                    raise AssertionError("The synthetic verified download was not displayed safely")
+
+                install.invoke()
+                if calls != ["check", "download"] or len(workers) != 2:
+                    raise AssertionError("Refusing installer confirmation reached the install worker")
+                button(dialog, translate("Cancel")).invoke()
+                if (prompts or folder_answers or calls != ["check", "download"]
+                        or tuple(folder.iterdir())):
+                    raise AssertionError("Cancelling the verified dialog did not preserve isolation")
+                check_closed(dialog, opener)
+                network.assert_not_called()
+                launch.assert_not_called()
+            finally:
+                # Cleanup after the direct close, focus and timer assertions.
+                for dialog in reversed(dialogs):
+                    if dialog.winfo_exists():
+                        dialog.destroy()
+                _discard_update_timers(root, parent_timers.union(*timers.values()))
+
+    responsive = []
+    root.after_idle(lambda: responsive.append(True))
+    root.update_idletasks()
+    if (responsive != [True] or not root.winfo_viewable()
+            or str(selected_home.cget("style")) != SELECTED_STYLE):
+        raise AssertionError("The main window did not recover after the update dialog")
+
+
+def check_update_settings(dialog, language):
+    """Check the actual Settings controls without changing consent or starting a check."""
+    from shadowplayer_worker.app.desktop_shell import update_text
+
+    controls = tuple(widget for widget in widgets(dialog) if widget.winfo_toplevel() is dialog)
+    checkbox = update_text("Allow automatic update checks", language)
+    action = update_text("Check for updates and manage automatic checks…", language)
+    explanations = (
+        update_text("Automatic checks are optional. Downloads and installation require separate confirmation.", language),
+        update_text("Turning off automatic checks stops them now. Turning them on takes effect on the next launch.", language),
+    )
+    statuses = {update_text(key, language) for key in (
+        "Automatic checks have not been chosen.", "Automatic checks are off.",
+        "Automatic checks are enabled.", "Automatic checks are enabled for the next launch.",
+    )}
+    if sum(w.winfo_class() == "TCheckbutton" and _caption_matches(displayed_text(w), checkbox)
+           for w in controls) != 1:
+        raise AssertionError("Update permission control is missing or ambiguous")
+    if sum(w.winfo_class() == "TButton" and _caption_matches(displayed_text(w), action)
+           for w in controls) != 1:
+        raise AssertionError("Update action is missing or ambiguous")
+    labels = [displayed_text(w) for w in controls if w.winfo_class() == "TLabel"]
+    if any(labels.count(text) != 1 for text in explanations) or sum(text in statuses for text in labels) != 1:
+        raise AssertionError("Update disclosure or status is missing or ambiguous")
+
+
+# Signature: OpenAI-Codex_SourceCode02
+# Signature: OpenAI-Codex_SourceCode04
+# Signature: OpenAI-Codex_SC04e
+# Signature: OpenAI-Codex_SC04f
+# Signature: OpenAI-Codex_SC04j
+# Signature: OpenAI-Codex_SourceCode01

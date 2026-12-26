@@ -1,5 +1,19 @@
 # Change Log
 
+## Unreleased — Desktop navigation and update consent
+
+- Share six desktop pages on Windows and Linux with five display languages. Keep the display-language preference separate from consent to the startup notice.
+- Support keyboard cancellation in the learning ZIP preview and the update window. Keep Cancel reachable as the update window narrows, and scroll focused controls into view.
+- Require permission for GitHub release checks, downloads and supported installer opening. Verify size and SHA-256, refuse overwrite, and leave Windows MSI installation and Linux archive extraction to the user.
+- Extend the hosted checks for narrow navigation, simulated text scaling and update consent. Add the synthetic Teach, Imitate and learning ZIP flow to the Linux Xvfb virtual display checks. Hosted validation of this batch is pending. <!-- OpenAI-Codex_SourceCode04 -->
+- In update metadata checks, accept `Snapshot Version 1.0.2` as an alternate release title only for the `Snapshot-v1.0.2` tag. Snapshot v1.0.2 remains unreleased. <!-- OpenAI-Codex_SourceCode04 -->
+- Extend hosted Linux Teach coverage to simulated touch, pen and all ten joystick mappings. Check the resulting direction, source and focus-loss cleanup. Physical-device acceptance remains pending.
+- Add Linux Xvfb coverage for workspace create, read, update and delete operations, including separate game folders, JSON/JSONL and SQLite editing, and reopening saved data.
+- Keep an already authorized update check active when the display language changes.
+- Reapply the desktop theme at each simulated Tk scale and verify that the original theme dimensions and language are restored. At 720 × 540 and 200% scaling, check that keyboard focus reaches Settings, reveals the button when scrolling is needed, and shows a visible outline in the Settings scroll area. Hosted validation of these changes is pending. <!-- OpenAI-Codex_SourceCode04 -->
+- When Linux XDG settings storage is unsafe or unavailable, require notice consent for the current session. Disable saving the notice decision and app preferences and skip automatic update checks without falling back to another settings directory. <!-- OpenAI-Codex_SourceCode04 -->
+- Extend the planned Linux screen-region guard to cover sessions identified only by `XDG_SESSION_TYPE=wayland` or `WAYLAND_SOCKET` when `WAYLAND_DISPLAY` is unset. Keep region capture limited to eligible X11 primary displays and require authorization for eligible XWayland windows. Hosted validation is pending. <!-- OpenAI-Codex_SourceCode04 -->
+
 ## Unreleased — Linux ELF dependency validation
 
 - At `e3115ee`, the Windows suite reported 1,885 tests with 31 skipped. The five hosted UI checks and the five-seed synthetic baseline passed. All six installer scenarios passed, covering both EXE and MSI for a fresh install, an upgrade from the v1.0.0 MSI, and an upgrade from the v1.0.0 Setup EXE. The published Snapshot v1.0.1 still refers to `4033c71`. [Windows hosted run 51957515787](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51957515787)

@@ -2,6 +2,7 @@
 
 import ast
 import copy
+from contextlib import contextmanager
 import importlib
 import io
 import json
@@ -78,25 +79,43 @@ class FakeWidget:
     def __init__(self, master=None, **options):
         self.master = master
         self.options = dict(options)
+        self.children = []
         self.bindings = {}
         self.focus_count = 0
         self.destroyed = False
+        self.gridded = False
+        self.root_y = 0
+        self.height = 20
         if master is not None and hasattr(master, "children"):
             master.children.append(self)
 
     def grid(self, **_kwargs):
-        return None
+        self.gridded = True
+
+    def grid_remove(self):
+        self.gridded = False
 
     def pack(self, **_kwargs):
         return None
 
     def configure(self, **options):
         self.options.update(options)
+        if "text" in options:
+            self.text = options["text"]
 
     config = configure
 
-    def bind(self, event, callback):
-        self.bindings[event] = callback
+    def bind(self, event, callback, *, add=None):
+        previous = self.bindings.get(event)
+        if add == "+" and previous is not None:
+            def combined(value):
+                if previous(value) == "break":
+                    return "break"
+                return callback(value)
+
+            self.bindings[event] = combined
+        else:
+            self.bindings[event] = callback
 
     def rowconfigure(self, *_args, **_kwargs):
         return None
@@ -128,8 +147,10 @@ class FakeWidget:
     def after(self, _delay, callback):
         callback()
 
-    def title(self, value):
-        self.title_value = value
+    def title(self, value=None):
+        if value is not None:
+            self.title_value = value
+        return self.title_value
 
     def geometry(self, value):
         self.geometry_value = value
@@ -145,6 +166,23 @@ class FakeWidget:
 
     def configure_background(self, *_args):
         return None
+
+    def winfo_children(self):
+        return list(self.children)
+
+    def winfo_exists(self):
+        return not self.destroyed
+
+    def winfo_rooty(self):
+        return self.root_y
+
+    def winfo_height(self):
+        return self.height
+
+    def winfo_fpixels(self, value):
+        if value != "1i":
+            raise AssertionError("Unexpected desktop theme distance")
+        return 96.0
 
     def winfo_screenwidth(self):
         return 1600
@@ -169,7 +207,68 @@ class FakeButton(FakeWidget):
 
 
 class FakeText(FakeWidget):
-    pass
+    contents = ""
+
+    def insert(self, _index, text):
+        self.contents = text
+
+    def delete(self, *_indexes):
+        self.contents = ""
+
+
+class FakeCanvas(FakeWidget):
+    def __init__(self, master=None, **options):
+        super().__init__(master, **options)
+        self.window_items = {}
+        self.scroll_fraction = 0.0
+        self.height = 200
+
+    def create_window(self, x, y, **options):
+        item = len(self.window_items) + 1
+        self.window_items[item] = {"x": x, "y": y, **options}
+        return item
+
+    def itemconfigure(self, item, **options):
+        self.window_items[item].update(options)
+
+    def bbox(self, item):
+        if item != "all":
+            raise AssertionError("Unexpected canvas bounds query")
+        return (0, 0, 320, 600)
+
+    def canvasy(self, value):
+        return value + self.scroll_fraction * self.bbox("all")[3]
+
+    def yview_moveto(self, fraction):
+        self.scroll_fraction = fraction
+
+
+class FakeCombobox(FakeWidget):
+    def current(self, index):
+        self.selection = self.options["values"][index]
+
+    def get(self):
+        return self.selection
+
+
+class FakeStyle:
+    def __init__(self, master):
+        master.style = self
+        self.theme = None
+        self.configurations = {}
+        self.maps = {}
+
+    def theme_names(self):
+        return ("default", "clam")
+
+    def theme_use(self, theme):
+        self.theme = theme
+
+    def configure(self, style, **options):
+        self.configurations.setdefault(style, {}).update(options)
+
+    def map(self, style, **options):
+        self.maps.setdefault(style, {}).update(options)
 
 
 class FakeTtk:
@@ -177,7 +276,7 @@ class FakeTtk:
         self.widgets = []
 
     def _widget(self, kind, *args, **kwargs):
-        cls = FakeButton if kind == "Button" else FakeText if kind == "Text" else FakeWidget
+        cls = {"Button": FakeButton, "Combobox": FakeCombobox}.get(kind, FakeWidget)
         result = cls(args[0] if args else None, **kwargs)
         if "text" in kwargs:
             result.text = kwargs["text"]
@@ -199,6 +298,9 @@ class FakeTtk:
     def Checkbutton(self, *args, **kwargs):
         return self._widget("Checkbutton", *args, **kwargs)
 
+    def Combobox(self, *args, **kwargs):
+        return self._widget("Combobox", *args, **kwargs)
+
     def Scrollbar(self, *args, **kwargs):
         return self._widget("Scrollbar", *args, **kwargs)
 
@@ -208,6 +310,7 @@ class FakeTk:
         self.action = action
         self.root = None
         self.variables = []
+        self.text_widgets = []
 
     def Tk(self):
         root = FakeWidget()
@@ -230,7 +333,13 @@ class FakeTk:
         return variable
 
     def Text(self, *args, **kwargs):
-        return FakeText(args[0] if args else None, **kwargs)
+        widget = FakeText(args[0] if args else None, **kwargs)
+        self.text_widgets.append(widget)
+        return widget
+
+    def Canvas(self, master, **kwargs):
+        self.canvas = FakeCanvas(master, **kwargs)
+        return self.canvas
 
 
 class FakeFont:
@@ -241,17 +350,30 @@ class FakeFont:
         self.options.update(kwargs)
 
 
+@contextmanager
 def fake_tkinter_font():
-    """Provide the tkinter.font module imported by the dialog functions."""
+    """Run production theming and dialogs against isolated Tk font and style ports."""
+    from shadowplayer_worker.app import desktop_theme
+
     tkinter_module = ModuleType("tkinter")
     tkinter_module.__path__ = []
     font_module = ModuleType("tkinter.font")
     font_module.Font = FakeFont
+    font_module.families = lambda _root: ("DejaVu Sans", "Noto Sans CJK TC", "DejaVu Sans Mono")
+    ttk_module = ModuleType("tkinter.ttk")
+    ttk_module.Style = FakeStyle
     tkinter_module.font = font_module
-    return patch.dict(
-        sys.modules,
-        {"tkinter": tkinter_module, "tkinter.font": font_module},
-    )
+    tkinter_module.ttk = ttk_module
+    with (
+        patch.dict(sys.modules, {
+            "tkinter": tkinter_module, "tkinter.font": font_module, "tkinter.ttk": ttk_module,
+        }),
+        patch.object(desktop_theme, "tkfont", font_module),
+        patch.object(desktop_theme, "ttk", ttk_module),
+        patch.object(notice_ui.language, "_CURRENT_LANGUAGE", "en-US"),
+        patch.object(notice_ui.language, "_SELECTION_SERIAL", 0),
+    ):
+        yield desktop_theme
 
 
 class BuildIdentityTests(unittest.TestCase):
@@ -801,14 +923,61 @@ class DialogMockTests(unittest.TestCase):
         self.assertEqual(scale[0], 0)
         self.assertEqual(font.options["size"], 11)
 
+    def test_startup_theme_and_scroll_callbacks_keep_consent_unselected(self):
+        def action(root):
+            canvas = tk.canvas
+            body = canvas.window_items[1]["window"]
+            reader, = tk.text_widgets
+            self.assertEqual(root.style.theme, "clam")
+            self.assertEqual(root.options["background"], theme.COLORS["background"])
+            self.assertEqual(reader.options["font"].options["family"], "DejaVu Sans")
+            canvas.bindings["<Configure>"](SimpleNamespace(width=500))
+            self.assertEqual(canvas.window_items[1]["width"], 500)
+            body.bindings["<Configure>"](None)
+            self.assertEqual(canvas.options["scrollregion"], (0, 0, 320, 600))
+
+            buttons = {getattr(item, "text", ""): item for item in ttk.widgets}
+            link = buttons["Privacy"]
+            body.height = 600
+            link.root_y = 350
+            link.bindings["<FocusIn>"](SimpleNamespace(widget=link))
+            self.assertAlmostEqual(canvas.scroll_fraction, (350 + link.height - canvas.height) / 600)
+            self.assertEqual(opened, [])
+
+            selector = next(item for item in ttk.widgets if isinstance(item, FakeCombobox))
+            selector.current(selector.options["values"].index(notice_ui.language.LANGUAGE_NAMES["zh-HK"]))
+            self.assertEqual(selector.bindings["<<ComboboxSelected>>"](None), "break")
+            self.assertEqual(root.style.configurations["."]["font"][0], "Noto Sans CJK TC")
+            self.assertEqual(reader.options["font"].options["family"], "Noto Sans CJK TC")
+            self.assertEqual([var.get() for var in tk.variables], [False, False])
+            self.assertEqual(buttons["Continue"].options["state"], "disabled")
+            buttons["Cancel"].invoke()
+
+        tk = FakeTk(action)
+        ttk = FakeTtk()
+        opened = []
+        with fake_tkinter_font() as theme:
+            result = notice_ui.run_startup_notice(tk, ttk, opened.append)
+        self.assertEqual(result, (False, False))
+        self.assertTrue(tk.root.destroyed)
+        self.assertEqual(opened, [])
+
     def test_about_text_links_and_withdraw_action_are_visible_but_not_automatic(self):
         tk = FakeTk()
         ttk = FakeTtk()
         parent = FakeWidget()
         opened = []
         revoked = []
-        with fake_tkinter_font():
+        with fake_tkinter_font() as theme:
             dialog = notice_ui.open_about_dialog(parent, tk, ttk, opened.append, lambda: revoked.append(True))
+        self.assertEqual(dialog.options["background"], theme.COLORS["background"])
+        self.assertEqual(dialog.style.theme, "clam")
+        header = next(child for child in dialog.children if "<Configure>" in child.bindings)
+        header.bindings["<Configure>"](SimpleNamespace(width=600))
+        labels = [child for child in header.children
+                  if child.options.get("style") in ("Title.TLabel", "Muted.TLabel")]
+        self.assertEqual(len(labels), 2)
+        self.assertTrue(all(label.options["wraplength"] == 576 for label in labels))
         self.assertEqual(opened, [])
         self.assertEqual(revoked, [])
         next(item for item in ttk.widgets if getattr(item, "text", None) == "Privacy").invoke()
@@ -1253,3 +1422,4 @@ if __name__ == "__main__":
 # Layout: OpenAI-Codex_layout_architect
 # Signature: OpenAI-Codex_LinuxData
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode04

@@ -7,7 +7,227 @@ import os
 from pathlib import Path, PurePosixPath
 from collections import deque
 
+# OpenAI-Codex_SourceCode04
+_WORKSPACE_LABELS = {
+    "Show file tree": ("Show file tree", "顯示檔案樹", "顯示檔案樹", "显示文件树"),
+    "Show editor": ("Show editor", "顯示編輯器", "顯示編輯器", "显示编辑器"),
+    "Show more actions": ("Show more actions", "顯示更多操作", "顯示更多操作", "显示更多操作"),
+    "Hide more actions": ("Hide more actions", "隱藏更多操作", "隱藏更多操作", "隐藏更多操作"),
+    "Show details": ("Show details", "顯示詳細資料", "顯示詳細資料", "显示详细信息"),
+    "Hide details": ("Hide details", "隱藏詳細資料", "隱藏詳細資料", "隐藏详细信息"),
+    "Confirm removal again": ("Confirm removal again", "再次確認移除", "再次確認移除", "再次确认移除"),
+    "This is the final confirmation. Cancel to keep the selected data.": (
+        "This is the final confirmation. Cancel to keep the selected data.",
+        "這是最後確認。取消可保留所選資料。",
+        "這是最後一次確認。取消即可保留所選資料。",
+        "这是最后一次确认。取消可保留所选数据。",
+    ),
+}
+
+
+def _workspace_label(key, code=None):
+    """Translate only fixed workspace labels, never paths or user data."""
+    code = language.current() if code is None else code
+    index = {"en-GB": 0, "zh-HK": 1, "zh-TW": 2, "zh-CN": 3}.get(code)
+    return key if index is None else _WORKSPACE_LABELS[key][index]
+
+
+def _bind_workspace_label(widget, get_key):
+    """Refresh fixed labels through the existing root language controller."""
+    def refresh(code):
+        widget.configure(text=_workspace_label(get_key(), code))
+
+    widget._shadowplayer_refresh_choice_labels = refresh
+    refresh(language.current())
+
+
+def _workspace_shell(widget):
+    while widget is not None:
+        if hasattr(widget, "_workspace_scroll_canvas"):
+            return widget
+        toplevel = getattr(widget, "winfo_toplevel", None)
+        if toplevel is not None and widget is toplevel():
+            return None
+        widget = getattr(widget, "master", None)
+    return None
+
+
+def _reveal_workspace_control(widget):
+    """Scroll only the workspace viewport to the focused control."""
+    shell = _workspace_shell(widget)
+    if shell is None:
+        return
+    canvas = shell._workspace_scroll_canvas
+    canvas.update_idletasks()
+    extent = getattr(shell, "_workspace_extent", None)
+    if not extent:
+        return
+    width, height = extent
+    for axis, total in (("x", width), ("y", height)):
+        if axis == "x":
+            start = canvas.canvasx(0)
+            view = canvas.winfo_width()
+            offset = widget.winfo_rootx() - canvas.winfo_rootx()
+            size = widget.winfo_width()
+            move = canvas.xview_moveto
+        else:
+            start = canvas.canvasy(0)
+            view = canvas.winfo_height()
+            offset = widget.winfo_rooty() - canvas.winfo_rooty()
+            size = widget.winfo_height()
+            move = canvas.yview_moveto
+        if view <= 1 or size <= 1:
+            continue
+        if offset < 0 or size > view:
+            target = start + offset
+        elif offset + size > view:
+            target = start + offset + size - view
+        else:
+            continue
+        move(max(0, min(target, total - view)) / max(1, total))
+
+
+def _bind_workspace_focus(widget):
+    """Keep existing keyboard focus reachable without changing focus order."""
+    if not getattr(widget, "_workspace_focus_bound", False):
+        widget.bind("<FocusIn>", lambda event: _reveal_workspace_control(event.widget), add="+")
+        widget._workspace_focus_bound = True
+    children = getattr(widget, "winfo_children", None)
+    if children is not None:
+        for child in children():
+            _bind_workspace_focus(child)
+
+
+def _scrollable_workspace(parent, tk, ttk):
+    """Provide bounded horizontal and vertical scrolling for narrow windows."""
+    outer = ttk.Frame(parent, style="Panel.TFrame")
+    outer.pack(fill="both", expand=True, pady=(10, 0))
+    outer.rowconfigure(0, weight=1)
+    outer.columnconfigure(0, weight=1)
+    canvas = tk.Canvas(outer, background=COLORS["panel"], highlightthickness=0,
+                       borderwidth=0, takefocus=False)
+    vertical = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+    horizontal = ttk.Scrollbar(outer, orient="horizontal", command=canvas.xview)
+    canvas.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+    canvas.grid(row=0, column=0, sticky="nsew")
+    vertical.grid(row=0, column=1, sticky="ns")
+    horizontal.grid(row=1, column=0, sticky="ew")
+    shell = ttk.Frame(canvas, style="Panel.TFrame")
+    shell._workspace_scroll_canvas = canvas
+    window = canvas.create_window(0, 0, window=shell, anchor="nw")
+    state = {"pending": None}
+
+    def resize():
+        state["pending"] = None
+        if not canvas.winfo_exists():
+            return
+        layout = getattr(shell, "_workspace_layout", None)
+        if layout is not None:
+            layout(canvas.winfo_width())
+        groups = getattr(shell, "_workspace_control_groups", {})
+        minimum = 1
+        for frame, controls in tuple(groups.items()):
+            if not frame.winfo_exists():
+                del groups[frame]
+                continue
+            minimum = max((minimum, *(control.winfo_reqwidth() + 16 for control in controls)))
+        extent = (max(minimum, canvas.winfo_width()),
+                  max(canvas.winfo_height(), shell.winfo_reqheight()))
+        if extent != getattr(shell, "_workspace_extent", None):
+            shell._workspace_extent = extent
+            canvas.itemconfigure(window, width=extent[0], height=extent[1])
+            canvas.configure(scrollregion=(0, 0, *extent))
+
+    def schedule(_event=None):
+        if state["pending"] is None:
+            state["pending"] = canvas.after_idle(resize)
+
+    shell._workspace_schedule_scroll = schedule
+    def cleanup(event):
+        if event.widget is canvas and state["pending"] is not None:
+            canvas.after_cancel(state["pending"])
+            state["pending"] = None
+
+    canvas.bind("<Destroy>", cleanup)
+    canvas.bind("<Configure>", schedule)
+    shell.bind("<Configure>", schedule)
+    schedule()
+    return outer, shell
+
+
+# OpenAI-Codex_SourceCode04
+
+def _control_columns(width, requested_widths, gap=8):
+    """Fit equal-width controls without clipping the longest translated label."""
+    if not requested_widths:
+        return 1
+    cell = max(1, max(requested_widths)) + gap
+    return max(1, min(len(requested_widths), (max(0, width) + gap) // cell))
+
+
+def _wrap_controls(frame, controls):
+    """Reflow existing widgets in place so commands and focus order are retained."""
+    controls = tuple(controls)
+    shell = _workspace_shell(frame)
+    if shell is not None:
+        groups = shell.__dict__.setdefault("_workspace_control_groups", {})
+        groups[frame] = controls
+    state = {"columns": 0}
+
+    def arrange(columns):
+        if columns == state["columns"]:
+            return
+        previous = state["columns"]
+        for column in range(max(previous, columns)):
+            frame.columnconfigure(column, weight=1 if column < columns else 0)
+        for index, control in enumerate(controls):
+            control.grid(row=index // columns, column=index % columns,
+                         sticky="ew", padx=(0, 4), pady=2)
+        state["columns"] = columns
+
+    def resized(_event):
+        widths = [control.winfo_reqwidth() for control in controls]
+        arrange(_control_columns(frame.winfo_width(), widths))
+        shell = _workspace_shell(frame)
+        if shell is not None:
+            shell._workspace_schedule_scroll()
+
+    arrange(min(3, max(1, len(controls))))
+    frame.bind("<Configure>", resized)
+    for control in controls:
+        control.bind("<Configure>", resized)
+        _bind_workspace_focus(control)
+
+
+def _workspace_split_threshold(character_width):
+    """Use the current UI font to decide when both panes remain readable."""
+    return max(1, round(max(character_width * 32 / 0.38, character_width * 44 / 0.62)))
+
+
+def _fit_label(label):
+    """Wrap guidance to the available width as the window or font changes."""
+    def resized(event):
+        if event.width > 8:
+            label.configure(wraplength=event.width - 4)
+
+    label.bind("<Configure>", resized)
+    return label
+
+
+def _confirm_final_removal(messagebox, parent):
+    """Require a separate affirmative response, with No selected by default."""
+    try:
+        return messagebox.askyesno(
+            _workspace_label("Confirm removal again"),
+            _workspace_label("This is the final confirmation. Cancel to keep the selected data."),
+            parent=parent, default="no",
+        ) is True
+    except Exception:
+        return False
+
+
 from shadowplayer_worker.app import display_language as language
+from shadowplayer_worker.app.desktop_theme import COLORS
 from shadowplayer_worker.app.display_choices import bind_display_choices
 from shadowplayer_worker.workspace import learning_workspace as workspace
 from shadowplayer_worker.workspace.learning_workspace_drop import NativeFileDropTarget
@@ -70,99 +290,100 @@ class LearningWorkspacePanel:
     def _build(self, parent):
         ttk = self.ttk
         tk = self.tk
-        shell = ttk.Frame(parent, style="Panel.TFrame")
-        self.shell = shell
-        shell.pack(fill="both", expand=True, pady=(10, 0))
+        self.shell, shell = _scrollable_workspace(parent, tk, ttk)
         shell.columnconfigure(0, weight=1)
 
         header = ttk.Frame(shell, style="Raised.TFrame", padding=(10, 8))
         header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-        header.columnconfigure(1, weight=1)
-        ttk.Label(header, text="SELECTED WORKSPACE PATH", style="Section.TLabel").grid(
-            row=0, column=0, sticky="w", padx=(0, 8),
+        header.columnconfigure(0, weight=1)
+        _fit_label(ttk.Label(header, text="SELECTED WORKSPACE PATH", style="Section.TLabel")).grid(
+            row=0, column=0, sticky="ew",
         )
         self.path_entry = ttk.Entry(header, textvariable=self.path_var, state="readonly")
-        self.path_entry.grid(row=0, column=1, sticky="ew", padx=(0, 8))
-        ttk.Button(header, text="Add game folder…", command=self.add_root_dialog).grid(row=0, column=2, padx=3)
-        ttk.Button(header, text="Create game folder…", command=self.create_game_root_dialog).grid(row=0, column=3, padx=3)
-        ttk.Button(header, text="Close selected root", command=self.close_root).grid(row=0, column=4, padx=3)
-        ttk.Button(header, text="Refresh", command=self.refresh_tree).grid(row=0, column=5, padx=3)
+        self.path_entry.grid(row=1, column=0, sticky="ew")
+        root_actions = ttk.Frame(header, style="Raised.TFrame")
+        root_actions.grid(row=2, column=0, sticky="ew")
+        _wrap_controls(root_actions, (
+            ttk.Button(root_actions, text="Add game folder…", command=self.add_root_dialog),
+            ttk.Button(root_actions, text="Create game folder…", command=self.create_game_root_dialog),
+            ttk.Button(root_actions, text="Close selected root", command=self.close_root),
+            ttk.Button(root_actions, text="Refresh", command=self.refresh_tree),
+        ))
+        hint = ttk.Label(header, textvariable=self.action_hint_var, style="Muted.TLabel",
+                         wraplength=400, justify="left")
+        hint.grid(row=3, column=0, sticky="ew", pady=(4, 0))
+        _fit_label(hint)
 
         search = ttk.Frame(shell, style="Panel.TFrame")
         search.grid(row=1, column=0, sticky="ew", pady=(0, 6))
-        ttk.Label(search, text="Search name/path").pack(side="left", padx=(0, 5))
-        self.search_entry = ttk.Entry(search, textvariable=self.query_var, width=30)
-        self.search_entry.pack(side="left", padx=(0, 5))
-        ttk.Label(search, text="Scope").pack(side="left", padx=(4, 4))
+        name_group = ttk.Frame(search, style="Panel.TFrame")
+        ttk.Label(name_group, text="Search name/path").pack(side="left", padx=(0, 5))
+        self.search_entry = ttk.Entry(name_group, textvariable=self.query_var, width=20)
+        self.search_entry.pack(side="left")
+        scope_group = ttk.Frame(search, style="Panel.TFrame")
+        ttk.Label(scope_group, text="Scope").pack(side="left", padx=(0, 4))
         self.scope_box = ttk.Combobox(
-            search, textvariable=self.scope_var, values=("Current root", "All open roots"),
+            scope_group, textvariable=self.scope_var, values=("Current root", "All open roots"),
             width=17, state="readonly",
         )
         bind_display_choices(self.scope_box, self.scope_var)
-        self.scope_box.pack(side="left", padx=(0, 6))
-        ttk.Label(search, text="Type").pack(side="left", padx=(4, 4))
+        self.scope_box.pack(side="left")
+        filter_group = ttk.Frame(search, style="Panel.TFrame")
+        ttk.Label(filter_group, text="Type").pack(side="left", padx=(0, 4))
         self.filter_box = ttk.Combobox(
-            search, textvariable=self.filter_var,
+            filter_group, textvariable=self.filter_var,
             values=("All files", "JSON", "JSONL", "Learning ZIP", "SQLite database", "Folders"),
             width=15, state="readonly",
         )
         bind_display_choices(self.filter_box, self.filter_var)
-        self.filter_box.pack(side="left", padx=(0, 6))
-        ttk.Label(search, text="Sort").pack(side="left", padx=(4, 4))
+        self.filter_box.pack(side="left")
+        sort_group = ttk.Frame(search, style="Panel.TFrame")
+        ttk.Label(sort_group, text="Sort").pack(side="left", padx=(0, 4))
         self.sort_box = ttk.Combobox(
-            search, textvariable=self.sort_var, values=("Name", "Type", "Size", "Modified"),
+            sort_group, textvariable=self.sort_var, values=("Name", "Type", "Size", "Modified"),
             width=12, state="readonly",
         )
         bind_display_choices(self.sort_box, self.sort_var)
-        self.sort_box.pack(side="left", padx=(0, 6))
-        ttk.Button(search, text="Apply", command=self.refresh_tree).pack(side="left", padx=4)
-        ttk.Checkbutton(
-            search, text="Select items", variable=self.selection_mode_var,
-            command=self._toggle_selection_mode,
-        ).pack(side="left", padx=(8, 3))
+        self.sort_box.pack(side="left")
         self.toggle_row_button = ttk.Button(
             search, text="Toggle selected row", command=self.toggle_selected_for_batch,
         )
-        self.toggle_row_button.pack(side="left", padx=3)
-        ttk.Label(search, text="Names and paths only; no file contents are searched.",
-                  style="Muted.TLabel").pack(side="left", padx=(10, 0))
+        _wrap_controls(search, (
+            name_group, scope_group, filter_group, sort_group,
+            ttk.Button(search, text="Apply", command=self.refresh_tree),
+            ttk.Checkbutton(search, text="Select items", variable=self.selection_mode_var,
+                            command=self._toggle_selection_mode),
+            self.toggle_row_button,
+        ))
 
-        toolbar_one = ttk.Frame(shell, style="Panel.TFrame")
-        toolbar_one.grid(row=2, column=0, sticky="ew", pady=(0, 3))
+        toolbar = ttk.Frame(shell, style="Panel.TFrame")
+        toolbar.grid(row=2, column=0, sticky="ew", pady=(0, 6))
         self.buttons = {}
         self.action_buttons = {}
+        primary = {"New JSON/JSONL…", "Open selected", "Save", "Create SQLite database…",
+                   "Open selected database", "Steps", "Close tab"}
+        self._more_actions_open = False
+        self._extra_actions = ttk.Frame(shell, style="Panel.TFrame")
+        self._extra_actions.grid(row=3, column=0, sticky="ew", pady=(0, 6))
         for text, command, ready in (
             ("New JSON/JSONL…", self.create_file, lambda root, doc, selected: root is not None),
-            ("New folder…", self.create_folder, lambda root, doc, selected: root is not None),
             ("Open selected", self.open_selected, lambda root, doc, selected: bool(selected and not selected[2])),
             ("Save", self.save_current, lambda root, doc, selected: doc),
+            ("Create SQLite database…", self.create_database_dialog, lambda root, doc, selected: root is not None),
+            ("Open selected database", self.open_selected_database, lambda root, doc, selected: bool(selected and not selected[2] and selected[1].suffix.casefold() == ".sqlite3")),
+            ("Steps", self.open_steps, lambda root, doc, selected: root is not None),
+            ("New folder…", self.create_folder, lambda root, doc, selected: root is not None),
             ("Reload", self.reload_current, lambda root, doc, selected: doc),
             ("Validate", self.validate_current, lambda root, doc, selected: doc),
             ("Format", self.format_current, lambda root, doc, selected: doc),
             ("Undo edit", self.undo_current, lambda root, doc, selected: doc),
             ("Redo edit", self.redo_current, lambda root, doc, selected: doc),
             ("Close tab", self.close_current_tab, lambda root, doc, selected: doc),
-        ):
-            button = ttk.Button(toolbar_one, text=text, command=command)
-            button.pack(side="left", padx=(0, 4), pady=2)
-            self.buttons[button] = ready
-            self.action_buttons[text] = button
-        toolbar_two = ttk.Frame(shell, style="Panel.TFrame")
-        toolbar_two.grid(row=3, column=0, sticky="ew", pady=(0, 6))
-        for text, command, ready in (
             ("Rename…", self.rename_selected, lambda root, doc, selected: bool(selected and selected[1] != root)),
             ("Move…", self.move_selected, lambda root, doc, selected: bool(selected and selected[1] != root)),
             ("Import file…", self.import_file_dialog, lambda root, doc, selected: root is not None),
             ("Import folder…", self.import_folder_dialog, lambda root, doc, selected: root is not None),
             ("Compare draft", self.compare_current, lambda root, doc, selected: doc),
-        ):
-            button = ttk.Button(toolbar_two, text=text, command=command)
-            button.pack(side="left", padx=(0, 4), pady=2)
-            self.buttons[button] = ready
-            self.action_buttons[text] = button
-        toolbar_three = ttk.Frame(shell, style="Panel.TFrame")
-        toolbar_three.grid(row=4, column=0, sticky="ew", pady=(0, 6))
-        for text, command, ready in (
             ("Export file…", self.export_file_dialog, lambda root, doc, selected: bool(selected and not selected[2])),
             ("Export folder…", self.export_folder_dialog, lambda root, doc, selected: bool(selected and selected[2] and selected[1] != root)),
             ("Delete to recovery…", self.delete_selected, lambda root, doc, selected: bool(selected and selected[1] != root)),
@@ -171,38 +392,53 @@ class LearningWorkspacePanel:
             ("Analyze data", self.analyze_workspace, lambda root, doc, selected: root is not None),
             ("Inspect / verify", self.inspect_selected, lambda root, doc, selected: bool(selected and not selected[2])),
         ):
-            button = ttk.Button(toolbar_three, text=text, command=command)
-            button.pack(side="left", padx=(0, 4), pady=2)
+            host = toolbar if text in primary else self._extra_actions
+            button = ttk.Button(host, text=text, command=command)
             self.buttons[button] = ready
             self.action_buttons[text] = button
-        self.batch_menu = tk.Menu(toolbar_three, tearoff=0)
+        self.batch_menu = tk.Menu(toolbar, tearoff=0)
         for label, command in (
             ("Move selected…", self.move_selected),
             ("Export selected…", self.export_selected),
             ("Delete selected to recovery…", self.delete_selected),
         ):
             self.batch_menu.add_command(label=label, command=command, state="disabled")
-        self.batch_button = ttk.Menubutton(toolbar_three, text="Batch actions ▾", menu=self.batch_menu)
-        self.batch_button.pack(side="left", padx=(0, 4), pady=2)
-        ttk.Label(toolbar_three, textvariable=self.action_hint_var, style="Muted.TLabel").pack(side="right", padx=(8, 0))
+        self.batch_button = ttk.Menubutton(toolbar, text="Batch actions ▾", menu=self.batch_menu)
+        self._more_actions_button = ttk.Button(toolbar, command=self._toggle_more_actions)
+        _bind_workspace_label(
+            self._more_actions_button,
+            lambda: "Hide more actions" if self._more_actions_open else "Show more actions",
+        )
+        _wrap_controls(toolbar, (
+            *(button for name, button in self.action_buttons.items() if name in primary),
+            self.batch_button, self._more_actions_button,
+        ))
+        _wrap_controls(self._extra_actions, (
+            button for name, button in self.action_buttons.items() if name not in primary
+        ))
+        self._extra_actions.grid_remove()
 
-        toolbar_four = ttk.Frame(shell, style="Panel.TFrame")
-        toolbar_four.grid(row=5, column=0, sticky="ew", pady=(0, 6))
-        for text, command, ready in (
-            ("Create SQLite database…", self.create_database_dialog, lambda root, doc, selected: root is not None),
-            ("Open selected database", self.open_selected_database, lambda root, doc, selected: bool(selected and not selected[2] and selected[1].suffix.casefold() == ".sqlite3")),
-            ("Steps", self.open_steps, lambda root, doc, selected: root is not None),
-        ):
-            button = ttk.Button(toolbar_four, text=text, command=command)
-            button.pack(side="left", padx=(0, 4), pady=2)
-            self.buttons[button] = ready
-            self.action_buttons[text] = button
+        self._pane_switch = ttk.Frame(shell, style="Panel.TFrame")
+        self._pane_switch.grid(row=4, column=0, sticky="ew", pady=(0, 6))
+        self._tree_view_button = ttk.Button(
+            self._pane_switch, command=lambda: self._show_workspace_pane("tree", focus=True),
+        )
+        self._editor_view_button = ttk.Button(
+            self._pane_switch, command=lambda: self._show_workspace_pane("editor", focus=True),
+        )
+        _bind_workspace_label(self._tree_view_button, lambda: "Show file tree")
+        _bind_workspace_label(self._editor_view_button, lambda: "Show editor")
+        _wrap_controls(self._pane_switch, (self._tree_view_button, self._editor_view_button))
 
-        self.panes = ttk.Panedwindow(shell, orient="horizontal")
+        self.panes = ttk.Frame(shell, style="Panel.TFrame")
         self.panes.grid(row=6, column=0, sticky="nsew", pady=(0, 6))
+        self.panes.rowconfigure(0, weight=1)
         shell.rowconfigure(6, weight=1)
-        tree_frame = ttk.Frame(self.panes, style="Raised.TFrame", padding=6)
-        editor_frame = ttk.Frame(self.panes, style="Raised.TFrame", padding=6)
+        tree_frame = self._tree_frame = ttk.Frame(self.panes, style="Raised.TFrame", padding=6)
+        editor_frame = self._editor_frame = ttk.Frame(self.panes, style="Raised.TFrame", padding=6)
+        self._narrow_layout = True
+        self._visible_pane = "tree"
+        self._pane_layout_key = None
         tree_frame.rowconfigure(0, weight=1)
         tree_frame.columnconfigure(0, weight=1)
         editor_frame.rowconfigure(1, weight=1)
@@ -210,6 +446,7 @@ class LearningWorkspacePanel:
         self.tree = ttk.Treeview(
             tree_frame, columns=("select", "kind", "size", "modified"),
             show=("tree", "headings"), selectmode="extended",
+            style="Workspace.Treeview",
         )
         self.tree.heading("select", text="Select")
         self.tree.heading("#0", text="Game / folder / file")
@@ -227,9 +464,11 @@ class LearningWorkspacePanel:
         self.tree.grid(row=0, column=0, sticky="nsew")
         tree_scroll.grid(row=0, column=1, sticky="ns")
         tree_hscroll.grid(row=1, column=0, sticky="ew")
+        _bind_workspace_focus(self.tree)
         self.tree.bind("<<TreeviewSelect>>", self._tree_selection_changed)
         self.tree.bind("<Double-1>", lambda _event: self.open_selected())
         self.tree.bind("<Button-3>", self._show_context_menu)
+        self.tree.bind("<Shift-F10>", self._keyboard_context_menu)
         self.tree.bind("<Button-1>", self._toggle_tree_checkbox, add="+")
         ttk.Label(tree_frame, text="ACTIVE MODEL", style="Section.TLabel").grid(
             row=2, column=0, columnspan=2, sticky="w", pady=(7, 1),
@@ -238,8 +477,15 @@ class LearningWorkspacePanel:
                   justify="left", style="Muted.TLabel").grid(
             row=3, column=0, columnspan=2, sticky="ew", pady=(0, 5),
         )
+        self._details_open = False
+        self._details_toggle = ttk.Button(tree_frame, command=self._toggle_details)
+        _bind_workspace_label(
+            self._details_toggle, lambda: "Hide details" if self._details_open else "Show details",
+        )
+        self._details_toggle.grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 2))
         details_frame = ttk.Frame(tree_frame, style="Panel.TFrame")
-        details_frame.grid(row=4, column=0, columnspan=2, sticky="nsew", pady=(0, 3))
+        self._details_frame = details_frame
+        details_frame.grid(row=5, column=0, columnspan=2, sticky="nsew", pady=(0, 3))
         details_frame.rowconfigure(0, weight=1)
         details_frame.columnconfigure(0, weight=1)
         self.details_text = tk.Text(
@@ -251,18 +497,21 @@ class LearningWorkspacePanel:
         self.details_text.configure(yscrollcommand=details_scroll.set)
         self.details_text.grid(row=0, column=0, sticky="nsew")
         details_scroll.grid(row=0, column=1, sticky="ns")
+        _bind_workspace_focus(self.details_text)
         self.details_text.bind("<KeyPress>", self._details_keypress)
         self.details_text.bind("<MouseWheel>", self._details_mousewheel)
         self.details_text.bind("<Button-4>", lambda _event: self._details_scroll(-1))
         self.details_text.bind("<Button-5>", lambda _event: self._details_scroll(1))
         self._set_details(self.details_var.get())
+        details_frame.grid_remove()
         ttk.Label(
             tree_frame,
             text="Drop local JSON, JSONL, validated SQLite databases, learning ZIPs, or folders here to copy. Import file/folder remains available as a manual alternative.",
             wraplength=320, justify="left", style="Muted.TLabel",
-        ).grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 2))
-        self.panes.add(tree_frame, weight=1)
-        self.panes.add(editor_frame, weight=4)
+        ).grid(row=6, column=0, columnspan=2, sticky="ew", pady=(2, 2))
+        self._apply_workspace_panes()
+        shell._workspace_layout = self._layout_workspace_panes
+        shell._workspace_schedule_scroll()
 
         self.editor_path_var = tk.StringVar(value="Open a JSON or JSONL file from a selected root.")
         ttk.Label(editor_frame, textvariable=self.editor_path_var, style="Section.TLabel").grid(
@@ -273,9 +522,85 @@ class LearningWorkspacePanel:
         self.editor_tabs.bind("<<NotebookTabChanged>>", self._editor_tab_changed)
         self._show_empty_editor()
 
-        ttk.Label(shell, textvariable=self.status_var, wraplength=1120, justify="left").grid(
+        _fit_label(ttk.Label(shell, textvariable=self.status_var, justify="left")).grid(
             row=7, column=0, sticky="ew", pady=(0, 2),
         )
+        _bind_workspace_focus(shell)
+
+    def _toggle_more_actions(self):
+        self._more_actions_open = not self._more_actions_open
+        if self._more_actions_open:
+            self._extra_actions.grid()
+        else:
+            self._extra_actions.grid_remove()
+        self._more_actions_button._shadowplayer_refresh_choice_labels(language.current())
+        self.shell._workspace_schedule_scroll()
+
+    def _layout_workspace_panes(self, viewport_width):
+        canvas = self.shell._workspace_scroll_canvas
+        character_width = int(canvas.tk.call("font", "measure", "TkDefaultFont", "M"))
+        self._narrow_layout = viewport_width < _workspace_split_threshold(character_width)
+        self._apply_workspace_panes()
+
+    def _apply_workspace_panes(self):
+        key = (self._narrow_layout, self._visible_pane if self._narrow_layout else None)
+        if key == self._pane_layout_key:
+            return
+        self._pane_layout_key = key
+        self._tree_frame.grid_remove()
+        self._editor_frame.grid_remove()
+        if self._narrow_layout:
+            self._pane_switch.grid()
+            self.panes.columnconfigure(0, weight=1, uniform="")
+            self.panes.columnconfigure(1, weight=0, uniform="")
+            frame = self._tree_frame if self._visible_pane == "tree" else self._editor_frame
+            frame.grid(row=0, column=0, columnspan=2, sticky="nsew")
+            self._tree_view_button.configure(state="disabled" if self._visible_pane == "tree" else "normal")
+            self._editor_view_button.configure(state="disabled" if self._visible_pane == "editor" else "normal")
+        else:
+            self._pane_switch.grid_remove()
+            self.panes.columnconfigure(0, weight=38, uniform="workspace_panes")
+            self.panes.columnconfigure(1, weight=62, uniform="workspace_panes")
+            self._tree_frame.grid(row=0, column=0, columnspan=1, sticky="nsew")
+            self._editor_frame.grid(row=0, column=1, columnspan=1, sticky="nsew")
+
+    def _show_workspace_pane(self, pane, *, focus=False):
+        if pane not in ("tree", "editor"):
+            raise ValueError("Unknown workspace pane")
+        self._visible_pane = pane
+        if not hasattr(self, "_pane_layout_key"):
+            return
+        self._apply_workspace_panes()
+        if focus:
+            widget = self.tree if pane == "tree" else self.editor_tabs
+            widget.focus_set()
+            _reveal_workspace_control(widget)
+
+    def _toggle_details(self):
+        self._details_open = not self._details_open
+        if self._details_open:
+            self._details_frame.grid()
+        else:
+            self._details_frame.grid_remove()
+        self._details_toggle._shadowplayer_refresh_choice_labels(language.current())
+        shell = _workspace_shell(self._details_toggle)
+        if shell is not None:
+            shell._workspace_schedule_scroll()
+
+    def _keyboard_context_menu(self, _event=None):
+        selected = self.tree.selection()
+        if not selected:
+            return "break"
+        bounds = self.tree.bbox(selected[0])
+        if not bounds:
+            return "break"
+        from types import SimpleNamespace
+        x, y, _width, height = bounds
+        event = SimpleNamespace(
+            y=y + height // 2, x_root=self.tree.winfo_rootx() + x,
+            y_root=self.tree.winfo_rooty() + y + height // 2,
+        )
+        return self._show_context_menu(event)
 
     def _show_empty_editor(self):
         if self.editor_tabs.tabs():
@@ -693,6 +1018,9 @@ class LearningWorkspacePanel:
         return "break"
 
     def _editor_tab_changed(self, _event=None):
+        shell = _workspace_shell(self.editor_tabs)
+        if shell is not None:
+            shell._workspace_schedule_scroll()
         if self._tab_switching:
             return
         selected_tab = self.editor_tabs.select()
@@ -703,7 +1031,7 @@ class LearningWorkspacePanel:
             answer = self.messagebox.askyesnocancel(
                 "Unsaved learning data",
                 "Switch editor tabs? Yes saves this file; No keeps its unsaved draft in the current tab; Cancel stays here.",
-                parent=self._parent(),
+                parent=self._parent(), default="cancel",
             )
             if answer is None:
                 self._restore_editor_tab(previous_tab)
@@ -1066,6 +1394,7 @@ class LearningWorkspacePanel:
             if key in self.documents:
                 state = self.documents[key]
                 self.editor_tabs.select(state["tab"])
+                self._show_workspace_pane("editor")
                 return
             document = workspace.open_document(root, path)
             self._create_editor(document)
@@ -1079,9 +1408,9 @@ class LearningWorkspacePanel:
         frame = ttk.Frame(self.editor_tabs, style="Panel.TFrame", padding=4)
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(1, weight=1)
-        numbers = tk.Text(frame, width=5, padx=4, state="disabled", wrap="none",
+        numbers = tk.Text(frame, width=5, padx=4, state="disabled", wrap="none", font="TkFixedFont",
                           bg="#0D1112", fg="#70868A", relief="flat", takefocus=0)
-        editor = tk.Text(frame, undo=True, wrap="none", font=("Consolas", 10),
+        editor = tk.Text(frame, undo=True, wrap="none", font="TkFixedFont",
                          bg="#111516", fg="#E8F0F1", insertbackground="#FFFFFF",
                          selectbackground="#176B73", relief="flat", padx=8, pady=6)
         y_scroll = ttk.Scrollbar(frame, orient="vertical", command=editor.yview)
@@ -1100,6 +1429,7 @@ class LearningWorkspacePanel:
         validation_var = tk.StringVar(value="Loaded without changing the source file.")
         ttk.Label(frame, textvariable=validation_var, wraplength=900,
                   justify="left").grid(row=2, column=0, columnspan=3, sticky="ew", pady=(5, 0))
+        _bind_workspace_focus(editor)
         editor.insert("1.0", document.text)
         editor.edit_modified(False)
         state = {
@@ -1132,6 +1462,7 @@ class LearningWorkspacePanel:
         tab_title = f"{self._root_display_label(document.root)} · {relative_name}"
         self.editor_tabs.add(frame, text=tab_title)
         self.editor_tabs.select(frame)
+        self._show_workspace_pane("editor")
         self._sync_dirty(state)
         self._update_controls()
 
@@ -1182,10 +1513,15 @@ class LearningWorkspacePanel:
         state["draft_step_after_id"] = self.shell.after(650, record_group)
 
     def _sync_dirty(self, state):
+        was_dirty = state["dirty"]
         state["dirty"] = (
             workspace.normalize_newlines(self._editor_text(state))
             != workspace.normalize_newlines(state["document"].text)
         )
+        if state["dirty"] and not was_dirty:
+            state["validation"].set("Unsaved learning data")
+        elif was_dirty and not state["dirty"]:
+            state["validation"].set("No changes to save. The file bytes and existing recovery history were preserved.")
         doc = state["document"]
         relative_name = doc.path.relative_to(doc.root).as_posix()
         title = f"{self._root_display_label(doc.root)} · {relative_name}" + ("  * Unsaved" if state["dirty"] else "")
@@ -1281,7 +1617,7 @@ class LearningWorkspacePanel:
         answer = self.messagebox.askyesnocancel(
             "Unsaved learning data",
             f"{message}\n\nYes: save all {len(dirty)} edited file(s).\nNo: discard unsaved text and continue.\nCancel: keep editing.",
-            parent=self._parent(),
+            parent=self._parent(), default="cancel",
         )
         if answer is None:
             return False
@@ -1459,7 +1795,7 @@ class LearningWorkspacePanel:
         dialog.title("Draft differences — current file to editor")
         dialog.transient(self._parent())
         dialog.geometry("900x600")
-        view = self.tk.Text(dialog, wrap="none", font=("Consolas", 10), undo=False)
+        view = self.tk.Text(dialog, wrap="none", font="TkFixedFont", undo=False)
         scroll_y = self.ttk.Scrollbar(dialog, orient="vertical", command=view.yview)
         scroll_x = self.ttk.Scrollbar(dialog, orient="horizontal", command=view.xview)
         view.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
@@ -1735,6 +2071,7 @@ class LearningWorkspacePanel:
         existing = self.database_panels.get(key)
         if existing is not None:
             self.editor_tabs.select(existing.tab)
+            self._show_workspace_pane("editor")
             return existing
         self._remove_empty_editor()
         from shadowplayer_worker.app.learning_database_ui import LearningDatabaseEditor
@@ -1746,6 +2083,7 @@ class LearningWorkspacePanel:
         )
         self.database_panels[key] = panel
         self.editor_tabs.select(panel.tab)
+        self._show_workspace_pane("editor")
         self._last_editor_tab = panel.tab
         self._editor_tab_changed()
         self._set_status(f"Opened {document.path.name} with database validation; payload values remain in the selected database.")
@@ -1817,12 +2155,14 @@ class LearningWorkspacePanel:
             existing = self.step_views.get(game_id)
             if existing is not None:
                 self.editor_tabs.select(existing.tab)
+                self._show_workspace_pane("editor")
                 return
             self._remove_empty_editor()
             from shadowplayer_worker.app.learning_steps_ui import LearningStepsView
             view = LearningStepsView(self, root, game_id, self.step_history)
             self.step_views[game_id] = view
             self.editor_tabs.select(view.tab)
+            self._show_workspace_pane("editor")
             self._last_editor_tab = view.tab
             self._editor_tab_changed()
         except (OSError, ValueError) as error:
@@ -1890,7 +2230,7 @@ class LearningWorkspacePanel:
             answer = self.messagebox.askyesnocancel(
                 "Unsaved data before move",
                 "Move or rename these open files? Yes saves first; No keeps the unsaved text open at the new path; Cancel stops the operation.",
-                parent=self._parent(),
+                parent=self._parent(), default="cancel",
             )
             if answer is None:
                 return False
@@ -2015,11 +2355,13 @@ class LearningWorkspacePanel:
             preview = "\n".join(str(path) for path in paths[:8])
             if len(paths) > 8:
                 preview += f"\n…and {len(paths) - 8} more item(s)"
-            if not self.messagebox.askyesno(
+            if self.messagebox.askyesno(
                 "Move to recoverable workspace trash?",
                 language.text("Move {0} item(s) to the recovery folder? Nothing is permanently deleted.\n\n{1}\n\nA failed batch is rolled back. Use Recycle bin to restore individual items or Undo delete for the latest batch.").format(len(paths), preview),
-                parent=self._parent(),
-            ):
+                parent=self._parent(), default="no",
+            ) is not True:
+                return
+            if not _confirm_final_removal(self.messagebox, self._parent()):
                 return
             if not self._resolve_unsaved(
                 states,
@@ -2398,3 +2740,4 @@ class LearningWorkspacePanel:
             message = f"{message} {warning}"
             self._pending_step_warning = None
         self.status_var.set(message)
+# Signature: OpenAI-Codex_SourceCode04

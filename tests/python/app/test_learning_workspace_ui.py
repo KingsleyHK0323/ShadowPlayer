@@ -66,7 +66,7 @@ class FakeWidget:
 
     config = configure
 
-    def bind(self, sequence, callback):
+    def bind(self, sequence, callback, add=None):
         self.bindings[sequence] = callback
 
     def yview(self, *_args):
@@ -432,6 +432,21 @@ class LearningWorkspaceDatabaseUITests(unittest.TestCase):
         self.assertEqual(self.steps, [])
         self.assertIn("no rows", self.panel.status_var.get().casefold())
 
+    def test_delete_row_requires_both_confirmations_with_cancel_default(self):
+        self._prepare_delete_rows()
+        before = self._delete_state()
+        calls = []
+
+        def confirm(*_args, **kwargs):
+            calls.append(kwargs)
+            return len(calls) == 1
+
+        self.confirmation = confirm
+        self._delete_button().invoke()
+        self.assertEqual(self._delete_state(), before)
+        self.assertEqual(self.steps, [])
+        self.assertEqual([call.get("default") for call in calls], ["no", "no"])
+
     def test_delete_row_requires_explicit_true_and_preserves_all_state_on_cancel(self):
         self._prepare_delete_rows()
         before = self._delete_state()
@@ -577,6 +592,92 @@ class LearningWorkspaceDatabaseUITests(unittest.TestCase):
         )
 
 
+class WorkspacePresentationTests(unittest.TestCase):
+    """Check fixed labels and width decisions without a Tk display."""
+
+    def test_control_columns_respect_requested_width(self):
+        self.assertEqual(workspace_ui._control_columns(0, (60, 60)), 1)
+        self.assertEqual(workspace_ui._control_columns(100, (60, 60)), 1)
+        self.assertEqual(workspace_ui._control_columns(136, (60, 60)), 2)
+        self.assertEqual(workspace_ui._control_columns(1000, (60, 60)), 2)
+        self.assertEqual(workspace_ui._control_columns(100, ()), 1)
+
+    def test_pane_switch_keeps_the_same_frames_and_wide_weights(self):
+        class Pane:
+            def __init__(self):
+                self.visible = False
+                self.columns = {}
+                self.options = {}
+
+            def grid(self, **options):
+                self.visible = True
+                self.options.update(options)
+
+            def grid_remove(self):
+                self.visible = False
+
+            def columnconfigure(self, column, **options):
+                self.columns[column] = options
+
+            def configure(self, **options):
+                pass
+
+        panel = workspace_ui.LearningWorkspacePanel.__new__(workspace_ui.LearningWorkspacePanel)
+        panel.panes = Pane()
+        panel._tree_frame, panel._editor_frame = Pane(), Pane()
+        panel._pane_switch = Pane()
+        panel._tree_view_button, panel._editor_view_button = Pane(), Pane()
+        panel._narrow_layout, panel._visible_pane, panel._pane_layout_key = True, "tree", None
+        panel._apply_workspace_panes()
+        self.assertTrue(panel._tree_frame.visible)
+        self.assertFalse(panel._editor_frame.visible)
+        panel._show_workspace_pane("editor")
+        self.assertFalse(panel._tree_frame.visible)
+        self.assertTrue(panel._editor_frame.visible)
+        panel._narrow_layout = False
+        panel._apply_workspace_panes()
+        self.assertTrue(panel._tree_frame.visible and panel._editor_frame.visible)
+        self.assertEqual(panel.panes.columns[0]["weight"], 38)
+        self.assertEqual(panel.panes.columns[1]["weight"], 62)
+        with self.assertRaises(ValueError):
+            panel._show_workspace_pane("unknown")
+
+    def test_workspace_canvas_uses_panel_background(self):
+        class Canvas(FakeWidget):
+            def create_window(self, *_args, **_kwargs):
+                return 1
+
+            def after_idle(self, _callback):
+                return "pending"
+
+        from shadowplayer_worker.app import desktop_theme
+
+        _, shell = workspace_ui._scrollable_workspace(
+            None, SimpleNamespace(Canvas=Canvas), FakeToolkit,
+        )
+        self.assertEqual(shell._workspace_scroll_canvas.options["background"],
+                         desktop_theme.COLORS["panel"])
+
+    def test_split_threshold_tracks_the_ui_font(self):
+        self.assertEqual(workspace_ui._workspace_split_threshold(8), 674)
+        self.assertEqual(workspace_ui._workspace_split_threshold(16), 1347)
+        self.assertGreater(workspace_ui._workspace_split_threshold(16),
+                           workspace_ui._workspace_split_threshold(8))
+
+    def test_workspace_fixed_labels_have_five_language_values(self):
+        for key, translations in workspace_ui._WORKSPACE_LABELS.items():
+            with self.subTest(key=key):
+                self.assertEqual(len(translations), 4)
+                self.assertEqual(workspace_ui._workspace_label(key, "en-US"), key)
+                for code, expected in zip(
+                    ("en-GB", "zh-HK", "zh-TW", "zh-CN"), translations,
+                ):
+                    self.assertEqual(workspace_ui._workspace_label(key, code), expected)
+
+
+# OpenAI-Codex_SourceCode04
+
 if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect
+# Signature: OpenAI-Codex_SourceCode04

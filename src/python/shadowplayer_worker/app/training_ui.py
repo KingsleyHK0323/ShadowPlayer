@@ -1,0 +1,203 @@
+"""Presentation and responsive layout for the embedded training pages.
+
+Signatures: OpenAI-Codex_Training49, OpenAI-Codex_SourceCode04
+"""
+
+# Exact app-owned labels only. Other messages use the shared display dictionary.
+_TRAINING_MESSAGES = {
+    "Start Teach": ("Start Teach", "開始示範教學", "開始示範教學", "开始示范教学"),
+    "Keyboard arrows are available. Additional device inputs are off.": (
+        "Keyboard arrows are available. Additional device inputs are off.",
+        "可使用鍵盤方向鍵。其他輸入裝置已關閉。",
+        "可使用鍵盤方向鍵。其他輸入裝置已關閉。",
+        "可使用键盘方向键。其他输入设备已关闭。",
+    ),
+    "Starting a new Teach round clears the current {0} in-memory samples and model. Export the learning ZIP first if you want to keep them.": (
+        "Starting a new Teach round clears the current {0} in-memory samples and model. Export the learning ZIP first if you want to keep them.",
+        "開始新的示範教學回合會清除目前記憶體中的 {0} 個樣本及模型。如要保留，請先匯出學習 ZIP。",
+        "開始新的示範教學回合會清除目前記憶體中的 {0} 個樣本及模型。如要保留，請先匯出學習 ZIP。",
+        "开始新的示范教学回合会清除当前内存中的 {0} 个样本和模型。如需保留，请先导出学习 ZIP。",
+    ),
+}
+
+
+def training_text(source, code=None):
+    from shadowplayer_worker.app import display_language as language
+
+    code = language.current() if code is None else code
+    if source in _TRAINING_MESSAGES:
+        index = {"en-GB": 0, "zh-HK": 1, "zh-TW": 2, "zh-CN": 3}.get(code)
+        return source if index is None else _TRAINING_MESSAGES[source][index]
+    return language.lines(source, code)
+
+
+def training_palette():
+    from shadowplayer_worker.app.desktop_theme import COLORS
+
+    return COLORS
+
+
+def training_font(root, role="body", code=None):
+    from shadowplayer_worker.app import display_language as language
+    from shadowplayer_worker.app.desktop_theme import FONT_POINTS, font_family_for_locale
+
+    code = language.current() if code is None else code
+    return (font_family_for_locale(root, code), FONT_POINTS[role],
+            "bold" if role in ("title", "section") else "normal")
+
+
+def training_score_text(source, code=None):
+    """Translate only the fixed score labels, leaving measured values unchanged."""
+    labels = {"Human": "Manual", "Teach": "Teach", "Visual": "Visual rule", "Imitation": "Imitate"}
+    lines = []
+    for line in source.split("\n"):
+        name, separator, value = line.partition("    ")
+        if separator and name in labels:
+            label = training_text(labels[name], code)
+            value = training_text(value, code) if value == "No completed round" else value
+            lines.append(label + separator + value)
+        else:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def bind_training_text(widget, source, *, font_role=None):
+    """Keep the English source when the shared language controller refreshes."""
+    def refresh(code=None):
+        options = {"text": training_text(source, code)}
+        if font_role is not None:
+            options["font"] = training_font(widget.winfo_toplevel(), font_role, code)
+        widget.configure(**options)
+
+    widget._shadowplayer_refresh_choice_labels = refresh
+    refresh()
+    return widget
+
+
+def bind_training_variable(widget, source, role="body", renderer=training_text):
+    """Render local text without changing the English source variable."""
+    display = type(source)(master=widget, value=renderer(source.get()))
+    widget.configure(textvariable=display)
+
+    def refresh(code=None):
+        display.set(renderer(source.get(), code))
+        widget.configure(font=training_font(widget.winfo_toplevel(), role, code))
+
+    def changed(*_args):
+        display.set(renderer(source.get()))
+
+    trace = source.trace_add("write", changed)
+
+    def dispose(event):
+        if event.widget is widget:
+            source.trace_remove("write", trace)
+
+    widget.bind("<Destroy>", dispose, add="+")
+    widget._shadowplayer_training_display = display
+    widget._shadowplayer_refresh_choice_labels = refresh
+    refresh()
+
+
+def bind_training_wrap(widget, viewport, *, inset=32):
+    """Wrap to the actual viewport, including at high display scales."""
+    def resize(_event=None):
+        width = max(1, viewport.winfo_width() - inset)
+        if int(widget.cget("wraplength") or 0) != width:
+            widget.configure(wraplength=width)
+
+    viewport.bind("<Configure>", resize, add="+")
+    widget.bind("<Map>", resize, add="+")
+    return widget
+
+
+def training_input_columns(width, requested_widths=(), *, gap=12, maximum=4):
+    """Fit complete controls using their requested pixel widths."""
+    if (type(width) is not int or width <= 0 or not requested_widths
+            or any(type(value) is not int or value <= 0 for value in requested_widths)):
+        return 1
+    return max(1, min(maximum, (width + gap) // (max(requested_widths) + gap)))
+
+
+def bind_training_columns(viewport, controls, *, maximum=4, inset=32, on_layout=None):
+    """Regrid the same widgets; do not recreate controls or change their focus."""
+    controls = tuple(controls)
+    state = {"pending": False, "columns": None}
+
+    def layout():
+        state["pending"] = False
+        if not viewport.winfo_exists() or not controls:
+            return
+        width = max(1, viewport.winfo_width() - inset)
+        columns = training_input_columns(
+            width, tuple(widget.winfo_reqwidth() for widget in controls), maximum=maximum,
+        )
+        if columns == state["columns"]:
+            return
+        state["columns"] = columns
+        for index, widget in enumerate(controls):
+            widget.grid(row=index // columns, column=index % columns, sticky="w", padx=6, pady=2)
+        if on_layout is not None:
+            on_layout(columns)
+
+    def schedule(_event=None):
+        if not state["pending"]:
+            state["pending"] = True
+            viewport.after_idle(layout)
+
+    viewport.bind("<Configure>", schedule, add="+")
+    for widget in controls:
+        widget.bind("<Configure>", schedule, add="+")
+    schedule()
+
+
+def training_canvas_frame(parent, tk):
+    """Keep the focus indicator outside the fixed-size, capturable canvas."""
+    frame = tk.Frame(parent, bg=training_palette()["panel"], padx=3, pady=3, takefocus=False)
+    frame.pack(anchor="w")
+    return frame
+
+
+def bind_training_canvas_focus(canvas, frame):
+    """Preserve existing focus handlers, including the stop-on-focus-loss guard."""
+    def focused(_event):
+        frame.configure(bg=training_palette()["focus"])
+
+    def unfocused(_event):
+        frame.configure(bg=training_palette()["panel"])
+
+    canvas.bind("<FocusIn>", focused, add="+")
+    canvas.bind("<FocusOut>", unfocused, add="+")
+
+
+def training_scroll_units(event):
+    """Convert local Tk wheel events to bounded scroll units."""
+    number = getattr(event, "num", None)
+    if number == 4:
+        return -1
+    if number == 5:
+        return 1
+    delta = getattr(event, "delta", 0)
+    if not isinstance(delta, int) or not delta:
+        return 0
+    amount = min(3, max(1, abs(delta) // 120))
+    return -amount if delta > 0 else amount
+
+
+def bind_training_scroll(canvas, content):
+    """Scroll only this settings viewport, without changing focused input values."""
+    canvas.configure(yscrollincrement=24)
+
+    def wheel(event):
+        units = training_scroll_units(event)
+        if units:
+            canvas.yview_scroll(units, "units")
+            return "break"
+        return None
+
+    pending = [canvas, content]
+    while pending:
+        widget = pending.pop()
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            widget.bind(sequence, wheel, add="+")
+        if widget is not canvas:
+            pending.extend(widget.winfo_children())

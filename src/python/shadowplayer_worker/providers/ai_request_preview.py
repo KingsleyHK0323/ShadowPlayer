@@ -1,4 +1,4 @@
-"""Local, one-request review data and dialog. OpenAI-Codex."""
+"""Local, one-request review data and dialog. OpenAI-Codex_SourceCode02."""
 
 from dataclasses import dataclass, field
 import hashlib
@@ -20,6 +20,117 @@ _CONTEXT_BOUNDS = {
 _EVENTS = frozenset(("tracking-started", "catch-estimated", "miss-estimated",
                      "signal-reset", "signal-falling", "paddle-moving", "tracking"))
 _dialog_lock = Lock()
+
+# Review-only copy. Values are en-US, en-GB, zh-HK, zh-TW and zh-CN.
+# Request values, identifiers and user-supplied text are never translated.
+_REVIEW_COPY = {
+    "title": ("Review one request before sending", "Review one request before sending",
+              "傳送前覆核單次請求", "傳送前審核單次請求", "发送前审核单次请求"),
+    "recipient": ("Recipient", "Recipient", "接收方", "接收方", "接收方"),
+    "mode": ("Connection mode", "Connection mode", "連線模式", "連線模式", "连接模式"),
+    "provider": ("Provider", "Provider", "供應商", "供應商", "供应商"),
+    "model": ("Model", "Model", "模型", "模型", "模型"),
+    "endpoint": ("Endpoint", "Endpoint", "端點", "端點", "端点"),
+    "protocol": ("Protocol", "Protocol", "通訊協定", "通訊協定", "通信协议"),
+    "local": ("Local", "Local", "本機", "本機", "本地"),
+    "cloud": ("Cloud", "Cloud", "雲端", "雲端", "云端"),
+    "configured": ("This endpoint was configured by the user. Provider ownership is unverified.",
+                   "This endpoint was configured by the user. Provider ownership is unverified.",
+                   "此端點由用戶設定，供應商擁有權未經核實。",
+                   "此端點由使用者設定，供應商所有權未經核實。",
+                   "此端点由用户设置，供应商所有权未经核实。"),
+    "default": ("This is the provider's default endpoint.", "This is the provider's default endpoint.",
+                "這是供應商的預設端點。", "這是供應商的預設端點。", "这是供应商的默认端点。"),
+    "purpose": ("Purpose", "Purpose", "用途", "用途", "用途"),
+    "historical": ("Historical Teach review", "Historical Teach review", "歷史示範教學覆核",
+                   "歷史示範教學審核", "历史示范教学审核"),
+    "scope": ("Read-only image reading", "Read-only image reading", "唯讀影像讀取",
+              "唯讀影像讀取", "只读图像读取"),
+    "signal": ("Signal Catch review", "Signal Catch review", "Signal Catch 覆核",
+               "Signal Catch 審核", "Signal Catch 审核"),
+    "volume": ("Request size: {0} bytes · Image: {1} bytes",
+               "Request size: {0} bytes · Image: {1} bytes",
+               "請求大小：{0} 位元組 · 影像：{1} 位元組",
+               "請求大小：{0} 位元組 · 影像：{1} 位元組",
+               "请求大小：{0} 字节 · 图像：{1} 字节"),
+    "charges": ("Cloud requests may incur charges. Check the provider's pricing before sending.",
+                "Cloud requests may incur charges. Check the provider's pricing before sending.",
+                "雲端請求可能收費。傳送前請查閱供應商定價。",
+                "雲端請求可能收費。傳送前請確認供應商定價。",
+                "云端请求可能收费。发送前请查看供应商定价。"),
+    "forward": ("The local service may forward data. The app cannot verify its forwarding settings.",
+                "The local service may forward data. The app cannot verify its forwarding settings.",
+                "本機服務可能轉送資料。應用程式無法核實其轉送設定。",
+                "本機服務可能轉送資料。應用程式無法驗證其轉送設定。",
+                "本地服务可能转发数据。应用无法验证其转发设置。"),
+    "ollama": ("Check the cloud setting in Ollama. The app does not change that setting.",
+               "Check the cloud setting in Ollama. The app does not change that setting.",
+               "請檢查 Ollama 的雲端設定。應用程式不會更改該設定。",
+               "請檢查 Ollama 的雲端設定。應用程式不會變更該設定。",
+               "请检查 Ollama 的云端设置。应用不会更改该设置。"),
+    "sent": ("What will be sent", "What will be sent", "將傳送的內容", "將傳送的內容", "将发送的内容"),
+    "history_boundary": (
+        "Historical Teach review · suggestion only\nThe request contains only dx and dy from one selected completed Teach row. It does not include the original action, row ID, time, source, image, or history. The local model can suggest a direction or unknown. It cannot control the game. Adoption requires a separate review and reason, and changes only an isolated comparison copy.",
+        "Historical Teach review · suggestion only\nThe request contains only dx and dy from one selected completed Teach row. It does not include the original action, row ID, time, source, image, or history. The local model can suggest a direction or unknown. It cannot control the game. Adoption requires a separate review and reason, and changes only an isolated comparison copy.",
+        "歷史示範教學覆核 · 僅供建議\n請求只包含一列已選取且完成的示範之 dx 和 dy，不包括原動作、列 ID、時間、來源、影像或歷史。模型只可建議方向或未知，不能控制遊戲。採納須另行覆核及填寫原因，只會更改獨立比較副本。",
+        "歷史示範教學審核 · 僅供建議\n請求只包含一列已選取且完成的示範之 dx 和 dy，不含原動作、列 ID、時間、來源、影像或歷史。模型只能建議方向或未知，無法控制遊戲。採納須另行審核並填寫原因，只會變更獨立比較副本。",
+        "历史示范教学审核 · 仅供建议\n请求只包含一行已选且完成的示范的 dx 和 dy，不含原动作、行 ID、时间、来源、图像或历史。模型只能建议方向或未知，不能控制游戏。采纳须单独审核并填写原因，只更改独立比较副本。"),
+    "scope_boundary": (
+        "Read-only image reading · no action suggestion\nThe request includes one authorized masked image and the request instructions. Earlier images and comparison summaries stay on this device. The service may miss or misread details. This request cannot suggest an action.",
+        "Read-only image reading · no action suggestion\nThe request includes one authorised masked image and the request instructions. Earlier images and comparison summaries stay on this device. The service may miss or misread details. This request cannot suggest an action.",
+        "唯讀影像讀取 · 不建議動作\n請求包括一張已授權的遮罩影像及指示。較早影像和比較摘要留在此裝置。服務可能遺漏或誤讀細節。此請求不能建議動作。",
+        "唯讀影像讀取 · 不建議動作\n請求包含一張已授權的遮罩影像及指示。先前影像和比較摘要留在此裝置。服務可能遺漏或誤讀細節。此請求不能建議動作。",
+        "只读图像读取 · 不建议动作\n请求包含一张已授权的遮罩图像和指示。之前的图像和比较摘要留在此设备。服务可能遗漏或误读细节。此请求不能建议动作。"),
+    "vision_boundary": (
+        "Signal Catch sends the prepared image and current numeric offsets with the request instructions. OCR text and input history are not included. Suggestions cannot control the game.",
+        "Signal Catch sends the prepared image and current numeric offsets with the request instructions. OCR text and input history are not included. Suggestions cannot control the game.",
+        "Signal Catch 會傳送已準備的影像、目前數值偏移及請求指示。不包括 OCR 文字和輸入歷史。建議不能控制遊戲。",
+        "Signal Catch 會傳送已準備的影像、目前數值偏移及請求指示。不含 OCR 文字和輸入歷史。建議無法控制遊戲。",
+        "Signal Catch 会发送准备好的图像、当前数值偏移和请求指示。不含 OCR 文字和输入历史。建议不能控制游戏。"),
+    "text_boundary": (
+        "Text mode sends the current numeric offsets with the request instructions. No image, OCR text or input history is included. Suggestions cannot control the game.",
+        "Text mode sends the current numeric offsets with the request instructions. No image, OCR text or input history is included. Suggestions cannot control the game.",
+        "文字模式會傳送目前數值偏移及請求指示。不包括影像、OCR 文字或輸入歷史。建議不能控制遊戲。",
+        "文字模式會傳送目前數值偏移及請求指示。不含影像、OCR 文字或輸入歷史。建議無法控制遊戲。",
+        "文字模式会发送当前数值偏移和请求指示。不含图像、OCR 文字或输入历史。建议不能控制游戏。"),
+    "wait": (
+        "The default is a 20-second transport timeout and a 30-second app wait. The option below changes this request to 60 seconds for transport and 70 seconds for the app. A timed-out request may already have reached the local service. The app will not retry.",
+        "The default is a 20-second transport timeout and a 30-second app wait. The option below changes this request to 60 seconds for transport and 70 seconds for the app. A timed-out request may already have reached the local service. The app will not retry.",
+        "預設傳輸逾時為 20 秒，應用程式等待 30 秒。下方選項只將本次傳輸改為 60 秒、應用程式等待改為 70 秒。逾時請求可能已到達本機服務。應用程式不會重試。",
+        "預設傳輸逾時為 20 秒，應用程式等待 30 秒。下方選項只將本次傳輸改為 60 秒、應用程式等待改為 70 秒。逾時請求可能已到達本機服務。應用程式不會重試。",
+        "默认传输超时为 20 秒，应用等待 30 秒。下方选项仅将本次传输改为 60 秒、应用等待改为 70 秒。超时请求可能已到达本地服务。应用不会重试。"),
+    "more_time": ("Allow more time for this local request only", "Allow more time for this local request only",
+                  "只允許本次本機請求等待更久", "僅允許本次本機請求等待更久", "仅允许本次本地请求等待更久"),
+    "auth": ("Authentication, when required, is sent in a header. The app does not save API keys in exports, files or logs. It does not switch providers automatically.",
+             "Authentication, when required, is sent in a header. The app does not save API keys in exports, files or logs. It does not switch providers automatically.",
+             "如需驗證，資料會透過標頭傳送。應用程式不會在匯出、檔案或記錄中儲存 API 金鑰，亦不會自動切換供應商。",
+             "需要驗證時會透過標頭傳送。應用程式不會在匯出、檔案或紀錄中儲存 API 金鑰，也不會自動切換供應商。",
+             "需要验证时会通过标头发送。应用不会在导出、文件或记录中保存 API 密钥，也不会自动切换供应商。"),
+    "details": ("Show technical details", "Show technical details", "顯示技術明細", "顯示技術明細", "显示技术详情"),
+    "hide": ("Hide technical details", "Hide technical details", "隱藏技術明細", "隱藏技術明細", "隐藏技术详情"),
+    "body": ("Request body SHA-256", "Request body SHA-256", "請求內容 SHA-256", "請求內容 SHA-256", "请求内容 SHA-256"),
+    "context": ("Exact request context", "Exact request context", "完整請求上下文", "完整請求情境", "完整请求上下文"),
+    "no_image": ("No image will be sent.", "No image will be sent.", "不會傳送影像。", "不會傳送影像。", "不会发送图像。"),
+    "image": ("Final masked PNG · {0}", "Final masked PNG · {0}", "最終遮罩 PNG · {0}",
+              "最終遮罩 PNG · {0}", "最终遮罩 PNG · {0}"),
+    "geometry": ("Source image {0} × {1}\nSource rectangle {2}\nExclusion masks {3}\nSource location, mask counts, earlier references and comparison summaries stay local.",
+                 "Source image {0} × {1}\nSource rectangle {2}\nExclusion masks {3}\nSource location, mask counts, earlier references and comparison summaries stay local.",
+                 "來源影像 {0} × {1}\n來源矩形 {2}\n排除遮罩 {3}\n來源位置、遮罩數量、較早參考及比較摘要只留在本機。",
+                 "來源影像 {0} × {1}\n來源矩形 {2}\n排除遮罩 {3}\n來源位置、遮罩數量、先前參考及比較摘要只留在本機。",
+                 "来源图像 {0} × {1}\n来源矩形 {2}\n排除遮罩 {3}\n来源位置、遮罩数量、之前的参考及比较摘要仅保留在本地。"),
+    "source": ("Local source", "Local source", "本機來源", "本機來源", "本地来源"),
+    "zoom": ("View at 1:1", "View at 1:1", "以 1:1 檢視", "以 1:1 檢視", "以 1:1 查看"),
+    "fit": ("Fit image", "Fit image", "縮放以符合視窗", "縮放以符合視窗", "缩放以适合窗口"),
+    "cancel": ("Cancel", "Cancel", "取消", "取消", "取消"),
+    "send": ("Send this request once", "Send this request once", "只傳送本次請求一次",
+             "僅傳送本次請求一次", "仅发送本次请求一次"),
+}
+
+
+def _review_text(key, code):
+    """Translate fixed review copy without interpreting request values."""
+    index = {"en-US": 0, "en-GB": 1, "zh-HK": 2, "zh-TW": 3, "zh-CN": 4}.get(code, 0)
+    return _REVIEW_COPY[key][index]
 
 
 class RequestReviewError(ValueError):
@@ -257,8 +368,24 @@ def _show_review(parent, review, is_current, tk, ttk, image_tools=None, *,
         _dialog_lock.release()
 
 
+def _review_font(window, language, font_family_for_locale, size):
+    """Use the shared locale font, with Tk's default as the safe fallback."""
+    try:
+        family = font_family_for_locale(window, language)
+        if family and size:
+            return (family, size)
+    except Exception:
+        pass  # A missing font service must leave the native Tk font usable.
+    return "TkDefaultFont"
+
+
 def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
                 make_historical_wait_selection=None):
+    from ..app import display_language
+    from ..app.desktop_theme import COLORS, FONT_POINTS, font_family_for_locale
+
+    language = display_language.current()
+    tr = lambda key: _review_text(key, language)
     window = None
     timer = None
     image = None
@@ -328,12 +455,13 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
         previous_focus = parent.focus_get() if parent is not None else None
         window = tk.Toplevel(parent)
         window.withdraw()
-        window.title("Review one request before sending")
+        window.title(tr("title"))
         window.transient(parent)
         width = min(720, max(320, window.winfo_screenwidth() - 60))
         height = min(600, max(260, window.winfo_screenheight() - 80))
         window.geometry(f"{width}x{height}")
         window.minsize(300, 240)
+        review_font = _review_font(window, language, font_family_for_locale, FONT_POINTS["body"])
         window.columnconfigure(0, weight=1)
         window.rowconfigure(0, weight=1)
 
@@ -341,7 +469,12 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
         outer.grid(row=0, column=0, sticky="nsew")
         outer.columnconfigure(0, weight=1)
         outer.rowconfigure(0, weight=1)
-        viewport = tk.Canvas(outer, highlightthickness=0, takefocus=True)
+        focus_inset = 1
+        viewport = tk.Canvas(
+            outer, background=COLORS["background"], borderwidth=0, takefocus=True,
+            highlightbackground=COLORS["border"], highlightcolor=COLORS["focus"],
+            highlightthickness=focus_inset,
+        )
         viewport.grid(row=0, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(outer, orient="vertical", command=viewport.yview,
                                takefocus=True)
@@ -376,8 +509,8 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
                     return
                 top = widget.winfo_rooty() - content.winfo_rooty()
                 bottom = top + widget.winfo_height()
-                visible_top = viewport.canvasy(0)
-                visible_height = viewport.winfo_height()
+                visible_top = viewport.canvasy(focus_inset)
+                visible_height = max(1, viewport.winfo_height() - 2 * focus_inset)
                 total = max(1, content.winfo_height())
                 if top < visible_top or bottom - top > visible_height:
                     viewport.yview_moveto(max(0, top) / total)
@@ -415,77 +548,50 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
         labels = []
 
         def label(text, row):
-            widget = ttk.Label(content, text=text, justify="left", wraplength=width - 55)
+            widget = ttk.Label(content, text=text, justify="left", wraplength=width - 55,
+                               font=review_font)
             widget.grid(row=row, column=0, sticky="ew", pady=3)
             labels.append(widget)
             return widget
 
-        label("Recipient", 0)
-        label(f"Connection mode  {review.mode}\nProvider  {review.recipient}\n"
-              f"Model  {review.model}\nEndpoint  {review.endpoint}\n"
-              f"{review.endpoint_description}\nProtocol  {review.protocol}", 1)
+        label(tr("recipient"), 0)
+        mode = tr(review.mode) if review.mode in ("local", "cloud") else review.mode
+        label(f"{tr('provider')}  {review.recipient}\n{tr('endpoint')}  {review.endpoint}\n"
+              f"{tr('model')}  {review.model}\n{tr('mode')}  {mode}", 1)
+        endpoint_key = ("default" if review.endpoint_description == "This is the provider's default endpoint."
+                        else "configured")
+        label(tr(endpoint_key), 2)
+        purpose_key = {"historical_review": "historical", "scope_reading": "scope",
+                       "signal_review": "signal"}[review.purpose]
+        label(f"{tr('purpose')}  {tr(purpose_key)}", 3)
+        boundary = ("history_boundary" if review.purpose == "historical_review" else
+                    "scope_boundary" if review.purpose == "scope_reading" else
+                    "vision_boundary" if review.modality == "vision" else "text_boundary")
+        label(tr(boundary), 4)
+        label(tr("volume").format(review.body_bytes, review.image_bytes), 5)
         if review.mode == "cloud":
-            label("Cloud requests may incur charges. Check the provider's pricing before sending.", 2)
+            label(tr("charges"), 6)
         else:
-            label("The local service may forward data. The app cannot verify its forwarding settings.", 2)
+            label(tr("forward"), 6)
             if review.recipient == "Ollama local":
-                label("Check the cloud setting in Ollama. The app does not change that setting.", 14)
-        label("What will be sent", 3)
+                label(tr("ollama"), 7)
+        label(tr("auth"), 8)
         if review.purpose == "historical_review":
-            label("Historical Teach review · suggestion only\n"
-                  "The request contains only dx and dy from one selected completed Teach row. "
-                  "It does not include the original action, row ID, time, source, image, or history. "
-                  "The local model can suggest a direction or unknown. It cannot control the game. "
-                  "Adoption requires a separate review and reason, and changes only an isolated comparison copy.", 4)
-        elif review.purpose == "scope_reading":
-            label("Read-only image reading · no action suggestion\n"
-                  "The request includes one authorized masked image and the request instructions. "
-                  "Earlier images and comparison summaries stay on this device. "
-                  "The service may miss or misread details. This request cannot suggest an action.", 4)
-        elif review.modality == "vision":
-            label("Signal Catch sends the prepared image and current numeric offsets with the request "
-                  "instructions. OCR text and input history are not included. "
-                  "Suggestions cannot control the game.", 4)
-        else:
-            label("Text mode sends the current numeric offsets with the request instructions. "
-                  "No image, OCR text or input history is included. "
-                  "Suggestions cannot control the game.", 4)
-        if review.purpose == "historical_review":
-            label(
-                "The default is a 20-second transport timeout and a 30-second app wait. "
-                "The option below changes this request to 60 seconds for transport and "
-                "70 seconds for the app. A timed-out request may already have reached "
-                "the local service. The app will not retry.",
-                9,
-            )
+            label(tr("wait"), 9)
             historical_wait = tk.BooleanVar(master=window, value=False)
             wait_choice = ttk.Checkbutton(
                 content,
-                text="Allow more time for this local request only",
+                text=tr("more_time"),
                 variable=historical_wait,
                 takefocus=True,
             )
             wait_choice.grid(row=10, column=0, sticky="w", pady=3)
-        label("Authentication, when required, is sent in a header. "
-              "The app does not save API keys in exports, files or logs. "
-              "It does not switch providers automatically.", 13)
-        label(f"Request body  {review.body_bytes} bytes\nSHA-256  {review.body_sha256}", 5)
-        label("Exact request context", 6)
-        context = tk.Text(content, height=5, width=30, wrap="word", takefocus=True)
-        context.grid(row=7, column=0, sticky="ew")
-        context.insert("1.0", review.context_json)
-        context.configure(state="disabled")
         if review.image_png is None:
-            label("No image will be sent.", 8)
+            label(tr("no_image"), 11)
         else:
-            label(f"Final masked PNG  {review.image_size}\n{review.image_bytes} bytes\n"
-                  f"SHA-256  {review.image_sha256}", 8)
-            label(f"Source image  {review.source_size[0]} × {review.source_size[1]}\n"
-                  f"Source rectangle  {review.source_rect}\nExclusion masks  {review.mask_count}\n"
-                  "Source location, mask counts, earlier references and comparison summaries "
-                  "stay local. Only the current prepared image is shown here.", 9)
+            label(tr("image").format(review.image_size), 11)
             if review.source_label is not None:
-                label(f"Local source  {review.source_label}", 12)
+                label(f"{tr('source')}  {review.source_label}", 13)
             if image_tools is None:
                 from PIL import Image, ImageTk
             else:
@@ -495,9 +601,11 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
                 image = original.convert("RGBA")
             zoom = False
             image_area = ttk.Frame(content)
-            image_area.grid(row=11, column=0, sticky="ew", pady=4)
+            image_area.grid(row=12, column=0, sticky="ew", pady=4)
             image_area.columnconfigure(0, weight=1)
-            picture = tk.Canvas(image_area, height=260, highlightthickness=1, takefocus=True)
+            picture = tk.Canvas(image_area, height=260, background=COLORS["background"],
+                                highlightbackground=COLORS["border"], highlightcolor=COLORS["focus"],
+                                highlightthickness=1, takefocus=True)
             picture.grid(row=0, column=0, sticky="ew")
             xs = ttk.Scrollbar(image_area, orient="horizontal", command=picture.xview,
                                takefocus=True)
@@ -535,14 +643,14 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
                     return
                 try:
                     zoom = not zoom
-                    zoom_button.configure(text="Fit image" if zoom else "View at 1:1")
+                    zoom_button.configure(text=tr("fit") if zoom else tr("zoom"))
                     render()
                 except Exception:
                     failed = True
                     close()
 
-            zoom_button = ttk.Button(content, text="View at 1:1", command=toggle)
-            zoom_button.grid(row=10, column=0, sticky="w")
+            zoom_button = ttk.Button(image_area, text=tr("zoom"), command=toggle, takefocus=True)
+            zoom_button.grid(row=2, column=0, sticky="w")
             picture.bind("<Configure>", render)
 
             def pan(axis, direction):
@@ -566,14 +674,58 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
                 picture.bind(key, lambda _event, a=axis, d=direction: pan(a, d))
             zoom_button.bind("<Return>", lambda _event: (toggle(), "break")[1])
 
+        details = ttk.Frame(content, padding=8)
+        details.grid(row=15, column=0, sticky="ew")
+        details.columnconfigure(0, weight=1)
+        expanded = False
+
+        def toggle_details():
+            nonlocal expanded, failed
+            if closed:
+                return
+            try:
+                expanded = not expanded
+                if expanded:
+                    details.grid()
+                else:
+                    details.grid_remove()
+                    details_button.focus_set()
+                details_button.configure(text=tr("hide") if expanded else tr("details"))
+            except Exception:
+                failed = True
+                close()
+
+        details_button = ttk.Button(content, text=tr("details"), command=toggle_details, takefocus=True)
+        details_button.grid(row=14, column=0, sticky="w", pady=3)
+        details_button.bind("<Return>", lambda _event: (toggle_details(), "break")[1])
+        detail_lines = [f"{tr('protocol')}  {review.protocol}",
+                        f"{tr('body')}  {review.body_sha256}"]
+        if review.image_png is not None:
+            detail_lines.append(f"PNG SHA-256  {review.image_sha256}")
+            detail_lines.append(tr("geometry").format(*review.source_size, review.source_rect,
+                                                     review.mask_count))
+        detail_label = ttk.Label(details, text="\n".join(detail_lines), justify="left",
+                                 wraplength=width - 70, font=review_font)
+        detail_label.grid(row=0, column=0, sticky="ew", pady=3)
+        labels.append(detail_label)
+        context_label = ttk.Label(details, text=tr("context"))
+        context_label.grid(row=1, column=0, sticky="w")
+        context = tk.Text(details, height=5, width=30, wrap="word", takefocus=True,
+                          font=review_font)
+        context.grid(row=2, column=0, sticky="ew")
+        context.insert("1.0", review.context_json)
+        context.configure(state="disabled")
+        details.grid_remove()
+
         def resize_content(event):
             nonlocal failed
             if closed:
                 return
             try:
-                viewport.itemconfigure(content_id, width=event.width)
+                interior_width = max(1, event.width - 2 * focus_inset)
+                viewport.itemconfigure(content_id, width=interior_width)
                 for widget in labels:
-                    widget.configure(wraplength=max(100, event.width - 30))
+                    widget.configure(wraplength=max(100, interior_width - 30))
             except Exception:
                 failed = True
                 close()
@@ -582,7 +734,7 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
         footer = ttk.Frame(window, padding=8)
         footer.grid(row=1, column=0, sticky="ew")
         footer.columnconfigure(0, weight=1)
-        cancel = ttk.Button(footer, text="Cancel", command=close, default="active")
+        cancel = ttk.Button(footer, text=tr("cancel"), command=close, default="active", takefocus=True)
         cancel.grid(row=0, column=0, sticky="ew", pady=2)
         def confirm_send():
             if closed or not image_ready or not current():
@@ -605,7 +757,7 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
                 return
             close(selection)
 
-        send = ttk.Button(footer, text="Send this request once", command=confirm_send)
+        send = ttk.Button(footer, text=tr("send"), command=confirm_send, takefocus=True)
         send.grid(row=1, column=0, sticky="ew", pady=2)
         window.protocol("WM_DELETE_WINDOW", close)
         window.bind("<FocusIn>", reveal_focus)
@@ -615,8 +767,19 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
         window.bind("<Button-4>", wheel)
         window.bind("<Button-5>", wheel)
         window.bind("<Escape>", lambda _e: close())
-        window.bind("<Return>", lambda _e: close())
-        send.bind("<Return>", lambda _e: (confirm_send(), "break")[1])
+
+        def action_key(event, widget, action):
+            # Only the focused action may consume Enter. Never bind it to the window.
+            try:
+                if event.widget is widget and window.focus_get() is widget:
+                    action()
+            except Exception:
+                close()
+            return "break"
+
+        for sequence in ("<Return>", "<KP_Enter>"):
+            cancel.bind(sequence, lambda event: action_key(event, cancel, close))
+            send.bind(sequence, lambda event: action_key(event, send, confirm_send))
         if not current():
             return False
         window.deiconify()

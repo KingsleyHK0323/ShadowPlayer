@@ -1,0 +1,373 @@
+"""Non-GUI checks for the desktop shell. OpenAI-Codex_SourceCode05."""
+
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+
+from shadowplayer_worker.app import desktop_shell
+from shadowplayer_worker.app.desktop_shell import (
+    UpdatePermissionState, configure_window, navigation_is_narrow, reveal_fraction, shell_text, wrap_display_text, update_permission_from_document,
+    update_failure_text, update_permission_status, update_platform, update_text, window_size,
+)
+
+
+class DesktopShellGeometryTests(unittest.TestCase):
+    def test_initial_navigation_uses_restored_language(self):
+        with (
+            patch.object(desktop_shell.language, "current", return_value="zh-TW"),
+            patch.multiple(desktop_shell.ttk, Frame=Mock(), Button=Mock(),
+                           Label=Mock(), Scrollbar=Mock()),
+            patch.object(desktop_shell.tk, "Canvas", Mock()),
+        ):
+            root = Mock()
+            root.focus_get.return_value = None
+            shell = desktop_shell.DesktopShell(
+                root, {"monitor": "Game Monitor"}, on_page=Mock(),
+                on_settings=Mock(), on_profile=Mock(),
+            )
+            self.assertEqual(shell._language, "zh-TW")
+            self.assertEqual(
+                desktop_shell.ttk.Button.call_args_list[0].kwargs["text"],
+                shell_text("Collapse navigation", "zh-TW"),
+            )
+            shell._toggle_navigation()
+            shell._nav_toggle.configure.assert_called_with(
+                text=shell_text("Expand navigation", "zh-TW"),
+            )
+
+    def test_only_active_page_is_mapped_and_switch_resets_keyboard_focus(self):
+        focused = [None]
+        root = Mock()
+        root.master = None
+        root.focus_get.side_effect = lambda: focused[0]
+
+        def widget(parent, **_options):
+            control = Mock()
+            control.master = parent
+            mapped = [False]
+
+            def show(**_geometry):
+                mapped[0] = True
+
+            def hide():
+                mapped[0] = False
+
+            def focus():
+                focused[0] = control
+
+            control.grid.side_effect = show
+            control.grid_remove.side_effect = hide
+            control.winfo_ismapped.side_effect = lambda: mapped[0]
+            control.focus_set.side_effect = focus
+            return control
+
+        on_page, on_settings, on_profile = Mock(), Mock(), Mock()
+        with (
+            patch.multiple(desktop_shell.ttk, Frame=widget, Button=widget,
+                           Label=widget, Scrollbar=widget),
+            patch.object(desktop_shell.tk, "Canvas", widget),
+        ):
+            shell = desktop_shell.DesktopShell(
+                root, {"home": "Home", "teach": "Teach", "monitor": "Game Monitor"},
+                on_page=on_page, on_settings=on_settings, on_profile=on_profile,
+            )
+
+        def mapped_pages():
+            return tuple(key for key, host in shell._hosts.items() if host.winfo_ismapped())
+
+        self.assertEqual(mapped_pages(), ())
+        shell.raise_page("home")
+        self.assertEqual(mapped_pages(), ("home",))
+        self.assertIs(root.focus_get(), shell.nav_buttons["home"])
+
+        home_control = widget(shell.page_frames["home"])
+        home_control.focus_set()
+        shell.raise_page("home")
+        self.assertIs(root.focus_get(), home_control)
+
+        shell.raise_page("teach")
+        self.assertEqual(mapped_pages(), ("teach",))
+        self.assertIs(root.focus_get(), shell.nav_buttons["teach"])
+        shell.nav_buttons["teach"].configure.assert_called_with(style="SelectedNav.TButton")
+
+        shell._toggle_navigation()
+        shell.raise_page("monitor")
+        self.assertEqual(mapped_pages(), ("monitor",))
+        self.assertIs(root.focus_get(), shell._nav_toggle)
+        shell.raise_page("home")
+        self.assertEqual(mapped_pages(), ("home",))
+        self.assertIs(root.focus_get(), shell._nav_toggle)
+        on_page.assert_not_called()
+        on_settings.assert_not_called()
+        on_profile.assert_not_called()
+        root.focus_force.assert_not_called()
+
+    def test_home_update_label_is_distinct_in_every_language(self):
+        short = "Check for updates…"
+        long = "Check for updates and manage automatic checks…"
+        for code, expected in (
+            ("en-US", short), ("en-GB", short), ("zh-HK", "檢查更新…"),
+            ("zh-TW", "檢查更新…"), ("zh-CN", "检查更新…"),
+        ):
+            with self.subTest(code=code):
+                self.assertEqual(shell_text(short, code), expected)
+                self.assertNotEqual(shell_text(long, code), expected)
+
+    def test_window_fits_small_screen(self):
+        size, minimum = window_size((1600, 900), (800, 600))
+        self.assertEqual(size, (768, 536))
+        self.assertEqual(minimum, (720, 480))
+
+    def test_normal_and_test_placement_are_separate(self):
+        root = Mock()
+        root.winfo_screenwidth.return_value = 1280
+        root.winfo_screenheight.return_value = 720
+        configure_window(root, "1600x900")
+        root.minsize.assert_called_once_with(720, 480)
+        root.geometry.assert_called_once_with("1248x656")
+        root.reset_mock()
+        configure_window(root, "1180x760+1300+20", preserve_geometry=True)
+        root.geometry.assert_called_once_with("1180x760+1300+20")
+
+    def test_navigation_collapses_at_scaled_threshold(self):
+        self.assertTrue(navigation_is_narrow(800, 1.0))
+        self.assertFalse(navigation_is_narrow(1000, 1.0))
+        self.assertTrue(navigation_is_narrow(1000, 1.25))
+
+    def test_update_identity_uses_the_program_label(self):
+        for label, expected in (
+            ("ShadowPlayer Snapshot v1.0.1", ("1.0.1", "snapshot")),
+            ("ShadowPlayer v1.0.1", ("1.0.1", "release")),
+            ("ShadowPlayer 1.0.1", ("1.0.1", "release")),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(desktop_shell.update_identity(label), expected)
+        for label in (
+            None, True, "", "ShadowPlayer Snapshot v01.0.1",
+            "ShadowPlayer Snapshot 1.0.1", "ShadowPlayer v1.0.1\n",
+            "ShadowPlayer v1.0.10000", "ShadowPlayer v１.0.1",
+        ):
+            with self.subTest(label=label):
+                self.assertIsNone(desktop_shell.update_identity(label))
+
+    def test_update_entry_points_use_identity_and_reject_invalid_labels(self):
+        ui = Mock()
+        parent, permission, on_permission, current = Mock(), True, Mock(), Mock(return_value=True)
+        with patch.dict(sys.modules, {"shadowplayer_worker.app.update_ui": ui}):
+            with patch.object(desktop_shell.privacy_notice, "PRODUCT_VERSION_LABEL", "ShadowPlayer 1.0.1"):
+                desktop_shell.open_update_settings(parent, platform="win32", language="en-US")
+                desktop_shell.start_update_check(
+                    parent, platform="win32", permission=permission,
+                    on_permission=on_permission, permission_current=current, language="en-US",
+                )
+            self.assertEqual(ui.open_update_dialog.call_args.kwargs["channel"], "release")
+            self.assertEqual(ui.open_update_dialog.call_args.kwargs["current_version"], "1.0.1")
+            self.assertEqual(ui.check_on_startup.call_args.kwargs["channel"], "release")
+            self.assertEqual(ui.check_on_startup.call_args.kwargs["current_version"], "1.0.1")
+            ui.reset_mock()
+            with patch.object(desktop_shell.privacy_notice, "PRODUCT_VERSION_LABEL", "unknown"):
+                self.assertIsNone(desktop_shell.open_update_settings(
+                    parent, platform="win32", language="en-US",
+                ))
+                cancel = desktop_shell.start_update_check(
+                    parent, platform="win32", permission=permission,
+                    on_permission=on_permission, permission_current=current, language="en-US",
+                )
+                cancel()
+            ui.open_update_dialog.assert_not_called()
+            ui.check_on_startup.assert_not_called()
+    def test_update_platform_and_onboarding_labels(self):
+        self.assertEqual(update_platform("win32"), "windows")
+        self.assertEqual(update_platform("linux"), "linux")
+        self.assertIsNone(update_platform("other"))
+        self.assertEqual(shell_text("1. Teach", "zh-TW"), "1. 示範教學")
+        self.assertEqual(shell_text("1. Teach", "en-US"), "1. Teach")
+
+    def test_revocation_stops_before_failed_persistence(self):
+        events = []
+        state = UpdatePermissionState(True)
+        state.attach(lambda: events.append("cancel"))
+
+        def fail(value):
+            events.append(("persist", value, state.allowed()))
+            raise OSError("synthetic storage failure")
+
+        self.assertFalse(state.save(False, fail))
+        self.assertEqual(events, ["cancel", ("persist", False, False)])
+        self.assertIs(state.permission, False)
+        self.assertFalse(state.allowed())
+
+    def test_failed_enable_and_late_cancel_do_not_authorize(self):
+        state = UpdatePermissionState(None)
+        self.assertFalse(state.save(True, lambda _value: False))
+        self.assertIsNone(state.permission)
+        self.assertFalse(state.allowed())
+        cancelled = []
+        state.attach(lambda: cancelled.append(True))
+        self.assertEqual(cancelled, [True])
+        self.assertFalse(state.save(1, lambda _value: True))
+
+    def test_successful_permission_requires_saved_boolean(self):
+        state = UpdatePermissionState(None)
+        self.assertTrue(state.save(True, lambda value: value is True))
+        self.assertTrue(state.allowed())
+        state.stop()
+        self.assertFalse(state.allowed())
+        self.assertTrue(state.save(True, lambda _value: True))
+        self.assertFalse(state.allowed())
+
+    def test_enabling_in_settings_waits_until_next_launch(self):
+        state = UpdatePermissionState(False)
+        cancelled = []
+        state.attach(lambda: cancelled.append(True))
+        state.settings_saved(True)
+        self.assertEqual(cancelled, [True])
+        self.assertIs(state.permission, True)
+        self.assertFalse(state.allowed())
+        self.assertIn("next launch", update_permission_status(state.permission, state.active, "en-US"))
+
+    def test_permission_status_distinguishes_unset_and_stopped(self):
+        self.assertIn("not been chosen", update_permission_status(None, True, "en-US"))
+        self.assertIn("off", update_permission_status(False, False, "en-US"))
+        self.assertIn("next launch", update_permission_status(True, False, "en-US"))
+
+    def test_failed_revocation_explains_restart_and_recovery(self):
+        warning = update_failure_text(False, "en-US")
+        self.assertIn("this session", warning)
+        self.assertIn("after restart", warning)
+        self.assertIn("Settings", warning)
+        self.assertIn("Save", warning)
+
+    def test_update_permission_requires_an_explicit_boolean_and_matching_schema(self):
+        schema = "shadowplayer-app-preferences/1"
+        for value in (True, False):
+            self.assertIs(update_permission_from_document(
+                {"schema": schema, "update_check_permission": value}, schema,
+            ), value)
+        for value in (None, 0, 1, "true"):
+            self.assertIsNone(update_permission_from_document(
+                {"schema": schema, "update_check_permission": value}, schema,
+            ))
+        self.assertIsNone(update_permission_from_document(
+            {"schema": "other", "update_check_permission": True}, schema,
+        ))
+
+    def test_load_update_permission_rejects_ambiguous_json(self):
+        schema = "shadowplayer-app-preferences/1"
+        prefix = b'{"schema":"shadowplayer-app-preferences/1",'
+        ambiguous = (
+            prefix + b'"update_check_permission":false,"update_check_permission":true}',
+            prefix + br'"update_check_permission":false,"\u0075pdate_check_permission":true}',
+            prefix + b'"schema":"shadowplayer-app-preferences/1","update_check_permission":true}',
+            prefix + b'"update_check_permission":true,"recent":[{"name":"a","name":"b"}]}',
+            prefix + br'"update_check_permission":true,"extra":{"caf\u00e9":1,"cafe\u0301":2}}',
+            prefix + b'"update_check_permission":true,"extra":[NaN]}',
+            prefix + b'"update_check_permission":true,"extra":1e999}',
+            prefix + b'"update_check_permission":true,"extra":"\xff"}',
+            prefix + b'"update_check_permission":true} trailing',
+        )
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "preferences.json"
+            self.assertIsNone(desktop_shell.load_update_permission(path, schema))
+            for document in ambiguous:
+                with self.subTest(document=document):
+                    path.write_bytes(document)
+                    self.assertIsNone(desktop_shell.load_update_permission(path, schema))
+
+            for document, expected in (
+                (prefix + b'"update_check_permission":false}', False),
+                (prefix + br'"\u0075pdate_check_permission":true}', True),
+                (prefix + b'"storage_consent":true}', None),
+                (b'{"schema":"older","update_check_permission":true}', None),
+                (prefix + b'"update_check_permission":1}', None),
+            ):
+                with self.subTest(document=document):
+                    path.write_bytes(document)
+                    self.assertIs(desktop_shell.load_update_permission(path, schema), expected)
+
+    def test_startup_update_forwards_presentation_gate_without_calling_it(self):
+        parent, on_permission, permission_current = Mock(), Mock(), Mock(return_value=True)
+        can_present, cancel = Mock(return_value=False), Mock()
+        ui = Mock()
+        ui.check_on_startup.return_value = cancel
+        with patch.dict(sys.modules, {"shadowplayer_worker.app.update_ui": ui}), patch.object(
+            desktop_shell.privacy_notice, "PRODUCT_VERSION_LABEL", "ShadowPlayer Snapshot v1.0.1",
+        ):
+            result = desktop_shell.start_update_check(
+                parent, platform="win32", permission=True, on_permission=on_permission,
+                permission_current=permission_current, language="zh-HK", can_present=can_present,
+            )
+        self.assertIs(result, cancel)
+        can_present.assert_not_called()
+        ui.check_on_startup.assert_called_once_with(
+            parent, current_version="1.0.1", platform="windows", channel="snapshot",
+            permission=True, on_permission=on_permission, language="zh-HK",
+            permission_current=permission_current, can_present=can_present,
+        )
+
+    def test_startup_update_omits_optional_keyword_for_legacy_doubles(self):
+        parent, on_permission, permission_current = Mock(), Mock(), Mock(return_value=False)
+        cancel = Mock()
+
+        def legacy_check(
+            root, *, current_version, platform, channel, permission,
+            on_permission, permission_current, language,
+        ):
+            self.assertIs(root, parent)
+            self.assertIs(permission, False)
+            return cancel
+
+        ui = Mock()
+        ui.check_on_startup.side_effect = legacy_check
+        with patch.dict(sys.modules, {"shadowplayer_worker.app.update_ui": ui}), patch.object(
+            desktop_shell.privacy_notice, "PRODUCT_VERSION_LABEL", "ShadowPlayer Snapshot v1.0.1",
+        ):
+            result = desktop_shell.start_update_check(
+                parent, platform="linux", permission=False, on_permission=on_permission,
+                permission_current=permission_current, language="en-US",
+            )
+        self.assertIs(result, cancel)
+        ui.check_on_startup.assert_called_once()
+
+    def test_update_labels_do_not_translate_unknown_text(self):
+        self.assertEqual(update_text("Allow automatic update checks", "en-US"),
+                         "Allow automatic update checks")
+        self.assertEqual(update_text("Allow automatic update checks", "zh-TW"), "允許自動檢查更新")
+        self.assertEqual(update_text("unknown", "zh-HK"), "unknown")
+
+    def test_navigation_labels_and_wrapping(self):
+        # OpenAI-Codex_SourceCode05
+        self.assertEqual(shell_text("Expand navigation", "zh-TW"), "展開導覽")
+        self.assertEqual(shell_text("Collapse navigation", "zh-CN"), "收起导航")
+        self.assertEqual(shell_text("Expand navigation", "en-GB"), "Expand navigation")
+        self.assertEqual(wrap_display_text("Review selected", 8, len), "Review\nselected")
+        self.assertEqual(wrap_display_text("示範教學", 2, len), "示範\n教學")
+        self.assertEqual(wrap_display_text("A\nB", 0, len), "A\nB")
+
+    def test_invalid_geometry_is_rejected(self):
+        with self.assertRaises(ValueError):
+            configure_window(Mock(), "invalid")
+
+    def test_focus_reveal_keeps_visible_items_in_place(self):
+        self.assertIsNone(reveal_fraction(25, 50, 20, 80, 200))
+        self.assertEqual(reveal_fraction(5, 15, 20, 80, 200), 0.025)
+        self.assertEqual(reveal_fraction(90, 100, 20, 80, 200), 0.2)
+
+    def test_oversized_focus_prefers_start_and_clamps(self):
+        self.assertEqual(reveal_fraction(40, 160, 50, 100, 200), 0.2)
+        self.assertEqual(reveal_fraction(-10, 100, 20, 80, 200), 0.0)
+        self.assertIsNone(reveal_fraction(0, 10, 0, 0, 0))
+
+
+if __name__ == "__main__":
+    unittest.main()
+# Signature: OpenAI-Codex_SC01
+# Signature: OpenAI-Codex_SC01b
+
+# Signature: OpenAI-Codex_SC01d
+
+# Signature: OpenAI-Codex_SC01f

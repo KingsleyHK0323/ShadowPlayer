@@ -153,6 +153,11 @@ def _endpoint(endpoint: str) -> _Endpoint:
     return _Endpoint(str(address), port, path, api_prefix)
 
 
+def validate_local_endpoint(endpoint: str) -> None:
+    """Apply the same endpoint rules before saving and before metadata access."""
+    _endpoint(endpoint)
+
+
 def _request_url(endpoint: _Endpoint, suffix: str) -> str:
     host = f"[{endpoint.host}]" if ":" in endpoint.host else endpoint.host
     prefix = f"/{endpoint.api_prefix}" if endpoint.api_prefix else ""
@@ -339,6 +344,27 @@ def _is_cloud_name(name: str) -> bool:
     )
 
 
+def _valid_model_reference(name: str) -> bool:
+    """Check Ollama name components without treating a registry port as a tag."""
+    if type(name) is not str or not _MODEL_ID.fullmatch(name):
+        return False
+    parts = name.split("/")
+    if not 1 <= len(parts) <= 3:
+        return False
+    if len(parts) == 3:
+        host, separator, port = parts[0].partition(":")
+        if (not re.fullmatch(r"[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?)*", host)
+                or (separator and (not re.fullmatch(r"[0-9]{1,5}", port)
+                                   or not 1 <= int(port) <= 65535))):
+            return False
+    if len(parts) >= 2 and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,79}", parts[-2]):
+        return False
+    model, separator, tag = parts[-1].partition(":")
+    component = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}"
+    return bool(re.fullmatch(component, model)
+                and (not separator or re.fullmatch(component, tag)))
+
+
 def _model_identity(row) -> LocalModelIdentity:
     if not isinstance(row, dict) or _contains_remote_marker(row):
         raise ValueError("model row is not a verified local entry")
@@ -346,7 +372,7 @@ def _model_identity(row) -> LocalModelIdentity:
     model = row.get("model")
     digest = row.get("digest")
     size = row.get("size")
-    if (type(name) is not str or not _MODEL_ID.fullmatch(name) or _is_cloud_name(name)
+    if (not _valid_model_reference(name) or _is_cloud_name(name)
             or model != name or type(model) is not str or not _SHA256.fullmatch(digest or "")
             or type(size) is not int or not 1 <= size <= (1 << 63) - 1):
         raise ValueError("model row is not a verified local entry")
@@ -402,7 +428,7 @@ def _parse_tags(raw: bytes) -> LocalModelList:
 
 def _find_selected_identity(models: tuple[LocalModelIdentity, ...], model: str) -> LocalModelIdentity:
     candidates = tuple(item for item in models
-                       if item.name == model or (":" not in model and item.name == model + ":latest"))
+                       if item.name == model or (":" not in model.rsplit("/", 1)[-1] and item.name == model + ":latest"))
     if len(candidates) == 1:
         return candidates[0]
     raise OllamaLocalError(
@@ -498,7 +524,7 @@ class OllamaLocalClient:
         self, endpoint: str, model: str, modality: str, *,
         expected_identity: LocalModelIdentity | None = None, is_current=None,
     ) -> VerifiedLocalModel:
-        if (type(model) is not str or not _MODEL_ID.fullmatch(model) or _is_cloud_name(model)
+        if (not _valid_model_reference(model) or _is_cloud_name(model)
                 or modality not in ("text", "vision")):
             raise OllamaLocalError("The selected model could not be verified as a local model.", code=OllamaLocalErrorCode.REQUEST_INVALID)
         parsed = _endpoint(endpoint)
@@ -525,7 +551,8 @@ __all__ = (
     "MAX_METADATA_BYTES", "MAX_SHOW_BYTES", "MAX_TIMEOUT_SECONDS", "MAX_MODEL_COUNT",
     "LocalModelIdentity", "LocalModelList", "OllamaLocalClient",
     "OllamaLocalDiagnosticReason", "OllamaLocalError", "OllamaLocalErrorCode",
-    "VerifiedLocalModel",
+    "VerifiedLocalModel", "validate_local_endpoint",
 )
 
 # OpenAI-Codex_Source_Code_04
+# Signature: OpenAI-Codex_AppReady49_SC01

@@ -20,6 +20,14 @@ from shadowplayer_worker.devices.linux_x11 import (
 from shadowplayer_worker.app.scope_preview import Target
 
 
+# OpenAI-Codex_SourceCode05
+_WAYLAND_ENVIRONMENTS = (
+    {"DISPLAY": ":99", "WAYLAND_DISPLAY": "synthetic-wayland"},
+    {"DISPLAY": ":99", "XDG_SESSION_TYPE": " \tWaYlAnD \t"},
+    {"DISPLAY": ":99", "WAYLAND_SOCKET": "0"},
+)
+
+
 def _geometry():
     topology = (MonitorGeometry(1, (0, 0, 800, 600), True),)
     display = make_display_geometry((800, 600), 96, topology)
@@ -319,15 +327,38 @@ class LinuxWindowsFacadeTests(unittest.TestCase):
         )
 
     def test_wayland_disables_x11_primary_capture_and_unverifiable_uncover(self):
-        with patch.object(linux_windows.sys, "platform", "linux"), patch.dict(
-                linux_windows.os.environ, {"WAYLAND_DISPLAY": "synthetic-wayland"}):
-            self.assertFalse(self.api.region_available())
-            self.assertFalse(self.api.scope_uncovered(
-                SimpleNamespace(handle=21), (0, 0, 20, 20), (),
-            ))
-            with self.assertRaises(PermissionError):
-                self.api.capture_region((0, 0, 20, 20))
-        self.assertEqual(self.clients, [])
+        for environment in _WAYLAND_ENVIRONMENTS:
+            with (self.subTest(environment=environment), patch.object(linux_windows.sys, "platform", "linux"),
+                  patch.dict(os.environ, environment, clear=True)):
+                self.assertFalse(self.api.region_available())
+                self.assertFalse(self.api.scope_uncovered(
+                    SimpleNamespace(handle=21), (0, 0, 20, 20), (),
+                ))
+                with self.assertRaises(PermissionError):
+                    self.api.capture_region((0, 0, 20, 20))
+                self.assertEqual(self.clients, [])
+
+    def test_native_x11_allows_the_existing_region_and_visibility_checks(self):
+        rectangle = (0, 0, 20, 20)
+        masks = ((0, 0, 4, 4),)
+        environments = (
+            {"DISPLAY": ":99"},
+            {"DISPLAY": ":99", "XDG_SESSION_TYPE": " X11 ", "WAYLAND_DISPLAY": "", "WAYLAND_SOCKET": " "},
+        )
+        for environment in environments:
+            with (self.subTest(environment=environment), patch.object(linux_windows.sys, "platform", "linux"),
+                  patch.dict(os.environ, environment, clear=True)):
+                self.assertTrue(self.api.region_available())
+                target = self.api.identify(21)
+                self.assertIsNotNone(target)
+                self.assertTrue(self.api.scope_uncovered(target, rectangle, masks))
+                client = self.clients[0]
+                self.assertIn(("scope_uncovered", 21, rectangle, masks), client.calls)
+                image = FakeImage((20, 20))
+                with patch.object(client, "capture_region", return_value=image, create=True) as capture:
+                    self.assertIs(self.api.capture_region(rectangle), image)
+                capture.assert_called_once_with(rectangle)
+                self.assertEqual(image.closed, 0)
 
     def test_close_prevents_reconnection_or_later_capture(self):
         self.assertEqual(self.api.targets()[0].handle, 21)
@@ -494,6 +525,9 @@ def _x11_client(*, include_ewmh=True, wm_frame_matches=False, existing_pid=None)
 
 
 class LinuxX11IdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"DISPLAY": ":99"}, clear=True))
+
     # OpenAI-Codex_SourceCode03: model the nested Tk scroll and frame windows.
     def _nested_canvas(self, depth):
         x11, display, client, canvas, other = _x11_client()
@@ -711,28 +745,51 @@ class LinuxX11IdentityTests(unittest.TestCase):
         self.assertEqual(image.closed, 1)
 
     def test_window_direct_capture_is_rejected_on_wayland_without_pixmap(self):
-        x11, _display, client, _canvas, _other = _x11_client()
-        details = {"size": (700, 500), "depth": 24, "visual": 1}
-        with patch.dict(os.environ, {"WAYLAND_DISPLAY": "synthetic-wayland"}), \
-                patch.object(x11, "window_details", return_value=details), \
-                patch.object(x11, "_name_window_pixmap", return_value=None):
-            with self.assertRaisesRegex(OSError, "could not be captured"):
-                x11.capture_window(10, (700, 500))
-        self.assertEqual(client.image_calls, 0)
+        for environment in _WAYLAND_ENVIRONMENTS:
+            with self.subTest(environment=environment):
+                x11, display, client, _canvas, _other = _x11_client()
+                details = {"size": (700, 500), "depth": 24, "visual": 1}
+                with (patch.dict(os.environ, environment, clear=True),
+                      patch.object(x11, "window_details", return_value=details),
+                      patch.object(x11, "_name_window_pixmap", return_value=None)):
+                    with self.assertRaisesRegex(OSError, "could not be captured"):
+                        x11.capture_window(10, (700, 500))
+                    with self.assertRaises(PermissionError):
+                        x11.capture_region((0, 0, 20, 20))
+                    self.assertFalse(x11.scope_uncovered(10, (0, 0, 20, 20)))
+                self.assertEqual(client.image_calls, 0)
+                self.assertEqual(display.windows[1].image_calls, 0)
 
     def test_window_capture_uses_exact_composite_pixmap_on_wayland(self):
-        x11, _display, client, _canvas, other = _x11_client()
-        details = {"size": (700, 500), "depth": 24, "visual": 1}
-        image = FakeImage((700, 500))
-        pixmap = FakePixmap((700, 500))
-        other.x, other.y = 100, 100
-        with patch.dict(os.environ, {"WAYLAND_DISPLAY": "synthetic-wayland"}), \
-                patch.object(x11, "window_details", return_value=details), \
-                patch.object(x11, "_name_window_pixmap", return_value=pixmap), \
-                patch.object(x11, "_decode_image", return_value=image):
-            self.assertIs(x11.capture_window(10, (700, 500)), image)
-        self.assertEqual(client.image_calls, 0)
-        self.assertEqual(pixmap.freed, 1)
+        for environment in _WAYLAND_ENVIRONMENTS:
+            with self.subTest(environment=environment):
+                x11, _display, client, _canvas, other = _x11_client()
+                details = {"size": (700, 500), "depth": 24, "visual": 1}
+                image = FakeImage((700, 500))
+                pixmap = FakePixmap((700, 500))
+                other.x, other.y = 100, 100
+                with (patch.dict(os.environ, environment, clear=True),
+                      patch.object(x11, "window_details", return_value=details),
+                      patch.object(x11, "_name_window_pixmap", return_value=pixmap),
+                      patch.object(x11, "_decode_image", return_value=image)):
+                    self.assertIs(x11.capture_window(10, (700, 500)), image)
+                self.assertEqual(client.image_calls, 0)
+                self.assertEqual(pixmap.freed, 1)
+
+    def test_failed_composite_capture_does_not_read_the_window_on_wayland(self):
+        for environment in _WAYLAND_ENVIRONMENTS:
+            with self.subTest(environment=environment):
+                x11, _display, client, _canvas, _other = _x11_client()
+                details = {"size": (700, 500), "depth": 24, "visual": 1}
+                pixmap = FakePixmap((700, 500))
+                with (patch.dict(os.environ, environment, clear=True),
+                      patch.object(x11, "window_details", return_value=details),
+                      patch.object(x11, "_name_window_pixmap", return_value=pixmap),
+                      patch.object(x11, "_decode_image", side_effect=OSError("synthetic pixmap error"))):
+                    with self.assertRaisesRegex(OSError, "could not be captured"):
+                        x11.capture_window(10, (700, 500))
+                self.assertEqual(client.image_calls, 0)
+                self.assertEqual(pixmap.freed, 1)
 
     def test_canvas_direct_capture_checks_visibility_before_and_after_pixels(self):
         x11, _display, _app_client, canvas, other = _x11_client()
@@ -750,11 +807,13 @@ class LinuxX11IdentityTests(unittest.TestCase):
         self.assertEqual(image.closed, 1)
 
     def test_canvas_direct_capture_is_rejected_on_wayland_without_pixmap(self):
-        x11, _display, _app_client, canvas, _other = _x11_client()
-        self.assertTrue(x11.register_application_window(11))
-        with patch.dict(os.environ, {"WAYLAND_DISPLAY": "synthetic-wayland"}):
-            self.assertIsNone(x11.capture_canvas(12, (480, 300)))
-        self.assertEqual(canvas.image_calls, 0)
+        for environment in _WAYLAND_ENVIRONMENTS:
+            with self.subTest(environment=environment):
+                x11, _display, _app_client, canvas, _other = _x11_client()
+                self.assertTrue(x11.register_application_window(11))
+                with patch.dict(os.environ, environment, clear=True):
+                    self.assertIsNone(x11.capture_canvas(12, (480, 300)))
+                self.assertEqual(canvas.image_calls, 0)
 
     def test_window_type_rejects_desktop_and_dock(self):
         x11, display, app_client, _canvas, _other = _x11_client()

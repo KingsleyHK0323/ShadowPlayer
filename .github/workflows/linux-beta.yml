@@ -65,6 +65,9 @@ jobs:
             tests/python/integration/verify_linux_capture.py
             tests/python/integration/verify_linux_inputs.py
             tests/python/integration/verify_linux_shell.py
+            tests/python/integration/verify_teach_ui.py
+            tests/python/integration/verify_workspace_ui.py
+            tests/python/integration/verify_shell_common.py
             tests/python/integration/verify_linux_practice.py
             tests/python/integration/verify_linux_exchange.py
             tests/python/integration/verify_linux_install.py
@@ -217,7 +220,7 @@ jobs:
 
       - name: Verify Linux shell integration under Xvfb
         if: ${{ !cancelled() && steps.env_ready.outcome == 'success' }}
-        timeout-minutes: 5
+        timeout-minutes: 13
         shell: bash
         run: |
           set -euo pipefail
@@ -228,7 +231,7 @@ jobs:
           export XDG_CONFIG_HOME="$HOME/.config"
           export XDG_CACHE_HOME="$HOME/.cache"
           export XDG_DATA_HOME="$HOME/.local/share"
-          timeout --signal=TERM --kill-after=5s 240s \
+          timeout --signal=TERM --kill-after=5s 750s \
             xvfb-run -a -s '-screen 0 1920x1080x24 -nolisten tcp +extension Composite +extension XTEST' \
             dbus-run-session -- bash -euo pipefail -c '
               openbox >/dev/null 2>&1 &
@@ -241,7 +244,12 @@ jobs:
               done
               [[ "$ready" -eq 1 ]]
               export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
-              python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_shell.py"
+              timeout --foreground --signal=TERM --kill-after=5s 240s \
+                python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_shell.py"
+              # OpenAI-Codex_GitHubREPOManager02
+              SHADOWPLAYER_HOSTED_UI=1 python -I -B "$GITHUB_WORKSPACE/tests/python/integration/verify_teach_ui.py"
+              SHADOWPLAYER_HOSTED_UI=1 timeout --foreground --signal=TERM --kill-after=5s 240s \
+                python -I -B "$GITHUB_WORKSPACE/tests/python/integration/verify_workspace_ui.py"
             '
 
       - name: Export a synthetic Linux learning ZIP for this run

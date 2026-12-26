@@ -9,7 +9,7 @@ import sys
 import string
 import unittest
 from types import ModuleType
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from shadowplayer_worker.app import display_language, locale_notice, privacy_notice_ui
 
@@ -40,11 +40,19 @@ class FakeWidget:
         self.protocols = {}
         self.destroyed = False
         self.content = ""
+        self.children = []
+        self.mapped = False
         if master is not None and hasattr(master, "children"):
             master.children.append(self)
 
     def grid(self, **_options):
-        return None
+        self.mapped = True
+
+    def grid_remove(self):
+        self.mapped = False
+
+    def winfo_children(self):
+        return self.children
 
     def pack(self, **_options):
         return None
@@ -56,7 +64,7 @@ class FakeWidget:
 
     config = configure
 
-    def bind(self, event, callback):
+    def bind(self, event, callback, **_options):
         self.bindings[event] = callback
 
     def rowconfigure(self, *_args, **_options):
@@ -116,6 +124,20 @@ class FakeWidget:
     def mainloop(self):
         if self.mainloop_action is not None:
             self.mainloop_action(self)
+
+
+class FakeCanvas(FakeWidget):
+    def create_window(self, _x, _y, *, window, anchor):
+        self.embedded_window = window
+        return 1
+
+    def itemconfigure(self, item, **options):
+        if item != 1:
+            raise ValueError("Unknown test canvas item")
+        self.embedded_window.configure(**options)
+
+    def bbox(self, _item):
+        return (0, 0, 320, 600)
 
 
 class FakeButton(FakeWidget):
@@ -196,6 +218,9 @@ class FakeTk:
         variable = FakeVariable(value)
         self.variables.append(variable)
         return variable
+
+    def Canvas(self, parent, **options):
+        return FakeCanvas(parent, **options)
 
     def Text(self, *args, **options):
         widget = FakeWidget(args[0] if args else None, **options)
@@ -298,23 +323,38 @@ class LanguageDisclosureTests(unittest.TestCase):
             self.assertEqual(selector.options["state"], "readonly")
             self.assertEqual(selector.values, expected_names)
             self.assertNotIn("Off", language_note.text)
+            continue_button = next(widget for widget in ttk.widgets if widget.text == "Continue")
+            cancel_button = next(widget for widget in ttk.widgets if widget.text == "Cancel")
+            details_button = next(widget for widget in ttk.widgets if widget.text == "Show full notice")
+            reader = tk.text_widgets[0]
+            self.assertFalse(reader.master.master.mapped)
+            self.assertEqual(continue_button.options["state"], "disabled")
             self.assertEqual([variable.get() for variable in tk.variables], [False, False])
             selector.choose(display_language.LANGUAGE_NAMES["zh-HK"])
             selector.bindings["<<ComboboxSelected>>"](None)
             self.assertEqual(display_language.current(), "zh-HK")
-            self.assertIn("遊戲監察", tk.text_widgets[0].content)
+            self.assertEqual(continue_button.text, "繼續")
+            self.assertEqual(continue_button.options["state"], "disabled")
+            self.assertEqual(cancel_button.text, "取消")
+            self.assertEqual(details_button.text, "顯示完整告知")
+            details_button.invoke()
+            self.assertTrue(reader.master.master.mapped)
+            self.assertIn("遊戲監察", reader.content)
             self.assertIn("條款、私隱與資料使用", root.title_value)
             self.assertEqual(
                 language_note.text,
                 "如要記住此語言，請在設定中啟用偏好設定儲存並選擇「儲存」。否則，此語言只在本次工作階段生效。",
             )
             self.assertEqual([variable.get() for variable in tk.variables], [False, False])
-            next(widget for widget in ttk.widgets if widget.text == "Cancel").invoke()
+            cancel_button.invoke()
 
         try:
             tk = FakeTk(choose_language)
-            with fake_font_module():
+            with fake_font_module(), patch.object(
+                privacy_notice_ui, "_apply_notice_theme", return_value="Fixture Font",
+            ) as apply_theme:
                 result = privacy_notice_ui.run_startup_notice(tk, ttk, lambda _url: None)
+            self.assertEqual(apply_theme.call_args_list, [call(tk.root, "en-US"), call(tk.root, "zh-HK")])
             self.assertEqual(result, (False, False))
             self.assertTrue(tk.root.destroyed)
             self.assertEqual(display_language.current(), "zh-HK")
@@ -324,3 +364,5 @@ class LanguageDisclosureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+# Signature: OpenAI-Codex_SC01c

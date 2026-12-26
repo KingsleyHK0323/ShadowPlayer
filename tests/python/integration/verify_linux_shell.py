@@ -1,8 +1,9 @@
 """Hosted Linux Tk smoke for the real ShadowPlayer source app.
 
 This check is inert when imported and runs only on the owned GitHub-hosted
-Linux Xvfb/Openbox job. The startup notice decision is simulated in memory;
-it is not a real user's acceptance and is never persisted. The only pixels
+Linux Xvfb/Openbox job. The main smoke simulates notice acceptance in memory.
+A separate startup check drives the real notice and cancels it. Neither path
+persists a notice decision. The only pixels
 read are from the app-owned 480x300 Signal Catch canvas under the registered
 ShadowPlayer X11 client. External window enumeration and action dispatch are
 guarded so this check cannot inspect or control another window.
@@ -186,20 +187,23 @@ def _widgets(root):
         yield from children
 
 
-def _owned_canvas_viewport(page, canvas):
-    """Find the page's scroll viewport without inspecting other windows."""
+def _owned_canvas_viewports(root, page, canvas):
+    """Find the owned canvas ancestors, including the desktop scroll page."""
     widget = canvas.master
-    viewport = None
+    viewports = []
     depth = 0
-    while widget is not None and widget is not page and depth < 32:
+    page_seen = canvas is page
+    while widget is not None and widget is not root and depth < 32:
         depth += 1
-        if viewport is None and widget.winfo_class() == "Canvas":
-            viewport = widget
+        if widget is page:
+            page_seen = True
+        if widget.winfo_class() == "Canvas":
+            viewports.append(widget)
         widget = widget.master
-    return viewport, depth, widget is page
+    return viewports, depth, page_seen and widget is root
 
 
-def _canvas_evidence(root, canvas, viewport, depth, owned):
+def _canvas_evidence(root, canvas, viewports, depth, owned):
     """Only bounded counts and booleans may be included in diagnostics."""
     def fits(widget, container):
         if container is None:
@@ -215,23 +219,26 @@ def _canvas_evidence(root, canvas, viewport, depth, owned):
                  and x + canvas.winfo_width() <= root.winfo_screenwidth()
                  and y + canvas.winfo_height() <= root.winfo_screenheight())
     return {
-        "depth": min(depth, 32), "owned": owned, "viewport": viewport is not None,
+        "depth": min(depth, 32), "owned": owned, "viewports": len(viewports),
         "mapped": canvas.winfo_ismapped() == 1,
         "viewable": canvas.winfo_viewable() == 1,
-        "viewport_viewable": viewport is not None and viewport.winfo_viewable() == 1,
+        "viewport_viewable": bool(viewports) and all(view.winfo_viewable() == 1 for view in viewports),
         "size": (canvas.winfo_width(), canvas.winfo_height()) == (480, 300),
-        "in_viewport": fits(canvas, viewport), "in_root": fits(canvas, root),
+        "in_viewport": bool(viewports) and all(fits(canvas, view) for view in viewports),
+        "in_root": fits(canvas, root),
         "same_root": canvas.winfo_toplevel() is root, "in_screen": in_screen,
     }
 
 
 def _reveal_owned_canvas(root, page, canvas):
     """Reveal the real Teach canvas once, then let Tk process exposure events."""
-    viewport, depth, owned = _owned_canvas_viewport(page, canvas)
-    root.update_idletasks()
-    if owned and viewport is not None:
-        bounds = viewport.bbox("all")
-        if bounds is not None:
+    viewports, depth, owned = _owned_canvas_viewports(root, page, canvas)
+    if owned:
+        for viewport in viewports:
+            root.update_idletasks()
+            bounds = viewport.bbox("all")
+            if bounds is None:
+                continue
             width = max(1, bounds[2] - bounds[0])
             height = max(1, bounds[3] - bounds[1])
             left, top = viewport.winfo_rootx(), viewport.winfo_rooty()
@@ -241,16 +248,18 @@ def _reveal_owned_canvas(root, page, canvas):
             x_end, y_end = x + canvas.winfo_width(), y + canvas.winfo_height()
             dx = x - left if x < left else max(0, x_end - right)
             dy = y - top if y < top else max(0, y_end - bottom)
-            viewport.xview_moveto(min(1.0, max(0.0, viewport.xview()[0] + dx / width)))
-            viewport.yview_moveto(min(1.0, max(0.0, viewport.yview()[0] + dy / height)))
+            if dx:
+                viewport.xview_moveto(min(1.0, max(0.0, viewport.xview()[0] + dx / width)))
+            if dy:
+                viewport.yview_moveto(min(1.0, max(0.0, viewport.yview()[0] + dy / height)))
     root.update_idletasks()
     root.update()
     canvas.update_idletasks()
-    return _canvas_evidence(root, canvas, viewport, depth, owned)
+    return _canvas_evidence(root, canvas, viewports, depth, owned)
 
 
 def _canvas_diagnostic(evidence, *, captured=False):
-    fields = ("depth", "owned", "viewport", "mapped", "viewable", "viewport_viewable",
+    fields = ("depth", "owned", "viewports", "mapped", "viewable", "viewport_viewable",
               "size", "in_viewport", "in_root", "in_screen", "same_root")
     counts = " ".join(f"{key}={int(evidence[key])}" for key in fields)
     print(f"LINUX_SHELL_CANVAS_DIAGNOSTIC {counts} captured={int(captured)}",
@@ -309,14 +318,27 @@ def _page_from_title(root, title: str):
         _require(len(matches) == 1, "NAVIGATION", "PAGE_TITLE_NOT_UNIQUE")
         return matches[0]
 
-    # The Teach header is inside its shell and page, under the shared page host.
-    # Resolve the actual page frame even when a heading is inside a scroll canvas.
-    anchor = unique_heading("Teach")
-    host = anchor.master.master.master.master
-    heading = anchor if title == "Teach" else unique_heading(title)
-    page = heading
-    while page is not root and page is not None and page.master is not host:
-        page = page.master
+    # Monitor is a direct page while Teach is inside a scroll viewport.
+    # Their first shared ancestor is the shell's page host.
+    def ancestors(widget):
+        chain = []
+        for _ in range(32):
+            if widget is None:
+                break
+            chain.append(widget)
+            if widget is root:
+                break
+            widget = widget.master
+        return chain
+
+    teach = unique_heading("Teach")
+    monitor = unique_heading("Game Monitor")
+    monitor_chain = ancestors(monitor)
+    host = next((item for item in ancestors(teach)
+                 if any(item is other for other in monitor_chain)), None)
+    _require(host is not None and host is not root, "NAVIGATION", "PAGE_HOST_NOT_FOUND")
+    heading = teach if title == "Teach" else monitor if title == "Game Monitor" else unique_heading(title)
+    page = next((item for item in ancestors(heading) if item.master is host), None)
     _require(page is not None and page is not root
              and page.winfo_class() == "TFrame" and page.winfo_manager() == "grid",
              "NAVIGATION", "PAGE_FRAME_NOT_FOUND")
@@ -334,7 +356,51 @@ def _callback_value(root, expected: str) -> bool:
     return False
 
 
+def _check_linux_update_choices(root, reveal):
+    """Use the desktop's manual update entry without allowing a worker."""
+    from shadowplayer_worker.app import desktop_shell, update_ui
+
+    for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+        with patch("tkinter.messagebox.askyesno", return_value=False) as prompt, \
+                patch.object(update_ui, "Thread", side_effect=AssertionError("Unexpected update worker")) as worker:
+            dialog = desktop_shell.open_update_settings(root, platform=sys.platform, language=code)
+            _require(dialog is not None, "UPDATE", "MANUAL_DIALOG_MISSING")
+            try:
+                root.update_idletasks()
+                root.update()
+                _require(not prompt.called and not worker.called,
+                         "UPDATE", "MANUAL_CHECK_STARTED_WITHOUT_ACTION")
+                radios = [item for item in _widgets(dialog) if item.winfo_class() == "TRadiobutton"]
+                _require(tuple(str(item.cget("value")) for item in radios) == ("deb", "tar"),
+                         "UPDATE", "LINUX_PACKAGE_CHOICES_MISMATCH")
+                _require(tuple(str(item.cget("text")) for item in radios) == tuple(
+                    update_ui.translate(key, code)
+                    for key in ("Debian package (DEB)", "Linux archive (tar.gz)")
+                ), "UPDATE", "LINUX_PACKAGE_LABELS_MISMATCH")
+                variable = str(radios[0].cget("variable"))
+                _require(str(dialog.getvar(variable)) == "deb", "UPDATE", "DEB_NOT_DEFAULT")
+                reveal(dialog, radios[1])
+                radios[1].invoke()
+                _require(str(dialog.getvar(variable)) == "tar", "UPDATE", "TAR_NOT_SELECTED")
+                checks = _buttons(dialog, update_ui.translate("Check selected package", code))
+                _require(len(checks) == 1, "UPDATE", "PACKAGE_CHECK_BUTTON_NOT_UNIQUE")
+                reveal(dialog, checks[0])
+                checks[0].invoke()
+                _require(prompt.call_count == 1 and prompt.call_args.kwargs.get("default") == "no"
+                         and not worker.called, "UPDATE", "PACKAGE_CHECK_REFUSAL_FAILED")
+                _require(dialog.winfo_exists() == 0, "UPDATE", "DECLINED_DIALOG_OPEN")
+            finally:
+                if dialog.winfo_exists():
+                    dialog.destroy()
+
+
 def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from verify_shell_common import (
+        SELECTED_STYLE, check_home_steps, check_shell_layout, check_update_refusal, declined_update_checks,
+        displayed_text, navigation as shell_navigation, open_navigation, reveal,
+    )
+
     _install_private_environment(sandbox_root, runner_temp)
     sys.path.insert(0, str(source_root / "src" / "python"))
     from shadowplayer_worker.app import privacy_notice_ui, scope_preview
@@ -532,6 +598,8 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                                           accepted, remember))
         return None
 
+    original_notice = privacy_notice_ui.run_startup_notice
+    original_notice_is_current = privacy_notice.notice_is_current
     original_notice_path = privacy_notice.notice_acceptance_path
     original_preferences_path = scope_preview.app_preferences_path
 
@@ -566,7 +634,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
     def selected_pages(navigation):
         return tuple(
             label for label, button in navigation.items()
-            if str(button.cget("style")) == "Accent.TButton"
+            if str(button.cget("style")) == SELECTED_STYLE
         )
 
     def drive(root) -> None:
@@ -621,16 +689,18 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                 "X11", "NATIVE_WINDOW_REGISTRATION_FAILED",
             )
 
-            navigation = {}
-            for label in EXPECTED_PAGE_LABELS:
-                matches = _buttons(root, label)
-                _require(len(matches) == 1, "NAVIGATION", "NAV_BUTTON_NOT_UNIQUE")
-                navigation[label] = matches[0]
+            navigation = shell_navigation(root, EXPECTED_PAGE_LABELS)
             _require(selected_pages(navigation) == ("Home",),
                      "NAVIGATION", "HOME_NOT_SELECTED")
             state["page_trace"].append("Home")
+            check_home_steps(root, EXPECTED_PAGE_LABELS)
+            check_shell_layout(root, EXPECTED_PAGE_LABELS, "Settings")
+            check_update_refusal(root)
+            _check_linux_update_choices(root, reveal)
 
             for label in EXPECTED_PAGE_LABELS[1:]:
+                open_navigation(root, navigation[label])
+                reveal(root, navigation[label])
                 navigation[label].invoke()
                 root.update_idletasks()
                 root.update()
@@ -696,7 +766,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                     canvas = teach_canvases[0]
                     evidence = _reveal_owned_canvas(root, teach_page, canvas)
                     visible = all(evidence[key] for key in (
-                        "owned", "viewport", "mapped", "viewable", "viewport_viewable",
+                        "owned", "viewports", "mapped", "viewable", "viewport_viewable",
                         "size", "in_viewport", "in_root", "in_screen", "same_root",
                     ))
                     if not visible:
@@ -755,6 +825,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                              "LEARNING_DATA", "NEW_PROJECT_BUTTON_NOT_UNIQUE")
                     _require(str(create_matches[0].cget("state")) == "normal",
                              "LEARNING_DATA", "NEW_PROJECT_BUTTON_NOT_ENABLED")
+                    reveal(root, create_matches[0])
                     create_matches[0].invoke()
                     root.update_idletasks()
                     combo_matches = [
@@ -772,6 +843,8 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                         "New in-memory visual project created. No view, input, or teaching permission was restored.",
                     ), "LEARNING_DATA", "IN_MEMORY_PROJECT_STATUS_MISSING")
 
+            open_navigation(root, navigation["Home"])
+            reveal(root, navigation["Home"])
             navigation["Home"].invoke()
             root.update_idletasks()
             _require(state["failure"] is None, "NAVIGATION", "RETURN_CALLBACK_ERROR")
@@ -859,6 +932,160 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
         root.after(UI_TIMEOUT_MS, lambda: timeout(root))
         return original_mainloop(root, n)
 
+    def check_relative_xdg_notice() -> None:
+        """Drive the real notice with local storage unavailable and cancel startup."""
+        import webbrowser
+
+        from shadowplayer_worker.app import desktop_shell, display_language
+        from shadowplayer_worker.privacy import linux_storage
+
+        stage = "NOTICE_XDG"
+        relative_config = "relative/shadowplayer"
+        windows = []
+        destroyed = []
+        callback_failures = []
+        original_tk_init = tk.Tk.__init__
+        backend_type = linux_windows.LinuxWindows
+        backend = backend_type()
+
+        def init_notice_root(window, *args, **kwargs):
+            _require(not windows, stage, "APP_CREATED_ROOT_AFTER_CANCEL")
+            original_tk_init(window, *args, **kwargs)
+            windows.append(window)
+            window.bind("<Destroy>", lambda event: destroyed.append(window)
+                        if event.widget is window else None, add="+")
+
+        def check_notice_controls(window, language_code):
+            # Keep the disclosure checks independent of the translation implementation.
+            if language_code == "en-US":
+                disclosure = "Storage is unavailable. Your choice and display language apply only to this session."
+                remember_label = "Remember this decision on this device"
+                consent_label = "I have read and agree to the linked terms and privacy notice"
+                continue_label, cancel_label = "Continue", "Cancel"
+                separator = " "
+            else:
+                disclosure = "儲存功能無法使用。你的選擇和顯示語言只適用於本次工作階段。"
+                remember_label = "在此裝置記住此決定"
+                consent_label = "我已閱讀並同意連結中的條款及私隱告知"
+                continue_label, cancel_label = "繼續", "取消"
+                separator = ""
+
+            def find_control(widget_class, label, failure):
+                matches = [
+                    widget for widget in _widgets(window)
+                    if widget.winfo_class() == widget_class
+                    and separator.join(displayed_text(widget).split()) == label
+                ]
+                _require(len(matches) == 1, stage, failure)
+                reveal(window, matches[0])
+                _require(matches[0].winfo_viewable() == 1, stage, failure)
+                return matches[0]
+
+            find_control("TLabel", disclosure, "STORAGE_DISCLOSURE_MISSING")
+            remember = find_control("TCheckbutton", remember_label, "REMEMBER_NOT_VISIBLE")
+            consent = find_control("TCheckbutton", consent_label, "SESSION_CONSENT_NOT_VISIBLE")
+            proceed = find_control("TButton", continue_label, "CONTINUE_NOT_VISIBLE")
+            cancel = find_control("TButton", cancel_label, "CANCEL_NOT_VISIBLE")
+            _require(remember.instate(("disabled", "!selected")), stage, "REMEMBER_NOT_DISABLED")
+            _require(consent.instate(("!disabled", "!selected")), stage, "SESSION_CONSENT_NOT_AVAILABLE")
+            _require(proceed.instate(("disabled",)), stage, "CONTINUE_WITHOUT_CONSENT")
+            _require(cancel.instate(("!disabled",)), stage, "CANCEL_NOT_AVAILABLE")
+            return cancel
+
+        def drive_notice(window, _depth=0):
+            # Replace only the loop driver. Use the actual Tk widgets and product callbacks.
+            window.update()
+            _require(os.environ.get("XDG_CONFIG_HOME") == relative_config, stage, "XDG_INPUT_CHANGED")
+            _require(window.winfo_viewable() == 1, stage, "NOTICE_NOT_VISIBLE")
+            combos = [
+                widget for widget in _widgets(window)
+                if widget.winfo_class() == "TCombobox"
+                and widget.winfo_name() == "display_language"
+            ]
+            _require(len(combos) == 1, stage, "LANGUAGE_CHOICE_NOT_UNIQUE")
+            combo = combos[0]
+            _require(display_language.current() == "en-US", stage, "INITIAL_LANGUAGE_CHANGED")
+            check_notice_controls(window, "en-US")
+            reveal(window, combo)
+            name = "繁體中文（香港）"
+            choices = tuple(combo.cget("values"))
+            _require(choices.count(name) == 1, stage, "HONG_KONG_LANGUAGE_MISSING")
+            combo.current(choices.index(name))
+            combo.event_generate("<<ComboboxSelected>>")
+            window.update_idletasks()
+            _require(not callback_failures, stage, "NOTICE_LANGUAGE_CALLBACK_FAILED")
+            _require(display_language.current() == "zh-HK", stage, "LANGUAGE_NOT_APPLIED")
+            cancel = check_notice_controls(window, "zh-HK")
+            cancel.invoke()
+
+        def report_notice_exception(_window, _exc_type, _exc_value, trace):
+            callback_failures.append(_last_traceback_line(trace))
+
+        def check_notice_state(path):
+            _require(path is None, stage, "NOTICE_FELL_BACK_TO_STORAGE")
+            return original_notice_is_current(path)
+
+        forbidden = (
+            (linux_storage, "require_local_path"),
+            (privacy_notice, "notice_acceptance_path"),
+            (privacy_notice, "complete_notice_decision"),
+            (scope_preview, "app_preferences_path"),
+            (scope_preview, "load_saved_display_language"),
+            (scope_preview, "save_app_preferences"),
+            (desktop_shell, "load_update_permission"),
+            (desktop_shell, "start_update_check"),
+            (webbrowser, "open"),
+        )
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(patch.dict(os.environ, {"XDG_CONFIG_HOME": relative_config}))
+                stack.enter_context(patch.multiple(
+                    display_language,
+                    _CURRENT_LANGUAGE=display_language.current(),
+                    _SELECTION_SERIAL=display_language.selection_serial(),
+                ))
+                stack.enter_context(patch.object(linux_windows, "LinuxWindows", return_value=backend))
+                # Keep the ordinary native registration checks and isolate their observer state.
+                stack.enter_context(patch.object(backend_type, "register_application_window", original_register))
+                stack.enter_context(patch.object(
+                    scope_preview._RegisteredTkModule, "register_tk_window", original_tk_register,
+                ))
+                stack.enter_context(patch.object(tk.Tk, "__init__", init_notice_root))
+                stack.enter_context(patch.object(tk.Tk, "mainloop", drive_notice))
+                stack.enter_context(patch.object(tk.Tk, "report_callback_exception", report_notice_exception))
+                notice = stack.enter_context(patch.object(
+                    privacy_notice_ui, "run_startup_notice", wraps=original_notice,
+                ))
+                stack.enter_context(patch.object(
+                    privacy_notice, "notice_is_current", side_effect=check_notice_state,
+                ))
+                blocked = [
+                    stack.enter_context(patch.object(module, name, side_effect=_CheckFailure(
+                        stage, "UNEXPECTED_STORAGE_OR_UPDATE_CALL", sys._getframe().f_lineno,
+                    )))
+                    for module, name in forbidden
+                ]
+                try:
+                    result = scope_preview.main([])
+                except (OSError, ValueError) as error:
+                    raise _CheckFailure(stage, "NOTICE_STARTUP_EXCEPTION",
+                                        _last_traceback_line(error.__traceback__)) from None
+                _require(not any(operation.called for operation in blocked),
+                         stage, "STORAGE_OR_UPDATE_CALL_WAS_CAUGHT")
+                _require(not callback_failures, stage, "NOTICE_CALLBACK_FAILED")
+                _require(type(result) is int and result == 0, stage, "CANCEL_DID_NOT_STOP_STARTUP")
+                _require(notice.call_count == 1 and len(windows) == 1 and destroyed == windows,
+                         stage, "CANCEL_DID_NOT_DESTROY_NOTICE")
+                _require(notice.call_args.kwargs.get("storage_available") is False,
+                         stage, "NOTICE_NOT_TOLD_STORAGE_IS_UNAVAILABLE")
+        finally:
+            try:
+                for window in windows:
+                    if window not in destroyed:
+                        window.destroy()
+            finally:
+                backend.close()
+
     original_mainloop = tk.Tk.mainloop
     patchers = (
         patch.object(input_devices, "InputDeviceSession", _InertInputDeviceSession),
@@ -892,11 +1119,13 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
 
     try:
         with ExitStack() as stack:
+            stack.enter_context(declined_update_checks())
             for patcher in patchers:
                 stack.enter_context(patcher)
             signal.signal(signal.SIGALRM, wall_timeout)
             signal.setitimer(signal.ITIMER_REAL, WALL_TIMEOUT_SECONDS)
             try:
+                check_relative_xdg_notice()
                 result = scope_preview.main([])
             finally:
                 signal.setitimer(signal.ITIMER_REAL, 0)

@@ -1,0 +1,261 @@
+"""Local presentation and explicit capture confirmation for Game Monitor.
+
+This module does not capture, authorize, send input, or contact a provider.
+OpenAI-Codex_SourceCode01
+"""
+
+_COPY = {
+    "badge_live": ("●  Preview live", "●  Preview live", "●  即時預覽", "●  即時預覽", "●  实时预览"),
+    "badge_paused": ("●  Preview paused", "●  Preview paused", "●  預覽已暫停", "●  預覽已暫停", "●  预览已暂停"),
+    "badge_stopped": ("●  Preview stopped", "●  Preview stopped", "●  預覽已停止", "●  預覽已停止", "●  预览已停止"),
+    "badge_region": ("●  Region retained", "●  Region retained", "●  已保留區域", "●  已保留區域", "●  已保留区域"),
+    "badge_unknown": ("●  Scope unverified", "●  Scope unverified", "●  範圍未核實", "●  範圍未驗證", "●  范围未验证"),
+    "heading": ("Capture and authorization", "Capture and authorisation", "擷取與授權", "擷取與授權", "捕获与授权"),
+    "none": (
+        "No capture is authorized. The window list is read-only. Refresh or choose a window, then review its permission.",
+        "No capture is authorised. The window list is read-only. Refresh or choose a window, then review its permission.",
+        "尚未授權擷取。視窗清單僅供查看。請重新整理或選擇視窗，再覆核其授權。",
+        "尚未授權擷取。視窗清單僅供查看。請重新整理或選擇視窗，再檢查其授權。",
+        "尚未授权捕获。窗口列表仅供查看。请刷新或选择窗口，再检查其授权。",
+    ),
+    "revoked": (
+        "Access revoked · No capture is authorized. Refresh or choose a window to authorize a new source.",
+        "Access revoked · No capture is authorised. Refresh or choose a window to authorise a new source.",
+        "已撤回存取 · 尚未授權擷取。請重新整理或選擇視窗以授權新來源。",
+        "已撤銷存取 · 尚未授權擷取。請重新整理或選擇視窗以授權新來源。",
+        "已撤销访问 · 尚未授权捕获。请刷新或选择窗口以授权新来源。",
+    ),
+    "live": (
+        "Window authorized · Live preview. Pause to retain the current frame, or Stop and revoke to clear access.",
+        "Window authorised · Live preview. Pause to retain the current frame, or Stop and revoke to clear access.",
+        "已授權視窗 · 即時預覽。暫停可保留目前畫格，或停止並撤回以清除存取。",
+        "已授權視窗 · 即時預覽。暫停可保留目前影格，或停止並撤銷以清除存取。",
+        "已授权窗口 · 实时预览。暂停可保留当前帧，或停止并撤销以清除访问。",
+    ),
+    "paused": (
+        "Window authorized · Preview paused. Start preview for continuous frames, or Stop and revoke to clear access.",
+        "Window authorised · Preview paused. Start preview for continuous frames, or Stop and revoke to clear access.",
+        "已授權視窗 · 預覽已暫停。開始預覽可持續取得畫格，或停止並撤回以清除存取。",
+        "已授權視窗 · 預覽已暫停。開始預覽可持續取得影格，或停止並撤銷以清除存取。",
+        "已授权窗口 · 预览已暂停。开始预览可持续获取帧，或停止并撤销以清除访问。",
+    ),
+    "region": (
+        "One screen region retained · No continuous preview. Stop and revoke before selecting a new source.",
+        "One screen region retained · No continuous preview. Stop and revoke before selecting a new source.",
+        "已保留單一螢幕區域 · 不會持續預覽。選擇新來源前請停止並撤回。",
+        "已保留單一螢幕區域 · 不會持續預覽。選擇新來源前請停止並撤銷。",
+        "已保留单个屏幕区域 · 不会持续预览。选择新来源前请停止并撤销。",
+    ),
+    "unknown": (
+        "The current scope cannot be verified. Stop and revoke, then select and authorize the source again.",
+        "The current scope cannot be verified. Stop and revoke, then select and authorise the source again.",
+        "無法核實目前範圍。請停止並撤回，再重新選擇及授權來源。",
+        "無法驗證目前範圍。請停止並撤銷，再重新選擇及授權來源。",
+        "无法验证当前范围。请停止并撤销，再重新选择并授权来源。",
+    ),
+    "ai": (
+        "AI review is separate. Review the selected data and confirm each request in Game Monitor or AI assist.",
+        "AI review is separate. Review the selected data and confirm each request in Game Monitor or AI assist.",
+        "AI 覆核另行處理。請在遊戲監察或 AI 輔助檢查所選資料，並逐次確認要求。",
+        "AI 覆核另行處理。請在遊戲監控或 AI 輔助檢查所選資料，並逐次確認要求。",
+        "AI 审核单独处理。请在游戏监控或 AI 辅助检查所选数据，并逐次确认请求。",
+    ),
+    "choose": ("Choose a window", "Choose a window", "選擇視窗", "選擇視窗", "选择窗口"),
+    "refresh": ("Refresh window list", "Refresh window list", "重新整理視窗清單", "重新整理視窗清單", "刷新窗口列表"),
+    "review": ("Review window permission…", "Review window permission…", "覆核視窗授權…", "檢查視窗授權…", "检查窗口授权…"),
+    "tools_open": ("Show advanced crop and masks", "Show advanced crop and masks", "顯示進階裁剪及遮罩", "顯示進階裁切與遮罩", "显示高级裁剪和遮罩"),
+    "tools_close": ("Hide advanced crop and masks", "Hide advanced crop and masks", "收起進階裁剪及遮罩", "收合進階裁切與遮罩", "收起高级裁剪和遮罩"),
+    "tools_note": (
+        "Digit reading, bar measurement and local comparison have separate panels. Open their details when needed.",
+        "Digit reading, bar measurement and local comparison have separate panels. Open their details when needed.",
+        "數字讀取、進度條測量及本機比較各有獨立面板。需要時可展開詳細資料。",
+        "數字讀取、進度條測量與本機比較各有獨立面板。需要時可展開詳細資料。",
+        "数字读取、进度条测量和本地比较各有独立面板。需要时可展开详细信息。",
+    ),
+    "window_title": ("Confirm window capture", "Confirm window capture", "確認視窗擷取", "確認視窗擷取", "确认窗口捕获"),
+    "window_prompt": (
+        "Allow capture of the client area of this window?\n{0}\nPID {1}\n\nOne frame is captured after confirmation. Start preview separately for continuous capture, up to four frames per second. AI requests require separate confirmation.",
+        "Allow capture of the client area of this window?\n{0}\nPID {1}\n\nOne frame is captured after confirmation. Start preview separately for continuous capture, up to four frames per second. AI requests require separate confirmation.",
+        "允許擷取此視窗的客戶區域？\n{0}\nPID {1}\n\n確認後擷取一格。持續擷取須另按開始預覽，每秒最多四格。AI 要求須另行確認。",
+        "允許擷取此視窗的用戶區域？\n{0}\nPID {1}\n\n確認後擷取一格。持續擷取須另按開始預覽，每秒最多四格。AI 要求須另行確認。",
+        "允许捕获此窗口的客户区？\n{0}\nPID {1}\n\n确认后捕获一帧。持续捕获须另按开始预览，每秒最多四帧。AI 请求须另行确认。",
+    ),
+    "region_title": ("Confirm screen region selection", "Confirm screen region selection", "確認選擇螢幕區域", "確認選擇螢幕區域", "确认选择屏幕区域"),
+    "region_prompt": (
+        "Select one rectangle on the primary display? Overlapping windows may be included. Only the selected region is retained. AI requests require separate confirmation.",
+        "Select one rectangle on the primary display? Overlapping windows may be included. Only the selected region is retained. AI requests require separate confirmation.",
+        "要在主螢幕選擇一個矩形？範圍可能包含重疊視窗。只保留所選區域。AI 要求須另行確認。",
+        "要在主要螢幕選擇一個矩形？範圍可能包含重疊視窗。只保留所選區域。AI 要求須另行確認。",
+        "要在主屏幕选择一个矩形吗？范围可能包含重叠窗口。仅保留所选区域。AI 请求须另行确认。",
+    ),
+    "unavailable_title": ("Screen region unavailable", "Screen region unavailable", "螢幕區域無法使用", "螢幕區域無法使用", "屏幕区域不可用"),
+    "unavailable": (
+        "A primary X11 display region could not be verified. Use a verified X11 primary output or choose an authorized XWayland window. Native Wayland region capture is unavailable.",
+        "A primary X11 display region could not be verified. Use a verified X11 primary output or choose an authorised XWayland window. Native Wayland region capture is unavailable.",
+        "無法核實主要 X11 螢幕區域。請使用可核實的 X11 主要輸出，或選擇已授權的 XWayland 視窗。原生 Wayland 區域擷取無法使用。",
+        "無法驗證主要 X11 螢幕區域。請使用可驗證的 X11 主要輸出，或選擇已授權的 XWayland 視窗。原生 Wayland 區域擷取無法使用。",
+        "无法验证主要 X11 屏幕区域。请使用可验证的 X11 主输出，或选择已授权的 XWayland 窗口。原生 Wayland 区域捕获不可用。",
+    ),
+}
+_CODES = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
+
+
+def text(key, code, *values):
+    """Return fixed UI copy. Values are used only in the named prompt."""
+    index = _CODES.index(code) if code in _CODES else 0
+    return _COPY[key][index].format(*values)
+
+
+def guide_state(*, mode, running, retained):
+    """Describe the observed UI state without granting any capability."""
+    if mode is None and running is False and retained is False:
+        return "none"
+    if mode == "selected_window" and retained is True:
+        return "live" if running is True else "paused" if running is False else "unknown"
+    if mode == "one_shot_region" and retained is True and running is False:
+        return "region"
+    return "unknown"
+
+
+def badge_key(*, mode, running, retained):
+    """Use the same verified state as the guide for the compact status label."""
+    return {
+        "live": "badge_live", "paused": "badge_paused", "region": "badge_region",
+        "none": "badge_stopped", "unknown": "badge_unknown",
+    }[guide_state(mode=mode, running=running, retained=retained)]
+
+
+def confirm_window(messagebox, parent, title, pid, code):
+    """Ask about one identified client area before the existing capture path."""
+    if type(title) is not str or type(pid) is not int or pid <= 0:
+        return False
+    clean = " ".join("".join(c if c.isprintable() else " " for c in title).split())[:80]
+    if not clean:
+        return False
+    return messagebox.askokcancel(
+        text("window_title", code), text("window_prompt", code, clean, pid),
+        parent=parent, default="cancel", icon="warning",
+    ) is True
+
+
+def confirm_region(messagebox, parent, code):
+    """Require a separate confirmation before opening the existing region picker."""
+    return messagebox.askokcancel(
+        text("region_title", code), text("region_prompt", code),
+        parent=parent, default="cancel", icon="warning",
+    ) is True
+
+
+class MonitorGuide:
+    def __init__(self, ttk, parent, code, *, choose_window, refresh_windows, review_window):
+        self.frame = ttk.LabelFrame(parent, padding=8)
+        self.frame.pack(fill="x", pady=(4, 8))
+        self.status = ttk.Label(self.frame, justify="left", wraplength=580)
+        self.status.pack(fill="x", anchor="w")
+        self.ai_note = ttk.Label(self.frame, justify="left", wraplength=580, style="Muted.TLabel")
+        self.ai_note.pack(fill="x", anchor="w", pady=(3, 5))
+        self.choose = ttk.Button(self.frame, command=choose_window, takefocus=True)
+        self.refresh = ttk.Button(self.frame, command=refresh_windows, takefocus=True)
+        self.review = ttk.Button(self.frame, command=review_window, takefocus=True)
+        self.focus_widgets = (self.choose, self.refresh, self.review)
+        self._width = None
+        self._had_scope = False
+        self._revoked = False
+        self._shown_widget = None
+        self.frame.bind("<Configure>", self._resize, add="+")
+        self.update(code, mode=None, running=False, retained=False,
+                    has_windows=False, selected=False)
+
+    def _resize(self, event):
+        width = max(1, event.width - 24)
+        if width != self._width:
+            self._width = width
+            self.status.configure(wraplength=width)
+            self.ai_note.configure(wraplength=width)
+
+    def update(self, code, *, mode, running, retained, has_windows, selected):
+        state = guide_state(mode=mode, running=running, retained=retained)
+        if state in ("live", "paused", "region"):
+            self._had_scope, self._revoked = True, False
+        elif state == "none" and self._had_scope:
+            self._had_scope, self._revoked = False, True
+        shown = "revoked" if state == "none" and self._revoked else state
+        self.frame.configure(text=text("heading", code))
+        self.status.configure(text=text(shown, code))
+        self.ai_note.configure(text=text("ai", code))
+        for widget, key in zip(self.focus_widgets, ("choose", "refresh", "review")):
+            widget.configure(text=text(key, code))
+        widget = None
+        if state == "none":
+            widget = self.refresh if has_windows is not True else self.review if selected is True else self.choose
+        if widget is not self._shown_widget:
+            if self._shown_widget is not None:
+                self._shown_widget.pack_forget()
+            self._shown_widget = widget
+            if widget is not None:
+                widget.pack(fill="x", pady=(1, 0))
+
+
+class CollapsibleSection:
+    def __init__(self, ttk, parent, code):
+        self.frame = ttk.Frame(parent, style="Panel.TFrame")
+        self.frame.pack(fill="x", pady=(0, 6))
+        self.open = False
+        self.toggle = ttk.Button(self.frame, command=self._toggle, takefocus=True)
+        self.toggle.pack(fill="x")
+        self.body = ttk.Frame(self.frame, style="Panel.TFrame", padding=5)
+        self.note = ttk.Label(self.body, justify="left", wraplength=520, style="Muted.TLabel")
+        self.note.pack(fill="x", pady=(0, 4))
+        self.code = code
+        self._width = None
+        self.frame.bind("<Configure>", self._resize, add="+")
+        self.refresh(code)
+
+    def _resize(self, event):
+        width = max(1, event.width - 24)
+        if width != self._width:
+            self._width = width
+            self.note.configure(wraplength=width)
+
+    def _toggle(self):
+        self.open = not self.open
+        if self.open:
+            self.body.pack(fill="x")
+        else:
+            self.body.pack_forget()
+        self.refresh(self.code)
+
+    def refresh(self, code):
+        self.code = code
+        self.toggle.configure(text=text("tools_close" if self.open else "tools_open", code))
+        self.note.configure(text=text("tools_note", code))
+
+
+# Signature: OpenAI-Codex_SourceCode05
+
+
+def bind_reveal(widget, canvas):
+    """Scroll the existing monitor viewport to a focused control."""
+    def reveal(_event):
+        try:
+            bounds = canvas.bbox("all")
+            if not bounds or not widget.winfo_ismapped() or not canvas.winfo_ismapped():
+                return
+            x = canvas.canvasx(widget.winfo_rootx() - canvas.winfo_rootx())
+            y = canvas.canvasy(widget.winfo_rooty() - canvas.winfo_rooty())
+            left, top, right, bottom = bounds
+            vx, vy = canvas.canvasx(0), canvas.canvasy(0)
+            width, height = canvas.winfo_width(), canvas.winfo_height()
+            if width <= 1 or height <= 1:
+                return
+            if x < vx or x + widget.winfo_width() > vx + width:
+                canvas.xview_moveto(max(0, x - left) / max(1, right - left))
+            if y < vy or y + widget.winfo_height() > vy + height:
+                canvas.yview_moveto(max(0, y - top) / max(1, bottom - top))
+        except Exception:
+            return
+
+    widget.bind("<FocusIn>", reveal, add="+")
+
+
+# Signature: OpenAI-Codex_SourceCode01

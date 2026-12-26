@@ -1994,6 +1994,49 @@ class ScopeSceneKindParsingTests(unittest.TestCase):
             )
 
 
+class OllamaEndpointValidationTests(unittest.TestCase):
+    def test_local_ollama_uses_metadata_endpoint_rules(self):
+        endpoint = PROVIDER_DEFAULTS["ollama_local"][1]
+        ProviderConfig("local", endpoint, "model:latest", provider="ollama_local").validate()
+        for invalid in (
+            endpoint + "/", endpoint.replace("/api/", "//api/"),
+            endpoint.replace("/api/", "/../api/"), endpoint.replace("/api/", "/%2e/api/"),
+        ):
+            with self.subTest(endpoint=invalid):
+                transport = Mock()
+                with self.assertRaises(ProviderError):
+                    _MultimodalClient(
+                        ProviderConfig("local", invalid, "model:latest", provider="ollama_local"),
+                        transport,
+                    )
+                transport.assert_not_called()
+
+    def test_other_provider_defaults_remain_unchanged(self):
+        expected = {
+            "deepseek": ("cloud", "https://api.deepseek.com/chat/completions"),
+            "anthropic": ("cloud", "https://api.anthropic.com/v1/messages"),
+            "openai": ("cloud", "https://api.openai.com/v1/chat/completions"),
+            "openrouter": ("cloud", "https://openrouter.ai/api/v1/chat/completions"),
+            "moonshot": ("cloud", "https://api.moonshot.ai/v1/chat/completions"),
+            "ollama_cloud": ("cloud", "https://ollama.com/api/chat"),
+            "ollama_local": ("local", "http://127.0.0.1:11434/api/chat"),
+            "custom": ("local", "http://127.0.0.1:11434/v1/chat/completions"),
+        }
+        for provider, defaults in expected.items():
+            with self.subTest(provider=provider):
+                self.assertEqual(provider_defaults(provider), defaults)
+        ProviderConfig(
+            "cloud", "https://ollama.com/api/chat/", "model:latest",
+            "offline-test-key", "ollama_cloud",
+        ).validate()
+        ProviderConfig(
+            "local", "http://127.0.0.1:11434/v1/chat/completions/", "model:latest",
+            provider="custom",
+        ).validate()
+
+
+# OpenAI-Codex_AppReady49_SC01
+
 if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect

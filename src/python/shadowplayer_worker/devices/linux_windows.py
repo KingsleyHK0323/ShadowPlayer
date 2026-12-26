@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import os
 import sys
 import threading
 
-from .linux_x11 import LinuxX11Client, LinuxX11Unavailable, REGISTRATION_FAILURES
+from .linux_x11 import (
+    LinuxX11Client, LinuxX11Unavailable, REGISTRATION_FAILURES, is_wayland_session,
+)
 
 
 class LinuxWindows:
@@ -238,8 +239,9 @@ class LinuxWindows:
 
         return same_window_geometry(expected, current)
 
+    # OpenAI-Codex_SourceCode05
     def region_available(self) -> bool:
-        if sys.platform != "linux" or os.environ.get("WAYLAND_DISPLAY"):
+        if sys.platform != "linux" or is_wayland_session():
             return False
         try:
             with self._lock:
@@ -262,7 +264,7 @@ class LinuxWindows:
             return image
 
     def scope_uncovered(self, target, source_rect, masks=()) -> bool:
-        if os.environ.get("WAYLAND_DISPLAY"):
+        if is_wayland_session():
             return False
         try:
             with self._lock:

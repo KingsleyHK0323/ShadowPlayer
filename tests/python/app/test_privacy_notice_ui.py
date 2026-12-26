@@ -96,10 +96,428 @@ class StartupNoticeWindowRegistrationTests(unittest.TestCase):
         self.assertEqual(result, (False, False))
 
 
+class _NoticeVariable:
+    def __init__(self, *, master, value):
+        self.value = value
+        self.callbacks = []
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+        for callback in self.callbacks:
+            callback()
+
+    def trace_add(self, _mode, callback):
+        self.callbacks.append(callback)
+
+
+class _NoticeWidget:
+    def __init__(self, kind, parent=None, **options):
+        self.kind = kind
+        self.parent = parent
+        self.children = []
+        self.options = options
+        self.bindings = {}
+        self.visible = True
+        self.root_y = 0
+        self.height = 20
+        self.contents = ""
+        self.window = None
+        self.last_fraction = None
+        self.title_value = ""
+        self.on_loop = None
+        if parent is not None:
+            parent.children.append(self)
+
+    def configure(self, **options):
+        self.options.update(options)
+
+    def grid(self, **_options):
+        self.visible = True
+
+    def grid_remove(self):
+        self.visible = False
+
+    def pack(self, **_options):
+        pass
+
+    def columnconfigure(self, *_args, **_options):
+        pass
+
+    def rowconfigure(self, *_args, **_options):
+        pass
+
+    def bind(self, sequence, callback, **_options):
+        self.bindings[sequence] = callback
+
+    def protocol(self, _name, callback):
+        self.close_callback = callback
+
+    def after(self, _delay, callback):
+        self.after_callback = callback
+
+    def title(self, *values):
+        if values:
+            self.title_value = values[0]
+        return self.title_value
+
+    def geometry(self, _value):
+        pass
+
+    def minsize(self, *_values):
+        pass
+
+    def resizable(self, *_values):
+        pass
+
+    def winfo_screenwidth(self):
+        return 800
+
+    def winfo_screenheight(self):
+        return 600
+
+    def winfo_children(self):
+        return self.children
+
+    def winfo_exists(self):
+        return True
+
+    def winfo_rooty(self):
+        return self.root_y
+
+    def winfo_height(self):
+        return self.height
+
+    def create_window(self, *_args, **options):
+        self.window = options["window"]
+        return 1
+
+    def itemconfigure(self, *_args, **_options):
+        pass
+
+    def bbox(self, _item):
+        return (0, 0, 320, 600)
+
+    def yview(self, *_args):
+        pass
+
+    def set(self, *_args):
+        pass
+
+    def canvasy(self, _value):
+        return 0
+
+    def yview_moveto(self, fraction):
+        self.last_fraction = fraction
+
+    def current(self, index):
+        self.choice = self.options["values"][index]
+
+    def get(self):
+        return getattr(self, "choice", "")
+
+    def insert(self, _where, value):
+        self.contents = value
+
+    def delete(self, *_args):
+        self.contents = ""
+
+    def focus_set(self):
+        pass
+
+    def destroy(self):
+        self.destroyed = True
+
+    def mainloop(self):
+        self.on_loop()
+
+
+class NoticeGuidanceInteractionTests(unittest.TestCase):
+    def _run_notice(self, interaction, **notice_options):
+        root = _NoticeWidget("Tk")
+        widgets = [root]
+
+        def factory(kind):
+            def create(parent, **options):
+                widget = _NoticeWidget(kind, parent, **options)
+                widgets.append(widget)
+                return widget
+            return create
+
+        tk = SimpleNamespace(
+            Tk=lambda: root, Canvas=factory("Canvas"), Text=factory("Text"),
+            BooleanVar=_NoticeVariable,
+        )
+        ttk = SimpleNamespace(**{
+            kind: factory(kind) for kind in (
+                "Frame", "Label", "LabelFrame", "Scrollbar", "Button",
+                "Checkbutton", "Combobox",
+            )
+        })
+        tkinter_module = ModuleType("tkinter")
+        tkinter_module.__path__ = []
+        font_module = ModuleType("tkinter.font")
+        font_module.Font = Mock()
+        tkinter_module.font = font_module
+        root.font = font_module.Font.return_value
+        root.font_factory = font_module.Font
+        root.language_controller = Mock()
+        root.on_loop = lambda: interaction(root, widgets)
+        with patch.dict(sys.modules, {
+            "tkinter": tkinter_module, "tkinter.font": font_module,
+        }), patch.object(notice_ui.language, "_CURRENT_LANGUAGE", "en-US"), \
+                patch.object(notice_ui.language, "_SELECTION_SERIAL", 0), \
+                patch.object(notice_ui.language, "select", wraps=notice_ui.language.select) as select, \
+                patch.object(notice_ui, "_install_language_ui", return_value=root.language_controller), \
+                patch.object(notice_ui, "_apply_notice_theme", return_value="Test Font") as theme:
+            result = notice_ui.run_startup_notice(tk, ttk, Mock(), **notice_options)
+        return result, select, theme
+
+    def _widget(self, widgets, kind, text):
+        return next(w for w in widgets if w.kind == kind and w.options.get("text") == text)
+
+    def test_summary_expansion_language_and_full_disclosure(self):
+        def interact(_root, widgets):
+            show = self._widget(widgets, "Button", "Show full notice")
+            details = show.parent.children[-2]
+            self.assertFalse(details.visible)
+            show.options["command"]()
+            self.assertTrue(details.visible)
+            self.assertEqual(show.options["text"], "Hide full notice")
+            reader = next(w for w in widgets if w.kind == "Text")
+            self.assertIn("LOCAL CAPTURE AND LEARNING", reader.contents)
+            self.assertIn("OPTIONAL AI AND DATA SHARING", reader.contents)
+            self._widget(widgets, "Button", "A+").options["command"]()
+            _root.font.configure.assert_called_with(size=13)
+            selector = next(w for w in widgets if w.kind == "Combobox")
+            selector.current(2)
+            selector.bindings["<<ComboboxSelected>>"]()
+            self.assertEqual(show.options["text"], notice_ui._notice_guidance("zh-HK")[3])
+            self.assertEqual(
+                reader.contents,
+                notice_ui._localized_disclosure_text(notice_ui.datetime.now().year, "zh-HK"),
+            )
+            show.options["command"]()
+            self.assertFalse(details.visible)
+            self.assertEqual(show.options["text"], notice_ui._notice_guidance("zh-HK")[2])
+            _root.bindings["<Escape>"]()
+
+        result, select, theme = self._run_notice(interact)
+        self.assertEqual(result, (False, False))
+        select.assert_called_once_with("zh-HK")
+        self.assertEqual(theme.call_args.args[1], "zh-HK")
+
+    def test_language_changes_refresh_actions_without_changing_decisions(self):
+        def interact(root, widgets):
+            checks = [widget for widget in widgets if widget.kind == "Checkbutton"]
+            agree, remember = checks
+            proceed = self._widget(widgets, "Button", "Continue")
+            cancel = self._widget(widgets, "Button", "Cancel")
+            selector = next(widget for widget in widgets if widget.kind == "Combobox")
+            self.assertIs(root.after_callback.__self__, cancel)
+            agree.options["variable"].set(True)
+            remember.options["variable"].set(True)
+            keys = (
+                "I have read and agree to the linked terms and privacy notice",
+                "Remember this decision on this device", "Continue", "Cancel",
+            )
+            for index, code in enumerate(notice_ui._DISPLAY_LANGUAGE_CODES):
+                selector.current(index)
+                selector.bindings["<<ComboboxSelected>>"]()
+                self.assertEqual(notice_ui.language.current(), code)
+                for widget, key in zip((agree, remember, proceed, cancel), keys):
+                    self.assertEqual(widget.options["text"], notice_ui.language.text(key, code))
+                self.assertTrue(agree.options["variable"].get())
+                self.assertTrue(remember.options["variable"].get())
+                self.assertEqual(proceed.options["state"], "normal")
+                root.font.configure.assert_called_with(family="Test Font")
+            self.assertEqual(root.language_controller.refresh.call_count, 5)
+            self.assertEqual(root.font_factory.call_args.kwargs["family"], "Test Font")
+            root.bindings["<Escape>"]()
+
+        result, select, _theme = self._run_notice(interact)
+        self.assertEqual(result, (False, False))
+        self.assertEqual(select.call_count, 5)
+
+    def test_consent_and_remember_are_independent_and_focus_is_revealed(self):
+        def interact(_root, widgets):
+            agree = self._widget(
+                widgets, "Checkbutton", "I have read and agree to the linked terms and privacy notice",
+            )
+            remember = self._widget(widgets, "Checkbutton", "Remember this decision on this device")
+            proceed = self._widget(widgets, "Button", "Continue")
+            self.assertFalse(agree.options["variable"].get())
+            self.assertFalse(remember.options["variable"].get())
+            self.assertEqual(proceed.options["state"], "disabled")
+            proceed.options["command"]()
+            self.assertFalse(getattr(_root, "destroyed", False))
+            canvas = next(w for w in widgets if w.kind == "Canvas")
+            canvas.height = 100
+            canvas.window.height = 600
+            agree.root_y = 500
+            agree.bindings["<FocusIn>"](SimpleNamespace(widget=agree))
+            self.assertGreater(canvas.last_fraction, 0)
+            agree.options["variable"].set(True)
+            self.assertEqual(proceed.options["state"], "normal")
+            self.assertFalse(remember.options["variable"].get())
+            proceed.options["command"]()
+
+        result, _select, _theme = self._run_notice(interact)
+        self.assertEqual(result, (True, False))
+
+    def test_remember_requires_separate_opt_in(self):
+        def interact(_root, widgets):
+            agree = self._widget(
+                widgets, "Checkbutton", "I have read and agree to the linked terms and privacy notice",
+            )
+            remember = self._widget(widgets, "Checkbutton", "Remember this decision on this device")
+            proceed = self._widget(widgets, "Button", "Continue")
+            remember.options["variable"].set(True)
+            proceed.options["command"]()
+            self.assertFalse(getattr(_root, "destroyed", False))
+            agree.options["variable"].set(True)
+            proceed.options["command"]()
+
+        result, _select, _theme = self._run_notice(interact)
+        self.assertEqual(result, (True, True))
+
+    def test_unavailable_storage_disables_remember_and_localizes_the_session_note(self):
+        expected = {
+            "en-US": "Storage is unavailable. Your choice and display language apply only to this session.",
+            "en-GB": "Storage is unavailable. Your choice and display language apply only to this session.",
+            "zh-HK": "儲存功能無法使用。你的選擇和顯示語言只適用於本次工作階段。",
+            "zh-TW": "儲存功能無法使用。你的選擇和顯示語言只適用於本次工作階段。",
+            "zh-CN": "存储功能无法使用。你的选择和显示语言仅适用于本次会话。",
+        }
+        self.assertEqual(set(expected), set(notice_ui._DISPLAY_LANGUAGE_CODES))
+
+        def interact(root, widgets):
+            agree, remember = [widget for widget in widgets if widget.kind == "Checkbutton"]
+            proceed = self._widget(widgets, "Button", "Continue")
+            note = self._widget(widgets, "Label", expected["en-US"])
+            selector = next(widget for widget in widgets if widget.kind == "Combobox")
+            self.assertFalse(remember.options["variable"].get())
+            self.assertEqual(remember.options["state"], "disabled")
+            remember.options["variable"].set(True)
+            proceed.options["command"]()
+            self.assertFalse(getattr(root, "destroyed", False))
+
+            for index, code in enumerate(notice_ui._DISPLAY_LANGUAGE_CODES):
+                with self.subTest(code=code):
+                    selector.current(index)
+                    selector.bindings["<<ComboboxSelected>>"]()
+                    self.assertEqual(note.options["text"], expected[code])
+                    self.assertEqual(notice_ui.language.current(), code)
+                    self.assertTrue(remember.visible)
+                    self.assertEqual(remember.options["state"], "disabled")
+                    self.assertFalse(remember.options["takefocus"])
+                    self.assertFalse(agree.options["variable"].get())
+                    self.assertEqual(proceed.options["state"], "disabled")
+
+            agree.options["variable"].set(True)
+            self.assertEqual(proceed.options["state"], "normal")
+            proceed.options["command"]()
+
+        for availability in (False, None, 1):
+            with self.subTest(storage_available=availability):
+                result, _select, _theme = self._run_notice(
+                    interact, storage_available=availability,
+                )
+                self.assertEqual(result, (True, False))
+
+    def test_cancel_and_escape_reject_even_when_remember_is_selected(self):
+        for use_escape in (False, True):
+            with self.subTest(use_escape=use_escape):
+                def interact(root, widgets):
+                    agree = self._widget(
+                        widgets, "Checkbutton",
+                        "I have read and agree to the linked terms and privacy notice",
+                    )
+                    remember = self._widget(
+                        widgets, "Checkbutton", "Remember this decision on this device",
+                    )
+                    agree.options["variable"].set(True)
+                    remember.options["variable"].set(True)
+                    if use_escape:
+                        root.bindings["<Escape>"]()
+                    else:
+                        self._widget(widgets, "Button", "Cancel").options["command"]()
+
+                result, _select, _theme = self._run_notice(interact)
+                self.assertEqual(result, (False, False))
+
+    def test_guidance_covers_each_supported_language(self):
+        for code in notice_ui._DISPLAY_LANGUAGE_CODES:
+            with self.subTest(code=code):
+                heading, summary, show, hide = notice_ui._notice_guidance(code)
+                self.assertTrue(all((heading, summary, show, hide)))
+                self.assertNotEqual(show, hide)
+                self.assertGreaterEqual(len(summary.splitlines()), 4)
+
+
+    def test_about_header_localizes_and_wraps_to_available_width(self):
+        for code in notice_ui._DISPLAY_LANGUAGE_CODES:
+            with self.subTest(code=code):
+                dialog = _NoticeWidget("Toplevel")
+                widgets = []
+
+                def factory(kind):
+                    def create(parent, **options):
+                        widget = _NoticeWidget(kind, parent, **options)
+                        widgets.append(widget)
+                        return widget
+                    return create
+
+                tk = SimpleNamespace(Toplevel=lambda _parent: dialog, Text=factory("Text"))
+                ttk = SimpleNamespace(**{
+                    kind: factory(kind)
+                    for kind in ("Frame", "Label", "LabelFrame", "Scrollbar", "Button")
+                })
+                font_module = ModuleType("tkinter.font")
+                font_module.Font = Mock()
+                tkinter_module = ModuleType("tkinter")
+                tkinter_module.__path__ = []
+                tkinter_module.font = font_module
+                with patch.dict(sys.modules, {
+                    "tkinter": tkinter_module, "tkinter.font": font_module,
+                }), patch.object(_NoticeWidget, "transient", create=True), \
+                        patch.object(notice_ui.language, "current", return_value=code), \
+                        patch.object(notice_ui, "_apply_notice_theme", return_value="Test Font"), \
+                        patch.object(notice_ui, "_install_language_ui", return_value=None), \
+                        patch.object(notice_ui, "_localized_disclosure_text", return_value="Disclosure"), \
+                        patch.object(notice_ui, "build_identity_label", return_value="Build source not verified"):
+                    result = notice_ui.open_about_dialog(Mock(), tk, ttk, Mock(), Mock())
+
+                self.assertIs(result, dialog)
+                title = next(w for w in widgets if w.options.get("style") == "Title.TLabel")
+                version = next(w for w in widgets if w.options.get("style") == "Muted.TLabel")
+                self.assertEqual(title.options["text"], notice_ui.language.text("About, license and privacy", code))
+                self.assertEqual(version.options["text"], notice_ui._localized_template(
+                    "{0} · Notice version {1} · Last updated {2} · {3}", code,
+                    notice_ui.PRODUCT_VERSION_LABEL, notice_ui.NOTICE_VERSION,
+                    notice_ui.NOTICE_LAST_UPDATED, "Build source not verified",
+                ))
+                resize = title.parent.bindings["<Configure>"]
+                for width in (320, 900):
+                    resize(SimpleNamespace(width=width))
+                    self.assertEqual(title.options["wraplength"], width - 24)
+                    self.assertEqual(version.options["wraplength"], width - 24)
+
+
 if __name__ == "__main__":
     unittest.main()
 
 
 # Signature: OpenAI-Codex_AppLinux
 # Signature: OpenAI-Codex_LinuxCore
+
+# Signature: OpenAI-Codex_SourceCode01
+
+# Signature: OpenAI-Codex_ConsentRev49
+
+# Signature: OpenAI-Codex_SC01
 # Signature: OpenAI-Codex_SourceCode03
+# Signature: OpenAI-Codex_SC01b
+# Signature: OpenAI-Codex_SC04n

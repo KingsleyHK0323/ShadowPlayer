@@ -23,7 +23,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from shadowplayer_worker.perception.scope_reading import SCENE_KINDS
 from shadowplayer_worker.providers.ollama_local import (
     LocalModelIdentity, OllamaLocalClient, OllamaLocalError,
-    OllamaLocalErrorCode,
+    OllamaLocalErrorCode, validate_local_endpoint,
 )
 from shadowplayer_worker.privacy.secret_redaction import redact_configured_secrets
 from shadowplayer_worker.privacy.verified_storage import write_verified_exclusive
@@ -295,6 +295,11 @@ class ProviderConfig:
                 or _has_empty_explicit_port(parsed.netloc) or not path_matches):
             raise ProviderError(f"Use a complete {expected_path} endpoint without URL credentials")
         if self.mode == "local":
+            if self.provider == "ollama_local":
+                try:
+                    validate_local_endpoint(self.endpoint)
+                except OllamaLocalError:
+                    raise ProviderError("Use a valid numeric loopback Ollama /api/chat endpoint") from None
             try:
                 loopback = ip_address(host).is_loopback
             except ValueError:
@@ -1433,3 +1438,4 @@ def add_accepted_action_label(policy, suggestion: ActionSuggestion, dx, dy,
 
 # Signature: OpenAI-Codex
 # Signature: OpenAI-Codex_Source_Code_04
+# Signature: OpenAI-Codex_AppReady49_SC01

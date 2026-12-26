@@ -167,7 +167,7 @@ class _RegisteredTkModule:
             if window.title() != expected_title:
                 self.last_registration_reason = "title_mismatch"
                 return False
-            if window.winfo_class() != "Shadowplayer":
+            if window.winfo_class() != "ShadowPlayer":
                 self.last_registration_reason = "tk_class_mismatch"
                 return False
             window.update_idletasks()
@@ -2775,6 +2775,60 @@ def format_package_preview(plan, *, maximum_rows=3):
     return "\n".join(lines)
 
 
+# Local ZIP review: OpenAI-Codex_SourceCode05
+def learning_zip_preview_details(plan, text):
+    """Fold integrity details only after checking them against the exact ZIP bytes."""
+    import io
+    from zipfile import BadZipFile, ZipFile
+
+    try:
+        data = plan.data
+        entries = tuple(plan.entries)
+        if (type(data) is not bytes or type(plan.size_bytes) is not int
+                or len(data) != plan.size_bytes or type(plan.sha256) is not str
+                or hashlib.sha256(data).hexdigest() != plan.sha256):
+            raise ValueError("The learning ZIP snapshot is inconsistent")
+        names = tuple(entry.name for entry in entries)
+        if (not names or len(set(names)) != len(names)
+                or any(type(name) is not str for name in names)):
+            raise ValueError("The learning ZIP entries are invalid")
+        details = [f"Archive: {plan.size_bytes:,} bytes · SHA-256 {plan.sha256}"]
+        with ZipFile(io.BytesIO(data)) as archive:
+            infos = archive.infolist()
+            if len(infos) != len(names) or {info.filename for info in infos} != set(names):
+                raise ValueError("The learning ZIP entries do not match")
+            for entry in entries:
+                info = archive.getinfo(entry.name)
+                if (type(entry.size_bytes) is not int or entry.size_bytes < 0
+                        or info.is_dir() or info.file_size != entry.size_bytes
+                        or type(entry.sha256) is not str
+                        or hashlib.sha256(archive.read(info)).hexdigest() != entry.sha256):
+                    raise ValueError("A learning ZIP entry does not match its preview")
+                details.append(f"{entry.name}: {entry.size_bytes:,} bytes · SHA-256 {entry.sha256}")
+    except (AttributeError, KeyError, TypeError, BadZipFile, OSError, RuntimeError) as error:
+        raise ValueError("The learning ZIP preview could not be verified") from error
+    prefixes = ("Archive: ",) + tuple(
+        prefix for name in names for prefix in (f"{name}: ", f"- {name}: ")
+    )
+    summary = "\n".join(line for line in text.splitlines() if not line.startswith(prefixes))
+    return summary, "\n".join(details)
+
+
+def zip_preview_label(source):
+    from shadowplayer_worker.app import display_language
+    labels = {
+        "Show SHA-256 details": ("顯示 SHA-256 詳情", "顯示 SHA-256 詳細資料", "显示 SHA-256 详情"),
+        "Hide SHA-256 details": ("隱藏 SHA-256 詳情", "隱藏 SHA-256 詳細資料", "隐藏 SHA-256 详情"),
+        "Export could not start. No files were saved.": (
+            "無法開始匯出，沒有儲存檔案。", "無法開始匯出，未儲存檔案。", "无法开始导出，未保存文件。",
+        ),
+        "The learning ZIP preview could not be verified; no files were saved.": ("無法核實學習 ZIP 預覽，沒有儲存檔案。", "無法驗證學習 ZIP 預覽，未儲存檔案。", "无法验证学习 ZIP 预览，未保存文件。"),
+        "The visual ZIP preview could not be verified; no file was written.": ("無法核實視覺 ZIP 預覽，沒有寫入檔案。", "無法驗證視覺 ZIP 預覽，未寫入檔案。", "无法验证视觉 ZIP 预览，未写入文件。"),
+    }
+    index = {"zh-HK": 0, "zh-TW": 1, "zh-CN": 2}.get(display_language.current())
+    return labels[source][index] if index is not None else source
+
+
 def format_visual_example_action(action, input_source):
     """Describe a reviewed visual action without confusing unknown with neutral."""
     if type(input_source) is not str or input_source not in (
@@ -3087,13 +3141,15 @@ def format_learning_candidate_preview(
     ))
 
 
-def confirm_scrolled_preview(tk, ttk, parent, title, text):
+def confirm_scrolled_preview(tk, ttk, parent, title, text, *, hash_details=None):
     """Ask for explicit confirmation in a bounded, scrollable local preview."""
     dialog = tk.Toplevel(parent)
     dialog.title(title)
     dialog.transient(parent)
-    dialog.geometry("760x620")
-    dialog.minsize(520, 360)
+    width = min(760, max(1, dialog.winfo_screenwidth() - 32))
+    height = min(620, max(1, dialog.winfo_screenheight() - 64))
+    dialog.geometry(f"{width}x{height}")
+    dialog.minsize(min(520, width), min(360, height))
     dialog.columnconfigure(0, weight=1)
     dialog.rowconfigure(0, weight=1)
     body = ttk.Frame(dialog, padding=10)
@@ -3116,14 +3172,44 @@ def confirm_scrolled_preview(tk, ttk, parent, title, text):
         answer[0] = True
         dialog.destroy()
 
+    if hash_details is not None:
+        expanded = [False]
+        detail = tk.Text(body, wrap="word", height=5, takefocus=True)
+        detail.insert("1.0", hash_details)
+        detail.configure(state="disabled")
+        detail.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        detail_scroll = ttk.Scrollbar(body, orient="vertical", command=detail.yview)
+        detail.configure(yscrollcommand=detail_scroll.set)
+        detail_scroll.grid(row=2, column=1, sticky="ns", pady=(4, 0))
+        detail.grid_configure(columnspan=1)
+        detail.grid_remove()
+        detail_scroll.grid_remove()
+
+        def toggle_details():
+            expanded[0] = not expanded[0]
+            if expanded[0]:
+                detail.grid()
+                detail_scroll.grid()
+            else:
+                detail.grid_remove()
+                detail_scroll.grid_remove()
+            toggle.configure(text=zip_preview_label(
+                "Hide SHA-256 details" if expanded[0] else "Show SHA-256 details"
+            ))
+
+        toggle = ttk.Button(body, text=zip_preview_label("Show SHA-256 details"),
+                            command=toggle_details, takefocus=True)
+        toggle.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
     buttons = ttk.Frame(body)
-    buttons.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-    ttk.Button(buttons, text="Cancel", command=cancel).pack(side="right")
+    buttons.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+    cancel_button = ttk.Button(buttons, text="Cancel", command=cancel, default="active")
+    cancel_button.pack(side="right")
     ttk.Button(buttons, text="Confirm", command=accept).pack(side="right", padx=(0, 6))
     dialog.protocol("WM_DELETE_WINDOW", cancel)
     dialog.bind("<Escape>", lambda _event: cancel())
     dialog.grab_set()
-    preview.focus_set()
+    cancel_button.focus_set()
     dialog.wait_window()
     return answer[0]
 
@@ -4144,7 +4230,7 @@ def capture_masked_monitor_snapshot(api, target, source_rect, masks, *, on_captu
 
 def _bound_practice_is_current(api, host, target, is_current):
     from shadowplayer_worker.practice.practice_host import (
-        PracticeHost, PRACTICE_CLIENT_SIZE, PRACTICE_WINDOW_TITLE, practice_window_class_matches,
+        PracticeHost, PRACTICE_CLIENT_SIZE, PRACTICE_WINDOW_CLASS, PRACTICE_WINDOW_TITLE,
     )
 
     try:
@@ -4156,7 +4242,7 @@ def _bound_practice_is_current(api, host, target, is_current):
             and type(host.pid) is int and host.pid > 0
             and target.handle == host.hwnd and target.pid == host.pid
             and target.title == PRACTICE_WINDOW_TITLE
-            and practice_window_class_matches(target.kind) is True
+            and target.kind == PRACTICE_WINDOW_CLASS
             and target.size == PRACTICE_CLIENT_SIZE
             and target_identity_matches(api, target, api.identify(target.handle))
             and host.is_alive() is True and is_current() is True
@@ -5067,8 +5153,12 @@ def load_app_preferences(path):
     }
 
 
+_UPDATE_PERMISSION_UNSET = object()
+
+
 def save_app_preferences(
-        path, sidebar_mode, storage_consent, recent_projects=(), *, display_language=None):
+        path, sidebar_mode, storage_consent, recent_projects=(), *, display_language=None,
+        update_check_permission=_UPDATE_PERMISSION_UNSET):
     """Save local home preferences only after the user selects storage consent."""
     if (
         sidebar_mode not in HOME_PANEL_MODES
@@ -5076,9 +5166,17 @@ def save_app_preferences(
         or (display_language is not None and not _valid_display_language_code(display_language))
     ):
         raise ValueError("Invalid app preference")
+    if (update_check_permission is not _UPDATE_PERMISSION_UNSET
+            and update_check_permission is not None and type(update_check_permission) is not bool):
+        raise ValueError("Invalid update check permission")
     if path is None:
         return False
+    if update_check_permission is _UPDATE_PERMISSION_UNSET:
+        from shadowplayer_worker.app.desktop_shell import load_update_permission
+        update_check_permission = load_update_permission(path, APP_PREFERENCE_SCHEMA)
     document = {"schema": APP_PREFERENCE_SCHEMA, "storage_consent": storage_consent}
+    if update_check_permission is not None:
+        document["update_check_permission"] = update_check_permission
     if storage_consent:
         document["sidebar_mode"] = sidebar_mode
         document["recent_projects"] = _valid_recent_projects(list(recent_projects))
@@ -5322,6 +5420,7 @@ def main(argv=None, *, _dpi_context_active=False):
     from tkinter import font as tkfont
     from shadowplayer_worker.app import display_language as language
     from shadowplayer_worker.app import display_language_ui as language_ui
+    from shadowplayer_worker.app import monitor_ui  # OpenAI-Codex_SourceCode01
     from shadowplayer_worker.app.display_choices import bind_display_choices
     from shadowplayer_worker.app.digit_strip_ui import DigitFrame, DigitStripPanel
     from PIL import ImageTk, Image
@@ -5423,6 +5522,7 @@ def main(argv=None, *, _dpi_context_active=False):
     linux_ensure_private_directory = None
     linux_config_base_factory = None
     linux_state_directory_factory = None
+    linux_require_local_path = None
     if sys.platform == "win32":
         from shadowplayer_worker.devices.window_action_win32 import Win32WindowActionAdapter
         windows_action_factory = Win32WindowActionAdapter
@@ -5433,6 +5533,7 @@ def main(argv=None, *, _dpi_context_active=False):
             ensure_private_directory as linux_ensure_private_directory,
             linux_config_base as linux_config_base_factory,
             linux_state_directory as linux_state_directory_factory,
+            require_local_path as linux_require_local_path,
         )
         linux_factory = LinuxWindows
         linux_action_factory = LinuxWindowActionAdapter
@@ -5442,49 +5543,88 @@ def main(argv=None, *, _dpi_context_active=False):
     language.select("en-US")
     initial_language_selection_serial = language.selection_serial()
     # Resolve only the notice before consent. OpenAI-Codex_SourceCode05
-    notice_path, _ = _platform_local_storage_paths(
-        sys.platform,
-        notice_path_factory=notice_acceptance_path,
-        preferences_path_factory=None,
-        linux_config_base_factory=linux_config_base_factory,
-        linux_state_directory_factory=linux_state_directory_factory,
-    )
+    try:
+        notice_path, _ = _platform_local_storage_paths(
+            sys.platform,
+            notice_path_factory=notice_acceptance_path,
+            preferences_path_factory=None,
+            linux_config_base_factory=linux_config_base_factory,
+            linux_state_directory_factory=linux_state_directory_factory,
+        )
+    except (OSError, ValueError):
+        if sys.platform != "linux":
+            raise
+        notice_path = None
+    # Fail closed for the whole session when Linux state storage cannot be trusted.
+    # OpenAI-Codex_SourceCode03
+    linux_storage_disabled = sys.platform == "linux" and notice_path is None
     notice_storage_warning = False
+    notice_accepted_this_session = False
     if not notice_is_current(notice_path):
+        # OpenAI-Codex_SourceCode03
+        notice_options = {"storage_available": False} if linux_storage_disabled else {}
         accepted, remember_notice = run_startup_notice(
             registered_tk if registered_tk is not None else tk, ttk, webbrowser.open,
+            **notice_options,
         )
         if not accepted:
             return 0
-        if remember_notice and sys.platform == "linux":
+        notice_accepted_this_session = True
+        if sys.platform != "linux":
+            decision = complete_notice_decision(notice_path, True, remember_notice)
+            notice_storage_warning = remember_notice and not decision.persistence_succeeded
+
+    preferences_file = None
+    if not ui_test_screen2 and not linux_storage_disabled:
+        try:
+            _, preferences_file = _platform_local_storage_paths(
+                sys.platform,
+                notice_path_factory=None,
+                preferences_path_factory=app_preferences_path,
+                linux_config_base_factory=linux_config_base_factory,
+                linux_state_directory_factory=linux_state_directory_factory,
+            )
+            if sys.platform == "linux":
+                if preferences_file is None or Path(preferences_file).parent != Path(notice_path).parent:
+                    raise ValueError("The Linux local storage paths are inconsistent")
+                linux_require_local_path(preferences_file)
+        except (OSError, ValueError):
+            if sys.platform != "linux":
+                raise
+            notice_path = preferences_file = None
+            linux_storage_disabled = True
+            if not notice_accepted_this_session:
+                accepted, remember_notice = run_startup_notice(
+                    registered_tk if registered_tk is not None else tk, ttk, webbrowser.open,
+                    storage_available=False,
+                )
+                if not accepted:
+                    return 0
+                notice_accepted_this_session = True
+
+    if sys.platform == "linux" and notice_accepted_this_session:
+        if linux_storage_disabled:
+            notice_storage_warning = remember_notice
+        elif remember_notice:
             try:
                 _ensure_platform_state_directory(
                     sys.platform,
                     ensure_private_directory=linux_ensure_private_directory,
-                    state_directory_factory=linux_state_directory_factory,
+                    state_directory_factory=lambda: Path(notice_path).parent,
                 )
-            except (OSError, TypeError, ValueError, RuntimeError):
+                decision = complete_notice_decision(notice_path, True, True)
+                notice_storage_warning = not decision.persistence_succeeded
+            except (OSError, ValueError):
                 notice_storage_warning = True
-                decision = None
-            else:
-                decision = complete_notice_decision(notice_path, True, remember_notice)
+            if notice_storage_warning:
+                notice_path = preferences_file = None
+                linux_storage_disabled = True
         else:
-            decision = complete_notice_decision(notice_path, True, remember_notice)
-        if decision is not None:
-            notice_storage_warning = remember_notice and not decision.persistence_succeeded
+            complete_notice_decision(notice_path, True, False)
 
-    if ui_test_screen2:
-        preferences_file = None
-    else:
-        _, preferences_file = _platform_local_storage_paths(
-            sys.platform,
-            notice_path_factory=None,
-            preferences_path_factory=app_preferences_path,
-            linux_config_base_factory=linux_config_base_factory,
-            linux_state_directory_factory=linux_state_directory_factory,
-        )
-
-    persisted_language = load_saved_display_language(preferences_file)
+    persisted_language = (
+        load_saved_display_language(preferences_file) if preferences_file is not None else None
+    )
     _apply_saved_startup_language(
         language, initial_language_selection_serial, persisted_language,
     )
@@ -5508,8 +5648,15 @@ def main(argv=None, *, _dpi_context_active=False):
         root.withdraw()
     window_title, window_geometry = window_presentation(ui_test_screen2)
     root.title(window_title)
-    root.geometry(window_geometry)
-    root.minsize(1180, 760)
+    from shadowplayer_worker.app.desktop_shell import (
+        UpdatePermissionState, configure_window, load_update_permission, open_update_settings,
+        start_update_check, update_failure_text, update_permission_status, update_text, shell_text,
+        reveal_fraction, wrap_display_text,
+    )
+    from shadowplayer_worker.app import desktop_theme
+
+    # Desktop integration: OpenAI-Codex_SourceCode05
+    configure_window(root, window_geometry, preserve_geometry=ui_test_screen2)
     root.configure(background="#000000")
     if ui_test_screen2 and registered_tk is not None:
         root.deiconify()
@@ -5540,6 +5687,7 @@ def main(argv=None, *, _dpi_context_active=False):
               foreground=[("disabled", "#78888B")])
     style.configure("TCheckbutton", background="#0D0D0D", foreground="#C6D3DF")
     style.map("TCheckbutton", background=[("active", "#0D0D0D")])
+    desktop_theme.apply_desktop_theme(root, locale=language.current())
 
     icon_dir = Path(__file__).resolve().parents[1] / "assets"
     icon_png = icon_dir / "shadowplayer-app-icon.png"
@@ -5563,57 +5711,69 @@ def main(argv=None, *, _dpi_context_active=False):
     recent_learning_projects = [
         entry for entry in saved_preferences["recent_projects"] if Path(entry["path"]).is_file()
     ]
+    update_state = UpdatePermissionState(
+        load_update_permission(preferences_file, APP_PREFERENCE_SCHEMA)
+        if preferences_file is not None else None
+    )
+
+    def persist_configured_preferences(sidebar_mode, storage_consent, projects, **options):
+        if preferences_file is None:
+            return False
+        if sys.platform == "linux":
+            linux_require_local_path(preferences_file)
+            _ensure_platform_state_directory(
+                sys.platform,
+                ensure_private_directory=linux_ensure_private_directory,
+                state_directory_factory=lambda: Path(preferences_file).parent,
+            )
+        return save_app_preferences(
+            preferences_file, sidebar_mode, storage_consent, projects, **options,
+        )
+
+    def persist_update_permission(value):
+        return persist_configured_preferences(
+            home_panel_mode.get(), home_storage_consent.get(), recent_learning_projects,
+            display_language=persisted_language, update_check_permission=value,
+        )
+
+    def save_update_permission(value):
+        if not update_state.active or type(value) is not bool:
+            return False
+        if value is True and update_state.permission is None:
+            remember = messagebox.askyesno(
+                update_text("Remember automatic update checks", language.current()),
+                update_text("Allow and save automatic GitHub release checks for future launches on this device?", language.current()),
+                parent=root, default="no",
+            )
+            value = remember is True
+        saved = update_state.save(value, persist_update_permission)
+        if not saved:
+            messagebox.showwarning(
+                update_text("Update preference was not saved", language.current()),
+               update_failure_text(value, language.current()), parent=root,
+            )
+        return saved
+
     active_page = None
     monitor_focus_scroll_active = False
 
-    app_shell = ttk.Frame(root, style="Shell.TFrame")
-    app_shell.pack(fill="both", expand=True)
-    app_shell.columnconfigure(0, weight=0, minsize=220)
-    app_shell.columnconfigure(1, weight=1)
-    app_shell.rowconfigure(0, weight=1)
-    app_sidebar = ttk.Frame(app_shell, style="Panel.TFrame", padding=12)
-    app_sidebar.grid(row=0, column=0, sticky="nsew", padx=(10, 6), pady=10)
+    from shadowplayer_worker.app.desktop_shell import DesktopShell
 
-    app_brand = ttk.Frame(app_sidebar, style="Panel.TFrame")
-    app_brand.pack(fill="x", pady=(0, 6))
-    if home_icon_photo is not None:
-        ttk.Label(app_brand, image=home_icon_photo).pack(side="left", padx=(0, 8))
-    ttk.Label(app_brand, text="SHADOWPLAYER", style="Section.TLabel").pack(side="left", anchor="center")
-    profile_button = ttk.Button(
-        app_sidebar, text="KingsleyHK0323  ↗",
-        command=lambda: open_external("https://github.com/KingsleyHK0323"),
+    desktop_shell = DesktopShell(
+        root, APP_PAGE_LABELS,
+        on_page=lambda page: show_page(page),
+        on_settings=lambda: open_settings(),
+        on_profile=lambda: open_external("https://github.com/KingsleyHK0323"),
+        icon=home_icon_photo,
     )
-    profile_button.pack(fill="x", pady=(0, 20))
-    ttk.Label(app_sidebar, text="PAGES", style="Muted.TLabel").pack(anchor="w", pady=(0, 5))
-    app_nav_buttons = {}
-    for page, label in APP_PAGE_LABELS.items():
-        button = ttk.Button(
-            app_sidebar, text=label, style="TButton",
-            command=lambda selected=page: show_page(selected),
-        )
-        button.pack(fill="x", pady=2)
-        app_nav_buttons[page] = button
-    app_settings_button = ttk.Button(
-        app_sidebar, text="Settings", command=lambda: open_settings(),
-    )
-    app_settings_button.pack(side="bottom", fill="x", pady=(8, 0))
-
-    page_host = ttk.Frame(app_shell, style="Shell.TFrame")
-    page_host.grid(row=0, column=1, sticky="nsew", padx=(0, 10), pady=10)
-    page_host.rowconfigure(0, weight=1)
-    page_host.columnconfigure(0, weight=1)
-    home_page = ttk.Frame(page_host, style="Shell.TFrame")
-    monitor_page = ttk.Frame(page_host, style="Shell.TFrame")
-    teach_page = ttk.Frame(page_host, style="Shell.TFrame")
-    imitate_page = ttk.Frame(page_host, style="Shell.TFrame")
-    ai_page = ttk.Frame(page_host, style="Shell.TFrame")
-    learning_page = ttk.Frame(page_host, style="Shell.TFrame")
-    page_frames = {
-        "home": home_page, "monitor": monitor_page, "teach": teach_page,
-        "imitate": imitate_page, "ai_assist": ai_page, "learning_data": learning_page,
-    }
-    for page_frame in page_frames.values():
-        page_frame.grid(row=0, column=0, sticky="nsew")
+    page_frames = desktop_shell.page_frames
+    app_nav_buttons = desktop_shell.nav_buttons
+    home_page = page_frames["home"]
+    monitor_page = page_frames["monitor"]
+    teach_page = page_frames["teach"]
+    imitate_page = page_frames["imitate"]
+    ai_page = page_frames["ai_assist"]
+    learning_page = page_frames["learning_data"]
 
     feature_page_content = {}
     for page, title, subtitle in (
@@ -5634,13 +5794,12 @@ def main(argv=None, *, _dpi_context_active=False):
 
     home_shell = ttk.Frame(home_page, style="Shell.TFrame")
     home_shell.pack(fill="both", expand=True, padx=10, pady=10)
-    home_shell.columnconfigure(0, weight=72, minsize=660)
-    home_shell.columnconfigure(1, weight=28, minsize=290)
+    home_shell.columnconfigure(0, weight=1)
     home_shell.rowconfigure(0, weight=1)
     home_center = ttk.Frame(home_shell, style="Panel.TFrame", padding=12)
     home_right = ttk.Frame(home_shell, style="Panel.TFrame", padding=12)
-    home_center.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 8))
-    home_right.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=(0, 8))
+    home_center.grid(row=0, column=0, sticky="nsew", pady=(0, 8))
+    home_right.grid(row=1, column=0, sticky="ew", pady=(0, 8))
 
     home_center.columnconfigure(0, weight=0, minsize=160)
     home_center.columnconfigure(1, weight=1)
@@ -5670,9 +5829,12 @@ def main(argv=None, *, _dpi_context_active=False):
               wraplength=650).pack(anchor="w", pady=(2, 12))
     ttk.Label(home_body, textvariable=home_section_copy, wraplength=680,
               justify="left").pack(anchor="w", pady=(0, 20))
+    # Keep the mapped button label on the display-language variable trace.
+    # OpenAI-Codex_SourceCode05
+    home_primary_action_text = tk.StringVar(master=root, value="Try Signal Catch")
     home_monitor_button = ttk.Button(
-        home_body, text="Open Game Monitor", style="Accent.TButton",
-        command=lambda: show_page("monitor"),
+        home_body, text="Try Signal Catch", textvariable=home_primary_action_text,
+        style="Accent.TButton", command=lambda: show_page("teach"),
     )
     home_monitor_button.pack(anchor="w", pady=(0, 20))
     home_capability_card = ttk.Frame(home_body, style="Raised.TFrame", padding=12)
@@ -5694,26 +5856,53 @@ def main(argv=None, *, _dpi_context_active=False):
              "Use Learning data to export or load a local ZIP. No external window or AI setup is needed.",
         wraplength=650, justify="left",
     ).pack(anchor="w", pady=(4, 6))
-    ttk.Button(
-        home_learning_card, text="Try Signal Catch", style="Accent.TButton",
-        command=lambda: show_page("teach"),
-    ).pack(anchor="w")
+    for label, destination in (
+        ("1. Teach", "teach"), ("2. Imitate", "imitate"), ("3. Review & Export ZIP", "learning_data"),
+    ):
+        button = ttk.Button(home_learning_card, command=lambda page=destination: show_page(page))
+        button.pack(fill="x", pady=2)
+        desktop_shell.localize(button, label, language.current())
+    home_step_hint = tk.StringVar()
+    ttk.Label(home_learning_card, textvariable=home_step_hint, wraplength=650,
+              justify="left").pack(anchor="w", pady=(4, 0))
+    home_step_guidance = ttk.Label(home_learning_card, wraplength=650, justify="left")
+    home_step_guidance.pack(anchor="w", pady=(2, 0))
+    desktop_shell.localize(
+        home_step_guidance,
+        "Finish a Teach round, try the ready model in Imitate, then choose data to export in Learning data.",
+        language.current(),
+    )
+
+    def refresh_home_onboarding():
+        ready = getattr(model, "ready", False) is True
+        hint = (
+            "A model is ready. Open Imitate to try it, then review and export in Learning data."
+            if ready else
+            "Complete a Teach round first. Open Teach, select Start Teach, and finish the round."
+        )
+        home_step_hint.set(shell_text(hint, language.current()))
     home_feedback = tk.StringVar(value="Local app preview · no account or cloud connection required to open Home.")
     if notice_storage_warning:
         home_feedback.set(
             "Notice accepted for this session, but the device decision could not be saved. "
             "The notice will appear again next time."
         )
-    ttk.Label(home_center, textvariable=home_feedback, wraplength=760,
-              justify="left").grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+    elif linux_storage_disabled:
+        home_feedback.set("Settings apply for this session; local preferences storage is unavailable.")
+    home_feedback_label = ttk.Label(home_center, textvariable=home_feedback, wraplength=760,
+                                    justify="left")
+    home_feedback_label.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+    desktop_shell.responsive_pair(home_center, home_subnav, home_body, footer=home_feedback_label)
 
-    ttk.Button(home_right, text="Check update  ↗", command=lambda: open_external(
-        "https://github.com/KingsleyHK0323/ShadowPlayer"
-    )).pack(fill="x", pady=(0, 6))
+    home_update_button = ttk.Button(
+        home_right, command=lambda: open_update_settings(root, platform=sys.platform, language=None),
+    )
+    home_update_button.pack(fill="x", pady=(0, 6))
+    desktop_shell.localize(home_update_button, "Check for updates…", language.current())
     ttk.Button(home_right, text="Star it on GitHub  ↗", command=lambda: open_external(
         "https://github.com/KingsleyHK0323/ShadowPlayer"
     )).pack(fill="x", pady=6)
-    ttk.Label(home_right, text="Both buttons open the repository. No update is installed and no star is added automatically.",
+    ttk.Label(home_right, text="Update checks and downloads require confirmation. The GitHub link opens the repository.",
               wraplength=260, justify="left").pack(anchor="w", pady=(0, 12))
     ttk.Separator(home_right).pack(fill="x", pady=5)
     home_quick_links = ttk.Frame(home_right, style="Panel.TFrame")
@@ -5737,7 +5926,7 @@ def main(argv=None, *, _dpi_context_active=False):
     home_panel_mode.trace_add("write", lambda *_args: show_home_panel())
 
     home_footer = ttk.Frame(home_shell, style="Panel.TFrame", padding=(12, 8))
-    home_footer.grid(row=1, column=0, columnspan=2, sticky="ew")
+    home_footer.grid(row=2, column=0, sticky="ew")
     ttk.Label(home_footer, text="Terms and policies", style="Section.TLabel").pack(side="left", padx=(0, 10))
     for label, url in LEGAL_LINKS:
         ttk.Button(
@@ -5799,7 +5988,7 @@ def main(argv=None, *, _dpi_context_active=False):
     ttk.Button(target_buttons, text="Refresh list", command=lambda: refresh()).pack(fill="x", pady=2)
     allow_target_button = ttk.Button(
         target_buttons, text="Allow selected window", style="Accent.TButton",
-        command=lambda: allow(), state="disabled" if ui_test_screen2 else "normal",
+        command=lambda: confirm_monitor_window(), state="disabled" if ui_test_screen2 else "normal",
     )
     allow_target_button.pack(fill="x", pady=2)
     practice_button = ttk.Button(
@@ -5929,11 +6118,21 @@ def main(argv=None, *, _dpi_context_active=False):
 
     center_header = ttk.Frame(center, style="Panel.TFrame")
     center_header.pack(fill="x")
-    ttk.Label(center_header, text="Game Monitor", style="Title.TLabel").pack(side="left", anchor="w")
-    live_badge = tk.StringVar(value="●  PREVIEW STOPPED")
-    ttk.Label(center_header, textvariable=live_badge, foreground="#E7BD70").pack(side="right", anchor="e")
-    ttk.Label(center, text="Selected-window observation · one direction only after separate confirmation",
-              style="Muted.TLabel").pack(anchor="w", pady=(2, 10))
+    ttk.Label(center_header, text="Game Monitor", style="Title.TLabel").pack(anchor="w")
+    live_badge = tk.StringVar(value=monitor_ui.text("badge_stopped", language.current()))
+    monitor_badge_label = ttk.Label(center_header, textvariable=live_badge,
+                                    style="Status.TLabel", justify="left")
+    monitor_badge_label.pack(fill="x", anchor="w")
+    center_header.bind(
+        "<Configure>",
+        lambda event: monitor_badge_label.configure(wraplength=max(1, event.width - 12)),
+        add="+",
+    )
+    monitor_guide = monitor_ui.MonitorGuide(
+        ttk, center, language.current(),
+        choose_window=lambda: picker.focus_set(), refresh_windows=lambda: refresh(),
+        review_window=lambda: confirm_monitor_window(),
+    )
     preview_toolbar = ttk.Frame(center, style="Panel.TFrame")
     preview_toolbar.pack(fill="x", pady=(0, 8))
     preview_start_button = ttk.Button(preview_toolbar, text="Start preview", style="Accent.TButton",
@@ -6278,6 +6477,7 @@ def main(argv=None, *, _dpi_context_active=False):
     toolbar_top.pack(fill="x", pady=(0, 4))
     toolbar_bottom = ttk.Frame(center, style="Panel.TFrame")
     toolbar_bottom.pack(fill="x", pady=(0, 4))
+    monitor_tools = monitor_ui.CollapsibleSection(ttk, center, language.current())
     numeric_reading_opt_in = tk.BooleanVar(value=False)
     numeric_history_text = tk.StringVar(value="")
     scene_category_history_opt_in = tk.BooleanVar(value=False)
@@ -6293,7 +6493,7 @@ def main(argv=None, *, _dpi_context_active=False):
                        bg="#111516", highlightthickness=1,
                        highlightbackground="#315778")
     canvas.pack(fill="both", expand=True, pady=6)
-    offsets = ttk.Frame(center, style="Panel.TFrame")
+    offsets = ttk.Frame(monitor_tools.body, style="Panel.TFrame")
     offsets.pack(fill="x", pady=(3, 0))
     ttk.Label(offsets, text="Exact crop origin in preview (px):").pack(side="left")
     offset_x = tk.StringVar(value="0")
@@ -6644,11 +6844,23 @@ def main(argv=None, *, _dpi_context_active=False):
     ttk.Checkbutton(footer, text="Learning data", variable=export_training).pack(side="left", padx=5)
     ttk.Checkbutton(footer, text="Model (included in learning ZIP)", variable=export_model).pack(side="left", padx=5)
     ttk.Checkbutton(footer, text="AI operation / review log", variable=export_log).pack(side="left", padx=5)
-    export_button = ttk.Button(footer, text="Export selected…", style="Accent.TButton",
-                               command=lambda: export_selected(), state="disabled")
+    learning_zip_export_status = tk.StringVar(master=root, value="")
+
+    def report_learning_zip_export(message):
+        status.set(message)
+        learning_zip_export_status.set(message)
+
+    export_button = ttk.Button(
+        footer, text="Export selected…", style="Accent.TButton", state="disabled",
+        command=lambda: export_selected(report=report_learning_zip_export),
+    )
     export_button.pack(side="right", padx=(8, 0))
     ttk.Label(footer, text="Current model format stores its training examples and KNN model together.",
               wraplength=380, justify="left").pack(side="right", padx=8)
+    ttk.Label(
+        monitor_content, textvariable=learning_zip_export_status, style="Status.TLabel",
+        wraplength=640, justify="left",
+    ).pack(fill="x", padx=10, pady=(0, 4))
 
     items = []
     target = frame = photo = start = None
@@ -6852,25 +7064,98 @@ def main(argv=None, *, _dpi_context_active=False):
         text="Teach samples and the nearest-neighbor model share one local ZIP. Loading replaces the in-memory model only after confirmation. Exports create a new file and preserve existing files.",
         wraplength=1160, justify="left",
     ).pack(anchor="w", pady=(0, 12))
+    def bind_learning_export_row(row, controls):
+        """Fit existing controls to the available page width."""
+        # OpenAI-Codex_SourceCode05
+        entries = []
+        style = ttk.Style(row)
+        gap = 10
+        pending = None
+        previous_layout = None
+        for index, control in enumerate(controls):
+            source = str(control.cget("text"))
+            display = tk.StringVar(master=row, value=language.text(source))
+            control.configure(textvariable=display)
+            control.grid(row=index, column=0, sticky="w", pady=2)
+            entries.append((control, source, display))
+
+        def arrange():
+            nonlocal pending, previous_layout
+            pending = None
+            width = row.winfo_width()
+            if width <= 1:
+                return
+            requested = []
+            for control, source, display in entries:
+                font = style.lookup(control.cget("style") or control.winfo_class(), "font") or "TkDefaultFont"
+
+                def measure(text):
+                    return int(row.tk.call("font", "measure", font, text))
+
+                label = language.text(source)
+                chrome = max(0, control.winfo_reqwidth() - max(map(measure, display.get().split("\n"))))
+                requested.append(chrome + measure(label))
+                wrapped = wrap_display_text(label, max(1, width - chrome), measure)
+                if display.get() != wrapped:
+                    display.set(wrapped)
+
+            stacked = sum(requested) + gap * (len(entries) - 1) > width
+            if stacked == previous_layout:
+                return
+            previous_layout = stacked
+            for index, (control, _source, _display) in enumerate(entries):
+                control.grid_configure(
+                    row=index if stacked else 0, column=0 if stacked else index,
+                    padx=0 if stacked or index == 0 else (gap, 0),
+                )
+
+        def schedule(_event=None):
+            nonlocal pending
+            if pending is None:
+                pending = row.after_idle(arrange)
+
+        def cancel(event):
+            nonlocal pending
+            if event.widget is row and pending is not None:
+                row.after_cancel(pending)
+                pending = None
+
+        for event in ("<Configure>", "<Map>", "<<ThemeChanged>>"):
+            row.bind(event, schedule, add="+")
+        for control in controls:
+            control.bind("<Configure>", schedule, add="+")
+        row._shadowplayer_refresh_choice_labels = schedule
+        row.bind("<Destroy>", cancel, add="+")
+        schedule()
+
     learning_export_choices = ttk.Frame(learning_content, style="Panel.TFrame")
-    learning_export_choices.pack(anchor="w", pady=(0, 10))
-    ttk.Checkbutton(learning_export_choices, text="Learning data", variable=export_training).pack(side="left", padx=(0, 10))
-    ttk.Checkbutton(learning_export_choices, text="Model (included in learning ZIP)", variable=export_model).pack(side="left", padx=10)
-    ttk.Checkbutton(learning_export_choices, text="AI operation / review log", variable=export_log).pack(side="left", padx=10)
+    learning_export_choices.pack(fill="x", pady=(0, 10))
+    bind_learning_export_row(learning_export_choices, (
+        ttk.Checkbutton(learning_export_choices, text="Learning data", variable=export_training),
+        ttk.Checkbutton(learning_export_choices, text="Model (included in learning ZIP)", variable=export_model),
+        ttk.Checkbutton(learning_export_choices, text="AI operation / review log", variable=export_log),
+    ))
+    review_provenance_row = ttk.Frame(learning_content, style="Panel.TFrame")
+    review_provenance_row.pack(fill="x", pady=(0, 6))
     review_provenance_choice = ttk.Checkbutton(
-        learning_content, text="Include round status and AI mode in the learning ZIP",
+        review_provenance_row, text="Include round status and AI mode in the learning ZIP",
         variable=export_review_provenance, state="disabled",
     )
-    review_provenance_choice.pack(anchor="w", pady=(0, 6))
+    bind_learning_export_row(review_provenance_row, (review_provenance_choice,))
     learning_actions = ttk.Frame(learning_content, style="Panel.TFrame")
-    learning_actions.pack(anchor="w", pady=(0, 10))
-    ttk.Button(learning_actions, text="Load local learning ZIP…",
-               command=lambda: load_model()).pack(side="left", padx=(0, 6))
+    learning_actions.pack(fill="x", pady=(0, 4))
+    learning_load_button = ttk.Button(
+        learning_actions, text="Load local learning ZIP…", command=lambda: load_model(),
+    )
     learning_export_button = ttk.Button(
         learning_actions, text="Export selected…", style="Accent.TButton",
-        command=lambda: export_selected(), state="disabled",
+        command=lambda: export_selected(report=report_learning_zip_export), state="disabled",
     )
-    learning_export_button.pack(side="left", padx=6)
+    bind_learning_export_row(learning_actions, (learning_load_button, learning_export_button))
+    ttk.Label(
+        learning_content, textvariable=learning_zip_export_status, style="Status.TLabel",
+        wraplength=640, justify="left",
+    ).pack(fill="x", pady=(0, 6))
     review_panel = ttk.Labelframe(
         learning_content, text="Review local examples", padding=8,
     )
@@ -7166,9 +7451,15 @@ def main(argv=None, *, _dpi_context_active=False):
         command=lambda: remove_visual_examples(), state="disabled",
     )
     visual_remove_button.pack(side="left", padx=(0, 6))
+    visual_zip_export_status = tk.StringVar(master=root, value="")
+
+    def report_visual_zip_export(message):
+        status.set(message)
+        visual_zip_export_status.set(message)
+
     visual_export_button = ttk.Button(
-        visual_review_actions, text="Preview and export v6 visual bundle…",
-        command=lambda: export_visual_project(), state="disabled",
+        visual_review_actions, text="Preview and export v6 visual bundle…", state="disabled",
+        command=lambda: export_visual_project(report=report_visual_zip_export),
     )
     visual_export_button.pack(side="left", padx=6)
     ttk.Button(visual_review_actions, text="Privacy & local data use…",
@@ -7179,9 +7470,13 @@ def main(argv=None, *, _dpi_context_active=False):
             state="normal" if visual_review_tree.selection() else "disabled"
         ),
     )
+    ttk.Label(
+        visual_projects_row, textvariable=visual_zip_export_status, style="Status.TLabel",
+        wraplength=640, justify="left",
+    ).grid(row=4, column=0, columnspan=4, sticky="ew", padx=6)
     visual_export_selection = ttk.Frame(visual_projects_row, style="Raised.TFrame", padding=6)
     visual_export_selection.grid(
-        row=4, column=0, columnspan=4, sticky="nsew", padx=6, pady=(2, 8),
+        row=5, column=0, columnspan=4, sticky="nsew", padx=6, pady=(2, 8),
     )
     visual_export_selection.columnconfigure(0, weight=1)
     visual_export_selection.rowconfigure(1, weight=1)
@@ -7232,23 +7527,33 @@ def main(argv=None, *, _dpi_context_active=False):
         lambda _event: (export_review_epoch.__setitem__(0, export_review_epoch[0] + 1),
                         update_visual_export_selection_status()),
     )
+    # Keep the focus outline inset fixed so focus never changes scroll geometry.
+    # OpenAI-Codex_SourceCode03
+    scroll_focus_inset = 2
+    scroll_focus_options = {
+        "background": desktop_theme.COLORS["background"],
+        "highlightthickness": scroll_focus_inset,
+        "highlightbackground": desktop_theme.COLORS["border"],
+        "highlightcolor": desktop_theme.COLORS["focus"],
+    }
+
+    def scroll_viewport_extent(outer_extent):
+        return max(1, outer_extent - 2 * scroll_focus_inset)
+
     imitate_layout = ttk.Frame(feature_page_content["imitate"], style="Shell.TFrame")
     imitate_layout.pack(fill="both", expand=True)
-    imitate_layout.columnconfigure(0, weight=0, minsize=552)
-    imitate_layout.columnconfigure(1, weight=1, minsize=220)
+    imitate_layout.columnconfigure(0, weight=1)
     imitate_layout.rowconfigure(0, weight=1)
     imitate_game_scroll_host = ttk.Frame(
-        imitate_layout, style="Shell.TFrame", width=544,
+        imitate_layout, style="Shell.TFrame", width=544, height=480,
     )
-    imitate_game_scroll_host.grid(
-        row=0, column=0, sticky="nsew", padx=(0, 8),
-    )
+    imitate_game_scroll_host.grid(row=0, column=0, sticky="nsew")
     imitate_game_scroll_host.grid_propagate(False)
     imitate_game_scroll_host.columnconfigure(0, weight=1)
     imitate_game_scroll_host.rowconfigure(0, weight=1)
     imitate_game_canvas = tk.Canvas(
         imitate_game_scroll_host, width=520, height=460,
-        highlightthickness=0, bd=0, takefocus=True,
+        bd=0, takefocus=True, **scroll_focus_options,
     )
     imitate_game_canvas.grid(row=0, column=0, sticky="nsew")
     imitate_game_vertical_scroll = ttk.Scrollbar(
@@ -7273,12 +7578,12 @@ def main(argv=None, *, _dpi_context_active=False):
     def update_imitate_game_scroll_region(_event=None):
         bounds = imitate_game_canvas.bbox("all")
         if bounds is not None:
-            width = max(imitate_game_canvas.winfo_width(), bounds[2])
-            height = max(imitate_game_canvas.winfo_height(), bounds[3])
+            width = max(scroll_viewport_extent(imitate_game_canvas.winfo_width()), bounds[2])
+            height = max(scroll_viewport_extent(imitate_game_canvas.winfo_height()), bounds[3])
             imitate_game_canvas.configure(scrollregion=(0, 0, width, height))
 
     def resize_imitate_game_viewport(event):
-        width = max(1, event.width)
+        width = scroll_viewport_extent(event.width)
         wraplength = max(160, width - 48)
         pending = list(imitate_game_host.winfo_children())
         while pending:
@@ -7301,10 +7606,10 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def reveal_imitate_game_focus(event):
         try:
-            canvas_left = imitate_game_canvas.winfo_rootx()
-            canvas_top = imitate_game_canvas.winfo_rooty()
-            canvas_right = canvas_left + imitate_game_canvas.winfo_width()
-            canvas_bottom = canvas_top + imitate_game_canvas.winfo_height()
+            canvas_left = imitate_game_canvas.winfo_rootx() + scroll_focus_inset
+            canvas_top = imitate_game_canvas.winfo_rooty() + scroll_focus_inset
+            canvas_right = canvas_left + scroll_viewport_extent(imitate_game_canvas.winfo_width())
+            canvas_bottom = canvas_top + scroll_viewport_extent(imitate_game_canvas.winfo_height())
             focused_left = event.widget.winfo_rootx()
             focused_top = event.widget.winfo_rooty()
             focused_right = focused_left + max(1, event.widget.winfo_width())
@@ -7344,15 +7649,15 @@ def main(argv=None, *, _dpi_context_active=False):
     imitate_game_canvas.bind("<Configure>", resize_imitate_game_viewport)
     imitate_game_host.bind("<Configure>", update_imitate_game_scroll_region)
     source_policy_scroll_host = ttk.Frame(
-        imitate_layout, style="Shell.TFrame", width=220,
+        imitate_layout, style="Shell.TFrame", width=220, height=320,
     )
-    source_policy_scroll_host.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+    source_policy_scroll_host.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
     source_policy_scroll_host.grid_propagate(False)
     source_policy_scroll_host.columnconfigure(0, weight=1)
     source_policy_scroll_host.rowconfigure(0, weight=1)
     source_policy_scroll_canvas = tk.Canvas(
         source_policy_scroll_host, width=1, height=1,
-        highlightthickness=0, bd=0, takefocus=True,
+        bd=0, takefocus=True, **scroll_focus_options,
     )
     source_policy_scroll_canvas.grid(row=0, column=0, sticky="nsew")
     source_policy_scrollbar = ttk.Scrollbar(
@@ -7373,9 +7678,10 @@ def main(argv=None, *, _dpi_context_active=False):
             source_policy_scroll_canvas.configure(scrollregion=bounds)
 
     def resize_source_policy_viewport(event):
-        width = max(1, event.width)
+        width = scroll_viewport_extent(event.width)
         source_policy_scroll_canvas.itemconfigure(source_policy_scroll_window, width=width)
-        wraplength = max(160, width - 24)
+        # Signature: OpenAI-Codex_Training49
+        wraplength = max(80, width - 24)
         for label in (
                 imitation_strategy_status_label,
                 source_policy_description_label,
@@ -7384,8 +7690,8 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def reveal_source_policy_focus(event):
         try:
-            canvas_top = source_policy_scroll_canvas.winfo_rooty()
-            canvas_bottom = canvas_top + source_policy_scroll_canvas.winfo_height()
+            canvas_top = source_policy_scroll_canvas.winfo_rooty() + scroll_focus_inset
+            canvas_bottom = canvas_top + scroll_viewport_extent(source_policy_scroll_canvas.winfo_height())
             focused_top = event.widget.winfo_rooty()
             focused_bottom = focused_top + max(1, event.widget.winfo_height())
             bounds = source_policy_scroll_canvas.bbox("all")
@@ -7449,7 +7755,7 @@ def main(argv=None, *, _dpi_context_active=False):
     ttk.Label(source_policy_family_row, text="Input family").pack(anchor="w", pady=(0, 2))
     source_policy_category = ttk.Combobox(
         source_policy_family_row, textvariable=source_policy_choice,
-        values=tuple(SOURCE_LABELS.values()), state="readonly", width=27,
+        values=tuple(SOURCE_LABELS.values()), state="readonly", width=1,
     )
     source_policy_category.pack(fill="x", padx=(0, 4))
     source_policy_actions = ttk.Frame(source_policy_panel, style="Panel.TFrame")
@@ -7491,7 +7797,7 @@ def main(argv=None, *, _dpi_context_active=False):
     source_policy_report_frame.columnconfigure(0, weight=1)
     source_policy_report_frame.rowconfigure(0, weight=1)
     source_policy_report = tk.Text(
-        source_policy_report_frame, wrap="word", width=40, height=8,
+        source_policy_report_frame, wrap="word", width=1, height=8,
         state="disabled", takefocus=True,
     )
     source_policy_report_scroll = ttk.Scrollbar(
@@ -7506,6 +7812,41 @@ def main(argv=None, *, _dpi_context_active=False):
             source_policy_stop_button, source_policy_cancel_button,
             source_policy_report, source_policy_report_scroll, source_policy_scrollbar):
         source_policy_focus_widget.bind("<FocusIn>", reveal_source_policy_focus, add="+")
+
+    # OpenAI-Codex_SourceCode05
+    imitate_column_widths = [(0, 0)]
+
+    def reflow_imitate_layout(event=None):
+        if event is not None and event.widget is not imitate_layout:
+            return
+        width = imitate_layout.winfo_width() if event is None else event.width
+        if width <= 1:
+            return
+        gap = 8
+        game_width = max(
+            imitate_game_scroll_host.winfo_reqwidth(),
+            480 + imitate_game_vertical_scroll.winfo_reqwidth() + 2 * scroll_focus_inset,
+        )
+        # Measure controls that do not wrap with the current viewport width.
+        policy_width = max(
+            source_policy_scroll_host.winfo_reqwidth(),
+            max(strategy_buttons.winfo_reqwidth(), source_policy_actions.winfo_reqwidth())
+            + source_policy_scrollbar.winfo_reqwidth() + 16 + 2 * scroll_focus_inset,
+        )
+        stacked = width < game_width + gap + policy_width
+        columns = (0, 0) if stacked else (game_width + gap, policy_width)
+        if columns == imitate_column_widths[0]:
+            return
+        imitate_column_widths[0] = columns
+        imitate_layout.columnconfigure(0, weight=int(stacked), minsize=columns[0])
+        imitate_layout.columnconfigure(1, weight=int(not stacked), minsize=columns[1])
+        imitate_game_scroll_host.grid_configure(padx=0 if stacked else (0, gap))
+        source_policy_scroll_host.grid_configure(
+            row=1 if stacked else 0, column=0 if stacked else 1,
+            pady=(gap, 0) if stacked else 0,
+        )
+
+    imitate_layout.bind("<Configure>", reflow_imitate_layout, add="+")
     ttk.Label(learning_content, textvariable=status, wraplength=1160,
               justify="left").pack(anchor="w", pady=(8, 0))
     session = AnalysisSession()
@@ -9193,30 +9534,39 @@ def main(argv=None, *, _dpi_context_active=False):
             teach_round_busy = False
             update_teach_supplement_controls()
 
+    # OpenAI-Codex_SourceCode05
+    def refresh_monitor_presentation():
+        badge = monitor_ui.badge_key(
+            mode=visual_scope_mode, running=preview_running, retained=frame is not None,
+        )
+        live_badge.set(monitor_ui.text(badge, language.current()))
+        selected_index = picker.current()
+        monitor_guide.update(
+            language.current(), mode=visual_scope_mode, running=preview_running,
+            retained=frame is not None, has_windows=bool(items),
+            selected=0 <= selected_index < len(items),
+        )
+        monitor_tools.refresh(language.current())
+
     def update_monitor_buttons():
         has_target = target is not None and frame is not None
         action_state = one_direction_action_panel.state() if one_direction_action_panel is not None else None
         action_pending = action_state is not None and action_state.pending
         preview_start_button.configure(state="normal" if has_target and not preview_running and not action_pending else "disabled")
         preview_pause_button.configure(state="normal" if preview_running else "disabled")
-        preview_stop_button.configure(state="normal" if has_target or preview_running else "disabled")
-        if preview_running:
-            live_badge.set("●  PREVIEW LIVE")
-        elif has_target:
-            live_badge.set("●  PREVIEW PAUSED")
-        else:
-            live_badge.set("●  PREVIEW STOPPED")
+        preview_stop_button.configure(state="normal" if frame is not None or preview_running else "disabled")
         update_screen_review_controls()
         update_local_change_controls()
         update_bar_measurement_controls()
         update_one_direction_controls()
         update_mouse_record_controls()
+        refresh_monitor_presentation()
 
     export_operation_active = [False]
 
     def run_one_export_at_a_time(callback):
         @wraps(callback)
-        def guarded_export():
+        def guarded_export(*args, **kwargs):
             if export_operation_active[0]:
                 return None
             export_operation_active[0] = True
@@ -9228,7 +9578,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 except Exception:
                     pass
             try:
-                return callback()
+                return callback(*args, **kwargs)
             finally:
                 export_operation_active[0] = False
                 if callback.__name__ == "export_numeric_selection":
@@ -11628,10 +11978,6 @@ def main(argv=None, *, _dpi_context_active=False):
         discard_preview_results()
         if not paused:
             clear_frame_search("Monitoring stopped. Search results were cleared.")
-        if paused and target is not None:
-            live_badge.set("●  PREVIEW PAUSED")
-        else:
-            live_badge.set("●  PREVIEW STOPPED")
         update_monitor_buttons()
 
     def publish_preview(entry, stop_event):
@@ -14529,21 +14875,24 @@ def main(argv=None, *, _dpi_context_active=False):
         return True
 
     @run_one_export_at_a_time
-    def export_visual_project():
+    def export_visual_project(*, report=None):
+        if report is None:
+            report = status.set
         if (active_page != "learning_data"
                 or learning_tabs.select() != str(visual_data_content)):
-            status.set("Open the visual teaching projects tab before exporting its reviewed examples.")
+            report("Open the visual teaching projects tab before exporting its reviewed examples.")
             return
         rows = tuple(visual_project.examples)
         if not rows:
-            status.set("Record or load visual examples before exporting a visual bundle.")
+            report("Record or load visual examples before exporting a visual bundle.")
             return
         watch = {"watch_visual_project": True}
         before_preflight = capture_export_context(**watch)
         if not prepare_learning_file_dialog():
+            report(zip_preview_label("Export could not start. No files were saved."))
             return
         if not export_context_is_current(watch, before_preflight):
-            status.set("The selected visual project or workspace changed while capture was stopped; no file was exported.")
+            report("The selected visual project or workspace changed while capture was stopped; no file was exported.")
             return
         context = capture_export_context(**watch)
         try:
@@ -14558,10 +14907,10 @@ def main(argv=None, *, _dpi_context_active=False):
                 plan, rows, configured_secrets=current_configured_secrets(),
             )
         except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
-            status.set("Visual bundle preview failed; no file was written. Review the selected labels and try again.")
+            report("Visual bundle preview failed; no file was written. Review the selected labels and try again.")
             return
         if not export_context_is_current(watch, context):
-            status.set("The visual project changed during preview; no file was exported.")
+            report("The visual project changed during preview; no file was exported.")
             return
         path = filedialog.asksaveasfilename(
             parent=root, title="Export reviewed visual examples",
@@ -14569,23 +14918,29 @@ def main(argv=None, *, _dpi_context_active=False):
             filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
         )
         if not export_context_is_current(watch, context):
-            status.set("The visual project or workspace changed after file selection; no file was exported.")
+            report("The visual project or workspace changed after file selection; no file was exported.")
             return
         if not path:
-            status.set("Visual bundle export cancelled; no file was written. Preview remains paused.")
+            report("Visual bundle export cancelled; no file was written. Preview remains paused.")
             return
         if Path(path).exists():
-            status.set("That visual bundle already exists. Existing files were preserved; choose a new name.")
+            report("That visual bundle already exists. Existing files were preserved; choose a new name.")
             return
-        confirmed = messagebox.askokcancel(
-                "Confirm local visual bundle export",
-                f"Destination: {Path(path).name}\n\n{preview}", parent=root,
+        try:
+            summary, hashes = learning_zip_preview_details(
+                plan, f"Destination: {Path(path).name}\n\n{preview}",
+            )
+        except (ValueError, TypeError, MemoryError):
+            report(zip_preview_label("The visual ZIP preview could not be verified; no file was written."))
+            return
+        confirmed = confirm_scrolled_preview(
+            tk, ttk, root, "Confirm local visual bundle export", summary, hash_details=hashes,
         )
         if not export_context_is_current(watch, context):
-            status.set("The visual project or workspace changed during confirmation; no file was written.")
+            report("The visual project or workspace changed during confirmation; no file was written.")
             return
         if confirmed is not True:
-            status.set("Visual bundle export declined; no file was written.")
+            report("Visual bundle export declined; no file was written.")
             return
         if (_contains_configured_secret(
                     [row.confirmed_label for row in rows], current_configured_secrets())
@@ -14593,28 +14948,28 @@ def main(argv=None, *, _dpi_context_active=False):
                 or not isinstance(getattr(plan, "data", None), bytes)
                 or len(plan.data) != plan.size_bytes
                 or hashlib.sha256(plan.data).hexdigest() != plan.sha256):
-            status.set("The confirmed visual snapshot, privacy check, or destination is no longer valid; no file was written.")
+            report("The confirmed visual snapshot, privacy check, or destination is no longer valid; no file was written.")
             return
         try:
             save_package_preview(plan, path)
         except FileExistsError:
-            status.set("Export refused because the destination already exists; no file was overwritten.")
+            report("Export refused because the destination already exists; no file was overwritten.")
             return
         except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
-            status.set("Visual bundle export failed; the source project was preserved.")
+            report("Visual bundle export failed; the source project was preserved.")
             return
         readback = verify_exported_bytes(path, plan.data)
         if readback == "mismatch":
-            status.set("The visual bundle writer returned, but its output did not match the reviewed snapshot; the output was left untouched and recent projects were not updated.")
+            report("The visual bundle writer returned, but its output did not match the reviewed snapshot; the output was left untouched and recent projects were not updated.")
             return
         if readback == "unreadable":
-            status.set("The visual bundle writer returned, but its output could not be read back; recent projects were not updated.")
+            report("The visual bundle writer returned, but its output could not be read back; recent projects were not updated.")
             return
         if not export_context_is_current(watch, context):
-            status.set("The confirmed visual bundle was written and byte-verified, but the active visual project changed during writing; recent projects were not updated.")
+            report("The confirmed visual bundle was written and byte-verified, but the active visual project changed during writing; recent projects were not updated.")
             return
         record_recent_project(path, 0)
-        status.set(f"Exported the confirmed v6 visual bundle ({plan.size_bytes:,} bytes). Existing files were not overwritten.")
+        report(f"Exported the confirmed v6 visual bundle ({plan.size_bytes:,} bytes). Existing files were not overwritten.")
 
     def load_visual_project(selected_path=None, loaded_candidate=None, *, confirmed=False):
         if not prepare_learning_file_dialog():
@@ -15099,6 +15454,7 @@ def main(argv=None, *, _dpi_context_active=False):
             picker.configure(values=())
             allow_target_button.configure(state="disabled")
             status.set("Screen 2 UI test mode: external windows and display capture are disabled.")
+            update_monitor_buttons()
             return
         try:
             items.extend(api.targets())
@@ -15106,6 +15462,7 @@ def main(argv=None, *, _dpi_context_active=False):
             status.set(str(error))
         picker["values"] = [f"{t.title}  •  PID {t.pid}  •  {t.handle:#x}" for t in items]
         allow_target_button.configure(state="normal" if items else "disabled")
+        update_monitor_buttons()
 
     def stop_active_practice(reason="stop", *, close_window=False):
         nonlocal practice_poll_after, practice_poll_ticket
@@ -15375,7 +15732,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     and candidate.pid == host.pid
                     and candidate.thread > 0
                     and candidate.title == practice_host_module.PRACTICE_WINDOW_TITLE
-                    and practice_host_module.practice_window_class_matches(candidate.kind) is True
+                    and candidate.kind == practice_host_module.PRACTICE_WINDOW_CLASS
                     and candidate.size == practice_host_module.PRACTICE_CLIENT_SIZE
                     and candidate.geometry is not None
                 )
@@ -15930,6 +16287,7 @@ def main(argv=None, *, _dpi_context_active=False):
             ).pack(anchor="w", pady=(4, 0))
 
     def show_home_panel():
+        refresh_home_onboarding()
         home_quick_links.pack_forget()
         home_recent_projects.pack_forget()
         if home_panel_mode.get() == "recent_projects":
@@ -15959,6 +16317,12 @@ def main(argv=None, *, _dpi_context_active=False):
         if content is None:
             return
         heading, copy, show_capability, show_learning = content
+        if section == "overview":
+            home_monitor_button.configure(command=lambda: show_page("teach"))
+            home_primary_action_text.set("Try Signal Catch")
+        else:
+            home_monitor_button.configure(command=lambda: show_page("monitor"))
+            home_primary_action_text.set("Open Game Monitor")
         home_section_heading.set(heading)
         home_section_copy.set(copy)
         if show_capability:
@@ -16050,9 +16414,7 @@ def main(argv=None, *, _dpi_context_active=False):
             scope_check_loop.start()
         else:
             scope_check_loop.stop()
-        page_frames[page].tkraise()
-        for nav_page, button in app_nav_buttons.items():
-            button.configure(style="Accent.TButton" if nav_page == page else "TButton")
+        desktop_shell.raise_page(page)
         if page == "home":
             show_home_panel()
         elif page == "monitor":
@@ -16103,13 +16465,8 @@ def main(argv=None, *, _dpi_context_active=False):
         def persist_recent_preferences():
             if not home_storage_consent.get():
                 return None
-            _ensure_platform_state_directory(
-                sys.platform,
-                ensure_private_directory=linux_ensure_private_directory,
-                state_directory_factory=linux_state_directory_factory,
-            )
-            return save_app_preferences(
-                preferences_file, home_panel_mode.get(), True, recent_learning_projects,
+            return persist_configured_preferences(
+                home_panel_mode.get(), True, recent_learning_projects,
                 display_language=persisted_language,
             )
 
@@ -16136,7 +16493,7 @@ def main(argv=None, *, _dpi_context_active=False):
         )
         if not confirmed or not workspace_panel.confirm_pending_changes():
             return
-        if not invalidate_notice_decision(notice_path):
+        if not linux_storage_disabled and not invalidate_notice_decision(notice_path):
             messagebox.showerror(
                 "Notice decision unchanged",
                 "The local decision could not be invalidated safely. ShadowPlayer will stay open.",
@@ -16148,6 +16505,108 @@ def main(argv=None, *, _dpi_context_active=False):
     def open_about(parent=None):
         return open_about_dialog(parent or root, tk, ttk, open_external, revoke_notice_acceptance)
 
+    # Responsive Settings dialog: OpenAI-Codex_SourceCode03
+    def bind_settings_layout(dialog, canvas, body, window, *, label_groups,
+                             form_controls, action_rows):
+        style = ttk.Style(dialog)
+        minimum_padding = max(32, round(24 * float(dialog.tk.call("tk", "scaling"))))
+
+        def captions(controls):
+            return tuple((widget, language.text(widget.cget("text"))) for widget in controls)
+
+        def fit_caption(widget, caption, available):
+            font = style.lookup(widget.cget("style") or widget.winfo_class(), "font") or "TkDefaultFont"
+
+            def measure(text):
+                return int(widget.tk.call("font", "measure", font, text))
+
+            visible = str(widget.cget("text"))
+            current_width = max(map(measure, visible.split("\n")))
+            padding = max(minimum_padding, widget.winfo_reqwidth() - current_width)
+            fitted = wrap_display_text(caption, max(1, available - padding), measure)
+            if visible != fitted:
+                widget.configure(text=fitted)
+            return max(map(measure, fitted.split("\n"))) + padding
+
+        form_captions = captions(form_controls)
+
+        def reflow_content(event):
+            if event.width <= 2 * scroll_focus_inset:
+                return
+            interior_width = scroll_viewport_extent(event.width)
+            canvas.itemconfigure(window, width=interior_width)
+            for labels, padding in label_groups:
+                width = min(760, max(1, interior_width - padding))
+                for label in labels:
+                    if str(label.cget("wraplength")) != str(width):
+                        label.configure(wraplength=width)
+            for widget, caption in form_captions:
+                fit_caption(widget, caption, interior_width - 24)
+
+        def bind_action_row(row, controls):
+            sources = captions(controls)
+            single_row = None
+            gap = 6
+
+            def reflow_actions(event):
+                nonlocal single_row
+                if event.width <= gap:
+                    return
+                requested = sum(
+                    fit_caption(widget, caption, event.width - gap) + gap
+                    for widget, caption in sources
+                )
+                side_by_side = requested <= event.width
+                if single_row is side_by_side:
+                    return
+                single_row = side_by_side
+                for index, (widget, _) in enumerate(sources):
+                    row.columnconfigure(index, weight=int(side_by_side or index == 0))
+                    widget.grid(
+                        row=0 if side_by_side else index,
+                        column=index if side_by_side else 0,
+                        sticky="ew", padx=gap // 2, pady=2,
+                    )
+
+            row.bind("<Configure>", reflow_actions, add="+")
+
+        def update_scroll_region(_event=None):
+            bounds = canvas.bbox("all")
+            if bounds is not None:
+                canvas.configure(scrollregion=bounds)
+
+        def reveal_focused_control(event):
+            widget = event.widget
+            parent = getattr(widget, "master", None)
+            while parent is not None and parent is not body:
+                parent = getattr(parent, "master", None)
+            if parent is None or not widget.winfo_ismapped():
+                return
+            bounds = canvas.bbox("all")
+            if bounds is None:
+                return
+            canvas.configure(scrollregion=bounds)
+            view_top = canvas.canvasy(scroll_focus_inset)
+            start = canvas.canvasy(widget.winfo_rooty() - canvas.winfo_rooty())
+            offset = reveal_fraction(
+                start, start + widget.winfo_height(),
+                view_top, view_top + scroll_viewport_extent(canvas.winfo_height()), bounds[3],
+            )
+            if offset is not None:
+                canvas.yview_moveto(offset)
+
+        def scroll_settings_page(direction):
+            canvas.yview_scroll(direction, "pages")
+            return "break"
+
+        canvas.bind("<Configure>", reflow_content, add="+")
+        body.bind("<Configure>", update_scroll_region, add="+")
+        dialog.bind("<FocusIn>", reveal_focused_control, add="+")
+        canvas.bind("<Prior>", lambda _event: scroll_settings_page(-1))
+        canvas.bind("<Next>", lambda _event: scroll_settings_page(1))
+        for row, controls in action_rows:
+            bind_action_row(row, controls)
+
     def open_settings():
         dialog = tk.Toplevel(root)
         dialog.title("Settings — About, license and privacy")
@@ -16155,27 +16614,43 @@ def main(argv=None, *, _dpi_context_active=False):
         screen_width, screen_height = dialog.winfo_screenwidth(), dialog.winfo_screenheight()
         width, height, x, y = notice_dialog_geometry(screen_width, screen_height)
         dialog.geometry(f"{width}x{height}+{x}+{y}")
-        dialog.minsize(min(600, width), min(520, height))
+        dialog.minsize(min(320, width), min(320, height))
         dialog.resizable(True, True)
         dialog.columnconfigure(0, weight=1)
         dialog.rowconfigure(0, weight=1)
         panel = ttk.Frame(dialog, padding=12, style="Panel.TFrame")
         panel.grid(row=0, column=0, sticky="nsew")
         panel.columnconfigure(0, weight=1)
-        panel.rowconfigure(2, weight=1)
-        header = ttk.Frame(panel, style="Panel.TFrame")
+        panel.rowconfigure(0, weight=1)
+
+        canvas = tk.Canvas(
+            panel, width=1, height=1, bd=0, takefocus=True, **scroll_focus_options,
+        )
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(panel, orient="vertical", command=canvas.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        body = ttk.Frame(canvas, style="Panel.TFrame")
+        body.columnconfigure(0, weight=1)
+        settings_window = canvas.create_window(0, 0, window=body, anchor="nw")
+
+        header = ttk.Frame(body, style="Panel.TFrame")
         header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         header.columnconfigure(0, weight=1)
         ttk.Label(header, text="Settings · About, license and privacy",
-                  style="Title.TLabel").grid(row=0, column=0, sticky="w")
+                  style="Title.TLabel", wraplength=760,
+                  justify="left").grid(row=0, column=0, sticky="w")
         ttk.Label(header,
                   text=f"Notice version {NOTICE_VERSION} · Last updated {NOTICE_LAST_UPDATED}",
                   wraplength=760, justify="left").grid(row=1, column=0, sticky="w", pady=(3, 0))
         base_size = 11
         scale_state = [0]
-        reader_font = tkfont.Font(dialog, family="Segoe UI", size=base_size)
+        reader_font = tkfont.Font(
+            dialog, family=desktop_theme.font_family_for_locale(dialog, language.current()),
+            size=base_size,
+        )
         font_controls = ttk.Frame(header, style="Panel.TFrame")
-        font_controls.grid(row=0, column=1, rowspan=2, sticky="e", padx=(8, 0))
+        font_controls.grid(row=2, column=0, sticky="w", pady=(4, 0))
         ttk.Label(font_controls, text="Text size:").pack(side="left", padx=(0, 4))
 
         def adjust_settings_text(delta):
@@ -16189,13 +16664,19 @@ def main(argv=None, *, _dpi_context_active=False):
         ttk.Button(font_controls, text="A+", takefocus=True,
                    command=lambda: adjust_settings_text(1)).pack(side="left", padx=2)
 
-        preferences = ttk.LabelFrame(panel, text="Home preferences", padding=8)
+        preferences = ttk.LabelFrame(body, text="Home preferences", padding=8)
         preferences.grid(row=1, column=0, sticky="ew", pady=(0, 6))
         mode = tk.StringVar(value=home_panel_mode.get())
-        ttk.Radiobutton(preferences, text="Quick links — guide, Discord, and issue reporting",
-                        variable=mode, value="quick_links", takefocus=True).pack(anchor="w", pady=2)
-        ttk.Radiobutton(preferences, text="Recent learning projects — local ZIP shortcuts",
-                        variable=mode, value="recent_projects", takefocus=True).pack(anchor="w", pady=2)
+        quick_links_choice = ttk.Radiobutton(
+            preferences, text="Quick links — guide, Discord, and issue reporting",
+            variable=mode, value="quick_links", takefocus=True,
+        )
+        quick_links_choice.pack(anchor="w", pady=2)
+        recent_projects_choice = ttk.Radiobutton(
+            preferences, text="Recent learning projects — local ZIP shortcuts",
+            variable=mode, value="recent_projects", takefocus=True,
+        )
+        recent_projects_choice.pack(anchor="w", pady=2)
         language_names = language.LANGUAGE_NAMES
         current_language = language.current()
         if current_language not in language_names:
@@ -16209,23 +16690,66 @@ def main(argv=None, *, _dpi_context_active=False):
             values=tuple(language_names.values()), state="readonly", takefocus=True,
         ).pack(fill="x", pady=(0, 4))
         consent = tk.BooleanVar(value=home_storage_consent.get())
-        ttk.Checkbutton(
+        storage_choice = ttk.Checkbutton(
             preferences,
             text="Save home and display language preferences and recent local ZIP metadata on this device",
             variable=consent, takefocus=True,
-        ).pack(anchor="w", pady=(6, 2))
+        )
+        storage_choice.pack(anchor="w", pady=(6, 2))
+        if linux_storage_disabled:
+            storage_choice.state(["disabled"])
         ttk.Label(
             preferences,
             text="This setting is independent of the startup notice. When off, recent project metadata stays in this session.",
             wraplength=760, justify="left",
         ).pack(anchor="w", pady=(2, 0))
 
-        data_group = ttk.LabelFrame(panel, text="Privacy and data use — scroll to read", padding=6)
+        update_choice = tk.BooleanVar(value=update_state.permission is True)
+        update_changed = [False]
+
+        def mark_update_choice():
+            update_changed[0] = True
+
+        automatic_updates_choice = ttk.Checkbutton(
+            preferences, text=update_text("Allow automatic update checks", language.current()),
+            variable=update_choice, command=mark_update_choice, takefocus=True,
+        )
+        automatic_updates_choice.pack(anchor="w", pady=(6, 2))
+        if linux_storage_disabled:
+            automatic_updates_choice.state(["disabled"])
+        ttk.Label(
+            preferences, text=update_text(
+                "Automatic checks are optional. Downloads and installation require separate confirmation.",
+                language.current(),
+            ), wraplength=760, justify="left",
+        ).pack(anchor="w")
+        ttk.Label(
+            preferences, text=update_text("Turning off automatic checks stops them now. Turning them on takes effect on the next launch.", language.current()),
+            wraplength=760, justify="left",
+        ).pack(anchor="w")
+        manage_updates = ttk.Button(
+            preferences, text=update_text("Check for updates and manage automatic checks…", language.current()),
+            command=lambda: open_update_settings(dialog, platform=sys.platform, language=None),
+            takefocus=True,
+        )
+        manage_updates.pack(anchor="w", pady=(4, 0))
+
+        ttk.Label(
+            preferences, text=update_permission_status(
+                update_state.permission, update_state.active, language.current(),
+            ), style="Status.TLabel", justify="left",
+        ).pack(anchor="w")
+        data_group = ttk.LabelFrame(body, padding=6)
+        data_heading = ttk.Label(
+            data_group, text="Privacy and data use — scroll to read",
+            style="TLabelframe.Label", justify="left", wraplength=760,
+        )
+        data_group.configure(labelwidget=data_heading)
         data_group.grid(row=2, column=0, sticky="nsew", pady=6)
         data_group.columnconfigure(0, weight=1)
         data_group.rowconfigure(0, weight=1)
         data_text = tk.Text(
-            data_group, wrap="word", font=reader_font, takefocus=True,
+            data_group, width=1, height=10, wrap="word", font=reader_font, takefocus=True,
             bg="#111516", fg="#E3ECEE", insertbackground="#FFFFFF",
             relief="flat", padx=8, pady=8,
         )
@@ -16249,14 +16773,13 @@ def main(argv=None, *, _dpi_context_active=False):
         data_text.bind("<Tab>", focus_next)
         data_text.bind("<Shift-Tab>", focus_previous)
 
-        link_row = ttk.Frame(panel, style="Panel.TFrame")
+        link_row = ttk.Frame(body, style="Panel.TFrame")
         link_row.grid(row=3, column=0, sticky="ew", pady=(3, 4))
-        for index, (label, url) in enumerate(LEGAL_LINKS):
+        link_buttons = tuple(
             ttk.Button(link_row, text=label, takefocus=True,
-                       command=lambda address=url: open_external(address)).grid(
-                row=0, column=index, sticky="ew", padx=2,
-            )
-            link_row.columnconfigure(index, weight=1)
+                       command=lambda address=url: open_external(address))
+            for label, url in LEGAL_LINKS
+        )
 
         def clear_recent_metadata():
             if not recent_learning_projects:
@@ -16270,14 +16793,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 return
             if home_storage_consent.get():
                 try:
-                    _ensure_platform_state_directory(
-                        sys.platform,
-                        ensure_private_directory=linux_ensure_private_directory,
-                        state_directory_factory=linux_state_directory_factory,
-                    )
-                    saved = save_app_preferences(
-                        preferences_file, home_panel_mode.get(), True, [],
-                        display_language=persisted_language,
+                    saved = persist_configured_preferences(
+                        home_panel_mode.get(), True, [], display_language=persisted_language,
                     )
                 except (OSError, ValueError, TypeError, RuntimeError) as error:
                     messagebox.showerror("Could not clear recent links", str(error), parent=dialog)
@@ -16293,12 +16810,15 @@ def main(argv=None, *, _dpi_context_active=False):
             render_recent_projects()
             home_feedback.set("Recent project links cleared. The ZIP files were not changed.")
 
-        footer = ttk.Frame(panel, style="Panel.TFrame")
-        footer.grid(row=4, column=0, sticky="ew", pady=(4, 0))
-        ttk.Button(footer, text="About / license and privacy…", takefocus=True,
-                   command=lambda: open_about()).pack(side="left", padx=(0, 4))
-        ttk.Button(footer, text="Clear recent project links…", takefocus=True,
-                   command=clear_recent_metadata).pack(side="left", padx=4)
+        extra_actions = ttk.Frame(body, style="Panel.TFrame")
+        extra_actions.grid(row=4, column=0, sticky="ew", pady=(4, 0))
+        about_button = ttk.Button(
+            extra_actions, text="About / license and privacy…", takefocus=True, command=open_about,
+        )
+        clear_recent_button = ttk.Button(
+            extra_actions, text="Clear recent project links…", style="Sensitive.TButton",
+            takefocus=True, command=clear_recent_metadata,
+        )
 
         def save_settings():
             nonlocal persisted_language
@@ -16309,22 +16829,22 @@ def main(argv=None, *, _dpi_context_active=False):
             except ValueError:
                 home_feedback.set("Choose a supported display language.")
                 return
+            selected_update_permission = (
+                update_choice.get() if update_changed[0] else update_state.permission
+            )
+            if update_changed[0] and selected_update_permission is False:
+                update_state.revoke()
             previous_storage_consent = home_storage_consent.get()
             home_panel_mode.set(mode.get() if mode.get() in HOME_PANEL_MODES else "quick_links")
-            home_storage_consent.set(consent.get())
+            home_storage_consent.set(consent.get() and not linux_storage_disabled)
             write_succeeded = False
             try:
-                _ensure_platform_state_directory(
-                    sys.platform,
-                    ensure_private_directory=linux_ensure_private_directory,
-                    state_directory_factory=linux_state_directory_factory,
-                )
-                persisted = save_app_preferences(
-                    preferences_file, home_panel_mode.get(), home_storage_consent.get(),
-                    recent_learning_projects,
+                persisted = persist_configured_preferences(
+                    home_panel_mode.get(), home_storage_consent.get(), recent_learning_projects,
                     display_language=(
                         selected_display_language if home_storage_consent.get() else None
                     ),
+                    update_check_permission=selected_update_permission,
                 )
                 write_succeeded = persisted is True
             except (OSError, ValueError, TypeError, RuntimeError) as error:
@@ -16337,24 +16857,52 @@ def main(argv=None, *, _dpi_context_active=False):
                     )
                 else:
                     home_feedback.set("Settings apply for this session; local preferences storage is unavailable.")
+            if update_changed[0]:
+                if write_succeeded:
+                    update_state.settings_saved(selected_update_permission)
+                else:
+                    update_state.failed(selected_update_permission)
+                    messagebox.showwarning(
+                        update_text("Update preference was not saved", selected_display_language),
+                        update_failure_text(selected_update_permission, selected_display_language),
+                        parent=dialog,
+                    )
             if not home_storage_consent.get():
                 persisted_language = None
             elif write_succeeded:
                 persisted_language = selected_display_language
             elif not previous_storage_consent:
                 persisted_language = None
+            # Changing display language does not revoke an update check. OpenAI-Codex_SourceCode03
             _apply_display_language_choice(
                 display_language_choice.get(), language, language_controller,
             )
+            desktop_theme.apply_desktop_theme(root, locale=selected_display_language)
+            desktop_shell.refresh_text(selected_display_language)
+            imitate_layout.after_idle(reflow_imitate_layout)
+            refresh_monitor_presentation()
             show_home_panel()
             dialog.destroy()
 
-        ttk.Button(footer, text="Close", takefocus=True,
-                   command=dialog.destroy).pack(side="right")
-        ttk.Button(footer, text="Save", style="Accent.TButton", takefocus=True,
-                   command=save_settings).pack(side="right", padx=4)
+        footer = ttk.Frame(panel, style="Panel.TFrame")
+        footer.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        save_button = ttk.Button(footer, text="Save", style="Accent.TButton",
+                                 takefocus=True, command=save_settings)
+        close_button = ttk.Button(footer, text="Close", takefocus=True, command=dialog.destroy)
+        bind_settings_layout(
+            dialog, canvas, body, settings_window,
+            label_groups=(
+                (tuple(item for item in header.winfo_children() if isinstance(item, ttk.Label)), 8),
+                (tuple(item for item in preferences.winfo_children() if isinstance(item, ttk.Label)), 24),
+                ((data_heading,), 24),
+            ),
+            form_controls=(quick_links_choice, recent_projects_choice, storage_choice,
+                           automatic_updates_choice, manage_updates),
+            action_rows=((link_row, link_buttons), (extra_actions, (about_button, clear_recent_button)),
+                         (footer, (save_button, close_button))),
+        )
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
-        dialog.after(0, data_text.focus_set)
+        dialog.after(0, canvas.focus_set)
 
     def replace_learning_model(candidate, path, base, *, projects=()):
         if (hasattr(candidate, "play_style")
@@ -17758,6 +18306,45 @@ def main(argv=None, *, _dpi_context_active=False):
         update_local_change_controls()
         sync_bar_measurement_frame()
         draw_frame_search_result()
+
+    def confirm_monitor_window():
+        if active_page != "monitor" or ui_test_screen2:
+            return
+        index = picker.current()
+        if not 0 <= index < len(items):
+            status.set("Select a window first.")
+            return
+        selected, generation = items[index], visual_scope_generation
+        if not monitor_ui.confirm_window(messagebox, root, selected.title, selected.pid, language.current()):
+            return
+        if (active_page != "monitor" or generation != visual_scope_generation
+                or picker.current() != index or not 0 <= index < len(items)
+                or items[index] is not selected):
+            return
+        return allow()
+
+    def confirm_monitor_region():
+        if active_page != "monitor" or ui_test_screen2:
+            return
+        if sys.platform == "linux":
+            try:
+                available = api.region_available() is True
+            except Exception:
+                available = False
+            if not available:
+                code = language.current()
+                messagebox.showinfo(monitor_ui.text("unavailable_title", code),
+                                    monitor_ui.text("unavailable", code), parent=root)
+                return
+        generation, previous_target = visual_scope_generation, target
+        previous_source, previous_mode = source_label, visual_scope_mode
+        if not monitor_ui.confirm_region(messagebox, root, language.current()):
+            return
+        if (active_page != "monitor" or generation != visual_scope_generation
+                or target is not previous_target or source_label != previous_source
+                or visual_scope_mode != previous_mode):
+            return
+        return region()
 
     def allow():
         nonlocal frame, target, source_label, source_rect, source_size, frame_timestamp
@@ -20629,8 +21216,10 @@ def main(argv=None, *, _dpi_context_active=False):
         status.set("The selected PlayStyle copy was saved and verified. The active model and strategy are unchanged.")
 
     @run_one_export_at_a_time
-    def export_selected():
+    def export_selected(*, report=None):
         nonlocal model_source
+        if report is None:
+            report = status.set
         import hashlib
         from pathlib import Path
 
@@ -20640,7 +21229,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 visual_export_tree.selection() if visual_export_tree is not None else (),
             )
         except ValueError:
-            status.set("Visual project selection is invalid; no files were saved.")
+            report("Visual project selection is invalid; no files were saved.")
             return
         selected_visual_names = tuple(name for name, _rows in selected_visual_snapshot)
         visual_groups = tuple(rows for _name, rows in selected_visual_snapshot)
@@ -20650,25 +21239,25 @@ def main(argv=None, *, _dpi_context_active=False):
         wants_package = bool(wants_play_style or selected_visual_snapshot)
         wants_log = bool(export_log.get())
         if include_review and not include_play_style:
-            status.set("Round status and AI mode require a selected, trained PlayStyle. Clear the option or select a trained model.")
+            report("Round status and AI mode require a selected, trained PlayStyle. Clear the option or select a trained model.")
             return
         if include_review and not any(
                 item.round_completed is not None or item.ai_mode in ("local", "cloud")
                 for item in review_examples):
-            status.set("No recorded round status or AI mode is available. Clear the option to export the ordinary ZIP.")
+            report("No recorded round status or AI mode is available. Clear the option to export the ordinary ZIP.")
             return
         if not wants_package and not wants_log:
-            status.set("Select at least one export type.")
+            report("Select at least one export type.")
             return
         if wants_package and not include_play_style and not selected_visual_snapshot:
-            status.set("Learning data and the KNN model share one ZIP; load or train a supported model first.")
+            report("Learning data and the KNN model share one ZIP; load or train a supported model first.")
             return
         if (include_play_style and imitation_strategy.get() == "Temporal"
                 and temporal_policy is None):
-            status.set("Temporal remains selected but unavailable. No fallback package was prepared.")
+            report("Temporal remains selected but unavailable. No fallback package was prepared.")
             return
         if wants_log and not (log_lines or ai_reviews.records):
-            status.set("There is no monitor or AI review activity to export.")
+            report("There is no monitor or AI review activity to export.")
             return
 
         data_watch = {
@@ -20682,12 +21271,13 @@ def main(argv=None, *, _dpi_context_active=False):
         }
         before_preflight = capture_export_context(**data_watch)
         if before_preflight is None:
-            status.set("The selected learning or visual data could not be validated; no file was exported.")
+            report("The selected learning or visual data could not be validated; no file was exported.")
             return
         if not prepare_learning_file_dialog():
+            report(zip_preview_label("Export could not start. No files were saved."))
             return
         if not export_context_is_current(data_watch, before_preflight):
-            status.set("Learning data or export choices changed while capture was stopped; no file was exported.")
+            report("Learning data or export choices changed while capture was stopped; no file was exported.")
             return
 
         log_entries_snapshot = tuple(log_lines) if wants_log else ()
@@ -20709,14 +21299,14 @@ def main(argv=None, *, _dpi_context_active=False):
                     "This is separate from the learning ZIP and contains only the frozen entries above."
                 )
             except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
-                status.set("Operation log preview failed; no files were saved. Check the selected log data and try again.")
+                report("Operation log preview failed; no files were saved. Check the selected log data and try again.")
                 return
 
         log_watch = dict(data_watch, watch_log=wants_log)
         data_context = capture_export_context(**data_watch)
         context = capture_export_context(**log_watch)
         if data_context is None or context is None:
-            status.set("The selected export state is not valid; no files were saved.")
+            report("The selected export state is not valid; no files were saved.")
             return
 
         package_plan = None
@@ -20824,7 +21414,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     else:
                         package_review = format_package_preview(package_plan)
             except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
-                status.set("Learning ZIP preview failed; no files were saved. Recorded, trained and reviewed rows must match.")
+                report("Learning ZIP preview failed; no files were saved. Recorded, trained and reviewed rows must match.")
                 return
 
             if include_play_style:
@@ -20859,7 +21449,7 @@ def main(argv=None, *, _dpi_context_active=False):
             )
 
         if not export_context_is_current(log_watch, context):
-            status.set("The selected export content changed during preview; no files were saved.")
+            report("The selected export content changed during preview; no files were saved.")
             return
         package_data = getattr(package_plan, "data", None) if package_plan is not None else None
         if package_plan is not None and (
@@ -20867,7 +21457,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 or type(package_plan.size_bytes) is not int
                 or len(package_data) != package_plan.size_bytes
                 or hashlib.sha256(package_data).hexdigest() != package_plan.sha256):
-            status.set("The prepared learning ZIP did not match its displayed preview; no files were saved.")
+            report("The prepared learning ZIP did not match its displayed preview; no files were saved.")
             return
         package_sample_count = len(sample_sources) if include_play_style else 0
 
@@ -20880,10 +21470,10 @@ def main(argv=None, *, _dpi_context_active=False):
                 defaultextension=".zip", confirmoverwrite=False,
             )
             if not export_context_is_current(log_watch, context):
-                status.set("The selected learning data or workspace changed after ZIP path selection; no files were saved.")
+                report("The selected learning data or workspace changed after ZIP path selection; no files were saved.")
                 return
             if not selected:
-                status.set("Learning ZIP path selection was cancelled; no files were saved.")
+                report("Learning ZIP path selection was cancelled; no files were saved.")
                 return
             package_path = Path(selected)
         if wants_log:
@@ -20893,10 +21483,10 @@ def main(argv=None, *, _dpi_context_active=False):
                 confirmoverwrite=False,
             )
             if not export_context_is_current(log_watch, context):
-                status.set("The selected export data or workspace changed after JSON path selection; no files were saved.")
+                report("The selected export data or workspace changed after JSON path selection; no files were saved.")
                 return
             if not selected:
-                status.set("The JSON log path was cancelled; neither selected file was written. Choose both paths again to continue.")
+                report("The JSON log path was cancelled; neither selected file was written. Choose both paths again to continue.")
                 return
             log_path = Path(selected)
 
@@ -20905,13 +21495,13 @@ def main(argv=None, *, _dpi_context_active=False):
                 path.resolve() for path in (package_path, log_path) if path is not None
             ]
         except (OSError, RuntimeError):
-            status.set("An export destination could not be validated; no files were saved.")
+            report("An export destination could not be validated; no files were saved.")
             return
         if len(set(requested_paths)) != len(requested_paths):
-            status.set("Choose separate paths for the ZIP and JSON log; no files were saved.")
+            report("Choose separate paths for the ZIP and JSON log; no files were saved.")
             return
         if any(path.exists() for path in requested_paths):
-            status.set("An export path already exists. Choose new names; existing files were preserved.")
+            report("An export path already exists. Choose new names; existing files were preserved.")
             return
 
         if package_path is not None:
@@ -20923,29 +21513,32 @@ def main(argv=None, *, _dpi_context_active=False):
         elif log_path is not None:
             package_review += f"\nSelected JSON destination: {log_path.name} (.json)."
         if not export_context_is_current(log_watch, context):
-            status.set("The selected export data or workspace changed before confirmation; no files were saved.")
+            report("The selected export data or workspace changed before confirmation; no files were saved.")
             return
-        if (package_plan is not None and package_plan.manifest.get("version") in (7, 8)):
+        if package_plan is not None:
+            try:
+                summary, hashes = learning_zip_preview_details(package_plan, package_review)
+            except (ValueError, TypeError, MemoryError):
+                report(zip_preview_label("The learning ZIP preview could not be verified; no files were saved."))
+                return
             confirmed = confirm_scrolled_preview(
-                tk, ttk, root,
-                "Review v8 learning export" if package_plan.manifest["version"] == 8
-                else "Review multi-project learning export", package_review,
+                tk, ttk, root, "Review local export", summary, hash_details=hashes,
             )
         else:
             confirmed = messagebox.askokcancel(
-                "Review local export", package_review, parent=root,
+                "Review local export", package_review, parent=root, default=messagebox.CANCEL,
             )
         if not export_context_is_current(log_watch, context):
-            status.set("The selected export data, review ledger, or workspace changed during confirmation; no files were saved.")
+            report("The selected export data, review ledger, or workspace changed during confirmation; no files were saved.")
             return
         if confirmed is not True:
-            status.set("Export cancelled. No files were saved.")
+            report("Export cancelled. No files were saved.")
             return
 
         if package_path is not None and _contains_configured_secret(
                 [row.confirmed_label for rows in visual_groups for row in rows],
                 current_configured_secrets()):
-            status.set("A visual label matches configured sensitive data; no files were saved.")
+            report("A visual label matches configured sensitive data; no files were saved.")
             return
 
         def log_snapshot_is_current():
@@ -20962,7 +21555,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
         if (not export_context_is_current(log_watch, context)
                 or not log_snapshot_is_current()):
-            status.set("The confirmed export snapshot is stale or sensitive values changed; no files were saved.")
+            report("The confirmed export snapshot is stale or sensitive values changed; no files were saved.")
             return
 
         package_writer_returned = False
@@ -21060,14 +21653,14 @@ def main(argv=None, *, _dpi_context_active=False):
                 failure_status += " Model provenance and recent-project status were not updated."
 
         if failure_status is not None:
-            status.set(failure_status)
+            report(failure_status)
         else:
             saved = []
             if package_verified:
                 saved.append("learning ZIP")
             if log_verified:
                 saved.append("operation/review log")
-            status.set("Saved new " + " and ".join(saved) + ". Each file contains only its confirmed snapshot.")
+            report("Saved new " + " and ".join(saved) + ". Each file contains only its confirmed snapshot.")
         update_ai_buttons()
 
     def check():
@@ -21379,15 +21972,18 @@ def main(argv=None, *, _dpi_context_active=False):
 
     if (_linux_region_button_visible(sys.platform, region_enabled)
             and not ui_test_screen2):
-        ttk.Button(toolbar_top, text="Allow one screen region…", command=region).pack(side="left", padx=4)
+        ttk.Button(toolbar_top, text="Allow one screen region…", command=confirm_monitor_region).pack(side="left", padx=4)
         ttk.Label(toolbar_top, text="A selected region can contain overlapping windows.").pack(side="left", padx=4)
+    monitor_tool_buttons = []
     for label, command in (("Mask next drag", begin_mask_selection),
                            ("Stop and re-select to clear masks", clear_exclusion_masks),
                            ("Select 480x300 crop", select_fixed_crop),
-                           ("Analyze Signal Catch", analyze)):
-        ttk.Button(toolbar_top, text=label, command=command).pack(side="left", padx=4)
-    for label, command in (("Apply x/y crop", select_crop_offsets),
-                           ("Load local learning ZIP…", load_model), ("Clear (Esc)", clear)):
+                           ("Analyze Signal Catch", analyze),
+                           ("Apply x/y crop", select_crop_offsets)):
+        button = ttk.Button(monitor_tools.body, text=label, command=command)
+        button.pack(fill="x", pady=2)
+        monitor_tool_buttons.append(button)
+    for label, command in (("Load local learning ZIP…", load_model), ("Clear (Esc)", clear)):
         ttk.Button(toolbar_bottom, text=label, command=command).pack(side="left", padx=4)
     teach_options = {
         "embedded_mode": "Teach",
@@ -21604,6 +22200,9 @@ def main(argv=None, *, _dpi_context_active=False):
     update_ai_buttons()
     update_monitor_buttons()
     picker.bind("<<ComboboxSelected>>", lambda _: clear("Select Allow selected window to preview it."))
+    for widget in (picker, *monitor_guide.focus_widgets, monitor_tools.toggle,
+                   offset_x_box, offset_y_box, *monitor_tool_buttons):
+        monitor_ui.bind_reveal(widget, monitor_scroll_canvas)
     canvas.bind("<ButtonPress-1>", begin)
     canvas.bind("<B1-Motion>", drag)
     canvas.bind("<ButtonRelease-1>", finish)
@@ -21641,11 +22240,36 @@ def main(argv=None, *, _dpi_context_active=False):
             clear("Escape stopped preview and cleared the selected scope.")
         return "break"
 
+    def can_present_startup_update():
+        # OpenAI-Codex_SourceCode05
+        if active_page != "home" or frame_search_shutdown:
+            return False
+        try:
+            if (not root.winfo_exists() or not root.winfo_viewable()
+                    or root.state() not in ("normal", "zoomed")
+                    or root.grab_current() is not None):
+                return False
+            focused = root.focus_displayof()
+            if focused is None or focused.winfo_toplevel() is not root:
+                return False
+            pending = list(root.winfo_children())
+            while pending:
+                widget = pending.pop()
+                if widget.winfo_toplevel() is widget:
+                    if widget.winfo_viewable():
+                        return False
+                else:
+                    pending.extend(widget.winfo_children())
+        except (tk.TclError, KeyError):
+            return False
+        return True
+
     def close_app(skip_unsaved=False):
         nonlocal comparison_poll_after, frame_search_shutdown
         if not skip_unsaved and not workspace_panel.confirm_pending_changes():
             return
         frame_search_shutdown = True
+        update_state.stop()
         clear_frame_search("Application closed. Search results were cleared.")
         clear_visual_evaluation()
         clear_source_policy(
@@ -21713,6 +22337,12 @@ def main(argv=None, *, _dpi_context_active=False):
     show_home_section("overview")
     show_home_panel()
     show_page("home")
+    if not ui_test_screen2 and not linux_storage_disabled:
+        update_state.attach(start_update_check(
+            root, platform=sys.platform, permission=update_state.permission,
+            on_permission=save_update_permission, permission_current=update_state.allowed,
+            language=None, can_present=can_present_startup_update,
+        ))
     if ui_test_screen2:
         root.update_idletasks()
         if registered_tk is None:

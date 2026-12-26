@@ -1,0 +1,754 @@
+"""Synthetic update service contracts. OpenAI-Codex_SourceCode02."""
+# Signature: OpenAI-Codex_SourceCode03
+# Signature: OpenAI-Codex_SC03b
+# Signature: OpenAI-Codex_SC03c
+
+import hashlib
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from contextlib import contextmanager
+from dataclasses import replace
+from email.message import Message
+from pathlib import Path
+from unittest.mock import Mock, patch
+from urllib.response import addinfourl
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+from shadowplayer_worker.app import update_service as updates
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def fixture(version="1.0.2", platform="windows", snapshot=False):
+    tag = ("Snapshot-" if snapshot else "") + "v" + version
+    names = (
+        (f"ShadowPlayer_{version}_x64-setup.exe", f"ShadowPlayer_{version}_x64_en-US.msi")
+        if platform == "windows" else
+        (f"ShadowPlayer_{version}_amd64.deb", f"ShadowPlayer_{version}_linux-x86_64.tar.gz")
+    )
+    sums_name = "SHA256SUMS.txt" if platform == "windows" else "SHA256SUMS-linux-x86_64.txt"
+    payloads = {name: ("synthetic " + name).encode() for name in names}
+    payloads[sums_name] = "".join(f"{sha(payloads[n])}  {n}\n" for n in names).encode()
+    root = f"https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/{tag}/"
+    assets = [{"name": name, "size": len(data), "digest": "sha256:" + sha(data),
+               "browser_download_url": root + name} for name, data in payloads.items()]
+    release = {"tag_name": tag, "name": f"Snapshot v{version}" if snapshot else f"ShadowPlayer {version}",
+               "draft": False, "prerelease": False, "assets": assets}
+    return release, {root + name: data for name, data in payloads.items()}
+
+
+class Transport:
+    def __init__(self, releases, files):
+        self.releases = releases
+        self.files = files
+        self.calls = []
+
+    def open(self, url):
+        self.calls.append(url)
+        data = json.dumps(self.releases).encode() if url == updates.RELEASES_API else self.files[url]
+        return io.BytesIO(data)
+
+
+class UpdateServiceTests(unittest.TestCase):
+    def service(self, platform="windows", snapshot=False):
+        release, files = fixture(platform=platform, snapshot=snapshot)
+        transport = Transport([release], files)
+        launcher = Mock()
+        return updates.UpdateService(transport, launcher), transport, launcher, release
+
+    def check(self, service, **kwargs):
+        options = {"platform": "windows", "channel": "release", "consent": True}
+        options.update(kwargs)
+        return service.check("1.0.1", **options)
+
+    def test_consent_and_cancel_precede_network(self):
+        service, transport, _, _ = self.service()
+        for consent in (False, None, 1, "yes"):
+            with self.subTest(consent=consent), self.assertRaises(updates.UpdateError):
+                self.check(service, consent=consent)
+        with self.assertRaises(updates.UpdateError):
+            self.check(service, cancel=lambda: True)
+        self.assertEqual(transport.calls, [])
+
+    def test_version_channel_and_no_downgrade(self):
+        service, transport, _, _ = self.service(snapshot=True)
+        self.assertIsNone(self.check(service))
+        offer = self.check(service, channel="snapshot")
+        self.assertEqual((offer.version, offer.channel, offer.kind), ("1.0.2", "snapshot", "setup"))
+        self.assertIsNone(service.check("1.0.2", platform="windows", channel="snapshot", consent=True))
+        self.assertIsNone(service.check("2.0.0", platform="windows", channel="snapshot", consent=True))
+        transport.calls.clear()
+        for version in ("1.00.1", "vv1.0.1", "1.0", "../1.0.1", True):
+            with self.subTest(version=version), self.assertRaises(updates.UpdateError):
+                service.check(version, platform="windows", channel="release", consent=True)
+        with self.assertRaises(updates.UpdateError):
+            self.check(service, platform="other")
+        with self.assertRaises(updates.UpdateError):
+            self.check(service, channel="other")
+        self.assertEqual(transport.calls, [])
+
+    def test_stable_preferred_to_same_version_snapshot(self):
+        stable, files = fixture()
+        snapshot, more = fixture(snapshot=True)
+        files.update(more)
+        service = updates.UpdateService(Transport([snapshot, stable], files))
+        self.assertEqual(self.check(service, channel="snapshot").tag, "v1.0.2")
+
+    def test_snapshot_promotes_to_same_version_release_only(self):
+        stable, files = fixture("1.0.1")
+        snapshot, more = fixture("1.0.1", snapshot=True)
+        files.update(more)
+        service = updates.UpdateService(Transport([snapshot, stable], files))
+        promoted = service.check("1.0.1", platform="windows", channel="snapshot", consent=True)
+        self.assertEqual((promoted.tag, promoted.channel), ("v1.0.1", "release"))
+        self.assertEqual(service.check("Snapshot-v1.0.1", platform="windows",
+                                       channel="snapshot", consent=True).tag, "v1.0.1")
+        self.assertIsNone(service.check("v1.0.1", platform="windows",
+                                        channel="release", consent=True))
+        for version, channel in (("Snapshot-v1.0.1", "release"), ("v1.0.1", "snapshot")):
+            with self.subTest(version=version, channel=channel), self.assertRaises(updates.UpdateError):
+                service.check(version, platform="windows", channel=channel, consent=True)
+        self.assertIsNone(service.check("1.0.1", platform="windows", channel="release", consent=True))
+        newer_snapshot, files = fixture("1.0.2", snapshot=True)
+        service = updates.UpdateService(Transport([newer_snapshot], files))
+        self.assertIsNone(service.check("1.0.1", platform="windows", channel="release", consent=True))
+        self.assertIsNone(service.check("1.0.2", platform="windows", channel="snapshot", consent=True))
+        self.assertEqual(service.check("1.0.1", platform="windows", channel="snapshot",
+                                       consent=True).tag, "Snapshot-v1.0.2")
+
+    def test_snapshot_102_accepts_both_exact_titles_and_verifies_checksums(self):
+        download_root = "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.0.2/"
+        for platform, kind, filename, checksum_file in (
+            ("windows", "setup", "ShadowPlayer_1.0.2_x64-setup.exe", "SHA256SUMS.txt"),
+            ("linux", "deb", "ShadowPlayer_1.0.2_amd64.deb", "SHA256SUMS-linux-x86_64.txt"),
+        ):
+            for title in ("Snapshot v1.0.2", "Snapshot Version 1.0.2"):
+                with self.subTest(platform=platform, title=title):
+                    service, transport, _, release = self.service(platform, snapshot=True)
+                    release["name"] = title
+                    offer = self.check(service, platform=platform, channel="snapshot")
+                    self.assertEqual((offer.tag, offer.version, offer.channel, offer.kind),
+                                     ("Snapshot-v1.0.2", "1.0.2", "snapshot", kind))
+                    self.assertEqual(offer.url, download_root + filename)
+                    self.assertEqual(offer.sha256, sha(transport.files[offer.url]))
+                    self.assertEqual(transport.calls, [updates.RELEASES_API, download_root + checksum_file])
+
+    def test_snapshot_102_title_does_not_allow_other_metadata_or_versions(self):
+        for version, snapshot, change, installed, channel in (
+            ("1.0.2", True, {"name": "Snapshot version 1.0.2"}, "1.0.1", "snapshot"),
+            ("1.0.2", True, {"name": "Snapshot Verison 1.0.2"}, "1.0.1", "snapshot"),
+            ("1.0.2", True, {"name": "Snapshot Version 1.0.2 "}, "1.0.1", "snapshot"),
+            ("1.0.2", True, {"name": "Snapshot Version 1.0.3"}, "1.0.1", "snapshot"),
+            ("1.0.3", True, {"name": "Snapshot Version 1.0.3"}, "1.0.1", "snapshot"),
+            ("1.0.3", True, {}, "1.0.1", "snapshot"),
+            ("1.0.2", False, {}, "1.0.1", "release"),
+            ("1.0.2", True, {"tag_name": "snapshot-v1.0.2"}, "1.0.1", "snapshot"),
+            ("1.0.2", True, {"tag_name": "Snapshot-V1.0.2"}, "1.0.1", "snapshot"),
+            ("1.0.2", True, {"tag_name": "Snapshot-v1.0.02"}, "1.0.1", "snapshot"),
+            ("1.0.2", True, {"prerelease": True}, "1.0.1", "snapshot"),
+            ("1.0.2", True, {"draft": True}, "1.0.1", "snapshot"),
+            ("1.0.2", True, {}, "1.0.1", "release"),
+            ("1.0.2", True, {}, "1.0.2", "snapshot"),
+            ("1.0.2", True, {}, "1.0.3", "snapshot"),
+        ):
+            with self.subTest(version=version, snapshot=snapshot, change=change, installed=installed,
+                              channel=channel):
+                release, files = fixture(version, snapshot=snapshot)
+                release["name"] = "Snapshot Version 1.0.2"
+                release.update(change)
+                transport = Transport([release], files)
+                service = updates.UpdateService(transport)
+                self.assertIsNone(service.check(installed, platform="windows", channel=channel, consent=True))
+                self.assertEqual(transport.calls, [updates.RELEASES_API])
+
+    def test_snapshot_102_new_title_keeps_source_and_checksum_validation(self):
+        for defect in ("source", "checksum"):
+            with self.subTest(defect=defect):
+                service, transport, _, release = self.service(snapshot=True)
+                release["name"] = "Snapshot Version 1.0.2"
+                checksum_url = next(url for url in transport.files if url.endswith("/SHA256SUMS.txt"))
+                if defect == "source":
+                    release["assets"][0]["browser_download_url"] = (
+                        release["assets"][0]["browser_download_url"].replace("Snapshot-v1.0.2", "v1.0.2")
+                    )
+                else:
+                    transport.files[checksum_url] = b"x" * len(transport.files[checksum_url])
+                with self.assertRaises(updates.UpdateError):
+                    self.check(service, channel="snapshot")
+                expected = [updates.RELEASES_API]
+                if defect == "checksum":
+                    expected.append(checksum_url)
+                self.assertEqual(transport.calls, expected)
+
+    def test_all_platform_kinds_verify_both_assets_and_sums(self):
+        for platform, kinds in (("windows", ("setup", "msi")), ("linux", ("deb", "tar"))):
+            for kind in kinds:
+                with self.subTest(platform=platform, kind=kind):
+                    service, transport, _, release = self.service(platform)
+                    offer = self.check(service, platform=platform, kind=kind)
+                    self.assertEqual((offer.platform, offer.kind), (platform, kind))
+                    self.assertEqual(offer.sha256, sha(transport.files[offer.url]))
+                    self.assertEqual(len(transport.calls), 2)
+                    release["assets"][0]["digest"] = "sha256:" + "0" * 64
+                    with self.assertRaises(updates.UpdateError):
+                        self.check(service, platform=platform, kind=kind)
+
+    def test_metadata_rejects_unsafe_or_ambiguous_assets(self):
+        for change in ("url", "size", "digest", "duplicate", "sums"):
+            with self.subTest(change=change):
+                service, transport, _, release = self.service()
+                asset = release["assets"][0]
+                if change == "url":
+                    asset["browser_download_url"] = "https://example.org/file.exe"
+                elif change == "size":
+                    asset["size"] = True
+                elif change == "digest":
+                    asset["digest"] = "sha256:bad"
+                elif change == "duplicate":
+                    release["assets"].append(dict(asset))
+                else:
+                    sums = release["assets"][-1]
+                    url = sums["browser_download_url"]
+                    transport.files[url] += b"extra\n"
+                with self.assertRaises(updates.UpdateError):
+                    self.check(service)
+        service, _, _, release = self.service()
+        release["draft"] = True
+        self.assertIsNone(self.check(service))
+
+    def test_github_asset_digest_hex_is_case_insensitive_and_normalized(self):
+        release, files = fixture()
+        for index, asset in enumerate(release["assets"]):
+            prefix, digest = asset["digest"].split(":", 1)
+            asset["digest"] = prefix + ":" + (
+                digest.upper() if index % 2 == 0
+                else "".join(char.upper() if offset % 2 else char
+                             for offset, char in enumerate(digest))
+            )
+        launcher = Mock()
+        service = updates.UpdateService(Transport([release], files), launcher)
+        offer = self.check(service)
+        self.assertEqual(offer.sha256, sha(files[offer.url]))
+        with tempfile.TemporaryDirectory() as folder:
+            verified = service.download(offer, folder, consent=True)
+            self.assertEqual(verified.path.read_bytes(), files[offer.url])
+        launcher.assert_not_called()
+
+    def test_github_asset_digest_prefix_width_and_hex_stay_strict(self):
+        for invalid in ("SHA256:" + "A" * 64, "sha256:" + "A" * 63,
+                        "sha256:" + "A" * 63 + "G", "sha256:" + "Ａ" * 64):
+            with self.subTest(digest=invalid):
+                service, transport, _, release = self.service()
+                release["assets"][0]["digest"] = invalid
+                with self.assertRaises(updates.UpdateError):
+                    self.check(service)
+                self.assertEqual(transport.calls, [updates.RELEASES_API])
+
+    def test_checksum_rows_and_redirects_are_strict(self):
+        digest = "a" * 64
+        for data in (f"{digest}  a\n{digest}  a\n", f"{digest}  ../a\n", f"{digest}  a\n"):
+            with self.subTest(data=data), self.assertRaises(updates.UpdateError):
+                updates._sum_rows(data.encode(), ("a", "b"))
+        self.assertTrue(updates._safe_redirect("https://release-assets.githubusercontent.com/file?x=1"))
+        for url in ("http://release-assets.githubusercontent.com/file",
+                    "https://release-assets.githubusercontent.com.evil.test/file",
+                    "https://user@release-assets.githubusercontent.com/file",
+                    "https://release-assets.githubusercontent.com:443/file",
+                    "https://release-assets.githubusercontent.com/\nfile"):
+            with self.subTest(url=url):
+                self.assertFalse(updates._safe_redirect(url))
+
+    def test_json_rejects_duplicate_keys_and_nonfinite_values(self):
+        for data in (b'{"key": 1, "key": 2}', b'{"value": NaN}', b'\xff'):
+            with self.subTest(data=data), self.assertRaises(updates.UpdateError):
+                updates._json(data)
+
+    def test_download_install_require_bound_objects_and_separate_consent(self):
+        service, transport, launcher, _ = self.service()
+        offer = self.check(service)
+        with tempfile.TemporaryDirectory() as folder:
+            count = len(transport.calls)
+            with self.assertRaises(updates.UpdateError):
+                service.download(offer, folder, consent=False)
+            with self.assertRaises(updates.UpdateError):
+                service.download(replace(offer), folder, consent=True)
+            with self.assertRaises(updates.UpdateError):
+                service.download(offer, folder, consent=True, cancel=lambda: True)
+            self.assertEqual(len(transport.calls), count)
+            verified = service.download(offer, folder, consent=True)
+            self.assertEqual(verified.path.read_bytes(), transport.files[offer.url])
+            with self.assertRaises(updates.UpdateError):
+                service.download(offer, folder, consent=True)
+            with self.assertRaises(updates.UpdateError):
+                service.install(verified, consent=False)
+            with self.assertRaises(updates.UpdateError):
+                service.install(replace(verified), consent=True)
+            launcher.assert_not_called()
+            service.install(verified, consent=True)
+            launcher.assert_called_once_with(verified.path, offer)
+            with self.assertRaises(updates.UpdateError):
+                service.install(verified, consent=True)
+
+    def test_corrupt_or_cancelled_download_and_changed_file_never_launch(self):
+        service, transport, launcher, _ = self.service()
+        offer = self.check(service)
+        original = transport.files[offer.url]
+        with tempfile.TemporaryDirectory() as folder:
+            transport.files[offer.url] = b"x" * len(original)
+            with self.assertRaises(updates.UpdateError):
+                service.download(offer, folder, consent=True)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+            transport.files[offer.url] = original
+            verified = service.download(offer, folder, consent=True)
+            verified.path.write_bytes(b"x" * len(original))
+            with self.assertRaises(updates.UpdateError):
+                service.install(verified, consent=True)
+            launcher.assert_not_called()
+
+    def test_cancel_during_download_and_existing_file_are_preserved(self):
+        service, transport, launcher, _ = self.service()
+        offer = self.check(service)
+        with tempfile.TemporaryDirectory() as folder:
+            calls = []
+
+            def cancel():
+                calls.append(None)
+                return len(calls) >= 3
+
+            with self.assertRaises(updates.UpdateError):
+                service.download(offer, folder, consent=True, cancel=cancel)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+            destination = Path(folder) / offer.name
+            destination.write_bytes(b"existing synthetic file")
+            count = len(transport.calls)
+            with self.assertRaises(updates.UpdateError):
+                service.download(offer, folder, consent=True)
+            self.assertEqual(destination.read_bytes(), b"existing synthetic file")
+            self.assertEqual(len(transport.calls), count)
+            launcher.assert_not_called()
+
+    def test_failed_part_verification_never_publishes(self):
+        service, _, launcher, _ = self.service()
+        offer = self.check(service)
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(updates, "_verify_file", side_effect=updates.UpdateError("synthetic")):
+                with self.assertRaises(updates.UpdateError):
+                    service.download(offer, folder, consent=True)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+            launcher.assert_not_called()
+
+    def test_revocation_at_transport_boundary_blocks_check_and_checksum(self):
+        release, files = fixture()
+        for completed, expected in ((0, []), (1, [updates.RELEASES_API])):
+            with self.subTest(completed=completed):
+                cancellation = updates.UpdateCancellation()
+
+                class TransportRevokedAtBinding(Transport):
+                    @property
+                    def open(self):
+                        if len(self.calls) == completed:
+                            cancellation.set()
+                        return super().open
+
+                transport = TransportRevokedAtBinding([release], files)
+                launcher = Mock()
+                service = updates.UpdateService(transport, launcher)
+                with self.assertRaisesRegex(updates.UpdateError, "Update cancelled"):
+                    self.check(service, cancel=cancellation)
+                self.assertEqual(transport.calls, expected)
+                self.assertIsNone(service._offer)
+                launcher.assert_not_called()
+
+    def test_revocation_at_transport_boundary_blocks_installer_download(self):
+        release, files = fixture()
+        cancellation = updates.UpdateCancellation()
+
+        class TransportRevokedAtBinding(Transport):
+            @property
+            def open(self):
+                if len(self.calls) == 2:
+                    cancellation.set()
+                return super().open
+
+        transport = TransportRevokedAtBinding([release], files)
+        launcher = Mock()
+        service = updates.UpdateService(transport, launcher)
+        offer = self.check(service, cancel=cancellation)
+        before_download = tuple(transport.calls)
+        self.assertEqual(len(before_download), 2)
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(updates.UpdateError, "Update cancelled"):
+                service.download(offer, folder, consent=True, cancel=cancellation)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+        self.assertEqual(tuple(transport.calls), before_download)
+        self.assertIsNone(service._verified)
+        launcher.assert_not_called()
+
+    def test_revocation_during_native_opener_setup_prevents_https_dispatch(self):
+        cancellation = updates.UpdateCancellation()
+        build_opener = updates.build_opener
+
+        def build_and_revoke(*handlers):
+            opener = build_opener(*handlers)
+            cancellation.set()
+            return opener
+
+        service = updates.UpdateService()
+        with patch.object(updates, "build_opener", side_effect=build_and_revoke), \
+                patch.object(updates.HTTPSHandler, "https_open") as send:
+            with self.assertRaisesRegex(updates.UpdateError, "Update cancelled"):
+                self.check(service, cancel=cancellation)
+        send.assert_not_called()
+        self.assertIsNone(service._offer)
+
+    def test_native_https_redirect_claims_each_checksum_and_download_request(self):
+        release, files = fixture()
+        sums_url = next(url for url in files if url.endswith("/SHA256SUMS.txt"))
+        installer_url = next(url for url in files if url.endswith("-setup.exe"))
+        redirect_url = "https://release-assets.githubusercontent.com/synthetic-file"
+
+        for target in (sums_url, installer_url):
+            for revoke in (False, True):
+                with self.subTest(download=target == installer_url, revoke=revoke):
+                    cancellation = updates.UpdateCancellation()
+                    requested = []
+
+                    class RedirectBody(io.BytesIO):
+                        def read(self, *args):
+                            if revoke:
+                                # Revocation can take the lock while a response is in flight.
+                                self_test.assertTrue(cancellation._lock.acquire(blocking=False))
+                                cancellation._lock.release()
+                                cancellation.set()
+                            return super().read(*args)
+
+                    self_test = self
+
+                    def fake_send(_handler, request):
+                        url = request.full_url
+                        requested.append(url)
+                        headers = Message()
+                        if url == target:
+                            headers["Location"] = redirect_url
+                            response = addinfourl(RedirectBody(b""), headers, url, 302)
+                        else:
+                            data = (json.dumps([release]).encode() if url == updates.RELEASES_API
+                                    else files[target if url == redirect_url else url])
+                            response = addinfourl(io.BytesIO(data), headers, url, 200)
+                        response.msg = "Synthetic response"
+                        return response
+
+                    launcher = Mock()
+                    service = updates.UpdateService(launcher=launcher)
+                    with patch.object(updates.HTTPSHandler, "https_open", autospec=True,
+                                      side_effect=fake_send):
+                        if target == sums_url and revoke:
+                            with self.assertRaisesRegex(updates.UpdateError, "Update cancelled"):
+                                self.check(service, cancel=cancellation)
+                        else:
+                            offer = self.check(service, cancel=cancellation)
+                            self.assertEqual(offer.url, installer_url)
+                            if target == installer_url:
+                                with tempfile.TemporaryDirectory() as folder:
+                                    if revoke:
+                                        with self.assertRaisesRegex(updates.UpdateError, "Update cancelled"):
+                                            service.download(offer, folder, consent=True, cancel=cancellation)
+                                        self.assertEqual(list(Path(folder).iterdir()), [])
+                                    else:
+                                        verified = service.download(offer, folder, consent=True,
+                                                                    cancel=cancellation)
+                                        self.assertEqual(verified.path.read_bytes(), files[installer_url])
+                    expected = [updates.RELEASES_API, sums_url]
+                    if target == installer_url:
+                        expected.append(installer_url)
+                    if not revoke:
+                        expected.append(redirect_url)
+                    self.assertEqual(requested, expected)
+                    if revoke:
+                        self.assertIsNone(service._verified)
+                        if target == sums_url:
+                            self.assertIsNone(service._offer)
+                    launcher.assert_not_called()
+
+    def test_revocation_before_check_never_opens_transport(self):
+        service, transport, launcher, _ = self.service()
+        cancellation = updates.UpdateCancellation()
+        cancellation.set()
+        with self.assertRaises(updates.UpdateError):
+            self.check(service, cancel=cancellation)
+        self.assertEqual(transport.calls, [])
+        self.assertIsNone(service._offer)
+        launcher.assert_not_called()
+
+    def test_revocation_at_publication_does_not_create_destination(self):
+        service, _, launcher, _ = self.service()
+        offer = self.check(service)
+        cancellation = updates.UpdateCancellation()
+        regular_path = updates._regular_path
+        with tempfile.TemporaryDirectory() as folder:
+            directory_checks = []
+
+            def revoke_on_final_directory_check(path):
+                result = regular_path(path)
+                if Path(path) == Path(folder):
+                    directory_checks.append(path)
+                    if len(directory_checks) == 2:
+                        cancellation.set()
+                return result
+
+            with patch.object(updates, "_regular_path", side_effect=revoke_on_final_directory_check), \
+                    patch.object(updates.os, "link") as link:
+                with self.assertRaises(updates.UpdateError):
+                    service.download(offer, folder, consent=True, cancel=cancellation)
+            self.assertEqual(len(directory_checks), 2)
+            link.assert_not_called()
+            self.assertEqual(list(Path(folder).iterdir()), [])
+            self.assertIsNone(service._verified)
+            launcher.assert_not_called()
+
+    def test_revocation_after_reverification_never_launches(self):
+        service, _, launcher, _ = self.service()
+        offer = self.check(service)
+        cancellation = updates.UpdateCancellation()
+        verify_file = updates._verify_file
+        with tempfile.TemporaryDirectory() as folder:
+            verified = service.download(offer, folder, consent=True)
+
+            def revoke_after_verification(path, checked_offer, cancel):
+                verify_file(path, checked_offer, cancel)
+                cancellation.set()
+
+            with patch.object(updates, "_verify_file", side_effect=revoke_after_verification):
+                with self.assertRaises(updates.UpdateError):
+                    service.install(verified, consent=True, cancel=cancellation)
+            launcher.assert_not_called()
+            self.assertEqual(sha(verified.path.read_bytes()), offer.sha256)
+
+    def test_windows_setup_download_publishes_one_private_file_and_locks_it_at_handoff(self):
+        release, files = fixture()
+        service = updates.UpdateService(Transport([release], files))
+        offer = self.check(service, kind="setup")
+        with tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder).resolve(strict=True)
+            pinned = []
+
+            def pin(path, leases, *, directory):
+                pinned.append(path)
+                leases.callback(pinned.remove, path)
+                return None if directory else leases.enter_context(path.open("rb"))
+
+            child = Mock()
+            with patch.object(updates, "os", Mock(wraps=os)) as host_os:
+                host_os.name = "nt"
+                verified = service.download(offer, destination, consent=True)
+                self.assertEqual(verified.path.parent.parent, destination)
+                self.assertTrue(verified.path.parent.name.startswith(".shadowplayer-update-"))
+
+                def observe_launch(argv, *, shell, close_fds):
+                    self.assertFalse(shell)
+                    self.assertTrue(close_fds)
+                    self.assertEqual(argv, [str(verified.path)])
+                    self.assertIn(verified.path, pinned)
+                    self.assertIn(verified.path.parent, pinned)
+                    self.assertEqual(verified.path.read_bytes(), files[offer.url])
+                    self.assertEqual(list(destination.rglob("*" + offer.name)), [verified.path])
+                    return child
+
+                with patch.object(updates, "_windows_path_locker", return_value=pin), \
+                        patch.object(updates.subprocess, "Popen", side_effect=observe_launch) as launch:
+                    self.assertIs(service.install(verified, consent=True), child)
+                launch.assert_called_once()
+            self.assertIsNone(service._verified)
+            self.assertEqual(list(verified.path.parent.iterdir()), [verified.path])
+            self.assertEqual(pinned, [])
+            child.wait.assert_not_called()
+
+    def test_windows_setup_does_not_launch_a_replacement_private_directory(self):
+        release, files = fixture()
+        service = updates.UpdateService(Transport([release], files))
+        offer = self.check(service, kind="setup")
+        with tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder).resolve(strict=True)
+            with patch.object(updates, "os", Mock(wraps=os)) as host_os:
+                host_os.name = "nt"
+                verified = service.download(offer, destination, consent=True)
+                retained = verified.path.parent.rename(destination / "retained")
+                verified.path.parent.mkdir(mode=0o700)
+                verified.path.write_bytes(files[offer.url])
+                with patch.object(updates, "_windows_path_locker") as lock, \
+                        patch.object(updates.subprocess, "Popen") as launch:
+                    with self.assertRaisesRegex(updates.UpdateError, "Open the verified download manually"):
+                        service.install(verified, consent=True)
+                lock.assert_not_called()
+                launch.assert_not_called()
+            self.assertEqual((retained / offer.name).read_bytes(), files[offer.url])
+
+    def test_windows_setup_cancel_removes_its_private_download_and_never_overwrites(self):
+        release, files = fixture()
+        service = updates.UpdateService(Transport([release], files))
+        offer = self.check(service, kind="setup")
+        cancellation = updates.UpdateCancellation()
+        verify_file = updates._verify_file
+
+        def revoke_after_verification(path, checked_offer, cancel):
+            verify_file(path, checked_offer, cancel)
+            cancellation.set()
+
+        with tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder).resolve(strict=True)
+            with patch.object(updates, "os", Mock(wraps=os)) as host_os:
+                host_os.name = "nt"
+                with patch.object(updates, "_verify_file", side_effect=revoke_after_verification):
+                    with self.assertRaisesRegex(updates.UpdateError, "Update cancelled"):
+                        service.download(offer, destination, consent=True, cancel=cancellation)
+                self.assertEqual(list(destination.iterdir()), [])
+                existing = destination / offer.name
+                existing.write_bytes(b"existing download")
+                with self.assertRaisesRegex(updates.UpdateError, "destination already exists"):
+                    service.download(offer, destination, consent=True)
+                self.assertEqual(list(destination.iterdir()), [existing])
+                self.assertEqual(existing.read_bytes(), b"existing download")
+            self.assertIsNone(service._verified)
+
+    def test_windows_msi_remains_a_verified_manual_install_with_no_process_wait(self):
+        release, files = fixture()
+        service = updates.UpdateService(Transport([release], files))
+        offer = self.check(service, kind="msi")
+        with tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder).resolve(strict=True)
+            with patch.object(updates, "os", Mock(wraps=os)) as host_os, \
+                    patch.object(updates.subprocess, "Popen") as launch:
+                host_os.name = "nt"
+                verified = service.download(offer, destination, consent=True)
+                with self.assertRaisesRegex(updates.UpdateError, "Open the verified download manually"):
+                    service.install(verified, consent=True)
+            launch.assert_not_called()
+            self.assertIs(service._verified, verified)
+            self.assertEqual(list(destination.iterdir()), [verified.path])
+            self.assertEqual(verified.path.read_bytes(), files[offer.url])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX ownership is native.")
+    def test_linux_deb_handoff_accepts_only_a_private_verified_regular_file(self):
+        for change in (None, "ordinary", "directory", "file", "hardlink", "redirect", "bytes"):
+            with self.subTest(change=change):
+                # A shared /tmp ancestor intentionally fails the product protection check.
+                with tempfile.TemporaryDirectory(dir=Path.home().resolve(strict=True)) as folder:
+                    release, files = fixture(platform="linux")
+                    service = updates.UpdateService(Transport([release], files))
+                    offer = self.check(service, platform="linux")
+                    destination = Path(folder)
+                    if change == "ordinary":
+                        destination.chmod(0o755)
+                    verified = service.download(offer, destination, consent=True)
+                    if change == "ordinary":
+                        self.assertEqual(verified.path.parent.parent, destination)
+                        self.assertEqual(list(destination.iterdir()), [verified.path.parent])
+                        self.assertEqual(stat.S_IMODE(verified.path.parent.stat().st_mode), 0o700)
+                        self.assertEqual(list(verified.path.parent.iterdir()), [verified.path])
+                    elif change == "directory":
+                        destination.chmod(0o750)
+                    elif change == "file":
+                        verified.path.chmod(0o640)
+                    elif change == "hardlink":
+                        os.link(verified.path, destination / "alias")
+                    elif change == "redirect":
+                        original = verified.path.rename(destination / "original")
+                        verified.path.symlink_to(original.name)
+                    elif change == "bytes":
+                        verified.path.write_bytes(b"x" * offer.size)
+                    with patch.object(updates.subprocess, "Popen") as launch:
+                        if change in (None, "ordinary"):
+                            self.assertIs(service.install(verified, consent=True), launch.return_value)
+                            launch.assert_called_once_with(
+                                ["/usr/bin/xdg-open", str(verified.path)], shell=False, close_fds=True,
+                            )
+                        else:
+                            with self.assertRaises(updates.UpdateError):
+                                service.install(verified, consent=True)
+                            launch.assert_not_called()
+                            self.assertTrue(verified.path.exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX ownership is native.")
+    def test_linux_deb_cancel_cleans_the_private_subdirectory_and_shared_paths_stay_manual(self):
+        release, files = fixture(platform="linux")
+        service = updates.UpdateService(Transport([release], files))
+        offer = self.check(service, platform="linux")
+        cancellation = updates.UpdateCancellation()
+        verify_file = updates._verify_file
+
+        def revoke_after_verification(path, checked_offer, cancel):
+            verify_file(path, checked_offer, cancel)
+            cancellation.set()
+
+        with tempfile.TemporaryDirectory(dir=Path.home().resolve(strict=True)) as folder:
+            destination = Path(folder)
+            destination.chmod(0o755)
+            with patch.object(updates, "_verify_file", side_effect=revoke_after_verification):
+                with self.assertRaisesRegex(updates.UpdateError, "Update cancelled"):
+                    service.download(offer, destination, consent=True, cancel=cancellation)
+            self.assertEqual(list(destination.iterdir()), [])
+            destination.chmod(0o770)
+            verified = service.download(offer, destination, consent=True)
+            with patch.object(updates.subprocess, "Popen") as launch:
+                with self.assertRaisesRegex(updates.UpdateError, "Open the verified download manually"):
+                    service.install(verified, consent=True)
+            launch.assert_not_called()
+            self.assertEqual(list(destination.iterdir()), [verified.path])
+            self.assertEqual(verified.path.read_bytes(), files[offer.url])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux dispatch selects the DEB handoff.")
+    def test_revocation_or_path_replacement_after_verification_blocks_native_handoff(self):
+        for reason in ("revoked", "replacement"):
+            with self.subTest(reason=reason):
+                release, files = fixture(platform="linux")
+                service = updates.UpdateService(Transport([release], files))
+                offer = self.check(service, platform="linux")
+                cancellation = updates.UpdateCancellation()
+                protect = updates._private_linux_installer
+                with tempfile.TemporaryDirectory(dir=Path.home().resolve(strict=True)) as folder:
+                    destination = Path(folder)
+                    verified = service.download(offer, destination, consent=True)
+
+                    @contextmanager
+                    def interpose(path, checked_offer, cancel):
+                        with protect(path, checked_offer, cancel) as guard:
+                            if reason == "revoked":
+                                cancellation.set()
+                            else:
+                                path.rename(destination / "retained")
+                                with path.open("xb") as stream:
+                                    stream.write(files[offer.url])
+                                path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+                            yield guard
+
+                    with patch.object(updates, "_private_linux_installer", side_effect=interpose), \
+                            patch.object(updates.subprocess, "Popen") as launch:
+                        with self.assertRaises(updates.UpdateError):
+                            service.install(verified, consent=True, cancel=cancellation)
+                    launch.assert_not_called()
+                    self.assertEqual(verified.path.read_bytes(), files[offer.url])
+                    self.assertIs(service._verified, verified)
+
+    def test_failed_launch_consumes_permission_and_keeps_download(self):
+        service, _, launcher, _ = self.service()
+        launcher.side_effect = OSError("synthetic handler failure")
+        offer = self.check(service)
+        with tempfile.TemporaryDirectory() as folder:
+            verified = service.download(offer, folder, consent=True)
+            with self.assertRaises(updates.UpdateError):
+                service.install(verified, consent=True)
+            with self.assertRaises(updates.UpdateError):
+                service.install(verified, consent=True)
+            self.assertEqual(sha(verified.path.read_bytes()), offer.sha256)
+            launcher.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

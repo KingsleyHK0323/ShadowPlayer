@@ -479,38 +479,52 @@ def _assert_language_not_persisted(profile: Path) -> None:
 
 
 def _assert_identity(root, code: str) -> None:
+    from verify_shell_common import button, open_navigation
+
     labels = [widget for widget in _widgets(root)
               if widget.winfo_class() == "TLabel" and str(widget.cget("text")) == "SHADOWPLAYER"]
     _check(len(labels) == 1, "IMMUTABLE", "BRAND_VALUE_CHANGED")
-    identity = _buttons(root, "KingsleyHK0323  ↗", mapped=True)
-    _check(len(identity) == 1, "IMMUTABLE", "ACCOUNT_IDENTITY_CHANGED")
+    home = _navigation_buttons(root, code)[EXPECTED_NAVIGATION[code][0]]
+    open_navigation(root, home)
+    identity = button(home.master, "KingsleyHK0323  ↗", direct=True)
+    _check(identity.winfo_viewable() == 1, "IMMUTABLE", "ACCOUNT_IDENTITY_CHANGED")
 
 
 def _navigation_buttons(root, code: str):
-    labels = EXPECTED_NAVIGATION[code]
-    result = {}
-    for label in labels:
-        result[label] = _one_button(root, label, "NAVIGATION", "PAGE_BUTTON_NOT_UNIQUE")
-    return result
+    from verify_shell_common import navigation
+
+    return navigation(root, EXPECTED_NAVIGATION[code])
 
 
 def _visit_navigation(root, code: str) -> None:
+    from verify_shell_common import SELECTED_STYLE, open_navigation, reveal
+
     buttons = _navigation_buttons(root, code)
     for label, button in buttons.items():
+        open_navigation(root, button)
+        reveal(root, button)
         button.invoke()
         root.update()
         selected = tuple(
             page for page, candidate in buttons.items()
-            if str(candidate.cget("style")) == "Accent.TButton"
+            if str(candidate.cget("style")) == SELECTED_STYLE
         )
         _check(selected == (label,), "NAVIGATION", "PAGE_SELECTION_MISMATCH")
 
 
 def _open_settings(root, code: str):
+    from verify_shell_common import button, check_update_settings, open_navigation, reveal
+
     before = _top_levels(root)
-    _one_button(root, SETTINGS_LABELS[code], "SETTINGS", "SETTINGS_BUTTON_NOT_UNIQUE").invoke()
+    home = _navigation_buttons(root, code)[EXPECTED_NAVIGATION[code][0]]
+    open_navigation(root, home)
+    settings = button(home.master, SETTINGS_LABELS[code], direct=True)
+    reveal(root, settings)
+    settings.invoke()
     root.update()
-    return _new_top_level(root, before, "SETTINGS", "SETTINGS_DIALOG_NOT_OPENED")
+    dialog = _new_top_level(root, before, "SETTINGS", "SETTINGS_DIALOG_NOT_OPENED")
+    check_update_settings(dialog, code)
+    return dialog
 
 
 def _check_display_language_label(dialog, code: str) -> None:
@@ -524,7 +538,11 @@ def _check_display_language_label(dialog, code: str) -> None:
 
 
 def _storage_checks(dialog, code: str):
-    choices = [widget for widget in _widgets(dialog) if widget.winfo_class() == "TCheckbutton"]
+    choices = [
+        widget for widget in _widgets(dialog)
+        if widget.winfo_class() == "TCheckbutton"
+        and str(widget.cget("text")) == STORAGE_LABELS[code]
+    ]
     _check(len(choices) == 1, "CONSENT", "STORAGE_CHOICE_COUNT_MISMATCH")
     _check(str(choices[0].cget("text")) == STORAGE_LABELS[code],
            "CONSENT", "STORAGE_CHOICE_TEXT_MISMATCH")
@@ -616,11 +634,12 @@ def _close_settings(dialog, root, code: str) -> None:
 
 
 def _open_ai_configuration(root, language, code: str):
+    from verify_shell_common import SELECTED_STYLE
+
     before = _top_levels(root)
     ai_label = EXPECTED_NAVIGATION[code][4]
-    navigation = _buttons(root, ai_label, mapped=True)
-    _check(len(navigation) == 1, "MODEL", "AI_PAGE_BUTTON_NOT_UNIQUE")
-    _check(str(navigation[0].cget("style")) == "Accent.TButton",
+    navigation = _navigation_buttons(root, code)[ai_label]
+    _check(str(navigation.cget("style")) == SELECTED_STYLE,
            "MODEL", "AI_PAGE_NOT_SELECTED")
     title_labels = [
         widget for widget in _widgets(root)
@@ -639,8 +658,13 @@ def _open_ai_configuration(root, language, code: str):
 
 
 def _read_model_values(root, language, ai_assist, code: str, state) -> None:
+    from verify_shell_common import open_navigation, reveal
+
     ai_label = EXPECTED_NAVIGATION[code][4]
-    _one_button(root, ai_label, "MODEL", "AI_ASSIST_BUTTON_NOT_UNIQUE").invoke()
+    ai_button = _navigation_buttons(root, code)[ai_label]
+    open_navigation(root, ai_button)
+    reveal(root, ai_button)
+    ai_button.invoke()
     root.update()
     dialog = _open_ai_configuration(root, language, code)
     provider_values = tuple(ai_assist.PROVIDER_LABELS.values())
@@ -687,8 +711,13 @@ def _read_model_values(root, language, ai_assist, code: str, state) -> None:
 
 
 def _monitor_data_entry(root, language, code: str, state) -> None:
+    from verify_shell_common import open_navigation, reveal
+
     monitor_label = EXPECTED_NAVIGATION[code][1]
-    _one_button(root, monitor_label, "DATA", "MONITOR_BUTTON_NOT_UNIQUE").invoke()
+    monitor_button = _navigation_buttons(root, code)[monitor_label]
+    open_navigation(root, monitor_button)
+    reveal(root, monitor_button)
+    monitor_button.invoke()
     root.update()
     record_label = RECORD_EXAMPLE_LABELS[code]
     record_button = _one_button(root, record_label, "DATA", "RECORD_BUTTON_NOT_UNIQUE")
@@ -747,6 +776,7 @@ def _monitor_data_entry(root, language, code: str, state) -> None:
 
 
 # OpenAI-Codex_SourceCode04
+# OpenAI-Codex_SourceCode02
 def _verify_isolated_synthetic_digit_strip_controls(root) -> None:
     """Exercise real Tk digit controls with borrowed in-memory frames only."""
     from PIL import Image, ImageDraw
@@ -1045,6 +1075,7 @@ def _blocked_call_failure_code(categories) -> str:
 
 
 def _run() -> int:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
         profile = _validate_host()
     except _CheckFailure as error:
@@ -1312,6 +1343,9 @@ def _run() -> int:
 
     try:
         with ExitStack() as stack:
+            from verify_shell_common import declined_update_checks
+
+            stack.enter_context(declined_update_checks())
             stack.enter_context(patch.object(tk.Tk, "mainloop", new=hooked_mainloop))
             stack.enter_context(patch.object(privacy_notice, "notice_acceptance_path",
                                              new=lambda: notice_path))

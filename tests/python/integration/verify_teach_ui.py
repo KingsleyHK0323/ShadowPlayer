@@ -13,19 +13,22 @@ hierarchy. Calling invoke() does not establish monitor visibility or physical
 clickability.
 
 Signature: OpenAI-Codex_qa_teach_flow
+Signature: OpenAI-Codex_SourceCode01
 """
 
 from __future__ import annotations
 
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from functools import wraps
-from io import StringIO
+from io import BytesIO, StringIO
 import hashlib
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
+from zipfile import ZipFile
 
 
 UI_TIMEOUT_MS = 80_000
@@ -127,6 +130,105 @@ def _validate_host() -> tuple[Path, Path]:
     return runner_temp, source_root
 
 
+class _LinuxWallTimeout(BaseException):
+    pass
+
+
+def _verify_local_xvfb(display_name: str, authority: Path) -> None:
+    """Check the process serving this local display before making any X11 request."""
+    import re
+    import socket
+    import stat
+    import struct
+
+    display = re.fullmatch(r":([0-9]{1,5})(?:\.0)?", display_name)
+    _check(display is not None, "X11", "LOCAL_DISPLAY_REQUIRED")
+    try:
+        info = authority.lstat()
+        parent = authority.parent.lstat()
+        private_parent = (stat.S_ISDIR(parent.st_mode) and parent.st_uid == os.getuid()
+                          and parent.st_mode & 0o077 == 0)
+        _check(authority.is_absolute() and authority.resolve(strict=True) == authority
+               and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+               and info.st_mode & 0o022 == 0
+               and (info.st_mode & 0o077 == 0 or private_parent),
+               "X11", "XAUTHORITY_NOT_PRIVATE")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(2)
+            connection.connect(f"/tmp/.X11-unix/X{display.group(1)}")
+            credentials = connection.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"),
+            )
+        pid, uid, _gid = struct.unpack("3i", credentials)
+        _check(pid > 0 and uid == os.getuid(), "X11", "DISPLAY_PEER_NOT_OWNED")
+        process = Path("/proc") / str(pid)
+        _check(Path(os.readlink(process / "exe")) == Path("/usr/bin/Xvfb"),
+               "X11", "XVFB_PROCESS_REQUIRED")
+        with (process / "cmdline").open("rb") as arguments:
+            raw = arguments.read(4097)
+        _check(0 < len(raw) <= 4096 and raw.endswith(b"\0"), "X11", "XVFB_ARGUMENTS_INVALID")
+        argv = raw[:-1].split(b"\0")
+        pairs = tuple(zip(argv, argv[1:]))
+        _check(os.fsencode(":" + display.group(1)) in argv
+               and (b"-auth", os.fsencode(authority)) in pairs
+               and (b"-nolisten", b"tcp") in pairs,
+               "X11", "XVFB_ARGUMENTS_MISMATCH")
+    except (OSError, ValueError, struct.error):
+        raise _CheckFailure("X11", "XVFB_IDENTITY_UNAVAILABLE", sys._getframe().f_lineno) from None
+
+
+def _validate_linux_host():
+    _check(sys.platform == "linux" and sys.implementation.name == "cpython",
+           "HOST", "LINUX_CPYTHON_REQUIRED")
+    _check(len(sys.argv) == 1, "HOST", "ARGUMENTS_NOT_ALLOWED")
+    _check(sys.flags.isolated == 1, "HOST", "ISOLATED_MODE_REQUIRED")
+    _check(sys.flags.dont_write_bytecode == 1, "HOST", "NO_BYTECODE_MODE_REQUIRED")
+    _check(os.environ.get("GITHUB_ACTIONS") == "true"
+           and os.environ.get("GITHUB_REPOSITORY") == "KingsleyHK0323/ShadowPlayer"
+           and os.environ.get("GITHUB_REF") == "refs/heads/Source_Code"
+           and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+           and os.environ.get("RUNNER_OS") == "Linux"
+           and os.environ.get("SHADOWPLAYER_HOSTED_UI") == "1",
+           "HOST", "RUNNER_IDENTITY_MISMATCH")
+    checkout = os.environ.get("GITHUB_WORKSPACE")
+    _check(bool(checkout), "HOST", "GITHUB_WORKSPACE_REQUIRED")
+    source = Path(checkout).resolve(strict=True)
+    script = Path(__file__).resolve(strict=True)
+    helpers = source / "tests" / "python" / "integration"
+    helper = helpers / "verify_linux_shell.py"
+    _check(script == helpers / "verify_teach_ui.py"
+           and helper.is_file() and helper.resolve(strict=True) == helper,
+           "HOST", "SOURCE_CHECKOUT_UNAVAILABLE")
+    sys.path.insert(0, str(helpers))
+    import verify_linux_shell as hosted_linux
+
+    try:
+        source_root, runner_temp = hosted_linux._validate_host()
+        _check(source_root == source, "HOST", "SOURCE_CHECKOUT_UNAVAILABLE")
+        _verify_local_xvfb(os.environ["DISPLAY"], Path(os.environ["XAUTHORITY"]))
+        hosted_linux._verify_openbox(os.environ["DISPLAY"])
+    except hosted_linux._CheckFailure as error:
+        raise _CheckFailure(error.stage, error.code, error.line) from None
+    return runner_temp, source_root, hosted_linux
+
+
+def _install_linux_sandbox(hosted_linux, sandbox, runner_temp) -> None:
+    _check(sandbox.parent == runner_temp and not sandbox.is_symlink(),
+           "ISOLATION", "SANDBOX_OUTSIDE_RUNNER_TEMP")
+    try:
+        hosted_linux._install_private_environment(sandbox, runner_temp)
+    except hosted_linux._CheckFailure as error:
+        raise _CheckFailure(error.stage, error.code, error.line) from None
+    for variable, relative in (
+        ("HOME", "home"), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
+        ("XDG_STATE_HOME", "state"), ("TMPDIR", "tmp"),
+    ):
+        path = sandbox / relative
+        _check(os.environ.get(variable) == str(path) and path.is_dir()
+               and path.resolve(strict=True) == path and path.stat().st_mode & 0o077 == 0,
+               "ISOLATION", "PRIVATE_HOME_OR_XDG_INVALID")
+
+
 def _widgets(root):
     pending = [root]
     while pending:
@@ -156,7 +258,16 @@ def _buttons(root, label: str, *, include_unmapped: bool = False):
     return result
 
 def _button(root, label: str, stage: str, code: str):
-    matches = _buttons(root, label)
+    if root is root.winfo_toplevel() and label in (
+        "Home", "Game Monitor", "Teach", "Imitate", "AI assist", "Learning data",
+    ):
+        from verify_shell_common import navigation, open_navigation
+
+        button = navigation(root, (label,))[label]
+        open_navigation(root, button)
+        matches = [button]
+    else:
+        matches = _buttons(root, label)
     if root is not root.winfo_toplevel():
         matches = _buttons(root, label, include_unmapped=True)
     _check(len(matches) == 1, stage, code + "_NOT_UNIQUE")
@@ -285,8 +396,10 @@ def _page_from_title(root, title: str):
 
 
 def _require_active_navigation(root, label: str, stage: str, code: str):
+    from verify_shell_common import SELECTED_STYLE
+
     button = _button(root, label, stage, code)
-    _check(str(button.cget("style")) == "Accent.TButton",
+    _check(str(button.cget("style")) == SELECTED_STYLE,
            stage, code + "_NOT_ACTIVE")
     return button
 
@@ -407,7 +520,8 @@ def _safe_child_path(parent: Path, candidate: Path) -> bool:
         return False
 
 
-def _run_ui(runner_temp: Path, source_root: Path) -> None:
+def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     source_python = source_root / "src" / "python"
     entry = source_python / "shadowplayer_worker" / "app" / "scope_preview.py"
     _check(entry.is_file(), "IMPORT", "APP_ENTRY_MISSING")
@@ -424,6 +538,11 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
     from shadowplayer_worker.practice import visual_play
     from shadowplayer_worker.privacy import privacy_notice
     from shadowplayer_worker.providers import ai_assist, ollama_local
+
+    if linux:
+        from shadowplayer_worker.devices import linux_inputs, linux_windows, linux_xi2, window_action_linux
+        native_linux_factory = linux_windows.LinuxWindows
+        original_registered_tk = scope_preview._RegisteredTkModule.Tk
 
     state = {
         "failure": None,
@@ -455,6 +574,13 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
         "clear_stop_wait": 0,
         "deadline": 0.0,
         "overall_deadline": 0.0,
+        "owned_linux_roots": [],
+        "linux_registrations": {},
+        "linux_backends": [],
+        "linux_canvas_requests": 0,
+        "linux_scroll_verified": False,
+        "onboarding_started": None,
+        "first_imitation_ms": None,
     }
 
     class _SyntheticClock:
@@ -548,7 +674,13 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
 
     class _SyntheticCanvasCaptureWorker:
         def __init__(self, *, capture=None):
-            _check(capture is None, "ISOLATION", "UNEXPECTED_CANVAS_CAPTURE_ADAPTER")
+            self._linux_backend = getattr(capture, "__self__", None) if linux else None
+            if linux:
+                _check(type(self._linux_backend) is _OwnedLinuxWindowApi
+                       and getattr(capture, "__func__", None) is _OwnedLinuxWindowApi.capture_canvas,
+                       "ISOLATION", "LINUX_CANVAS_CAPTURE_ADAPTER_MISMATCH")
+            else:
+                _check(capture is None, "ISOLATION", "UNEXPECTED_CANVAS_CAPTURE_ADAPTER")
             self._generation = 0
             self._result = None
 
@@ -561,9 +693,15 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
             return False
 
         def request(self, window_handle, expected_size=None):
-            _check(expected_size is None, "ISOLATION", "UNEXPECTED_CAPTURE_SIZE")
+            if linux:
+                _check(expected_size == (480, 300), "ISOLATION", "LINUX_CAPTURE_SIZE_MISMATCH")
+            else:
+                _check(expected_size is None, "ISOLATION", "UNEXPECTED_CAPTURE_SIZE")
             _check(type(window_handle) is int and window_handle > 0,
                    "CAPTURE", "CANVAS_HANDLE_NOT_BOUND")
+            if linux:
+                self._linux_backend.verify_owned_canvas(window_handle)
+                state["linux_canvas_requests"] += 1
             if self._result is not None:
                 return False
             self._result = (
@@ -599,8 +737,67 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
             )
             raise RuntimeError("External window APIs are unavailable in this check")
 
+    class _OwnedLinuxWindowApi(_NoWindowApi):
+        """Allow only the production registration of tracked, synthetic Tk roots."""
+
+        def __init__(self):
+            self._registration_api = native_linux_factory()
+            state["linux_backends"].append(self)
+
+        def register_application_window(self, root):
+            _check(root in state["owned_linux_roots"]
+                   and root not in state["linux_registrations"]
+                   and root.winfo_ismapped() == 1 and root.winfo_viewable() == 1,
+                   "X11", "OWNED_TK_REGISTRATION_TARGET_INVALID")
+            result = self._registration_api.register_application_window(root)
+            _check(result is True, "X11", "OWNED_TK_REGISTRATION_FAILED")
+            state["linux_registrations"][root] = self
+            return True
+
+        def region_available(self):
+            return False
+
+        def capture_canvas(self, *_args, **_kwargs):
+            # The production wiring passes this callback to the synthetic worker.
+            # A call into the native capture adapter would violate this test boundary.
+            return self.__getattr__("capture_canvas")
+
+        def verify_owned_canvas(self, handle):
+            root = state["active_root"]
+            _check(state["linux_registrations"].get(root) is self,
+                   "CAPTURE", "CANVAS_ROOT_NOT_REGISTERED")
+            canvases = [
+                widget
+                for controller in state["controllers"].values()
+                if controller.widget.winfo_toplevel() is root
+                for widget in _widgets(controller.widget)
+                if widget.winfo_class() == "Canvas"
+                and int(widget.cget("width")) == 480 and int(widget.cget("height")) == 300
+                and widget.winfo_ismapped() == 1 and widget.winfo_viewable() == 1
+                and widget.winfo_id() == handle
+            ]
+            _check(len(canvases) == 1, "CAPTURE", "CANVAS_OUTSIDE_OWNED_SIGNAL_CATCH")
+
+        def close(self):
+            self._registration_api.close()
+
+    def _track_linux_root(adapter, *args, **kwargs):
+        root = original_registered_tk(adapter, *args, **kwargs)
+        state["owned_linux_roots"].append(root)
+        return root
+
+    def _synthetic_xi2_api(*, expected_root_xid):
+        matches = [root for root in state["linux_registrations"]
+                   if root not in state["destroyed_roots"]
+                   and root.winfo_exists() == 1 and root.winfo_id() == expected_root_xid]
+        _check(len(matches) == 1, "INPUT", "XI2_ROOT_NOT_REGISTERED")
+        return object()
+
     class _BlockedActionAdapter:
         def __init__(self, selected_window_api):
+            if linux:
+                _check(type(selected_window_api) is _OwnedLinuxWindowApi,
+                       "ISOLATION", "LINUX_WINDOW_ACTION_ADAPTER_MISMATCH")
             self._selected_window_api = selected_window_api
 
         def _deny(self, *_args, **_kwargs):
@@ -669,6 +866,9 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
             remember = _find_notice_checkbox(root, "Remember this decision on this device")
             continue_matches = _buttons(root, "Continue")
             _check(len(continue_matches) <= 1, "NOTICE", "CONTINUE_NOT_UNIQUE")
+            if linux:
+                _scroll_widget_into_view(root, agree)
+                _scroll_widget_into_view(root, remember)
             controls_reachable = (
                 root.winfo_ismapped() == 1
                 and _reachable_in_root(root, agree)
@@ -731,6 +931,51 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
         _check(controller is not None, "TEACH", "TEACH_CONTROLLER_MISSING")
         return controller.policy
 
+    def _verify_linux_canvas_view(root, canvas, stage, *, demonstrate_scroll=False):
+        if not linux:
+            return
+
+        def center_is_visible():
+            x = canvas.winfo_rootx() + canvas.winfo_width() // 2
+            y = canvas.winfo_rooty() + canvas.winfo_height() // 2
+            widget = canvas
+            while widget is not None:
+                if (widget.winfo_viewable() != 1
+                        or not widget.winfo_rootx() <= x < widget.winfo_rootx() + widget.winfo_width()
+                        or not widget.winfo_rooty() <= y < widget.winfo_rooty() + widget.winfo_height()):
+                    return False
+                if widget is root:
+                    return True
+                widget = widget.master
+            return False
+
+        if demonstrate_scroll and not state["linux_scroll_verified"]:
+            ancestor = canvas.master
+            while ancestor is not root and ancestor is not None:
+                if ancestor.winfo_class() == "Canvas":
+                    original_view = ancestor.yview()[0]
+                    for edge in (1.0, 0.0):
+                        ancestor.yview_moveto(edge)
+                        root.update_idletasks()
+                        if center_is_visible():
+                            continue
+                        hidden_view = ancestor.yview()[0]
+                        # Exercise the bound focus-reveal handler on the already
+                        # focused canvas without moving the top-level focus.
+                        canvas.event_generate("<FocusIn>", when="now")
+                        root.update_idletasks()
+                        if (center_is_visible()
+                                and abs(ancestor.yview()[0] - hidden_view) > 1e-6):
+                            state["linux_scroll_verified"] = True
+                            return
+                    ancestor.yview_moveto(original_view)
+                    root.update_idletasks()
+                ancestor = ancestor.master
+            raise _CheckFailure(stage, "LINUX_FOCUS_SCROLL_NOT_VERIFIED", sys._getframe().f_lineno)
+        canvas.event_generate("<FocusIn>", when="now")
+        root.update_idletasks()
+        _check(center_is_visible(), stage, "LINUX_SIGNAL_CATCH_CENTER_CLIPPED")
+
     def _start_teach(root, *, stage: str) -> None:
         _check(root.winfo_ismapped() == 1, stage, "APP_ROOT_NOT_MAPPED")
         focused = root.focus_get()
@@ -758,11 +1003,23 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                and all(session.keyboard_enabled for session in state["input_sessions"]),
                "INPUT", "KEYBOARD_SOURCE_NOT_AVAILABLE_AT_TEACH_START")
         _check(root.focus_get() is canvas, stage, "TEACH_CANVAS_NOT_FOCUSED")
-        canvas.event_generate("<KeyPress>", keysym="Right")
+        if linux:
+            _verify_linux_canvas_view(root, canvas, stage, demonstrate_scroll=True)
+            _send_teach_key(root, canvas, "Right", True)
+        else:
+            canvas.event_generate("<KeyPress>", keysym="Right")
         _check(state["failure"] is None, stage, "RIGHT_KEY_CALLBACK_FAILED")
         state["training_canvas"] = canvas
         state["training_action_phase"] = "right"
         state["phase_steps"] = 0
+
+    def _send_teach_key(root, canvas, key, pressed):
+        if linux:
+            backend = state["linux_registrations"].get(root)
+            _check(type(backend) is _OwnedLinuxWindowApi and root.focus_get() is canvas,
+                   "INPUT", "LINUX_SYNTHETIC_KEY_TARGET_NOT_FOCUSED")
+            backend.verify_owned_canvas(canvas.winfo_id())
+        _key(canvas, key, pressed)
 
     def _check_trained_policy(stage: str):
         controller = state["controllers"].get("Teach")
@@ -814,6 +1071,9 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
         start_button.invoke()
         root.update_idletasks()
         _check(root.focus_get() is canvas, stage, "IMITATE_CANVAS_NOT_FOCUSED")
+        if linux:
+            _verify_linux_canvas_view(root, canvas, stage)
+            _check(root.focus_get() is canvas, stage, "IMITATE_CANVAS_LOST_FOCUS")
         state["imitation_canvas"] = canvas
         state["imitation_initial_pad_left"] = _pad_left(canvas, visual_play)
         state["imitation_steps"] = 0
@@ -834,6 +1094,137 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
         ) == "Stopped", stage, "IMITATION_STOP_STATUS_NOT_SET")
         state["imitation_actions"].append(final_left)
 
+    def _review_export_dialog(dialog, decision: str):
+        cancel = _button(dialog, "Cancel", "EXPORT", "PREVIEW_CANCEL")
+        confirm = _button(dialog, "Confirm", "EXPORT", "PREVIEW_CONFIRM")
+        toggle = _button(dialog, "Show SHA-256 details", "EXPORT", "PREVIEW_DETAILS")
+        _check(all(button.winfo_toplevel() is dialog for button in (cancel, confirm, toggle)),
+               "EXPORT", "PREVIEW_CONTROL_OWNERSHIP")
+        _check(str(cancel.cget("default")) == "active"
+               and str(confirm.cget("default")) != "active"
+               and dialog.focus_lastfor() is cancel,
+               "EXPORT", "PREVIEW_CANCEL_NOT_DEFAULT")
+
+        texts = [widget for widget in _widgets(dialog)
+                 if isinstance(widget, tk.Text) and widget.winfo_toplevel() is dialog]
+        visible = [widget for widget in texts if widget.winfo_viewable()]
+        _check(len(texts) == 2 and len(visible) == 1
+               and all(str(widget.cget("state")) == "disabled" for widget in texts),
+               "EXPORT", "PREVIEW_DETAILS_NOT_COLLAPSED")
+        summary = visible[0].get("1.0", "end-1c")
+        details = next(widget for widget in texts if widget is not visible[0])
+        _check(summary.startswith(f"Destination: {zip_path.name} (.zip)\n")
+               and "manual_keyboard" in summary
+               and "format: v4" in summary.casefold()
+               and "demonstration row" in summary.casefold(),
+               "EXPORT", "EXPORT_PREVIEW_CONTENT_MISMATCH")
+
+        _check(_safe_child_path(isolated_root, zip_path) and not os.path.lexists(zip_path),
+               "EXPORT", "ZIP_WRITTEN_BEFORE_PREVIEW_DECISION")
+        if decision == "cancel":
+            cancel.invoke()
+            return ()
+        if decision == "escape":
+            _check(dialog.focus_get() is cancel and str(dialog) in cancel.bindtags()
+                   and bool(dialog.bind("<Escape>")),
+                   "EXPORT", "PREVIEW_ESCAPE_BINDING_NOT_REACHABLE")
+            _key(cancel, "Escape", True)
+            return ()
+        _check(decision == "confirm", "EXPORT", "UNEXPECTED_PREVIEW_DECISION")
+
+        toggle.invoke()
+        dialog.update_idletasks()
+        _check(details.winfo_viewable() == 1
+               and str(toggle.cget("text")) == "Hide SHA-256 details",
+               "EXPORT", "PREVIEW_DETAILS_NOT_EXPANDED")
+        hash_rows = tuple(details.get("1.0", "end-1c").splitlines())
+        _check(len(hash_rows) > 1 and hash_rows[0].startswith("Archive: ")
+               and all(re.fullmatch(r".+: [0-9][0-9,]* bytes · SHA-256 [0-9a-f]{64}", row)
+                       for row in hash_rows),
+               "EXPORT", "PREVIEW_HASH_ROWS_INVALID")
+        _check(_safe_child_path(isolated_root, zip_path) and not zip_path.exists(),
+               "EXPORT", "ZIP_WRITTEN_BEFORE_CONFIRMATION")
+        _check(dialog.grab_current() is dialog and _reachable_in_root(dialog, confirm),
+               "EXPORT", "PREVIEW_CONFIRM_NOT_REACHABLE")
+        confirm.invoke()
+        return hash_rows
+
+    def _run_export_preview(root, export_button, decision):
+        existing_children = set(root.winfo_children())
+        save_dialogs_before = state["save_dialog_calls"]
+        dismissed = False
+        review_deadline = min(state["deadline"], state["overall_deadline"], time.monotonic() + 8.0)
+        review_timer = None
+        reviewed_hashes = ()
+
+        def review_when_ready():
+            nonlocal review_timer, reviewed_hashes, dismissed
+            review_timer = None
+            try:
+                if state["failure"] is not None:
+                    _destroy_after_failure(root)
+                    return
+                _check(state["active_root"] is root and time.monotonic() < review_deadline,
+                       "EXPORT", "EXPORT_PREVIEW_TIMEOUT")
+                previews = [
+                    widget for widget in root.winfo_children()
+                    if widget not in existing_children and isinstance(widget, tk.Toplevel)
+                    and widget.master is root and widget.title() == "Review local export"
+                    and str(widget.transient()) == str(root)
+                ]
+                _check(len(previews) <= 1, "EXPORT", "EXPORT_PREVIEW_NOT_UNIQUE")
+                dialog = previews[0] if previews else None
+                if dialog is None or not dialog.winfo_viewable() or root.grab_current() is not dialog:
+                    review_timer = root.after(POLL_INTERVAL_MS, review_when_ready)
+                    return
+                if decision == "escape":
+                    focused = dialog.focus_get()
+                    if focused is None or focused is not dialog.focus_lastfor():
+                        review_timer = root.after(POLL_INTERVAL_MS, review_when_ready)
+                        return
+                reviewed_hashes = _review_export_dialog(dialog, decision)
+                _check(dialog.winfo_exists() == 0, "EXPORT", "EXPORT_PREVIEW_NOT_DISMISSED")
+                dismissed = True
+                state["confirmation_titles"].append("Review local export")
+                if decision == "confirm":
+                    state["export_preview_seen"] = True
+            except _CheckFailure as error:
+                _remember_failure(state, error)
+                _destroy_after_failure(root)
+            except Exception as error:
+                _remember_failure(state, _CheckFailure(
+                    "EXPORT", "EXPORT_PREVIEW_DRIVER_EXCEPTION", _last_traceback_line(error.__traceback__),
+                ))
+                _destroy_after_failure(root)
+
+        # Tk services this callback inside the product's own wait_window event loop.
+        review_timer = root.after(0, review_when_ready)
+        try:
+            export_button.invoke()
+        finally:
+            if review_timer is not None:
+                try:
+                    root.after_cancel(review_timer)
+                except tk.TclError:
+                    pass
+        _check(state["failure"] is None, "EXPORT", "EXPORT_CALLBACK_FAILED")
+        _check(state["save_dialog_calls"] == save_dialogs_before + 1,
+               "EXPORT", "SAVE_DIALOG_NOT_USED")
+        _check(dismissed and root.winfo_exists() == 1 and root.grab_current() is None,
+               "EXPORT", "EXPORT_PREVIEW_GRAB_NOT_RELEASED")
+        return reviewed_hashes
+
+    def _reviewed_numeric_rows(page):
+        columns = ("sample", "source", "ai_mode", "strategy", "time", "dx", "dy", "action")
+        tables = [
+            widget for widget in _widgets(page)
+            if widget.winfo_class() == "Treeview"
+            and tuple(widget.tk.splitlist(widget.cget("columns"))) == columns
+        ]
+        _check(len(tables) == 1, "EXPORT", "NUMERIC_REVIEW_TABLE_NOT_UNIQUE")
+        table = tables[0]
+        return tuple((iid, tuple(table.item(iid, "values"))) for iid in table.get_children(""))
+
     def _export_learning_zip(root):
         _require_active_navigation(root, "Teach", "EXPORT", "TEACH_PAGE")
         open_button = _page_button(
@@ -843,13 +1234,40 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
         open_button.invoke()
         root.update_idletasks()
         _require_active_navigation(root, "Learning data", "EXPORT", "LEARNING_DATA_PAGE")
+        learning_page = _page_from_title(root, "Learning data")
+        controller = state["controllers"]["Teach"]
+        policy = controller.policy
+        model_before = scope_preview.learning_model_row_snapshot(policy)
+        teach_status = _embedded_status_text(root, controller, "EXPORT")
+        review_before = _reviewed_numeric_rows(learning_page)
+        _check(bool(review_before) and len(review_before) == len(model_before[2]),
+               "EXPORT", "NUMERIC_REVIEW_ROWS_NOT_READY")
+        existing_outputs = set(isolated_root.iterdir())
+
+        for decision in ("cancel", "escape"):
+            export_button = _page_button(
+                root, "Learning data", "Export selected…", "EXPORT", "EXPORT_SELECTED",
+            )
+            _run_export_preview(root, export_button, decision)
+            _check(not os.path.lexists(zip_path) and set(isolated_root.iterdir()) == existing_outputs,
+                   "EXPORT", "CANCELLED_EXPORT_CHANGED_OUTPUT_FILES")
+            _check(not state["export_preview_seen"]
+                   and state["controllers"]["Teach"] is controller and controller.policy is policy
+                   and scope_preview.learning_model_row_snapshot(policy) == model_before
+                   and policy.predict_supported_with_reason(EXPECTED_DX, EXPECTED_DY)
+                       == (state["trained_prediction"], "supported")
+                   and _embedded_status_text(root, controller, "EXPORT") == teach_status
+                   and _reviewed_numeric_rows(learning_page) == review_before,
+                   "EXPORT", "CANCELLED_EXPORT_CHANGED_RECORDING")
+            _require_active_navigation(root, "Learning data", "EXPORT", "LEARNING_DATA_PAGE")
+
         export_button = _page_button(
             root, "Learning data", "Export selected…", "EXPORT", "EXPORT_SELECTED",
         )
-        export_button.invoke()
-        _check(state["failure"] is None, "EXPORT", "EXPORT_CALLBACK_FAILED")
-        _check(state["save_dialog_calls"] == 1,
-               "EXPORT", "SAVE_DIALOG_NOT_USED")
+        reviewed_hashes = _run_export_preview(root, export_button, "confirm")
+        _check(state["save_dialog_calls"] == 3
+               and state["confirmation_titles"].count("Review local export") == 3,
+               "EXPORT", "CANCEL_ESCAPE_CONFIRM_SEQUENCE_INCOMPLETE")
         _check(zip_path.is_file() and zip_path.stat().st_size > 0,
                "EXPORT", "LEARNING_ZIP_NOT_WRITTEN")
         _check(state["export_preview_seen"] is True,
@@ -865,6 +1283,17 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
         archive_bytes = zip_path.read_bytes()
         _check(bool(archive_bytes), "EXPORT", "LEARNING_ZIP_EMPTY")
         state["export_sha256"] = hashlib.sha256(archive_bytes).hexdigest()
+        with ZipFile(BytesIO(archive_bytes)) as archive:
+            written_hashes = {
+                f"{entry.filename}: {entry.file_size:,} bytes · SHA-256 "
+                f"{hashlib.sha256(archive.read(entry)).hexdigest()}"
+                for entry in archive.infolist()
+            }
+        written_hashes.add(
+            f"Archive: {len(archive_bytes):,} bytes · SHA-256 {state['export_sha256']}"
+        )
+        _check(len(reviewed_hashes) == len(written_hashes) and set(reviewed_hashes) == written_hashes,
+               "EXPORT", "WRITTEN_ZIP_HASHES_DIFFER_FROM_REVIEW")
         state["archive_model"] = package_model
         state["export_rows"] = package_rows
 
@@ -911,6 +1340,13 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                         _check(attempts <= 100, "TEACH", "APP_ROOT_NOT_FOCUSED")
                         state["teach_focus_wait_attempts"] = attempts
                     else:
+                        if linux:
+                            from verify_shell_common import check_home_steps
+
+                            state["onboarding_started"] = time.monotonic()
+                            check_home_steps(root, (
+                                "Home", "Game Monitor", "Teach", "Imitate", "AI assist", "Learning data",
+                            ))
                         _start_teach(root, stage="TEACH")
                         state["phase"] = "train_right"
                 elif phase in ("train_right", "train_left", "train_tail"):
@@ -918,14 +1354,14 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                     count = policy.sample_count
                     if phase == "train_right" and count >= TRAIN_RIGHT_ROWS:
                         canvas = state["training_canvas"]
-                        _key(canvas, "Right", False)
-                        _key(canvas, "Left", True)
+                        _send_teach_key(root, canvas, "Right", False)
+                        _send_teach_key(root, canvas, "Left", True)
                         state["training_action_phase"] = "left"
                         state["phase"] = "train_left"
                     elif phase == "train_left" and count >= TRAIN_RIGHT_ROWS + TRAIN_LEFT_ROWS:
                         canvas = state["training_canvas"]
-                        _key(canvas, "Left", False)
-                        _key(canvas, "Right", True)
+                        _send_teach_key(root, canvas, "Left", False)
+                        _send_teach_key(root, canvas, "Right", True)
                         state["training_action_phase"] = "right"
                         state["phase"] = "train_tail"
                     if (policy.ready and _embedded_status_text(
@@ -934,7 +1370,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                         _check(state["phase"] == "train_tail",
                                "TEACH", "ROUND_FINISHED_BEFORE_LABEL_DIVERSITY")
                         canvas = state["training_canvas"]
-                        _key(canvas, "Right", False)
+                        _send_teach_key(root, canvas, "Right", False)
                         policy, rows, prediction = _check_trained_policy("TEACH")
                         teach_controller = state["controllers"].get("Teach")
                         _check(teach_controller is not None and teach_controller.policy is policy,
@@ -966,6 +1402,10 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                     current_left = _pad_left(state["imitation_canvas"], visual_play)
                     if current_left > state["imitation_initial_pad_left"] + 0.01:
                         _stop_imitation(root, "IMITATE")
+                        if linux:
+                            state["first_imitation_ms"] = round(
+                                (time.monotonic() - state["onboarding_started"]) * 1000,
+                            )
                         _require_active_navigation(root, "Imitate", "CLEAR", "IMITATE_PAGE")
                         open_teach = _page_button(
                             root, "Imitate · Signal Catch", "Open Teach", "CLEAR", "OPEN_TEACH",
@@ -1181,7 +1621,6 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
 
     def _askokcancel(title, message, **_kwargs):
         allowed = {
-            "Review local export",
             "Replace local learning data",
             "Replace Signal Catch demonstration",
         }
@@ -1191,12 +1630,6 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
             )
             return False
         state["confirmation_titles"].append(title)
-        if title == "Review local export":
-            _check("manual_keyboard" in message
-                   and "format: v4" in message.casefold()
-                   and "demonstration row" in message.casefold(),
-                   "EXPORT", "EXPORT_PREVIEW_CONTENT_MISMATCH")
-            state["export_preview_seen"] = True
         return True
 
     def _deny_browser_open(*_args, **_kwargs):
@@ -1248,13 +1681,34 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
         if notice_path.exists() or preferences_path.exists() or zip_path.exists():
             raise _CheckFailure("ISOLATION", "TEMPORARY_FIXTURE_NOT_EMPTY", sys._getframe().f_lineno)
 
-        def _preference_path(*_args, **_kwargs):
+        def _preference_path(*args, **_kwargs):
+            if linux and args:
+                _check(args == (os.environ["XDG_CONFIG_HOME"],),
+                       "ISOLATION", "LINUX_PREFERENCES_CONFIG_PATH_MISMATCH")
             return str(preferences_path)
+
+        def _notice_path(*args, **_kwargs):
+            if linux:
+                _check(args == (os.environ["XDG_CONFIG_HOME"],),
+                       "ISOLATION", "LINUX_NOTICE_CONFIG_PATH_MISMATCH")
+            return notice_path
+
+        if linux:
+            linux_patchers = (
+                patch.object(linux_windows, "LinuxWindows", _OwnedLinuxWindowApi),
+                patch.object(scope_preview._RegisteredTkModule, "Tk", _track_linux_root),
+                patch.object(window_action_linux, "LinuxWindowActionAdapter", _BlockedActionAdapter),
+                patch.object(linux_inputs, "LinuxJoystickBackend", _BlockedNativeDevice),
+                patch.object(linux_inputs, "LinuxCanvasPointerBridge", _SyntheticPointerBridge),
+                patch.object(linux_xi2, "LinuxXI2CanvasApi", side_effect=_synthetic_xi2_api),
+            )
+        else:
+            linux_patchers = ()
 
         patchers = (
             patch.object(scope_preview, "Windows", _NoWindowApi),
             patch.object(scope_preview, "app_preferences_path", side_effect=_preference_path),
-            patch.object(privacy_notice, "notice_acceptance_path", return_value=notice_path),
+            patch.object(privacy_notice, "notice_acceptance_path", side_effect=_notice_path),
             patch.object(privacy_notice, "complete_notice_decision", side_effect=_record_notice_decision),
             patch.object(window_action_win32, "Win32WindowActionAdapter", _BlockedActionAdapter),
             patch.object(input_devices, "InputDeviceSession", _KeyboardOnlySession),
@@ -1276,8 +1730,18 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
 
         try:
             with ExitStack() as stack:
-                for patcher in patchers:
+                from verify_shell_common import declined_update_checks
+
+                stack.enter_context(declined_update_checks())
+                for patcher in (*patchers, *linux_patchers):
                     stack.enter_context(patcher)
+
+                def close_linux_backends():
+                    for backend in reversed(state["linux_backends"]):
+                        backend.close()
+
+                if linux:
+                    stack.callback(close_linux_backends)
 
                 _check(scope_preview.app_preferences_path() == str(preferences_path),
                        "ISOLATION", "PREFERENCES_PATH_NOT_REDIRECTED")
@@ -1334,6 +1798,18 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
                        "IMITATE", "BOTH_IMITATION_ROUNDS_NOT_OBSERVED")
                 _check(not preferences_path.exists() and not notice_path.exists(),
                        "CONSENT", "LOCAL_SETTINGS_WERE_PERSISTED_WITHOUT_CONSENT")
+                if linux:
+                    roots = state["owned_linux_roots"]
+                    _check(len(roots) == 4 and len(state["linux_backends"]) == 2
+                           and set(roots) == set(state["linux_registrations"])
+                           and set(roots) == set(state["destroyed_roots"]),
+                           "SHUTDOWN", "LINUX_OWNED_ROOTS_NOT_CLOSED_AND_REOPENED")
+                    _check(state["linux_canvas_requests"] == state["capture_requests"]
+                           and state["linux_scroll_verified"] is True,
+                           "CAPTURE", "LINUX_OWNED_CANVAS_NOT_VERIFIED")
+                    _check(type(state["first_imitation_ms"]) is int and state["first_imitation_ms"] > 0,
+                           "IMITATE", "LINUX_SYNTHETIC_TIMING_NOT_RECORDED")
+                    return state["first_imitation_ms"]
         except _CheckFailure:
             raise
         except Exception as error:
@@ -1343,10 +1819,38 @@ def _run_ui(runner_temp: Path, source_root: Path) -> None:
             ) from error
 
 
-def main() -> int:
+def _run_hosted_linux() -> tuple[int, int]:
+    import signal
+
+    def timeout(_signum, _frame):
+        raise _LinuxWallTimeout()
+
+    previous = signal.signal(signal.SIGALRM, timeout)
+    signal.setitimer(signal.ITIMER_REAL, TOTAL_TIMEOUT_SECONDS)
     try:
-        runner_temp, source_root = _validate_host()
-        _run_ui(runner_temp, source_root)
+        runner_temp, source_root, helpers = _validate_linux_host()
+        with tempfile.TemporaryDirectory(prefix="shadowplayer-linux-teach-", dir=runner_temp) as directory:
+            sandbox = Path(directory).resolve(strict=True)
+            _install_linux_sandbox(helpers, sandbox, runner_temp)
+            started = time.monotonic()
+            first_imitation_ms = _run_ui(runner_temp, source_root, linux=True)
+            elapsed_ms = round((time.monotonic() - started) * 1000)
+            return first_imitation_ms, elapsed_ms
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def main() -> int:
+    linux = sys.platform == "linux"
+    try:
+        if linux:
+            first_imitation_ms, elapsed_ms = _run_hosted_linux()
+        else:
+            runner_temp, source_root = _validate_host()
+            _run_ui(runner_temp, source_root)
+    except _LinuxWallTimeout:
+        return _emit_failure("WALL", "HOSTED_UI_TIMEOUT", 0)
     except _CheckFailure as error:
         return _emit_failure(error.stage, error.code, error.line)
     except Exception as error:
@@ -1354,7 +1858,13 @@ def main() -> int:
             "HARNESS", "UNEXPECTED_EXCEPTION", _last_traceback_line(error.__traceback__),
         )
 
-    print("TEACH_UI_OK")
+    if linux:
+        print(
+            "LINUX_TEACH_UI_OK synthetic=1 owned_canvas=1 zip_roundtrip=1 "
+            f"first_imitation_ms={first_imitation_ms} roundtrip_ms={elapsed_ms}",
+        )
+    else:
+        print("TEACH_UI_OK")
     return 0
 
 
@@ -1363,3 +1873,4 @@ if __name__ == "__main__":
 
 
 # Signature: OpenAI-Codex_SourceCode02
+# Signature: OpenAI-Codex_SourceCode04

@@ -5,6 +5,8 @@ OpenAI-Codex_vision; embedded-page integration OpenAI-Codex. Supplement inputs b
 
 from __future__ import annotations
 
+# Embedded presentation: OpenAI-Codex_SourceCode04
+
 import json
 import sys
 import time
@@ -1107,6 +1109,11 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
          navigate_to_page=None, round_stopped=None, canvas_capture=None):
     import tkinter as tk
     from tkinter import messagebox, ttk
+    from shadowplayer_worker.app.training_ui import (
+        bind_training_canvas_focus, bind_training_columns, bind_training_scroll,
+        bind_training_text, bind_training_variable, bind_training_wrap, training_canvas_frame,
+        training_font, training_palette, training_score_text, training_text,
+    )
     from shadowplayer_worker.learning.play_style import PlayStyle
     from shadowplayer_worker.devices.human_input import HumanInputTimeline, format_quality_summary
     from shadowplayer_worker.devices.input_devices import (
@@ -1139,29 +1146,78 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         root.configure(bg="#101c28")
         surface = root
     else:
-        surface = tk.Frame(parent, bg="#101c28", padx=20, pady=18)
+        surface = tk.Frame(parent, bg=training_palette()["panel"], padx=20, pady=18)
         surface.pack(fill="both", expand=True)
+
+    def page_label(parent, *, text=None, textvariable=None, role="body", colour="text", wrap=False,
+                   renderer=training_text):
+        if standalone:
+            return tk.Label(parent, text=text or "", textvariable=textvariable,
+                            fg="white", bg="#101c28", justify="left",
+                            font=("Segoe UI", 16 if role == "title" else 11, "bold"),
+                            wraplength=950 if wrap else 0)
+        palette = training_palette()
+        label = tk.Label(parent, text=text or "", textvariable=textvariable,
+                         fg=palette[colour], bg=palette["panel"],
+                         font=training_font(root, role), justify="left")
+        if textvariable is not None:
+            bind_training_variable(label, textvariable, role, renderer)
+        else:
+            bind_training_text(label, text or "", font_role=role)
+        if wrap:
+            bind_training_wrap(label, surface, inset=48)
+        return label
+
+    def page_button(parent, label, command, *, primary=False):
+        palette = training_palette()
+        button = tk.Button(
+            parent, text=label, command=command, takefocus=True,
+            bg=palette["accent"] if primary else palette["raised"],
+            fg=palette["accent_ink"] if primary else palette["text"],
+            activebackground=palette["accent_active"], activeforeground=palette["accent_ink"],
+            disabledforeground=palette["disabled"], highlightcolor=palette["focus"],
+            highlightbackground=palette["border"], highlightthickness=2,
+            font=training_font(root, "section" if primary else "body"), padx=10, pady=5,
+        )
+        bind_training_wrap(button, surface, inset=80)
+        return bind_training_text(button, label, font_role="section" if primary else "body")
+
     mode_title = ("Signal Catch" if standalone else
                   "Teach · Signal Catch" if embedded_mode == "Teach" else "Imitate · Signal Catch")
     mode_heading = tk.StringVar(value=mode_title)
-    tk.Label(surface, textvariable=mode_heading, fg="white", bg="#101c28",
-             font=("Segoe UI", 16, "bold"), pady=8).pack(anchor="w")
+    page_label(surface, textvariable=mode_heading, role="title").pack(anchor="w", pady=8)
     status = tk.StringVar(value="Catch the gold signals  •  Choose a mode")
     if embedded_mode == "Teach":
         status.set("Ready to choose a Teach round on the in-app canvas.")
     elif embedded_mode == "Imitation":
         status.set("Choose Start Imitate when the selected strategy is ready.")
-    tk.Label(surface, textvariable=status, fg="white", bg="#101c28",
-             font=("Segoe UI", 11, "bold"), pady=8, wraplength=950, justify="left").pack(anchor="w")
+    page_label(surface, textvariable=status, role="section", wrap=True).pack(fill="x", anchor="w", pady=8)
     guidance_status = None
     if not standalone:
         guidance_status = tk.StringVar(value=(
             embedded_learning_guide(embedded_mode) if embedded_mode == "Teach"
             else imitation_policy_description(policy) + "\n" + embedded_learning_guide(embedded_mode)
         ))
-    canvas = tk.Canvas(surface, width=WIDTH, height=HEIGHT, bg="#08121e",
+        page_label(surface, textvariable=guidance_status, colour="muted", wrap=True).pack(
+            fill="x", anchor="w", pady=(0, 4),
+        )
+    controls = tk.Frame(surface, bg="#101c28" if standalone else training_palette()["panel"])
+    if standalone:
+        canvas_parent = surface
+    else:
+        controls.pack(fill="x", anchor="w", pady=8)
+        if callable(navigate_to_page):
+            navigation = tk.Frame(surface, bg=training_palette()["panel"])
+            navigation.pack(fill="x", anchor="w", pady=(0, 4))
+            links = [
+                page_button(navigation, label, lambda target=page: navigate_to_page(target))
+                for label, page in embedded_learning_links(embedded_mode)
+            ]
+            bind_training_columns(surface, links, maximum=2, inset=48)
+        canvas_parent = training_canvas_frame(surface, tk)
+    canvas = tk.Canvas(canvas_parent, width=WIDTH, height=HEIGHT, bg="#08121e",
                        highlightthickness=0, bd=0)
-    canvas.pack(anchor="w", pady=(4, 0))
+    canvas.pack(anchor="w", pady=(4, 0) if standalone else 0)
     for x in range(0, WIDTH, 40):
         canvas.create_line(x, 0, x, HEIGHT, fill="#132638")
     for y in range(0, HEIGHT, 40):
@@ -1169,8 +1225,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
     canvas.create_line(0, PAD_Y, WIDTH, PAD_Y, fill="#376071", dash=(4, 6))
     pad = canvas.create_rectangle(208, PAD_Y, 272, PAD_Y + 11, fill=PAD, outline="")
     orb = canvas.create_oval(71, 9, 89, 27, fill=SIGNAL, outline="")
-    controls = tk.Frame(surface, bg="#101c28")
-    controls.pack(pady=8)
+    if standalone:
+        controls.pack(pady=8)
     game = None
     teach_handoff = _TeachDemonstrationHandoff()
     supplement_round = None
@@ -1283,7 +1339,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             return
         stop("Teach paused while input settings are open.")
         dialog = tk.Toplevel(root)
-        dialog.title("Teach input devices · this session only")
+        dialog.title(training_text("Teach input devices · this session only"))
         width, height, left, top = _input_settings_window_bounds(
             dialog.winfo_screenwidth(), dialog.winfo_screenheight(),
         )
@@ -1299,7 +1355,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         scroll_area.pack(fill="both", expand=True)
         scroll_area.rowconfigure(0, weight=1)
         scroll_area.columnconfigure(0, weight=1)
-        settings_canvas = tk.Canvas(scroll_area, highlightthickness=0, takefocus=False)
+        settings_canvas = tk.Canvas(scroll_area, bg=training_palette()["panel"], highlightthickness=0, takefocus=False)
         settings_canvas.grid(row=0, column=0, sticky="nsew")
         vertical_scrollbar = ttk.Scrollbar(
             scroll_area, orient="vertical", command=settings_canvas.yview,
@@ -1362,46 +1418,45 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             widget.bind("<FocusIn>", keep_focused_input_visible, add="+")
             return widget
 
-        settings_wraplength = max(320, width - 96)
-        ttk.Label(settings_body, text="Explicitly selected inputs are read only while Teach is running and its Signal Catch canvas has focus.",
-                  wraplength=settings_wraplength, justify="left").pack(anchor="w", pady=(0, 8))
-        ttk.Label(settings_body, text="Settings stay in memory for this app session. Device names and identifiers are not stored.",
-                  wraplength=settings_wraplength, justify="left").pack(anchor="w", pady=(0, 10))
+        def settings_label(parent, source, *, wrap=False):
+            label = ttk.Label(parent, text=source, justify="left", **({"wraplength": 1} if wrap else {}))
+            bind_training_text(label, source)
+            if wrap:
+                bind_training_wrap(label, settings_canvas, inset=48)
+            return label
+
+        settings_label(settings_body, "Explicitly selected inputs are read only while Teach is running and its Signal Catch canvas has focus.", wrap=True).pack(fill="x", anchor="w", pady=(0, 8))
+        settings_label(settings_body, "Settings stay in memory for this app session. Device names and identifiers are not stored.", wrap=True).pack(fill="x", anchor="w", pady=(0, 10))
 
         source_frame = ttk.LabelFrame(settings_body, text="Input sources", padding=8)
+        bind_training_text(source_frame, "Input sources")
         source_frame.pack(fill="x", pady=(0, 10))
         source_vars = {}
-        for index, source in enumerate(SUPPORTED_SOURCES):
+        source_controls = []
+        for source in SUPPORTED_SOURCES:
             variable = tk.BooleanVar(master=dialog, value=source in input_session.enabled_sources)
             source_vars[source] = variable
             source_control = ttk.Checkbutton(source_frame, text=source, variable=variable)
-            source_control.grid(
-                row=index // 4, column=index % 4, sticky="w", padx=6, pady=2,
-            )
-            bind_settings_focus(source_control)
-        ttk.Label(source_frame, text="Touchpad cursor movement may be indistinguishable from a mouse. Windows 11 PT_TOUCHPAD support is used only if available.",
-                  wraplength=max(320, width - 128), justify="left").grid(
-            row=(len(SUPPORTED_SOURCES) + 3) // 4, column=0, columnspan=4,
-            sticky="w", padx=6, pady=(7, 0),
-        )
+            bind_training_text(source_control, source)
+            source_controls.append(bind_settings_focus(source_control))
+        source_note = settings_label(source_frame, "Touchpad cursor movement may be indistinguishable from a mouse. Windows 11 PT_TOUCHPAD support is used only if available.", wrap=True)
 
+        def place_source_note(columns):
+            source_note.grid(row=(len(source_controls) + columns - 1) // columns, column=0,
+                             columnspan=columns, sticky="ew", padx=6, pady=(7, 0))
+
+        bind_training_columns(settings_canvas, source_controls, inset=64, on_layout=place_source_note)
         mapping_frame = ttk.LabelFrame(settings_body, text="WinMM slot and control mapping", padding=8)
+        bind_training_text(mapping_frame, "WinMM slot and control mapping")
         mapping_frame.pack(fill="x", pady=(0, 2))
-        ttk.Label(mapping_frame, text="Each row maps one selected joystick slot to horizontal practice control. Calibrate min/center/max, dead zone, inversion, buttons and POV. For accelerator, brake, clutch or other one-way pedals, select Unipolar and choose whether rest is at min or max.",
-                  wraplength=max(320, width - 128), justify="left").pack(anchor="w", pady=(0, 8))
+        settings_label(mapping_frame, "Each row maps one selected joystick slot to horizontal practice control. Calibrate min/center/max, dead zone, inversion, buttons and POV. For accelerator, brake, clutch or other one-way pedals, select Unipolar and choose whether rest is at min or max.", wrap=True).pack(fill="x", anchor="w", pady=(0, 8))
         table = ttk.Frame(mapping_frame)
         table.pack(anchor="w")
         headings = ("Source", "Slot", "Axis", "Min", "Center", "Max", "Dead zone", "Invert", "Left button", "Right button", "Unipolar", "Zero at max", "POV")
         widths = (20, 6, 7, 8, 8, 8, 9, 7, 11, 12, 8, 11, 6)
-        for column, (heading, width) in enumerate(zip(headings, widths)):
-            ttk.Label(table, text=heading, width=width, anchor="w").grid(
-                row=0, column=column, sticky="w", padx=2, pady=(0, 4),
-            )
+        for column, heading in enumerate(headings):
+            settings_label(table, heading).grid(row=0, column=column, sticky="w", padx=2, pady=(0, 4))
         binding_vars = {}
-
-        def entry(parent, variable, width=7):
-            return bind_settings_focus(ttk.Entry(parent, textvariable=variable, width=width))
-
         for row, source in enumerate(JOYSTICK_SOURCES, 1):
             binding = input_session.bindings[source]
             values = {
@@ -1419,7 +1474,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                 "pov": tk.BooleanVar(master=dialog, value=binding.use_pov),
             }
             binding_vars[source] = values
-            ttk.Label(table, text=source, width=widths[0]).grid(row=row, column=0, sticky="w", padx=2, pady=2)
+            settings_label(table, source).grid(row=row, column=0, sticky="w", padx=2, pady=2)
             slot_control = ttk.Spinbox(table, from_=0, to=15,
                                        textvariable=values["slot"], width=widths[1])
             slot_control.grid(row=row, column=1, padx=2)
@@ -1490,26 +1545,19 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                 )
                 dialog.destroy()
             except (ValueError, TypeError, tk.TclError) as error:
-                messagebox.showerror("Invalid input mapping", str(error), parent=dialog)
+                messagebox.showerror(training_text("Invalid input mapping"), str(error), parent=dialog)
 
-        apply_button = ttk.Button(footer, text="Apply", command=apply_settings)
-        apply_button.pack(side="right", padx=(8, 0))
-        cancel_button = ttk.Button(footer, text="Cancel", command=dialog.destroy)
-        cancel_button.pack(side="right")
-        input_status_wraplength = [max(120, width - 280)]
-        input_status_label = ttk.Label(
-            footer, textvariable=input_status, wraplength=input_status_wraplength[0],
-            justify="left",
-        )
-        input_status_label.pack(side="left", fill="x", expand=True)
-
-        def resize_input_status_label(event):
-            wraplength = max(120, event.width - 8)
-            if wraplength != input_status_wraplength[0]:
-                input_status_wraplength[0] = wraplength
-                input_status_label.configure(wraplength=wraplength)
-
-        input_status_label.bind("<Configure>", resize_input_status_label, add="+")
+        button_row = ttk.Frame(footer)
+        button_row.pack(side="bottom", anchor="e", fill="x")
+        apply_button = ttk.Button(button_row, text="Apply", command=apply_settings)
+        cancel_button = ttk.Button(button_row, text="Cancel", command=dialog.destroy)
+        bind_training_text(apply_button, "Apply")
+        bind_training_text(cancel_button, "Cancel")
+        bind_training_columns(dialog, (apply_button, cancel_button), maximum=2, inset=48)
+        input_status_label = ttk.Label(footer, textvariable=input_status, wraplength=1, justify="left")
+        input_status_label.pack(fill="x", anchor="w")
+        bind_training_wrap(input_status_label, dialog, inset=48)
+        bind_training_scroll(settings_canvas, settings_body)
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
 
     def publish_quality(summary, *, sampling=None):
@@ -1892,10 +1940,13 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             status.set(imitation_policy_description(policy))
             return
         if mode == "Teach":
+            replacement_prompt = (
+                "Starting a new Teach round clears the current {0} in-memory samples and model. "
+                "Export the learning ZIP first if you want to keep them."
+            )
             if policy.sample_count and not messagebox.askokcancel(
-                "Replace Signal Catch demonstration",
-                f"Starting a new Teach round clears the current {policy.sample_count} in-memory samples and model. "
-                "Export the learning ZIP first if you want to keep them.",
+                "Replace Signal Catch demonstration" if standalone else training_text("Replace Signal Catch demonstration"),
+                (replacement_prompt if standalone else training_text(replacement_prompt)).format(policy.sample_count),
                 parent=root,
             ):
                 status.set("Teach round cancelled. The current demonstration and model were kept.")
@@ -2162,42 +2213,25 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         tk.Label(surface, textvariable=quality_status, bg="#101c28", fg="#87f4ef",
                  wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
     else:
-        guidance_label = tk.Label(
-            surface, textvariable=guidance_status, bg="#101c28", fg="#b7cbd8",
-            wraplength=480, justify="left",
-        )
-        guidance_label.pack(fill="x", anchor="w", pady=(0, 4))
-        guidance_label.bind(
-            "<Configure>", lambda event: guidance_label.configure(
-                wraplength=max(160, event.width - 8),
-            ),
-        )
-        selected_label = "Teach" if embedded_mode == "Teach" else "Imitate"
-        embedded_start_button = tk.Button(
-            controls, text=f"Start {selected_label}", command=start_embedded_play,
-            padx=14, pady=6,
-        )
-        embedded_start_button.pack(side="left", padx=4)
-        tk.Button(controls, text="Stop and clear session", command=lambda: controller.stop(),
-                  padx=10, pady=6).pack(side="left", padx=4)
+        selected_label = "Start Teach" if embedded_mode == "Teach" else "Start Imitate"
+        embedded_start_button = page_button(controls, selected_label, start_embedded_play, primary=True)
+        page_controls = [
+            embedded_start_button,
+            page_button(controls, "Stop and clear session", lambda: controller.stop()),
+        ]
         if embedded_mode == "Teach":
-            tk.Button(controls, text="Input device settings…", command=open_input_settings,
-                      padx=10, pady=6).pack(side="left", padx=4)
-        if callable(navigate_to_page):
-            navigation = tk.Frame(surface, bg="#101c28")
-            navigation.pack(anchor="w", pady=(0, 4))
-            for label, page in embedded_learning_links(embedded_mode):
-                tk.Button(navigation, text=label, command=lambda target=page: navigate_to_page(target),
-                          takefocus=True).pack(anchor="w", pady=1)
-        tk.Label(surface, text="Round scores show catches. Local model readiness is shown above.",
-                 bg="#101c28", fg="#b7cbd8", wraplength=480,
-                 justify="left").pack(anchor="w", pady=(0, 4))
-        tk.Label(surface, textvariable=results, height=4, bg="#101c28", fg=PAD, pady=8).pack(anchor="w")
+            page_controls.append(page_button(controls, "Input device settings…", open_input_settings))
+        bind_training_columns(surface, page_controls, maximum=2, inset=48)
+        page_label(surface, text="Round scores show catches. Local model readiness is shown above.",
+                   colour="muted", wrap=True).pack(fill="x", anchor="w", pady=(0, 4))
+        page_label(surface, textvariable=results, colour="accent", renderer=training_score_text).pack(anchor="w", pady=8)
         if embedded_mode == "Teach":
-            tk.Label(surface, textvariable=input_status, bg="#101c28", fg="#87f4ef",
-                     wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
-            tk.Label(surface, textvariable=quality_status, bg="#101c28", fg="#87f4ef",
-                     wraplength=950, justify="left").pack(anchor="w", pady=(0, 4))
+            page_label(surface, textvariable=input_status, colour="accent", wrap=True).pack(
+                fill="x", anchor="w", pady=(0, 4),
+            )
+            page_label(surface, textvariable=quality_status, colour="accent", wrap=True).pack(
+                fill="x", anchor="w", pady=(0, 4),
+            )
 
     def refresh_embedded_start_button():
         if embedded_start_button is not None:
@@ -2282,6 +2316,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
     canvas.bind("<FocusOut>", lambda _: stop(
         "Focus lost. Start a new round.", supplement_reason="focus",
     ))
+    if not standalone:
+        bind_training_canvas_focus(canvas, canvas_parent)
     if standalone:
         root.bind("<Escape>", lambda _: stop("Stopped"))
         root.protocol("WM_DELETE_WINDOW", close)
@@ -2308,3 +2344,4 @@ if __name__ == "__main__":
 
 # Signature: OpenAI-Codex_Observed41
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_Training49

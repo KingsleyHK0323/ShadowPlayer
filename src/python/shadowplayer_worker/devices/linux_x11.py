@@ -46,6 +46,17 @@ APPLICATION_WINDOW_TITLES = frozenset((
 ))
 
 
+# OpenAI-Codex_SourceCode05
+def is_wayland_session() -> bool:
+    """Identify Wayland even when only its session type or socket is set."""
+    session_type = os.environ.get("XDG_SESSION_TYPE", "").strip().casefold()
+    return (
+        session_type == "wayland"
+        or bool(os.environ.get("WAYLAND_DISPLAY"))
+        or bool(os.environ.get("WAYLAND_SOCKET", "").strip())
+    )
+
+
 class LinuxX11Client:
     """Open one X connection lazily and read only explicitly named drawables."""
 
@@ -488,7 +499,7 @@ class LinuxX11Client:
                     pixmap.free()
                 except Exception:
                     pass
-        if (os.environ.get("WAYLAND_DISPLAY")
+        if (is_wayland_session()
                 or not self._stacking_uncovered(
                     handle, (0, 0, *size), *size, registered_canvas_path=path)):
             return None
@@ -693,14 +704,14 @@ class LinuxX11Client:
                 )
             except Exception:
                 current = self.window_details(handle, allow_current=allow_current)
-                if current != details or os.environ.get("WAYLAND_DISPLAY"):
+                if current != details or is_wayland_session():
                     raise OSError("The selected X11 window could not be captured") from None
             finally:
                 try:
                     pixmap.free()
                 except Exception:
                     pass
-        if os.environ.get("WAYLAND_DISPLAY"):
+        if is_wayland_session():
             raise OSError("The selected X11 window could not be captured")
         return self._capture_visible_window(window, handle, size, details, allow_current)
 
@@ -718,7 +729,7 @@ class LinuxX11Client:
 
     def _capture_visible_window(self, window, handle, size, details, allow_current):
         rectangle = (0, 0, size[0], size[1])
-        if (os.environ.get("WAYLAND_DISPLAY")
+        if (is_wayland_session()
                 or not self._scope_uncovered(
                     handle, rectangle, (), allow_current=allow_current,
                 )):
@@ -750,7 +761,7 @@ class LinuxX11Client:
 
     def capture_region(self, box: tuple[int, int, int, int]):
         self._check_open()
-        if os.environ.get("WAYLAND_DISPLAY"):
+        if is_wayland_session():
             raise PermissionError("X11 screen-region capture is disabled in a Wayland session")
         if (type(box) is not tuple or len(box) != 4
                 or any(type(value) is not int for value in box)):
@@ -775,7 +786,7 @@ class LinuxX11Client:
         )
 
     def scope_uncovered(self, handle: int, source_rect, masks=()) -> bool:
-        if os.environ.get("WAYLAND_DISPLAY"):
+        if is_wayland_session():
             return False
         return self._scope_uncovered(handle, source_rect, masks)
 

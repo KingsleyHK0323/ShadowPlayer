@@ -1,0 +1,240 @@
+"""Offline contracts for embedded training layout. OpenAI-Codex_Training49; OpenAI-Codex_SourceCode04."""
+
+from pathlib import Path
+from types import SimpleNamespace
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+from shadowplayer_worker.app import training_ui
+
+
+class Widget:
+    def __init__(self, children=(), *, width=800, requested=100):
+        self.width = width
+        self.requested = requested
+        self.idle = []
+        self.grid_options = {}
+        self.children = list(children)
+        self.bindings = {}
+        self.options = {}
+        self.scrolls = []
+        self.packed = False
+
+    def pack(self, **_options):
+        self.packed = True
+
+    def configure(self, **options):
+        self.options.update(options)
+
+    def bind(self, sequence, callback, *, add):
+        self.bindings.setdefault(sequence, []).append((callback, add))
+
+    def winfo_children(self):
+        return self.children
+
+    def grid(self, **options):
+        self.grid_options = options
+
+    def winfo_width(self):
+        return self.width
+
+    def winfo_reqwidth(self):
+        return self.requested
+
+    def winfo_exists(self):
+        return True
+
+    def winfo_toplevel(self):
+        return self
+
+    def after_idle(self, callback):
+        self.idle.append(callback)
+
+    def flush_idle(self):
+        pending, self.idle = self.idle, []
+        for callback in pending:
+            callback()
+
+    def cget(self, key):
+        return self.options.get(key, 0)
+
+    def yview_scroll(self, units, kind):
+        self.scrolls.append((units, kind))
+
+
+class FakeStringVar:
+    def __init__(self, *, master=None, value=""):
+        self.value = value
+        self.traces = {}
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+        for callback in tuple(self.traces.values()):
+            callback()
+
+    def trace_add(self, _mode, callback):
+        name = str(len(self.traces))
+        self.traces[name] = callback
+        return name
+
+    def trace_remove(self, _mode, name):
+        del self.traces[name]
+
+
+class TrainingLayoutTests(unittest.TestCase):
+    def test_focus_ring_preserves_existing_focus_loss_handler(self):
+        frame = Widget()
+        tk = SimpleNamespace(Frame=lambda _parent, **_options: frame)
+        self.assertIs(training_ui.training_canvas_frame(object(), tk), frame)
+        self.assertTrue(frame.packed)
+        canvas = Widget()
+        stopped = []
+        canvas.bind("<FocusOut>", lambda _event: stopped.append(True), add="+")
+        training_ui.bind_training_canvas_focus(canvas, frame)
+        canvas.bindings["<FocusIn>"][0][0](None)
+        focused_color = frame.options["bg"]
+        self.assertTrue(all(add == "+" for _, add in canvas.bindings["<FocusOut>"]))
+        for callback, _add in canvas.bindings["<FocusOut>"]:
+            callback(None)
+        self.assertEqual(stopped, [True])
+        self.assertNotEqual(frame.options["bg"], focused_color)
+
+    def test_narrow_settings_and_local_wheel_do_not_edit_values(self):
+        entry = Widget()
+        content = Widget((entry,))
+        canvas = Widget()
+        training_ui.bind_training_scroll(canvas, content)
+        self.assertEqual(canvas.options["yscrollincrement"], 24)
+        for event, sequence, expected in (
+            (SimpleNamespace(delta=120), "<MouseWheel>", -1),
+            (SimpleNamespace(delta=-240), "<MouseWheel>", 2),
+            (SimpleNamespace(num=4), "<Button-4>", -1),
+            (SimpleNamespace(num=5), "<Button-5>", 1),
+        ):
+            callback, add = entry.bindings[sequence][0]
+            self.assertEqual(add, "+")
+            self.assertEqual(callback(event), "break")
+            self.assertEqual(canvas.scrolls[-1], (expected, "units"))
+        self.assertEqual(entry.options, {})
+        self.assertEqual(training_ui.training_scroll_units(SimpleNamespace(delta=9999)), -3)
+
+
+    def test_requested_widths_reflow_at_each_scale(self):
+        self.assertEqual(training_ui.training_input_columns(620, (300, 280)), 2)
+        self.assertEqual(training_ui.training_input_columns(1240, (300, 280)), 4)
+        self.assertEqual(training_ui.training_input_columns(1049, (300,)), 3)
+        self.assertEqual(training_ui.training_input_columns(1050, (300,)), 3)
+        self.assertEqual(training_ui.training_input_columns(620, (450, 400)), 1)
+        self.assertEqual(training_ui.training_input_columns(620, (0, 400)), 1)
+        self.assertEqual(training_ui.training_input_columns(0, (100,)), 1)
+
+        viewport = Widget(width=700)
+        controls = (Widget(requested=300), Widget(requested=280), Widget(requested=290))
+        layouts = []
+        training_ui.bind_training_columns(viewport, controls, inset=40, on_layout=layouts.append)
+        viewport.flush_idle()
+        self.assertEqual(layouts, [2])
+        self.assertEqual(controls[2].grid_options["row"], 1)
+        viewport.width = 360
+        viewport.bindings["<Configure>"][0][0](None)
+        viewport.flush_idle()
+        self.assertEqual(layouts, [2, 1])
+        self.assertEqual(controls[2].grid_options["row"], 2)
+        self.assertTrue(all(control.bindings["<Configure>"][0][1] == "+" for control in controls))
+
+    def test_long_labels_wrap_to_actual_viewport(self):
+        viewport = Widget(width=240)
+        label = Widget()
+        training_ui.bind_training_wrap(label, viewport, inset=40)
+        label.bindings["<Map>"][0][0](None)
+        self.assertEqual(label.options["wraplength"], 200)
+        viewport.width = 120
+        viewport.bindings["<Configure>"][0][0](None)
+        self.assertEqual(label.options["wraplength"], 80)
+        viewport.width = 900
+        viewport.bindings["<Configure>"][0][0](None)
+        self.assertEqual(label.options["wraplength"], 860)
+
+    def test_training_labels_in_all_five_languages(self):
+        expected = {
+            "en-US": ("Start Teach", "Start Imitate", "Input device settings…"),
+            "en-GB": ("Start Teach", "Start Imitate", "Input device settings…"),
+            "zh-HK": ("開始示範教學", "開始模仿", "輸入裝置設定…"),
+            "zh-TW": ("開始示範教學", "開始模仿", "輸入裝置設定…"),
+            "zh-CN": ("开始示范教学", "开始模仿", "输入设备设置…"),
+        }
+        sources = ("Start Teach", "Start Imitate", "Input device settings…")
+        for code, labels in expected.items():
+            with self.subTest(code=code):
+                self.assertEqual(tuple(training_ui.training_text(s, code) for s in sources), labels)
+                long_source = "Round scores show catches. Local model readiness is shown above."
+                expected_long = {
+                    "en-US": long_source, "en-GB": long_source,
+                    "zh-HK": "回合分數顯示接住的數量。本機模型就緒狀態見上方。",
+                    "zh-TW": "回合分數顯示接住的數量。本機模型就緒狀態見上方。",
+                    "zh-CN": "回合分数显示接住的数量。本地模型就绪状态见上方。",
+                }[code]
+                self.assertEqual(training_ui.training_text(long_source + "\n" + sources[0], code),
+                                 expected_long + "\n" + labels[0])
+
+    def test_score_labels_translate_without_changing_measured_values(self):
+        source = "Human    12/3  •  42 px\nTeach    No completed round\nImitation    1/0  •  7 px"
+        expected = {
+            "en-US": "Manual    12/3  •  42 px\nTeach    No completed round\nImitate    1/0  •  7 px",
+            "en-GB": "Manual    12/3  •  42 px\nTeach    No completed round\nImitate    1/0  •  7 px",
+            "zh-HK": "手動    12/3  •  42 px\n示範教學    沒有已完成回合\n模仿    1/0  •  7 px",
+            "zh-TW": "手動    12/3  •  42 px\n示範教學    沒有已完成回合\n模仿    1/0  •  7 px",
+            "zh-CN": "手动    12/3  •  42 px\n示范教学    没有已完成回合\n模仿    1/0  •  7 px",
+        }
+        for code, text in expected.items():
+            with self.subTest(code=code):
+                self.assertEqual(training_ui.training_score_text(source, code), text)
+
+    def test_replacement_prompt_preserves_sample_count_in_five_languages(self):
+        source = ("Starting a new Teach round clears the current {0} in-memory samples and model. "
+                  "Export the learning ZIP first if you want to keep them.")
+        expected = {
+            "en-US": "Starting a new Teach round clears the current 12 in-memory samples and model. Export the learning ZIP first if you want to keep them.",
+            "en-GB": "Starting a new Teach round clears the current 12 in-memory samples and model. Export the learning ZIP first if you want to keep them.",
+            "zh-HK": "開始新的示範教學回合會清除目前記憶體中的 12 個樣本及模型。如要保留，請先匯出學習 ZIP。",
+            "zh-TW": "開始新的示範教學回合會清除目前記憶體中的 12 個樣本和模型。如要保留，請先匯出學習 ZIP。",
+            "zh-CN": "开始新的示范教学回合会清除当前内存中的 12 个样本和模型。如需保留，请先导出学习 ZIP。",
+        }
+        for code, text in expected.items():
+            with self.subTest(code=code):
+                template = training_ui.training_text(source, code)
+                self.assertEqual(template.format(12), text)
+                self.assertIn("0", template.format(0))
+
+    def test_variable_refresh_keeps_english_source_and_disposes_trace(self):
+        from shadowplayer_worker.app import display_language as language
+
+        source = FakeStringVar(value="Start Teach")
+        widget = Widget()
+        original = language.current()
+        try:
+            language.select("en-US")
+            with patch.object(training_ui, "training_font", return_value=("Test", 11)):
+                training_ui.bind_training_variable(widget, source)
+                display = widget.options["textvariable"]
+                language.select("zh-HK")
+                widget._shadowplayer_refresh_choice_labels("zh-HK")
+                self.assertEqual(display.get(), "開始示範教學")
+                self.assertEqual(source.get(), "Start Teach")
+                source.set("Start Imitate")
+                self.assertEqual(display.get(), "開始模仿")
+                language.select("en-US")
+                widget._shadowplayer_refresh_choice_labels("en-US")
+                self.assertEqual(display.get(), "Start Imitate")
+                widget.bindings["<Destroy>"][0][0](SimpleNamespace(widget=widget))
+                self.assertEqual(source.traces, {})
+        finally:
+            language.select(original)
+
+if __name__ == "__main__":
+    unittest.main()

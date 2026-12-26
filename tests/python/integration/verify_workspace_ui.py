@@ -1,4 +1,8 @@
-"""Hosted Windows acceptance for the real learning workspace widgets. OpenAI-Codex."""
+"""Hosted Windows and Linux acceptance for the real learning workspace widgets.
+
+OpenAI-Codex
+OpenAI-Codex_SourceCode01
+"""
 
 from __future__ import annotations
 
@@ -42,6 +46,74 @@ def verify_hosted_gate() -> str:
     if not runner_temp or not Path(runner_temp).is_dir():
         raise VerificationFailure("runner_temp_unavailable")
     return runner_temp
+
+
+class _LinuxWorkspaceTimeout(BaseException):
+    """End a stalled Linux acceptance run even during a Tk callback."""
+
+
+def run_hosted_linux_workspace() -> None:
+    import signal
+
+    require(sys.platform == "linux" and sys.implementation.name == "cpython",
+            "hosted_linux_cpython_required")
+    require(len(sys.argv) == 1 and sys.flags.isolated == 1
+            and sys.flags.dont_write_bytecode == 1,
+            "hosted_linux_isolated_no_bytecode_required")
+    expected = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_REPOSITORY": "KingsleyHK0323/ShadowPlayer",
+        "GITHUB_REF": "refs/heads/Source_Code",
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_OS": "Linux",
+        "SHADOWPLAYER_HOSTED_UI": "1",
+    }
+    require(all(os.environ.get(name) == value for name, value in expected.items()),
+            "hosted_environment_not_authorized")
+
+    checkout = os.environ.get("GITHUB_WORKSPACE")
+    require(bool(checkout) and Path(checkout).is_absolute(), "hosted_linux_checkout_required")
+    source = Path(checkout).resolve(strict=True)
+    helpers = source / "tests" / "python" / "integration"
+    require(Path.cwd().resolve(strict=True) == source
+            and Path(__file__).resolve(strict=True) == helpers / "verify_workspace_ui.py",
+            "hosted_linux_checkout_mismatch")
+    for filename in ("verify_linux_shell.py", "verify_teach_ui.py"):
+        helper = helpers / filename
+        require(helper.is_file() and helper.resolve(strict=True) == helper,
+                "hosted_linux_helper_unavailable")
+    sys.path.insert(0, str(helpers))
+
+    import verify_linux_shell as hosted_linux
+    import verify_teach_ui as hosted_teach
+
+    def timeout(_signal, _frame):
+        raise _LinuxWorkspaceTimeout()
+
+    previous = signal.signal(signal.SIGALRM, timeout)
+    signal.setitimer(signal.ITIMER_REAL, hosted_teach.TOTAL_TIMEOUT_SECONDS)
+    try:
+        source_root, runner_temp = hosted_linux._validate_host()
+        require(source_root == source, "hosted_linux_checkout_mismatch")
+        display = os.environ["DISPLAY"]
+        hosted_teach._verify_local_xvfb(display, Path(os.environ["XAUTHORITY"]))
+        hosted_linux._verify_openbox(display)
+
+        with tempfile.TemporaryDirectory(
+            prefix="shadowplayer-linux-workspace-", dir=runner_temp,
+        ) as directory:
+            sandbox = Path(directory)
+            require(sandbox.parent == runner_temp and sandbox.resolve(strict=True) == sandbox,
+                    "hosted_linux_sandbox_outside_runner_temp")
+            hosted_teach._install_linux_sandbox(hosted_linux, sandbox, runner_temp)
+            run_hosted_ui_acceptance(str(sandbox))
+    except (hosted_linux._CheckFailure, hosted_teach._CheckFailure) as error:
+        raise VerificationFailure(f"linux_{error.code.lower()}", error.line) from None
+    except _LinuxWorkspaceTimeout:
+        raise VerificationFailure("hosted_linux_workspace_timeout") from None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 class ControlledDialogs:
@@ -157,7 +229,10 @@ def find_button(parent, text: str):
     return matches[0]
 
 
+# OpenAI-Codex_SourceCode04: reveal controls through the workspace viewport.
 def click(button, root, marker: str = "ui_button_unreachable") -> None:
+    from shadowplayer_worker.app.learning_workspace_ui import _reveal_workspace_control
+    _reveal_workspace_control(button)
     root.update_idletasks()
     root.update()
     require(button.winfo_exists(), marker)
@@ -318,6 +393,15 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             learning_workspace_ui.NativeFileDropTarget = original_drop_target
         pump(root, 50)
         require(root.winfo_viewable() and panel.shell.winfo_viewable(), "workspace_ui_not_visible")
+        if not panel._narrow_layout:
+            tree_width = panel._tree_frame.winfo_width()
+            editor_width = panel._editor_frame.winfo_width()
+            require(abs(tree_width / (tree_width + editor_width) - 0.38) < 0.03,
+                    "workspace_split_ratio_changed")
+        click(panel._more_actions_button, root, "workspace_more_actions_unreachable")
+        require(panel._extra_actions.winfo_viewable(), "workspace_more_actions_hidden")
+        click(panel._more_actions_button, root, "workspace_more_actions_unreachable")
+        require(not panel._extra_actions.winfo_viewable(), "workspace_more_actions_not_collapsed")
 
         parent_dialog = "Choose a parent folder for the new game-data folder"
         dialogs.expect_directory(parent_dialog, str(parent_a))
@@ -369,6 +453,28 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             "jsonl_draft_step_not_recorded",
         )
         require(file_a.read_bytes() == b"", "draft_edit_reached_disk_before_save")
+        original_geometry = root.geometry()
+        try:
+            canvas = panel.shell._workspace_scroll_canvas
+            character_width = int(canvas.tk.call("font", "measure", "TkDefaultFont", "M"))
+            narrow_width = min(480, max(200, learning_workspace_ui._workspace_split_threshold(character_width) - 32))
+            root.geometry(f"{narrow_width}x{root.winfo_height()}+0+0")
+            pump(root, 50)
+            require(panel._narrow_layout, "workspace_narrow_layout_missing")
+            click(panel._tree_view_button, root, "workspace_tree_switch_unreachable")
+            require(panel._tree_frame.winfo_viewable()
+                    and not panel._editor_frame.winfo_viewable(),
+                    "workspace_tree_switch_failed")
+            click(panel._editor_view_button, root, "workspace_editor_switch_unreachable")
+            require(panel._editor_frame.winfo_viewable()
+                    and not panel._tree_frame.winfo_viewable(),
+                    "workspace_editor_switch_failed")
+            require(panel._editor_text(state_a) == first_text
+                    and panel._is_dirty(state_a) and file_a.read_bytes() == b"",
+                    "workspace_pane_switch_lost_draft")
+        finally:
+            root.geometry(original_geometry)
+            pump(root, 50)
         dialogs.expect_unsaved_answer("Unsaved learning data", False)
         panel.editor_tabs.select(view_a.tab)
         pump(root)
@@ -571,6 +677,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         )
         database_panel.tree.selection_set(str(row.id))
         dialogs.expect_confirmation("Confirm row removal", True)
+        dialogs.expect_confirmation("Confirm removal again", True)
         click(
             find_button(database_panel.frame, "Delete row…"), root,
             "sqlite_delete_button_unreachable",
@@ -853,8 +960,11 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
 
 def main() -> int:
     try:
-        runner_temp = verify_hosted_gate()
-        run_hosted_ui_acceptance(runner_temp)
+        if sys.platform == "linux":
+            run_hosted_linux_workspace()
+        else:
+            runner_temp = verify_hosted_gate()
+            run_hosted_ui_acceptance(runner_temp)
     except VerificationFailure as error:
         print(f"WORKSPACE_UI_FAIL:{error.marker}:line={error.line}", file=sys.stderr)
         return 1
@@ -876,3 +986,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+# Signature: OpenAI-Codex_SourceCode04

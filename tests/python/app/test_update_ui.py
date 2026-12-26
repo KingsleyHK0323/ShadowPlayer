@@ -1,0 +1,1240 @@
+"""Synthetic update UI callbacks. OpenAI-Codex_SourceCode02."""
+
+import string
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+from shadowplayer_worker.app import update_ui as ui
+from shadowplayer_worker.app.update_service import UpdateError
+
+
+class Scheduler:
+    def __init__(self):
+        self.idle = []
+        self.timers = []
+        self.widgets = []
+        self.next_timer = 0
+        self.host = self
+        self.focus = self
+        self.screen_height = 1080
+        self.screen_width = 1920
+        self.maximum_width = 1920
+
+    def winfo_toplevel(self):
+        return self
+
+    def focus_displayof(self):
+        return self.host.focus
+
+    def winfo_exists(self):
+        return not getattr(self, "closed", False)
+
+    def winfo_viewable(self):
+        return self.winfo_exists()
+
+    def after_idle(self, callback):
+        self.next_timer += 1
+        self.idle.append((self.next_timer, callback))
+        return self.next_timer
+
+    def after(self, delay, callback):
+        self.next_timer += 1
+        self.timers.append((self.next_timer, delay, callback))
+        return self.next_timer
+
+    def after_cancel(self, timer):
+        self.idle = [entry for entry in self.idle if entry[0] != timer]
+        self.timers = [entry for entry in self.timers if entry[0] != timer]
+
+    def run_idle(self):
+        pending, self.idle = self.idle, []
+        for _timer, callback in pending:
+            callback()
+
+    def tick(self):
+        _timer, _delay, callback = self.timers.pop(0)
+        callback()
+
+
+class Window(Scheduler):
+    def __init__(self, parent):
+        super().__init__()
+        self.widgets = parent.widgets
+        self.host = parent.host
+        self.bindings = {}
+        self.closed = False
+        self.minimum = (140, 1)
+        self.minimum_changes = []
+
+    def title(self, value):
+        self.caption = value
+
+    def winfo_screenheight(self):
+        return self.host.screen_height
+
+    def winfo_screenwidth(self):
+        return self.host.screen_width
+
+    def maxsize(self):
+        return self.host.maximum_width, self.host.screen_height
+
+    def minsize(self, *size):
+        if size:
+            self.minimum = size
+            self.minimum_changes.append(size)
+        return self.minimum
+
+    def transient(self, parent):
+        pass
+
+    def bind(self, event, callback, add=None):
+        self.bindings[event] = callback
+
+    def protocol(self, event, callback):
+        self.bindings[event] = callback
+
+    def destroy(self):
+        self.closed = True
+        self.bindings["<Destroy>"](types.SimpleNamespace(widget=self))
+
+
+class Widget:
+    def __init__(self, parent, **options):
+        self.parent = self.master = parent
+        self.options = options
+        self.bindings = {}
+        self.grid_options = {}
+        self.pack_options = {}
+        self.requested_width = 120
+        self.requested_height = 22
+        self.exists = True
+        self.visible = True
+        self.focused = False
+        self.widgets = parent.widgets
+        self.widgets.append(self)
+
+    def pack(self, **options):
+        self.pack_options = options
+
+    def configure(self, **options):
+        self.options.update(options)
+
+    def bind(self, event, callback, add=None):
+        self.bindings[event] = callback
+
+    def winfo_reqwidth(self):
+        return self.requested_width
+
+    def winfo_reqheight(self):
+        return self.requested_height
+
+    def winfo_toplevel(self):
+        return self.parent.winfo_toplevel()
+
+    def winfo_exists(self):
+        return self.exists and self.winfo_toplevel().winfo_exists()
+
+    def winfo_viewable(self):
+        return self.visible and self.winfo_exists()
+
+    def columnconfigure(self, _index, **_options):
+        pass
+
+    def grid(self, **options):
+        self.grid_options = options
+
+    def focus_set(self):
+        self.focused = True
+        self.winfo_toplevel().host.focus = self
+
+    def set(self, *_args):
+        pass
+
+    def invoke(self):
+        if self.options.get("state") == "disabled":
+            return
+        if "variable" in self.options and "value" in self.options:
+            self.options["variable"].set(self.options["value"])
+        else:
+            self.options["command"]()
+
+
+class Canvas(Widget):
+    def __init__(self, parent, **options):
+        super().__init__(parent, **options)
+        self.item_options = {}
+        self.scrolls = []
+
+    def create_window(self, *_args, **options):
+        self.item_options.update(options)
+        return 1
+
+    def itemconfigure(self, _item, **options):
+        self.item_options.update(options)
+
+    def bbox(self, _selector):
+        return (0, 0, self.item_options.get("width", 420), 720)
+
+    def xview(self):
+        return (0.0, 1.0)
+
+    def yview(self):
+        return (0.0, 0.4)
+
+    def xview_scroll(self, distance, unit):
+        self.scrolls.append(("x", distance, unit))
+
+    def yview_scroll(self, distance, unit):
+        self.scrolls.append(("y", distance, unit))
+
+
+class Variable:
+    def __init__(self, master=None, value=""):
+        self.value = value
+        self.traces = []
+
+    def trace_add(self, mode, callback):
+        if mode == "write":
+            self.traces.append(callback)
+
+    def set(self, value):
+        self.value = value
+        for callback in self.traces:
+            callback()
+
+    def get(self):
+        return self.value
+
+
+class ImmediateThread:
+    def __init__(self, target, daemon):
+        self.target = target
+
+    def start(self):
+        self.target()
+
+
+class UpdateUITests(unittest.TestCase):
+    def setUp(self):
+        self.root = Scheduler()
+        self.windows = []
+        self.ask = Mock(return_value=True)
+        self.folder = Mock(return_value="synthetic-folder")
+        tk = types.ModuleType("tkinter")
+
+        def make_window(parent):
+            window = Window(parent)
+            self.windows.append(window)
+            return window
+
+        tk.Toplevel = make_window
+        tk.StringVar = Variable
+        tk.Canvas = Canvas
+        tk.TclError = type("TclError", (Exception,), {})
+        tk.font = types.SimpleNamespace()
+        tk.ttk = types.SimpleNamespace(
+            Frame=Widget, Label=Widget, Button=Widget, Radiobutton=Widget, Scrollbar=Widget)
+        tk.messagebox = types.SimpleNamespace(askyesno=self.ask)
+        tk.filedialog = types.SimpleNamespace(askdirectory=self.folder)
+        modules = patch.dict(sys.modules, {"tkinter": tk})
+        modules.start()
+        self.addCleanup(modules.stop)
+        threads = patch.object(ui, "Thread", ImmediateThread)
+        threads.start()
+        self.addCleanup(threads.stop)
+        self.offer = types.SimpleNamespace(tag="v1.0.2", version="1.0.2",
+                                           name="synthetic.exe", size=10,
+                                           sha256="a" * 64, kind="setup")
+        self.verified = types.SimpleNamespace(offer=self.offer, path=Path("synthetic.exe"))
+        self.service = Mock()
+        self.service.check.return_value = self.offer
+        self.service.download.return_value = self.verified
+        self.service.install.return_value = Mock(wait=Mock(return_value=0))
+
+    def button(self, key):
+        return next(w for w in self.root.widgets if w.options.get("text") == key
+                    and "command" in w.options)
+
+    def radio(self, value):
+        return next(w for w in self.root.widgets if w.options.get("value") == value
+                    and "variable" in w.options)
+
+    def check_manual(self, window):
+        window.run_idle()
+        self.button("Check selected package").invoke()
+
+    def startup(self, permission, on_permission, current=None, *, platform="windows", can_present=None):
+        return ui.check_on_startup(
+            self.root, current_version="1.0.1", platform=platform, channel="release",
+            permission=permission, on_permission=on_permission, permission_current=current,
+            language="en-US", service=self.service, can_present=can_present)
+
+    def test_open_dialog_relocalizes_pending_and_verified_results_without_new_consent(self):
+        code = ["en-US"]
+        self.verified.path = Path("synthetic {folder}") / self.offer.name
+        permitted = [True]
+        with patch.object(ui.display_language, "current", side_effect=lambda: code[0]):
+            window = ui.open_update_dialog(
+                self.root, current_version="1.0.1", platform="windows", channel="release",
+                service=self.service, permission_current=lambda: permitted[0])
+            self.check_manual(window)
+            check = self.button("Check selected package")
+            download = self.button("Download")
+            installer = self.button("Open installer")
+            detail_label = [w for w in self.root.widgets if "textvariable" in w.options][1]
+            detail_var = detail_label.options["textvariable"]
+            code[0] = "zh-HK"
+            window._shadowplayer_refresh_choice_labels(code[0])
+            detail_label._shadowplayer_refresh_choice_labels(code[0])
+            self.assertEqual(len(window.idle), 1)
+            window.run_idle()
+            self.assertEqual(window.caption, ui.translate("Software updates", "zh-HK"))
+            self.assertEqual(check.options["text"], ui.translate("Check selected package", "zh-HK"))
+            self.assertEqual(download.options["state"], "disabled")
+            window.tick()
+
+            code[0] = "zh-TW"
+            window._shadowplayer_refresh_choice_labels(code[0])
+            window.run_idle()
+            self.assertEqual(self.radio("setup").options["variable"].get(), "setup")
+            self.assertTrue(detail_var.get().startswith("來源"))
+            for expected in (self.offer.version, self.offer.name, self.offer.sha256,
+                             "https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.2"):
+                self.assertIn(expected, detail_var.get())
+            self.service.check.assert_called_once()
+            self.ask.assert_called_once()
+            self.service.download.assert_not_called()
+            download.invoke()
+            self.assertIs(self.service.download.call_args.args[0], self.offer)
+            window.tick()
+
+            code[0] = "zh-CN"
+            window.tick()
+            self.assertEqual(installer.options["text"], ui.translate("Open installer", "zh-CN"))
+            self.assertEqual(installer.options["state"], "normal")
+            self.assertEqual(detail_var.get(), str(self.verified.path))
+            self.assertEqual(self.ask.call_count, 2)
+            self.service.download.assert_called_once()
+            self.service.install.assert_not_called()
+
+            window._shadowplayer_refresh_choice_labels("zh-CN")
+            stale_refresh = window.idle[0][1]
+            permitted[0] = False
+            window.tick()
+            stale_refresh()
+            installer.options["command"]()
+            self.assertTrue(window.closed)
+            self.assertFalse(window.idle)
+            self.assertFalse(window.timers)
+            self.service.check.assert_called_once()
+            self.service.install.assert_not_called()
+
+    def test_explicit_language_remains_fixed_after_app_relocalizes_widgets(self):
+        with patch.object(ui.display_language, "current", return_value="zh-HK"):
+            window = ui.open_update_dialog(
+                self.root, current_version="1.0.1", platform="windows", channel="release",
+                language="en-US", kind="setup", service=self.service, _offer=self.offer)
+            window.run_idle()
+            cancel = self.button("Cancel")
+            detail_label = [w for w in self.root.widgets if "textvariable" in w.options][1]
+            original = detail_label.options["textvariable"]
+            window._shadowplayer_refresh_choice_labels("zh-HK")
+            window.title("軟件更新")
+            cancel.configure(text="取消")
+            detail_label.configure(textvariable=Variable(value="translated mirror"))
+            window.run_idle()
+            self.assertEqual(window.caption, "Software updates")
+            self.assertEqual(cancel.options["text"], "Cancel")
+            self.assertIs(detail_label.options["textvariable"], original)
+            self.assertIn(self.offer.sha256, original.get())
+            self.service.check.assert_not_called()
+            self.ask.assert_not_called()
+
+    def test_deferred_startup_uses_current_language_for_prompt_and_offer(self):
+        code = ["en-US"]
+        ready = [False]
+        on_permission = Mock()
+        with patch.object(ui.display_language, "current", side_effect=lambda: code[0]):
+            cancel = ui.check_on_startup(
+                self.root, current_version="1.0.1", platform="windows", channel="release",
+                permission=None, on_permission=on_permission, service=self.service,
+                can_present=lambda: ready[0])
+            self.root.run_idle()
+            self.ask.assert_not_called()
+            self.service.check.assert_not_called()
+            code[0] = "zh-HK"
+            ready[0] = True
+            self.root.tick()
+            self.assertEqual(self.ask.call_args.args[0], ui.translate("Software updates", "zh-HK"))
+            self.assertEqual(self.ask.call_args.kwargs["default"], "no")
+            on_permission.assert_called_once_with(True)
+
+            ready[0] = False
+            self.root.tick()
+            self.assertFalse(self.windows)
+            code[0] = "zh-TW"
+            ready[0] = True
+            self.root.tick()
+            self.assertEqual(len(self.windows), 1)
+            self.assertEqual(self.windows[0].caption, ui.translate("Software updates", "zh-TW"))
+            self.assertEqual(self.radio("setup").options["variable"].get(), "")
+            self.ask.assert_called_once()
+            self.service.check.assert_called_once()
+            self.service.download.assert_not_called()
+            self.service.install.assert_not_called()
+            cancel()
+            self.assertTrue(self.windows[0].closed)
+            self.assertFalse(self.root.timers)
+
+    def test_language_tables_preserve_format_fields(self):
+        formatter = string.Formatter()
+        fields = lambda s: [field for _, field, _, _ in formatter.parse(s) if field is not None]
+        for key, values in ui.MESSAGES.items():
+            self.assertEqual(len(values), 5)
+            for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+                self.assertEqual(fields(ui.translate(key, code)), fields(key))
+
+    def test_startup_denied_and_cancelled_never_check(self):
+        permission = Mock()
+        self.startup(False, permission)
+        self.root.run_idle()
+        permission.assert_not_called()
+        self.service.check.assert_not_called()
+        self.ask.return_value = False
+        self.startup(None, permission)
+        self.root.run_idle()
+        permission.assert_called_once_with(False)
+        self.service.check.assert_not_called()
+        cancel = self.startup(True, permission)
+        cancel()
+        self.root.run_idle()
+        self.service.check.assert_not_called()
+
+    def test_startup_consent_quiet_and_revocation(self):
+        preference = [None]
+        save = Mock(side_effect=lambda value: preference.__setitem__(0, value))
+        cancel = self.startup(None, save, lambda: preference[0])
+        with patch.object(ui, "open_update_dialog") as show:
+            self.root.run_idle()
+            save.assert_called_once_with(True)
+            self.service.check.assert_called_once()
+            self.assertTrue(self.service.check.call_args.kwargs["consent"])
+            preference[0] = False
+            self.root.tick()
+            self.assertTrue(self.service.check.call_args.kwargs["cancel"]())
+            show.assert_not_called()
+            cancel()
+
+    def test_startup_result_only_opens_confirmation_and_no_update_is_quiet(self):
+        with patch.object(ui, "open_update_dialog") as show:
+            cancel = self.startup(True, Mock(), lambda: True)
+            self.root.run_idle()
+            self.root.tick()
+            show.assert_called_once()
+            self.assertIs(show.call_args.kwargs["_offer"], self.offer)
+            self.service.download.assert_not_called()
+            self.service.install.assert_not_called()
+            cancel()
+            show.return_value.destroy.assert_called_once()
+        self.service.check.return_value = None
+        with patch.object(ui, "open_update_dialog") as show:
+            self.startup(True, Mock(), lambda: True)
+            self.root.run_idle()
+            self.root.tick()
+            show.assert_not_called()
+
+    def test_startup_check_failure_is_quiet(self):
+        self.service.check.side_effect = ValueError("synthetic failure")
+        with patch.object(ui, "open_update_dialog") as show:
+            self.startup(True, Mock(), lambda: True)
+            self.root.run_idle()
+            self.root.tick()
+            show.assert_not_called()
+            self.ask.assert_not_called()
+
+    def test_manual_dialog_separate_confirmations_and_cancel(self):
+        ui.open_update_dialog(self.root, current_version="1.0.1", platform="windows",
+                              channel="release", language="en-US", service=self.service)
+        window = self.windows[0]
+        self.check_manual(window)
+        self.service.check.assert_called_once()
+        self.assertEqual(self.service.check.call_args.kwargs["kind"], "setup")
+        window.tick()
+        self.ask.return_value = False
+        self.button("Download").invoke()
+        self.service.download.assert_not_called()
+        self.ask.return_value = True
+        self.button("Download").invoke()
+        self.service.download.assert_called_once()
+        window.tick()
+        self.ask.return_value = False
+        self.button("Open installer").invoke()
+        self.service.install.assert_not_called()
+        self.ask.return_value = True
+        self.button("Open installer").invoke()
+        self.service.install.assert_called_once()
+        self.button("Cancel").invoke()
+        self.assertTrue(window.closed)
+        self.assertTrue(self.service.check.call_args.kwargs["cancel"]())
+
+    def test_prechecked_dialog_revocation_blocks_download(self):
+        allowed = [True]
+        ui.open_update_dialog(self.root, current_version="1.0.1", platform="windows",
+                              channel="release", language="en-US", service=self.service,
+                              permission_current=lambda: allowed[0], kind="setup", _offer=self.offer)
+        window = self.windows[0]
+        window.run_idle()
+        self.service.check.assert_not_called()
+        allowed[0] = False
+        self.button("Download").invoke()
+        self.assertTrue(window.closed)
+        self.service.download.assert_not_called()
+
+    def test_revocation_before_queued_startup_work_never_checks(self):
+        pending = []
+        thread = lambda target, daemon: types.SimpleNamespace(start=lambda: pending.append(target))
+        with patch.object(ui, "Thread", thread), patch.object(ui, "open_update_dialog") as show:
+            cancel = self.startup(True, Mock(), lambda: True)
+            self.root.run_idle()
+            self.assertEqual(len(pending), 1)
+            cancel()
+            pending.pop()()
+            self.assertFalse(self.root.timers)
+            self.service.check.assert_not_called()
+            show.assert_not_called()
+
+    def test_revocation_during_startup_check_discards_late_offer(self):
+        pending = []
+        allowed = [True]
+        in_worker = [False]
+        thread = lambda target, daemon: types.SimpleNamespace(start=lambda: pending.append(target))
+
+        def permission_current():
+            self.assertFalse(in_worker[0], "Permission must be read on the UI thread")
+            return allowed[0]
+
+        def check(*args, **kwargs):
+            allowed[0] = False
+            kwargs["cancel"].set()
+            return self.offer
+
+        self.service.check.side_effect = check
+        with patch.object(ui, "Thread", thread), patch.object(ui, "open_update_dialog") as show:
+            self.startup(True, Mock(), permission_current)
+            self.root.run_idle()
+            in_worker[0] = True
+            pending.pop()()
+            in_worker[0] = False
+            self.root.tick()
+            self.service.check.assert_called_once()
+            show.assert_not_called()
+
+    def test_revocation_during_confirmation_never_downloads(self):
+        allowed = [True]
+        ui.open_update_dialog(self.root, current_version="1.0.1", platform="windows",
+                              channel="release", language="en-US", service=self.service,
+                              permission_current=lambda: allowed[0], kind="setup", _offer=self.offer)
+        window = self.windows[0]
+        window.run_idle()
+
+        def confirm(*args, **kwargs):
+            allowed[0] = False
+            return True
+
+        self.ask.side_effect = confirm
+        self.button("Download").invoke()
+        self.assertTrue(window.closed)
+        self.folder.assert_not_called()
+        self.service.download.assert_not_called()
+
+    def test_close_discards_queued_download_and_late_results(self):
+        pending = []
+        thread = lambda target, daemon: types.SimpleNamespace(start=lambda: pending.append(target))
+        with patch.object(ui, "Thread", thread):
+            ui.open_update_dialog(self.root, current_version="1.0.1", platform="windows",
+                                  channel="release", language="en-US", service=self.service,
+                                  kind="setup", _offer=self.offer)
+            window = self.windows[0]
+            window.run_idle()
+            self.button("Download").invoke()
+            self.assertEqual(len(pending), 1)
+            queued_poll = window.timers[0][2]
+            self.button("Cancel").invoke()
+            pending.pop()()
+            queued_poll()
+            self.assertTrue(window.closed)
+            self.assertFalse(window.timers)
+            self.service.download.assert_not_called()
+            self.service.install.assert_not_called()
+
+    def test_launcher_error_keeps_verified_file_and_cannot_relaunch(self):
+        self.service.install.return_value = Mock(wait=Mock(return_value=7))
+        ui.open_update_dialog(self.root, current_version="1.0.1", platform="windows",
+                              channel="release", language="en-US", service=self.service)
+        window = self.windows[0]
+        self.check_manual(window)
+        window.tick()
+        self.button("Download").invoke()
+        window.tick()
+        self.button("Open installer").invoke()
+        window.tick()
+        window.tick()
+        status = next(w.options["textvariable"] for w in self.root.widgets
+                      if "textvariable" in w.options)
+        self.assertIn("verified download was kept", status.get())
+        self.assertIn("Open the verified file manually", status.get())
+        self.assertTrue(any(w.options.get("textvariable") and
+                            w.options["textvariable"].get() == str(self.verified.path)
+                            for w in self.root.widgets))
+        self.assertEqual(self.button("Open installer").options["state"], "disabled")
+        self.button("Open installer").invoke()
+        self.service.install.assert_called_once()
+
+    def test_launcher_wait_is_cancellable_and_does_not_claim_installation(self):
+        process = Mock()
+        process.wait.side_effect = [ui.TimeoutExpired("synthetic", 0.25), 3]
+        self.assertEqual(ui._wait_for_exit(process, lambda: False), 3)
+        self.assertIsNone(ui._wait_for_exit(process, lambda: True))
+        self.assertEqual(process.wait.call_count, 2)
+
+
+    def test_manual_package_selection_is_platform_bound_and_single_use(self):
+        for platform, default, alternate in (("windows", "setup", "msi"),
+                                             ("linux", "deb", "tar")):
+            with self.subTest(platform=platform):
+                self.root.widgets.clear()
+                self.service.check.reset_mock()
+                ui.open_update_dialog(self.root, current_version="1.0.1", platform=platform,
+                                      channel="release", language="en-US", service=self.service)
+                window = self.windows[-1]
+                window.run_idle()
+                self.service.check.assert_not_called()
+                self.assertEqual(self.radio(default).options["variable"].get(), default)
+                self.radio(alternate).invoke()
+                self.button("Check selected package").invoke()
+                self.service.check.assert_called_once()
+                self.assertEqual(self.service.check.call_args.kwargs["kind"], alternate)
+                self.assertIs(self.service.check.call_args.kwargs["consent"], True)
+                self.assertEqual(self.radio(default).options["state"], "disabled")
+                self.button("Check selected package").invoke()
+                self.service.check.assert_called_once()
+                self.service.download.assert_not_called()
+                self.service.install.assert_not_called()
+                self.button("Cancel").invoke()
+
+    def test_manual_package_refusal_and_invalid_choice_do_not_check(self):
+        ui.open_update_dialog(self.root, current_version="1.0.1", platform="linux",
+                              channel="release", language="en-US", service=self.service)
+        window = self.windows[-1]
+        selected = self.radio("deb").options["variable"]
+        selected.set("setup")
+        self.button("Check selected package").invoke()
+        self.ask.assert_not_called()
+        self.service.check.assert_not_called()
+        selected.set("tar")
+        self.ask.return_value = False
+        self.button("Check selected package").invoke()
+        self.assertTrue(window.closed)
+        self.service.check.assert_not_called()
+        self.service.download.assert_not_called()
+        self.service.install.assert_not_called()
+
+    def test_startup_requires_package_choice_and_rechecks_after_switch(self):
+        for platform, default, alternate in (("windows", "setup", "msi"),
+                                             ("linux", "deb", "tar")):
+            with self.subTest(platform=platform):
+                self.root.widgets.clear()
+                self.ask.reset_mock()
+                self.service.reset_mock()
+                original = types.SimpleNamespace(**dict(vars(self.offer), kind=default))
+                replacement = types.SimpleNamespace(**dict(
+                    vars(self.offer), kind=alternate, name=f"synthetic.{alternate}", sha256="b" * 64))
+                self.service.check.side_effect = [original, replacement]
+                cancel = self.startup(True, Mock(), lambda: True, platform=platform)
+                self.root.run_idle()
+                self.root.tick()
+                window = self.windows[-1]
+                window.run_idle()
+                self.assertIsNone(self.service.check.call_args.kwargs["kind"])
+                self.assertEqual(self.radio(default).options["variable"].get(), "")
+                self.assertEqual(self.button("Download").options["state"], "disabled")
+                self.radio(default).invoke()
+                self.assertEqual(self.button("Download").options["state"], "normal")
+                self.service.check.assert_called_once()
+                self.ask.assert_not_called()
+
+                self.radio(alternate).invoke()
+                self.assertEqual(self.button("Download").options["state"], "disabled")
+                self.button("Download").invoke()
+                self.service.download.assert_not_called()
+                self.button("Check selected package").invoke()
+                self.assertEqual(self.ask.call_args.kwargs["default"], "no")
+                self.assertEqual(self.service.check.call_args.kwargs["kind"], alternate)
+                self.assertEqual(self.service.check.call_count, 2)
+                window.tick()
+                self.assertEqual(self.button("Download").options["state"], "normal")
+                self.assertTrue(any(w.options.get("textvariable") and
+                                    replacement.sha256 in w.options["textvariable"].get()
+                                    for w in self.root.widgets))
+                self.service.download.return_value = types.SimpleNamespace(
+                    offer=replacement, path=Path(replacement.name))
+                self.button("Download").invoke()
+                self.assertIs(self.service.download.call_args.args[0], replacement)
+                self.service.install.assert_not_called()
+                cancel()
+
+    def test_switch_during_download_confirmation_invalidates_agreement(self):
+        ui.open_update_dialog(self.root, current_version="1.0.1", platform="windows",
+                              channel="release", language="en-US", service=self.service)
+        window = self.windows[-1]
+        self.check_manual(window)
+        window.tick()
+
+        def change_selection(*_args, **_kwargs):
+            self.radio("msi").options["variable"].set("msi")
+            return True
+
+        self.ask.side_effect = change_selection
+        self.button("Download").invoke()
+        self.folder.assert_not_called()
+        self.service.download.assert_not_called()
+        self.assertEqual(self.button("Download").options["state"], "disabled")
+        self.assertEqual(self.button("Check selected package").options["state"], "normal")
+
+    def test_late_or_missing_package_offer_cannot_enable_download(self):
+        pending = []
+        thread = lambda target, daemon: types.SimpleNamespace(start=lambda: pending.append(target))
+        self.service.check.side_effect = [self.offer, None]
+        with patch.object(ui, "Thread", thread):
+            ui.open_update_dialog(self.root, current_version="1.0.1", platform="windows",
+                                  channel="release", language="en-US", service=self.service)
+            window = self.windows[-1]
+            self.check_manual(window)
+            self.radio("msi").options["variable"].set("msi")
+            pending.pop()()
+            window.tick()
+            self.assertEqual(self.button("Download").options["state"], "disabled")
+            self.button("Check selected package").invoke()
+            pending.pop()()
+            window.tick()
+            self.assertEqual(self.button("Download").options["state"], "disabled")
+            self.button("Open installer").invoke()
+            self.service.download.assert_not_called()
+            self.service.install.assert_not_called()
+
+    def test_narrow_actions_wrap_with_cancel_available_and_focused(self):
+        ui.open_update_dialog(self.root, current_version="1.0.1", platform="linux",
+                              channel="release", language="zh-HK", service=self.service)
+        window = self.windows[-1]
+        window.run_idle()
+        check = self.button(ui.translate("Check selected package", "zh-HK"))
+        download = self.button(ui.translate("Download", "zh-HK"))
+        installer = self.button(ui.translate("Open installer", "zh-HK"))
+        cancel = self.button(ui.translate("Cancel", "zh-HK"))
+        viewport = check.parent.parent.parent
+        configure = viewport.bindings["<Configure>"]
+        configure(types.SimpleNamespace(width=500))
+        self.assertEqual([item.grid_options["row"] for item in (check, download, installer)], [0, 0, 0])
+        for item in (check, download, installer):
+            item.requested_width = 290
+        configure(types.SimpleNamespace(width=720))
+        self.assertEqual([item.grid_options["row"] for item in (check, download, installer)], [0, 0, 1])
+        configure(types.SimpleNamespace(width=210))
+        self.assertEqual([item.grid_options["row"] for item in (check, download, installer)], [0, 1, 2])
+        configure(types.SimpleNamespace(width=36))
+        self.assertGreater(viewport.item_options["width"], window.minsize()[0])
+        self.assertEqual(window.minsize()[0], cancel.winfo_reqwidth() + 24)
+        self.assertEqual(cancel.pack_options["fill"], "x")
+        self.assertEqual(cancel.parent.pack_options["side"], "bottom")
+        self.assertIsNot(cancel.parent.parent, viewport)
+        self.assertTrue(cancel.focused)
+        self.assertEqual(cancel.options.get("default"), "active")
+        window.bindings["<Escape>"](None)
+        self.assertTrue(window.closed)
+        self.ask.assert_not_called()
+        self.service.check.assert_not_called()
+
+    def test_minimum_height_keeps_scroll_space_and_cancel_visible_within_the_screen(self):
+        window = ui.open_update_dialog(
+            self.root, current_version="1.0.1", platform="linux", channel="release",
+            language="en-US", service=self.service,
+        )
+        cancel = self.button("Cancel")
+        footer = cancel.parent
+        horizontal = next(widget for widget in self.root.widgets
+                          if widget.options.get("orient") == "horizontal")
+        cancel.requested_width = 100  # Keep the existing width floor while testing height.
+        cancel.requested_height, footer.requested_height = 28, 28
+        horizontal.requested_height = 16
+        window.run_idle()
+        self.assertEqual(window.minsize(), (140, 162))
+        self.assertTrue(cancel.focused)
+
+        # Larger Tk font and scrollbar requests, as seen with increased scaling.
+        cancel.requested_height, footer.requested_height = 56, 56
+        horizontal.requested_height = 28
+        footer.bindings["<Configure>"](None)
+        self.assertEqual(window.minsize(), (140, 286))
+        horizontal.bindings["<Configure>"](None)
+        self.assertEqual(window.minimum_changes, [(140, 162), (140, 286)])
+
+        self.root.screen_height = 240
+        footer.bindings["<Configure>"](None)
+        self.assertEqual(window.minsize(), (140, 210))
+        self.assertGreater(window.minsize()[1] - 24 - 8 - 56 - 28 - 2, 56)
+        self.assertEqual(footer.pack_options["side"], "bottom")
+
+        cancel.invoke()
+        horizontal.bindings["<Configure>"](None)
+        self.assertTrue(window.closed)
+        self.assertFalse(window.idle or window.timers)
+        self.assertEqual(window.minimum_changes, [(140, 162), (140, 286), (140, 210)])
+        self.ask.assert_not_called()
+        self.service.check.assert_not_called()
+
+    def test_minimum_width_tracks_cancel_font_and_stays_within_window_limits(self):
+        # OpenAI-Codex_SourceCode01
+        self.root.screen_width = 380
+        self.root.maximum_width = 304
+        window = ui.open_update_dialog(
+            self.root, current_version="1.0.1", platform="linux", channel="release",
+            language="en-US", service=self.service,
+        )
+        cancel = self.button("Cancel")
+        cancel.requested_width = 160
+        window.run_idle()
+        self.assertEqual(window.minsize()[0], 184)
+        self.assertTrue(cancel.focused)
+
+        cancel.requested_width = 245
+        cancel.bindings["<<ThemeChanged>>"](None)
+        self.assertEqual(window.minsize()[0], 184)
+        window.run_idle()
+        self.assertEqual(window.minsize()[0], 269)
+
+        update_footer = cancel.parent.bindings["<Configure>"]
+        cancel.requested_width = 400
+        update_footer(None)
+        self.assertEqual(window.minsize()[0], 304)
+        self.root.maximum_width = 500
+        self.root.screen_width = 300
+        update_footer(None)
+        self.assertEqual(window.minsize()[0], 268)
+
+        cancel.requested_width = 90
+        update_footer(None)
+        self.assertEqual(window.minsize()[0], 140)
+        unchanged = list(window.minimum_changes)
+        update_footer(None)
+        self.assertEqual(window.minimum_changes, unchanged)
+
+        cancel.invoke()
+        self.assertTrue(window.closed)
+        self.assertFalse(window.idle or window.timers)
+        self.ask.assert_not_called()
+        self.service.check.assert_not_called()
+
+    def test_dialog_dismissal_cancels_poll_and_returns_owned_focus(self):
+        for dismissal in ("button", "escape", "window_manager", "destroy", "revoked"):
+            with self.subTest(dismissal=dismissal):
+                self.root.widgets.clear()
+                permitted = [True]
+                opener = Widget(self.root)
+                opener.focus_set()
+                window = ui.open_update_dialog(
+                    self.root, current_version="1.0.1", platform="windows", channel="release",
+                    language="en-US", service=self.service, permission_current=lambda: permitted[0],
+                )
+                self.assertEqual(len(window.idle), 1)
+                self.assertEqual(len(window.timers), 1)
+                window.run_idle()
+                self.assertIs(self.root.focus_displayof(), self.button("Cancel"))
+                if dismissal == "button":
+                    self.button("Cancel").invoke()
+                elif dismissal == "escape":
+                    window.bindings["<Escape>"](None)
+                elif dismissal == "window_manager":
+                    window.bindings["WM_DELETE_WINDOW"]()
+                elif dismissal == "destroy":
+                    window.destroy()
+                else:
+                    permitted[0] = False
+                    window.tick()
+                self.assertTrue(window.closed)
+                self.assertFalse(window.idle)
+                self.assertFalse(window.timers)
+                self.assertIs(self.root.focus_displayof(), opener)
+                self.service.check.assert_not_called()
+
+    def test_early_external_destroy_cancels_idle_and_does_not_move_focus(self):
+        opener = Widget(self.root)
+        opener.focus_set()
+        window = ui.open_update_dialog(self.root, current_version="1.0.1", platform="windows",
+                                      channel="release", language="en-US", service=self.service)
+        idle = window.idle[0][1]
+        other_control = Widget(self.root)
+        other_control.focus_set()
+        window.destroy()
+        idle()
+        self.assertFalse(window.idle)
+        self.assertFalse(window.timers)
+        self.assertIs(self.root.focus_displayof(), other_control)
+        self.assertFalse(self.button("Cancel").focused)
+
+    def test_dismissal_preserves_unrelated_focus_and_skips_hidden_or_destroyed_opener(self):
+        for outcome in ("other", "hidden", "destroyed"):
+            with self.subTest(outcome=outcome):
+                self.root.widgets.clear()
+                opener = Widget(self.root)
+                opener.focus_set()
+                window = ui.open_update_dialog(
+                    self.root, current_version="1.0.1", platform="windows", channel="release",
+                    language="en-US", service=self.service,
+                )
+                window.run_idle()
+                opener.focused = False
+                if outcome == "other":
+                    other = Window(self.root)
+                    new_focus = Widget(other)
+                    new_focus.focus_set()
+                elif outcome == "hidden":
+                    opener.visible = False
+                else:
+                    opener.exists = False
+                self.button("Cancel").invoke()
+                self.assertFalse(opener.focused)
+                if outcome == "other":
+                    self.assertIs(self.root.focus_displayof(), new_focus)
+
+    def test_wrapped_verification_details_remain_complete_with_keyboard_scrolling(self):
+        window = ui.open_update_dialog(self.root, current_version="1.0.1", platform="windows",
+                                      channel="release", language="en-US", service=self.service)
+        self.check_manual(window)
+        window.tick()
+        status, details = [item for item in self.root.widgets if "textvariable" in item.options]
+        viewport = self.button("Check selected package").parent.parent.parent
+        viewport.bindings["<Configure>"](types.SimpleNamespace(width=210))
+        self.assertLess(status.options["wraplength"], 210)
+        self.assertLess(details.options["wraplength"], 210)
+        self.assertIn(self.offer.version, details.options["textvariable"].get())
+        self.assertIn(self.offer.sha256, details.options["textvariable"].get())
+        viewport.focus_set()
+        self.assertEqual(window.bindings["<Next>"](None), "break")
+        self.assertEqual(viewport.bindings["<Right>"](None), "break")
+        self.assertEqual(viewport.scrolls, [("y", 1, "pages"), ("x", 1, "units")])
+        self.assertEqual(window.bindings["<Escape>"](None), "break")
+        self.assertFalse(window.timers)
+
+    def test_manual_failed_check_retries_only_with_new_consent(self):
+        self.service.check.side_effect = [ValueError("synthetic verification failure"), self.offer]
+        ui.open_update_dialog(self.root, current_version="1.0.1", platform="windows",
+                              channel="release", language="en-US", service=self.service)
+        window = self.windows[-1]
+        self.check_manual(window)
+        window.tick()
+        status, details = [w.options["textvariable"] for w in self.root.widgets
+                           if "textvariable" in w.options]
+        self.assertIn("Select Check selected package", status.get())
+        self.assertEqual(details.get(), "")
+        self.assertEqual(self.button("Check selected package").options["state"], "normal")
+        self.assertEqual(self.button("Download").options["state"], "disabled")
+        window.tick()
+        self.service.check.assert_called_once()
+
+        self.button("Check selected package").invoke()
+        self.assertEqual(self.ask.call_count, 2)
+        self.assertTrue(all(call.kwargs["default"] == "no" for call in self.ask.call_args_list))
+        self.assertEqual([call.kwargs["kind"] for call in self.service.check.call_args_list],
+                         ["setup", "setup"])
+        window.tick()
+        self.assertIn(self.offer.sha256, details.get())
+        self.assertEqual(self.button("Download").options["state"], "normal")
+        self.service.download.assert_not_called()
+
+    def test_download_collision_allows_recheck_and_new_folder_in_same_dialog(self):
+        for prechecked in (False, True):
+            with self.subTest(prechecked=prechecked):
+                self.root.widgets.clear()
+                self.ask.reset_mock()
+                self.folder.reset_mock()
+                self.service.reset_mock()
+                replacement = types.SimpleNamespace(**dict(vars(self.offer), sha256="b" * 64))
+                verified = types.SimpleNamespace(
+                    offer=replacement, path=Path("new-folder") / replacement.name)
+                self.service.check.side_effect = [replacement] if prechecked else [self.offer, replacement]
+                self.service.download.side_effect = [UpdateError("The destination already exists."), verified]
+                self.folder.side_effect = ["existing-folder", "new-folder"]
+                options = {"kind": "setup", "_offer": self.offer} if prechecked else {}
+                window = ui.open_update_dialog(
+                    self.root, current_version="1.0.1", platform="windows", channel="release",
+                    language="en-US", service=self.service, **options)
+                window.run_idle()
+                if not prechecked:
+                    self.button("Check selected package").invoke()
+                    window.tick()
+
+                check = self.button("Check selected package")
+                download = self.button("Download")
+                installer = self.button("Open installer")
+                status, details = [w.options["textvariable"] for w in self.root.widgets
+                                   if "textvariable" in w.options]
+                download.invoke()
+                window.tick()
+                self.assertIn("Check the selected package again", status.get())
+                self.assertEqual(details.get(), "")
+                self.assertEqual(check.options["state"], "normal")
+                self.assertEqual(download.options["state"], "disabled")
+                self.assertEqual(installer.options["state"], "disabled")
+                self.assertFalse(window.closed)
+
+                # Neither waiting nor invoking a stale command can reuse the previous permission.
+                download.options["command"]()
+                installer.options["command"]()
+                window.tick()
+                self.assertEqual(self.service.check.call_count, int(not prechecked))
+                self.service.download.assert_called_once()
+                self.folder.assert_called_once()
+                self.service.install.assert_not_called()
+                prompts = self.ask.call_count
+
+                check.invoke()
+                window.tick()
+                self.assertEqual(self.ask.call_count, prompts + 1)
+                self.assertEqual(self.service.check.call_args.kwargs["kind"], "setup")
+                self.assertIn(replacement.sha256, details.get())
+                self.service.download.assert_called_once()
+                self.ask.return_value = False
+                download.invoke()
+                self.service.download.assert_called_once()
+                self.folder.assert_called_once()
+
+                self.ask.return_value = True
+                download.invoke()
+                window.tick()
+                first, second = self.service.download.call_args_list
+                self.assertIs(first.args[0], self.offer)
+                self.assertIs(second.args[0], replacement)
+                self.assertEqual((first.args[1], second.args[1]), ("existing-folder", "new-folder"))
+                self.assertTrue(all(call.kwargs["consent"] is True for call in (first, second)))
+                self.assertEqual(details.get(), str(verified.path))
+                self.assertEqual(installer.options["state"], "normal")
+                self.service.install.assert_not_called()
+                self.assertTrue(all(call.kwargs["default"] == "no" for call in self.ask.call_args_list))
+                self.button("Cancel").invoke()
+
+    def test_unbound_download_result_clears_details_and_requires_fresh_check(self):
+        unbound = types.SimpleNamespace(**vars(self.offer))
+        self.service.download.return_value = types.SimpleNamespace(
+            offer=unbound, path=Path("unbound-download.exe"))
+        window = ui.open_update_dialog(self.root, current_version="1.0.1", platform="windows",
+                                      channel="release", language="en-US", service=self.service)
+        self.check_manual(window)
+        window.tick()
+        self.button("Download").invoke()
+        window.tick()
+        status, details = [w.options["textvariable"] for w in self.root.widgets
+                           if "textvariable" in w.options]
+        self.assertEqual(details.get(), "")
+        self.assertIn("Check the selected package again", status.get())
+        self.assertEqual(self.button("Check selected package").options["state"], "normal")
+        self.assertEqual(self.button("Download").options["state"], "disabled")
+        self.assertEqual(self.button("Open installer").options["state"], "disabled")
+        self.service.check.assert_called_once()
+        self.service.install.assert_not_called()
+
+    def test_windows_installer_restart_request_is_not_a_failure(self):
+        for platform, kind, expected in (
+            ("windows", "setup", "Restart Windows"),
+            ("linux", "deb", "could not be opened or exited with an error"),
+        ):
+            with self.subTest(platform=platform, kind=kind):
+                self.root.widgets.clear()
+                self.service.reset_mock()
+                self.offer.kind = kind
+                self.service.install.return_value = Mock(wait=Mock(return_value=3010))
+                ui.open_update_dialog(self.root, current_version="1.0.1", platform=platform,
+                                      channel="release", language="en-US", service=self.service,
+                                      kind=kind, _offer=self.offer)
+                window = self.windows[-1]
+                window.run_idle()
+                self.button("Download").invoke()
+                window.tick()
+                self.button("Open installer").invoke()
+                window.tick()
+                window.tick()
+                status = next(w.options["textvariable"] for w in self.root.widgets
+                              if "textvariable" in w.options)
+                self.assertIn(expected, status.get())
+                if platform == "windows":
+                    self.assertNotIn("error", status.get())
+                self.assertEqual(self.button("Open installer").options["state"], "disabled")
+                self.service.install.assert_called_once()
+                self.button("Cancel").invoke()
+
+    def test_startup_defers_first_prompt_and_refuses_without_network(self):
+        ready = [False]
+        self.ask.return_value = False
+        decision = Mock()
+        self.startup(None, decision, can_present=lambda: ready[0])
+        self.root.run_idle()
+        for _ in range(2):
+            self.assertEqual([delay for _, delay, _ in self.root.timers], [250])
+            self.root.tick()
+        self.ask.assert_not_called()
+        decision.assert_not_called()
+        self.service.check.assert_not_called()
+        ready[0] = True
+        self.root.tick()
+        self.assertFalse(self.root.timers)
+        self.ask.assert_called_once()
+        decision.assert_called_once_with(False)
+        self.service.check.assert_not_called()
+
+    def test_startup_holds_offer_until_ready_without_rechecking(self):
+        pending = []
+        ready = [False]
+        in_worker = [False]
+        thread = lambda target, daemon: types.SimpleNamespace(start=lambda: pending.append(target))
+
+        def can_present():
+            self.assertFalse(in_worker[0])
+            return ready[0]
+
+        with patch.object(ui, "Thread", thread), patch.object(ui, "open_update_dialog") as show:
+            cancel = self.startup(True, Mock(), lambda: True, can_present=can_present)
+            self.root.run_idle()
+            in_worker[0] = True
+            pending.pop()()
+            in_worker[0] = False
+            self.root.tick()
+            self.root.tick()
+            show.assert_not_called()
+            self.assertEqual([delay for _, delay, _ in self.root.timers], [250])
+            self.service.check.assert_called_once()
+            self.assertFalse(pending)
+            ready[0] = True
+            self.root.tick()
+            show.assert_called_once()
+            self.assertIs(show.call_args.kwargs["_offer"], self.offer)
+            self.assertFalse(self.root.timers)
+            cancel()
+            show.return_value.destroy.assert_called_once()
+
+    def test_deferred_startup_stops_on_cancel_revoke_or_invalid_presentation(self):
+        for end in ("cancel", "revoke", "invalid", "exception"):
+            with self.subTest(end=end), patch.object(ui, "open_update_dialog") as show:
+                permitted = [True]
+                presentation = Mock(return_value=False)
+                self.service.check.reset_mock()
+                cancel = self.startup(True, Mock(), lambda: permitted[0], can_present=presentation)
+                self.root.run_idle()
+                self.root.tick()
+                self.assertEqual(len(self.root.timers), 1)
+                if end == "cancel":
+                    cancel()
+                else:
+                    if end == "revoke":
+                        permitted[0] = False
+                    elif end == "invalid":
+                        presentation.return_value = 1
+                    else:
+                        presentation.side_effect = ValueError("synthetic presentation failure")
+                    self.root.tick()
+                self.assertFalse(self.root.timers)
+                show.assert_not_called()
+                self.service.check.assert_called_once()
+
+    def test_msi_download_displays_path_and_manual_install_in_all_languages(self):
+        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            with self.subTest(language=code):
+                self.root.widgets.clear()
+                self.ask.reset_mock()
+                self.service.reset_mock()
+                self.offer.kind = "msi"
+                self.offer.name = "synthetic.msi"
+                self.verified.path = Path("synthetic-folder") / self.offer.name
+                ui.open_update_dialog(self.root, current_version="1.0.1", platform="windows",
+                                      channel="release", language=code, service=self.service,
+                                      kind="msi", _offer=self.offer)
+                window = self.windows[-1]
+                window.run_idle()
+                status, details = [w.options["textvariable"] for w in self.root.widgets
+                                   if "textvariable" in w.options]
+                self.assertEqual(status.get(), ui.translate(
+                    "Install the MSI manually in Windows File Explorer.", code))
+                self.ask.return_value = False
+                self.button(ui.translate("Download", code)).invoke()
+                self.service.download.assert_not_called()
+                self.ask.return_value = True
+                self.button(ui.translate("Download", code)).invoke()
+                window.tick()
+                self.assertIs(self.service.download.call_args.args[0], self.offer)
+                self.assertEqual(details.get(), str(self.verified.path))
+                self.assertEqual(status.get(), ui.translate(
+                    "MSI verified. Open the file shown in Windows File Explorer to install it.", code))
+                self.assertEqual(self.button(ui.translate("Download", code)).options["state"], "disabled")
+                installer = self.button(ui.translate("Open installer", code))
+                self.assertEqual(installer.options["state"], "disabled")
+                installer.options["command"]()
+                self.service.install.assert_not_called()
+                self.assertEqual(self.ask.call_count, 2)
+                self.assertEqual(status.get(), ui.translate(
+                    "MSI verified. Open the file shown in Windows File Explorer to install it.", code))
+                self.service.check.assert_not_called()
+                self.button(ui.translate("Cancel", code)).invoke()
+
+    def test_switching_packages_revokes_pending_installer_confirmation(self):
+        ui.open_update_dialog(self.root, current_version="1.0.1", platform="windows",
+                              channel="release", language="en-US", service=self.service)
+        window = self.windows[-1]
+        self.check_manual(window)
+        window.tick()
+        self.button("Download").invoke()
+        window.tick()
+        self.assertEqual(self.button("Open installer").options["state"], "normal")
+
+        def select_other_package(*_args, **_kwargs):
+            self.radio("msi").options["variable"].set("msi")
+            return True
+
+        self.ask.side_effect = select_other_package
+        self.button("Open installer").invoke()
+        self.service.install.assert_not_called()
+        self.assertEqual(self.button("Open installer").options["state"], "disabled")
+        self.assertEqual(self.button("Download").options["state"], "disabled")
+        self.assertEqual(self.button("Check selected package").options["state"], "normal")
+        self.assertFalse(any(w.options.get("textvariable") and
+                             w.options["textvariable"].get() == str(self.verified.path)
+                             for w in self.root.widgets))
+
+    def test_tar_is_manual_and_never_offers_install(self):
+        self.offer.kind = "tar"
+        self.offer.name = "synthetic.tar.gz"
+        self.verified.path = Path("synthetic.tar.gz")
+        ui.open_update_dialog(self.root, current_version="1.0.1", platform="linux",
+                              channel="release", language="en-US", service=self.service)
+        window = self.windows[-1]
+        self.radio("tar").invoke()
+        status, details = [w.options["textvariable"] for w in self.root.widgets
+                           if "textvariable" in w.options]
+        self.assertEqual(status.get(), "Extract the tar.gz archive manually.")
+        self.check_manual(window)
+        window.tick()
+        self.assertEqual(status.get(), "Extract the tar.gz archive manually.")
+        self.button("Download").invoke()
+        window.tick()
+        installer = self.button("Open installer")
+        self.assertEqual(installer.options["state"], "disabled")
+        installer.options["command"]()
+        self.service.install.assert_not_called()
+        self.assertEqual(self.ask.call_count, 2)
+        self.assertEqual(details.get(), str(self.verified.path))
+        self.assertIn("Extract to a new folder", status.get())
+
+
+if __name__ == "__main__":
+    unittest.main()

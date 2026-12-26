@@ -22,6 +22,7 @@ SOURCE_ROOT = Path(__file__).resolve().parents[3]
 PYTHON_ROOT = SOURCE_ROOT / "src" / "python"
 sys.path.insert(0, str(PYTHON_ROOT))
 
+from shadowplayer_worker.app.desktop_shell import DesktopShell  # noqa: E402
 from shadowplayer_worker.app.learning_comparison_ui import (  # noqa: E402
     HUMAN_SOURCE_CATEGORIES,
     build_comparison_dataset,
@@ -305,6 +306,23 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
     )
     clear_scene_history = Mock()
     cancel_visual_mouse_click = Mock()
+    page_names = ("home", "imitate", "learning_data")
+    mapped_pages = {current_page}
+
+    def make_page_host(page):
+        host = Mock(spec_set=["grid", "grid_remove", "winfo_ismapped"])
+        host.grid.side_effect = lambda **_layout: mapped_pages.add(page)
+        host.grid_remove.side_effect = lambda: mapped_pages.discard(page)
+        host.winfo_ismapped.side_effect = lambda: page in mapped_pages
+        return host
+
+    desktop_shell = object.__new__(DesktopShell)
+    desktop_shell._hosts = {page: make_page_host(page) for page in page_names}
+    desktop_shell.nav_buttons = {
+        page: Mock(spec_set=["configure", "focus_set"]) for page in page_names
+    }
+    desktop_shell._active = current_page
+    desktop_shell._nav_visible = True
     namespace = {
         "Empty": Empty,
         "Queue": Queue,
@@ -377,10 +395,7 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
         "comparison_generation": 41,
         "comparison_holdout_snapshot": None,
         "comparison_inputs": [],
-        "page_frames": {
-            page: SimpleNamespace(tkraise=lambda: None)
-            for page in ("home", "imitate", "learning_data")
-        },
+        "desktop_shell": desktop_shell,
         "clear_frame_search": lambda *_args, **_kwargs: None,
         "export_review_provenance": _Value(False),
         "export_review_epoch": [0],
@@ -392,8 +407,7 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
         "page_transition_actions": lambda *_args: (),
         "update_teach_supplement_controls": lambda: None,
         "scope_check_loop": SimpleNamespace(start=lambda: None, stop=lambda: None),
-        "app_nav_buttons": {},
-        "show_home_panel": lambda: None,
+        "show_home_panel": Mock(),
     }
     _scope_helpers(namespace)
 
@@ -793,6 +807,9 @@ class SourceImitationIntegrationTests(unittest.TestCase):
         context = _make_context()
         self._run_current_comparison_callback(context)
         context.set_cells({"active_page": "imitate"})
+        desktop_shell = context.namespace["desktop_shell"]
+        desktop_shell.raise_page("imitate")
+        self.assertTrue(desktop_shell._hosts["imitate"].winfo_ismapped())
         context.callbacks["source_policy_category_changed"]()
         self.assertTrue(context.callbacks["start_source_policy_preview"]())
         self._wait_for_source_preview(context)
@@ -809,6 +826,18 @@ class SourceImitationIntegrationTests(unittest.TestCase):
         )
 
         self.assertEqual(context.snapshot()["active_page"], "home")
+        self.assertEqual(desktop_shell._active, "home")
+        desktop_shell._hosts["home"].grid.assert_called_once_with(row=0, column=0, sticky="nsew")
+        desktop_shell._hosts["imitate"].grid_remove.assert_called_once_with()
+        self.assertTrue(desktop_shell._hosts["home"].winfo_ismapped())
+        desktop_shell.nav_buttons["home"].configure.assert_called_with(style="SelectedNav.TButton")
+        desktop_shell.nav_buttons["home"].focus_set.assert_called_once_with()
+        for page in ("imitate", "learning_data"):
+            self.assertFalse(desktop_shell._hosts[page].winfo_ismapped())
+            desktop_shell.nav_buttons[page].configure.assert_called_with(style="TButton")
+        desktop_shell.nav_buttons["imitate"].focus_set.assert_called_once_with()
+        desktop_shell.nav_buttons["learning_data"].focus_set.assert_not_called()
+        context.namespace["show_home_panel"].assert_called_once_with()
         self.assertIs(context.controller.policy, context.model)
         self.assertIs(context.controller.host_policy, context.model)
         self.assertIsNone(context.session.binding)
@@ -1422,3 +1451,7 @@ if __name__ == "__main__":
 
 
 # OpenAI-Codex_SourceCode03
+
+# Signature: OpenAI-Codex_SC01c
+
+# Signature: OpenAI-Codex_SC01e

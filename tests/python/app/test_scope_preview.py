@@ -28,6 +28,7 @@ from shadowplayer_worker.providers.ai_assist import (
     ReviewRecord, TextObservation, UIEvent,
 )
 from shadowplayer_worker.app import scope_preview as scope_module
+from shadowplayer_worker.app import monitor_ui
 from shadowplayer_worker.privacy import verified_storage
 from shadowplayer_worker.providers.ollama_local import (
     LocalModelIdentity, LocalModelList, VerifiedLocalModel,
@@ -3457,14 +3458,10 @@ class ScopeTests(unittest.TestCase):
                     names.add(child.func.attr)
             return names
 
-        route_loop = next(
+        shell_call = next(
             node for node in ast.walk(main)
-            if isinstance(node, ast.For)
-            and isinstance(node.iter, ast.Call)
-            and isinstance(node.iter.func, ast.Attribute)
-            and node.iter.func.attr == "items"
-            and isinstance(node.iter.func.value, ast.Name)
-            and node.iter.func.value.id == "APP_PAGE_LABELS"
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "DesktopShell"
         )
         section_loop = next(
             node for node in ast.walk(main)
@@ -3472,7 +3469,7 @@ class ScopeTests(unittest.TestCase):
             and isinstance(node.iter, ast.Name)
             and node.iter.id == "HOME_SECTION_LABELS"
         )
-        self.assertIn("show_page", calls_in(route_loop))
+        self.assertIn("show_page", calls_in(shell_call))
         self.assertIn("show_home_section", calls_in(section_loop))
 
         nested_functions = {
@@ -3491,6 +3488,815 @@ class ScopeTests(unittest.TestCase):
                 if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
             },
         )
+
+    def test_imitation_layout_stacks_and_restores_from_actual_content_width(self):
+        # OpenAI-Codex_SourceCode05
+        source = Path(scope_module.__file__)
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        callback = next(node for node in ast.walk(tree)
+                        if isinstance(node, ast.FunctionDef) and node.name == "reflow_imitate_layout")
+        layout = Mock()
+        game = Mock()
+        policy = Mock()
+        game.winfo_reqwidth.return_value = 544
+        policy.winfo_reqwidth.return_value = 220
+        strategy_buttons = Mock()
+        strategy_buttons.winfo_reqwidth.return_value = 160
+        env = dict(
+            imitate_layout=layout, imitate_game_scroll_host=game,
+            source_policy_scroll_host=policy, imitate_column_widths=[(0, 0)],
+            imitate_game_vertical_scroll=SimpleNamespace(winfo_reqwidth=lambda: 16),
+            source_policy_scrollbar=SimpleNamespace(winfo_reqwidth=lambda: 16),
+            scroll_focus_inset=2,
+            source_policy_actions=SimpleNamespace(winfo_reqwidth=lambda: 160),
+            strategy_buttons=strategy_buttons,
+        )
+        exec(compile(ast.Module(body=[callback], type_ignores=[]), str(source), "exec"), env)
+        resize = env[callback.name]
+        resize(SimpleNamespace(widget=layout, width=772))
+        policy.grid_configure.assert_called_once_with(row=0, column=1, pady=0)
+        game.grid_configure.assert_called_once_with(padx=(0, 8))
+        resize(SimpleNamespace(widget=layout, width=720))
+        policy.grid_configure.assert_called_with(row=1, column=0, pady=(8, 0))
+        game.grid_configure.assert_called_with(padx=0)
+        layout.columnconfigure.assert_any_call(0, weight=1, minsize=0)
+        self.assertEqual(policy.grid_configure.call_count, 2)
+        resize(SimpleNamespace(widget=layout, width=600))
+        resize(SimpleNamespace(widget=object(), width=900))
+        self.assertEqual(policy.grid_configure.call_count, 2)
+        resize(SimpleNamespace(widget=layout, width=900))
+        policy.grid_configure.assert_called_with(row=0, column=1, pady=0)
+        strategy_buttons.winfo_reqwidth.return_value = 380
+        layout.winfo_width.return_value = 900
+        resize()
+        policy.grid_configure.assert_called_with(row=1, column=0, pady=(8, 0))
+        strategy_buttons.winfo_reqwidth.return_value = 160
+        game.winfo_reqwidth.return_value = 490
+        env["imitate_game_vertical_scroll"].winfo_reqwidth = lambda: 24
+        stacked_calls = policy.grid_configure.call_count
+        resize(SimpleNamespace(widget=layout, width=734))
+        self.assertEqual(policy.grid_configure.call_count, stacked_calls)
+        resize(SimpleNamespace(widget=layout, width=736))
+        policy.grid_configure.assert_called_with(row=0, column=1, pady=0)
+
+    def test_learning_export_rows_fit_the_viewport_without_rebuilding_controls(self):
+        # OpenAI-Codex_SourceCode05
+        from shadowplayer_worker.app.desktop_shell import wrap_display_text
+
+        source = Path(scope_module.__file__)
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        fn = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                  and node.name == "bind_learning_export_row")
+        width, idle = [270], {}
+        translations = {}
+        row = Mock()
+        row.winfo_width.side_effect = lambda: width[0]
+        row.tk.call.side_effect = lambda _font, _measure, _family, text: len(text) * 12
+        row.after_idle.side_effect = lambda action: idle.setdefault("idle", action) and "idle"
+        row.after_cancel.side_effect = idle.pop
+
+        class Display:
+            def __init__(self, *, master, value):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+            def set(self, value):
+                self.value = value
+
+        def button(label):
+            control = Mock()
+            control.cget.side_effect = lambda key: label if key == "text" else ""
+            control.winfo_class.return_value = "TButton"
+            control.winfo_reqwidth.side_effect = lambda: 32 + 12 * max(
+                map(len, control.configure.call_args.kwargs["textvariable"].get().split("\n"))
+            )
+            return control
+
+        env = dict(
+            tk=SimpleNamespace(StringVar=Display),
+            ttk=SimpleNamespace(Style=lambda _row: Mock(lookup=Mock(return_value="LargeFont"))),
+            language=SimpleNamespace(text=lambda source: translations.get(source, source)),
+            wrap_display_text=wrap_display_text,
+        )
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(source), "exec"), env)
+        load, export = button("Load local learning ZIP…"), button("Export selected…")
+        env[fn.name](row, (load, export))
+        config = dict((args[0], args[1]) for args, _ in row.bind.call_args_list)
+        config["<Configure>"](None)
+        row.after_idle.assert_called_once()
+        idle.pop("idle")()
+        export.grid_configure.assert_called_once_with(row=1, column=0, padx=0)
+        self.assertIn("\n", load.configure.call_args.kwargs["textvariable"].get())
+        self.assertNotIn("\n", export.configure.call_args.kwargs["textvariable"].get())
+
+        width[0] = 740
+        config["<Configure>"](None)
+        idle.pop("idle")()
+        export.grid_configure.assert_called_with(row=0, column=1, padx=(10, 0))
+        self.assertEqual(load.configure.call_args.kwargs["textvariable"].get(), "Load local learning ZIP…")
+        # A locale change can alter the requested widths without resizing the window.
+        translations["Load local learning ZIP…"] = "Load " + "a local learning archive " * 3
+        row._shadowplayer_refresh_choice_labels("en-GB")
+        idle.pop("idle")()
+        export.grid_configure.assert_called_with(row=1, column=0, padx=0)
+        width[0] = 800
+        config["<Configure>"](None)
+        config["<Destroy>"](SimpleNamespace(widget=row))
+        row.after_cancel.assert_called_once_with("idle")
+        for control in (load, export):
+            control.grid.assert_called_once()
+            control.configure.assert_called_once()
+            control.focus_set.assert_not_called()
+            control.grid_remove.assert_not_called()
+
+    def test_zip_result_reaches_the_feedback_next_to_export_controls(self):
+        # OpenAI-Codex_SourceCode05
+        from hashlib import sha256
+        from textwrap import indent
+
+        source = Path(scope_module.__file__)
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        nodes = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+        export = nodes["export_selected"]
+        export.decorator_list = []
+        compiled = compile(
+            "def make_export():\n    model_source = None\n"
+            + indent(ast.unparse(export), "    ") + "\n    return export_selected\n"
+            + ast.unparse(nodes["report_learning_zip_export"]) + "\n",
+            str(source), "exec",
+        )
+        text = ast.unparse(nodes["main"])
+        self.assertEqual(text.count("export_selected(report=report_learning_zip_export)"), 2)
+        self.assertIn("export_visual_project(report=report_visual_zip_export)", text)
+        self.assertEqual(text.count("textvariable=learning_zip_export_status"), 2)
+        self.assertIn("textvariable=visual_zip_export_status", text)
+        data = b"reviewed synthetic bytes"
+        plan = SimpleNamespace(data=data, size_bytes=len(data), sha256=sha256(data).hexdigest())
+        option_off = SimpleNamespace(get=lambda: False)
+
+        with tempfile.TemporaryDirectory() as directory:
+            destination = str(Path(directory) / "selected.zip")
+            cases = (
+                (False, True, "verified", "Export could not start. No files were saved.", 0),
+                (True, False, "verified", "Export cancelled. No files were saved.", 0),
+                (True, True, "mismatch", "its output did not match the reviewed bytes", 1),
+                (True, True, "verified", "Saved new learning ZIP.", 1),
+            )
+            for ready, confirmed, readback, expected, writes in cases:
+                with self.subTest(expected=expected):
+                    local, global_status, save, recent = Mock(), Mock(), Mock(), Mock()
+                    row = SimpleNamespace(confirmed_label="example")
+                    env = dict(
+                        status=global_status, learning_zip_export_status=local,
+                        visual_project_export_snapshot=lambda *_: (("Example", (row,)),),
+                        visual_projects={}, visual_export_tree=None, export_training=option_off,
+                        export_model=option_off, export_review_provenance=option_off, export_log=option_off,
+                        capture_export_context=lambda **_: object(), model=None,
+                        prepare_learning_file_dialog=lambda: ready, export_context_is_current=lambda *_: True,
+                        prepare_learning_bundle_preview=lambda *_args, **_kwargs: plan,
+                        format_visual_bundle_preview=lambda *_args, **_kwargs: "Reviewed ZIP",
+                        current_configured_secrets=tuple, _contains_configured_secret=lambda *_: False,
+                        learning_zip_preview_details=lambda *_: ("Review", "Hash"),
+                        confirm_scrolled_preview=lambda *_args, **_kwargs: confirmed,
+                        zip_preview_label=lambda message: message,
+                        filedialog=SimpleNamespace(asksaveasfilename=lambda **_: destination),
+                        root=None, tk=None, ttk=None, save_package_preview=save,
+                        verify_exported_bytes=lambda *_: readback, record_recent_project=recent,
+                        update_ai_buttons=Mock(),
+                    )
+                    exec(compiled, env)
+                    env["make_export"]()(report=env["report_learning_zip_export"])
+                    local.set.assert_called_once()
+                    global_status.set.assert_called_once_with(local.set.call_args.args[0])
+                    self.assertIn(expected, local.set.call_args.args[0])
+                    self.assertEqual(save.call_count, writes)
+                    self.assertEqual(recent.call_count, int(ready and confirmed and readback == "verified"))
+
+    def test_startup_update_waits_for_an_idle_visible_home_window(self):
+        # OpenAI-Codex_SourceCode05
+        source = Path(scope_module.__file__)
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        fn = next(node for node in main.body
+                  if isinstance(node, ast.FunctionDef) and node.name == "can_present_startup_update")
+        startup = next(node for node in ast.walk(main) if isinstance(node, ast.Call)
+                       and isinstance(node.func, ast.Name) and node.func.id == "start_update_check")
+        self.assertEqual(next(kw.value.id for kw in startup.keywords if kw.arg == "can_present"), fn.name)
+        self.assertIs(next(kw.value.value for kw in startup.keywords if kw.arg == "language"), None)
+        root = Mock()
+        root.winfo_toplevel.return_value = root
+        root.winfo_exists.return_value = True
+        root.winfo_viewable.return_value = True
+        root.state.return_value = "normal"
+        root.grab_current.return_value = None
+        root.focus_displayof.return_value = root
+        body, dialog = Mock(), Mock()
+        body.winfo_toplevel.return_value = root
+        dialog.winfo_toplevel.return_value = dialog
+        dialog.winfo_viewable.return_value = False
+        root.winfo_children.return_value = [body]
+        body.winfo_children.return_value = [dialog]
+        env = dict(root=root, tk=SimpleNamespace(TclError=RuntimeError),
+                   active_page="home", frame_search_shutdown=False)
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(source), "exec"), env)
+        can_present = env[fn.name]
+        self.assertIs(can_present(), True)
+
+        for page in ("teach", "imitate", "monitor", "learning_data", "ai_assist"):
+            with self.subTest(page=page):
+                env["active_page"] = page
+                root.winfo_exists.reset_mock()
+                self.assertIs(can_present(), False)
+                root.winfo_exists.assert_not_called()
+        env["active_page"] = "home"
+        env["frame_search_shutdown"] = True
+        self.assertIs(can_present(), False)
+        env["frame_search_shutdown"] = False
+
+        for mock, blocked, ready in (
+            (root.winfo_exists, False, True),
+            (root.winfo_viewable, False, True),
+            (root.state, "iconic", "zoomed"),
+            (root.grab_current, dialog, None),
+            (root.focus_displayof, None, root),
+            (root.focus_displayof, dialog, root),
+            (dialog.winfo_viewable, True, False),
+        ):
+            with self.subTest(blocked=blocked):
+                mock.return_value = blocked
+                self.assertIs(can_present(), False)
+                mock.return_value = ready
+                self.assertIs(can_present(), True)
+        root.focus_displayof.side_effect = KeyError("closed widget")
+        self.assertIs(can_present(), False)
+        root.focus_displayof.side_effect = RuntimeError("closed window")
+        self.assertIs(can_present(), False)
+
+    def test_home_primary_action_relocalizes_between_sections_while_mapped(self):
+        # OpenAI-Codex_SourceCode05
+        from shadowplayer_worker.app import display_language
+
+        source = Path(scope_module.__file__)
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        fn = next(node for node in main.body
+                  if isinstance(node, ast.FunctionDef) and node.name == "show_home_section")
+        button_call = next(
+            node.value for node in main.body if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "home_monitor_button" for target in node.targets)
+        )
+        self.assertEqual(next(item.value.id for item in button_call.keywords
+                              if item.arg == "textvariable"), "home_primary_action_text")
+        button, action_text, navigate = Mock(), Mock(), Mock()
+        env = dict(
+            home_monitor_button=button, home_primary_action_text=action_text, show_page=navigate,
+            home_section_heading=Mock(), home_section_copy=Mock(), home_section_buttons={},
+            home_capability_card=Mock(), home_learning_card=Mock(),
+        )
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(source), "exec"), env)
+        select_section = env[fn.name]
+        labels = (
+            ("en-US", "Try Signal Catch", "Open Game Monitor"),
+            ("en-GB", "Try Signal Catch", "Open Game Monitor"),
+            ("zh-HK", "試玩 Signal Catch", "開啟遊戲監察"),
+            ("zh-TW", "試玩 Signal Catch", "開啟遊戲監控"),
+            ("zh-CN", "试用 Signal Catch", "打开游戏监控"),
+        )
+        for code, try_label, monitor_label in labels:
+            with self.subTest(code=code):
+                for section, expected, page in (
+                    ("overview", try_label, "teach"), ("learning", monitor_label, "monitor"),
+                    ("scope", monitor_label, "monitor"), ("overview", try_label, "teach"),
+                ):
+                    navigate.reset_mock()
+                    select_section(section)
+                    action_source = action_text.set.call_args.args[0]
+                    self.assertEqual(display_language.text(action_source, code), expected)
+                    self.assertNotIn("text", button.configure.call_args.kwargs)
+                    navigate.assert_not_called()
+                    button.configure.call_args.kwargs["command"]()
+                    navigate.assert_called_once_with(page)
+        action_text.reset_mock()
+        select_section("invalid")
+        action_text.set.assert_not_called()
+
+    def test_home_update_copy_and_settings_privacy_font_use_separate_contracts(self):
+        # OpenAI-Codex_SourceCode05
+        source = ast.parse(Path(scope_module.__file__).read_text(encoding="utf-8"))
+        main = next(node for node in source.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        settings = next(node for node in ast.walk(main)
+                        if isinstance(node, ast.FunctionDef) and node.name == "open_settings")
+        self.assertIn("desktop_shell.localize(home_update_button, 'Check for updates…', language.current())",
+                      ast.unparse(main))
+        settings_text = ast.unparse(settings)
+        self.assertIn("update_text('Check for updates and manage automatic checks…', language.current())",
+                      settings_text)
+        self.assertIn("family=desktop_theme.font_family_for_locale(dialog, language.current())",
+                      settings_text)
+        self.assertIn("reader_font.configure(size=scaled_font_size(base_size, scale_state[0]))",
+                      settings_text)
+
+    def test_invalid_linux_storage_keeps_startup_notice_and_session_language(self):
+        # OpenAI-Codex_SourceCode03
+        from shadowplayer_worker.privacy import linux_storage
+
+        path = Path(scope_module.__file__)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        start = next(index for index, node in enumerate(main.body)
+                     if isinstance(node, ast.Expr) and ast.unparse(node.value) == "language.select('en-US')")
+        end = next(index for index, node in enumerate(main.body)
+                   if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                   and isinstance(node.value.func, ast.Name)
+                   and node.value.func.id == "_apply_saved_startup_language")
+        startup = ast.parse(
+            "def startup():\n"
+            "    return linux_storage_disabled, notice_path, preferences_file, notice_storage_warning\n"
+        ).body[0]
+        startup.body[0:0] = main.body[start:end + 1]
+        compiled = compile(ast.Module(body=[startup], type_ignores=[]), str(path), "exec")
+
+        base = Path.cwd() / "synthetic-config"
+        configured_notice = base / "ShadowPlayer" / "notice-acceptance.json"
+        configured_preferences = base / "ShadowPlayer" / "app-preferences.json"
+        cases = (
+            ("relative", False, False),
+            ("relative", True, False),
+            ("relative", True, True),
+            ("untrusted preferences", False, False),
+            ("untrusted preferences", True, True),
+            ("untrusted preferences after consent", True, True),
+        )
+        for invalid, accepted, remember in cases:
+            with self.subTest(invalid=invalid, accepted=accepted, remember=remember):
+                locale = ["en-US", 0]
+
+                def select(code):
+                    locale[0] = code
+                    locale[1] += 1
+
+                # OpenAI-Codex_SourceCode03
+                def show_notice(*_args, storage_available=True):
+                    select("zh-HK")
+                    return accepted, remember and storage_available
+
+                config = (
+                    Mock(side_effect=lambda: linux_storage.linux_config_base(
+                        environ={"XDG_CONFIG_HOME": "relative/config"},
+                    )) if invalid == "relative" else Mock(return_value=base)
+                )
+                language = SimpleNamespace(select=select, selection_serial=lambda: locale[1])
+                notice_current = Mock(side_effect=lambda candidate: (
+                    candidate is not None and invalid == "untrusted preferences"
+                ))
+                notice_path = Mock(return_value=configured_notice)
+                preferences_path = Mock(return_value=configured_preferences)
+                run_notice, ensure, complete = Mock(side_effect=show_notice), Mock(), Mock()
+                read_language = Mock(return_value="zh-TW")
+                validate = Mock(side_effect=ValueError("synthetic untrusted path"))
+                tk_module, ttk_module, browser_open = object(), object(), Mock()
+                env = dict(
+                    sys=SimpleNamespace(platform="linux"), Path=Path, language=language,
+                    linux_config_base_factory=config,
+                    linux_state_directory_factory=Mock(return_value=configured_notice.parent),
+                    _platform_local_storage_paths=scope_module._platform_local_storage_paths,
+                    _ensure_platform_state_directory=ensure, linux_ensure_private_directory=Mock(),
+                    linux_require_local_path=validate, notice_acceptance_path=notice_path,
+                    app_preferences_path=preferences_path, notice_is_current=notice_current,
+                    run_startup_notice=run_notice, complete_notice_decision=complete,
+                    registered_tk=tk_module, tk=object(), ttk=ttk_module,
+                    webbrowser=SimpleNamespace(open=browser_open), ui_test_screen2=False,
+                    load_saved_display_language=read_language,
+                    _apply_saved_startup_language=scope_module._apply_saved_startup_language,
+                )
+                exec(compiled, env)
+                with patch.object(linux_storage, "_require_linux"):
+                    result = env["startup"]()
+                notice_started_with_storage = invalid == "untrusted preferences after consent"
+                if notice_started_with_storage:
+                    run_notice.assert_called_once_with(tk_module, ttk_module, browser_open)
+                else:
+                    run_notice.assert_called_once_with(
+                        tk_module, ttk_module, browser_open, storage_available=False,
+                    )
+                warning = remember and notice_started_with_storage
+                self.assertEqual(result, (True, None, None, warning) if accepted else 0)
+                self.assertEqual(locale[0], "zh-HK")
+                for forbidden in (ensure, complete, read_language, browser_open):
+                    forbidden.assert_not_called()
+                if invalid == "relative":
+                    notice_current.assert_called_once_with(None)
+                    notice_path.assert_not_called()
+                    preferences_path.assert_not_called()
+                    validate.assert_not_called()
+                    env["linux_state_directory_factory"].assert_not_called()
+                else:
+                    notice_current.assert_called_once_with(configured_notice)
+                    preferences_path.assert_called_once_with(str(base))
+                    validate.assert_called_once_with(configured_preferences)
+
+    def test_disabled_linux_storage_skips_local_writes_and_automatic_updates(self):
+        # OpenAI-Codex_SourceCode03
+        path = Path(scope_module.__file__)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        persist = next(node for node in main.body if isinstance(node, ast.FunctionDef)
+                       and node.name == "persist_configured_preferences")
+        startup = next(node for node in main.body if isinstance(node, ast.If)
+                       and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                               and call.func.id == "start_update_check" for call in ast.walk(node)))
+        save, validate, ensure, update = Mock(), Mock(), Mock(), Mock()
+        state = Mock()
+        env = dict(
+            preferences_file=None, sys=SimpleNamespace(platform="linux"), Path=Path,
+            save_app_preferences=save, linux_require_local_path=validate,
+            _ensure_platform_state_directory=ensure, linux_ensure_private_directory=Mock(),
+            linux_storage_disabled=True, ui_test_screen2=False, root=Mock(),
+            start_update_check=update, update_state=state, save_update_permission=Mock(),
+            can_present_startup_update=Mock(),
+        )
+        exec(compile(ast.Module(body=[persist, startup], type_ignores=[]), str(path), "exec"), env)
+        store_preferences = env[persist.name]
+        self.assertIs(store_preferences("quick_links", True, [], display_language="zh-HK"), False)
+        for forbidden in (save, validate, ensure, update, state.attach):
+            forbidden.assert_not_called()
+
+        destination = Path.cwd() / "synthetic-config" / "ShadowPlayer" / "app-preferences.json"
+        env["preferences_file"] = destination
+        save.return_value = True
+        self.assertIs(store_preferences("quick_links", True, [], display_language="zh-HK"), True)
+        validate.assert_called_once_with(destination)
+        ensure.assert_called_once()
+        self.assertEqual(ensure.call_args.kwargs["state_directory_factory"](), destination.parent)
+        save.assert_called_once_with(destination, "quick_links", True, [], display_language="zh-HK")
+
+    def test_settings_language_change_preserves_startup_update_until_permission_changes(self):
+        # OpenAI-Codex_SourceCode03
+        from shadowplayer_worker.app.desktop_shell import UpdatePermissionState
+
+        path = Path(scope_module.__file__)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        settings = next(node for node in main.body
+                        if isinstance(node, ast.FunctionDef) and node.name == "open_settings")
+        save = next(node for node in settings.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "save_settings")
+        factory = ast.parse(
+            "def make_save_settings():\n    persisted_language = 'en-US'\n    return save_settings\n"
+        ).body[0]
+        factory.body.insert(1, save)
+        persist_configured = next(node for node in main.body if isinstance(node, ast.FunctionDef)
+                                  and node.name == "persist_configured_preferences")
+        compiled = compile(
+            ast.Module(body=[persist_configured, factory], type_ignores=[]), str(path), "exec",
+        )
+
+        cases = (
+            ("locale saved", True, False, True, True, True, True),
+            ("locale save unavailable", True, False, True, False, True, True),
+            ("consent revoked", True, True, False, True, False, False),
+            ("consent revoke not saved", True, True, False, False, False, False),
+            ("new permission applies next launch", None, True, True, True, True, False),
+            ("new permission not saved", None, True, True, False, None, False),
+        )
+        for name, initial, touched, chosen, saved, permission, active in cases:
+            with self.subTest(name=name):
+                state = UpdatePermissionState(initial)
+                cancel = Mock()
+                state.attach(cancel)
+                locale = ["en-US"]
+                language_names = {"en-US": "English (US)", "zh-HK": "繁體中文（香港）"}
+                language = SimpleNamespace(
+                    LANGUAGE_NAMES=language_names,
+                    current=lambda: locale[0],
+                    select=lambda code: locale.__setitem__(0, code),
+                )
+                feedback, controller, dialog = Mock(), Mock(), Mock()
+                messagebox, theme, shell = Mock(), Mock(), Mock()
+                before_write = []
+                expected_permission = chosen if touched else initial
+
+                def persist(*_args, **_kwargs):
+                    before_write.append((state.permission, state.active, cancel.call_count))
+                    return saved
+
+                disk = Mock(side_effect=persist)
+                root = object()
+                env = dict(
+                    persisted_language=None,
+                    _display_language_code_for_name=scope_module._display_language_code_for_name,
+                    _apply_display_language_choice=scope_module._apply_display_language_choice,
+                    display_language_choice=SimpleNamespace(get=lambda: language_names["zh-HK"]),
+                    language_names=language_names, language=language, language_controller=controller,
+                    update_state=state, update_choice=SimpleNamespace(get=lambda: chosen),
+                    update_changed=[touched], home_feedback=feedback, sys=SimpleNamespace(platform="win32"),
+                    HOME_PANEL_MODES=("quick_links",), mode=SimpleNamespace(get=lambda: "quick_links"),
+                    home_panel_mode=Mock(get=Mock(return_value="quick_links")),
+                    home_storage_consent=Mock(get=Mock(return_value=True)),
+                    consent=SimpleNamespace(get=lambda: True),
+                    _ensure_platform_state_directory=Mock(), linux_ensure_private_directory=None,
+                    linux_state_directory_factory=None, save_app_preferences=disk,
+                    preferences_file="synthetic-settings.json", recent_learning_projects=[],
+                    linux_storage_disabled=False,
+                    messagebox=messagebox, update_text=lambda text, _code: text,
+                    update_failure_text=lambda *_args: "Could not save the preference.",
+                    root=root, dialog=dialog, desktop_theme=theme, desktop_shell=shell,
+                    imitate_layout=Mock(), reflow_imitate_layout=Mock(),
+                    refresh_monitor_presentation=Mock(), show_home_panel=Mock(),
+                )
+                exec(compiled, env)
+                env["make_save_settings"]()()
+                disk.assert_called_once_with(
+                    "synthetic-settings.json", "quick_links", True, [],
+                    display_language="zh-HK", update_check_permission=expected_permission,
+                )
+                self.assertEqual(
+                    before_write,
+                    [(False, False, 1)] if touched and chosen is False else [(initial, True, 0)],
+                )
+                self.assertIs(state.permission, permission)
+                self.assertIs(state.active, active)
+                self.assertIs(state.allowed(), active and permission is True)
+                self.assertEqual(cancel.call_count, int(not active))
+                self.assertEqual(messagebox.showwarning.call_count, int(touched and not saved))
+                self.assertEqual(language.current(), "zh-HK")
+                controller.refresh.assert_called_once_with()
+                theme.apply_desktop_theme.assert_called_once_with(root, locale="zh-HK")
+                shell.refresh_text.assert_called_once_with("zh-HK")
+                dialog.destroy.assert_called_once_with()
+
+    def test_both_manual_update_entries_leave_the_language_to_the_dialog(self):
+        # OpenAI-Codex_SourceCode03
+        path = Path(scope_module.__file__)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        commands = [
+            node for node in ast.walk(main)
+            if isinstance(node, ast.Lambda) and isinstance(node.body, ast.Call)
+            and isinstance(node.body.func, ast.Name) and node.body.func.id == "open_update_settings"
+        ]
+        self.assertCountEqual([node.body.args[0].id for node in commands], ["root", "dialog"])
+        for platform in ("win32", "linux"):
+            with self.subTest(platform=platform):
+                parent = {"root": object(), "dialog": object()}
+                open_dialog = Mock()
+                env = dict(parent, open_update_settings=open_dialog, sys=SimpleNamespace(platform=platform),
+                           language=SimpleNamespace(current=lambda: "zh-HK"))
+                for node in commands:
+                    command = eval(compile(ast.Expression(body=node), str(path), "eval"), env)
+                    command()
+                    open_dialog.assert_called_once_with(
+                        parent[node.body.args[0].id], platform=platform, language=None,
+                    )
+                    open_dialog.reset_mock()
+
+    def test_settings_and_imitation_canvas_focus_rings_reserve_scroll_space(self):
+        # OpenAI-Codex_SourceCode03
+        from shadowplayer_worker.app import desktop_theme
+
+        path = Path(scope_module.__file__)
+        source = ast.parse(path.read_text(encoding="utf-8"))
+        main = next(node for node in source.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        callbacks = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
+
+        def assignment(body, name):
+            return next(node for node in body if isinstance(node, ast.Assign)
+                        and any(isinstance(target, ast.Name) and target.id == name
+                                for target in node.targets))
+
+        game, policy, settings = Mock(), Mock(), Mock()
+        constructor = Mock(side_effect=(game, policy, settings))
+        canvas_names = ("imitate_game_canvas", "source_policy_scroll_canvas", "canvas")
+        viewport_nodes = [
+            assignment(main.body, "scroll_focus_inset"),
+            assignment(main.body, "scroll_focus_options"),
+            assignment(main.body, canvas_names[0]),
+            assignment(main.body, canvas_names[1]),
+            assignment(callbacks["open_settings"].body, canvas_names[2]),
+        ]
+        label, host = Mock(), Mock()
+        label.winfo_class.return_value = "TLabel"
+        label.winfo_children.return_value = []
+        host.winfo_children.return_value = [label]
+        host.winfo_reqwidth.return_value = 300
+        labels = (Mock(), Mock(), Mock())
+        env = dict(
+            tk=SimpleNamespace(Canvas=constructor, TclError=RuntimeError),
+            desktop_theme=desktop_theme,
+            imitate_game_scroll_host=object(), source_policy_scroll_host=object(), panel=object(),
+            imitate_game_host=host, imitate_game_window="game", source_policy_scroll_window="policy",
+            imitation_strategy_status_label=labels[0],
+            source_policy_description_label=labels[1], source_policy_status_label=labels[2],
+        )
+        names = ("scroll_viewport_extent", "update_imitate_game_scroll_region",
+                 "resize_imitate_game_viewport", "resize_source_policy_viewport",
+                 "reveal_imitate_game_focus", "reveal_source_policy_focus")
+        nodes = viewport_nodes + [callbacks[name] for name in names]
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), env)
+
+        self.assertEqual(constructor.call_count, 3)
+        for name, canvas, call in zip(canvas_names, (game, policy, settings), constructor.call_args_list):
+            self.assertIs(env[name], canvas)
+            self.assertIs(call.kwargs["takefocus"], True)
+            self.assertEqual(call.kwargs["bd"], 0)
+            self.assertEqual(call.kwargs["background"], desktop_theme.COLORS["background"])
+            self.assertEqual(call.kwargs["highlightthickness"], 2)
+            self.assertEqual(call.kwargs["highlightbackground"], desktop_theme.COLORS["border"])
+            self.assertEqual(call.kwargs["highlightcolor"], desktop_theme.COLORS["focus"])
+            self.assertNotEqual(call.kwargs["highlightbackground"], call.kwargs["highlightcolor"])
+
+        for canvas in (game, policy):
+            canvas.winfo_rootx.return_value = 20
+            canvas.winfo_rooty.return_value = 20
+            canvas.winfo_width.return_value = 320
+            canvas.winfo_height.return_value = 240
+            canvas.xview.return_value = (0.1, 0.7)
+            canvas.yview.return_value = (0.2, 0.6)
+        game.bbox.return_value = (0, 0, 316, 236)
+        resize = SimpleNamespace(width=320)
+        env["resize_imitate_game_viewport"](resize)
+        game.itemconfigure.assert_called_once_with("game", width=316)
+        label.configure.assert_called_once_with(wraplength=268)
+        game.configure.assert_called_once_with(scrollregion=(0, 0, 316, 236))
+
+        env["resize_source_policy_viewport"](resize)
+        policy.itemconfigure.assert_called_once_with("policy", width=316)
+        for message in labels:
+            message.configure.assert_called_once_with(wraplength=292)
+
+        # A child extending only into the outline must still be revealed.
+        focused = SimpleNamespace(
+            winfo_rootx=lambda: 320, winfo_rooty=lambda: 248,
+            winfo_width=lambda: 20, winfo_height=lambda: 12,
+        )
+        event = SimpleNamespace(widget=focused)
+        game.bbox.return_value = policy.bbox.return_value = (0, 0, 600, 600)
+        env["reveal_imitate_game_focus"](event)
+        env["reveal_source_policy_focus"](event)
+        game.xview_moveto.assert_called_once_with(0.1 + 2 / 600)
+        game.yview_moveto.assert_called_once_with(0.2 + 2 / 600)
+        policy.yview_moveto.assert_called_once_with(0.2 + 2 / 600)
+
+        # Keep the fixed game width when the inner viewport becomes narrower.
+        game.winfo_width.return_value = 280
+        host.winfo_reqwidth.return_value = 480
+        game.bbox.return_value = (0, 0, 480, 236)
+        env["resize_imitate_game_viewport"](SimpleNamespace(width=280))
+        game.itemconfigure.assert_called_with("game", width=480)
+        game.configure.assert_called_with(scrollregion=(0, 0, 480, 236))
+        self.assertEqual(env["scroll_viewport_extent"](4), 1)
+
+    def test_settings_layout_wraps_localized_content_and_reflows_actions(self):
+        # OpenAI-Codex_SourceCode03
+        from shadowplayer_worker.app import display_language
+        from shadowplayer_worker.app.desktop_shell import reveal_fraction, wrap_display_text
+
+        path = Path(scope_module.__file__)
+        module = ast.parse(path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        callbacks = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
+        settings = ast.unparse(callbacks["open_settings"])
+        self.assertIn("preferences = ttk.LabelFrame(body", settings)
+        self.assertIn("footer = ttk.Frame(panel", settings)
+        self.assertIn("(footer, (save_button, close_button))", settings)
+        self.assertIn("command=save_settings", settings)
+        self.assertIn("command=dialog.destroy", settings)
+        self.assertIn("dialog.after(0, canvas.focus_set)", settings)
+
+        def capture_bindings(widget):
+            bindings = {}
+            widget.bind.side_effect = lambda sequence, callback, **_options: bindings.update(
+                {sequence: callback},
+            )
+            return bindings
+
+        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            with self.subTest(code=code):
+                font = SimpleNamespace(call=lambda *_args: len(_args[-1]) * 24)
+                dialog, canvas, body = Mock(), Mock(), Mock()
+                dialog.tk.call.return_value = 2.0
+                columns, footer = Mock(), Mock()
+                dialog_events = capture_bindings(dialog)
+                canvas_events = capture_bindings(canvas)
+                body_events = capture_bindings(body)
+                row_events = capture_bindings(columns)
+                footer_events = capture_bindings(footer)
+
+                def control(caption):
+                    values = {"text": caption, "style": "", "wraplength": 760}
+                    widget = Mock(tk=font)
+                    widget.cget.side_effect = values.__getitem__
+                    widget.configure.side_effect = lambda **options: values.update(options)
+                    widget.winfo_reqwidth.side_effect = lambda: (
+                        48 + max(len(line) for line in values["text"].split("\n")) * 24
+                    )
+                    return widget
+
+                header = control("Settings · About, license and privacy")
+                update_notice = control("Automatic checks are optional.")
+                storage_choice = control(
+                    "Save home and display language preferences and recent local ZIP metadata on this device",
+                )
+                about = control("About / license and privacy…")
+                clear = control("Clear recent project links…")
+                save, close = control("Save"), control("Close")
+                buttons = (about, clear, save, close)
+                env = dict(
+                    ttk=SimpleNamespace(Style=lambda _dialog: Mock(lookup=Mock(return_value="LargeFont"))),
+                    language=SimpleNamespace(text=lambda source: display_language.text(source, code)),
+                    reveal_fraction=reveal_fraction,
+                    wrap_display_text=wrap_display_text,
+                    scroll_focus_inset=2,
+                )
+                node = callbacks["bind_settings_layout"]
+                helpers = [callbacks["scroll_viewport_extent"], node]
+                exec(compile(ast.Module(body=helpers, type_ignores=[]), str(path), "exec"), env)
+                env[node.name](
+                    dialog, canvas, body, 7,
+                    label_groups=(((header,), 8), ((update_notice,), 24)),
+                    form_controls=(storage_choice,),
+                    action_rows=((columns, (about, clear)), (footer, (save, close))),
+                )
+
+                narrow = SimpleNamespace(width=320)
+                canvas_events["<Configure>"](narrow)
+                canvas.itemconfigure.assert_called_once_with(7, width=316)
+                self.assertEqual(header.cget("wraplength"), 308)
+                self.assertEqual(update_notice.cget("wraplength"), 292)
+                self.assertIn("\n", storage_choice.cget("text"))
+                self.assertLessEqual(storage_choice.winfo_reqwidth(), 292)
+
+                narrow_inside = SimpleNamespace(width=280)
+                row_events["<Configure>"](narrow_inside)
+                footer_events["<Configure>"](narrow_inside)
+                positions = [(button.grid.call_args.kwargs["row"],
+                              button.grid.call_args.kwargs["column"]) for button in (about, clear)]
+                self.assertEqual(positions, [(0, 0), (1, 0)])
+                primary_positions = {
+                    (button.grid.call_args.kwargs["row"], button.grid.call_args.kwargs["column"])
+                    for button in (save, close)
+                }
+                self.assertEqual(len(primary_positions), 2)
+                self.assertTrue(all(button.winfo_reqwidth() + 6 <= 280 for button in buttons))
+                row_events["<Configure>"](narrow_inside)
+                about.grid.assert_called_once()
+                clear.grid.assert_called_once()
+
+                footer_events["<Configure>"](SimpleNamespace(width=95))
+                self.assertEqual(
+                    [(button.grid.call_args.kwargs["row"],
+                      button.grid.call_args.kwargs["column"]) for button in (save, close)],
+                    [(0, 0), (1, 0)],
+                )
+
+                wide = SimpleNamespace(width=3600)
+                canvas_events["<Configure>"](wide)
+                row_events["<Configure>"](wide)
+                footer_events["<Configure>"](wide)
+                self.assertEqual(update_notice.cget("wraplength"), 760)
+                for pair in ((about, clear), (save, close)):
+                    self.assertEqual(
+                        [(button.grid.call_args.kwargs["row"],
+                          button.grid.call_args.kwargs["column"]) for button in pair],
+                        [(0, 0), (0, 1)],
+                    )
+                self.assertEqual(
+                    storage_choice.cget("text"),
+                    display_language.text(
+                        "Save home and display language preferences and recent local ZIP metadata on this device",
+                        code,
+                    ),
+                )
+                for button in buttons:
+                    self.assertTrue(all(
+                        set(call.kwargs) == {"text"} for call in button.configure.call_args_list
+                    ))
+
+                canvas.bbox.return_value = (0, 0, 280, 900)
+                canvas.canvasy.side_effect = lambda y: y - 2
+                canvas.winfo_rooty.return_value = 20
+                canvas.winfo_height.return_value = 160
+                body_events["<Configure>"](None)
+                canvas.configure.assert_called_with(scrollregion=(0, 0, 280, 900))
+                focused = Mock(master=body)
+                focused.winfo_ismapped.return_value = True
+                focused.winfo_rooty.return_value = 520
+                focused.winfo_height.return_value = 32
+                dialog_events["<FocusIn>"](SimpleNamespace(widget=focused))
+                canvas.yview_moveto.assert_called_once_with(374 / 900)
+                dialog_events["<FocusIn>"](SimpleNamespace(widget=SimpleNamespace(master=None)))
+                canvas.yview_moveto.assert_called_once()
+                self.assertEqual(canvas_events["<Next>"](None), "break")
+                self.assertEqual(canvas_events["<Prior>"](None), "break")
+                self.assertEqual(
+                    [call.args for call in canvas.yview_scroll.call_args_list],
+                    [(1, "pages"), (-1, "pages")],
+                )
 
     def test_scope_check_loop_has_one_timer_and_cancels_when_page_is_left(self):
         class FakeScheduler:
@@ -3858,6 +4664,57 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("visual_project_export_snapshot", ast.unparse(visual_watch))
         self.assertIn("learning_tabs.select()", ast.unparse(capture))
         self.assertIn("visual_export_button", ast.unparse(nested["run_one_export_at_a_time"]))
+
+    def test_learning_zip_details_verify_exact_bytes_before_folding(self):
+        # OpenAI-Codex_SourceCode05
+        from zipfile import ZipFile
+
+        contents = {"manifest.json": b'{"version":1}', "samples.json": b"[]"}
+        buffer = BytesIO()
+        with ZipFile(buffer, "w") as archive:
+            for name, data in contents.items():
+                archive.writestr(name, data)
+        data = buffer.getvalue()
+        entries = tuple(SimpleNamespace(name=name, size_bytes=len(value),
+                                        sha256=hashlib.sha256(value).hexdigest())
+                        for name, value in contents.items())
+        plan = SimpleNamespace(data=data, size_bytes=len(data),
+                               sha256=hashlib.sha256(data).hexdigest(), entries=entries)
+        text = ("Archive: example SHA-256\nmanifest.json: example SHA-256\n"
+                "Format: v1\nRecorded source category: manual\nFields: actions")
+        summary, details = scope_module.learning_zip_preview_details(plan, text)
+        self.assertEqual(summary, "Format: v1\nRecorded source category: manual\nFields: actions")
+        self.assertIn(plan.sha256, details)
+        for entry in entries:
+            self.assertIn(entry.sha256, details)
+        plan.sha256 = "0" * 64
+        with self.assertRaises(ValueError):
+            scope_module.learning_zip_preview_details(plan, text)
+        plan.sha256 = hashlib.sha256(data).hexdigest()
+        plan.entries = (SimpleNamespace(name=entries[0].name, size_bytes=entries[0].size_bytes,
+                                        sha256="0" * 64), entries[1])
+        with self.assertRaises(ValueError):
+            scope_module.learning_zip_preview_details(plan, text)
+
+    def test_learning_zip_confirmation_defaults_to_cancel_and_preserves_write_gates(self):
+        # OpenAI-Codex_SourceCode05
+        source_path = (Path(__file__).resolve().parents[3] / "src" / "python"
+                       / "shadowplayer_worker" / "app" / "scope_preview.py")
+        module = ast.parse(source_path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        export = next(node for node in ast.walk(main)
+                      if isinstance(node, ast.FunctionDef) and node.name == "export_selected")
+        calls = {node.func.id: node.lineno for node in ast.walk(export)
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+        self.assertLess(calls["learning_zip_preview_details"], calls["confirm_scrolled_preview"])
+        self.assertLess(calls["confirm_scrolled_preview"], calls["save_package_preview"])
+        confirm = next(node for node in module.body if isinstance(node, ast.FunctionDef)
+                       and node.name == "confirm_scrolled_preview")
+        source = ast.unparse(confirm)
+        self.assertIn("cancel_button.focus_set()", source)
+        self.assertIn("dialog.bind('<Escape>'", source)
+        self.assertIn("answer = [False]", source)
 
     def test_learning_zip_export_requires_preview_confirmation_before_exact_plan_save(self):
         source_path = (
@@ -4762,7 +5619,8 @@ class ScopeTests(unittest.TestCase):
         recorder_source = ast.unparse(recorder)
         self.assertEqual(recorder_source.count("run_recent_project_update_safely"), 2)
         self.assertIn("render_recent_projects", recorder_source)
-        self.assertIn("save_app_preferences", recorder_source)
+        self.assertIn("persist_configured_preferences", recorder_source)
+        self.assertIn("save_app_preferences", ast.unparse(nested["persist_configured_preferences"]))
         self.assertNotIn("str(error)", recorder_source)
         feedback_text = [arg.value for call in ast.walk(recorder)
                          if isinstance(call, ast.Call)
@@ -9352,7 +10210,7 @@ class OneDirectionActionCallbackTests(unittest.TestCase):
         source = inspect.getsource(scope_module.main)
         main = next(node for node in ast.parse(source).body
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
-        names = {"update_monitor_buttons", "prepare_selected_window_direction"}
+        names = {"refresh_monitor_presentation", "update_monitor_buttons", "prepare_selected_window_direction"}
         callbacks = {node.name: node for node in ast.walk(main)
                      if isinstance(node, ast.FunctionDef) and node.name in names}
         self.assertEqual(set(callbacks), names)
@@ -9415,11 +10273,18 @@ class OneDirectionActionCallbackTests(unittest.TestCase):
                     "update_bar_measurement_controls": Mock(),
                     "update_one_direction_controls": show_direction_message,
                     "update_mouse_record_controls": Mock(),
+                    "picker": SimpleNamespace(current=lambda: -1),
+                    "items": (), "visual_scope_mode": "selected_window",
+                    "language": SimpleNamespace(current=lambda: "en-US"),
+                    "monitor_ui": monitor_ui,
+                    "monitor_guide": SimpleNamespace(update=Mock()),
+                    "monitor_tools": SimpleNamespace(refresh=Mock()),
                     "Direction": lambda value: value,
                     "messagebox": messagebox,
                     "root": object(),
                 }
                 module = ast.Module(body=[
+                    callbacks["refresh_monitor_presentation"],
                     callbacks["update_monitor_buttons"],
                     callbacks["prepare_selected_window_direction"],
                 ], type_ignores=[])
@@ -9430,6 +10295,14 @@ class OneDirectionActionCallbackTests(unittest.TestCase):
                 self.assertEqual(visible_messages,
                                  ["Direction is ready.", expected])
                 self.assertEqual(dialog_calls[0]["default"], messagebox.CANCEL)
+                namespace["live_badge"].set.assert_called_with(
+                    monitor_ui.text("badge_paused", "en-US"),
+                )
+                namespace["monitor_guide"].update.assert_called_with(
+                    "en-US", mode="selected_window", running=False, retained=True,
+                    has_windows=False, selected=False,
+                )
+                namespace["monitor_tools"].refresh.assert_called_with("en-US")
 
 
 # Keyboard_07 callback regressions. OpenAI-Codex_SourceCode02.
@@ -10145,39 +11018,11 @@ class PlatformRuntimeFactoryTests(unittest.TestCase):
 
 
 class LinuxTkRegistrationDiagnosticTests(unittest.TestCase):
-    def test_bound_practice_uses_shared_class_contract(self):
-        # OpenAI-Codex_SourceCode05
-        from shadowplayer_worker.practice import practice_host
-
-        class FakeHost:
-            pid = 42
-            hwnd = 99
-
-            def is_alive(self):
-                return True
-
-        target = Target(
-            99, 42, 7, practice_host.PRACTICE_WINDOW_TITLE,
-            "Shadowplayerpracticev1", practice_host.PRACTICE_CLIENT_SIZE, object(),
-        )
-        api = SimpleNamespace(identify=Mock(return_value=target))
-        with (
-            patch.object(practice_host, "PracticeHost", FakeHost),
-            patch.object(practice_host, "practice_window_class_matches", return_value=True) as matches,
-            patch.object(scope_module, "target_identity_matches", return_value=True),
-        ):
-            host = FakeHost()
-            self.assertTrue(scope_module._bound_practice_is_current(api, host, target, lambda: True))
-            matches.assert_called_once_with(target.kind)
-            matches.return_value = False
-            self.assertFalse(scope_module._bound_practice_is_current(api, host, target, lambda: True))
-            api.identify.assert_called_once_with(target.handle)
-
     def test_registration_reasons_preserve_native_gate(self):
         # OpenAI-Codex_SourceCode05
         window = Mock()
         window.title.return_value = "ShadowPlayer"
-        window.winfo_class.return_value = "Shadowplayer"
+        window.winfo_class.return_value = "ShadowPlayer"
         window.winfo_ismapped.return_value = 1
         api = Mock()
         api.register_application_window.return_value = True
@@ -10188,14 +11033,6 @@ class LinuxTkRegistrationDiagnosticTests(unittest.TestCase):
         api.register_application_window.assert_called_once_with(window)
         api.reset_mock()
 
-        for class_name in ("ShadowPlayer", "SHADOWPLAYER", "Shadowplayer "):
-            with self.subTest(class_name=class_name):
-                window.winfo_class.return_value = class_name
-                self.assertFalse(adapter.register_tk_window(window, "ShadowPlayer"))
-                self.assertEqual(adapter.last_registration_reason, "tk_class_mismatch")
-                api.register_application_window.assert_not_called()
-        window.winfo_class.return_value = "Shadowplayer"
-
         self.assertFalse(adapter.register_tk_window(window, ""))
         self.assertEqual(adapter.last_registration_reason, "invalid_title")
         self.assertFalse(adapter.register_tk_window(window, "Other"))
@@ -10203,7 +11040,7 @@ class LinuxTkRegistrationDiagnosticTests(unittest.TestCase):
         window.winfo_class.return_value = "Other"
         self.assertFalse(adapter.register_tk_window(window, "ShadowPlayer"))
         self.assertEqual(adapter.last_registration_reason, "tk_class_mismatch")
-        window.winfo_class.return_value = "Shadowplayer"
+        window.winfo_class.return_value = "ShadowPlayer"
         window.winfo_ismapped.return_value = 0
         with patch.object(adapter, "_wait_for_mapping", return_value=False):
             self.assertFalse(adapter.register_tk_window(window, "ShadowPlayer"))

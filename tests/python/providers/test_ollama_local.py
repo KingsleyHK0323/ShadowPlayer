@@ -553,6 +553,69 @@ class OllamaLocalMetadataTests(unittest.TestCase):
             self.assertFalse(any("/api/chat" in call[0] for call in transport.calls))
 
 
+class RegistryReferenceTests(unittest.TestCase):
+    def test_registry_port_without_tag_matches_only_unique_latest(self):
+        name = "registry.example:5000/team/model"
+        latest = name + ":latest"
+        transport = FakeMetadataTransport([
+            tags_payload(tag(latest)), show_payload(model=latest),
+        ])
+        result = OllamaLocalClient(transport).verify_model(ENDPOINT, name, "text")
+        self.assertEqual(result.identity.name, latest)
+        self.assertEqual(json.loads(transport.calls[1][1]), {"model": latest})
+        for rows in (
+            (tag(name + ":8b"),),
+            (tag(latest), tag(latest)),
+            (tag(name), tag(latest)),
+            (tag(latest, details={"remote_host": "remote"}),),
+            (tag(latest, details={"remote_model": "remote"}),),
+        ):
+            with self.subTest(rows=rows):
+                transport = FakeMetadataTransport([tags_payload(*rows)])
+                with self.assertRaises(OllamaLocalError):
+                    OllamaLocalClient(transport).verify_model(ENDPOINT, name, "text")
+                self.assertEqual(len(transport.calls), 1)
+
+    def test_explicit_registry_tag_is_never_replaced(self):
+        name = "registry.example:5000/team/model"
+        transport = FakeMetadataTransport([
+            tags_payload(tag(name + ":latest"), tag(name + ":8b")),
+            show_payload(model=name + ":8b"),
+        ])
+        result = OllamaLocalClient(transport).verify_model(ENDPOINT, name + ":8b", "text")
+        self.assertEqual(result.identity.name, name + ":8b")
+        self.assertEqual(json.loads(transport.calls[1][1]), {"model": name + ":8b"})
+        transport = FakeMetadataTransport([tags_payload(tag(name + ":latest"))])
+        with self.assertRaises(OllamaLocalError):
+            OllamaLocalClient(transport).verify_model(ENDPOINT, name + ":8b", "text")
+        self.assertEqual(len(transport.calls), 1)
+
+    def test_ambiguous_registry_names_and_invalid_endpoints_never_request(self):
+        for name in (
+            "registry.example:abc/team/model", "registry.example:0/team/model",
+            "registry.example:65536/team/model", "team:5000/model",
+            "registry.example:5000/team/model:8b:extra", "registry.example:5000/team/model:",
+            "registry.example:5000//model", "registry.example:5000/team/model:cloud",
+        ):
+            with self.subTest(name=name):
+                transport = Mock()
+                with self.assertRaises(OllamaLocalError):
+                    OllamaLocalClient(transport).verify_model(ENDPOINT, name, "text")
+                transport.assert_not_called()
+        for endpoint in (
+            ENDPOINT + "/", ENDPOINT.replace("/api/", "//api/"),
+            ENDPOINT.replace("/api/", "/../api/"),
+            ENDPOINT.replace("/api/", "/%2e/api/"),
+        ):
+            with self.subTest(endpoint=endpoint):
+                transport = Mock()
+                with self.assertRaises(OllamaLocalError):
+                    OllamaLocalClient(transport).verify_model(endpoint, MODEL, "text")
+                transport.assert_not_called()
+
+
+# OpenAI-Codex_AppReady49_SC01
+
 if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect

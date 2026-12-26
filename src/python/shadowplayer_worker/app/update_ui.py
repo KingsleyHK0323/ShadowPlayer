@@ -1,0 +1,878 @@
+"""Consent-based update dialog. OpenAI-Codex_SourceCode02."""
+
+from __future__ import annotations
+
+from queue import Empty, Queue
+from subprocess import TimeoutExpired
+from threading import Thread
+
+from . import display_language
+from .update_service import UpdateCancellation, UpdateService
+
+# Each row is en-US, en-GB, zh-HK, zh-TW, zh-CN.
+MESSAGES = {
+    "Software updates": ("Software updates", "Software updates", "軟件更新", "軟體更新", "软件更新"),
+    "Update available. Choose the package format you use.": (
+        "Update available. Choose the package format you use.",
+        "Update available. Choose the package format you use.",
+        "有可用更新。請選擇你使用的套件格式。",
+        "有可用更新。請選擇你使用的套件格式。",
+        "有可用更新。请选择你使用的软件包格式。"),
+    "Available version: {0}": (
+        "Available version: {0}", "Available version: {0}", "可用版本：{0}", "可用版本：{0}", "可用版本：{0}"),
+    "Update check failed. Select Check selected package to try again.": (
+        "Update check failed. Select Check selected package to try again.",
+        "Update check failed. Select Check selected package to try again.",
+        "更新檢查失敗。請選擇「檢查所選套件」重試。",
+        "更新檢查失敗。請選擇「檢查所選套件」再試一次。",
+        "更新检查失败。请选择“检查所选软件包”重试。"),
+    "The installer requested a restart. Restart Windows when you are ready.": (
+        "The installer requested a restart. Restart Windows when you are ready.",
+        "The installer requested a restart. Restart Windows when you are ready.",
+        "安裝程式要求重新啟動。請在方便時重新啟動 Windows。",
+        "安裝程式要求重新啟動。請在方便時重新啟動 Windows。",
+        "安装程序要求重新启动。请在方便时重新启动 Windows。"),
+    "Install the MSI manually in Windows File Explorer.": (
+        "Install the MSI manually in Windows File Explorer.",
+        "Install the MSI manually in Windows File Explorer.",
+        "請在 Windows 檔案總管手動開啟 MSI 安裝。",
+        "請在 Windows 檔案總管手動開啟 MSI 安裝。",
+        "请在 Windows 文件资源管理器中手动打开 MSI 进行安装。"),
+    "MSI verified. Open the file shown in Windows File Explorer to install it.": (
+        "MSI verified. Open the file shown in Windows File Explorer to install it.",
+        "MSI verified. Open the file shown in Windows File Explorer to install it.",
+        "已核實 MSI。請在 Windows 檔案總管開啟所示檔案以安裝。",
+        "已驗證 MSI。請在 Windows 檔案總管開啟所示檔案以安裝。",
+        "已验证 MSI。请在 Windows 文件资源管理器中打开所示文件进行安装。"),
+    "Extract the tar.gz archive manually.": (
+        "Extract the tar.gz archive manually.",
+        "Extract the tar.gz archive manually.",
+        "請手動解壓 tar.gz 封存檔。",
+        "請手動解壓縮 tar.gz 壓縮檔。",
+        "请手动解压 tar.gz 压缩包。"),
+    "Download failed. Check the selected package again before choosing a download folder.": (
+        "Download failed. Check the selected package again before choosing a download folder.",
+        "Download failed. Check the selected package again before choosing a download folder.",
+        "下載失敗。請先重新檢查所選套件，再選擇下載資料夾。",
+        "下載失敗。請先重新檢查所選套件，再選擇下載資料夾。",
+        "下载失败。请先重新检查所选软件包，再选择下载文件夹。"),
+    "Choose a package type": ("Choose a package type", "Choose a package type", "選擇套件類型", "選擇套件類型", "选择软件包类型"),
+    "Windows setup (EXE)": ("Windows setup (EXE)", "Windows setup (EXE)", "Windows 安裝程式 (EXE)", "Windows 安裝程式 (EXE)", "Windows 安装程序 (EXE)"),
+    "Windows Installer (MSI)": ("Windows Installer (MSI)", "Windows Installer (MSI)", "Windows Installer (MSI)", "Windows Installer (MSI)", "Windows Installer (MSI)"),
+    "Debian package (DEB)": ("Debian package (DEB)", "Debian package (DEB)", "Debian 套件 (DEB)", "Debian 套件 (DEB)", "Debian 软件包 (DEB)"),
+    "Linux archive (tar.gz)": ("Linux archive (tar.gz)", "Linux archive (tar.gz)", "Linux 封存檔 (tar.gz)", "Linux 壓縮檔 (tar.gz)", "Linux 压缩包 (tar.gz)"),
+    "Check selected package": ("Check selected package", "Check selected package", "檢查所選套件", "檢查所選套件", "检查所选软件包"),
+    "Open the verified file manually from the location shown.": (
+        "Open the verified file manually from the location shown.",
+        "Open the verified file manually from the location shown.",
+        "請從顯示的位置手動開啟已核實的檔案。",
+        "請從顯示的位置手動開啟已驗證的檔案。",
+        "请从显示的位置手动打开已验证的文件。"),
+    "Allow a GitHub release check?": ("Allow a GitHub release check?", "Allow a GitHub release check?", "允許檢查 GitHub 發行版本？", "允許檢查 GitHub 發行版本？", "允许检查 GitHub 发布版本？"),
+    "Allow automatic GitHub release checks at startup? Change this in Settings.": (
+        "Allow automatic GitHub release checks at startup? Change this in Settings.",
+        "Allow automatic GitHub release checks at startup? Change this in Settings.",
+        "允許啟動時自動檢查 GitHub 發行版本？你可在設定中更改。",
+        "允許啟動時自動檢查 GitHub 發行版本？你可以在設定中變更。",
+        "允许启动时自动检查 GitHub 发布版本？你可以在设置中更改。"),
+    "GitHub will receive a request. No account token is sent.": ("GitHub will receive a request. No account token is sent.", "GitHub will receive a request. No account token is sent.", "GitHub 會收到請求。不會傳送帳戶權杖。", "GitHub 會收到請求。不會傳送帳號權杖。", "GitHub 会收到请求。不会发送账户令牌。"),
+    "Checking for updates…": ("Checking for updates…", "Checking for updates…", "正在檢查更新…", "正在檢查更新…", "正在检查更新…"),
+    "No newer verified release is available.": ("No newer verified release is available.", "No newer verified release is available.", "沒有較新的已核實發行版本。", "沒有較新的已核實發行版本。", "没有更新的已核实发布版本。"),
+    "Update verification failed or was cancelled.": ("Update verification failed or was cancelled.", "Update verification failed or was cancelled.", "更新核實失敗或已取消。", "更新核實失敗或已取消。", "更新核实失败或已取消。"),
+    "Source: {0}\nVersion: {1}\nPublisher: KingsleyHK0323 (unsigned)\nFile: {2}\nSize: {3} bytes\nSHA-256: {4}": (
+        "Source: {0}\nVersion: {1}\nPublisher: KingsleyHK0323 (unsigned)\nFile: {2}\nSize: {3} bytes\nSHA-256: {4}",
+        "Source: {0}\nVersion: {1}\nPublisher: KingsleyHK0323 (unsigned)\nFile: {2}\nSize: {3} bytes\nSHA-256: {4}",
+        "來源：{0}\n版本：{1}\n發行者：KingsleyHK0323（未簽署）\n檔案：{2}\n大小：{3} 位元組\nSHA-256：{4}",
+        "來源：{0}\n版本：{1}\n發行者：KingsleyHK0323（未簽署）\n檔案：{2}\n大小：{3} 位元組\nSHA-256：{4}",
+        "来源：{0}\n版本：{1}\n发布者：KingsleyHK0323（未签名）\n文件：{2}\n大小：{3} 字节\nSHA-256：{4}"),
+    "Download": ("Download", "Download", "下載", "下載", "下载"),
+    "Download this file to a folder you choose?": ("Download this file to a folder you choose?", "Download this file to a folder you choose?", "將此檔案下載至你選擇的資料夾？", "將此檔案下載至你選擇的資料夾？", "将此文件下载到你选择的文件夹？"),
+    "Choose download folder": ("Choose download folder", "Choose download folder", "選擇下載資料夾", "選擇下載資料夾", "选择下载文件夹"),
+    "Downloading and verifying…": ("Downloading and verifying…", "Downloading and verifying…", "正在下載及核實…", "正在下載並核實…", "正在下载并核实…"),
+    "File verified. Confirm before opening the installer.": ("File verified. Confirm before opening the installer.", "File verified. Confirm before opening the installer.", "檔案已核實。開啟安裝程式前請確認。", "檔案已核實。開啟安裝程式前請確認。", "文件已核实。打开安装程序前请确认。"),
+    "Open installer": ("Open installer", "Open installer", "開啟安裝程式", "開啟安裝程式", "打开安装程序"),
+    "Open the verified installer now?": ("Open the verified installer now?", "Open the verified installer now?", "現在開啟已核實的安裝程式？", "現在開啟已核實的安裝程式？", "现在打开已核实的安装程序？"),
+    "Installer opened. Follow the system prompts.": ("Installer opened. Follow the system prompts.", "Installer opened. Follow the system prompts.", "已開啟安裝程式。請依照系統提示操作。", "已開啟安裝程式。請依照系統提示操作。", "已打开安装程序。请按照系统提示操作。"),
+    "Opening was requested. Follow the system prompts. Installation is not confirmed.": (
+        "Opening was requested. Follow the system prompts. Installation is not confirmed.",
+        "Opening was requested. Follow the system prompts. Installation is not confirmed.",
+        "已要求開啟。請依照系統提示操作。尚未確認安裝。",
+        "已要求開啟。請依照系統提示操作。尚未確認安裝。",
+        "已请求打开。请按照系统提示操作。尚未确认安装。"),
+    "The installer or file handler could not be opened or exited with an error. The verified download was kept.": (
+        "The installer or file handler could not be opened or exited with an error. The verified download was kept.",
+        "The installer or file handler could not be opened or exited with an error. The verified download was kept.",
+        "無法開啟安裝程式或檔案處理程式，或其以錯誤結束。已保留核實的下載檔案。",
+        "無法開啟安裝程式或檔案處理程式，或其以錯誤結束。已保留驗證過的下載檔案。",
+        "无法打开安装程序或文件处理程序，或其以错误退出。已保留验证过的下载文件。"),
+    "Archive verified. Extract to a new folder and replace the installation manually after closing ShadowPlayer.": (
+        "Archive verified. Extract to a new folder and replace the installation manually after closing ShadowPlayer.",
+        "Archive verified. Extract to a new folder and replace the installation manually after closing ShadowPlayer.",
+        "封存檔已核實。關閉 ShadowPlayer 後，解壓至新資料夾並手動替換安裝。",
+        "封存檔已核實。關閉 ShadowPlayer 後，解壓縮至新資料夾並手動替換安裝。",
+        "压缩包已核实。关闭 ShadowPlayer 后，解压到新文件夹并手动替换安装。"),
+    "Cancel": ("Cancel", "Cancel", "取消", "取消", "取消"),
+    "Close": ("Close", "Close", "關閉", "關閉", "关闭"),
+}
+
+
+def translate(key, language=None):
+    code = display_language.current() if language is None else language
+    index = {"en-US": 0, "en-GB": 1, "zh-HK": 2, "zh-TW": 3, "zh-CN": 4}.get(code, 0)
+    return MESSAGES[key][index]
+
+
+def _wait_for_exit(process, cancelled):
+    """Observe the launcher off the UI thread without terminating it."""
+    while not cancelled():
+        try:
+            code = process.wait(timeout=0.25)
+            if type(code) is not int:
+                raise ValueError("Invalid launcher status.")
+            return code
+        except TimeoutExpired:
+            continue
+    return None
+
+
+def open_update_dialog(parent, *, current_version, platform, channel, language=None,
+                       service=None, kind=None, permission_current=None, _offer=None,
+                       _cancellation=None):
+    """Open a nonblocking dialog. Network and installer actions require separate consent."""
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    from .desktop_theme import COLORS
+
+    service = service if service is not None else UpdateService()
+    def locale_code():
+        return display_language.current() if language is None else language
+
+    rendered_code = locale_code()
+
+    def tr(key):
+        return translate(key, locale_code())
+
+    parent_window = parent.winfo_toplevel()
+    try:
+        previous_focus = parent_window.focus_displayof()
+        if (previous_focus is parent_window or previous_focus is not None
+                and previous_focus.winfo_toplevel() is not parent_window):
+            previous_focus = None
+    except (tk.TclError, KeyError):
+        previous_focus = None
+    window = tk.Toplevel(parent)
+    window.title(tr("Software updates"))
+    window.transient(parent_window)
+    initial_minimum_width, _ = window.minsize()
+    frame_padding, footer_gap = 12, 8
+    frame = ttk.Frame(window, padding=frame_padding)
+    frame.pack(fill="both", expand=True)
+    footer = ttk.Frame(frame)
+    footer.pack(side="bottom", fill="x", pady=(footer_gap, 0))
+
+    scroll_frame = ttk.Frame(frame)
+    scroll_frame.pack(fill="both", expand=True)
+    scroll_frame.columnconfigure(0, weight=1)
+    scroll_frame.rowconfigure(0, weight=1)
+    focus_inset = 1
+    viewport = tk.Canvas(
+        scroll_frame, width=420, height=270, borderwidth=0, takefocus=True,
+        background=COLORS["background"], highlightbackground=COLORS["border"],
+        highlightcolor=COLORS["focus"], highlightthickness=focus_inset,
+    )
+    viewport.grid(row=0, column=0, sticky="nsew")
+    vertical = ttk.Scrollbar(scroll_frame, orient="vertical", command=viewport.yview)
+    vertical.grid(row=0, column=1, sticky="ns")
+    horizontal = ttk.Scrollbar(scroll_frame, orient="horizontal", command=viewport.xview)
+    horizontal.grid(row=1, column=0, sticky="ew")
+    viewport.configure(xscrollcommand=horizontal.set, yscrollcommand=vertical.set)
+    content = ttk.Frame(viewport, padding=(4, 0))
+    content_item = viewport.create_window(0, 0, anchor="nw", window=content)
+    actions = ttk.Frame(content)
+    status = tk.StringVar(master=window, value="")
+    details = tk.StringVar(master=window, value="")
+    status_label = ttk.Label(content, textvariable=status, wraplength=360)
+    detail_label = ttk.Label(content, textvariable=details, wraplength=360, justify="left")
+    captions = []
+    status_keys = ()
+    detail_key, detail_args, detail_literal = None, (), ""
+
+    def localized_widget(factory, parent, key, **options):
+        widget = factory(parent, text=tr(key), **options)
+        captions.append((widget, key))
+        return widget
+
+    def render_status(code):
+        status.set("\n".join(translate(key, code) for key in status_keys))
+
+    def render_details(code):
+        details.set(detail_literal if detail_key is None
+                    else translate(detail_key, code).format(*detail_args))
+
+    def set_status(*keys):
+        nonlocal status_keys
+        status_keys = tuple(key for key in keys if key)
+        render_status(locale_code())
+
+    def set_details(key=None, *args, literal=""):
+        nonlocal detail_key, detail_args, detail_literal
+        detail_key, detail_args, detail_literal = key, args, literal
+        render_details(locale_code())
+
+    events = Queue()
+    cancelled = _cancellation if _cancellation is not None else UpdateCancellation()
+    packages = {
+        "windows": (("setup", "Windows setup (EXE)"), ("msi", "Windows Installer (MSI)")),
+        "linux": (("deb", "Debian package (DEB)"), ("tar", "Linux archive (tar.gz)")),
+    }.get(platform, ()) if type(platform) is str else ()
+    kinds = tuple(value for value, _label in packages)
+    choose = _offer is None or kind is None
+    initial = kind if kind is not None else (kinds[0] if _offer is None and kinds else "")
+    selected_package = tk.StringVar(master=window, value=initial if initial in kinds else "")
+    state = {
+        "selection": selected_package.get(), "generation": 0, "notice": _offer if choose else None,
+        "offer": None, "verified": None, "checked": False,
+        "busy": False, "confirming": False, "closed": False,
+    }
+    package_buttons = []
+    check_button = None
+    if choose and packages:
+        package_frame = ttk.Frame(content)
+        package_frame.pack(fill="x", pady=(8, 0))
+        localized_widget(ttk.Label, package_frame, "Choose a package type").pack(anchor="w")
+        for value, label in packages:
+            radio = localized_widget(ttk.Radiobutton, package_frame, label,
+                                     variable=selected_package, value=value, takefocus=True)
+            radio.pack(anchor="w")
+            package_buttons.append(radio)
+
+    def permitted():
+        if cancelled.is_set():
+            return False
+        if permission_current is None:
+            return True
+        try:
+            allowed = permission_current() is True
+        except Exception:
+            allowed = False
+        if not allowed:
+            cancelled.set()
+        return allowed
+
+    pending = set()
+
+    def schedule(callback, *, delay=None):
+        if state["closed"]:
+            return
+
+        def run():
+            pending.discard(token)
+            if not state["closed"]:
+                callback()
+
+        token = window.after_idle(run) if delay is None else window.after(delay, run)
+        pending.add(token)
+
+    def clear():
+        state["closed"] = True
+        cancelled.set()
+        state["offer"] = state["verified"] = state["notice"] = None
+        for token in tuple(pending):
+            try:
+                window.after_cancel(token)
+            except tk.TclError:
+                pass  # The parent may already be closing.
+        pending.clear()
+
+    def owns_focus():
+        try:
+            focused = window.focus_displayof()
+            return focused is not None and focused.winfo_toplevel() is window
+        except (tk.TclError, KeyError):
+            return False
+
+    def restore_focus():
+        if previous_focus is None:
+            return
+        try:
+            if not (parent_window.winfo_exists() and parent_window.winfo_viewable()
+                    and previous_focus.winfo_exists() and previous_focus.winfo_viewable()):
+                return
+            focused = parent_window.focus_displayof()
+            if focused is previous_focus:
+                return
+            if (focused is None or focused is parent_window
+                    or focused.winfo_toplevel() is window):
+                previous_focus.focus_set()
+        except (tk.TclError, KeyError):
+            pass  # Tk can invalidate either control during teardown.
+
+    def destroyed(event):
+        if event.widget is window and not state["closed"]:
+            give_back = owns_focus()
+            clear()
+            if give_back:
+                restore_focus()
+
+    def close():
+        if not state["closed"]:
+            give_back = owns_focus()
+            clear()
+            try:
+                window.destroy()
+            finally:
+                if give_back:
+                    restore_focus()
+
+    def current(generation):
+        if state["closed"]:
+            return False
+        if not permitted():
+            close()
+            return False
+        return generation == state["generation"]
+
+    def unavailable():
+        return state["busy"] or state["confirming"] or state["closed"]
+
+    def can_open_package(kind):
+        return (platform, kind) in (("windows", "setup"), ("linux", "deb"))
+
+    def can_open_verified():
+        verified = state["verified"]
+        return (verified is not None and verified.offer.kind == state["selection"]
+                and can_open_package(verified.offer.kind))
+
+    def package_guidance_key(kind):
+        if kind == "msi":
+            return "Install the MSI manually in Windows File Explorer."
+        if kind == "tar":
+            return "Extract the tar.gz archive manually."
+        return ""
+
+    def refresh():
+        blocked = unavailable()
+        download_button.configure(state="normal" if state["offer"] and not blocked
+                                  and not state["verified"] else "disabled")
+        install_button.configure(state="normal" if can_open_verified() and not blocked else "disabled")
+        if check_button is not None:
+            ready = state["selection"] in kinds and not state["checked"] and not blocked
+            check_button.configure(state="normal" if ready else "disabled")
+        for radio in package_buttons:
+            radio.configure(state="disabled" if blocked else "normal")
+
+    def modal(callback):
+        state["confirming"] = True
+        refresh()
+        try:
+            return callback()
+        finally:
+            state["confirming"] = False
+            if not state["closed"]:
+                refresh()
+
+    def confirm(message):
+        return modal(lambda: messagebox.askyesno(
+            tr("Software updates"), message, parent=window, default="no"))
+
+    def submit(operation, function):
+        generation = state["generation"]
+        if unavailable() or not current(generation):
+            return
+        state["busy"] = True
+        refresh()
+
+        def work():
+            if cancelled.is_set():
+                return
+            try:
+                value = function()
+            except Exception:
+                if not cancelled.is_set():
+                    events.put((operation, generation, False, None))
+            else:
+                if not cancelled.is_set():
+                    events.put((operation, generation, True, value))
+
+        Thread(target=work, daemon=True).start()
+
+    def download():
+        generation = state["generation"]
+        offer = state["offer"]
+        if not current(generation) or unavailable() or not offer or state["verified"]:
+            return
+        if not confirm(tr("Download this file to a folder you choose?")) or not current(generation):
+            return
+        folder = modal(lambda: filedialog.askdirectory(
+            parent=window, title=tr("Choose download folder"), mustexist=True))
+        if not current(generation) or not folder:
+            return
+        set_status("Downloading and verifying…")
+        submit("download", lambda: service.download(offer, folder, consent=True, cancel=cancelled))
+
+    def install():
+        generation = state["generation"]
+        verified = state["verified"]
+        if not current(generation) or unavailable() or not can_open_verified():
+            return
+        if not confirm(tr("Open the verified installer now?")) or not current(generation):
+            return
+        submit("install", lambda: service.install(verified, consent=True, cancel=cancelled))
+
+    def show_offer(value):
+        set_status(package_guidance_key(value.kind) or "Software updates")
+        set_details(
+            "Source: {0}\nVersion: {1}\nPublisher: KingsleyHK0323 (unsigned)\n"
+            "File: {2}\nSize: {3} bytes\nSHA-256: {4}",
+            f"https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/{value.tag}",
+            value.version, value.name, value.size, value.sha256,
+        )
+
+    def selection_changed(*_args):
+        chosen = selected_package.get()
+        if state["closed"] or chosen == state["selection"]:
+            return
+        state["selection"] = chosen
+        state["generation"] += 1
+        state["offer"] = state["verified"] = None
+        state["checked"] = False
+        notice, state["notice"] = state["notice"], None
+        set_status(package_guidance_key(chosen))
+        set_details()
+        # Only the initial selection can reuse the exact offer already verified at startup.
+        if notice is not None and chosen in kinds and chosen == notice.kind:
+            state["checked"] = True
+            state["offer"] = notice
+            show_offer(notice)
+        refresh()
+
+    def reset_after_failure(*messages, keep_download_path=False):
+        state["offer"] = state["verified"] = state["notice"] = None
+        state["checked"] = False
+        if not keep_download_path:
+            set_details()
+        set_status(*messages)
+
+    def check_failed():
+        reset_after_failure("Update check failed. Select Check selected package to try again.")
+
+    def download_failed():
+        reset_after_failure("Download failed. Check the selected package again before choosing a download folder.")
+
+    def launch_failed():
+        reset_after_failure(
+            "The installer or file handler could not be opened or exited with an error. The verified download was kept.",
+            "Open the verified file manually from the location shown.",
+            keep_download_path=True,
+        )
+
+
+    def poll():
+        if not current(state["generation"]):
+            return
+        refresh_locale()
+        try:
+            operation, generation, ok, value = events.get_nowait()
+        except Empty:
+            pass
+        else:
+            state["busy"] = False
+            if generation != state["generation"]:
+                refresh()
+                schedule(poll, delay=100)
+                return
+            if not ok:
+                if operation == "check":
+                    check_failed()
+                elif operation == "download":
+                    download_failed()
+                else:
+                    launch_failed()
+            elif operation == "check":
+                if value is None:
+                    set_status("No newer verified release is available.")
+                elif getattr(value, "kind", None) != state["selection"]:
+                    check_failed()
+                else:
+                    state["offer"] = value
+                    show_offer(value)
+            elif operation == "download":
+                offer = state["offer"]
+                path = getattr(value, "path", None)
+                if (offer is None or getattr(value, "offer", None) is not offer
+                        or offer.kind != state["selection"] or path is None):
+                    download_failed()
+                else:
+                    set_details(literal=str(path))
+                    downloaded_kind = offer.kind
+                    if can_open_package(downloaded_kind):
+                        state["verified"] = value
+                        set_status("File verified. Confirm before opening the installer.")
+                    else:
+                        state["offer"] = state["verified"] = None
+                        if downloaded_kind == "msi":
+                            set_status("MSI verified. Open the file shown in Windows File Explorer to install it.")
+                        elif downloaded_kind == "tar":
+                            set_status("Archive verified. Extract to a new folder and replace the installation manually after closing ShadowPlayer.")
+            elif operation == "install":
+                state["verified"] = state["offer"] = None
+                if value is None:
+                    launch_failed()
+                else:
+                    set_status("Opening was requested. Follow the system prompts. Installation is not confirmed.")
+                    submit("monitor", lambda: _wait_for_exit(value, cancelled.is_set))
+            elif operation == "monitor":
+                if value == 3010 and platform == "windows" and state["selection"] == "setup":
+                    set_status("The installer requested a restart. Restart Windows when you are ready.")
+                elif value not in (0, None):
+                    launch_failed()
+                else:
+                    set_status("Opening was requested. Follow the system prompts. Installation is not confirmed.")
+            refresh()
+        schedule(poll, delay=100)
+
+    def check():
+        generation = state["generation"]
+        chosen = state["selection"]
+        if not current(generation) or unavailable() or state["checked"] or chosen not in kinds:
+            return
+        approved = confirm(tr("Allow a GitHub release check?") + "\n" +
+                           tr("GitHub will receive a request. No account token is sent."))
+        if not current(generation):
+            return
+        if not approved:
+            close()
+            return
+        state["checked"] = True
+        state["offer"] = state["verified"] = state["notice"] = None
+        set_details()
+        set_status("Checking for updates…")
+        submit("check", lambda: service.check(
+            current_version, platform=platform, channel=channel, kind=chosen,
+            consent=True, cancel=cancelled))
+
+    action_buttons = []
+    if choose or kinds:
+        check_button = localized_widget(ttk.Button, actions, "Check selected package", command=check)
+        action_buttons.append(check_button)
+    download_button = localized_widget(ttk.Button, actions, "Download", command=download)
+    install_button = localized_widget(ttk.Button, actions, "Open installer", command=install)
+    action_buttons.extend((download_button, install_button))
+    actions.pack(fill="x", pady=(8, 0))
+    status_label.pack(anchor="w", pady=(8, 0))
+    detail_label.pack(anchor="w", pady=(4, 0))
+    cancel_button = localized_widget(ttk.Button, footer, "Cancel", command=close, default="active")
+    cancel_button.pack(fill="x")
+    columns = 0
+    layout_width = 420
+
+    def layout_actions(width):
+        nonlocal columns, layout_width
+        layout_width = width
+        cell_width = max(button.winfo_reqwidth() + 8 for button in action_buttons)
+        minimum_content = max(widget.winfo_reqwidth() + 16
+                              for widget in (*action_buttons, *package_buttons))
+        interior_width = max(minimum_content, width - 2 * focus_inset)
+        viewport.itemconfigure(content_item, width=interior_width)
+        available = max(1, interior_width - 8)
+        status_label.configure(wraplength=available)
+        detail_label.configure(wraplength=available)
+        count = max(1, min(len(action_buttons), available // cell_width))
+        if count != columns:
+            columns = count
+            for index in range(len(action_buttons)):
+                actions.columnconfigure(index, weight=int(index < columns))
+            for index, button in enumerate(action_buttons):
+                button.grid(row=index // columns, column=index % columns,
+                            sticky="ew", padx=4, pady=2)
+
+    def update_scroll_region(_event):
+        bounds = viewport.bbox("all")
+        if bounds is not None:
+            viewport.configure(scrollregion=bounds)
+
+    def reveal_focus(event):
+        widget = event.widget
+        ancestor = widget
+        while ancestor is not None and ancestor is not content:
+            ancestor = ancestor.master
+        if state["closed"] or ancestor is not content:
+            return
+        bounds = viewport.bbox("all")
+        if bounds is None:
+            return
+        for position, length, visible, extent, view, move in (
+            (widget.winfo_rootx() - viewport.winfo_rootx(), widget.winfo_width(),
+             viewport.winfo_width(), bounds[2] - bounds[0], viewport.xview, viewport.xview_moveto),
+            (widget.winfo_rooty() - viewport.winfo_rooty(), widget.winfo_height(),
+             viewport.winfo_height(), bounds[3] - bounds[1], viewport.yview, viewport.yview_moveto),
+        ):
+            edge = visible - focus_inset
+            if position < focus_inset:
+                offset = position - focus_inset
+            else:
+                offset = max(0, position + length - edge)
+            if offset and extent > 0:
+                move(min(1.0, max(0.0, view()[0] + offset / extent)))
+
+    def scroll(view, distance, unit):
+        if not state["closed"]:
+            view(distance, unit)
+        return "break"
+
+    def update_minimum_size(_event=None):
+        if state["closed"]:
+            return
+        # Leave several current text rows in the viewport below the title bar.
+        control_height = cancel_button.winfo_reqheight()
+        footer_height = max(footer.winfo_reqheight(), control_height)
+        viewport_height = max(72, 3 * control_height)
+        required_height = (2 * frame_padding + footer_gap + footer_height
+                           + horizontal.winfo_reqheight() + 2 * focus_inset + viewport_height)
+        screen_height = window.winfo_screenheight()
+        decoration_margin = min(64, screen_height // 8)
+        minimum_height = min(required_height, max(1, screen_height - decoration_margin))
+
+        # The fixed footer must accommodate Cancel at the current Tk font size.
+        # OpenAI-Codex_SourceCode01
+        required_width = cancel_button.winfo_reqwidth() + 2 * frame_padding
+        screen_width = window.winfo_screenwidth()
+        side_margin = min(32, screen_width // 8)
+        width_limit = max(1, min(window.maxsize()[0], screen_width - side_margin))
+        minimum_width = min(max(initial_minimum_width, required_width), width_limit)
+        if (minimum_width, minimum_height) != window.minsize():
+            window.minsize(minimum_width, minimum_height)
+
+    locale_refresh_pending = False
+
+    def refresh_locale(*, reapply=False):
+        nonlocal rendered_code
+        code = locale_code()
+        if code == rendered_code and not reapply:
+            return
+        rendered_code = code
+        window.title(translate("Software updates", code))
+        for widget, key in captions:
+            widget.configure(text=translate(key, code))
+        status_label.configure(textvariable=status)
+        detail_label.configure(textvariable=details)
+        render_status(code)
+        render_details(code)
+        layout_actions(layout_width)
+        update_minimum_size()
+
+    def queue_locale_refresh(_code):
+        nonlocal locale_refresh_pending
+        if state["closed"] or locale_refresh_pending:
+            return
+        locale_refresh_pending = True
+
+        def render():
+            nonlocal locale_refresh_pending
+            locale_refresh_pending = False
+            # The root controller also refreshes ordinary labels and window titles.
+            # Restore this dialog's own captions and variables after that pass.
+            refresh_locale(reapply=True)
+
+        schedule(render)
+
+    for widget in (window, status_label, detail_label, *(widget for widget, _key in captions)):
+        widget._shadowplayer_refresh_choice_labels = queue_locale_refresh
+
+    def focus_cancel():
+        try:
+            focused = window.focus_displayof()
+            if focused in (window, parent_window) or (previous_focus is not None and focused is previous_focus):
+                cancel_button.focus_set()
+        except (tk.TclError, KeyError):
+            pass
+
+    def prepare_dialog():
+        update_minimum_size()
+        focus_cancel()
+
+    viewport.bind("<Configure>", lambda event: layout_actions(event.width), add="+")
+    content.bind("<Configure>", update_scroll_region, add="+")
+    footer.bind("<Configure>", update_minimum_size, add="+")
+    horizontal.bind("<Configure>", update_minimum_size, add="+")
+    cancel_button.bind("<<ThemeChanged>>", lambda _event: schedule(update_minimum_size), add="+")
+    window.bind("<FocusIn>", reveal_focus, add="+")
+    for sequence, view, distance, unit in (
+        ("<Prior>", viewport.yview_scroll, -1, "pages"),
+        ("<Next>", viewport.yview_scroll, 1, "pages"),
+        ("<Up>", viewport.yview_scroll, -1, "units"),
+        ("<Down>", viewport.yview_scroll, 1, "units"),
+        ("<Left>", viewport.xview_scroll, -1, "units"),
+        ("<Right>", viewport.xview_scroll, 1, "units"),
+    ):
+        target = window if unit == "pages" else viewport
+        target.bind(sequence, lambda _event, view=view, distance=distance, unit=unit:
+                    scroll(view, distance, unit), add="+")
+    layout_actions(420)
+    window.bind("<Destroy>", destroyed, add="+")
+    window.bind("<Escape>", lambda _event: (close(), "break")[1])
+    window.protocol("WM_DELETE_WINDOW", close)
+    selected_package.trace_add("write", selection_changed)
+    if _offer is not None and choose:
+        set_status("Update available. Choose the package format you use.")
+        set_details("Available version: {0}", _offer.version)
+    elif _offer is not None and state["selection"] and state["selection"] == _offer.kind:
+        state["offer"] = _offer
+        state["checked"] = True
+        show_offer(_offer)
+    refresh()
+    schedule(prepare_dialog)
+    schedule(poll, delay=100)
+    return window
+
+
+def check_on_startup(parent, *, current_version, platform, channel, permission,
+                     on_permission, language=None, service=None, kind=None,
+                     permission_current=None, can_present=None):
+    """Schedule a quiet check and defer dialogs until the UI can present them.
+
+    Settings owns persistence. Both callbacks that read UI state run on the UI thread.
+    Call the returned cancellation callback on withdrawal or close.
+    """
+    service = service if service is not None else UpdateService()
+    cancelled = UpdateCancellation()
+    events = Queue()
+    state = {"allowed": permission is True, "timer": None, "offer": None, "window": None}
+
+    def allowed():
+        if cancelled.is_set() or not state["allowed"]:
+            return False
+        if permission_current is None:
+            return True
+        try:
+            return permission_current() is True
+        except Exception:
+            return False
+
+    def cancel():
+        """Cancel on the UI thread and discard any deferred offer."""
+        cancelled.set()
+        timer, state["timer"] = state["timer"], None
+        state["offer"] = None
+        if timer is not None:
+            try:
+                parent.after_cancel(timer)
+            except Exception:
+                pass  # The parent may already have been destroyed.
+        window, state["window"] = state["window"], None
+        if window is not None:
+            try:
+                window.destroy()
+            except Exception:
+                pass
+
+    def schedule(callback, *, delay=None):
+        if cancelled.is_set() or state["timer"] is not None:
+            return
+
+        def run():
+            state["timer"] = None
+            if not cancelled.is_set():
+                callback()
+
+        try:
+            if delay is None:
+                state["timer"] = parent.after_idle(run)
+            else:
+                state["timer"] = parent.after(delay, run)
+        except Exception:
+            cancel()
+
+    def ready_to_present(resume):
+        if can_present is None:
+            return True
+        try:
+            ready = can_present()
+        except Exception:
+            cancel()
+            return False
+        if ready is False:
+            schedule(resume, delay=250)
+        elif ready is not True:
+            cancel()
+        return ready is True and not cancelled.is_set()
+
+    def present_offer():
+        if not allowed():
+            cancel()
+            return
+        if not ready_to_present(present_offer):
+            return
+        if not allowed():
+            cancel()
+            return
+        offer, state["offer"] = state["offer"], None
+        try:
+            window = open_update_dialog(
+                parent, current_version=current_version, platform=platform,
+                channel=channel, language=language, service=service, kind=kind,
+                permission_current=allowed, _offer=offer, _cancellation=cancelled)
+        except Exception:
+            cancel()
+            return
+        state["window"] = window
+        if not allowed():
+            cancel()
+
+    def poll():
+        if not allowed():
+            cancel()
+            return
+        try:
+            offer = events.get_nowait()
+        except Empty:
+            schedule(poll, delay=100)
+            return
+        if offer is not None:
+            state["offer"] = offer
+            present_offer()
+
+    def work():
+        if cancelled.is_set():
+            return
+        try:
+            offer = service.check(current_version, platform=platform, channel=channel,
+                                  kind=kind, consent=True, cancel=cancelled)
+        except Exception:
+            offer = None  # Startup failures remain quiet.
+        if not cancelled.is_set():
+            events.put(offer)
+
+    def begin():
+        if permission is None:
+            if not ready_to_present(begin):
+                return
+            try:
+                from tkinter import messagebox
+                tr = lambda key: translate(key, language)
+                choice = messagebox.askyesno(
+                    tr("Software updates"),
+                    tr("Allow automatic GitHub release checks at startup? Change this in Settings.") + "\n" +
+                    tr("GitHub will receive a request. No account token is sent."),
+                    parent=parent, default="no")
+                if cancelled.is_set():
+                    return
+                on_permission(choice is True)
+            except Exception:
+                cancel()
+                return
+            state["allowed"] = choice is True
+        if not allowed():
+            cancel()
+            return
+        try:
+            Thread(target=work, daemon=True).start()
+        except Exception:
+            cancel()
+            return
+        schedule(poll, delay=100)
+
+    if permission is None or permission is True:
+        schedule(begin)
+    return cancel

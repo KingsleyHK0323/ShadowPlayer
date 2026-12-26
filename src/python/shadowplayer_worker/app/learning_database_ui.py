@@ -6,6 +6,9 @@ import json
 from pathlib import Path
 
 from shadowplayer_worker.app import display_language as language
+from shadowplayer_worker.app.learning_workspace_ui import _bind_workspace_focus, _confirm_final_removal, _fit_label, _wrap_controls
+
+# OpenAI-Codex_SourceCode04
 from shadowplayer_worker.workspace import learning_workspace as workspace
 from shadowplayer_worker.workspace import learning_workspace_store as store
 from shadowplayer_worker.workspace import learning_workspace_steps as steps
@@ -45,36 +48,34 @@ class LearningDatabaseEditor:
 
     def _build(self):
         ttk = self.owner.ttk
-        button_rows = (
-            (("Reload", self.reload), ("Add row…", self.add_row)),
-            (("Edit row…", self.edit_row), ("Delete row…", self.delete_row)),
-            (("Import JSON/JSONL…", self.import_json), ("Export JSONL…", self.export_jsonl)),
-            (("Close tab", self.close),),
+        actions = ttk.Frame(self.frame, style="Panel.TFrame")
+        actions.grid(row=0, column=0, sticky="ew", pady=(0, 3))
+        _wrap_controls(actions, (
+            ttk.Button(actions, text="Add row…", command=self.add_row),
+            ttk.Button(actions, text="Edit row…", command=self.edit_row),
+            ttk.Button(actions, text="Delete row…", command=self.delete_row),
+            ttk.Button(actions, text="Reload", command=self.reload),
+            ttk.Button(actions, text="Import JSON/JSONL…", command=self.import_json),
+            ttk.Button(actions, text="Export JSONL…", command=self.export_jsonl),
+            ttk.Button(actions, text="Close tab", command=self.close),
+        ))
+        context = ttk.Label(
+            self.frame, textvariable=self.context_var, wraplength=400, justify="left",
         )
-        for row_number, actions in enumerate(button_rows):
-            row_frame = ttk.Frame(self.frame, style="Panel.TFrame")
-            row_frame.grid(row=row_number, column=0, sticky="ew", pady=(0, 2))
-            row_frame.columnconfigure(0, weight=1)
-            row_frame.columnconfigure(1, weight=1)
-            for column, (text, command) in enumerate(actions):
-                ttk.Button(row_frame, text=text, command=command).grid(
-                    row=0, column=column, sticky="ew", padx=(0, 4), pady=2,
-                )
-        ttk.Label(
-            self.frame, textvariable=self.context_var, wraplength=900, justify="left",
-        ).grid(row=4, column=0, sticky="ew", pady=(1, 3))
+        context.grid(row=4, column=0, sticky="ew", pady=(1, 3))
+        _fit_label(context)
         pager = ttk.Frame(self.frame, style="Panel.TFrame")
         pager.grid(row=5, column=0, sticky="ew", pady=(0, 4))
         self.previous_button = ttk.Button(pager, text="Previous", command=self.previous_page)
-        self.previous_button.pack(side="left", padx=(0, 4))
         self.page_var = self.owner.tk.StringVar(value="Page 1")
-        ttk.Label(pager, textvariable=self.page_var, style="Muted.TLabel").pack(side="left", padx=4)
+        page_label = ttk.Label(pager, textvariable=self.page_var, style="Muted.TLabel")
         self.next_button = ttk.Button(pager, text="Next", command=self.next_page)
-        self.next_button.pack(side="left", padx=4)
+        _wrap_controls(pager, (self.previous_button, page_label, self.next_button))
         self.tree = ttk.Treeview(
             self.frame,
             columns=("row_id", "label", "kind", "payload"),
             show="headings",
+            style="Workspace.Treeview",
             selectmode="browse",
             height=12,
         )
@@ -92,6 +93,7 @@ class LearningDatabaseEditor:
         self.tree.grid(row=6, column=0, sticky="nsew")
         scroll.grid(row=6, column=1, sticky="ns")
         h_scroll.grid(row=7, column=0, sticky="ew")
+        _bind_workspace_focus(self.tree)
         self.tree.bind("<<TreeviewSelect>>", self._selection_changed)
         details = ttk.Frame(self.frame, style="Panel.TFrame")
         details.grid(row=8, column=0, sticky="nsew", pady=(5, 0))
@@ -102,9 +104,10 @@ class LearningDatabaseEditor:
         self.details.configure(yscrollcommand=details_scroll.set)
         self.details.grid(row=0, column=0, sticky="nsew")
         details_scroll.grid(row=0, column=1, sticky="ns")
-        ttk.Label(
-            self.frame, textvariable=self.status_var, wraplength=900, justify="left",
-        ).grid(row=9, column=0, sticky="ew", pady=(4, 0))
+        _fit_label(ttk.Label(
+            self.frame, textvariable=self.status_var, justify="left",
+        )).grid(row=9, column=0, sticky="ew", pady=(4, 0))
+        _bind_workspace_focus(self.frame)
 
     def refresh_game_label(self):
         relative = self.path.relative_to(self.root).as_posix()
@@ -144,10 +147,11 @@ class LearningDatabaseEditor:
         self._current_document()
         return document_token
 
-    def _ask_confirmation(self, title, message, *, parent=None):
+    def _ask_confirmation(self, title, message, *, parent=None, default=None):
         try:
             return self.owner.messagebox.askyesno(
                 title, message, parent=parent or self.owner._parent(),
+                **({"default": default} if default is not None else {}),
             ) is True
         except Exception as error:
             raise _ConfirmationFailed from error
@@ -293,18 +297,24 @@ class LearningDatabaseEditor:
         dialog.transient(self.owner._parent())
         dialog.columnconfigure(1, weight=1)
         self.owner.ttk.Label(dialog, text="Label").grid(row=0, column=0, sticky="w", padx=8, pady=5)
-        label = self.owner.ttk.Entry(dialog, width=48)
+        label = self.owner.ttk.Entry(dialog, width=32)
         label.grid(row=0, column=1, sticky="ew", padx=8, pady=5)
         label.insert(0, row.label if row else "")
         self.owner.ttk.Label(dialog, text="Type / category").grid(row=1, column=0, sticky="w", padx=8, pady=5)
-        kind = self.owner.ttk.Entry(dialog, width=48)
+        kind = self.owner.ttk.Entry(dialog, width=32)
         kind.grid(row=1, column=1, sticky="ew", padx=8, pady=5)
         kind.insert(0, row.kind if row else "")
         self.owner.ttk.Label(
             dialog, text="Data (JSON) · structured learning values",
         ).grid(row=2, column=0, sticky="nw", padx=8, pady=5)
-        payload = self.owner.tk.Text(dialog, width=66, height=14, wrap="none")
+        payload = self.owner.tk.Text(dialog, width=42, height=10, wrap="none")
         payload.grid(row=2, column=1, sticky="nsew", padx=8, pady=5)
+        y_scroll = self.owner.ttk.Scrollbar(dialog, orient="vertical", command=payload.yview)
+        x_scroll = self.owner.ttk.Scrollbar(dialog, orient="horizontal", command=payload.xview)
+        payload.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+        y_scroll.grid(row=2, column=2, sticky="ns")
+        x_scroll.grid(row=3, column=1, sticky="ew")
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
         dialog.rowconfigure(2, weight=1)
         if row:
             payload.insert("1.0", row.payload)
@@ -373,7 +383,7 @@ class LearningDatabaseEditor:
                 self.status_var.set(f"Row change failed; the form remains open. {error}")
 
         actions = self.owner.ttk.Frame(dialog, style="Panel.TFrame")
-        actions.grid(row=3, column=0, columnspan=2, sticky="ew", padx=8, pady=8)
+        actions.grid(row=4, column=0, columnspan=3, sticky="ew", padx=8, pady=8)
         self.owner.ttk.Button(actions, text="Confirm and save", command=save).pack(side="left")
         self.owner.ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(side="right")
 
@@ -400,13 +410,14 @@ class LearningDatabaseEditor:
                     f"Game: {self.owner._root_display_label(self.root)}\n"
                     f"Database: {self.path.relative_to(self.root).as_posix()}\n"
                     f"Remove row ID {row.id} ({row.label})? The previous database bytes remain recoverable.",
+                    default="no",
                 )
             except _ConfirmationFailed:
                 self.status_var.set(
                     "Row removal confirmation failed; the database and Steps were unchanged."
                 )
                 return
-            if not confirmed:
+            if not confirmed or not _confirm_final_removal(self.owner.messagebox, self.owner._parent()):
                 self.status_var.set("Row removal cancelled; the database and Steps were unchanged.")
                 return
             self._assert_view_current(document_token, tab_token, page_token, row)
@@ -545,3 +556,4 @@ class LearningDatabaseEditor:
         self.owner.database_panels.pop(self.owner._key(self.path), None)
         self.owner._last_editor_tab = self.owner.editor_tabs.select()
         self.owner._editor_tab_changed()
+# Signature: OpenAI-Codex_SourceCode04

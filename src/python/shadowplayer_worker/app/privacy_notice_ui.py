@@ -89,13 +89,14 @@ def _register_startup_window(tk, window):
         return False
 
 
-def _text_area(parent, tk, ttk, text, font, *, label="Scrollable disclosure"):
+def _text_area(parent, tk, ttk, text, font, *, label="Scrollable disclosure", row=1, height=None):
     group = ttk.LabelFrame(parent, text=label, padding=6)
-    group.grid(row=1, column=0, sticky="nsew", padx=12, pady=6)
+    group.grid(row=row, column=0, sticky="nsew", padx=12, pady=6)
     group.rowconfigure(0, weight=1)
     group.columnconfigure(0, weight=1)
     reader = tk.Text(
         group, wrap="word", font=font, padx=8, pady=8, takefocus=True,
+        **({"height": height} if height is not None else {}),
         background="#111516", foreground="#E3ECEE", insertbackground="#FFFFFF",
         selectbackground="#315778", relief="flat", borderwidth=0,
     )
@@ -136,22 +137,154 @@ def _font_controls(parent, ttk, font, base_size, scale_state):
     return controls
 
 
-def _add_links(parent, ttk, link_open):
+def _add_links(parent, ttk, link_open, *, row=2, columns=3):
     links = ttk.Frame(parent)
-    links.grid(row=2, column=0, sticky="ew", padx=12, pady=(2, 6))
+    links.grid(row=row, column=0, sticky="ew", padx=12, pady=(2, 6))
     for index, (label, url) in enumerate((*LEGAL_LINKS, *DEPENDENCY_LINKS)):
         button = ttk.Button(links, text=label, takefocus=True,
                             command=lambda address=url: link_open(address))
-        button.grid(row=index // 3, column=index % 3, sticky="ew", padx=3, pady=2)
-    for column in range(3):
+        button.grid(row=index // columns, column=index % columns, sticky="ew", padx=3, pady=2)
+    for column in range(columns):
         links.columnconfigure(column, weight=1)
     return links
 
 
-def run_startup_notice(tk, ttk, link_open):
+# The summary supplements the full, unchanged disclosure and linked terms.
+_NOTICE_GUIDANCE = {
+    "en-US": (
+        "Key points",
+        "Local capture requires your authorization. A selected screen region may include overlapping windows. Black masks replace excluded pixels.\n"
+        "AI is optional. Each request needs confirmation. Cloud providers receive the data you confirm and apply their own terms.\n"
+        "A separately confirmed selected-window action can send one direction key. The app cannot verify that a game acted on it.\n"
+        "Learning files and exports stay at the locations you choose. Logs may contain provider names and review reasons. Inspect files before sharing.",
+        "Show full notice", "Hide full notice",
+    ),
+    "en-GB": (
+        "Key points",
+        "Local capture requires your authorisation. A selected screen region may include overlapping windows. Black masks replace excluded pixels.\n"
+        "AI is optional. Each request needs confirmation. Cloud providers receive the data you confirm and apply their own terms.\n"
+        "A separately confirmed selected-window action can send one direction key. The app cannot verify that a game acted on it.\n"
+        "Learning files and exports stay at the locations you choose. Logs may contain provider names and review reasons. Inspect files before sharing.",
+        "Show full notice", "Hide full notice",
+    ),
+    "zh-HK": (
+        "重點摘要",
+        "本機擷取須由你授權。所選螢幕區域可能包含重疊視窗。黑色遮罩會取代排除範圍的像素。\n"
+        "AI 是選用功能。每次要求均須確認。雲端供應商會收到你確認的資料，並採用其自身條款。\n"
+        "另行確認的指定視窗操作可傳送一次方向鍵。程式無法核實遊戲是否執行該動作。\n"
+        "學習檔案及匯出資料留在你選擇的位置。記錄可能包含供應商名稱及覆核理由。分享前請檢查檔案。",
+        "顯示完整告知", "收起完整告知",
+    ),
+    "zh-TW": (
+        "重點摘要",
+        "本機擷取須經你授權。所選螢幕區域可能包含重疊視窗。黑色遮罩會取代排除範圍的像素。\n"
+        "AI 是選用功能。每次要求都須確認。雲端供應商會收到你確認的資料，並適用其自身條款。\n"
+        "另行確認的指定視窗操作可傳送一次方向鍵。程式無法驗證遊戲是否執行該動作。\n"
+        "學習檔案及匯出資料留在你選擇的位置。紀錄可能包含供應商名稱及覆核理由。分享前請檢查檔案。",
+        "顯示完整告知", "收合完整告知",
+    ),
+    "zh-CN": (
+        "重点摘要",
+        "本机捕获需要你授权。所选屏幕区域可能包含重叠窗口。黑色遮罩会替换排除范围的像素。\n"
+        "AI 是可选功能。每次请求都需要确认。云服务提供商会收到你确认的数据，并适用其自身条款。\n"
+        "单独确认的指定窗口操作可发送一次方向键。程序无法验证游戏是否执行该动作。\n"
+        "学习文件和导出数据保存在你选择的位置。记录可能包含提供商名称和审核理由。分享前请检查文件。",
+        "显示完整告知", "收起完整告知",
+    ),
+}
+
+
+def _notice_guidance(code):
+    return _NOTICE_GUIDANCE.get(code, _NOTICE_GUIDANCE["en-US"])
+
+
+def _notice_action_labels(code):
+    return tuple(language.text(key, code) for key in (
+        "I have read and agree to the linked terms and privacy notice",
+        "Remember this decision on this device",
+        "Continue",
+        "Cancel",
+    ))
+
+
+_NOTICE_STORAGE_UNAVAILABLE = {
+    "en-US": "Storage is unavailable. Your choice and display language apply only to this session.",
+    "en-GB": "Storage is unavailable. Your choice and display language apply only to this session.",
+    "zh-HK": "儲存功能無法使用。你的選擇和顯示語言只適用於本次工作階段。",
+    "zh-TW": "儲存功能無法使用。你的選擇和顯示語言只適用於本次工作階段。",
+    "zh-CN": "存储功能无法使用。你的选择和显示语言仅适用于本次会话。",
+}
+
+
+def _notice_language_note(code, can_remember):
+    if not can_remember:
+        return _NOTICE_STORAGE_UNAVAILABLE.get(code, _NOTICE_STORAGE_UNAVAILABLE["en-US"])
+    return language.text(
+        "To remember this language, enable preference storage in Settings and select Save. "
+        "Otherwise, it applies only to this session.", code,
+    )
+
+
+def _apply_notice_theme(window, code):
+    from shadowplayer_worker.app.desktop_theme import apply_desktop_theme
+
+    return apply_desktop_theme(window, code)["family"]
+
+
+def _notice_scroller(window, tk, ttk):
+    container = ttk.Frame(window)
+    container.grid(row=0, column=0, sticky="nsew")
+    container.rowconfigure(0, weight=1)
+    container.columnconfigure(0, weight=1)
+    canvas = tk.Canvas(container, highlightthickness=0, borderwidth=0,
+                       background="#101519", takefocus=False, width=1, height=1)
+    scrollbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
+    canvas.configure(yscrollcommand=scrollbar.set)
+    canvas.grid(row=0, column=0, sticky="nsew")
+    scrollbar.grid(row=0, column=1, sticky="ns")
+    body = ttk.Frame(canvas)
+    body.columnconfigure(0, weight=1)
+    body_id = canvas.create_window(0, 0, window=body, anchor="nw")
+    wrapped = []
+
+    def resize(event):
+        canvas.itemconfigure(body_id, width=max(1, event.width))
+        for label in wrapped:
+            label.configure(wraplength=max(100, event.width - 40))
+
+    def reveal(event):
+        try:
+            widget = event.widget
+            if not widget.winfo_exists() or not canvas.winfo_exists():
+                return
+            top = widget.winfo_rooty() - body.winfo_rooty()
+            bottom = top + widget.winfo_height()
+            visible_top = canvas.canvasy(0)
+            height = canvas.winfo_height()
+            total = max(1, body.winfo_height())
+            if top < visible_top:
+                canvas.yview_moveto(max(0, top) / total)
+            elif bottom > visible_top + height:
+                canvas.yview_moveto(max(0, bottom - height) / total)
+        except Exception:
+            return
+
+    canvas.bind("<Configure>", resize)
+    body.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+    return body, wrapped, reveal
+
+
+def _bind_notice_focus(parent, reveal):
+    for child in parent.winfo_children():
+        child.bind("<FocusIn>", reveal, add="+")
+        _bind_notice_focus(child, reveal)
+
+
+def run_startup_notice(tk, ttk, link_open, *, storage_available=True):
     """Show the first-run notice in its own window before the app shell exists."""
     from tkinter import font as tkfont
 
+    can_remember = storage_available is True
     result = {"accepted": False, "remember": False}
     window = tk.Tk()
     selected_code = language.current()
@@ -170,69 +303,87 @@ def run_startup_notice(tk, ttk, link_open):
             pass
         return False, False
     language_controller = _install_language_ui(window)
-    window.configure(background="#0D0D0D")
+    family = _apply_notice_theme(window, selected_code)
     window.columnconfigure(0, weight=1)
-    window.rowconfigure(1, weight=1)
-    header = ttk.Frame(window, padding=(12, 10, 12, 4))
+    window.rowconfigure(0, weight=1)
+    body, wrapped, reveal = _notice_scroller(window, tk, ttk)
+
+    header = ttk.Frame(body, padding=(12, 10, 12, 4))
     header.grid(row=0, column=0, sticky="ew")
     header.columnconfigure(0, weight=1)
-    ttk.Label(header, text=PRODUCT_VERSION_LABEL,
-              font=("Segoe UI", 15, "bold")).grid(row=0, column=0, sticky="w")
+    ttk.Label(header, text=PRODUCT_VERSION_LABEL, style="Title.TLabel").grid(
+        row=0, column=0, sticky="w",
+    )
     version_label = ttk.Label(
         header,
         text=_localized_template(
-            "Notice version {0} · Last updated {1} · {2}",
-            selected_code,
-            NOTICE_VERSION,
-            NOTICE_LAST_UPDATED,
-            build_identity_label(),
+            "Notice version {0} · Last updated {1} · {2}", selected_code,
+            NOTICE_VERSION, NOTICE_LAST_UPDATED, build_identity_label(),
         ),
-        wraplength=900, justify="left",
+        style="Muted.TLabel", justify="left",
     )
-    version_label.grid(row=1, column=0, sticky="w", pady=(4, 0))
+    version_label.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+    wrapped.append(version_label)
     base_size = 11
     scale_state = [0]
-    reader_font = tkfont.Font(window, family="Segoe UI", size=base_size)
+    reader_font = tkfont.Font(window, family=family, size=base_size)
     controls = _font_controls(header, ttk, reader_font, base_size, scale_state)
-    controls.grid(row=0, column=1, rowspan=2, sticky="e", padx=(8, 0))
-    reader = _text_area(
-        window, tk, ttk, _localized_disclosure_text(datetime.now().year, selected_code), reader_font,
-        label="Offline notice — scroll to read",
+    controls.grid(row=2, column=0, sticky="w", pady=(4, 0))
+
+    heading, summary, show_label, hide_label = _notice_guidance(selected_code)
+    overview = ttk.Frame(body, padding=(12, 6, 12, 6))
+    overview.grid(row=1, column=0, sticky="ew")
+    overview.columnconfigure(0, weight=1)
+    summary_heading = ttk.Label(overview, text=heading, style="Section.TLabel")
+    summary_heading.grid(row=0, column=0, sticky="w")
+    summary_label = ttk.Label(
+        overview, text=summary, font=reader_font, justify="left", anchor="w",
     )
-    _add_links(window, ttk, link_open)
+    summary_label.grid(row=1, column=0, sticky="ew", pady=(4, 6))
+    wrapped.append(summary_label)
+    details = ttk.Frame(overview)
+    details.grid(row=3, column=0, sticky="ew")
+    details.columnconfigure(0, weight=1)
+    reader = _text_area(
+        details, tk, ttk, _localized_disclosure_text(datetime.now().year, selected_code),
+        reader_font, label="Offline notice — scroll to read", row=0, height=10,
+    )
+    details.grid_remove()
+    details_visible = False
+
+    def toggle_details():
+        nonlocal details_visible
+        details_visible = not details_visible
+        if details_visible:
+            details.grid()
+        else:
+            details.grid_remove()
+        guidance = _notice_guidance(selected_code)
+        details_button.configure(text=guidance[3 if details_visible else 2])
+
+    details_button = ttk.Button(overview, text=show_label, command=toggle_details, takefocus=True)
+    details_button.grid(row=2, column=0, sticky="w", pady=(0, 4))
 
     consent = tk.BooleanVar(master=window, value=False)
     remember = tk.BooleanVar(master=window, value=False)
-    choices = ttk.Frame(window, padding=(12, 0, 12, 4))
-    choices.grid(row=3, column=0, sticky="ew")
+    consent_label, remember_label, continue_label, cancel_label = _notice_action_labels(selected_code)
+    choices = ttk.Frame(body, padding=(12, 0, 12, 4))
+    choices.grid(row=2, column=0, sticky="ew")
+    choices.columnconfigure(0, weight=1)
     combobox_factory = getattr(ttk, "Combobox", None)
     if combobox_factory is not None:
         language_row = ttk.Frame(choices)
-        language_row.pack(anchor="w", fill="x", pady=(2, 2))
-        ttk.Label(language_row, text="Display language").pack(side="left", padx=(0, 6))
+        language_row.grid(row=0, column=0, sticky="ew", pady=(2, 2))
+        ttk.Label(language_row, text="Display language").pack(anchor="w")
         language_names = tuple(language.LANGUAGE_NAMES[code] for code in _DISPLAY_LANGUAGE_CODES)
         code_by_name = dict(zip(language_names, _DISPLAY_LANGUAGE_CODES))
         language_selector = combobox_factory(
-            language_row,
-            name="display_language",
-            state="readonly",
-            values=language_names,
-            width=28,
+            language_row, name="display_language", state="readonly",
+            values=language_names, width=20,
         )
-        language_selector.pack(side="left", padx=(0, 8))
+        language_selector.pack(anchor="w", fill="x")
         if selected_code in _DISPLAY_LANGUAGE_CODES:
             language_selector.current(_DISPLAY_LANGUAGE_CODES.index(selected_code))
-        language_note = ttk.Label(
-            choices,
-            text=language.text(
-                "To remember this language, enable preference storage in Settings and select Save. "
-                "Otherwise, it applies only to this session.",
-                selected_code,
-            ),
-            wraplength=900,
-            justify="left",
-        )
-        language_note.pack(anchor="w", pady=(0, 4))
 
         def change_display_language(_event=None):
             nonlocal selected_code
@@ -243,46 +394,57 @@ def run_startup_notice(tk, ttk, link_open):
             selected_code = code
             if language_controller is not None:
                 language_controller.refresh()
-            language_note.configure(text=language.text(
-                "To remember this language, enable preference storage in Settings and select Save. "
-                "Otherwise, it applies only to this session.",
-                selected_code,
-            ))
+            for widget, label in zip(
+                    (agree, remember_check, continue_button, cancel_button),
+                    _notice_action_labels(code)):
+                widget.configure(text=label)
+            reader_font.configure(family=_apply_notice_theme(window, code))
+            heading, summary, show_label, hide_label = _notice_guidance(code)
+            summary_heading.configure(text=heading)
+            summary_label.configure(text=summary)
+            details_button.configure(text=hide_label if details_visible else show_label)
+            language_note.configure(text=_notice_language_note(code, can_remember))
             window.title(_localized_template(
-                "{0} — Terms, privacy and data use", selected_code, PRODUCT_VERSION_LABEL,
+                "{0} — Terms, privacy and data use", code, PRODUCT_VERSION_LABEL,
             ))
             version_label.configure(text=_localized_template(
-                "Notice version {0} · Last updated {1} · {2}",
-                selected_code,
-                NOTICE_VERSION,
-                NOTICE_LAST_UPDATED,
-                build_identity_label(),
+                "Notice version {0} · Last updated {1} · {2}", code,
+                NOTICE_VERSION, NOTICE_LAST_UPDATED, build_identity_label(),
             ))
             reader.configure(state="normal")
             reader.delete("1.0", "end")
-            reader.insert("1.0", _localized_disclosure_text(datetime.now().year, selected_code))
+            reader.insert("1.0", _localized_disclosure_text(datetime.now().year, code))
             reader.configure(state="disabled")
             return "break"
 
         language_selector.bind("<<ComboboxSelected>>", change_display_language)
 
+    if combobox_factory is not None or not can_remember:
+        language_note = ttk.Label(
+            choices, text=_notice_language_note(selected_code, can_remember), justify="left",
+        )
+        language_note.grid(row=1, column=0, sticky="ew", pady=(0, 4))
+        wrapped.append(language_note)
+
     agree = ttk.Checkbutton(
-        choices, text="I have read and agree to the linked terms and privacy notice",
-        variable=consent, takefocus=True,
+        choices, text=consent_label, variable=consent, takefocus=True,
     )
-    agree.pack(anchor="w", pady=(2, 3))
-    ttk.Checkbutton(
-        choices, text="Remember this decision on this device",
-        variable=remember, takefocus=True,
-    ).pack(anchor="w", pady=(0, 4))
+    agree.grid(row=2, column=0, sticky="w", pady=(2, 3))
+    remember_check = ttk.Checkbutton(
+        choices, text=remember_label, variable=remember, takefocus=True,
+    )
+    if not can_remember:
+        remember_check.configure(state="disabled", takefocus=False)
+    remember_check.grid(row=3, column=0, sticky="w", pady=(0, 4))
+    _add_links(body, ttk, link_open, row=3, columns=1)
+    _bind_notice_focus(body, reveal)
 
     actions = ttk.Frame(window, padding=(12, 4, 12, 12))
-    actions.grid(row=4, column=0, sticky="ew")
+    actions.grid(row=1, column=0, sticky="ew")
     actions.columnconfigure(0, weight=1)
     actions.columnconfigure(1, weight=1)
-    continue_button = ttk.Button(actions, text="Continue", takefocus=True,
-                                 state="disabled")
-    cancel_button = ttk.Button(actions, text="Cancel", takefocus=True)
+    continue_button = ttk.Button(actions, text=continue_label, takefocus=True, state="disabled")
+    cancel_button = ttk.Button(actions, text=cancel_label, takefocus=True)
     continue_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
     cancel_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
 
@@ -296,7 +458,7 @@ def run_startup_notice(tk, ttk, link_open):
         if not consent.get():
             return
         result["accepted"] = True
-        result["remember"] = bool(remember.get())
+        result["remember"] = can_remember and bool(remember.get())
         window.destroy()
 
     def update_continue(*_args):
@@ -307,9 +469,24 @@ def run_startup_notice(tk, ttk, link_open):
     cancel_button.configure(command=cancel)
     window.protocol("WM_DELETE_WINDOW", cancel)
     window.bind("<Escape>", cancel)
-    window.after(0, reader.focus_set)
+    window.after(0, cancel_button.focus_set)
     window.mainloop()
     return result["accepted"], result["remember"]
+
+def _bind_header_wrap(header, *labels):
+    """Wrap header text to the available width after its horizontal padding."""
+    last_width = None
+
+    def resize(event):
+        nonlocal last_width
+        width = max(1, event.width - 24)
+        if width == last_width:
+            return
+        last_width = width
+        for label in labels:
+            label.configure(wraplength=width)
+
+    header.bind("<Configure>", resize, add="+")
 
 
 def open_about_dialog(parent, tk, ttk, link_open, revoke_callback):
@@ -321,20 +498,23 @@ def open_about_dialog(parent, tk, ttk, link_open, revoke_callback):
     if language_controller is not None:
         dialog._display_language_controller = language_controller
     selected_code = language.current()
+    family = _apply_notice_theme(dialog, selected_code)
     dialog.title(_localized_template(
         "{0} — About, license and privacy", selected_code, PRODUCT_VERSION_LABEL,
     ))
     dialog.transient(parent)
     _geometry(dialog, tk, dialog.winfo_screenwidth(), dialog.winfo_screenheight())
-    dialog.configure(background="#0D0D0D")
     dialog.columnconfigure(0, weight=1)
     dialog.rowconfigure(1, weight=1)
     header = ttk.Frame(dialog, padding=(12, 10, 12, 4))
     header.grid(row=0, column=0, sticky="ew")
     header.columnconfigure(0, weight=1)
-    ttk.Label(header, text="About, license and privacy",
-              font=("Segoe UI", 15, "bold")).grid(row=0, column=0, sticky="w")
-    ttk.Label(
+    title_label = ttk.Label(
+        header, text=_localized_template("About, license and privacy", selected_code),
+        style="Title.TLabel", justify="left", anchor="w", wraplength=1,
+    )
+    title_label.grid(row=0, column=0, sticky="ew")
+    version_label = ttk.Label(
         header,
         text=_localized_template(
             "{0} · Notice version {1} · Last updated {2} · {3}",
@@ -344,13 +524,14 @@ def open_about_dialog(parent, tk, ttk, link_open, revoke_callback):
             NOTICE_LAST_UPDATED,
             build_identity_label(),
         ),
-        wraplength=720,
-        justify="left",
-    ).grid(row=1, column=0, sticky="w", pady=(3, 0))
+        style="Muted.TLabel", justify="left", anchor="w", wraplength=1,
+    )
+    version_label.grid(row=1, column=0, sticky="ew", pady=(3, 0))
+    _bind_header_wrap(header, title_label, version_label)
     base_size = 11
-    reader_font = tkfont.Font(dialog, family="Segoe UI", size=base_size)
+    reader_font = tkfont.Font(dialog, family=family, size=base_size)
     controls = _font_controls(header, ttk, reader_font, base_size, [0])
-    controls.grid(row=0, column=1, rowspan=2, sticky="e", padx=(8, 0))
+    controls.grid(row=2, column=0, sticky="w", pady=(4, 0))
     reader = _text_area(
         dialog, tk, ttk, _localized_disclosure_text(datetime.now().year, selected_code), reader_font,
         label="About and local data practices — scroll to read",
@@ -394,3 +575,10 @@ def build_settings_data_summary(current_year: int) -> str:
 
 # OpenAI-Codex
 # Signature: OpenAI-Codex_LinuxCore
+
+# Signature: OpenAI-Codex_SourceCode01
+
+# Signature: OpenAI-Codex_ConsentRev49
+
+# Signature: OpenAI-Codex_SC01
+# Signature: OpenAI-Codex_SC04n

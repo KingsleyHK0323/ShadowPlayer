@@ -1472,6 +1472,12 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
 
 
 def _run_ui(runner_temp: Path, source_root: Path) -> int:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from verify_shell_common import (
+        SELECTED_STYLE, check_home_steps, check_shell_layout, check_update_refusal, declined_update_checks,
+        navigation as shell_navigation, open_navigation, reveal,
+    )
+
     source_python = source_root / "src" / "python"
     entry = source_python / "shadowplayer_worker" / "app" / "scope_preview.py"
     _check(entry.is_file(), "IMPORT", "APP_ENTRY_MISSING")
@@ -1635,22 +1641,23 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
             _check(tuple(scope_preview.APP_PAGE_LABELS.values()) == EXPECTED_PAGE_LABELS,
                    "NAVIGATION", "PAGE_LABEL_SET_CHANGED")
 
-            navigation = {}
-            for label in EXPECTED_PAGE_LABELS:
-                matches = _buttons(root, label)
-                _check(len(matches) == 1, "NAVIGATION", "NAV_BUTTON_NOT_UNIQUE")
-                navigation[label] = matches[0]
+            navigation = shell_navigation(root, EXPECTED_PAGE_LABELS)
 
             def selected_pages():
                 return tuple(
                     label for label, button in navigation.items()
-                    if str(button.cget("style")) == "Accent.TButton"
+                    if str(button.cget("style")) == SELECTED_STYLE
                 )
 
             _check(selected_pages() == ("Home",), "NAVIGATION", "HOME_NOT_SELECTED")
             state["page_trace"].append("Home")
+            check_home_steps(root, EXPECTED_PAGE_LABELS)
+            check_shell_layout(root, EXPECTED_PAGE_LABELS, "Settings")
+            check_update_refusal(root)
 
             for label in EXPECTED_PAGE_LABELS[1:]:
+                open_navigation(root, navigation[label])
+                reveal(root, navigation[label])
                 navigation[label].invoke()
                 root.update_idletasks()
                 _check(state["failure"] is None, "NAVIGATION", "CALLBACK_REPORTED_ERROR")
@@ -1708,6 +1715,8 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
                         root, state, ai_assist, scope_preview, ollama_local, tk, patch,
                     )
 
+            open_navigation(root, navigation["Home"])
+            reveal(root, navigation["Home"])
             navigation["Home"].invoke()
             root.update_idletasks()
             _check(state["failure"] is None, "NAVIGATION", "RETURN_CALLBACK_ERROR")
@@ -1790,6 +1799,7 @@ def _run_ui(runner_temp: Path, source_root: Path) -> int:
         )
         try:
             with ExitStack() as stack:
+                stack.enter_context(declined_update_checks())
                 for patcher in patchers:
                     stack.enter_context(patcher)
                 _check(isolated_settings.parent == runner_temp,

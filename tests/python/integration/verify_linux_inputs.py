@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import sys
 import time
 from types import SimpleNamespace
@@ -37,6 +38,195 @@ class _InertJoystickBackend:
         return None
 
 
+class _SimulatedJoystickSlot:
+    """Expose one selected slot to the Linux backend without opening a device."""
+
+    def __init__(self, slot):
+        self.slot = slot
+        self.reading = None
+        self.opened = False
+        self.closed = False
+        self.polls = 0
+
+    def open_slot(self, slot):
+        if slot != self.slot or self.opened:
+            raise AssertionError("The Linux backend opened an unselected or repeated slot")
+        self.opened = True
+        return self
+
+    def poll(self):
+        if not self.opened or self.closed:
+            raise AssertionError("The Linux backend polled outside the slot lifetime")
+        self.polls += 1
+        return self.reading
+
+    def close(self):
+        self.closed = True
+
+
+class _SimulatedCanvasStream:
+    """Feed one bounded in-memory event at a time to the Linux pointer reader."""
+
+    def __init__(self, canvas_xid, source):
+        self.canvas_xid = canvas_xid
+        self.selected = frozenset((source,))
+        self.events = Queue(maxsize=1)
+        self.opened = False
+        self.closed = False
+
+    def open_canvas_pointer_stream(self, canvas_xid, selected_sources):
+        if (canvas_xid != self.canvas_xid or selected_sources != self.selected
+                or self.opened):
+            raise AssertionError("The Linux bridge opened an unexpected canvas or source")
+        self.opened = True
+        return self
+
+    def read(self, timeout):
+        try:
+            return self.events.get(timeout=min(timeout, 0.05))
+        except Empty:
+            return None
+
+    def close(self):
+        self.closed = True
+
+
+def _simulated_teach_label(session):
+    from shadowplayer_worker.devices.input_devices import TimedControlHistory
+    from shadowplayer_worker.practice.visual_play import (
+        _control_contributor_sources, _record_teach_input_evidence, _teach_sample_label,
+    )
+
+    history = TimedControlHistory()
+    timestamp = time.monotonic()
+    value = session.last_control_value
+    sources, active = _control_contributor_sources(session.last_control_values)
+    _record_teach_input_evidence(
+        history, session, timestamp, value if value is not None else 0.0,
+        sources, active, has_control=value is not None,
+    )
+    control, sources, active = history.at_snapshot(timestamp)
+    return _teach_sample_label(
+        SimpleNamespace(action=0, ambiguous_short_press_interval_skipped=False),
+        control, sources, active, *history.teach_evidence_between(timestamp, timestamp),
+    )
+
+
+def _require_simulated_label(session, source, action, category):
+    label = _simulated_teach_label(session)
+    if (type(action) is not float or session.last_control_values != ((source, action),)
+            or session.last_control_sources != frozenset((source,))
+            or session.unavailable_sources
+            or label != (action, category) or type(label[0]) is not float):
+        raise RuntimeError("The simulated Linux input did not retain its Teach direction or source")
+
+
+def _require_focus_cleanup(session):
+    if (session.poll(focused=False) is not None or session.active
+            or session.last_control_value is not None or session.last_control_values
+            or session.last_control_sources or session.pointers.active_count
+            or _simulated_teach_label(session) is not None):
+        raise RuntimeError("Focus loss retained a simulated Linux input or Teach label")
+
+
+def _check_simulated_joystick_teach_labels():
+    from shadowplayer_worker.devices.input_devices import (
+        JOYSTICK_SOURCES, InputDeviceSession, JoystickBinding, JoystickReading,
+    )
+    from shadowplayer_worker.devices.linux_inputs import LinuxJoystickBackend
+
+    sources = {
+        "Game controller": False, "Steering wheel": False,
+        "Accelerator pedal": True, "Brake pedal": True, "Clutch pedal": True,
+        "Gear shifter": False, "Flight stick": False, "Throttle lever": True,
+        "Rudder pedals": False, "Arcade stick": False,
+    }
+    if set(sources) != set(JOYSTICK_SOURCES):
+        raise RuntimeError("The simulated Linux joystick matrix does not match the settings")
+
+    def reading(axis, buttons=0):
+        return JoystickReading(
+            (65535, axis, 0, 0, 0, 0), buttons,
+            axis_available=(True, True, False, False, False, False),
+            observed_buttons=frozenset((0, 1)), pov_available=False,
+        )
+
+    for slot, (source, unipolar) in enumerate(sources.items(), start=2):
+        api = _SimulatedJoystickSlot(slot)
+        binding = JoystickBinding(source, slot=slot, axis="Y")
+        if binding.calibration.unipolar is not unipolar:
+            raise RuntimeError("The Linux input setting used the wrong axis polarity")
+        session = InputDeviceSession(joystick_backend=LinuxJoystickBackend(api=api))
+        try:
+            session.configure((source,), {source: binding})
+            rest = 0 if unipolar else 32767
+            api.reading = reading(rest)
+            neutral = session.poll(focused=True)
+            if neutral != 0.0:
+                raise RuntimeError("The selected Linux joystick axis did not map to neutral")
+            _require_simulated_label(session, source, neutral, "manual_game_controller")
+
+            api.reading = reading(49151)
+            right = session.poll(focused=True)
+            low, high = (0.72, 0.74) if unipolar else (0.45, 0.47)
+            if right is None or not low < right < high:
+                raise RuntimeError("The selected Linux joystick axis lost its calibrated strength")
+            _require_simulated_label(session, source, right, "manual_game_controller")
+
+            # A one-way pedal uses its configured left button while the axis rests.
+            api.reading = reading(rest, buttons=1) if unipolar else reading(0)
+            left = session.poll(focused=True)
+            if left != -1.0:
+                raise RuntimeError("The selected Linux joystick mapping did not move left")
+            _require_simulated_label(session, source, left, "manual_game_controller")
+            _require_focus_cleanup(session)
+            if not api.closed or api.polls != 3:
+                raise RuntimeError("Focus loss did not close the Linux joystick slot without a poll")
+        finally:
+            session.stop()
+
+
+def _check_simulated_pointer_teach_labels(canvas_xid, native_source, source, pressure):
+    from shadowplayer_worker.devices.input_devices import InputDeviceSession, PointerInput
+    from shadowplayer_worker.devices.linux_inputs import LinuxCanvasPointerBridge
+
+    api = _SimulatedCanvasStream(canvas_xid, source)
+    focused = True
+    session = InputDeviceSession(joystick_backend=_InertJoystickBackend())
+    session.pointer_bridge = LinuxCanvasPointerBridge(
+        session.receive_pointer, lambda: focused, lambda: session.enabled_sources, api=api,
+    )
+    session.configure((source,))
+    try:
+        for phase, x, direction in (("down", 120.0, -1), ("update", 360.0, 1)):
+            revision = session.pointer_revision
+            api.events.put_nowait(PointerInput(native_source, 1, x, 150.0, True,
+                                               pressure=pressure, phase=phase))
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                value = session.poll(
+                    focused=True, canvas_handle=canvas_xid, paddle_x=240.0,
+                    canvas_width=float(CANVAS_SIZE[0]),
+                )
+                if session.pointer_revision != revision:
+                    break
+                if session.unavailable_sources:
+                    raise RuntimeError("The simulated Linux pointer source became unavailable")
+                time.sleep(0.005)
+            else:
+                raise RuntimeError("The Linux pointer reader did not deliver a simulated event")
+            if value != direction * 0.5 * (1.0 if pressure is None else pressure):
+                raise RuntimeError("The Linux pointer did not retain its direction and strength")
+            _require_simulated_label(session, source, value, "manual_pointer")
+
+        focused = False
+        _require_focus_cleanup(session)
+        if session.pointer_bridge.attached or not api.closed:
+            raise RuntimeError("Focus loss did not close the simulated Linux pointer stream")
+    finally:
+        session.stop()
+
+
 def main(argv=None) -> int:
     arguments = sys.argv[1:] if argv is None else list(argv)
     if arguments:
@@ -62,6 +252,7 @@ def main(argv=None) -> int:
         from shadowplayer_worker.devices.human_input import HumanInputTimeline
         from shadowplayer_worker.devices.input_devices import (
             SOURCE_SHARED_POINTER,
+            SOURCE_STYLUS,
             SOURCE_TOUCHSCREEN,
             InputDeviceSession,
         )
@@ -208,6 +399,21 @@ def main(argv=None) -> int:
         if bridge.attached or SOURCE_TOUCHSCREEN not in bridge.unavailable_sources:
             raise RuntimeError("XI2 did not fail closed for the owned canvas without a selected device")
 
+        stage = "simulated_linux_joystick_teach"
+        _check_simulated_joystick_teach_labels()
+
+        stage = "simulated_linux_touch_teach"
+        _check_simulated_pointer_teach_labels(
+            canvas.winfo_id(), "touch", SOURCE_TOUCHSCREEN, None,
+        )
+
+        stage = "simulated_linux_pen_teach"
+        _check_simulated_pointer_teach_labels(
+            canvas.winfo_id(), "pen", SOURCE_STYLUS, 0.5,
+        )
+
+        print("SHADOWPLAYER_LINUX_TEACH_DEVICE_MATRIX_OK "
+              "mode=simulated joystick=10 touchscreen=1 stylus=1")
         print("SHADOWPLAYER_LINUX_INPUTS_OK canvas=1 keyboard=synthetic mouse=synthetic "
               "xi2=unavailable xi2_protocol=ok xi2_reason=no_selected_device")
         return 0
@@ -252,3 +458,4 @@ if __name__ == "__main__":
 
 # Signature: OpenAI-Codex_SC01
 # Signature: OpenAI-Codex_DualFix05_SC04XI2
+# Signature: OpenAI-Codex_SC04k

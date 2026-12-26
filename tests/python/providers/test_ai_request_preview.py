@@ -1,4 +1,4 @@
-"""Synthetic request review and dialog lifecycle tests. OpenAI-Codex."""
+"""Synthetic request review and dialog lifecycle tests. OpenAI-Codex_SourceCode02."""
 
 import base64
 from dataclasses import replace
@@ -9,11 +9,13 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.providers.ai_assist import MultimodalClient, ProviderConfig, provider_defaults
 from shadowplayer_worker.providers.ai_request_preview import (
-    REVIEW_ERROR, RequestReviewError, ReviewEpoch, _show_review, build_request_review,
+    REVIEW_ERROR, RequestReviewError, ReviewEpoch, _REVIEW_COPY, _review_text,
+    _show_review, build_request_review,
 )
 from shadowplayer_worker.providers.ollama_local import LocalModelIdentity, VerifiedLocalModel
 
@@ -102,9 +104,11 @@ class Widget:
         self.scrolls = []
         self.rooty = 0
         self.height = 200
+        self.visible = False
         toolkit.widgets.append(self)
 
-    def grid(self, **_kwargs): pass
+    def grid(self, **_kwargs): self.visible = True
+    def grid_remove(self): self.visible = False
     def columnconfigure(self, *_args, **_kwargs): pass
     def rowconfigure(self, *_args, **_kwargs): pass
     def withdraw(self): pass
@@ -167,6 +171,19 @@ class Toolkit:
 
 @unittest.skipIf(Image is None, "Pillow is required for synthetic PNG checks")
 class RequestReviewTests(unittest.TestCase):
+    def setUp(self):
+        # Keep headless lifecycle tests independent of Tk while checking shared tokens.
+        self.theme = SimpleNamespace(
+            COLORS={"background": "#123456", "border": "#234567", "focus": "#345678"},
+            FONT_POINTS={"body": 11}, font_family_for_locale=Mock(return_value="Synthetic font"),
+        )
+        theme = patch.dict(sys.modules, {"shadowplayer_worker.app.desktop_theme": self.theme})
+        theme.start()
+        self.addCleanup(theme.stop)
+        language = patch("shadowplayer_worker.app.display_language.current", return_value="en-US")
+        language.start()
+        self.addCleanup(language.stop)
+
     def test_three_protocols_send_exact_displayed_png(self):
         image = png()
         for provider in ("openai", "anthropic", "ollama_local"):
@@ -452,6 +469,32 @@ class RequestReviewTests(unittest.TestCase):
         tk = Toolkit(drive)
         self.assertFalse(_show_review(None, review, lambda: epoch.current(token), tk, tk))
 
+    def test_focused_actions_alone_handle_enter(self):
+        # OpenAI-Codex_SourceCode02: Enter outside the action buttons must be inert.
+        client = MultimodalClient(config("custom", "text"), transport=lambda *_a, **_k: self.fail())
+        _, review = review_for(client, None, {"dx": 1})
+        for action, expected in (("send", True), ("cancel", False), ("escape", False)):
+            def drive(window):
+                cancel = tk.button("Cancel")
+                send = tk.button("Send this request once")
+                self.assertNotIn("<Return>", window.bindings)
+                self.assertNotIn("<KP_Enter>", window.bindings)
+                self.assertIs(tk.focus, cancel)
+                self.assertEqual(send.bindings["<Return>"](SimpleNamespace(widget=send)), "break")
+                self.assertFalse(window.destroyed)
+                if action == "send":
+                    send.focus_set()
+                    send.bindings["<Return>"](SimpleNamespace(widget=send))
+                elif action == "cancel":
+                    cancel.bindings["<KP_Enter>"](SimpleNamespace(widget=cancel))
+                else:
+                    send.focus_set()
+                    window.bindings["<Escape>"](SimpleNamespace(widget=send))
+
+            tk = Toolkit(drive)
+            with self.subTest(action=action):
+                self.assertIs(_show_review(None, review, lambda: True, tk, tk), expected)
+
     def test_keyboard_navigation_and_focus_return(self):
         client = MultimodalClient(config(), transport=lambda *_a, **_k: self.fail())
         _, review = review_for(client, png(), {"dx": 1})
@@ -464,12 +507,29 @@ class RequestReviewTests(unittest.TestCase):
         def drive(window):
             picture = next(w for w in tk.widgets if w.kind == "Canvas"
                            and "xscrollcommand" in w.options)
-            viewport = next(w for w in tk.widgets if w.kind == "Canvas")
+            self.assertEqual(picture.options["background"], self.theme.COLORS["background"])
+            self.assertEqual(picture.options["highlightbackground"], self.theme.COLORS["border"])
+            self.assertEqual(picture.options["highlightcolor"], self.theme.COLORS["focus"])
+            self.assertEqual(picture.options["highlightthickness"], 1)
+            self.assertTrue(picture.options["takefocus"])
+            viewport = next(w for w in tk.widgets if w.kind == "Canvas" and w is not picture)
+            self.assertEqual(viewport.options["background"], self.theme.COLORS["background"])
+            self.assertEqual(viewport.options["highlightbackground"], self.theme.COLORS["border"])
+            self.assertEqual(viewport.options["highlightcolor"], self.theme.COLORS["focus"])
+            self.assertEqual(viewport.options["highlightthickness"], 1)
+            self.assertTrue(viewport.options["takefocus"])
+            viewport.itemconfigure = Mock()
+            viewport.bindings["<Configure>"](SimpleNamespace(width=300))
+            viewport.itemconfigure.assert_called_once_with(1, width=298)
+            viewport.focus_set()
+            self.assertIs(tk.focus, viewport)
+            self.assertEqual(window.bindings["<Next>"](SimpleNamespace(widget=viewport)), "break")
+            self.assertEqual(viewport.scrolls[-1], ("y", 1, "pages"))
             content = picture.master.master
             content.height = 800
             picture.rooty, picture.height = 400, 100
             window.bindings["<FocusIn>"](SimpleNamespace(widget=picture))
-            self.assertEqual(viewport.scrolls[-1], ("move", .375))
+            self.assertEqual(viewport.scrolls[-1], ("move", .3775))
             self.assertEqual(window.bindings["<Next>"](SimpleNamespace(widget=picture)), "break")
             self.assertEqual(viewport.scrolls[-1], ("y", 1, "pages"))
             context = next(w for w in tk.widgets if w.kind == "Text")
@@ -493,6 +553,83 @@ class RequestReviewTests(unittest.TestCase):
         prior.focus_set()
         self.assertFalse(_show_review(parent, review, lambda: True, tk, tk, (Image, FakeImageTk)))
         self.assertIs(tk.focus, prior)
+
+    def test_review_hierarchy_and_technical_details_toggle(self):
+        client = MultimodalClient(config(), transport=lambda *_a, **_k: self.fail())
+        _, review = review_for(client, png(), {"dx": 1})
+
+        class FakeImageTk:
+            @staticmethod
+            def PhotoImage(_image, **_kwargs):
+                return object()
+
+        def drive(window):
+            detail_label = next(w for w in tk.widgets if w.kind == "Label"
+                                and "Request body SHA-256" in w.options.get("text", ""))
+            details = detail_label.master
+            self.assertFalse(details.visible)
+            visible_text = "\n".join(w.options.get("text", "") for w in tk.widgets
+                                     if w.kind == "Label" and w.master is not details)
+            for value in (review.recipient, review.endpoint, review.model, "Signal Catch review",
+                          "Request size:", "Final masked PNG"):
+                self.assertIn(value, visible_text)
+            self.assertNotIn(review.body_sha256, visible_text)
+            self.assertNotIn(review.image_sha256, visible_text)
+            picture = next(w for w in tk.widgets if w.kind == "Canvas"
+                           and "xscrollcommand" in w.options)
+            picture.bindings["<Configure>"](None)
+            tk.button("Show technical details").options["command"]()
+            self.assertTrue(details.visible)
+            tk.button("Hide technical details").options["command"]()
+            self.assertFalse(details.visible)
+            tk.button("Cancel").options["command"]()
+
+        tk = Toolkit(drive)
+        self.assertFalse(_show_review(None, review, lambda: True, tk, tk, (Image, FakeImageTk)))
+
+    def test_review_uses_shared_locale_font_and_safe_fallback(self):
+        client = MultimodalClient(config("custom", "text"), transport=lambda *_a, **_k: self.fail())
+        _, review = review_for(client, None, {"dx": 1})
+        for unavailable in (False, True):
+            self.theme.font_family_for_locale.reset_mock()
+            self.theme.font_family_for_locale.side_effect = RuntimeError("synthetic font failure") if unavailable else None
+
+            def drive(window):
+                self.theme.font_family_for_locale.assert_called_once_with(window, "zh-TW")
+                expected = "TkDefaultFont" if unavailable else ("Synthetic font", 11)
+                labels = [w for w in tk.widgets if w.kind == "Label" and "font" in w.options]
+                self.assertTrue(labels)
+                self.assertTrue(all(w.options["font"] == expected for w in labels))
+                tk.button(_review_text("cancel", "zh-TW")).options["command"]()
+
+            tk = Toolkit(drive)
+            with self.subTest(unavailable=unavailable), patch(
+                    "shadowplayer_worker.app.display_language.current", return_value="zh-TW"):
+                self.assertFalse(_show_review(None, review, lambda: True, tk, tk))
+
+    def test_review_copy_has_all_languages_and_preserves_request_values(self):
+        for key, values in _REVIEW_COPY.items():
+            self.assertEqual(len(values), 5)
+            for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+                self.assertTrue(_review_text(key, code))
+        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            volume = _review_text("volume", code).format(123, 456)
+            self.assertIn("123", volume)
+            self.assertIn("456", volume)
+
+        client = MultimodalClient(config("custom", "text"), transport=lambda *_a, **_k: self.fail())
+        _, review = review_for(client, None, {"dx": 1})
+
+        def drive(_window):
+            labels = "\n".join(w.options.get("text", "") for w in tk.widgets if w.kind == "Label")
+            self.assertIn(review.endpoint, labels)
+            self.assertIn(review.model, labels)
+            self.assertIn(_review_text("recipient", "zh-HK"), labels)
+            tk.button(_review_text("cancel", "zh-HK")).options["command"]()
+
+        tk = Toolkit(drive)
+        with patch("shadowplayer_worker.app.display_language.current", return_value="zh-HK"):
+            self.assertFalse(_show_review(None, review, lambda: True, tk, tk))
 
     def test_nested_wait_and_unexpected_close_cannot_send(self):
         client = MultimodalClient(config("custom", "text"), transport=lambda *_a, **_k: self.fail())

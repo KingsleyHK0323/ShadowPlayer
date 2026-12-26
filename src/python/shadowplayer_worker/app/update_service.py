@@ -1,0 +1,752 @@
+"""Consent-based release checks and installer verification. OpenAI-Codex_SourceCode02."""
+# Signature: OpenAI-Codex_SourceCode03
+# Signature: OpenAI-Codex_SC03b
+# Signature: OpenAI-Codex_SC03c
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import platform as system_platform
+import re
+import stat
+import subprocess
+import tempfile
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Event, Lock
+from urllib.parse import quote, urlsplit
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+
+REPOSITORY = "KingsleyHK0323/ShadowPlayer"
+RELEASES_API = f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=100"
+DOWNLOAD_ROOT = f"https://github.com/{REPOSITORY}/releases/download"
+METADATA_LIMIT = 4 * 1024 * 1024
+SUMS_LIMIT = 64 * 1024
+INSTALLER_LIMIT = 1024 * 1024 * 1024
+TIMEOUT = 15
+VERSION = re.compile(r"(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,3})")
+SHA = re.compile(r"[0-9a-f]{64}")
+_REQUEST_CANCELLATION = ContextVar("shadowplayer_update_request_cancellation", default=None)
+
+
+class UpdateError(ValueError):
+    """A fixed, non-sensitive update failure."""
+
+
+class UpdateCancellation:
+    """Thread-safe cancellation for one update operation or dialog."""
+
+    def __init__(self):
+        self._event = Event()
+        self._lock = Lock()
+
+    def __call__(self):
+        return self._event.is_set()
+
+    def is_set(self):
+        return self._event.is_set()
+
+    def set(self):
+        with self._lock:
+            self._event.set()
+
+    def perform(self, action):
+        """Serialize cancellation with a short publication or launch boundary."""
+        with self._lock:
+            if self._event.is_set():
+                raise UpdateError("Update cancelled.")
+            return action()
+
+
+def _while_active(cancel, action):
+    if isinstance(cancel, UpdateCancellation):
+        return cancel.perform(action)
+    if cancel():
+        raise UpdateError("Update cancelled.")
+    return action()
+
+
+def _fail():
+    raise UpdateError("Update could not be verified.")
+
+
+def _consent(value):
+    if value is not True:
+        raise UpdateError("Explicit consent is required.")
+
+
+def _version(value):
+    match = VERSION.fullmatch(value) if type(value) is str else None
+    if not match:
+        _fail()
+    return tuple(map(int, match.groups()))
+
+
+def _installed_version(value, channel):
+    """Accept a numeric version or its exact, matching release tag."""
+    if channel not in ("release", "snapshot") or type(value) is not str:
+        _fail()
+    if value.startswith("Snapshot-v"):
+        if channel != "snapshot":
+            _fail()
+        value = value[len("Snapshot-v"):]
+    elif value.startswith("v"):
+        if channel != "release":
+            _fail()
+        value = value[1:]
+    return _version(value)
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            _fail()
+        result[key] = value
+    return result
+
+
+def _json(data):
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=_unique,
+                          parse_constant=lambda _: _fail())
+    except (UnicodeError, ValueError, TypeError):
+        _fail()
+
+
+def _safe_redirect(url):
+    try:
+        if type(url) is not str or any(ord(c) <= 32 or c == "\\" for c in url):
+            return False
+        p = urlsplit(url)
+        return (p.scheme == "https" and p.username is None and p.password is None
+                and p.port is None and not p.fragment
+                and p.hostname in {"release-assets.githubusercontent.com",
+                                   "github-releases.githubusercontent.com",
+                                   "objects.githubusercontent.com"})
+    except ValueError:
+        return False
+
+
+class _Redirect(HTTPRedirectHandler):
+    max_redirections = 3
+    max_repeats = 1
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.full_url == RELEASES_API or not _safe_redirect(newurl):
+            _fail()
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _start_request(cancel, start, request):
+    """Claim this request as in flight before delegating outside the cancellation lock."""
+    authorized_start = _while_active(cancel, lambda: start)
+    return authorized_start(request)
+
+
+class _UpdateHTTPSHandler(HTTPSHandler):
+    """Apply the cancellation boundary to each HTTPS dispatch, including redirects."""
+
+    def __init__(self, cancel):
+        super().__init__()
+        self._cancel = cancel
+
+    def https_open(self, request):
+        return _start_request(self._cancel, super().https_open, request)
+
+
+class HttpTransport:
+    """No authentication headers, environment proxy credentials or automatic retries."""
+
+    def open(self, url):
+        request = Request(url, headers={"User-Agent": "ShadowPlayer-Updater",
+                                        "Accept": "application/vnd.github+json"
+                                        if url == RELEASES_API else "application/octet-stream"})
+        handlers = [ProxyHandler({}), _Redirect()]
+        cancel = _REQUEST_CANCELLATION.get()
+        if cancel is not None:
+            handlers.append(_UpdateHTTPSHandler(cancel))
+        return build_opener(*handlers).open(request, timeout=TIMEOUT)
+
+
+def _open_request(transport, url, cancel):
+    # Keep open(url) for injected transports. The native opener also checks each HTTPS hop.
+    open_stream = transport.open
+    binding = _REQUEST_CANCELLATION.set(cancel)
+    try:
+        return _start_request(cancel, open_stream, url)
+    finally:
+        _REQUEST_CANCELLATION.reset(binding)
+
+
+def _read(transport, url, limit, cancel):
+    chunks = []
+    total = 0
+    if cancel():
+        raise UpdateError("Update cancelled.")
+    with _open_request(transport, url, cancel) as stream:
+        while True:
+            if cancel():
+                raise UpdateError("Update cancelled.")
+            chunk = stream.read(min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                _fail()
+            chunks.append(chunk)
+    if cancel():
+        raise UpdateError("Update cancelled.")
+    return b"".join(chunks)
+
+
+def _names(version, platform, kind):
+    if platform == "windows" and kind in ("setup", "msi"):
+        return (f"ShadowPlayer_{version}_x64-setup.exe" if kind == "setup"
+                else f"ShadowPlayer_{version}_x64_en-US.msi", "SHA256SUMS.txt")
+    if platform == "linux" and kind in ("deb", "tar"):
+        return (f"ShadowPlayer_{version}_amd64.deb" if kind == "deb"
+                else f"ShadowPlayer_{version}_linux-x86_64.tar.gz",
+                "SHA256SUMS-linux-x86_64.txt")
+    _fail()
+
+
+def _url(tag, name):
+    return f"{DOWNLOAD_ROOT}/{quote(tag, safe='')}/{quote(name, safe='')}"
+
+
+def _asset(raw, tag, name):
+    if not isinstance(raw, dict) or raw.get("name") != name:
+        _fail()
+    size = raw.get("size")
+    digest = raw.get("digest")
+    if (type(size) is not int or not 0 < size <= INSTALLER_LIMIT
+            or not isinstance(digest, str) or not digest.startswith("sha256:")
+            or re.fullmatch(r"[0-9a-fA-F]{64}", digest[7:]) is None
+            or raw.get("browser_download_url") != _url(tag, name)):
+        _fail()
+    return size, digest[7:].lower()
+
+
+def _sum_rows(data, names):
+    try:
+        lines = data.decode("ascii").splitlines()
+    except UnicodeError:
+        _fail()
+    result = {}
+    for line in lines:
+        match = re.fullmatch(r"([0-9a-fA-F]{64}) [ *](.+)", line)
+        if not match or match[2] not in names or match[2] in result:
+            _fail()
+        result[match[2]] = match[1].lower()
+    if set(result) != set(names):
+        _fail()
+    return result
+
+
+@dataclass(frozen=True)
+class Offer:
+    tag: str
+    version: str
+    channel: str
+    platform: str
+    kind: str
+    name: str
+    size: int
+    sha256: str
+    url: str
+
+
+@dataclass(frozen=True)
+class Verified:
+    offer: Offer
+    path: Path
+
+
+def _regular_path(path):
+    """Reject links and reparse points in every existing component."""
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts:
+        _fail()
+    for component in reversed((path, *path.parents)):
+        info = component.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            _fail()
+    return path
+
+
+def _verify_file(path, offer, cancel):
+    if cancel():
+        raise UpdateError("Update cancelled.")
+    path = _regular_path(path)
+    if not path.is_file() or path.stat().st_size != offer.size:
+        _fail()
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(65536):
+            if cancel():
+                raise UpdateError("Update cancelled.")
+            digest.update(chunk)
+    if cancel():
+        raise UpdateError("Update cancelled.")
+    if digest.hexdigest() != offer.sha256:
+        _fail()
+
+
+def _unsafe_handoff():
+    raise UpdateError("The installer could not be handed off safely. Open the verified download manually.")
+
+
+def _identity(info):
+    if not info.st_ino:
+        _unsafe_handoff()
+    return info.st_dev, info.st_ino
+
+
+def _file_stamp(info):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        _unsafe_handoff()
+    return (*_identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _verify_open_installer(stream, path, offer, cancel):
+    before = os.fstat(stream.fileno())
+    stamp = _file_stamp(before)
+    if before.st_size != offer.size:
+        _fail()
+    digest = hashlib.sha256()
+    size = 0
+    while True:
+        if cancel():
+            raise UpdateError("Update cancelled.")
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        size += len(chunk)
+        if size > offer.size:
+            _fail()
+        digest.update(chunk)
+    if size != offer.size or digest.hexdigest() != offer.sha256:
+        _fail()
+
+    def recheck():
+        if (_file_stamp(os.fstat(stream.fileno())) != stamp
+                or _file_stamp(_regular_path(path).lstat()) != stamp):
+            _unsafe_handoff()
+
+    recheck()
+    return recheck
+
+
+@contextmanager
+def _private_linux_installer(path, offer, cancel):
+    """Keep descriptor-backed identity for an owner-only package and output directory."""
+    if path.anchor != "/" or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        _unsafe_handoff()
+    uid = os.geteuid()
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    directory_ids = []
+    with ExitStack() as leases:
+        current = Path("/")
+        parent = None
+        for name in ("/", *path.parts[1:-1]):
+            current = current / name
+            parent = os.open(name, directory_flags, dir_fd=parent)
+            leases.callback(os.close, parent)
+            info = os.fstat(parent)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, uid) or info.st_mode & 0o022:
+                _unsafe_handoff()
+            directory_ids.append((current, _identity(info)))
+        parent_info = os.fstat(parent)
+        if parent_info.st_uid != uid or stat.S_IMODE(parent_info.st_mode) != 0o700:
+            _unsafe_handoff()
+        fd = os.open(path.name, file_flags, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o600:
+                _unsafe_handoff()
+            check_file = _verify_open_installer(stream, path, offer, cancel)
+
+            def recheck():
+                for directory, expected in directory_ids:
+                    info = directory.lstat()
+                    if (not stat.S_ISDIR(info.st_mode) or _identity(info) != expected
+                            or info.st_uid not in (0, uid) or info.st_mode & 0o022):
+                        _unsafe_handoff()
+                info = path.parent.lstat()
+                if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+                    _unsafe_handoff()
+                check_file()
+
+            recheck()
+            yield path, recheck
+
+
+def _windows_path_locker():
+    """Return Win32 primitives to pin local directory names and deny writes to the executable."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True, winmode=0x00000800)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    final_name = kernel.GetFinalPathNameByHandleW
+    final_name.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    final_name.restype = wintypes.DWORD
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+    drive_type = kernel.GetDriveTypeW
+    drive_type.argtypes = (wintypes.LPCWSTR,)
+    drive_type.restype = wintypes.UINT
+
+    def pin(path, leases, *, directory):
+        if (not re.fullmatch(r"[A-Za-z]:\\", path.anchor)
+                or any(":" in part for part in path.parts[1:]) or drive_type(path.anchor) != 3):
+            _unsafe_handoff()
+        # OPEN_EXISTING, OPEN_REPARSE_POINT, and BACKUP_SEMANTICS for directories.
+        # Include FILE_LIST_DIRECTORY so the directory handle participates in sharing checks.
+        access = 0x0081 if directory else 0x80000000
+        share = 0x0003 if directory else 0x0001  # Never share deletion or executable writes.
+        flags = 0x00200000 | (0x02000000 if directory else 0)
+        handle = create(str(path), access, share, None, 3, flags, None)
+        if handle in (None, ctypes.c_void_p(-1).value):
+            _unsafe_handoff()
+        try:
+            buffer = ctypes.create_unicode_buffer(32768)
+            length = final_name(handle, buffer, len(buffer), 0)
+            prefix = "\\\\?\\"
+            if (not 0 < length < len(buffer) or not buffer.value.startswith(prefix)
+                    or Path(buffer.value[len(prefix):]) != path):
+                _unsafe_handoff()
+            info = _regular_path(path).lstat()
+            if directory:
+                if not stat.S_ISDIR(info.st_mode):
+                    _unsafe_handoff()
+                leases.callback(close, handle)
+                handle = None
+                return None
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+            handle = None  # The descriptor now owns the Win32 handle.
+            try:
+                stream = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            return leases.enter_context(stream)
+        finally:
+            if handle is not None:
+                close(handle)
+
+    return pin
+
+
+def _directory_identity(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        _unsafe_handoff()
+    return _identity(info)
+
+
+@contextmanager
+def _private_windows_installer(path, offer, cancel, private_directory):
+    """Hold the single private download under a deny-write lease through CreateProcess."""
+    if (private_directory is None or private_directory[0] != path.parent
+            or _directory_identity(path.parent) != private_directory[1]):
+        _unsafe_handoff()
+    pin = _windows_path_locker()
+    with ExitStack() as leases:
+        for directory in reversed(path.parents):
+            pin(directory, leases, directory=True)
+        stream = pin(path, leases, directory=False)
+        check_file = _verify_open_installer(stream, path, offer, cancel)
+
+        def recheck():
+            if _directory_identity(path.parent) != private_directory[1]:
+                _unsafe_handoff()
+            check_file()
+
+        yield path, recheck
+
+
+def _new_private_download_directory(directory, offer, native_launcher):
+    if not native_launcher:
+        return None
+    if offer.platform == "windows" and os.name == "nt" and offer.kind == "setup":
+        # CPython's 0700 mkdtemp directory has a protected, inheritable Windows DACL.
+        return Path(tempfile.mkdtemp(prefix=".shadowplayer-update-", dir=directory))
+    if offer.platform != "linux" or os.name != "posix" or offer.kind != "deb":
+        return None
+    uid = os.geteuid()
+    info = directory.lstat()
+    if info.st_uid != uid or stat.S_IMODE(info.st_mode) == 0o700:
+        return None
+    for ancestor in (directory, *directory.parents):
+        info = ancestor.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, uid)
+                or info.st_mode & 0o022):
+            return None
+    return Path(tempfile.mkdtemp(prefix=".shadowplayer-update-", dir=directory))
+
+
+def _launch_verified_installer(path, offer, cancel, consume, *, private_directory=None):
+    path = _regular_path(path)
+    if path.name != offer.name:
+        _fail()
+    if offer.platform == "windows" and os.name == "nt" and offer.kind == "setup":
+        protected = _private_windows_installer(path, offer, cancel, private_directory)
+        command = ()
+    elif offer.platform == "linux" and system_platform.system() == "Linux" and offer.kind == "deb":
+        protected = _private_linux_installer(path, offer, cancel)
+        command = ("/usr/bin/xdg-open",)
+    else:
+        _verify_file(path, offer, cancel)
+        if offer.platform == "linux" and offer.kind == "tar":
+            return _while_active(cancel, consume)  # The verified archive is unpacked manually.
+        # msiexec accepts a pathname and has no documented contract to retain and
+        # use a passed file handle. Waiting for it could block the app from closing.
+        _unsafe_handoff()
+    with protected as (safe_path, recheck):
+        def handoff():
+            recheck()
+            consume()
+            return subprocess.Popen([*command, str(safe_path)], shell=False, close_fds=True)
+        return _while_active(cancel, handoff)
+
+
+def launch_installer(path, offer):
+    """Delegate a reverified, protected package to the OS without a shell or elevation."""
+    return _launch_verified_installer(path, offer, lambda: False, lambda: None)
+
+
+class UpdateService:
+    def __init__(self, transport=None, launcher=None):
+        self.transport = transport if transport is not None else HttpTransport()
+        self.launcher = launcher if launcher is not None else launch_installer
+        self._offer = None
+        self._verified = None
+        self._private_directory = None
+
+    def check(self, current_version, *, platform, channel, consent, kind=None,
+              cancel=lambda: False):
+        _consent(consent)
+        def clear_previous():
+            self._offer = None
+            self._verified = None
+            self._private_directory = None
+        _while_active(cancel, clear_previous)
+        current = _installed_version(current_version, channel)
+        if kind is None:
+            kind = {"windows": "setup", "linux": "deb"}.get(platform)
+        _names(".".join(map(str, current)), platform, kind)
+        try:
+            releases = _json(_read(self.transport, RELEASES_API, METADATA_LIMIT, cancel))
+            if not isinstance(releases, list) or len(releases) > 100:
+                _fail()
+            candidates = []
+            for release in releases:
+                if not isinstance(release, dict):
+                    _fail()
+                if release.get("draft") is not False or release.get("prerelease") is not False:
+                    continue
+                tag = release.get("tag_name")
+                if not isinstance(tag, str):
+                    continue
+                snapshot = tag.startswith("Snapshot-")
+                version = tag.removeprefix("Snapshot-").removeprefix("v")
+                if tag != ("Snapshot-" if snapshot else "") + "v" + version:
+                    continue
+                try:
+                    parsed = _version(version)
+                except UpdateError:
+                    continue
+                title = (f"Snapshot v{version}" if snapshot else
+                         "ShadowPlayer 1.0.0 testing Version" if version == "1.0.0"
+                         else f"ShadowPlayer {version}")
+                titles = (title, "Snapshot Version 1.0.2") if tag == "Snapshot-v1.0.2" else (title,)
+                promotion = parsed == current and channel == "snapshot" and not snapshot
+                if (release.get("name") not in titles or parsed < current
+                        or parsed == current and not promotion
+                        or (snapshot and channel != "snapshot")):
+                    continue
+                candidates.append((parsed, not snapshot, tag, version, release))
+            for _, stable, tag, version, release in sorted(candidates, reverse=True,
+                                                           key=lambda x: (x[0], x[1])):
+                name, sums_name = _names(version, platform, kind)
+                kinds = ("setup", "msi") if platform == "windows" else ("deb", "tar")
+                names = tuple(_names(version, platform, k)[0] for k in kinds)
+                assets = release.get("assets")
+                if not isinstance(assets, list) or len(assets) > 50:
+                    _fail()
+                found = {}
+                for asset in assets:
+                    if not isinstance(asset, dict):
+                        _fail()
+                    n = asset.get("name")
+                    if n in (*names, sums_name):
+                        if n in found:
+                            _fail()
+                        found[n] = _asset(asset, tag, n)
+                if len(found) != 3:
+                    continue
+                sums_size, sums_sha = found[sums_name]
+                if sums_size > SUMS_LIMIT:
+                    _fail()
+                data = _read(self.transport, _url(tag, sums_name), SUMS_LIMIT, cancel)
+                if len(data) != sums_size or hashlib.sha256(data).hexdigest() != sums_sha:
+                    _fail()
+                rows = _sum_rows(data, names)
+                size, digest = found[name]
+                if any(rows[n] != found[n][1] for n in names) or cancel():
+                    _fail()
+                offer = Offer(tag, version, "release" if stable else "snapshot",
+                              platform, kind, name, size, digest, _url(tag, name))
+                def publish_offer():
+                    self._offer = offer
+                    return offer
+                return _while_active(cancel, publish_offer)
+            if cancel():
+                raise UpdateError("Update cancelled.")
+            return None
+        except UpdateError:
+            raise
+        except (OSError, ValueError, TypeError, KeyError):
+            raise UpdateError("Update could not be verified.") from None
+
+    def _validate_offer(self, offer):
+        if type(offer) is not Offer:
+            _fail()
+        _version(offer.version)
+        name, _ = _names(offer.version, offer.platform, offer.kind)
+        prefix = {"release": "", "snapshot": "Snapshot-"}.get(offer.channel)
+        if (prefix is None or offer.tag != f"{prefix}v{offer.version}" or offer.name != name
+                or offer.url != _url(offer.tag, name) or type(offer.size) is not int
+                or not 0 < offer.size <= INSTALLER_LIMIT or not isinstance(offer.sha256, str)
+                or not SHA.fullmatch(offer.sha256)):
+            _fail()
+
+    def download(self, offer, directory, *, consent, cancel=lambda: False):
+        _consent(consent)
+        self._validate_offer(offer)
+        if offer is not self._offer:
+            _fail()
+        if cancel():
+            raise UpdateError("Update cancelled.")
+        temporary = None
+        temporary_identity = None
+        private = None
+        output_identity = None
+        published = False
+        try:
+            directory = _regular_path(directory)
+            selected_identity = _directory_identity(directory)
+            selected_destination = directory / offer.name
+            if os.path.lexists(selected_destination):
+                raise UpdateError("The destination already exists.")
+            private = _new_private_download_directory(directory, offer, self.launcher is launch_installer)
+            output_directory = private if private is not None else directory
+            output_identity = _directory_identity(output_directory)
+            if _directory_identity(directory) != selected_identity:
+                _unsafe_handoff()
+            destination = output_directory / offer.name
+            fd, temporary = tempfile.mkstemp(prefix=".shadowplayer-", suffix=".part", dir=output_directory)
+            digest = hashlib.sha256()
+            size = 0
+            with os.fdopen(fd, "wb") as output:
+                temporary_identity = _identity(os.fstat(output.fileno()))
+                if cancel():
+                    raise UpdateError("Update cancelled.")
+                with _open_request(self.transport, offer.url, cancel) as source:
+                    while True:
+                        if cancel():
+                            raise UpdateError("Update cancelled.")
+                        chunk = source.read(65536)
+                        if cancel():
+                            raise UpdateError("Update cancelled.")
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > offer.size:
+                            _fail()
+                        digest.update(chunk)
+                        output.write(chunk)
+            if size != offer.size or digest.hexdigest() != offer.sha256:
+                _fail()
+            _verify_file(Path(temporary), offer, cancel)
+            if cancel():
+                raise UpdateError("Update cancelled.")
+            _regular_path(output_directory)
+
+            def publish_file():
+                nonlocal published, temporary
+                if (_directory_identity(directory) != selected_identity
+                        or _directory_identity(output_directory) != output_identity
+                        or _identity(Path(temporary).lstat()) != temporary_identity):
+                    _unsafe_handoff()
+                if os.path.lexists(selected_destination):
+                    raise UpdateError("The destination already exists.")
+                if private is not None and os.name == "nt":
+                    os.rename(temporary, destination)  # Windows rename refuses an existing file.
+                    temporary = None
+                else:
+                    os.link(temporary, destination)  # Exclusive publication without overwriting.
+                published = True
+                self._private_directory = (private, output_identity) if private is not None else None
+                self._verified = Verified(offer, destination)
+                return self._verified
+            return _while_active(cancel, publish_file)
+        except UpdateError:
+            raise
+        except (OSError, ValueError, TypeError):
+            raise UpdateError("Download could not be verified.") from None
+        finally:
+            if temporary is not None:
+                try:
+                    if (_directory_identity(output_directory) == output_identity
+                            and _identity(Path(temporary).lstat()) == temporary_identity):
+                        os.unlink(temporary)
+                except (OSError, UpdateError):
+                    pass
+            if private is not None and not published:
+                try:
+                    if _directory_identity(private) == output_identity:
+                        private.rmdir()
+                except (OSError, UpdateError):
+                    pass
+
+    def install(self, verified, *, consent, cancel=lambda: False):
+        _consent(consent)
+        if type(verified) is not Verified or verified is not self._verified:
+            _fail()
+        self._validate_offer(verified.offer)
+        try:
+            if verified.path.name != verified.offer.name:
+                _fail()
+            def consume():
+                self._verified = None
+                self._private_directory = None
+
+            if self.launcher is launch_installer:
+                return _launch_verified_installer(
+                    verified.path, verified.offer, cancel, consume,
+                    private_directory=self._private_directory,
+                )
+            _verify_file(verified.path, verified.offer, cancel)
+            if cancel():
+                raise UpdateError("Update cancelled.")
+            def launch():
+                consume()
+                return self.launcher(verified.path, verified.offer)
+            return _while_active(cancel, launch)
+        except UpdateError:
+            raise
+        except (OSError, ValueError, KeyError):
+            raise UpdateError("Installer could not be started.") from None

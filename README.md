@@ -145,6 +145,19 @@ python -B -m unittest discover -s tests/python -t . -v
 ```
 
 <details>
+<summary>Unreleased desktop and update features</summary>
+
+The Windows and Linux development builds share six pages. Use **Home**, **Game Monitor**, **Teach**, **Imitate**, **AI assist** and **Learning data**. **Settings → Display language** offers English (US), English (UK), Hong Kong and Taiwan Traditional Chinese, and Simplified Chinese. Remembering your language requires preference storage and is separate from accepting the notice. The Quick start above applies to the published Windows x64 Snapshot v1.0.1.
+
+Use **Check for updates…** on Home to allow a GitHub release check. Automatic checks at startup are opt-in and can be turned off in Settings. Review the source, version, unsigned publisher, filename, size and SHA-256 before separately approving a download. The app verifies the size and SHA-256 and preserves existing files. It asks again before opening a supported installer. Windows Setup EXE can open after confirmation. Windows MSI requires manual installation. On Linux, opening a verified DEB requires a supported system handler, and a tar.gz archive must be extracted manually. A matching checksum verifies the file contents. The packages are unsigned.
+
+On Linux, if the XDG settings location is unsafe or unavailable, you must accept the notice for the current session. The app disables saving consent and preferences and skips automatic update checks. It uses no fallback settings directory.
+
+On X11, you can authorize a region on an eligible primary display. Wayland screen-region capture is out of scope. Only eligible XWayland windows can be selected with your approval. Native Wayland, external games and physical devices still require acceptance testing. Game compatibility varies.
+
+</details>
+
+<details>
 <summary>Architecture, commands and archived technical notes</summary>
 
 Start with the [architecture](docs/architecture.md) and [change log](Change%20Log.md). This [fixed copy of the former README](https://github.com/KingsleyHK0323/ShadowPlayer/blob/cd6fe341f887f6cf7b619308741b7d6b8d5e2f07/README.md) records the development state at that commit.

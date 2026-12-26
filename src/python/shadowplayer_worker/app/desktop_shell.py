@@ -1,0 +1,696 @@
+"""Adaptive, local desktop navigation for the ShadowPlayer application."""
+
+import json
+import math
+from pathlib import Path
+import re
+import tkinter as tk
+from tkinter import ttk
+import unicodedata
+
+from shadowplayer_worker.app import display_language as language
+from shadowplayer_worker.privacy import privacy_notice
+
+# Signature: OpenAI-Codex_SourceCode05
+
+
+def window_size(requested, screen):
+    """Fit the normal window to the available screen while keeping a usable minimum."""
+    width, height = requested
+    screen_width, screen_height = screen
+    available_width = max(1, screen_width - 32)
+    available_height = max(1, screen_height - 64)
+    return (
+        min(max(1, width), available_width),
+        min(max(1, height), available_height),
+    ), (min(720, available_width), min(480, available_height))
+
+
+def configure_window(root, geometry, *, preserve_geometry=False):
+    """Keep test placement intact and fit ordinary launches to the screen."""
+    match = re.fullmatch(r"(\d+)x(\d+)(.*)", geometry)
+    if match is None:
+        raise ValueError("Invalid window geometry")
+    size, minimum = window_size(
+        (int(match[1]), int(match[2])),
+        (root.winfo_screenwidth(), root.winfo_screenheight()),
+    )
+    root.minsize(*minimum)
+    root.geometry(geometry if preserve_geometry else f"{size[0]}x{size[1]}")
+
+
+def navigation_is_narrow(width, scale):
+    """Collapse navigation before it crowds the page at the current display scale."""
+    return width < round(900 * max(0.75, scale))
+
+
+def reveal_fraction(start, end, visible_start, visible_end, extent):
+    """Return a scroll fraction only when the focused item is outside the viewport."""
+    if extent <= 0 or visible_end <= visible_start:
+        return None
+    if start >= visible_start and end <= visible_end:
+        return None
+    span = visible_end - visible_start
+    target = start if start < visible_start or end - start > span else end - span
+    return max(0.0, min(1.0, target / extent))
+
+
+def wrap_display_text(source, width, measure):
+    """Wrap localized labels without changing their stored source or command values."""
+    if width <= 0:
+        return source
+    lines = []
+    for paragraph in source.split("\n"):
+        remaining = paragraph
+        while remaining and measure(remaining) > width:
+            end = 1
+            while end < len(remaining) and measure(remaining[:end + 1]) <= width:
+                end += 1
+            space = remaining.rfind(" ", 0, end + 1)
+            if space > 0:
+                lines.append(remaining[:space])
+                remaining = remaining[space + 1:].lstrip(" ")
+            else:
+                lines.append(remaining[:end])
+                remaining = remaining[end:]
+        lines.append(remaining)
+    return "\n".join(lines)
+
+
+def _descendant(widget, ancestor):
+    while widget is not None:
+        if widget is ancestor:
+            return True
+        widget = getattr(widget, "master", None)
+    return False
+
+
+def _reveal_on_canvas(canvas, widget):
+    try:
+        bounds = canvas.bbox("all")
+        if not bounds or not widget.winfo_ismapped():
+            return
+        x = widget.winfo_rootx() - canvas.winfo_rootx() + canvas.canvasx(0)
+        y = widget.winfo_rooty() - canvas.winfo_rooty() + canvas.canvasy(0)
+        left, top = canvas.canvasx(0), canvas.canvasy(0)
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        horizontal = reveal_fraction(x, x + widget.winfo_width(), left, left + width, bounds[2])
+        vertical = reveal_fraction(y, y + widget.winfo_height(), top, top + height, bounds[3])
+        if horizontal is not None:
+            canvas.xview_moveto(horizontal)
+        if vertical is not None:
+            canvas.yview_moveto(vertical)
+    except (AttributeError, tk.TclError):
+        pass
+
+
+class _ScrollPage:
+    """Reflow to the viewport, retaining horizontal access for fixed-size canvases."""
+
+    def __init__(self, parent, *, minimum_width=0):
+        self.minimum_width = minimum_width
+        self.frame = ttk.Frame(parent, style="App.TFrame")
+        self.frame.rowconfigure(0, weight=1)
+        self.frame.columnconfigure(0, weight=1)
+        self.canvas = tk.Canvas(self.frame, background="#101519", highlightthickness=0)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        vertical = ttk.Scrollbar(self.frame, orient="vertical", command=self.canvas.yview)
+        self.horizontal = ttk.Scrollbar(self.frame, orient="horizontal", command=self.canvas.xview)
+        vertical.grid(row=0, column=1, sticky="ns")
+        self.canvas.configure(yscrollcommand=vertical.set, xscrollcommand=self.horizontal.set)
+        self.content = ttk.Frame(self.canvas, style="App.TFrame")
+        self._item = self.canvas.create_window(0, 0, anchor="nw", window=self.content)
+        self._width = 0
+        self._pending = False
+        self.canvas.bind("<Configure>", self._schedule, add="+")
+        self.content.bind("<Configure>", self._schedule, add="+")
+
+    def _schedule(self, _event=None):
+        if not self._pending:
+            self._pending = True
+            self.frame.after_idle(self._sync)
+
+    def _sync(self):
+        self._pending = False
+        try:
+            viewport = max(1, self.canvas.winfo_width())
+            width = max(viewport, self.minimum_width)
+            if width != self._width:
+                self._width = width
+                self.canvas.itemconfigure(self._item, width=width)
+                if width > viewport:
+                    self.horizontal.grid(row=1, column=0, sticky="ew")
+                else:
+                    self.horizontal.grid_remove()
+                    self.canvas.xview_moveto(0)
+            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        except tk.TclError:
+            pass
+
+    def reveal(self, widget):
+        if _descendant(widget, self.content):
+            _reveal_on_canvas(self.canvas, widget)
+
+
+class DesktopShell:
+    """Host existing pages without changing their navigation or consent callbacks."""
+
+    def __init__(self, root, page_labels, *, on_page, on_settings, on_profile, icon=None):
+        self.root = root
+        self._active = None
+        self._narrow = None
+        self._nav_visible = True
+        self._language = language.current()
+        self._scroll_pages = {}
+        self._hosts = {}
+        self._localized = []
+        self._wrap_limits = {}
+        self.page_frames = {}
+        self.nav_buttons = {}
+        self.shell = ttk.Frame(root, style="App.TFrame")
+        self.shell.pack(fill="both", expand=True)
+        self.shell.columnconfigure(1, weight=1)
+        self.shell.rowconfigure(1, weight=1)
+        header = ttk.Frame(self.shell, style="Panel.TFrame", padding=(8, 4))
+        header.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self._nav_toggle = ttk.Button(
+            header, text=shell_text("Collapse navigation", self._language),
+            command=self._toggle_navigation,
+        )
+        self._nav_toggle.pack(side="left")
+        self.sidebar = ttk.Frame(self.shell, style="Panel.TFrame", padding=8)
+        self.sidebar.grid(row=1, column=0, sticky="nsew", padx=(8, 4), pady=8)
+        self.sidebar.columnconfigure(0, weight=1)
+        self.sidebar.rowconfigure(1, weight=1)
+        brand = ttk.Frame(self.sidebar, style="Panel.TFrame")
+        brand.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        if icon is not None:
+            ttk.Label(brand, image=icon).pack(side="left", padx=(0, 6))
+        ttk.Label(brand, text="SHADOWPLAYER", style="Section.TLabel").pack(side="left")
+        nav_area = ttk.Frame(self.sidebar, style="Panel.TFrame")
+        nav_area.grid(row=1, column=0, sticky="nsew")
+        nav_area.rowconfigure(0, weight=1)
+        nav_area.columnconfigure(0, weight=1)
+        self._nav_canvas = tk.Canvas(nav_area, background="#101519", highlightthickness=0, width=160)
+        self._nav_canvas.grid(row=0, column=0, sticky="nsew")
+        nav_bar = ttk.Scrollbar(nav_area, orient="vertical", command=self._nav_canvas.yview)
+        nav_bar.grid(row=0, column=1, sticky="ns")
+        self._nav_canvas.configure(yscrollcommand=nav_bar.set)
+        self._nav_content = ttk.Frame(self._nav_canvas, style="Panel.TFrame")
+        nav_item = self._nav_canvas.create_window(0, 0, anchor="nw", window=self._nav_content)
+        self._nav_content.bind(
+            "<Configure>", lambda _event: self._nav_canvas.configure(scrollregion=self._nav_canvas.bbox("all")),
+            add="+",
+        )
+        self._nav_canvas.bind(
+            "<Configure>", lambda event: self._nav_canvas.itemconfigure(nav_item, width=event.width), add="+",
+        )
+        for page, label in page_labels.items():
+            button = ttk.Button(self._nav_content, text=label, command=lambda key=page: on_page(key))
+            button.pack(fill="x", pady=2)
+            self.nav_buttons[page] = button
+            self.localize(button, label, self._language)
+        settings_button = ttk.Button(self._nav_content, text="Settings", command=on_settings)
+        settings_button.pack(fill="x", pady=(8, 2))
+        self.localize(settings_button, "Settings", self._language)
+        ttk.Button(self._nav_content, text="KingsleyHK0323  ↗", command=on_profile).pack(fill="x", pady=2)
+        self.host = ttk.Frame(self.shell, style="App.TFrame")
+        self.host.grid(row=1, column=1, sticky="nsew", padx=(0, 8), pady=8)
+        self.host.rowconfigure(0, weight=1)
+        self.host.columnconfigure(0, weight=1)
+        for page in page_labels:
+            if page == "monitor":
+                frame = ttk.Frame(self.host, style="App.TFrame")
+                self._hosts[page] = frame
+                self.page_frames[page] = frame
+            else:
+                viewport = _ScrollPage(self.host, minimum_width=510 if page in ("teach", "imitate") else 0)
+                self._scroll_pages[page] = viewport
+                self._hosts[page] = viewport.frame
+                self.page_frames[page] = viewport.content
+        root.bind("<FocusIn>", self._on_focus, add="+")
+        root.bind("<Configure>", self._on_configure, add="+")
+
+    def _scale(self):
+        return max(0.75, self.root.winfo_fpixels("1i") / 96.0)
+
+    def _toggle_navigation(self):
+        self._nav_visible = not self._nav_visible
+        self._layout_navigation()
+
+    def _layout_navigation(self):
+        self._nav_toggle.configure(text=shell_text(
+            "Collapse navigation" if self._nav_visible else "Expand navigation", self._language,
+        ))
+        if self._nav_visible:
+            self.sidebar.grid()
+            self.host.grid_configure(column=1, columnspan=1, padx=(0, 8))
+            self.shell.columnconfigure(0, minsize=round(180 * self._scale()))
+        else:
+            try:
+                focused = self.root.focus_get()
+                if focused is not None and _descendant(focused, self.sidebar):
+                    self._nav_toggle.focus_set()
+            except (KeyError, tk.TclError):
+                pass
+            self.sidebar.grid_remove()
+            self.host.grid_configure(column=0, columnspan=2, padx=8)
+            self.shell.columnconfigure(0, minsize=0)
+
+    def responsive_pair(self, parent, first, second, *, footer=None):
+        """Stack the Home section navigation above its content when space is limited."""
+        narrow = [None]
+
+        def resize(event):
+            if event.widget is not parent:
+                return
+            stacked = event.width < round(680 * self._scale())
+            if stacked == narrow[0]:
+                return
+            narrow[0] = stacked
+            parent.columnconfigure(0, weight=1 if stacked else 0, minsize=0 if stacked else 160)
+            parent.columnconfigure(1, weight=0 if stacked else 1, minsize=0)
+            parent.rowconfigure(1, weight=0 if stacked else 1)
+            parent.rowconfigure(2, weight=1 if stacked else 0)
+            if footer is not None:
+                footer.grid_configure(row=3 if stacked else 2)
+            if stacked:
+                first.grid_configure(row=1, column=0, sticky="ew", padx=0, pady=(0, 6))
+                second.grid_configure(row=2, column=0, sticky="nsew", padx=0)
+            else:
+                first.grid_configure(row=1, column=0, sticky="nsew", padx=(0, 8), pady=0)
+                second.grid_configure(row=1, column=1, sticky="nsew", padx=0)
+
+        parent.bind("<Configure>", resize, add="+")
+
+    def localize(self, widget, source, code):
+        self._localized.append((widget, source))
+        widget.configure(text=shell_text(source, code))
+        return widget
+
+    def refresh_text(self, code):
+        self._language = code
+        self._nav_toggle.configure(text=shell_text(
+            "Collapse navigation" if self._nav_visible else "Expand navigation", code,
+        ))
+        parents = set()
+        for widget, source in self._localized:
+            try:
+                widget.configure(text=shell_text(source, code))
+                parents.add(widget.master)
+            except tk.TclError:
+                pass
+        for parent in parents:
+            try:
+                self._reflow_children(parent, parent.winfo_width())
+            except tk.TclError:
+                pass
+
+    def raise_page(self, page):
+        host = self._hosts[page]
+        if page == self._active:
+            return
+        if self._active is not None:
+            self._hosts[self._active].grid_remove()
+        host.grid(row=0, column=0, sticky="nsew")
+        self._active = page
+        for key, button in self.nav_buttons.items():
+            button.configure(style="SelectedNav.TButton" if key == page else "TButton")
+        # Keep keyboard activation on navigation, including the initial page.
+        focus_target = self.nav_buttons[page] if self._nav_visible else self._nav_toggle
+        focus_target.focus_set()
+
+    def _on_focus(self, event):
+        widget = event.widget
+        if _descendant(widget, self._nav_content):
+            _reveal_on_canvas(self._nav_canvas, widget)
+        else:
+            viewport = self._scroll_pages.get(self._active)
+            if viewport is not None:
+                viewport.reveal(widget)
+
+    def _on_configure(self, event):
+        widget = event.widget
+        if widget is self.root:
+            narrow = navigation_is_narrow(event.width, self._scale())
+            if narrow != self._narrow:
+                self._narrow = narrow
+                self._nav_visible = not narrow
+                self._layout_navigation()
+            return
+        if _descendant(widget, self.shell):
+            self._reflow_children(widget, event.width)
+
+    def bind_responsive(self, window):
+        """Wrap existing labels within a separate settings dialog."""
+        window.bind("<Configure>", lambda event: self._reflow_children(event.widget, event.width), add="+")
+
+    def _reflow_children(self, widget, width):
+        if not isinstance(widget, (tk.Frame, ttk.Frame, tk.Toplevel)) or width <= 1:
+            return
+        try:
+            for child in widget.winfo_children():
+                source = next((text for item, text in self._localized if item is child), None)
+                if source is not None and isinstance(child, ttk.Button):
+                    font = ttk.Style(child).lookup(child.cget("style") or "TButton", "font") or "TkDefaultFont"
+                    available = max(40, width - round(32 * self._scale()))
+                    def measure(text):
+                        return int(child.tk.call("font", "measure", font, text))
+                    label = wrap_display_text(shell_text(source, self._language), available, measure)
+                    if child.cget("text") != label:
+                        child.configure(text=label)
+                    continue
+                if not isinstance(child, (tk.Label, ttk.Label)):
+                    continue
+                if child not in self._wrap_limits:
+                    limit = child.winfo_pixels(str(child.cget("wraplength")))
+                    if limit <= 0:
+                        continue
+                    self._wrap_limits[child] = limit
+                limit = self._wrap_limits[child]
+                label_width = min(limit, max(40, width - round(24 * self._scale())))
+                if child.winfo_pixels(str(child.cget("wraplength"))) != label_width:
+                    child.configure(wraplength=label_width)
+        except tk.TclError:
+            pass
+
+
+_SHELL_TEXT = {
+    "Collapse navigation": ("Collapse navigation", "收合導覽", "收合導覽", "收起导航"),
+    "Expand navigation": ("Expand navigation", "展開導覽", "展開導覽", "展开导航"),
+    "Home": ("Home", "首頁", "首頁", "首页"),
+    "Game Monitor": ("Game Monitor", "遊戲監察", "遊戲監控", "游戏监控"),
+    "Teach": ("Teach", "示範教學", "示範教學", "示范教学"),
+    "Imitate": ("Imitate", "模仿", "模仿", "模仿"),
+    "AI assist": ("AI assist", "AI 輔助", "AI 輔助", "AI 辅助"),
+    "Learning data": ("Learning data", "學習資料", "學習資料", "学习数据"),
+    "Settings": ("Settings", "設定", "設定", "设置"),
+    "Finish a Teach round, try the ready model in Imitate, then choose data to export in Learning data.": (
+        "Finish a Teach round, try the ready model in Imitate, then choose data to export in Learning data.",
+        "完成一輪示範教學，在模仿試玩已就緒的模型，再到學習資料選擇要匯出的資料。",
+        "完成一輪示範教學，在模仿試用已就緒的模型，再到學習資料選擇要匯出的資料。",
+        "完成一轮示范教学，在模仿中试用就绪的模型，再到学习数据选择要导出的数据。",
+    ),
+    "1. Teach": ("1. Teach", "1. 示範教學", "1. 示範教學", "1. 示范教学"),
+    "2. Imitate": ("2. Imitate", "2. 模仿", "2. 模仿", "2. 模仿"),
+    "3. Review & Export ZIP": ("3. Review & Export ZIP", "3. 審閱並匯出 ZIP", "3. 檢閱並匯出 ZIP", "3. 审阅并导出 ZIP"),
+    "Complete a Teach round first. Open Teach, select Start Teach, and finish the round.": (
+        "Complete a Teach round first. Open Teach, select Start Teach, and finish the round.",
+        "請先完成一輪示範教學。開啟示範教學，選擇開始教學並完成回合。",
+        "請先完成一輪示範教學。開啟示範教學，選擇開始教學並完成回合。",
+        "请先完成一轮示范教学。打开示范教学，选择开始教学并完成回合。",
+    ),
+    "A model is ready. Open Imitate to try it, then review and export in Learning data.": (
+        "A model is ready. Open Imitate to try it, then review and export in Learning data.",
+        "模型已就緒。開啟模仿試玩，再到學習資料審閱及匯出。",
+        "模型已就緒。開啟模仿試玩，再到學習資料檢閱及匯出。",
+        "模型已就绪。打开模仿试用，再到学习数据审阅和导出。",
+    ),
+}
+
+
+def shell_text(source, code):
+    values = _SHELL_TEXT.get(source)
+    index = {"en-GB": 0, "zh-HK": 1, "zh-TW": 2, "zh-CN": 3}.get(code)
+    return values[index] if values is not None and index is not None else update_text(source, code)
+
+
+def update_identity(label):
+    """Parse the displayed program identity. This does not verify a digital signature."""
+    if type(label) is not str or len(label) > 50:
+        return None
+    match = re.fullmatch(
+        r"ShadowPlayer (?:(Snapshot) v|v)?"
+        r"((?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]{0,3}))",
+        label,
+    )
+    if match is None:
+        return None
+    return match.group(2), "snapshot" if match.group(1) else "release"
+
+_UPDATE_TEXT = {
+    "Check for updates…": (
+        "Check for updates…", "檢查更新…", "檢查更新…", "检查更新…",
+    ),
+    "Check for updates and manage automatic checks…": (
+        "Check for updates and manage automatic checks…",
+        "檢查更新及管理自動檢查…", "檢查更新與管理自動檢查…", "检查更新和管理自动检查…",
+    ),
+    "Automatic checks have not been chosen.": (
+        "Automatic checks have not been chosen.", "尚未選擇自動檢查。", "尚未選擇自動檢查。", "尚未选择自动检查。",
+    ),
+    "Automatic checks are off.": (
+        "Automatic checks are off.", "自動檢查已關閉。", "自動檢查已關閉。", "自动检查已关闭。",
+    ),
+    "Automatic checks are enabled.": (
+        "Automatic checks are enabled.", "自動檢查已啟用。", "自動檢查已啟用。", "自动检查已启用。",
+    ),
+    "Automatic checks are enabled for the next launch.": (
+        "Automatic checks are enabled for the next launch.", "自動檢查將於下次啟動啟用。",
+        "自動檢查將於下次啟動啟用。", "自动检查将在下次启动时启用。",
+    ),
+    "Update preference was not saved": (
+        "Update preference was not saved", "未能儲存更新偏好設定", "無法儲存更新偏好設定", "未能保存更新偏好设置",
+    ),
+    "Remember automatic update checks": (
+        "Remember automatic update checks", "記住自動更新檢查", "記住自動更新檢查", "记住自动更新检查",
+    ),
+    "Allow and save automatic GitHub release checks for future launches on this device?": (
+        "Allow and save automatic GitHub release checks for future launches on this device?",
+        "允許並在此裝置儲存日後啟動時自動檢查 GitHub 發行版本的設定？",
+        "允許並在此裝置儲存日後啟動時自動檢查 GitHub 發行版本的設定？",
+        "允许并在此设备上保存以后启动时自动检查 GitHub 发布版本的设置？",
+    ),
+    "Turning off automatic checks stops them now. Turning them on takes effect on the next launch.": (
+        "Turning off automatic checks stops them now. Turning them on takes effect on the next launch.",
+        "關閉自動檢查會立即停止檢查。開啟後將於下次啟動生效。",
+        "關閉自動檢查會立即停止檢查。開啟後將於下次啟動生效。",
+        "关闭自动检查会立即停止检查。开启后将在下次启动时生效。",
+    ),
+    "Automatic update changes take effect on the next launch.": (
+        "Automatic update changes take effect on the next launch.",
+        "自動更新檢查的變更將於下次啟動生效。",
+        "自動更新檢查的變更將於下次啟動生效。",
+        "自动更新检查的更改将在下次启动时生效。",
+    ),
+    "Automatic checks are disabled for this session. The previous setting may still be used after restart. Open Settings, turn off automatic checks, and select Save again. Check local preference-folder permissions if saving still fails.": (
+        "Automatic checks are disabled for this session. The previous setting may still be used after restart. Open Settings, turn off automatic checks, and select Save again. Check local preference-folder permissions if saving still fails.",
+        "本次工作階段已停用自動檢查。重新啟動後可能仍會使用舊設定。請在設定關閉自動檢查並再次儲存。若仍失敗，請檢查本機偏好設定資料夾的權限。",
+        "本次工作階段已停用自動檢查。重新啟動後可能仍會使用舊設定。請在設定關閉自動檢查並再次儲存。若仍失敗，請檢查本機偏好設定資料夾的權限。",
+        "本次会话已停用自动检查。重启后可能仍会使用旧设置。请在设置中关闭自动检查并再次保存。若仍失败，请检查本地偏好设置文件夹权限。",
+    ),
+    "Automatic checks could not be saved and remain disabled for this session. Open Settings and select Save again after checking local preference-folder permissions.": (
+        "Automatic checks could not be saved and remain disabled for this session. Open Settings and select Save again after checking local preference-folder permissions.",
+        "無法儲存自動檢查設定，本次工作階段仍停用。請檢查本機偏好設定資料夾權限後，在設定再次儲存。",
+        "無法儲存自動檢查設定，本次工作階段仍停用。請檢查本機偏好設定資料夾權限後，在設定再次儲存。",
+        "无法保存自动检查设置，本次会话仍停用。请检查本地偏好设置文件夹权限后，在设置中再次保存。",
+    ),
+    "Allow automatic update checks": (
+        "Allow automatic update checks",
+        "允許自動檢查更新", "允許自動檢查更新", "允许自动检查更新",
+    ),
+    "Automatic checks are optional. Downloads and installation require separate confirmation.": (
+        "Automatic checks are optional. Downloads and installation require separate confirmation.",
+        "自動檢查屬自選功能。下載及安裝須分別確認。",
+        "自動檢查為選用功能。下載與安裝須分別確認。",
+        "自动检查为可选功能。下载和安装需要分别确认。",
+    ),
+}
+
+
+def update_text(source, code):
+    """Translate only the fixed labels owned by the update settings controls."""
+    index = {"en-GB": 0, "zh-HK": 1, "zh-TW": 2, "zh-CN": 3}.get(code)
+    values = _UPDATE_TEXT.get(source)
+    return values[index] if values is not None and index is not None else source
+
+
+def update_permission_status(permission, active, code):
+    if permission is True:
+        source = "Automatic checks are enabled." if active else "Automatic checks are enabled for the next launch."
+    elif permission is False:
+        source = "Automatic checks are off."
+    else:
+        source = "Automatic checks have not been chosen."
+    return update_text(source, code)
+
+
+def update_failure_text(permission, code):
+    if permission is False:
+        source = ("Automatic checks are disabled for this session. The previous setting may still be used after restart. "
+                  "Open Settings, turn off automatic checks, and select Save again. "
+                  "Check local preference-folder permissions if saving still fails.")
+    else:
+        source = ("Automatic checks could not be saved and remain disabled for this session. "
+                  "Open Settings and select Save again after checking local preference-folder permissions.")
+    return update_text(source, code)
+
+
+class UpdatePermissionState:
+    """Keep startup authorization revocable even when local persistence fails."""
+
+    def __init__(self, permission):
+        self.permission = permission if type(permission) is bool else None
+        self.active = True
+        self._cancel = None
+
+    def allowed(self):
+        return self.active and self.permission is True
+
+    def attach(self, cancel):
+        if not callable(cancel):
+            self.stop()
+            return
+        if not self.active:
+            try:
+                cancel()
+            except Exception:
+                pass
+            return
+        self._cancel = cancel
+
+    def stop(self):
+        self.active = False
+        cancel, self._cancel = self._cancel, None
+        if cancel is not None:
+            try:
+                cancel()
+            except Exception:
+                pass
+
+    def revoke(self):
+        self.permission = False
+        self.stop()
+
+    def saved(self, permission):
+        if permission is not None and type(permission) is not bool:
+            raise ValueError("Invalid update permission")
+        if permission is False:
+            self.revoke()
+        else:
+            self.permission = permission
+
+    def settings_saved(self, permission):
+        """Apply Settings changes without starting a new background check."""
+        if permission is True and self.permission is not True:
+            self.stop()
+        self.saved(permission)
+
+    def failed(self, permission):
+        self.permission = False if permission is False else None
+        self.stop()
+
+    def save(self, permission, persist):
+        if type(permission) is not bool:
+            return False
+        if permission is False:
+            self.revoke()
+        try:
+            succeeded = persist(permission) is True
+        except (OSError, ValueError, TypeError, RuntimeError):
+            succeeded = False
+        if succeeded:
+            self.saved(permission)
+        else:
+            self.failed(permission)
+        return succeeded
+
+
+def update_permission_from_document(document, schema):
+    """Accept only an explicit Boolean permission from the current preference schema."""
+    if type(document) is not dict or document.get("schema") != schema:
+        return None
+    value = document.get("update_check_permission")
+    return value if type(value) is bool else None
+
+
+def _unique_preference_keys(pairs):
+    document = {}
+    seen = set()
+    for key, value in pairs:
+        normalized = unicodedata.normalize("NFC", key)
+        if normalized in seen:
+            raise ValueError("Duplicate preference key.")
+        seen.add(normalized)
+        document[key] = value
+    return document
+
+
+def _reject_preference_constant(_value):
+    raise ValueError("Invalid JSON number in app preferences.")
+
+
+def _finite_preference_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON number in app preferences.")
+    return number
+
+
+def load_update_permission(path, schema):
+    """Read the bounded preference file after the startup notice has been accepted."""
+    if path is None:
+        return None
+    try:
+        with Path(path).open("rb") as stream:
+            payload = stream.read(16 * 1024 + 1)
+        if len(payload) > 16 * 1024:
+            return None
+        document = json.loads(
+            payload.decode("utf-8"),
+            object_pairs_hook=_unique_preference_keys,
+            parse_constant=_reject_preference_constant,
+            parse_float=_finite_preference_float,
+        )
+        return update_permission_from_document(document, schema)
+    except (OSError, UnicodeError, ValueError, TypeError, RecursionError):
+        return None
+
+
+def update_platform(platform):
+    """Map Python platform names to the update service contract."""
+    return {"win32": "windows", "linux": "linux"}.get(platform)
+
+
+def open_update_settings(parent, *, platform, language):
+    """Open the manual update dialog only in response to a user action."""
+    identity = update_identity(privacy_notice.PRODUCT_VERSION_LABEL)
+    if identity is None:
+        return None
+    from shadowplayer_worker.app.update_ui import open_update_dialog
+    platform = update_platform(platform)
+    if platform is None:
+        return None
+    return open_update_dialog(
+        parent, current_version=identity[0], platform=platform,
+        channel=identity[1], language=language,
+    )
+
+
+def start_update_check(
+    parent, *, platform, permission, on_permission, permission_current,
+    language, can_present=None,
+):
+    """Delegate the startup flow to the update UI; retain its cancellation callback."""
+    identity = update_identity(privacy_notice.PRODUCT_VERSION_LABEL)
+    if identity is None:
+        return lambda: None
+    from shadowplayer_worker.app.update_ui import check_on_startup
+    platform = update_platform(platform)
+    if platform is None:
+        return lambda: None
+    presentation = {} if can_present is None else {"can_present": can_present}
+    return check_on_startup(
+        parent, current_version=identity[0], platform=platform, channel=identity[1],
+        permission=permission, on_permission=on_permission, language=language,
+        permission_current=permission_current, **presentation,
+    )
+
+
+# Signature: OpenAI-Codex_SourceCode05
+# Signature: OpenAI-Codex_SC01
+# Signature: OpenAI-Codex_SC01b
+
+# Signature: OpenAI-Codex_SC01d
+
+# Signature: OpenAI-Codex_SC01f
