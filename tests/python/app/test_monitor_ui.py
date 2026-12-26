@@ -53,6 +53,18 @@ class MonitorPresentationTests(unittest.TestCase):
                     self.assertTrue(monitor_ui.text(key, code))
 
 
+    # OpenAI-Codex_SourceCode04
+    def test_no_scope_badge_says_capture_is_unauthorized_in_five_languages(self):
+        key = monitor_ui.badge_key(mode=None, running=False, retained=False)
+        self.assertEqual(key, "badge_stopped")
+        expected = (
+            "●  No capture authorized", "●  No capture authorised",
+            "●  未授權擷取", "●  未授權擷取", "●  未授权捕获",
+        )
+        for code, label in zip(monitor_ui._CODES, expected):
+            with self.subTest(code=code):
+                self.assertEqual(monitor_ui.text(key, code), label)
+
     def test_all_languages_have_copy_and_matching_prompt_fields(self):
         from string import Formatter
 
@@ -135,6 +147,7 @@ class MonitorPresentationTests(unittest.TestCase):
         for widget in guide.focus_widgets:
             widget.pack.assert_not_called()
             widget.pack_forget.assert_not_called()
+            widget.focus_set.assert_not_called()
         guide.review.configure.assert_called_with(text=monitor_ui.text("review", "zh-TW"))
         guide.update("zh-TW", mode="selected_window", running=True, retained=True,
                      has_windows=True, selected=True)
@@ -142,6 +155,115 @@ class MonitorPresentationTests(unittest.TestCase):
         guide.update("zh-TW", mode="selected_window", running=True, retained=True,
                      has_windows=True, selected=True)
         guide.review.pack_forget.assert_called_once()
+
+    # OpenAI-Codex_SourceCode04
+    def _focus_guide(self):
+        ttk = SimpleNamespace(**{
+            name: Mock(side_effect=lambda *a, **k: Mock())
+            for name in ("LabelFrame", "Label", "Button")
+        })
+        callbacks = {name: Mock() for name in ("choose_window", "refresh_windows", "review_window")}
+        guide = monitor_ui.MonitorGuide(ttk, object(), "en-US", **callbacks)
+        self.addCleanup(self._assert_no_guide_actions_invoked, guide, callbacks)
+        return guide
+
+    def _assert_no_guide_actions_invoked(self, guide, callbacks):
+        for callback in callbacks.values():
+            callback.assert_not_called()
+        for widget in guide.focus_widgets:
+            widget.invoke.assert_not_called()
+
+    def test_keyboard_focus_follows_refresh_choose_and_review(self):
+        guide = self._focus_guide()
+        guide.frame.grab_current.return_value = None
+        for previous, replacement, selected in (
+            (guide.refresh, guide.choose, False), (guide.choose, guide.review, True),
+        ):
+            with self.subTest(selected=selected):
+                previous.winfo_viewable.return_value = 1
+                guide.frame.focus_displayof.return_value = previous
+
+                def move_focus():
+                    # The replacement has been packed but the old button still owns focus.
+                    replacement.pack.assert_called_once()
+                    previous.pack_forget.assert_not_called()
+                    guide.frame.focus_displayof.return_value = replacement
+
+                replacement.focus_set.side_effect = move_focus
+                guide.update("en-US", mode=None, running=False, retained=False,
+                             has_windows=True, selected=selected)
+                replacement.focus_set.assert_called_once_with()
+                previous.pack_forget.assert_called_once_with()
+                self.assertIs(guide.frame.focus_displayof(), replacement)
+
+    def test_background_modal_and_changed_focus_do_not_handoff(self):
+        for condition in ("no_focus", "another_widget", "hidden_page", "modal_focus", "modal_grab",
+                          "focus_changes_during_copy", "focus_changes_during_pack", "page_changes_during_pack",
+                          "modal_opens_during_pack", "focus_gained_during_pack", "focus_query_unavailable"):
+            with self.subTest(condition=condition):
+                guide = self._focus_guide()
+                previous, replacement = guide.refresh, guide.choose
+                previous.winfo_viewable.return_value = 1
+                guide.frame.grab_current.return_value = None
+                guide.frame.focus_displayof.return_value = previous
+                other = object()
+
+                def move_away(*_args, **_kwargs):
+                    guide.frame.focus_displayof.return_value = other
+
+                def hide_page(*_args, **_kwargs):
+                    previous.winfo_viewable.return_value = 0
+
+                if condition == "no_focus":
+                    guide.frame.focus_displayof.return_value = None
+                elif condition in ("another_widget", "modal_focus"):
+                    guide.frame.focus_displayof.return_value = other
+                elif condition == "hidden_page":
+                    hide_page()
+                elif condition == "modal_grab":
+                    guide.frame.grab_current.return_value = other
+                elif condition == "focus_changes_during_copy":
+                    guide.status.configure.side_effect = move_away
+                elif condition == "focus_changes_during_pack":
+                    replacement.pack.side_effect = move_away
+                elif condition == "page_changes_during_pack":
+                    replacement.pack.side_effect = hide_page
+                elif condition == "modal_opens_during_pack":
+                    replacement.pack.side_effect = lambda **_kwargs: setattr(
+                        guide.frame.grab_current, "return_value", other,
+                    )
+                elif condition == "focus_gained_during_pack":
+                    guide.frame.focus_displayof.return_value = None
+                    replacement.pack.side_effect = lambda **_kwargs: setattr(
+                        guide.frame.focus_displayof, "return_value", previous,
+                    )
+                else:
+                    guide.frame.focus_displayof.side_effect = KeyError("stale Tk peer")
+
+                guide.update("en-US", mode=None, running=False, retained=False,
+                             has_windows=True, selected=False)
+                previous.pack_forget.assert_called_once_with()
+                replacement.pack.assert_called_once()
+                for widget in guide.focus_widgets:
+                    widget.focus_set.assert_not_called()
+
+    def test_empty_target_list_and_authorized_scope_do_not_handoff(self):
+        guide = self._focus_guide()
+        guide.frame.grab_current.return_value = None
+        guide.update("en-US", mode=None, running=False, retained=False, has_windows=True, selected=True)
+        guide.review.winfo_viewable.return_value = 1
+        guide.frame.focus_displayof.return_value = guide.review
+        guide.update("en-US", mode=None, running=False, retained=False, has_windows=False, selected=False)
+        guide.review.pack_forget.assert_called_once_with()
+        self.assertIs(guide._shown_widget, guide.refresh)
+
+        guide.refresh.winfo_viewable.return_value = 1
+        guide.frame.focus_displayof.return_value = guide.refresh
+        guide.update("en-US", mode="selected_window", running=True, retained=True,
+                     has_windows=True, selected=True)
+        self.assertIsNone(guide._shown_widget)
+        for widget in guide.focus_widgets:
+            widget.focus_set.assert_not_called()
 
     def test_advanced_section_only_expands_presentation(self):
         ttk = SimpleNamespace(**{

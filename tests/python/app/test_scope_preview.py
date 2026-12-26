@@ -6038,17 +6038,26 @@ class ScopeTests(unittest.TestCase):
             for index in range(1, 5)
         )
         marker = "synthetic_configured_key_91"
+        legacy_rows = (
+            replace(rows[0], action=-0.75, input_source="keyboard"),
+            replace(rows[1], action=-0.75, input_source="keyboard"),
+            *rows[2:],
+        )
         v6_plan = prepare_learning_bundle_preview(
             None, source_category="unknown", consent_scope="this_local_export_only",
-            sample_sources=(), visual_examples=rows,
+            sample_sources=(), visual_examples=legacy_rows,
         )
         self.assertIn(
             "Labels: Menu, Play",
             format_visual_bundle_preview(
-                v6_plan, rows, configured_secrets=(marker,),
+                v6_plan, legacy_rows, configured_secrets=(marker,),
             ),
         )
         v6_loaded = load_learning_project_bytes(v6_plan.data)
+        self.assertEqual(
+            tuple((row.action, row.input_source) for row in v6_loaded.visual_examples),
+            ((-0.75, "keyboard"), (-0.75, "keyboard"), (None, "no_action"), (None, "no_action")),
+        )
         self.assertIn(
             "Visual labels: Menu, Play",
             format_learning_candidate_preview(
@@ -7562,6 +7571,7 @@ class ScopeTests(unittest.TestCase):
         from shadowplayer_worker.perception.scope_reading import (
             ScopeMaskIntersectionError, verify_scope_reading, verify_signal_review_evidence,
         )
+        from shadowplayer_worker.providers.ai_assist import ReviewLedger
         from shadowplayer_worker.providers.ai_request_preview import ReviewEpoch
 
         path = Path(__file__).resolve().parents[3] / "src/python/shadowplayer_worker/app/scope_preview.py"
@@ -7606,7 +7616,13 @@ class ScopeTests(unittest.TestCase):
         epoch = ReviewEpoch()
         ticket = epoch.begin()
         prompt = Mock(return_value="Reviewed the visible markers")
-        candidate = Mock(return_value=SimpleNamespace(model_changed=False, ledger=object()))
+        # OpenAI-Codex_SourceCode03: exercise an acceptance whose append preflight refused the row.
+        original_model = PlayStyle()
+        original_model.record(0.0, 1.0, 2.0, -1)
+        original_rows = original_model.recorded_samples()
+        original_strategy = SimpleNamespace(get=lambda: "PlayStyle", set=Mock())
+        candidate = Mock(wraps=prepare_ai_review_candidate)
+        add_label = Mock()
         env = dict(vars(scope_module))
         env.update(
             ScopeMaskIntersectionError=ScopeMaskIntersectionError, verify_scope_reading=verify_scope_reading,
@@ -7625,16 +7641,16 @@ class ScopeTests(unittest.TestCase):
             ai_location_context=None, root=SimpleNamespace(after_cancel=Mock()),
             render_ai_result=Mock(), ai_location_fingerprint=Mock(return_value=()),
             refresh_ai_location_choices=Mock(), update_ai_buttons=Mock(), status=Mock(), ai_text=Mock(),
-            model=None, model_source=None, model_source_category="unknown", review_examples=(),
-            ai_reviews=SimpleNamespace(records=()), teach_round_revision=0, temporal_policy=None,
-            temporal_runtime_policy=None, imitation_strategy=SimpleNamespace(get=lambda: "PlayStyle"),
+            model=original_model, model_source="original", model_source_category="unknown", review_examples=(),
+            ai_reviews=ReviewLedger(), teach_round_revision=0, temporal_policy=None,
+            temporal_runtime_policy=None, imitation_strategy=original_strategy,
             teach_controller=None, imitate_controller=None, current_configured_secrets=lambda: (),
             simpledialog=SimpleNamespace(askstring=prompt), prepare_ai_review_candidate=candidate,
             authorized_source_is_current=lambda *_: True,
             _current_visual_source_is_current=lambda *_args: True,
             _request_visual_source_is_current=lambda *_args: True,
-            PlayStyle=object, ReviewLedger=object, add_accepted_action_label=object,
-            can_append_reviewed_ai_example=object, append_reviewed_ai_example=object,
+            PlayStyle=PlayStyle, ReviewLedger=ReviewLedger, add_accepted_action_label=add_label,
+            can_append_reviewed_ai_example=Mock(return_value=False), append_reviewed_ai_example=Mock(),
             append_log_event=Mock(), numeric_reading_ticket=[None],
             scene_history_ticket=[None], discard_scene_history_request=Mock(),
             discard_numeric_reading_request=Mock(),
@@ -7657,8 +7673,25 @@ class ScopeTests(unittest.TestCase):
             prompt.assert_called_once()
             candidate.assert_called_once()
             self.assertTrue(env["ai_reviewed"])
+            records = env["ai_reviews"].records
+            self.assertEqual(len(records), 1)
+            self.assertTrue(records[0].accepted)
+            self.assertFalse(records[0].training_label_added)
+            message = env["status"].set.call_args.args[0]
+            self.assertIn("cannot be used again", message)
+            self.assertIn("saves a copy", message)
+            self.assertNotIn("remove a row", message)
             env["review_ai"](True)
             candidate.assert_called_once()
+            prompt.assert_called_once()
+            add_label.assert_not_called()
+            env["append_reviewed_ai_example"].assert_not_called()
+            self.assertEqual(env["ai_reviews"].records, records)
+            self.assertIs(env["model"], original_model)
+            self.assertEqual(original_model.recorded_samples(), original_rows)
+            self.assertEqual(env["review_examples"], ())
+            self.assertEqual(env["model_source"], "original")
+            original_strategy.set.assert_not_called()
 
         # A visible scope read must be approved separately from sending its one AI request.
         # OpenAI-Codex_SourceCode05
@@ -10172,6 +10205,7 @@ class VisualTeachingAlignmentCallbackTests(unittest.TestCase):
                 _visual_enabled_sources=lambda: frozenset(("keyboard",)),
                 visual_controller_session=None, status=status, visual_region_status=Mock(),
                 visual_project_status=SimpleNamespace(set=Mock()),
+                _VISUAL_KEYBOARD_RECORDING_STATUS=scope_module._VISUAL_KEYBOARD_RECORDING_STATUS,
                 _visual_action_source_token=lambda: "keyboard", _visual_scope_is_current=lambda: True,
                 _visual_scope_or_clear=lambda **_: True, monotonic=lambda: clock[0] / 1000,
                 relative_capture_milliseconds=scope_module.relative_capture_milliseconds,
@@ -10931,6 +10965,47 @@ class VisualEvaluationCallbackTests(unittest.TestCase):
         callbacks["predict_visual_example"]()
         prediction_text.set.assert_called_with("Selection changed.")
 
+        from shadowplayer_worker.app import display_language
+        from shadowplayer_worker.teaching.visual_teaching_runtime import format_visual_prediction
+
+        state["format_visual_prediction"] = format_visual_prediction
+        project.predict.side_effect = None
+        for source, action, view_only in (
+            ("keyboard", -0.75, True), ("keyboard", 0.0, True),
+            ("keyboard", -1.0, False), ("keyboard", 1.0, False),
+            ("mouse", -0.75, False), ("controller", -0.75, False),
+        ):
+            with self.subTest(source=source, action=action):
+                chosen[0], enabled[0] = source, frozenset((source,))
+                prediction = VisualPrediction(
+                    "supported", 1, "Menu", action, 2, 0.1, 0.5,
+                    (0.1, 0.1, 0.8, 0.8), 2, source, "supported",
+                )
+                project.predict.return_value = prediction
+                callbacks["predict_visual_example"]()
+
+                shown = prediction_text.set.call_args.args[0]
+                self.assertEqual(shown.startswith("View-only keyboard prediction."), view_only)
+                if action == -0.75:
+                    self.assertIn("strength 0.750", shown)
+                self.assertEqual(prediction.action, action)
+                token = object()
+                direction = scope_module.keyboard_direction_suggestion_from_prediction(
+                    prediction, token, token, source,
+                )
+                if source == "keyboard" and action in (-1.0, 1.0):
+                    self.assertEqual(direction.action, int(action))
+                else:
+                    self.assertIsNone(direction)
+                if view_only:
+                    self.assertEqual(display_language.text(shown, "en-US"), shown)
+                    self.assertEqual(display_language.text(shown, "en-GB"), shown)
+                    for code, prefix in (("zh-HK", "此鍵盤預測"), ("zh-TW", "此鍵盤預測"),
+                                         ("zh-CN", "此键盘预测")):
+                        translated = display_language.text(shown, code)
+                        self.assertTrue(translated.startswith(prefix), code)
+                        self.assertIn(format_visual_prediction(prediction), translated)
+
     def test_review_jobs_do_not_publish_after_cancel_or_project_change(self):
         import textwrap
         from queue import Empty, Queue
@@ -11454,6 +11529,8 @@ class VisualKeyboardInputCallbackTests(unittest.TestCase):
             visual_mouse_click_button=None,
             cancel_visual_mouse_click=Mock(),
             visual_project_status=Mock(), visual_region_status=Mock(), status=Mock(),
+            _VISUAL_KEYBOARD_RECORDING_HINT=scope_module._VISUAL_KEYBOARD_RECORDING_HINT,
+            _VISUAL_KEYBOARD_RECORDING_STATUS=scope_module._VISUAL_KEYBOARD_RECORDING_STATUS,
             visual_controller_session=None,
             _visual_enabled_sources=lambda: frozenset(("keyboard",)),
             _visual_action_source_token=lambda: "keyboard",
@@ -11606,6 +11683,21 @@ class VisualKeyboardInputCallbackTests(unittest.TestCase):
             ("no_action", "no_action"),
         )
 
+    def test_record_shown_example_after_focus_loss_still_records_a_label(self):
+        # OpenAI-Codex_SourceCode03
+        fixture = self._fixture()
+        self.assertTrue(fixture.callbacks["focus_visual_keyboard_preview"]())
+        self.assertIn("Press Enter while holding the key", fixture.state["status"].set.call_args.args[0])
+        fixture.callbacks["visual_key_press"](self._key("Right"))
+        fixture.callbacks["visual_canvas_focus_out"]()
+        fixture.callbacks["capture_visual_example"]()
+
+        self.assertEqual(len(fixture.project.examples), 1)
+        row = fixture.project.examples[0]
+        self.assertEqual(row.confirmed_label, "keyboard target")
+        self.assertIsNone(row.action)
+        self.assertEqual(row.input_source, "no_action")
+
     def test_focus_button_requires_current_consent_and_focus_loss_clears_pending_input(self):
         valid = self._fixture(scope_mode="selected_window")
         valid.callbacks["update_mouse_record_controls"]()
@@ -11632,7 +11724,8 @@ class VisualKeyboardInputCallbackTests(unittest.TestCase):
         self.assertEqual(
             valid.state["visual_project_status"].set.call_args.args[0],
             "Keyboard recording active · 1 reviewed example(s) retained. "
-            "Choose Record shown example or press Enter in the focused preview.",
+            "Press Enter while holding the direction key in the focused preview. "
+            "After leaving the preview, Record shown example can still save the label without a direction.",
         )
         self.assertIsNone(valid.project.examples[0].action)
         self.assertEqual(valid.project.examples[0].input_source, "no_action")

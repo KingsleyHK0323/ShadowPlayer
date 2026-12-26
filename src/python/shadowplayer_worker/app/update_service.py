@@ -273,6 +273,7 @@ class UpdateCheckResult:
 class Verified:
     offer: Offer
     path: Path
+    manual_install_only: bool = False
 
 
 def _regular_path(path):
@@ -368,6 +369,34 @@ def _verify_open_installer(stream, path, offer, cancel, *, windows_views=False):
     return recheck
 
 
+def _trusted_linux_directory(info, uid):
+    return (stat.S_ISDIR(info.st_mode) and info.st_uid in (0, uid)
+            and not info.st_mode & 0o022)
+
+
+def _linux_download_identity(path):
+    """Classify a verified DEB for display and remember its identity without opening it."""
+    # OpenAI-Codex_SourceCode02
+    if (system_platform.system() != "Linux" or path.anchor != "/"
+            or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")):
+        return None
+    try:
+        uid = os.geteuid()
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o600):
+            return None
+        directories = tuple(parent.lstat() for parent in path.parents)
+        parent = directories[0]
+        if (parent.st_uid != uid or stat.S_IMODE(parent.st_mode) != 0o700
+                or not all(_trusted_linux_directory(directory, uid) for directory in directories)):
+            return None
+        return (_identity(info), info.st_size, info.st_mtime_ns,
+                tuple(_identity(directory) for directory in directories))
+    except (OSError, UpdateError):
+        return None
+
+
 @contextmanager
 def _private_linux_installer(path, offer, cancel):
     """Keep descriptor-backed identity for an owner-only package and output directory."""
@@ -385,7 +414,7 @@ def _private_linux_installer(path, offer, cancel):
             parent = os.open(name, directory_flags, dir_fd=parent)
             leases.callback(os.close, parent)
             info = os.fstat(parent)
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, uid) or info.st_mode & 0o022:
+            if not _trusted_linux_directory(info, uid):
                 _unsafe_handoff()
             directory_ids.append((current, _identity(info)))
         parent_info = os.fstat(parent)
@@ -401,8 +430,7 @@ def _private_linux_installer(path, offer, cancel):
             def recheck():
                 for directory, expected in directory_ids:
                     info = directory.lstat()
-                    if (not stat.S_ISDIR(info.st_mode) or _identity(info) != expected
-                            or info.st_uid not in (0, uid) or info.st_mode & 0o022):
+                    if not _trusted_linux_directory(info, uid) or _identity(info) != expected:
                         _unsafe_handoff()
                 info = path.parent.lstat()
                 if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
@@ -517,8 +545,7 @@ def _new_private_download_directory(directory, offer, native_launcher):
         return None
     for ancestor in (directory, *directory.parents):
         info = ancestor.lstat()
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, uid)
-                or info.st_mode & 0o022):
+        if not _trusted_linux_directory(info, uid):
             return None
     return Path(tempfile.mkdtemp(prefix=".shadowplayer-update-", dir=directory))
 
@@ -560,6 +587,7 @@ class UpdateService:
         self._offer = None
         self._verified = None
         self._private_directory = None
+        self._linux_download_identity = None
 
     def check(self, current_version, *, platform, channel, consent, kind=None,
               cancel=lambda: False):
@@ -575,6 +603,7 @@ class UpdateService:
             self._offer = None
             self._verified = None
             self._private_directory = None
+            self._linux_download_identity = None
         _while_active(cancel, clear_previous)
         current = _installed_version(current_version, channel)
         if kind is None:
@@ -718,6 +747,9 @@ class UpdateService:
             if cancel():
                 raise UpdateError("Update cancelled.")
             _regular_path(output_directory)
+            native_deb = (self.launcher is launch_installer
+                          and (offer.platform, offer.kind) == ("linux", "deb"))
+            linux_identity = _linux_download_identity(Path(temporary)) if native_deb else None
 
             def publish_file():
                 nonlocal published, temporary
@@ -734,7 +766,10 @@ class UpdateService:
                     os.link(temporary, destination)  # Exclusive publication without overwriting.
                 published = True
                 self._private_directory = (private, output_identity) if private is not None else None
-                self._verified = Verified(offer, destination)
+                self._linux_download_identity = linux_identity
+                self._verified = Verified(
+                    offer, destination, manual_install_only=native_deb and linux_identity is None,
+                )
                 return self._verified
             return _while_active(cancel, publish_file)
         except UpdateError:
@@ -764,9 +799,16 @@ class UpdateService:
         try:
             if verified.path.name != verified.offer.name:
                 _fail()
+            if verified.manual_install_only:
+                _unsafe_handoff()
+
             def consume():
+                if (self._linux_download_identity is not None
+                        and _linux_download_identity(verified.path) != self._linux_download_identity):
+                    _unsafe_handoff()
                 self._verified = None
                 self._private_directory = None
+                self._linux_download_identity = None
 
             if self.launcher is launch_installer:
                 return _launch_verified_installer(

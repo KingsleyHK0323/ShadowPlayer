@@ -86,6 +86,15 @@ AGREEMENT_LABELS = {
     "zh-TW": "我已閱讀並同意連結中的條款及隱私告知",
     "zh-CN": "我已阅读并同意链接中的条款和隐私告知",
 }
+NOTICE_OVERVIEW = {
+    "en-GB": ("Key points", "Local capture requires your authorisation.",
+              "Show full notice", "Hide full notice"),
+    "en-US": ("Key points", "Local capture requires your authorization.",
+              "Show full notice", "Hide full notice"),
+    "zh-HK": ("重點摘要", "本機擷取須由你授權。", "顯示完整告知", "收起完整告知"),
+    "zh-TW": ("重點摘要", "本機擷取須經你授權。", "顯示完整告知", "收合完整告知"),
+    "zh-CN": ("重点摘要", "本机捕获需要你授权。", "显示完整告知", "收起完整告知"),
+}
 DISPLAY_LANGUAGE_LABELS = {
     "en-GB": "Display language",
     "en-US": "Display language",
@@ -609,7 +618,55 @@ def _notice_text_signature(root):
     return tuple(signature)
 
 
-def _check_notice_controls(root, code: str) -> None:
+def _notice_widget_visible(widget) -> bool:
+    """Require positive area within the notice's mapped viewport and ancestors."""
+    left, top = widget.winfo_rootx(), widget.winfo_rooty()
+    right = left + widget.winfo_width()
+    bottom = top + widget.winfo_height()
+    ancestor = widget
+    while ancestor is not None:
+        if not ancestor.winfo_viewable():
+            return False
+        x, y = ancestor.winfo_rootx(), ancestor.winfo_rooty()
+        left, top = max(left, x), max(top, y)
+        right = min(right, x + ancestor.winfo_width())
+        bottom = min(bottom, y + ancestor.winfo_height())
+        ancestor = ancestor.master
+    return left < right and top < bottom
+
+
+def _check_notice_overview(root, code: str) -> None:
+    heading, summary_start, show_details, hide_details = NOTICE_OVERVIEW[code]
+    labels = [widget for widget in _widgets(root)
+              if widget.winfo_class() == "TLabel" and _notice_widget_visible(widget)]
+    _check(any(str(widget.cget("text")) == heading for widget in labels),
+           "NOTICE", "NOTICE_SUMMARY_HEADING_NOT_VISIBLE")
+    _check(any(str(widget.cget("text")).startswith(summary_start) for widget in labels),
+           "NOTICE", "NOTICE_SUMMARY_BODY_NOT_VISIBLE")
+    readers = [widget for widget in _widgets(root) if widget.winfo_class() == "Text"]
+    _check(len(readers) == 1, "NOTICE", "NOTICE_FULL_TEXT_NOT_UNIQUE")
+    reader = readers[0]
+    _check(not reader.winfo_viewable(), "NOTICE", "NOTICE_FULL_TEXT_NOT_FOLDED")
+    toggle = _one_button(root, show_details, "NOTICE", "NOTICE_EXPAND_BUTTON_NOT_UNIQUE")
+    _check(_notice_widget_visible(toggle), "NOTICE", "NOTICE_EXPAND_BUTTON_NOT_VISIBLE")
+
+    toggle.invoke()
+    root.update()
+    _check(_notice_widget_visible(reader), "NOTICE", "NOTICE_FULL_TEXT_NOT_VISIBLE")
+    _check(str(reader.cget("state")) == "disabled" and bool(reader.get("1.0", "end-1c").strip()),
+           "NOTICE", "NOTICE_FULL_TEXT_EMPTY_OR_EDITABLE")
+    _check(str(toggle.cget("text")) == hide_details, "NOTICE", "NOTICE_COLLAPSE_LABEL_MISMATCH")
+
+    toggle.invoke()
+    root.update()
+    _check(not reader.winfo_viewable(), "NOTICE", "NOTICE_FULL_TEXT_NOT_REFOLDED")
+    _check(str(toggle.cget("text")) == show_details, "NOTICE", "NOTICE_EXPAND_LABEL_NOT_RESTORED")
+    _check(any(str(widget.cget("text")) == heading and _notice_widget_visible(widget)
+               for widget in labels),
+           "NOTICE", "NOTICE_SUMMARY_HIDDEN_AFTER_COLLAPSE")
+
+
+def _check_notice_controls(root, code: str):
     continue_button = _one_button(
         root, CONTINUE_LABELS[code], "NOTICE", "CONTINUE_BUTTON_NOT_UNIQUE",
     )
@@ -626,6 +683,24 @@ def _check_notice_controls(root, code: str) -> None:
            "NOTICE", "NOTICE_CONSENT_TEXT_MISMATCH")
     for widget in consent_choices:
         _variable_is_false(root, widget, "NOTICE", "CONSENT_SELECTED")
+    choices_by_text = dict(zip(choice_texts, consent_choices, strict=True))
+    return continue_button, choices_by_text[REMEMBER_LABELS[code]], choices_by_text[AGREEMENT_LABELS[code]]
+
+
+def _check_notice_remember_only(root, continue_button, remember, agreement, *, reset: bool) -> None:
+    _check(remember.instate(("!disabled",)), "NOTICE", "NOTICE_REMEMBER_DISABLED")
+    remember.invoke()
+    root.update()
+    _check(remember.instate(("selected",)), "NOTICE", "NOTICE_REMEMBER_NOT_SELECTED")
+    _variable_is_false(root, agreement, "NOTICE", "NOTICE_REMEMBER_GRANTS_AGREEMENT")
+    _check(continue_button.instate(("disabled",)), "NOTICE", "NOTICE_REMEMBER_ENABLES_CONTINUE")
+    continue_button.invoke()
+    root.update()
+    _check(bool(root.winfo_exists()), "NOTICE", "NOTICE_REMEMBER_ALONE_CLOSED_NOTICE")
+    if reset:
+        remember.invoke()
+        root.update()
+        _variable_is_false(root, remember, "NOTICE", "NOTICE_REMEMBER_NOT_RESET")
 
 
 def _close_settings(dialog, root, code: str) -> None:
@@ -925,9 +1000,13 @@ def _drive_notice(root, language, state) -> None:
     for code, _native_name in EXPECTED_LANGUAGES:
         _set_language_combo(root, combo, language, code, "NOTICE")
         _check(language.current() == code, "NOTICE", "STARTUP_LANGUAGE_NOT_APPLIED")
-        _check_notice_controls(root, code)
+        continue_button, remember, agreement = _check_notice_controls(root, code)
         signatures[code] = _notice_text_signature(root)
         _check(bool(signatures[code]), "NOTICE", "NOTICE_TEXT_NOT_VISIBLE")
+        _check_notice_overview(root, code)
+        _check_notice_remember_only(
+            root, continue_button, remember, agreement, reset=code != EXPECTED_LANGUAGES[-1][0],
+        )
 
     for code in ("zh-HK", "zh-TW", "zh-CN"):
         _check(signatures[code] != signatures["en-US"],
@@ -1429,6 +1508,8 @@ def _run() -> int:
                    "NOTICE", "PREFERENCES_TOUCHED_BEFORE_NOTICE_DECISION")
             _check(preferences_path.read_bytes() == synthetic_preferences_bytes,
                    "NOTICE", "PREFERENCES_CHANGED_DURING_NOTICE")
+            _check(_profile_files(profile) == (preferences_path,),
+                   "NOTICE", "PROFILE_FILES_CREATED_DURING_NOTICE")
 
             state["phase"] = "main"
             state["notice_current"] = True
@@ -1469,3 +1550,4 @@ def _run() -> int:
 if __name__ == "__main__":
     raise SystemExit(_run())
 # OpenAI-Codex_SourceCode04
+# OpenAI-Codex_SourceCode05

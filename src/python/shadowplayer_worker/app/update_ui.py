@@ -105,6 +105,12 @@ MESSAGES = {
     "Debian package (DEB)": ("Debian package (DEB)", "Debian package (DEB)", "Debian 套件 (DEB)", "Debian 套件 (DEB)", "Debian 软件包 (DEB)"),
     "Linux archive (tar.gz)": ("Linux archive (tar.gz)", "Linux archive (tar.gz)", "Linux 封存檔 (tar.gz)", "Linux 壓縮檔 (tar.gz)", "Linux 压缩包 (tar.gz)"),
     "Check selected package": ("Check selected package", "Check selected package", "檢查所選套件", "檢查所選套件", "检查所选软件包"),
+    "DEB verified. Install it manually from the location shown.": (
+        "DEB verified. Install it manually from the location shown.",
+        "DEB verified. Install it manually from the location shown.",
+        "DEB 已核實。請從顯示的位置手動安裝。",
+        "DEB 已驗證。請從顯示的位置手動安裝。",
+        "DEB 已验证。请从显示的位置手动安装。"),
     "Open the verified file manually from the location shown.": (
         "Open the verified file manually from the location shown.",
         "Open the verified file manually from the location shown.",
@@ -385,13 +391,10 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
     def unavailable():
         return state["busy"] or state["confirming"] or state["closed"]
 
-    def can_open_package(kind):
-        return (platform, kind) in (("windows", "setup"), ("linux", "deb"))
-
-    def can_open_verified():
-        verified = state["verified"]
+    def can_open_verified(verified):
         return (verified is not None and verified.offer.kind == state["selection"]
-                and can_open_package(verified.offer.kind))
+                and (platform, verified.offer.kind) in (("windows", "setup"), ("linux", "deb"))
+                and getattr(verified, "manual_install_only", False) is False)
 
     def msi_source_guidance():
         setup = _MSI_SELECT_SETUP if choose and "setup" in kinds else _MSI_REOPEN_FOR_SETUP
@@ -408,7 +411,9 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
         blocked = unavailable()
         download_button.configure(state="normal" if state["offer"] and not blocked
                                   and not state["verified"] else "disabled")
-        install_button.configure(state="normal" if can_open_verified() and not blocked else "disabled")
+        install_button.configure(
+            state="normal" if can_open_verified(state["verified"]) and not blocked else "disabled",
+        )
         if check_button is not None:
             ready = state["selection"] in kinds and not state["checked"] and not blocked
             check_button.configure(state="normal" if ready else "disabled")
@@ -475,7 +480,7 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
     def install():
         generation = state["generation"]
         verified = state["verified"]
-        if not current(generation) or unavailable() or not can_open_verified():
+        if not current(generation) or unavailable() or not can_open_verified(verified):
             return
         if not confirm(tr("Open the verified installer now?")) or not current(generation):
             return
@@ -570,7 +575,7 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
                 else:
                     set_details(literal=str(path))
                     downloaded_kind = offer.kind
-                    if can_open_package(downloaded_kind):
+                    if can_open_verified(value):
                         state["verified"] = value
                         set_status("File verified. Confirm before opening the installer.")
                     else:
@@ -580,6 +585,9 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
                                 "MSI verified. Open the file shown in Windows File Explorer to install it.",
                                 *msi_source_guidance(),
                             )
+                        elif downloaded_kind == "deb":
+                            # Report manual handoff before asking to open anything. OpenAI-Codex_SourceCode02
+                            set_status("DEB verified. Install it manually from the location shown.")
                         elif downloaded_kind == "tar":
                             set_status("Archive verified. Extract to a new folder and replace the installation manually after closing ShadowPlayer.")
             elif operation == "install":

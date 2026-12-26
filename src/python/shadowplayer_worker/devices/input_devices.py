@@ -17,8 +17,8 @@ SOURCE_TOUCHSCREEN = "Touchscreen"
 SOURCE_STYLUS = "Stylus / pen"
 
 # OpenAI-Codex_SourceCode04: these status keys are shared with the Teach renderer.
-TOUCHSCREEN_RECONNECT_STATUS = "Touchscreen disconnected. Waiting for a new touch on the focused canvas."
-PEN_RECONNECT_STATUS = "Pen disconnected. Waiting for a new pen contact on the focused canvas."
+TOUCHSCREEN_RECONNECT_STATUS = "Touchscreen disconnected. Reconnect it, then start a new Teach round."
+PEN_RECONNECT_STATUS = "Pen disconnected. Reconnect it, then start a new Teach round."
 
 JOYSTICK_SOURCES = (
     "Game controller",
@@ -1398,10 +1398,12 @@ class InputDeviceSession:
                     if not mapped:
                         reason = f"no controls mapped; {detail}" if detail else "no controls mapped"
                         slot_state = f"unavailable ({reason})"
-                    elif (detail and binding.axis is not None
-                          and reading.axis_available is not None
+                    elif (binding.axis is not None and reading.axis_available is not None
                           and not reading.axis_available[JOYSTICK_AXES.index(binding.axis)]):
-                        slot_state = f"connected (selected axis unavailable; {detail})"
+                        reason = "selected axis unavailable"
+                        if detail:
+                            reason += f"; {detail}"
+                        slot_state = f"connected ({reason})"
                 self.status[source] = f"{slot_state} · {slot_label} {binding.slot}"
             self.unavailable_sources = self.unavailable_sources.union(unavailable_sources)
         self.last_joystick_conflict = _has_opposing_components(joystick_components)

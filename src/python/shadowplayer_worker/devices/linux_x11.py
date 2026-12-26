@@ -878,27 +878,59 @@ class LinuxX11Client:
         except Exception:
             return False
 
+    # OpenAI-Codex_SourceCode01
     def _name_window_pixmap(self, window, expected_size):
         if not self._display.has_extension("Composite"):
             return None
-        pixmap = None
+        window_id = self._resource_id(window)
+        owner = window.display
+        if window_id is None or owner is not self._display.display:
+            raise OSError("The selected X11 window is not on this connection")
+        opcode = owner.get_extension_major(self._composite.extname)
+        naming_error = None
+        expected_error = False
+
+        def on_error(failure, request):
+            nonlocal naming_error, expected_error
+            naming_error = failure
+            expected_error = (
+                type(request) is self._composite.NameWindowPixmap
+                and failure.sequence_number == request._serial
+                and failure.major_opcode == opcode and failure.minor_opcode == 6  # NameWindowPixmap
+                and (failure.code == self._X.BadMatch
+                     or (failure.code == self._X.BadWindow
+                         and self._resource_id(failure.resource_id) == window_id))
+            )
+            # A false return leaves the usual Xlib handler responsible for the error.
+            return expected_error
+
+        name_pixmap = getattr(window, "composite_name_window_pixmap", None)
+        if callable(name_pixmap):
+            pixmap = name_pixmap(onerror=on_error)
+        else:
+            name_pixmap = getattr(self._composite, "name_window_pixmap", None)
+            if not callable(name_pixmap):
+                return None
+            pixmap = name_pixmap(window, onerror=on_error)
+        identifier = self._resource_id(pixmap)
+        if (identifier is None or pixmap.display is not owner or pixmap.owner != 1):
+            raise OSError("The X11 Pixmap ownership could not be verified")
+        # NameWindowPixmap has no reply. Wait for errors before querying or freeing the Pixmap.
+        try:
+            self._display.sync()
+        except Exception:
+            raise OSError("The X11 Pixmap naming result could not be verified") from None
+        if naming_error is not None:
+            if not expected_error:
+                raise OSError("The X11 Pixmap could not be named safely")
+            # The server did not create this Pixmap. Return only its client-side reservation.
+            owner.free_resource_id(identifier)
+            if naming_error.code == self._X.BadMatch:
+                return None
+            raise OSError("The selected X11 window changed during Pixmap naming")
+
         accepted = False
         try:
-            function = getattr(window, "composite_name_window_pixmap", None)
-            if callable(function):
-                result = function()
-            else:
-                function = getattr(self._composite, "name_window_pixmap", None)
-                if not callable(function):
-                    return None
-                result = function(self._display, window)
-            identifier = self._resource_id(result)
-            if identifier is not None:
-                pixmap = self._display.create_resource_object("pixmap", identifier)
-            elif callable(getattr(result, "get_image", None)):
-                pixmap = result
-            if pixmap is None or not callable(getattr(pixmap, "get_geometry", None)):
-                return None
             geometry = pixmap.get_geometry()
             if (int(geometry.width), int(geometry.height)) != expected_size:
                 return None
@@ -907,12 +939,11 @@ class LinuxX11Client:
         except Exception:
             return None
         finally:
-            if pixmap is not None and not accepted:
+            if not accepted:
                 try:
                     pixmap.free()
                 except Exception:
                     pass
-
     def _decode_image(self, data: bytes, size, depth: int, visual_id: int):
         from PIL import Image
 

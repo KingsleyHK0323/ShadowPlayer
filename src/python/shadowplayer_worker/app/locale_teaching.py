@@ -255,8 +255,33 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
     "Fixed rule timing": ("Fixed rule timing", "固定規則時機", "固定規則時機", "固定规则时机"),
     "Focus preview": ("Focus preview", "將焦點移至預覽", "將焦點移至預覽", "将焦点移至预览"),
     "Hold Left or A for left, Right or D for right, or Space or Down for neutral. Press Enter once per example.": ("Hold Left or A for left, Right or D for right, or Space or Down for neutral. Press Enter once per example.", "按住 Left 或 A 表示向左，Right 或 D 表示向右，Space 或 Down 表示中立。每個示例按一次 Enter。", "按住 Left 或 A 表示向左，Right 或 D 表示向右，Space 或 Down 表示中立。每個示例按一次 Enter。", "按住 Left 或 A 表示向左，Right 或 D 表示向右，Space 或 Down 表示中立。每个示例按一次 Enter。"),
+    # OpenAI-Codex_SourceCode03
+    "Keep focus on the preview. Hold Left or A for left, Right or D for right, or Space or Down for neutral. Press Enter while holding the key to record its direction.": (
+        "Keep focus on the preview. Hold Left or A for left, Right or D for right, or Space or Down for neutral. Press Enter while holding the key to record its direction.",
+        "請讓鍵盤焦點留在預覽。按住 Left 或 A 表示向左，Right 或 D 表示向右，Space 或 Down 表示中立。按住按鍵時按 Enter，以記錄該方向。",
+        "請讓鍵盤焦點留在預覽。按住 Left 或 A 表示向左，Right 或 D 表示向右，Space 或 Down 表示中立。按住按鍵時按 Enter，以紀錄該方向。",
+        "请让键盘焦点留在预览。按住 Left 或 A 表示向左，Right 或 D 表示向右，Space 或 Down 表示中立。按住按键时按 Enter，以记录该方向。",
+    ),
     "Keyboard recording needs a current frame, consent and an active teaching region.": ("Keyboard recording needs a current frame, consent and an active teaching region.", "鍵盤記錄需要目前影格、有效同意及已啟用的教學範圍。", "鍵盤紀錄需要目前影格、有效同意及已啟用的教學範圍。", "键盘记录需要当前帧、有效同意及已启用的教学区域。"),
     "Keyboard recording active · {0} reviewed example(s) retained. Choose Record shown example or press Enter in the focused preview.": ("Keyboard recording active · {0} reviewed example(s) retained. Choose Record shown example or press Enter in the focused preview.", "鍵盤記錄進行中 · 已保留 {0} 個已覆核示例。請選擇「記錄目前畫面示範」，或在已聚焦的預覽中按 Enter。", "鍵盤紀錄進行中 · 已保留 {0} 個已覆核範例。請選擇「紀錄目前畫面示範」，或在已聚焦的預覽中按 Enter。", "键盘记录进行中 · 已保留 {0} 个已复核示例。请选择“记录当前画面示范”，或在已聚焦的预览中按 Enter。"),
+    "Keyboard recording active · {0} reviewed example(s) retained. Press Enter while holding the direction key in the focused preview. After leaving the preview, Record shown example can still save the label without a direction.": (
+        "Keyboard recording active · {0} reviewed example(s) retained. Press Enter while holding the direction key in the focused preview. After leaving the preview, Record shown example can still save the label without a direction.",
+        "鍵盤記錄進行中 · 已保留 {0} 個已覆核示例。焦點留在預覽時，按住方向鍵並按 Enter。移開焦點後，仍可用「記錄目前畫面示範」只儲存標籤。",
+        "鍵盤紀錄進行中 · 已保留 {0} 個已覆核範例。焦點留在預覽時，按住方向鍵並按 Enter。移開焦點後，仍可用「紀錄目前畫面示範」只儲存標籤。",
+        "键盘记录进行中 · 已保留 {0} 个已复核示例。焦点留在预览时，按住方向键并按 Enter。移开焦点后，仍可用“记录当前画面示范”只保存标签。",
+    ),
+    "The preview lost keyboard focus and cleared the pending direction.": (
+        "The preview lost keyboard focus and cleared the pending direction.",
+        "預覽已失去鍵盤焦點，待記錄的方向已清除。",
+        "預覽已失去鍵盤焦點，待紀錄的方向已清除。",
+        "预览已失去键盘焦点，待记录的方向已清除。",
+    ),
+    "View-only keyboard prediction. Sending one direction requires exactly -1 or +1 and separate confirmation. {0}": (
+        "View-only keyboard prediction. Sending one direction requires exactly -1 or +1 and separate confirmation. {0}",
+        "此鍵盤預測只供查看。只有值恰為 -1 或 +1 並經另行確認，才可送出一次方向輸入。{0}",
+        "此鍵盤預測僅供檢視。只有值恰為 -1 或 +1 並經另行確認，才可送出一次方向輸入。{0}",
+        "此键盘预测仅供查看。只有值恰为 -1 或 +1 并经另行确认，才可发送一次方向输入。{0}",
+    ),
     "Record next preview click": ("Record next preview click", "記錄下次預覽點擊", "紀錄下次預覽點擊", "记录下次预览点击"),
     "Cancel preview click": ("Cancel preview click", "取消預覽點擊", "取消預覽點擊", "取消预览点击"),
     "Click once inside the teaching box. Left −100%, center 0%, right +100%. Only strength is saved.": ("Click once inside the teaching box. Left −100%, center 0%, right +100%. Only strength is saved.", "請在教學方框內點擊一次。左側 −100%、中央 0%、右側 +100%。只會儲存力度。", "請在教學方框內點擊一次。左側 −100%、中央 0%、右側 +100%。只會儲存力度。", "请在教学框内点击一次。左侧 −100%、中央 0%、右侧 +100%。只保存力度。"),

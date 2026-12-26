@@ -692,11 +692,12 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "已接受一個標籤（目前收集 {0} 個）；訓練仍需要更多不同標籤。",
         "已接受一个标签（目前收集 {0} 个）；训练仍需要更多不同标签。",
     ),
-    "Suggestion review was recorded, but the training label was not added. The row limit, sample mapping, or frozen model prevented a safe update; export or remove a row first.": (
-        "Suggestion review was recorded, but the training label was not added. The row limit, sample mapping, or frozen model prevented a safe update; export or remove a row first.",
-        "建議檢視已記錄，但沒有加入訓練標籤。列數上限、樣本對應或凍結模型阻止了安全更新；請先匯出或移除一列。",
-        "建議檢視已記錄，但沒有加入訓練標籤。列數上限、樣本對應或凍結模型阻止了安全更新；請先匯出或移除一列。",
-        "建议检查已记录，但没有加入训练标签。行数上限、样本映射或冻结模型阻止了安全更新；请先导出或移除一行。",
+    # OpenAI-Codex_SourceCode03
+    "Acceptance was recorded without adding a training label. This suggestion is already reviewed and cannot be used again. Exporting only saves a copy of the current data.": (
+        "Acceptance was recorded without adding a training label. This suggestion is already reviewed and cannot be used again. Exporting only saves a copy of the current data.",
+        "已記錄接受決定，沒有加入訓練標籤。此建議已完成檢視，不能再次使用。匯出只會儲存目前資料的副本。",
+        "已記錄接受決定，未加入訓練標籤。此建議已完成檢視，無法再次使用。匯出只會儲存目前資料的副本。",
+        "已记录接受决定，未添加训练标签。此建议已完成审核，不能再次使用。导出只会保存当前数据的副本。",
     ),
     "Suggestion rejected. The model and training samples were not changed.": (
         "Suggestion rejected. The model and training samples were not changed.",

@@ -540,6 +540,13 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "仅使用键盘。其他设备输入已关闭。",
     ),
     "Input status · {0}": ("Input status · {0}", "輸入狀態 · {0}", "輸入狀態 · {0}", "输入状态 · {0}"),
+    # OpenAI-Codex_SourceCode04
+    "connected (selected axis unavailable)": (
+        "connected (selected axis unavailable)",
+        "已連線（所選軸不可用）",
+        "已連線（所選軸不可用）",
+        "已连接（所选轴不可用）",
+    ),
     "connected (six-axis limit; extra axes unavailable)": (
         "connected (six-axis limit; extra axes unavailable)",
         "已連線（最多支援六軸；額外軸不可用）",
@@ -756,17 +763,17 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "正在等待已选的指针输入。请在此画布移动鼠标，或保持触控／手写笔接触，直到采集开始。当前没有采集画面。",
     ),
     # OpenAI-Codex_SourceCode01
-    "Touchscreen disconnected. Waiting for a new touch on the focused canvas.": (
-        "Touchscreen disconnected. Waiting for a new touch on the focused canvas.",
-        "觸控螢幕已中斷連線。等待已取得焦點的畫布接收新的觸控。",
-        "觸控螢幕已中斷連線。等待已取得焦點的畫布接收新的觸控。",
-        "触摸屏已断开连接。正在等待获得焦点的画布接收新的触摸。",
+    "Touchscreen disconnected. Reconnect it, then start a new Teach round.": (
+        "Touchscreen disconnected. Reconnect it, then start a new Teach round.",
+        "觸控螢幕已中斷連線。請重新連接，再開始新的示範教學回合。",
+        "觸控螢幕已中斷連線。請重新連接，再開始新的示範教學回合。",
+        "触摸屏已断开连接。请重新连接，再开始新的示范教学回合。",
     ),
-    "Pen disconnected. Waiting for a new pen contact on the focused canvas.": (
-        "Pen disconnected. Waiting for a new pen contact on the focused canvas.",
-        "觸控筆已中斷連線。等待觸控筆再次接觸已取得焦點的畫布。",
-        "觸控筆已中斷連線。等待觸控筆再次接觸已取得焦點的畫布。",
-        "触控笔已断开连接。正在等待触控笔再次接触获得焦点的画布。",
+    "Pen disconnected. Reconnect it, then start a new Teach round.": (
+        "Pen disconnected. Reconnect it, then start a new Teach round.",
+        "觸控筆已中斷連線。請重新連接，再開始新的示範教學回合。",
+        "觸控筆已中斷連線。請重新連接，再開始新的示範教學回合。",
+        "触控笔已断开连接。请重新连接，再开始新的示范教学回合。",
     ),
     "Select an available input source before starting the supplement.": (
         "Select an available input source before starting the supplement.",

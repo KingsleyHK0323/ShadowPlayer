@@ -712,7 +712,9 @@ def _teach_sample_label(aligned, control, sources, active_sources,
     return None
 
 
+# OpenAI-Codex_SourceCode04
 _TEACH_AXIS_STATUS_REASONS = frozenset((
+    "connected (selected axis unavailable)",
     "connected (six-axis limit; extra axes unavailable)",
     "connected (selected axis unavailable; six-axis limit; extra axes unavailable)",
     "unavailable (no controls mapped; six-axis limit; extra axes unavailable)",

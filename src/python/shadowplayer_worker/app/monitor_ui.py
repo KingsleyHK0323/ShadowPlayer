@@ -5,12 +5,16 @@ OpenAI-Codex_SourceCode01
 """
 
 from math import ceil, floor
+from tkinter import TclError
 
 
 _COPY = {
     "badge_live": ("●  Preview live", "●  Preview live", "●  即時預覽", "●  即時預覽", "●  实时预览"),
     "badge_paused": ("●  Preview paused", "●  Preview paused", "●  預覽已暫停", "●  預覽已暫停", "●  预览已暂停"),
-    "badge_stopped": ("●  Preview stopped", "●  Preview stopped", "●  預覽已停止", "●  預覽已停止", "●  预览已停止"),
+    "badge_stopped": (
+        "●  No capture authorized", "●  No capture authorised",
+        "●  未授權擷取", "●  未授權擷取", "●  未授权捕获",
+    ),
     "badge_region": ("●  Region retained", "●  Region retained", "●  已保留區域", "●  已保留區域", "●  已保留区域"),
     "badge_unknown": ("●  Scope unverified", "●  Scope unverified", "●  範圍未核實", "●  範圍未驗證", "●  范围未验证"),
     "heading": ("Capture and authorization", "Capture and authorisation", "擷取與授權", "擷取與授權", "捕获与授权"),
@@ -176,8 +180,23 @@ class MonitorGuide:
             self.status.configure(wraplength=width)
             self.ai_note.configure(wraplength=width)
 
+    # OpenAI-Codex_SourceCode04
+    def _owns_action_focus(self, widget):
+        try:
+            return (widget.winfo_viewable() == 1 and self.frame.grab_current() is None
+                    and self.frame.focus_displayof() is widget)
+        except (TclError, KeyError):
+            # A modal or a destroyed widget may no longer have a Tkinter peer.
+            return False
+
     def update(self, code, *, mode, running, retained, has_windows, selected):
         state = guide_state(mode=mode, running=running, retained=retained)
+        next_action = None
+        if state == "none":
+            next_action = self.refresh if has_windows is not True else self.review if selected is True else self.choose
+        previous = self._shown_widget
+        handoff = (previous is not None and next_action is not previous and has_windows is True
+                   and next_action is not None and self._owns_action_focus(previous))
         if state in ("live", "paused", "region"):
             self._had_scope, self._revoked = True, False
         elif state == "none" and self._had_scope:
@@ -188,15 +207,20 @@ class MonitorGuide:
         self.ai_note.configure(text=text("ai", code))
         for widget, key in zip(self.focus_widgets, ("choose", "refresh", "review")):
             widget.configure(text=text(key, code))
-        widget = None
-        if state == "none":
-            widget = self.refresh if has_windows is not True else self.review if selected is True else self.choose
-        if widget is not self._shown_widget:
-            if self._shown_widget is not None:
-                self._shown_widget.pack_forget()
-            self._shown_widget = widget
-            if widget is not None:
-                widget.pack(fill="x", pady=(1, 0))
+        if next_action is self._shown_widget:
+            return
+        self._shown_widget = next_action
+        if next_action is not None:
+            next_action.pack(fill="x", pady=(1, 0))
+        # Transfer within this update while the old button still owns real display focus.
+        # No scheduled callback can reclaim it after the user switches pages or opens a dialog.
+        if (handoff and self._shown_widget is next_action and self._owns_action_focus(previous)):
+            try:
+                next_action.focus_set()
+            except TclError:
+                pass
+        if previous is not None:
+            previous.pack_forget()
 
 
 class CollapsibleSection:

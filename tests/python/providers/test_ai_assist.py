@@ -2047,6 +2047,36 @@ class ScopeSceneKindParsingTests(unittest.TestCase):
             "scope_reading", allow_suggestion=False, purpose="scope_reading",
         )
 
+    def test_scope_reading_requires_both_arrays_and_accepts_explicit_empty_arrays(self):
+        # OpenAI-Codex_SourceCode03
+        for payload in ({}, {"text": []}, {"events": []}):
+            with self.subTest(payload=payload):
+                with self.assertRaisesRegex(ProviderError, "unsupported schema"):
+                    self.parse(
+                        json.dumps(payload), "scope_reading", allow_suggestion=False,
+                        purpose="scope_reading",
+                    )
+
+        result = self.parse_scope([])
+        self.assertEqual((result.text, result.events), ((), ()))
+        self.assertEqual(result.modality, "scope_reading")
+        self.assertIsNone(result.suggestion)
+
+    def test_action_review_payloads_do_not_require_scope_reading_arrays(self):
+        payload = json.dumps({
+            "suggestion": {"action": "left", "reason": "Synthetic direction.", "confidence": .9},
+        })
+        for modality, purpose in (
+            ("text", "signal_review"),
+            ("vision", "signal_review"),
+            ("text", "historical_review"),
+        ):
+            with self.subTest(modality=modality, purpose=purpose):
+                result = self.parse(payload, modality, purpose=purpose)
+                self.assertEqual(result.modality, modality)
+                self.assertEqual(result.suggestion.action, "left")
+                self.assertEqual((result.text, result.events), ((), ()))
+
     def test_scope_reading_accepts_all_fixed_categories_and_legacy_unknown(self):
         for category in self.scene_kinds:
             with self.subTest(category=category):

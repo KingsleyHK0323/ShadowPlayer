@@ -15,9 +15,10 @@ from PIL import Image, ImageDraw
 _SOURCE_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_SOURCE_ROOT / "src" / "python"))
 
+from shadowplayer_worker.app.scope_preview import AIRequestMailbox
 from shadowplayer_worker.perception import scope_reading
-from shadowplayer_worker.providers.ai_assist import MultimodalClient, ProviderConfig
-from tests.python.app.test_scene_history_callbacks import _Image, _Mailbox, _UIHarness
+from shadowplayer_worker.providers.ai_assist import MultimodalClient, ProviderConfig, ProviderError
+from tests.python.app.test_scene_history_callbacks import _Image, _UIHarness
 
 
 _MASK = (75, 75, 90, 90)
@@ -171,7 +172,7 @@ def _assert_transmitted_mask(test_case, request, masks):
             rgb.close()
 
 
-def _poll_result(harness, result, token, png_size):
+def _poll_result(harness, result, token, png_size, *, error_text=None):
     state = harness.state
     expected_scene_scope = (
         harness.callbacks["current_reading_scope_key"](),
@@ -184,7 +185,9 @@ def _poll_result(harness, result, token, png_size):
     )
     request_scope = list(harness.request_scope())
     request_scope[11] = tuple(png_size)
-    mailbox = _Mailbox(token, result)
+    mailbox = AIRequestMailbox(token)
+    if not mailbox.claim_worker() or not mailbox.publish((token, result, None, error_text)):
+        raise AssertionError("The synthetic worker could not publish its reply")
     harness.set_state(
         ai_active_mailbox=mailbox,
         ai_worker_busy=True,
@@ -311,6 +314,50 @@ class SceneReadingMatrixIntegrationTests(unittest.TestCase):
         self.assertIn("numeric-conflict-blocks-positive-review", review.needs_review[0].reasons)
         self.assertIn("Human review is needed for 1 reported region(s).", harness.scene_text.get())
         self.assertNotIn("current frame reported icon", harness.scene_text.get())
+
+    def test_missing_scope_arrays_are_rejected_before_scene_history(self):
+        # OpenAI-Codex_SourceCode03
+        prepared = _prepared_masked_png((_MASK,))
+        png_size = (prepared.width, prepared.height)
+        for payload in ({}, {"text": []}, {"events": []}):
+            with self.subTest(payload=payload):
+                client, transport = _client((_scene_payload("interface", 0), payload))
+                harness = _UIHarness()
+                harness.set_state(vision_masks=(_MASK,))
+                _poll_result(harness, _inspect(client, prepared), 211, png_size)
+                previous_history = harness.state["scene_history_session"][0]
+                self.assertEqual(previous_history.review_calls, 1)
+                self.assertEqual(len(harness.rendered), 1)
+
+                _set_next_frame(harness, 11, 1010)
+                with self.assertRaisesRegex(ProviderError, "unsupported schema") as rejected:
+                    _inspect(client, prepared)
+                _poll_result(harness, None, 212, png_size, error_text=str(rejected.exception))
+
+                self.assertEqual(len(transport.requests), 2)
+                self.assertEqual(len(harness.rendered), 1)
+                self.assertEqual(previous_history.review_calls, 1)
+                self.assertIsNone(harness.state["scene_history_session"][0])
+                self.assertIsNone(harness.state["scene_history_ticket"][0])
+                self.assertIsNone(harness.state["ai_result_request_token"])
+                self.assertEqual(harness.scene_text.get(), "")
+                self.assertIn("unsupported schema", harness.ai_text.get())
+
+    def test_explicit_empty_scope_arrays_reach_the_read_only_scene_review(self):
+        prepared = _prepared_masked_png((_MASK,))
+        client, transport = _client(({"text": [], "events": []},))
+        result = _inspect(client, prepared)
+        harness = _UIHarness()
+        harness.set_state(vision_masks=(_MASK,))
+        _poll_result(harness, result, 221, (prepared.width, prepared.height))
+
+        self.assertEqual(len(transport.requests), 1)
+        self.assertEqual(len(harness.rendered), 1)
+        review = harness.rendered[0][1]["scope_scene_review"]
+        self.assertEqual(review.located, ())
+        self.assertEqual(review.needs_review, ())
+        self.assertFalse(review.verification.evidence_sufficient)
+        self.assertIsNone(result.suggestion)
 
     def test_mask_intersection_discards_parsed_result_before_history(self):
         prepared = _prepared_masked_png((_MASK,))

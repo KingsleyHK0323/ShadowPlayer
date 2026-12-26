@@ -1,6 +1,7 @@
 """Read an owned Settings window's work area on a verified local X11 connection.
 
 OpenAI-Codex_SourceCode05
+OpenAI-Codex_SourceCode01
 """
 
 from array import array
@@ -184,17 +185,23 @@ def settings_work_area(root, linux_api) -> Rect | None:
     try:
         if not isinstance(linux_api, LinuxWindows) or is_wayland_session():
             return None
+        # Borrow only state owned by this instance. A restricted adapter may reject dynamic lookup.
+        api_state = object.__getattribute__(linux_api, "__dict__")
+        if type(api_state) is not dict:
+            return None
+        lock = api_state.get("_lock")
+        if lock is None:
+            return None
         state = _tk_state(root)
         if state is None:
             return None
         handle, bounds, tk_screen, screen = state
-        lock = linux_api._lock
         if not lock.acquire(blocking=False):
             return None
         try:
             # _get_client() can connect. Borrow only the live registered client.
-            client = linux_api._client
-            if (linux_api._closed or linux_api._connection_failed
+            client = api_state.get("_client")
+            if (api_state.get("_closed") is not False or api_state.get("_connection_failed") is not False
                     or not isinstance(client, LinuxX11Client) or client._closed
                     or not client._registered_application_windows
                     or not _same_local_screen(client._display, tk_screen)):

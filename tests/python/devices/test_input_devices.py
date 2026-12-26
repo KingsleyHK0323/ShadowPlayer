@@ -501,7 +501,10 @@ class InputDeviceTests(unittest.TestCase):
 
         session.poll(focused=True)
         self.assertEqual(api.opened, [2])
-        self.assertEqual(session.status, dict.fromkeys(sources, "connected · Linux joystick slot 2"))
+        self.assertEqual(session.status, {
+            controller: "connected · Linux joystick slot 2",
+            wheel: "connected (selected axis unavailable) · Linux joystick slot 2",
+        })
         self.assertEqual(dict(session.last_control_values), dict.fromkeys(sources, 0.0))
         self.assertEqual(session.unavailable_sources, frozenset())
 
@@ -514,6 +517,39 @@ class InputDeviceTests(unittest.TestCase):
         self.assertIsNone(session.poll(focused=False))
         self.assertTrue(slot_device.closed)
         self.assertEqual(session.status, dict.fromkeys(sources, "stopped"))
+
+    # OpenAI-Codex_SourceCode04
+    def test_missing_y_axis_reports_partial_availability_and_retains_the_mapped_button(self):
+        source = "Game controller"
+        binding = devices.JoystickBinding(
+            source, axis="Y", left_button=None, right_button=1, use_pov=False,
+        )
+        for backend_name, slot_label in (("winmm", "WinMM slot"), ("linux", "Linux joystick slot")):
+            with self.subTest(backend=backend_name):
+                winmm_api = FakeWinMM()
+                linux_slot = Mock()
+                linux_api = Mock()
+                linux_api.open_slot.return_value = linux_slot
+                backend = (devices.WinMMJoystickBackend(winmm_api) if backend_name == "winmm"
+                           else linux_devices.LinuxJoystickBackend(api=linux_api))
+                session = devices.InputDeviceSession(joystick_backend=backend)
+                session.configure((source,), {source: binding})
+                self.addCleanup(session.stop)
+
+                for buttons, expected in ((0, 0.0), (2, 1.0), (0, 0.0)):
+                    reading = devices.JoystickReading(
+                        (32767, 0, 32767, 32767, 32767, 32767), buttons,
+                        axis_available=(True, False, False, False, False, False),
+                        observed_buttons=frozenset((1,)), pov_available=False,
+                    )
+                    winmm_api.readings[0] = reading
+                    linux_slot.poll.return_value = reading
+                    self.assertEqual(session.poll(focused=True), expected)
+                    self.assertEqual(session.last_control_values, ((source, expected),))
+                    self.assertEqual(session.unavailable_sources, frozenset())
+                    self.assertEqual(session.status[source],
+                                     f"connected (selected axis unavailable) · {slot_label} 0")
+                    self.assertFalse(session.last_joystick_conflict)
 
     def test_linux_axis_limit_distinguishes_available_and_unmapped_sources(self):
         limit = "six-axis limit; extra axes unavailable"

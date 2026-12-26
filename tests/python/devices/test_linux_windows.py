@@ -491,6 +491,70 @@ class FakePixmap:
         self.freed += 1
 
 
+# OpenAI-Codex_SourceCode01
+class FakeCompositeNaming:
+    extname = "Composite"
+    opcode = 142
+
+    class NameWindowPixmap:
+        _serial = 65_535
+
+    def __init__(self, x11, display, window, size, *, bound=True):
+        x11._composite = self
+        display.composite_enabled = True
+        display.x.BadMatch = 8
+        display.x.BadWindow = 3
+        owner = SimpleNamespace(
+            get_extension_major=Mock(return_value=self.opcode),
+            free_resource_id=Mock(),
+        )
+        window.display = display.display = owner
+        self.pixmap = FakePixmap(size)
+        self.pixmap.id = 900
+        self.pixmap.display = owner
+        self.pixmap.owner = 1
+        self.pixmap.get_geometry = Mock(side_effect=self._geometry_after_sync)
+        self.pixmap.free = Mock(side_effect=self._free)
+        self.window = window
+        self.error = None
+        self.request = self.NameWindowPixmap()
+        self.handled = []
+        self.on_error = None
+        self.name_window_pixmap = Mock(side_effect=self._name)
+        display.sync = self.sync = Mock(side_effect=self._sync)
+        if bound:
+            window.composite_name_window_pixmap = self._bound_name
+
+    def _bound_name(self, *, onerror):
+        return self.name_window_pixmap(self.window, onerror=onerror)
+
+    def _name(self, window, *, onerror):
+        if window is not self.window:
+            raise AssertionError("Composite named a different window")
+        self.on_error = onerror
+        return self.pixmap
+
+    def _sync(self):
+        if self.error is not None:
+            self.handled.append(self.on_error(self.error, self.request))
+
+    def _geometry_after_sync(self):
+        self.sync.assert_called_once_with()
+        return FakePixmap.get_geometry(self.pixmap)
+
+    def _free(self):
+        FakePixmap.free(self.pixmap)
+        self.pixmap.display.free_resource_id(self.pixmap.id)
+
+    def reject(self, code, **overrides):
+        fields = {
+            "code": code, "sequence_number": self.request._serial,
+            "major_opcode": self.opcode, "minor_opcode": 6, "resource_id": self.window,
+        }
+        fields.update(overrides)
+        self.error = SimpleNamespace(**fields)
+
+
 def _x11_client(*, include_ewmh=True, wm_frame_matches=False, existing_pid=None,
                 notice_title="ShadowPlayer Snapshot v1.0.2 — Terms, privacy and data use"):
     display = FakeXDisplay()
@@ -759,6 +823,105 @@ class LinuxX11IdentityTests(unittest.TestCase):
                 x11.capture_window(10, (700, 500))
         self.assertEqual(client.image_calls, 1)
         self.assertEqual(image.closed, 1)
+
+    def test_delayed_composite_bad_match_reclaims_only_local_xid_and_keeps_direct_capture_gates(self):
+        details = {"size": (700, 500), "depth": 24, "visual": 1}
+        for scenario in ("visible", "covered", "wayland"):
+            with self.subTest(scenario=scenario):
+                x11, display, client, _canvas, other = _x11_client()
+                composite = FakeCompositeNaming(x11, display, client, details["size"])
+                composite.reject(display.x.BadMatch, resource_id=0)
+                image = FakeImage(details["size"])
+                if scenario == "covered":
+                    other.x, other.y = 100, 100
+                environment = {"WAYLAND_DISPLAY": "synthetic"} if scenario == "wayland" else {}
+                with (patch.dict(os.environ, environment, clear=True),
+                      patch.object(x11, "window_details", return_value=details),
+                      patch.object(x11, "_decode_image", return_value=image)):
+                    if scenario == "visible":
+                        self.assertIs(x11.capture_window(client.id, details["size"]), image)
+                    else:
+                        with self.assertRaises(OSError):
+                            x11.capture_window(client.id, details["size"])
+                composite.sync.assert_called_once_with()
+                self.assertEqual(composite.handled, [True])
+                composite.pixmap.display.free_resource_id.assert_called_once_with(composite.pixmap.id)
+                composite.pixmap.get_geometry.assert_not_called()
+                self.assertEqual(composite.pixmap.freed, 0)
+                self.assertEqual(client.image_calls, 1 if scenario == "visible" else 0)
+                self.assertEqual(display.windows[1].image_calls, 0)
+
+    def test_composite_bad_window_fails_closed_and_leaves_other_errors_unhandled(self):
+        details = {"size": (700, 500), "depth": 24, "visual": 1}
+        for scenario in (
+            "bad window", "wrong window", "wrong serial", "wrong major", "wrong minor", "wrong request", "unexpected",
+        ):
+            with self.subTest(scenario=scenario):
+                x11, display, client, _canvas, _other = _x11_client()
+                composite = FakeCompositeNaming(x11, display, client, details["size"])
+                if scenario == "bad window":
+                    composite.reject(display.x.BadWindow)
+                elif scenario == "wrong window":
+                    composite.reject(display.x.BadWindow, resource_id=99)
+                elif scenario == "wrong serial":
+                    composite.reject(display.x.BadMatch, sequence_number=0)
+                elif scenario == "wrong major":
+                    composite.reject(display.x.BadMatch, major_opcode=composite.opcode + 1)
+                elif scenario == "wrong minor":
+                    composite.reject(display.x.BadMatch, minor_opcode=5)
+                elif scenario == "wrong request":
+                    composite.reject(display.x.BadMatch)
+                    composite.request = SimpleNamespace(_serial=composite.request._serial)
+                else:
+                    composite.reject(14)  # BadIDChoice does not prove it is safe to reuse the XID.
+                with patch.object(x11, "window_details", return_value=details):
+                    with self.assertRaises(OSError):
+                        x11.capture_window(client.id, details["size"])
+                self.assertEqual(composite.handled, [scenario == "bad window"])
+                release = composite.pixmap.display.free_resource_id
+                if scenario == "bad window":
+                    release.assert_called_once_with(composite.pixmap.id)
+                else:
+                    release.assert_not_called()
+                composite.pixmap.get_geometry.assert_not_called()
+                self.assertEqual(composite.pixmap.freed, 0)
+                self.assertEqual(client.image_calls, 0)
+
+    def test_confirmed_composite_pixmap_is_freed_once_even_when_its_size_is_wrong(self):
+        details = {"size": (700, 500), "depth": 24, "visual": 1}
+        for size in (details["size"], (701, 500)):
+            with self.subTest(size=size):
+                x11, display, client, _canvas, _other = _x11_client()
+                composite = FakeCompositeNaming(x11, display, client, size, bound=False)
+                image = FakeImage(details["size"])
+                with (patch.dict(os.environ, {"WAYLAND_DISPLAY": "synthetic"}, clear=True),
+                      patch.object(x11, "window_details", return_value=details),
+                      patch.object(x11, "_decode_image", return_value=image) as decode):
+                    if size == details["size"]:
+                        self.assertIs(x11.capture_window(client.id, details["size"]), image)
+                        decode.assert_called_once_with(composite.pixmap.image_data, size, 24, 1)
+                    else:
+                        with self.assertRaises(OSError):
+                            x11.capture_window(client.id, details["size"])
+                        decode.assert_not_called()
+                composite.name_window_pixmap.assert_called_once_with(client, onerror=composite.on_error)
+                composite.pixmap.get_geometry.assert_called_once_with()
+                self.assertEqual(composite.pixmap.freed, 1)
+                composite.pixmap.display.free_resource_id.assert_called_once_with(composite.pixmap.id)
+                self.assertEqual(client.image_calls, 0)
+
+    def test_composite_sync_failure_does_not_query_free_or_fall_back_on_unverified_pixmap(self):
+        x11, display, client, _canvas, _other = _x11_client()
+        details = {"size": (700, 500), "depth": 24, "visual": 1}
+        composite = FakeCompositeNaming(x11, display, client, details["size"])
+        composite.sync.side_effect = OSError("synthetic sync failure")
+        with patch.object(x11, "window_details", return_value=details):
+            with self.assertRaises(OSError):
+                x11.capture_window(client.id, details["size"])
+        composite.pixmap.get_geometry.assert_not_called()
+        composite.pixmap.display.free_resource_id.assert_not_called()
+        self.assertEqual(composite.pixmap.freed, 0)
+        self.assertEqual(client.image_calls, 0)
 
     def test_window_direct_capture_is_rejected_on_wayland_without_pixmap(self):
         for environment in _WAYLAND_ENVIRONMENTS:

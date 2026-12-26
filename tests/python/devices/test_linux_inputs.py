@@ -387,6 +387,61 @@ class LinuxCanvasPointerBridgeTests(unittest.TestCase):
         finally:
             self.assertTrue(bridge.uninstall())
 
+    # OpenAI-Codex_SourceCode04
+    def test_teach_reconnect_labels_only_a_new_contact_after_reopening_the_stream(self):
+        from shadowplayer_worker.practice.visual_play import (
+            _continuous_input_evidence, _control_contributor_sources, _teach_sample_label,
+        )
+
+        touch = input_devices.SOURCE_TOUCHSCREEN
+        selected = frozenset((touch, input_devices.SOURCE_STYLUS))
+        old_stream, new_stream = FakePointerStream(), FakePointerStream()
+        api = FakePointerApi(stream=old_stream)
+        session = input_devices.InputDeviceSession(joystick_backend=Mock())
+        bridge = LinuxCanvasPointerBridge(session.receive_pointer, lambda: True,
+                                          lambda: session.enabled_sources, api=api)
+        session.pointer_bridge = bridge
+        session.configure(selected)
+        self.addCleanup(session.stop)
+
+        def poll_label():
+            control = session.poll(focused=True, canvas_handle=825, paddle_x=240.0, canvas_width=480.0)
+            sources, active = _control_contributor_sources(session.last_control_values)
+            directions, present = _continuous_input_evidence(session.last_control_values)
+            aligned = SimpleNamespace(action=0, ambiguous_short_press_interval_skipped=False)
+            return _teach_sample_label(aligned, control, sources, active, directions, present, directions)
+
+        def queue_touch(stream, contact_id, x):
+            stream.events.append(input_devices.PointerInput(
+                "touch", (7 << 32) | contact_id, x, 150.0, True, phase="down",
+            ))
+            self.assertTrue(self._wait_for_queue(bridge))
+
+        self.assertIsNone(poll_label())
+        queue_touch(old_stream, 1, 120.0)
+        self.assertEqual(poll_label(), (-0.5, "manual_pointer"))
+
+        # The later hover proves the reader processed the loss and rejected stale reentry.
+        marker = input_devices.PointerInput("pen", 8, 240.0, 150.0, False)
+        old_stream.events.extend((
+            XI2DeviceLost("touch", 7),
+            input_devices.PointerInput("touch", (7 << 32) | 2, 360.0, 150.0, True, phase="down"),
+            marker,
+        ))
+        self.assertTrue(self._wait_for_bridge_state(bridge, lambda: marker in bridge._events))
+        self.assertIsNone(poll_label())
+        self.assertEqual(session.last_control_values, ())
+        self.assertEqual(session.status["touchscreen"], input_devices.TOUCHSCREEN_RECONNECT_STATUS)
+
+        session.stop()
+        self.assertTrue(old_stream.closed.is_set())
+        api.stream = new_stream
+        self.assertIsNone(poll_label())
+        self.assertNotEqual(session.status["touchscreen"], input_devices.TOUCHSCREEN_RECONNECT_STATUS)
+        queue_touch(new_stream, 2, 360.0)
+        self.assertEqual(poll_label(), (0.5, "manual_pointer"))
+        self.assertEqual(api.open_calls, [(825, selected), (825, selected)])
+
     def test_waiting_typed_sources_recover_only_on_a_live_contact_of_the_same_type(self):
         touch = input_devices.PointerInput("touch", (7 << 32) | 1, 20, 30, True, phase="down")
         pen = input_devices.PointerInput("pen", 8, 40, 50, True, phase="down")

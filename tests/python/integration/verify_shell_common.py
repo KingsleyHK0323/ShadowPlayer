@@ -2146,7 +2146,8 @@ def _check_manual_update_flow(root, language):
         if folder.parent != runner_temp or tuple(folder.iterdir()):
             raise AssertionError("Hosted update fixture is outside runner isolation")
         verified = update_service.Verified(offer=offer, path=folder / filename)
-        folder_answers = deque(("", str(folder)))
+        expected_folders = ("", str(folder))
+        folder_answers = deque(expected_folders)
 
         def choose_folder(*, parent, title, mustexist):
             if (not folder_answers or parent is not dialogs[-1] or mustexist is not True
@@ -2156,26 +2157,50 @@ def _check_manual_update_flow(root, language):
             chosen_folders.append(value)
             return value
 
+        class SyntheticProcess:
+            def wait(self, *, timeout):
+                if (timeout != 0.25 or calls != ["check", "download", "install"]
+                        or service.cancellation.is_set()):
+                    raise AssertionError("Synthetic installer wait received an invalid request")
+                calls.append("wait")
+                return 0
+
         class SyntheticService:
+            def __init__(self, *, allow_handoff=False):
+                self.allow_handoff = allow_handoff
+                self.cancellation = None
+                self.handoffs = []
+
             def check(self, current, *, platform, channel, kind, consent, cancel):
                 if ((platform, channel, kind) != (offer.platform, offer.channel, offer.kind)
                         or not isinstance(current, str) or not current or current == offer.version
-                        or consent is not True or cancel.is_set() or calls):
+                        or consent is not True or type(cancel) is not update_service.UpdateCancellation
+                        or cancel.is_set() or calls):
                     raise AssertionError("Synthetic update check received an invalid request")
+                self.cancellation = cancel
                 calls.append("check")
                 return offer
 
             def download(self, current_offer, destination, *, consent, cancel):
                 if (current_offer is not offer or destination != str(folder)
-                        or consent is not True or cancel.is_set() or calls != ["check"]
-                        or chosen_folders != ["", str(folder)] or tuple(folder.iterdir())):
+                        or consent is not True or cancel is not self.cancellation
+                        or cancel.is_set() or calls != ["check"]
+                        or tuple(chosen_folders) != expected_folders or tuple(folder.iterdir())):
                     raise AssertionError("Synthetic download received an invalid request")
                 calls.append("download")
                 return verified
 
-            def install(self, *_args, **_kwargs):
+            def install(self, result, *, consent, cancel):
+                if not self.allow_handoff:
+                    calls.append("install")
+                    return no_native_operation()
+                if (result is not verified or consent is not True or cancel is not self.cancellation
+                        or cancel.is_set() or calls != ["check", "download"] or self.handoffs
+                        or tuple(folder.iterdir())):
+                    raise AssertionError("Synthetic installer handoff received an invalid request")
+                self.handoffs.append(result)
                 calls.append("install")
-                return no_native_operation()
+                return SyntheticProcess()
 
         service = SyntheticService()
 
@@ -2216,7 +2241,7 @@ def _check_manual_update_flow(root, language):
 
         with (
             patch.object(update_ui, "open_update_dialog", observe_dialog),
-            patch.object(update_ui, "UpdateService", return_value=service),
+            patch.object(update_ui, "UpdateService", side_effect=lambda: service),
             patch.object(update_ui, "Thread", InlineWorker),
             patch.object(update_service.HttpTransport, "open", side_effect=no_native_operation) as network,
             patch.object(update_service, "launch_installer", side_effect=no_native_operation) as launch,
@@ -2270,6 +2295,65 @@ def _check_manual_update_flow(root, language):
                 if (prompts or folder_answers or calls != ["check", "download"]
                         or tuple(folder.iterdir())):
                     raise AssertionError("Cancelling the verified dialog did not preserve isolation")
+                check_closed(dialog, opener)
+                network.assert_not_called()
+                launch.assert_not_called()
+
+                # Exercise affirmative handoff independently. OpenAI-Codex_SourceCode02
+                calls.clear()
+                workers.clear()
+                chosen_folders.clear()
+                expected_folders = (str(folder),)
+                folder_answers.extend(expected_folders)
+                prompts.extend((
+                    (check_prompt, True, ()),
+                    (download_prompt, True, ("check",)),
+                    (install_prompt, True, ("check", "download")),
+                ))
+                service = SyntheticService(allow_handoff=True)
+                verified = update_service.Verified(offer=offer, path=folder / filename)
+
+                dialog, opener = open_from_home()
+                check = button(dialog, translate("Check selected package"))
+                download = button(dialog, translate("Download"))
+                install = button(dialog, translate("Open installer"))
+                if not enabled(check) or enabled(download) or enabled(install) or calls or workers:
+                    raise AssertionError("Affirmative update was enabled before a release check")
+                check.invoke()
+                _wait_for_update_ui(root, lambda: contains_label(dialog, expected_details))
+                if calls != ["check"] or len(workers) != 1 or not enabled(download) or enabled(install):
+                    raise AssertionError("Affirmative release check bypassed a confirmation")
+
+                download.invoke()
+                _wait_for_update_ui(root, lambda: enabled(install))
+                if (calls != ["check", "download"] or len(workers) != 2 or service.handoffs
+                        or enabled(download) or not contains_label(dialog, str(verified.path))):
+                    raise AssertionError("Verified download bypassed installer confirmation")
+
+                install.invoke()
+                if enabled(install) or enabled(download):
+                    raise AssertionError("Update commands remained enabled during handoff")
+                install.invoke()
+                ready_text = translate(
+                    "Opening was requested. Follow the system prompts. Installation is not confirmed."
+                )
+                radios = [item for item in widgets(dialog) if item.winfo_class() == "TRadiobutton"]
+                # The package controls are disabled while the process-result worker is pending.
+                _wait_for_update_ui(root, lambda: contains_label(dialog, ready_text)
+                                    and len(radios) == 2 and all(enabled(radio) for radio in radios))
+                expected_calls = ["check", "download", "install", "wait"]
+                if (calls != expected_calls or len(workers) != 4
+                        or len(service.handoffs) != 1 or service.handoffs[0] is not verified
+                        or enabled(install) or enabled(download) or not contains_label(dialog, str(verified.path))):
+                    raise AssertionError("Affirmative handoff did not complete exactly once")
+
+                # Invoke the Tcl callbacks directly to verify that stale actions remain inert.
+                dialog.tk.call(install.cget("command"))
+                dialog.tk.call(download.cget("command"))
+                button(dialog, translate("Cancel")).invoke()
+                if (prompts or folder_answers or calls != expected_calls or len(workers) != 4
+                        or not service.cancellation.is_set() or tuple(folder.iterdir())):
+                    raise AssertionError("Completed handoff allowed replay or left the fixture active")
                 check_closed(dialog, opener)
                 network.assert_not_called()
                 launch.assert_not_called()

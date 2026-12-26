@@ -624,8 +624,10 @@ def _parse_content(value, modality: str = "vision", *, allow_suggestion: bool = 
         purpose == "scope_reading" and modality == "scope_reading"
         and allow_suggestion is False
     )
+    # OpenAI-Codex_SourceCode03: missing scope arrays are distinct from an empty reading.
     if (not isinstance(payload, dict) or set(payload) - allowed_keys
-            or purpose == HISTORICAL_REVIEW_PURPOSE and set(payload) != {"suggestion"}):
+            or purpose == HISTORICAL_REVIEW_PURPOSE and set(payload) != {"suggestion"}
+            or scene_reading_mode and set(payload) != allowed_keys):
         raise ProviderError("The model response has an unsupported schema")
 
     def require_unicode(text_value, message):
@@ -758,7 +760,8 @@ class MultimodalClient:
         "object, terrain, interface, objective, dialogue, menu, status_bar, event, or unknown. "
         "Use unknown when the visible evidence does not support a category. Omit details that are "
         "not visible. Do not infer hidden content or propose, label, or execute game actions. "
-        "Return only JSON with keys text and events. Text rows use text, language, confidence, "
+        "Return only JSON with keys text and events. Use an empty array for either key "
+        "when there are no rows to report. Text rows use text, language, confidence, "
         "normalized bounds, and optional value; event rows use name, meaning, confidence, normalized "
         "bounds, visual order, and optional kind."
     )

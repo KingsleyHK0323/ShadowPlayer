@@ -387,6 +387,79 @@ def rows_in_steps_view(view) -> tuple[tuple, ...]:
     )
 
 
+def verify_folder_recovery(root, panel, dialogs, game_root, game_id, history) -> None:
+    """Exercise both destructive prompts against files owned by the hosted fixture."""
+    from shadowplayer_worker.workspace import learning_workspace
+
+    folder = game_root / "synthetic-recovery-folder"
+    nested = folder / "nested"
+    nested.mkdir(parents=True)
+    child = nested / "sample.json"
+    original = b'{"recovery_fixture":true}\n'
+    with child.open("xb") as stream:
+        stream.write(original)
+    panel.refresh_tree(select_root=game_root)
+    pump(root)
+    if not panel.tree.winfo_viewable():
+        click(panel._tree_view_button, root, "recovery_tree_button_unreachable")
+    matches = [
+        iid for iid, view in panel.path_by_iid.items()
+        if view[0] == game_root and view[1] == folder and view[2]
+    ]
+    require(len(matches) == 1, "recovery_folder_row_not_unique")
+    iid = matches[0]
+    panel.tree.see(iid)
+    panel.tree.selection_set(iid)
+    panel.tree.event_generate("<<TreeviewSelect>>")
+    pump(root)
+    require(panel.tree.winfo_viewable() and bool(panel.tree.bbox(iid)),
+            "recovery_folder_row_not_visible")
+    require(panel.active_root == game_root, "recovery_folder_root_not_selected")
+
+    button = panel.action_buttons["Delete to recovery…"]
+    if not button.winfo_viewable():
+        click(panel._more_actions_button, root, "recovery_more_actions_unreachable")
+    steps_before = tuple(history.for_game(game_id))
+    recovery_before = learning_workspace.list_recoverable_deletions(game_root)
+    for accept_first, failure in (
+        (False, "recovery_first_refusal_changed_data_or_steps"),
+        (True, "recovery_second_refusal_changed_data_or_steps"),
+    ):
+        dialogs.expect_confirmation("Move to recoverable workspace trash?", accept_first, default="no")
+        if accept_first:
+            dialogs.expect_confirmation("Confirm removal again", False, default="no")
+        click(button, root, "recovery_delete_button_unreachable")
+        require(not dialogs.confirmations, "recovery_refusal_prompts_not_consumed")
+        require(
+            folder.is_dir() and child.is_file() and child.read_bytes() == original
+            and tuple(history.for_game(game_id)) == steps_before
+            and learning_workspace.list_recoverable_deletions(game_root) == recovery_before,
+            failure,
+        )
+
+    dialogs.expect_confirmation("Move to recoverable workspace trash?", True, default="no")
+    dialogs.expect_confirmation("Confirm removal again", True, default="no")
+    click(button, root, "recovery_delete_button_unreachable")
+    require(not dialogs.confirmations, "recovery_acceptance_prompts_not_consumed")
+    new_steps = tuple(history.for_game(game_id))[len(steps_before):]
+    recovery_after = learning_workspace.list_recoverable_deletions(game_root)
+    new_items = [item for item in recovery_after if item not in recovery_before]
+    require(
+        not folder.exists() and len(new_steps) == 1 and new_steps[0].action == "move_to_recovery"
+        and len(new_items) == 1 and new_items[0]["relative_path"] == folder.name,
+        "recovery_acceptance_not_saved_or_recorded",
+    )
+
+    click(panel.action_buttons["Undo delete"], root, "recovery_undo_button_unreachable")
+    require(
+        child.is_file() and child.read_bytes() == original
+        and learning_workspace.list_recoverable_deletions(game_root) == recovery_before
+        and tuple(step.action for step in history.for_game(game_id)[len(steps_before):])
+        == ("move_to_recovery", "undo_recovery_batch"),
+        "recovery_undo_did_not_restore_data_or_steps",
+    )
+
+
 def run_hosted_ui_acceptance(runner_temp: str) -> None:
     repo_root = Path(__file__).resolve().parents[3]
     source_root = repo_root / "src" / "python"
@@ -852,30 +925,41 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         )
 
         row = database_panel.document.rows[0]
-        database_panel.tree.selection_set(str(row.id))
         database_bytes_before_cancelled_delete = database_path.read_bytes()
-        delete_steps_before_cancel = len(history.for_game(game_a))
-        dialogs.expect_confirmation("Confirm row removal", False)
-        click(
-            find_button(database_panel.frame, "Delete row…", stage="sqlite_delete_refusal"), root,
-            "sqlite_delete_button_unreachable",
-        )
-        require(
-            database_path.read_bytes() == database_bytes_before_cancelled_delete
-            and len(database_panel.document.rows) == 1
-            and len(history.for_game(game_a)) == delete_steps_before_cancel,
-            "cancelled_sqlite_delete_changed_data_or_steps",
-        )
+        rows_before_cancelled_delete = database_panel.document.rows
+        steps_before_cancelled_delete = tuple(history.for_game(game_a))
+        for accept_first, stage, failure in (
+            (False, "sqlite_delete_refusal", "cancelled_sqlite_delete_changed_data_or_steps"),
+            (True, "sqlite_delete_final_refusal", "sqlite_final_refusal_changed_data_or_steps"),
+        ):
+            database_panel.tree.selection_set(str(row.id))
+            dialogs.expect_confirmation("Confirm row removal", accept_first, default="no")
+            if accept_first:
+                dialogs.expect_confirmation("Confirm removal again", False, default="no")
+            click(
+                find_button(database_panel.frame, "Delete row…", stage=stage), root,
+                "sqlite_delete_button_unreachable",
+            )
+            require(not dialogs.confirmations, "sqlite_delete_refusal_prompts_not_consumed")
+            require(
+                database_path.read_bytes() == database_bytes_before_cancelled_delete
+                and len(database_panel.document.rows) == 1
+                and database_panel.document.rows == rows_before_cancelled_delete
+                and tuple(history.for_game(game_a)) == steps_before_cancelled_delete,
+                failure,
+            )
         database_panel.tree.selection_set(str(row.id))
-        dialogs.expect_confirmation("Confirm row removal", True)
-        dialogs.expect_confirmation("Confirm removal again", True)
+        dialogs.expect_confirmation("Confirm row removal", True, default="no")
+        dialogs.expect_confirmation("Confirm removal again", True, default="no")
         click(
             find_button(database_panel.frame, "Delete row…", stage="sqlite_delete_acceptance"), root,
             "sqlite_delete_button_unreachable",
         )
         require(
             not database_panel.document.rows
-            and sum(step.action == "database_row_delete" for step in history.for_game(game_a)) == 1,
+            and sum(step.action == "database_row_delete" for step in history.for_game(game_a)) == 1
+            and database_path.read_bytes() != database_bytes_before_cancelled_delete
+            and not dialogs.confirmations,
             "sqlite_delete_not_saved_or_recorded",
         )
 
@@ -1136,6 +1220,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             and not (root_b / "profile.json").exists(),
             "reconnected_game_data_crossed_roots",
         )
+        verify_folder_recovery(root, panel, dialogs, root_a, game_a, fresh_history)
         require(
             not (
                 dialogs.directories or dialogs.strings or dialogs.open_files
@@ -1183,3 +1268,4 @@ def main() -> int:
 if __name__ == "__main__":
     raise SystemExit(main())
 # Signature: OpenAI-Codex_SourceCode04
+# Signature: OpenAI-Codex_SourceCode05

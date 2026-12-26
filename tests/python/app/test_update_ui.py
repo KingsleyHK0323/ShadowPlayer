@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.app import update_ui as ui
-from shadowplayer_worker.app.update_service import RELEASES_API, UpdateError, UpdateService
+from shadowplayer_worker.app.update_service import RELEASES_API, UpdateError, UpdateService, Verified
 
 
 class Scheduler:
@@ -1618,6 +1618,83 @@ class UpdateUITests(unittest.TestCase):
         self.assertFalse(any(w.options.get("textvariable") and
                              w.options["textvariable"].get() == str(self.verified.path)
                              for w in self.root.widgets))
+
+    def test_manual_only_deb_shows_verified_path_without_an_installer_prompt(self):
+        self.offer.kind = "deb"
+        self.offer.name = "synthetic.deb"
+        path = Path("synthetic-folder") / self.offer.name
+        self.service.download.return_value = Verified(self.offer, path, manual_install_only=True)
+        statuses = {
+            "en-US": "DEB verified. Install it manually from the location shown.",
+            "en-GB": "DEB verified. Install it manually from the location shown.",
+            "zh-HK": "DEB 已核實。請從顯示的位置手動安裝。",
+            "zh-TW": "DEB 已驗證。請從顯示的位置手動安裝。",
+            "zh-CN": "DEB 已验证。请从显示的位置手动安装。",
+        }
+        for language, expected in statuses.items():
+            with self.subTest(language=language):
+                self.root.widgets.clear()
+                self.ask.reset_mock()
+                self.folder.reset_mock()
+                self.service.reset_mock()
+                window = ui.open_update_dialog(
+                    self.root, current_version="1.0.1", platform="linux", channel="release",
+                    language=language, service=self.service, kind="deb", _offer=self.offer,
+                )
+                window.run_idle()
+                status, details = [w.options["textvariable"] for w in self.root.widgets
+                                   if "textvariable" in w.options]
+                download = self.button(ui.translate("Download", language))
+                installer = self.button(ui.translate("Open installer", language))
+
+                self.ask.return_value = False
+                download.invoke()
+                self.folder.assert_not_called()
+                self.service.download.assert_not_called()
+                self.ask.return_value = True
+                download.invoke()
+                window.tick()
+
+                self.assertEqual(status.get(), expected)
+                self.assertEqual(details.get(), str(path))
+                self.assertEqual(installer.options["state"], "disabled")
+                installer.options["command"]()
+                self.service.download.assert_called_once()
+                self.service.install.assert_not_called()
+                self.assertEqual(self.ask.call_count, 2)
+                self.assertTrue(all(call.kwargs["default"] == "no" for call in self.ask.call_args_list))
+                self.button(ui.translate("Cancel", language)).invoke()
+
+    def test_handoff_eligible_deb_requires_a_separate_open_confirmation(self):
+        self.offer.kind = "deb"
+        self.offer.name = "synthetic.deb"
+        verified = Verified(self.offer, Path("synthetic-folder") / self.offer.name)
+        self.service.download.return_value = verified
+        window = ui.open_update_dialog(
+            self.root, current_version="1.0.1", platform="linux", channel="release",
+            language="en-US", service=self.service, kind="deb", _offer=self.offer,
+        )
+        window.run_idle()
+        self.button("Download").invoke()
+        window.tick()
+        installer = self.button("Open installer")
+        self.assertEqual(installer.options["state"], "normal")
+        self.service.install.assert_not_called()
+        self.ask.return_value = False
+        installer.invoke()
+        self.service.install.assert_not_called()
+        self.ask.return_value = True
+        installer.invoke()
+        self.service.install.assert_called_once()
+        self.assertIs(self.service.install.call_args.args[0], verified)
+        self.assertIs(self.service.install.call_args.kwargs["consent"], True)
+        self.assertEqual(
+            [call.args[1] for call in self.ask.call_args_list],
+            ["Download this file to a folder you choose?", "Open the verified installer now?",
+             "Open the verified installer now?"],
+        )
+        self.assertTrue(all(call.kwargs["default"] == "no" for call in self.ask.call_args_list))
+        self.button("Cancel").invoke()
 
     def test_tar_is_manual_and_never_offers_install(self):
         self.offer.kind = "tar"

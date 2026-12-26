@@ -303,6 +303,27 @@ class TrainingLayoutTests(unittest.TestCase):
         self.assertEqual(_teach_input_status_text(idle, "en-US"), idle)
 
     # OpenAI-Codex_SourceCode04
+    def test_teach_partial_controller_status_without_backend_detail_in_five_languages(self):
+        from shadowplayer_worker.practice.visual_play import (
+            _teach_input_status_source, _teach_input_status_text,
+        )
+
+        english = ("Input status", "Brake pedal", "connected (selected axis unavailable)",
+                   "WinMM slot", "Linux joystick slot")
+        traditional = ("輸入狀態", "煞車踏板", "已連線（所選軸不可用）", "WinMM 插槽", "Linux 搖桿插槽")
+        simplified = ("输入状态", "制动踏板", "已连接（所选轴不可用）", "WinMM 插槽", "Linux 摇杆插槽")
+        for code, (prefix, name, reason, winmm, linux) in {
+            "en-US": english, "en-GB": english, "zh-HK": traditional,
+            "zh-TW": traditional, "zh-CN": simplified,
+        }.items():
+            for slot, expected_slot in (("WinMM slot", winmm), ("Linux joystick slot", linux)):
+                with self.subTest(code=code, slot=slot):
+                    source = _teach_input_status_source({
+                        "Brake pedal": f"connected (selected axis unavailable) · {slot} 2",
+                    })
+                    self.assertEqual(_teach_input_status_text(source, code),
+                                     f"{prefix} · {name}: {reason} · {expected_slot} 2")
+
     def test_teach_pointer_recovery_messages_refresh_in_five_languages(self):
         from shadowplayer_worker.app import display_language
         from shadowplayer_worker.devices.input_devices import PEN_RECONNECT_STATUS, TOUCHSCREEN_RECONNECT_STATUS
@@ -311,13 +332,13 @@ class TrainingLayoutTests(unittest.TestCase):
         english = ("Input status", PEN_RECONNECT_STATUS, TOUCHSCREEN_RECONNECT_STATUS)
         traditional = (
             "輸入狀態",
-            "觸控筆已中斷連線。等待觸控筆再次接觸已取得焦點的畫布。",
-            "觸控螢幕已中斷連線。等待已取得焦點的畫布接收新的觸控。",
+            "觸控筆已中斷連線。請重新連接，再開始新的示範教學回合。",
+            "觸控螢幕已中斷連線。請重新連接，再開始新的示範教學回合。",
         )
         simplified = (
             "输入状态",
-            "触控笔已断开连接。正在等待触控笔再次接触获得焦点的画布。",
-            "触摸屏已断开连接。正在等待获得焦点的画布接收新的触摸。",
+            "触控笔已断开连接。请重新连接，再开始新的示范教学回合。",
+            "触摸屏已断开连接。请重新连接，再开始新的示范教学回合。",
         )
         other = "pointer: unavailable (OSError)"
         unknown = f"unrelated: {TOUCHSCREEN_RECONNECT_STATUS}"

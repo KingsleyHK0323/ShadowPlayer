@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import sys
+import time
+from types import SimpleNamespace
 
 
 EXPECTED_UI_SOURCES = (
@@ -164,6 +166,144 @@ def _focus_and_require_inside_viewport(root, dialog, viewport, widget, descripti
     )
 
 
+# OpenAI-Codex_SourceCode05: pass simulated snapshots through the real Teach sampler.
+def _simulated_teach_label(session):
+    from shadowplayer_worker.devices.input_devices import TimedControlHistory
+    from shadowplayer_worker.practice.visual_play import (
+        _control_contributor_sources, _record_teach_input_evidence, _teach_sample_label,
+    )
+
+    history = TimedControlHistory()
+    timestamp = time.monotonic()
+    value = session.last_control_value
+    sources, active = _control_contributor_sources(session.last_control_values)
+    _record_teach_input_evidence(
+        history, session, timestamp, value if value is not None else 0.0,
+        sources, active, has_control=value is not None,
+    )
+    control, sources, active = history.at_snapshot(timestamp)
+    return _teach_sample_label(
+        SimpleNamespace(action=0, ambiguous_short_press_interval_skipped=False),
+        control, sources, active, *history.teach_evidence_between(timestamp, timestamp),
+    )
+
+
+def _require_simulated_label(session, source, value, category) -> None:
+    label = _simulated_teach_label(session)
+    _require(
+        session.last_control_value == value
+        and session.last_control_values == ((source, value),)
+        and session.last_control_sources == frozenset((source,))
+        and not session.unavailable_sources
+        and label == (value, category) and type(label[0]) is float,
+        "An isolated simulated input did not retain its value and Teach source",
+    )
+
+
+def _require_simulated_focus_cleanup(session) -> None:
+    _require(
+        session.poll(focused=False) is None and not session.active
+        and session.last_control_value is None and not session.last_control_values
+        and not session.last_control_sources and not session.pointers.active_count
+        and _simulated_teach_label(session) is None,
+        "Focus loss retained simulated controls or a Teach label",
+    )
+
+
+def _unexpected_native_input(*_args, **_kwargs):
+    raise AssertionError("The hosted input matrix must not construct a real WinMM reader")
+
+
+def _check_simulated_winmm_teach_labels(devices, session_type) -> None:
+    class SimulatedWinMM:
+        def __init__(self, slot):
+            self.slot = slot
+            self.reading = None
+            self.count_calls = 0
+            self.read_slots = []
+
+        def joy_get_num_devs(self):
+            self.count_calls += 1
+            return self.slot + 1
+
+        def joy_get_pos_ex(self, slot):
+            _require(slot == self.slot, "WinMM polled a slot outside the simulated selection")
+            self.read_slots.append(slot)
+            return self.reading
+
+    one_way_sources = {"Accelerator pedal", "Brake pedal", "Clutch pedal", "Throttle lever"}
+    for slot, source in enumerate(EXPECTED_JOYSTICK_SOURCES, start=2):
+        api = SimulatedWinMM(slot)
+        binding = devices.JoystickBinding(source, slot=slot, axis="Y")
+        one_way = source in one_way_sources
+        _require(binding.calibration.unipolar is one_way, "The default axis polarity changed")
+        session = session_type(joystick_backend=devices.WinMMJoystickBackend(api=api))
+        try:
+            session.configure((source,), {source: binding})
+            _require_simulated_focus_cleanup(session)
+            _require(api.count_calls == 0 and not api.read_slots,
+                     "WinMM queried a simulated slot before focus")
+            rest = 0 if one_way else 32767
+            # One-way pedals use their left button at rest for negative control.
+            for axis, buttons, expected in (
+                (rest, 0, 0.0), (65535, 0, 1.0), (0, int(one_way), -1.0),
+            ):
+                api.reading = devices.JoystickReading(
+                    (65535, axis, 0, 0, 0, 0), buttons,
+                    axis_available=(True, True, False, False, False, False),
+                    observed_buttons=frozenset((0, 1)), pov_available=False,
+                )
+                _require(session.poll(focused=True) == expected,
+                         "A simulated WinMM movement did not use its selected axis or button")
+                _require_simulated_label(session, source, expected, "manual_game_controller")
+            _require_simulated_focus_cleanup(session)
+            _require(api.count_calls == 3 and api.read_slots == [slot] * 3,
+                     "WinMM did not limit its reads to the focused selected slot")
+        finally:
+            session.stop()
+
+
+def _check_simulated_canvas_teach_labels(devices, session, canvas, callback_errors) -> None:
+    bridge = session.pointer_bridge
+    cases = (
+        ("mouse", devices.SOURCE_SHARED_POINTER, None),
+        ("touchpad", devices.SOURCE_SHARED_POINTER, None),
+        ("touch", devices.SOURCE_TOUCHSCREEN, None),
+        ("pen", devices.SOURCE_STYLUS, 0.5),
+    )
+    for kind, source, pressure in cases:
+        session.configure((source,))
+        try:
+            geometry = dict(canvas_handle=canvas.winfo_id(), paddle_x=240.0, canvas_width=480.0)
+            session.poll(focused=True, **geometry)
+            _require(bridge.attached and bridge.handle == canvas.winfo_id()
+                     and bridge.enabled_sources == frozenset((source,)),
+                     "The simulated bridge was not bound to its selected canvas and source")
+            _require(_simulated_teach_label(session) is None,
+                     "An unobserved pointer produced a Teach label")
+            for phase, x, value in (
+                ("down", 120, -0.5), ("update", 240, 0.0), ("update", 360, 0.5),
+            ):
+                if kind == "mouse":
+                    canvas.event_generate("<Motion>", x=x, y=150, when="now")
+                    _raise_callback_failure(callback_errors, "simulated_canvas_motion")
+                else:
+                    bridge.emit(devices.PointerInput(kind, 1, x, 150, True,
+                                                     pressure=pressure, phase=phase))
+                pointer_id = 0 if kind == "mouse" else 1
+                _require((kind, pointer_id) in session.pointers._pointers,
+                         "The synthetic pointer did not reach its selected canvas path")
+                expected = value if pressure is None else value * pressure
+                _require(session.poll(focused=True, **geometry) == expected,
+                         "A simulated canvas pointer movement used the wrong direction or strength")
+                _require_simulated_label(session, source, expected, "manual_pointer")
+            _require_simulated_focus_cleanup(session)
+            _require(not bridge.attached and not bridge.enabled_sources,
+                     "Focus loss did not detach the simulated canvas pointer bridge")
+        finally:
+            session.stop()
+
+
 def _run_hosted_ui_check() -> tuple[str, str]:
     _require_hosted_windows()
 
@@ -295,6 +435,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
         with (
             mock_patch(input_devices, "InputDeviceSession", RecordingInputDeviceSession),
             mock_patch(input_devices, "Win32CanvasPointerBridge", SyntheticPointerBridge),
+            mock_patch(input_devices, "WinMMJoystickApi", _unexpected_native_input),
             mock_patch(visual_play, "CanvasCaptureWorker", SyntheticCanvasCaptureWorker),
             mock_patch(messagebox, "showerror", _unexpected_messagebox),
             mock_patch(messagebox, "showinfo", _unexpected_messagebox),
@@ -644,6 +785,9 @@ def _run_hosted_ui_check() -> tuple[str, str]:
                 "One or more synthetic input categories were absent from the active snapshot",
             )
             _pump(root, callback_errors, "canvas_pointer")
+            _require(root.focus_get() is canvas, "The hosted Teach canvas lost focus before the matrix")
+            _check_simulated_winmm_teach_labels(input_devices, original_input_session)
+            _check_simulated_canvas_teach_labels(input_devices, session, canvas, callback_errors)
     finally:
         for session in session_instances:
             session.stop()
@@ -676,6 +820,8 @@ def _main() -> int:
         print(f"INPUTS_UI_FAIL stage=harness code={code} line={line}", file=sys.stderr)
         return 1
     print(f"PYTHON_TK={python_version},{tk_version}")
+    print("INPUTS_UI_CHECK stage=simulated_teach "
+          f"code=joystick10_pointer4_shared_mouse_touchpad line={sys._getframe().f_lineno}")
     print("INPUTS_UI_OK")
     return 0
 
@@ -685,3 +831,4 @@ if __name__ == "__main__":
 
 
 # Signature: OpenAI-Codex_SourceCode02
+# Signature: OpenAI-Codex_SourceCode05

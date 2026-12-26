@@ -227,6 +227,41 @@ def _check_simulated_pointer_teach_labels(canvas_xid, native_source, source, pre
         session.stop()
 
 
+def _check_simulated_touchpad_shared_canvas_labels(canvas):
+    """Generate only canvas-local motion, which Tk shares between mouse and touchpad."""
+    from shadowplayer_worker.devices.input_devices import SOURCE_SHARED_POINTER, InputDeviceSession
+
+    session = InputDeviceSession(joystick_backend=_InertJoystickBackend())
+    session.configure((SOURCE_SHARED_POINTER,))
+    geometry = dict(canvas_handle=canvas.winfo_id(), paddle_x=240.0, canvas_width=float(CANVAS_SIZE[0]))
+
+    def record_motion(event):
+        if event.widget is canvas and event.send_event is True:
+            session.record_shared_pointer(event.x, event.y)
+
+    binding = canvas.bind("<Motion>", record_motion, add="+")
+    try:
+        if not binding:
+            raise RuntimeError("The shared canvas motion binding was not installed")
+        session.poll(focused=True, **geometry)
+        if _simulated_teach_label(session) is not None:
+            raise RuntimeError("An unobserved shared pointer produced a Teach label")
+        for x, value in ((120, -0.5), (240, 0.0), (360, 0.5)):
+            canvas.event_generate("<Motion>", x=x, y=150, sendevent=True, when="now")
+            if session.poll(focused=True, **geometry) != value:
+                raise RuntimeError("Simulated touchpad motion did not map through the shared Tk canvas")
+            _require_simulated_label(session, SOURCE_SHARED_POINTER, value, "manual_pointer")
+
+        _require_focus_cleanup(session)
+        canvas.event_generate("<Motion>", x=360, y=150, sendevent=True, when="now")
+        if session.pointers.active_count or session.last_control_values or _simulated_teach_label(session) is not None:
+            raise RuntimeError("The inactive shared canvas retained a simulated touchpad movement")
+    finally:
+        if binding:
+            canvas.unbind("<Motion>", binding)
+        session.stop()
+
+
 def main(argv=None) -> int:
     arguments = sys.argv[1:] if argv is None else list(argv)
     if arguments:
@@ -412,6 +447,10 @@ def main(argv=None) -> int:
             canvas.winfo_id(), "pen", SOURCE_STYLUS, 0.5,
         )
 
+        stage = "simulated_linux_touchpad_teach"
+        _check_simulated_touchpad_shared_canvas_labels(canvas)
+
+        print("SHADOWPLAYER_LINUX_TOUCHPAD_TEACH_OK mode=simulated path=shared_canvas_pointer")
         print("SHADOWPLAYER_LINUX_TEACH_DEVICE_MATRIX_OK "
               "mode=simulated joystick=10 touchscreen=1 stylus=1")
         print("SHADOWPLAYER_LINUX_INPUTS_OK canvas=1 keyboard=synthetic mouse=synthetic "
@@ -454,6 +493,7 @@ if __name__ == "__main__":
     raise SystemExit(main())
 
 # Signature: OpenAI-Codex_LinuxInputs
+# Signature: OpenAI-Codex_SourceCode05
 # Signature: OpenAI-Codex_LinuxCore
 
 # Signature: OpenAI-Codex_SC01

@@ -125,6 +125,34 @@ class LinuxWorkAreaTests(unittest.TestCase):
         self.assertIsNone(self.read_area())
         self.client._root.get_geometry.assert_not_called()
 
+    # OpenAI-Codex_SourceCode01
+    def test_restricted_linux_adapter_falls_back_without_dynamic_lookup(self):
+        dynamic_lookups = Mock(side_effect=AssertionError("work-area lookup requested restricted state"))
+
+        class OwnedApi:
+            def __getattr__(self, name):
+                return dynamic_lookups(name)
+
+        adapter = OwnedApi()
+        adapter._client = self.client
+        lock = Mock()
+        lock.acquire.return_value = True
+        with (patch.object(placement, "LinuxWindows", OwnedApi),
+              patch.object(placement, "_tk_state", wraps=placement._tk_state) as read_tk_state):
+            self.assertIsNone(placement.settings_work_area(self.root, adapter))
+            read_tk_state.assert_not_called()
+
+            del adapter._client
+            adapter._lock = lock
+            self.assertIsNone(placement.settings_work_area(self.root, adapter))
+            read_tk_state.assert_called_once_with(self.root)
+
+        lock.acquire.assert_called_once_with(blocking=False)
+        lock.release.assert_called_once_with()
+        dynamic_lookups.assert_not_called()
+        self.client._root.get_geometry.assert_not_called()
+        self.client._window.assert_not_called()
+
     def test_remote_or_mismatched_screen_or_peer_is_rejected_before_x11_requests(self):
         for edge, obj, attr, replacement in (
             ("tcp", self.transport, "family", 2),

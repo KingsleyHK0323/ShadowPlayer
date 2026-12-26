@@ -786,6 +786,7 @@ class UpdateServiceTests(unittest.TestCase):
                     if change == "ordinary":
                         destination.chmod(0o755)
                     verified = service.download(offer, destination, consent=True)
+                    self.assertFalse(verified.manual_install_only)
                     if change == "ordinary":
                         self.assertEqual(verified.path.parent.parent, destination)
                         self.assertEqual(list(destination.iterdir()), [verified.path.parent])
@@ -835,12 +836,47 @@ class UpdateServiceTests(unittest.TestCase):
             self.assertEqual(list(destination.iterdir()), [])
             destination.chmod(0o770)
             verified = service.download(offer, destination, consent=True)
+            self.assertTrue(verified.manual_install_only)
             with patch.object(updates.subprocess, "Popen") as launch:
                 with self.assertRaisesRegex(updates.UpdateError, "Open the verified download manually"):
                     service.install(verified, consent=True)
             launch.assert_not_called()
             self.assertEqual(list(destination.iterdir()), [verified.path])
             self.assertEqual(verified.path.read_bytes(), files[offer.url])
+
+            private_under_shared = destination / "private"
+            private_under_shared.mkdir(mode=0o700)
+            nested = service.download(offer, private_under_shared, consent=True)
+            self.assertTrue(nested.manual_install_only)
+            self.assertEqual(nested.path.read_bytes(), files[offer.url])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX ownership is native.")
+    def test_linux_deb_refuses_replacement_with_identical_verified_bytes(self):
+        # OpenAI-Codex_SourceCode02
+        for replace_directory in (False, True):
+            with self.subTest(directory=replace_directory):
+                release, files = fixture(platform="linux")
+                service = updates.UpdateService(Transport([release], files))
+                offer = self.check(service, platform="linux")
+                with tempfile.TemporaryDirectory(dir=Path.home().resolve(strict=True)) as folder:
+                    root = Path(folder)
+                    destination = root / "download"
+                    destination.mkdir(mode=0o700)
+                    verified = service.download(offer, destination, consent=True)
+                    self.assertFalse(verified.manual_install_only)
+                    if replace_directory:
+                        destination.rename(root / "retained")
+                        destination.mkdir(mode=0o700)
+                    else:
+                        verified.path.rename(root / "retained")
+                    verified.path.write_bytes(files[offer.url])
+                    verified.path.chmod(0o600)
+
+                    with patch.object(updates.subprocess, "Popen") as launch:
+                        with self.assertRaisesRegex(updates.UpdateError, "Open the verified download manually"):
+                            service.install(verified, consent=True)
+                        launch.assert_not_called()
+                    self.assertEqual(verified.path.read_bytes(), files[offer.url])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux dispatch selects the DEB handoff.")
     def test_revocation_or_path_replacement_after_verification_blocks_native_handoff(self):

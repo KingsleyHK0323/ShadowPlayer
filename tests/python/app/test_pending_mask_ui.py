@@ -414,14 +414,15 @@ class EmptyStateActionTests(unittest.TestCase):
         install_callbacks(app, ("open_historical_ai_configuration",))
         button = self.add_button(app, "historical_config_button", "historical_configure_ai", "Configure AI…")
         button.invoke()
-        app["configure_ai"].assert_called_once_with()
+        app["configure_ai"].assert_called_once_with(button)
         app["show_page"].assert_not_called()
         app["learning_tabs"].select.return_value = "visual_projects"
         button.invoke()
         app["active_page"] = "home"
         app["learning_tabs"].select.return_value = str(workspace)
         button.invoke()
-        app["configure_ai"].assert_called_once_with()
+        app["configure_ai"].assert_called_once_with(button)
+        app["show_page"].assert_not_called()
 
     def test_learning_teach_action_handles_zero_short_and_ready_models_and_uses_draft_guard(self):
         workspace = object()

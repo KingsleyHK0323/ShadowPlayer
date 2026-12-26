@@ -438,6 +438,32 @@ class RegisteredCanvasTests(unittest.TestCase):
         self.assertEqual(stream.read(0.05), XI2DeviceLost("touch", 7))
         query.assert_called_once_with(7)
 
+    # OpenAI-Codex_SourceCode04
+    def test_replugged_touch_requires_a_fresh_xi2_stream(self):
+        clock = [10.0]
+        stream, devices = self._stream(clock)
+        self.addCleanup(stream.close)
+        self.assertEqual(stream.read(0.01).phase, "down")
+        del devices[7]
+        clock[0] = 10.25
+        self.assertEqual(stream.read(0.01), XI2DeviceLost("touch", 7))
+
+        for source_id in (7, 9):
+            with self.subTest(source_id=source_id):
+                devices[source_id] = device(source_id, "USB Touchscreen", XI.SlavePointer, 2)
+                stream._display.next_event.return_value = envelope(18, source=source_id, detail=10)
+                stream._display.xinput_query_device.reset_mock()
+                self.assertIsNone(stream.read(0.01))
+                stream._display.xinput_query_device.assert_not_called()
+                self.assertFalse(stream._active_touches)
+
+        stream.close()
+        fresh_stream, _fresh_devices = self._stream(clock)
+        self.addCleanup(fresh_stream.close)
+        fresh_stream._display.next_event.return_value = envelope(18, source=7, detail=10)
+        self.assertEqual(fresh_stream.read(0.01).phase, "down")
+        self.assertEqual(fresh_stream._active_touches, {(7, 10)})
+
     def test_empty_device_reply_retires_only_the_held_contact(self):
         clock = [10.0]
         stream, devices = self._stream(clock)

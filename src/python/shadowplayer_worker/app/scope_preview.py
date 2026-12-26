@@ -58,6 +58,17 @@ HOME_SECTION_LABELS = (
 )
 DISPLAY_LANGUAGE_CODES = frozenset(("en-GB", "en-US", "zh-HK", "zh-TW", "zh-CN"))
 
+# OpenAI-Codex_SourceCode03
+_VISUAL_KEYBOARD_RECORDING_HINT = (
+    "Keep focus on the preview. Hold Left or A for left, Right or D for right, or Space or Down for neutral. "
+    "Press Enter while holding the key to record its direction."
+)
+_VISUAL_KEYBOARD_RECORDING_STATUS = (
+    "Keyboard recording active · {0} reviewed example(s) retained. "
+    "Press Enter while holding the direction key in the focused preview. "
+    "After leaving the preview, Record shown example can still save the label without a direction."
+)
+
 
 # OpenAI-Codex_SourceCode01: guide the user without starting Teach or changing capture scope.
 _SIGNAL_REVIEW_CROP_GUIDANCE = {
@@ -6588,8 +6599,7 @@ def main(argv=None, *, _dpi_context_active=False):
     visual_keyboard_focus_button.pack(side="left", padx=2)
     visual_keyboard_focus_hint_label = ttk.Label(
         visual_toolbar_second,
-        text=("Hold Left or A for left, Right or D for right, or Space or Down for neutral. "
-              "Press Enter once per example."),
+        text=_VISUAL_KEYBOARD_RECORDING_HINT,
         wraplength=640, justify="left", style="Muted.TLabel",
     )
     visual_keyboard_focus_hint_label.pack(anchor="w", fill="x", padx=(4, 4), pady=(2, 0))
@@ -14342,7 +14352,7 @@ def main(argv=None, *, _dpi_context_active=False):
         context = visual_alignment_context
         if context is not None and context["source"] == "keyboard":
             visual_project.action_alignment.clear_input_evidence(context["ticket"])
-            status.set("Keyboard focus left the preview. The pending keyboard action was cleared.")
+            status.set("The preview lost keyboard focus and cleared the pending direction.")
         clear_visual_prediction("No current visual prediction. Focus the authorized preview to continue.")
 
     def visual_keyboard_focus_is_ready():
@@ -14395,10 +14405,7 @@ def main(argv=None, *, _dpi_context_active=False):
             )
             return False
         visual_keyboard_focus = True
-        status.set(
-            "Hold Left or A for left, Right or D for right, or Space or Down for neutral. "
-            "Press Enter once per example."
-        )
+        status.set(_VISUAL_KEYBOARD_RECORDING_HINT)
         return True
 
     def reveal_monitor_keyboard_focus(event=None):
@@ -14725,10 +14732,7 @@ def main(argv=None, *, _dpi_context_active=False):
             "Press Pause or Stop to release actions and end this session."
         )
         if source == "keyboard":
-            visual_project_status.set(
-                "Keyboard recording active · {0} reviewed example(s) retained. Choose Record shown example "
-                "or press Enter in the focused preview.".format(len(visual_project.examples))
-            )
+            visual_project_status.set(_VISUAL_KEYBOARD_RECORDING_STATUS.format(len(visual_project.examples)))
         else:
             visual_project_status.set(
                 f"Recording · {len(visual_project.examples)} reviewed example(s) retained; "
@@ -15108,10 +15112,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 and visual_project.recorder.state == "recording"
                 and visual_teach_consent.get() is True
                 and _visual_action_source_token() == "keyboard"):
-            visual_project_status.set(
-                "Keyboard recording active · {0} reviewed example(s) retained. Choose Record shown example "
-                "or press Enter in the focused preview.".format(len(visual_project.examples))
-            )
+            visual_project_status.set(_VISUAL_KEYBOARD_RECORDING_STATUS.format(len(visual_project.examples)))
         update_mouse_record_controls()
 
     def predict_visual_example():
@@ -15171,6 +15172,15 @@ def main(argv=None, *, _dpi_context_active=False):
             detail = f"{name} · 0 same-source examples. {detail} No input was sent."
         if chosen not in (None, "no_action") and source is None:
             detail = "The chosen action source is not enabled. " + detail
+        elif (type(prediction) is VisualPrediction
+                and source == prediction.action_source == "keyboard"
+                and prediction.status == "supported" and prediction.action_reason == "supported"
+                and type(prediction.action_support_count) is int and prediction.action_support_count >= 2
+                and type(prediction.action) in (int, float) and -1 < prediction.action < 1):
+            detail = (
+                "View-only keyboard prediction. Sending one direction requires exactly -1 or +1 "
+                "and separate confirmation. {0}"
+            ).format(detail)
         visual_prediction_text.set(detail)
         status.set("Local visual result shown. It is a suggestion only. No input was sent.")
         update_one_direction_controls()
@@ -21652,14 +21662,12 @@ def main(argv=None, *, _dpi_context_active=False):
                         status.set(f"Accepted one label ({model.sample_count} collected); more varied labels are needed to train.")
             elif accepted:
                 status.set(
-                    "Suggestion review was recorded, but the training label was not added. "
-                    "The row limit, sample mapping, or frozen model prevented a safe update; export or remove a row first."
+                    "Acceptance was recorded without adding a training label. "
+                    "This suggestion is already reviewed and cannot be used again. "
+                    "Exporting only saves a copy of the current data."
                 )
                 try:
-                    append_log_event(
-                        "AI review: user accepted the suggestion, but the application-level "
-                        "sample capacity/provenance or frozen-model preflight prevented a training change."
-                    )
+                    append_log_event("AI review: acceptance was recorded without adding a training label.")
                 except Exception:
                     pass
             else:
