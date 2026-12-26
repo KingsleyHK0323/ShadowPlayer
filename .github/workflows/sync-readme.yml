@@ -132,8 +132,11 @@ jobs:
         run: python3 -B "$SRC/.github/sync/release_data.py" --out "$OUT"
 
       - name: Update README and Change Log draft
+        id: draft
         shell: bash
-        run: python3 -B "$SRC/.github/sync/release_notes.py" --source "$SRC" --out "$OUT" --write --draft "$DRAFT"
+        run: |
+          python3 -B "$SRC/.github/sync/release_notes.py" --source "$SRC" --out "$OUT" --write --draft "$DRAFT"
+          [[ -f "$DRAFT" && ! -L "$DRAFT" && -s "$DRAFT" ]]
 
       - name: Commit permitted documentation or prepare a review patch
         id: sync
@@ -269,9 +272,20 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+      # This artifact is for manual review only. No release is sent or published.
+      - name: Upload release draft for manual review only
+        if: always() && steps.draft.outcome == 'success'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: shadowplayer-release-draft-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.DRAFT }}
+          if-no-files-found: error
+          retention-days: 3
+
       - name: Report blocked automatic documentation update
         if: steps.sync.outputs.fallback == 'true'
         shell: bash
         run: |
           echo '::error::Automatic Source_Code documentation update was blocked; review the uploaded patch artifact.'
           exit 1
+# Signature: OpenAI-Codex_GitHubREPOManager02

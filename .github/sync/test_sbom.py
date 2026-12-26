@@ -4,11 +4,12 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
 
-from sbom import SbomError, build_bom, render_bom, write_bom
+from sbom import SbomError, _linux_wheels, build_bom, render_bom, write_bom
 
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
@@ -25,12 +26,39 @@ EXPECTED_PYTHON = {
 }
 
 
+TEST_LINUX_WHEELS = (
+    ("altgraph", "altgraph", "0.17.5", "altgraph-0.17.5-py2.py3-none-any.whl",
+     "f3a22400bce1b0c701683820ac4f3b159cd301acab067c51c653e06961600597"),
+    ("packaging", "packaging", "26.0", "packaging-26.0-py3-none-any.whl",
+     "b36f1fef9334a5588b4166f8bcd26a14e521f2b55e6b9de3aaa80d3ff7a37529"),
+    ("Pillow", "Pillow", "13.0.0",
+     "pillow-13.0.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+     "e91c2b1cbeae768c98752e67e717e283d68dae45717b41f2d91eaee648e37b7d"),
+    ("PyInstaller", "PyInstaller", "6.22.3",
+     "pyinstaller-6.22.3-py3-none-manylinux2014_x86_64.whl",
+     "451a4ae14b719365bf1a2f0a99dae7b3463060061c3a394c70d5264cfb439528"),
+    ("pyinstaller-hooks-contrib", "pyinstaller-hooks-contrib", "2026.9",
+     "pyinstaller_hooks_contrib-2026.9-py3-none-any.whl",
+     "fb3e67dd64122561724c48ad0366ac9e8c16e638b63bf7d85de03bf3fdbf06c3"),
+    ("python-xlib", "python-xlib", "0.33",
+     "python_xlib-0.33-py2.py3-none-any.whl",
+     "c3534038d42e0df2f1392a1b30a15a4ff5fdc2b86cfa94f072bf11b10a164398"),
+    ("setuptools", "setuptools", "82.0.1", "setuptools-82.0.1-py3-none-any.whl",
+     "a59e362652f08dcd477c78bb6e7bd9d80a7995bc73ce773050228a348ce2e5bb"),
+    ("six", "six", "1.17.0", "six-1.17.0-py2.py3-none-any.whl",
+     "4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274"),
+)
+
+
 def _write_fixture(root: Path, requirements: str, project: str, *, pil_source: str = "from PIL import Image\n") -> None:
     (root / ".git").mkdir(parents=True, exist_ok=True)
     (root / ".git" / "HEAD").write_text("1" * 40 + "\n", encoding="utf-8")
     lock = root / "packaging" / "windows" / "beta" / "requirements-build.txt"
     lock.parent.mkdir(parents=True, exist_ok=True)
     lock.write_text(requirements, encoding="utf-8")
+    linux = root / "packaging" / "linux" / "dependencies.py"
+    linux.parent.mkdir(parents=True, exist_ok=True)
+    linux.write_text(f"PINNED_WHEELS = {TEST_LINUX_WHEELS!r}\n", encoding="utf-8")
     project_path = root / "src" / "dotnet" / "ShadowPlayer.Host" / "ShadowPlayer.Host.csproj"
     project_path.parent.mkdir(parents=True, exist_ok=True)
     project_path.write_text(project, encoding="utf-8")
@@ -57,15 +85,23 @@ class SbomContractTests(unittest.TestCase):
         bom = build_bom(SOURCE_ROOT, timestamp=FIXED_TIME)
         self.assertEqual(bom["specVersion"], "1.6")
         self.assertEqual(bom["bomFormat"], "CycloneDX")
-        python = {
-            item["name"].lower(): (
-                item["version"],
-                next(value["content"] for value in item["hashes"] if value["alg"] == "SHA-256"),
-            )
-            for item in bom["components"]
-            if item.get("purl", "").startswith("pkg:pypi/")
-        }
-        self.assertEqual(python, EXPECTED_PYTHON)
+        python = {item["purl"]: item for item in bom["components"]
+                  if item.get("purl", "").startswith("pkg:pypi/")}
+        self.assertEqual(len(python), len({item["bom-ref"] for item in python.values()}))
+        for name, (version, digest) in EXPECTED_PYTHON.items():
+            component = python[f"pkg:pypi/{name}@{version}"]
+            records = [json.loads(prop["value"]) for prop in component["properties"]
+                       if prop["name"] == "shadowplayer:wheel-evidence"]
+            self.assertIn(("windows-build", digest),
+                          {(record["platform"], record["sha256"]) for record in records})
+        for name, _distribution, version, filename, digest in TEST_LINUX_WHEELS:
+            key = re.sub(r"[-_.]+", "-", name).lower()
+            component = python[f"pkg:pypi/{key}@{version}"]
+            records = [json.loads(prop["value"]) for prop in component["properties"]
+                       if prop["name"] == "shadowplayer:wheel-evidence"]
+            self.assertIn({"platform": "linux-x86_64-build", "source": "packaging/linux/dependencies.py",
+                           "filename": filename, "sha256": digest}, records)
+            self.assertIn(digest, {value["content"] for value in component["hashes"]})
         projects = [item for item in bom["components"] if item["name"] == "ShadowPlayer.Host"]
         self.assertEqual(len(projects), 1)
         properties = projects[0]["properties"]
@@ -83,6 +119,57 @@ class SbomContractTests(unittest.TestCase):
         self.assertNotIn('"licenses"', rendered)
         self.assertNotIn(str(SOURCE_ROOT), rendered)
         self.assertIn("Not established by this source inventory.", rendered)
+
+    def test_linux_declaration_is_required_and_strict(self) -> None:
+        valid = f"PINNED_WHEELS = {TEST_LINUX_WHEELS!r}\n"
+        invalid = (
+            "",
+            "PINNED_WHEELS = tuple()\n",
+            valid + valid,
+            valid + "PINNED_WHEELS += ()\n",
+            valid.replace("f3a22400", "not-a-hash", 1),
+            valid.replace("altgraph-0.17.5-py2.py3-none-any.whl", "altgraph-0.17.5-py3-none-win_amd64.whl", 1),
+            f"PINNED_WHEELS = {TEST_LINUX_WHEELS[:-1]!r}\n",
+            f"PINNED_WHEELS = {(*TEST_LINUX_WHEELS, TEST_LINUX_WHEELS[0])!r}\n",
+            "PINNED_WHEELS = __import__('os').getcwd()\n",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _write_fixture(root, _requirement(), _project())
+            declaration = root / "packaging" / "linux" / "dependencies.py"
+            with self.assertRaises(SbomError):
+                _linux_wheels(declaration.with_name("missing.py"))
+            for text in invalid:
+                with self.subTest(text=text[:40]):
+                    declaration.write_text(text, encoding="utf-8")
+                    with self.assertRaises(SbomError):
+                        build_bom(root, timestamp=FIXED_TIME)
+
+    def test_platform_hashes_share_one_ref_and_keep_their_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _write_fixture(root, _requirement("Pillow", "13.0.0", "b" * 64), _project())
+            bom = build_bom(root, timestamp=FIXED_TIME)
+            matches = [item for item in bom["components"] if item.get("purl") == "pkg:pypi/pillow@13.0.0"]
+            self.assertEqual(len(matches), 1)
+            component = matches[0]
+            records = [json.loads(prop["value"]) for prop in component["properties"]
+                       if prop["name"] == "shadowplayer:wheel-evidence"]
+            self.assertEqual({record["platform"] for record in records},
+                             {"windows-build", "linux-x86_64-build"})
+            self.assertEqual({record["sha256"] for record in records},
+                             {value["content"] for value in component["hashes"]})
+            self.assertEqual(bom["dependencies"][0]["dependsOn"].count(component["bom-ref"]), 1)
+
+    def test_different_platform_versions_remain_distinct(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _write_fixture(root, _requirement("Pillow", "12.0.0", "b" * 64), _project())
+            bom = build_bom(root, timestamp=FIXED_TIME)
+            refs = [item["bom-ref"] for item in bom["components"]
+                    if item.get("purl", "").startswith("pkg:pypi/pillow@")]
+            self.assertEqual(set(refs), {"pkg:pypi/pillow@12.0.0", "pkg:pypi/pillow@13.0.0"})
+            self.assertEqual(len(refs), 2)
 
     def test_fixed_timestamp_produces_stable_serial_and_bytes(self) -> None:
         first = render_bom(build_bom(SOURCE_ROOT, timestamp=FIXED_TIME))
@@ -235,3 +322,4 @@ class SbomContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+# Signature: OpenAI-Codex_GitHubREPOManager02

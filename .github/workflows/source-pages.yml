@@ -13,6 +13,7 @@ on:
       - .github/workflows/source-pages.yml
       - .github/workflows/sync-readme.yml
       - packaging/windows/beta/requirements-build.txt
+      - packaging/linux/dependencies.py
       - src/dotnet/ShadowPlayer.Host/ShadowPlayer.Host.csproj
   release:
     types:
@@ -397,3 +398,4 @@ jobs:
       - name: Deploy verified website artifact
         id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+# Signature: OpenAI-Codex_GitHubREPOManager02

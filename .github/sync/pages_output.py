@@ -130,6 +130,17 @@ JS_LOAD_EXPRESSION_RE = re.compile(
     r"\bnew\s+(?:URL|Request)\s*\(\s*)\Z",
     re.IGNORECASE,
 )
+ROUTE_DOWNLOAD_LABEL_RE = re.compile(
+    r'(?m)^(?P<indent>[ \t]*)const objectUrl = URL\.createObjectURL\(blob\);\r?\n'
+    r'(?P=indent)const download = document\.createElement\("a"\);\r?\n'
+    r'(?P=indent)download\.href = objectUrl;\r?\n'
+    r'(?P=indent)download\.download = "(?P<label>shadowplayer-route-demo\.json)";\r?\n'
+    r'(?P=indent)download\.hidden = true;\r?\n'
+    r'(?P=indent)root\.append\(download\);\r?\n'
+    r'(?P=indent)download\.click\(\);\r?\n'
+    r'(?P=indent)download\.remove\(\);\r?\n'
+    r'(?P=indent)window\.setTimeout\(\(\) => URL\.revokeObjectURL\(objectUrl\), 1000\);[ \t]*\r?$'
+)
 CSS_URL_RE = re.compile(r"url\(\s*(?:\"([^\"]+)\"|'([^']+)'|([^)'\"]+))\s*\)", re.I)
 CSS_IMPORT_RE = re.compile(r"@import\s+(?:url\(\s*)?['\"]([^'\"]+)['\"]", re.I)
 SECRET_RE = re.compile(
@@ -491,12 +502,39 @@ def _strip_js_comments(text: str) -> str:
     return "".join(output)
 
 
+def _js_code_at_offset(text: str, offset: int) -> bool:
+    """Reject a label context inside a quoted or ambiguous multiline literal."""
+    quote: str | None = None
+    index = 0
+    while index < offset:
+        character = text[index]
+        if quote is not None:
+            if character == "\\":
+                index += 2
+                continue
+            if character == quote:
+                quote = None
+            elif quote != chr(96) and character in "\r\n":
+                return False
+        elif character in {"'", '"', chr(96)}:
+            quote = character
+        index += 1
+    return quote is None
+
+
 def _extract_js_references(text: str, parent_path: str = "") -> tuple[str, ...]:
     uncommented = _strip_js_comments(text)
     label_references = LEARNING_DATA_LABEL_REFERENCES.get(parent_path, frozenset())
+    download_span = None
+    if parent_path == "assets/route-demo.js":
+        contexts = list(ROUTE_DOWNLOAD_LABEL_RE.finditer(uncommented))
+        if len(contexts) == 1 and _js_code_at_offset(uncommented, contexts[0].start()):
+            download_span = contexts[0].span("label")
     found: list[str] = []
     for match in JS_RESOURCE_RE.finditer(uncommented):
         path = match.group("path")
+        if download_span is not None and match.span("path") == download_span:
+            continue
         if urlsplit(path).path in label_references:
             prefix = uncommented[: match.start()]
             if not JS_LOAD_EXPRESSION_RE.search(prefix):
@@ -1286,3 +1324,4 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+# Signature: OpenAI-Codex_GitHubREPOManager02

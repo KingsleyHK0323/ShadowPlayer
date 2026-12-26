@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import json
 import os
@@ -185,6 +186,81 @@ def _requirements(text: str) -> list[dict[str, str]]:
     return result
 
 
+LINUX_WHEEL_NAMES = frozenset((
+    "altgraph", "packaging", "pillow", "pyinstaller", "pyinstaller-hooks-contrib",
+    "python-xlib", "setuptools", "six",
+))
+MAX_LINUX_DECLARATION_BYTES = 128 * 1024
+MAX_LINUX_AST_NODES = 20000
+
+
+def _linux_wheels(path: Path) -> list[dict[str, str]]:
+    """Read the fixed Linux wheel declaration without importing or executing it."""
+    try:
+        tree = ast.parse(_read_text(path, MAX_LINUX_DECLARATION_BYTES), filename="linux-dependencies")
+    except (SyntaxError, ValueError, RecursionError):
+        raise SbomError("linux_wheel_declaration_invalid") from None
+
+    nodes = []
+    for node in ast.walk(tree):
+        if len(nodes) >= MAX_LINUX_AST_NODES:
+            raise SbomError("linux_wheel_declaration_invalid")
+        nodes.append(node)
+    declarations = [
+        node for node in tree.body
+        if isinstance(node, ast.Assign) and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "PINNED_WHEELS"
+    ]
+    stores = [
+        node for node in nodes if isinstance(node, ast.Name) and node.id == "PINNED_WHEELS"
+        and isinstance(node.ctx, (ast.Store, ast.Del))
+    ]
+    other_binding = any(
+        (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+         and node.name == "PINNED_WHEELS")
+        or (isinstance(node, ast.arg) and node.arg == "PINNED_WHEELS")
+        or (isinstance(node, ast.alias) and (node.asname or node.name.split(".")[0]) == "PINNED_WHEELS")
+        for node in nodes
+    )
+    if (len(declarations) != 1 or len(stores) != 1
+            or stores[0] is not declarations[0].targets[0] or other_binding
+            or not isinstance(declarations[0].value, ast.Tuple)):
+        raise SbomError("linux_wheel_declaration_invalid")
+
+    result = []
+    seen = set()
+    for row in declarations[0].value.elts:
+        if (not isinstance(row, ast.Tuple) or len(row.elts) != 5
+                or any(not isinstance(value, ast.Constant) or type(value.value) is not str
+                       for value in row.elts)):
+            raise SbomError("linux_wheel_declaration_invalid")
+        name, distribution, version, filename, digest = (value.value for value in row.elts)
+        if (not NAME_RE.fullmatch(name) or not NAME_RE.fullmatch(distribution)
+                or _normalise(name) != _normalise(distribution)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_]{0,127}", version)
+                or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or not filename.endswith(".whl") or len(filename) > 255):
+            raise SbomError("linux_wheel_declaration_invalid")
+        parts = filename[:-4].split("-")
+        tag = r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*"
+        if (len(parts) != 5 or _normalise(parts[0]) != _normalise(name)
+                or parts[1] != version or not all(re.fullmatch(tag, part) for part in parts[2:])):
+            raise SbomError("linux_wheel_declaration_invalid")
+        platforms = parts[4].split(".")
+        linux_tag = r"(?:manylinux(?:[0-9]+|_[0-9]+_[0-9]+)|musllinux_[0-9]+_[0-9]+|linux)_x86_64"
+        if platforms != ["any"] and not all(re.fullmatch(linux_tag, value) for value in platforms):
+            raise SbomError("linux_wheel_declaration_invalid")
+        key = _normalise(name)
+        if key in seen:
+            raise SbomError("linux_wheel_declaration_invalid")
+        seen.add(key)
+        result.append({"name": name, "key": key, "version": version,
+                       "filename": filename, "sha256": digest})
+    if seen != LINUX_WHEEL_NAMES:
+        raise SbomError("linux_wheel_declaration_invalid")
+    return result
+
+
 def _tag(element: ET.Element) -> str:
     return element.tag.rsplit("}", 1)[-1]
 
@@ -322,6 +398,7 @@ def build_bom(source_root: str | os.PathLike[str], *, timestamp: str | None = No
     commit = _commit(source)
     lock = source / "packaging" / "windows" / "beta" / "requirements-build.txt"
     python_packages = _requirements(_read_text(lock))
+    linux_packages = _linux_wheels(source / "packaging" / "linux" / "dependencies.py")
     projects, nuget = _dotnet(source)
     pillow_evidence = _pillow_imports(source)
     if not pillow_evidence:
@@ -335,24 +412,44 @@ def build_bom(source_root: str | os.PathLike[str], *, timestamp: str | None = No
     components: list[dict[str, object]] = []
     root_deps: list[str] = []
     project_deps: dict[str, list[str]] = {}
-    for item in python_packages:
-        ref = _purl("pypi", item["key"], item["version"])
+    wheel_groups: dict[tuple[str, str], dict[str, object]] = {}
+    python_evidence = []
+    for packages, platform, source_path in (
+        (python_packages, "windows-build", "packaging/windows/beta/requirements-build.txt"),
+        (linux_packages, "linux-x86_64-build", "packaging/linux/dependencies.py"),
+    ):
+        for item in packages:
+            key = (item["key"], item["version"])
+            group = wheel_groups.setdefault(key, {"name": item["name"], "evidence": []})
+            record = {"platform": platform, "source": source_path, "sha256": item["sha256"]}
+            if "filename" in item:
+                record["filename"] = item["filename"]
+            group["evidence"].append(record)
+            python_evidence.append((*key, platform, source_path, item.get("filename", ""), item["sha256"]))
+
+    for (key, version), group in sorted(wheel_groups.items()):
+        ref = _purl("pypi", key, version)
+        records = group["evidence"]
         properties = [
             _prop("shadowplayer:dependency-scope", "build"),
-            _prop("shadowplayer:evidence-source", "packaging/windows/beta/requirements-build.txt"),
-            _prop("shadowplayer:hash-meaning", "Declared source lock hash; package bytes were not downloaded or reverified."),
+            _prop("shadowplayer:hash-meaning", "Declared source lock hashes; package bytes were not downloaded or reverified."),
         ]
-        if item["key"] == "pillow":
+        for source_path in sorted({record["source"] for record in records}):
+            properties.append(_prop("shadowplayer:evidence-source", source_path))
+        for record in records:
+            properties.append(_prop("shadowplayer:wheel-evidence", json.dumps(record, sort_keys=True, separators=(",", ":"))))
+        if key == "pillow":
             properties.append(_prop("shadowplayer:runtime-use", "PIL is imported by source; installer contents are not established."))
             properties.extend(_prop("shadowplayer:runtime-source-evidence", path) for path in pillow_evidence[:128])
         components.append({
             "type": "library",
-            "name": item["name"],
-            "version": item["version"],
+            "name": group["name"],
+            "version": version,
             "scope": "required",
             "bom-ref": ref,
             "purl": ref,
-            "hashes": [{"alg": "SHA-256", "content": item["sha256"]}],
+            "hashes": [{"alg": "SHA-256", "content": digest}
+                       for digest in sorted({record["sha256"] for record in records})],
             "properties": properties,
         })
         root_deps.append(ref)
@@ -406,7 +503,7 @@ def build_bom(source_root: str | os.PathLike[str], *, timestamp: str | None = No
     )
     evidence = {
         "commit": commit,
-        "python": sorted((x["key"], x["version"], x["sha256"]) for x in python_packages),
+        "python": sorted(python_evidence),
         "projects": sorted((str(x["name"]), tuple(x["frameworks"])) for x in projects),
         "nuget": sorted((x["name"].casefold(), x["version"], x["project_ref"]) for x in nuget),
         "pillow": pillow_evidence,
@@ -533,3 +630,4 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+# Signature: OpenAI-Codex_GitHubREPOManager02

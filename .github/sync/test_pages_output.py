@@ -223,6 +223,57 @@ class PublicPageTests(unittest.TestCase):
                 {"assets/diagrams/diagram.js", "assets/diagrams/presets.json"},
             )
 
+    def test_route_download_label_requires_exact_blob_context(self) -> None:
+        block = "\n".join((
+            'const objectUrl = URL.createObjectURL(blob);',
+            'const download = document.createElement("a");',
+            'download.href = objectUrl;',
+            'download.download = "shadowplayer-route-demo.json";',
+            'download.hidden = true;',
+            'root.append(download);',
+            'download.click();',
+            'download.remove();',
+            'window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);',
+        ))
+        label = "shadowplayer-route-demo.json"
+        parent = "assets/route-demo.js"
+        self.assertEqual(_extract_js_references(block, parent), ())
+        self.assertEqual(_extract_js_references(block, "assets/other.js"), (label,))
+        for ambiguous in (
+            block.replace('document.createElement("a")', 'document.createElement("img")'),
+            block.replace("download.href = objectUrl;", "download.href = remoteUrl;"),
+            block.replace("download.click();", "download.src = remoteUrl;"),
+            "const example = " + chr(96) + "\n" + block + "\n" + chr(96) + ";",
+            block + "\n" + block,
+        ):
+            with self.subTest(context=ambiguous[:60]):
+                self.assertIn(label, _extract_js_references(ambiguous, parent))
+
+        for reference in (
+            'fetch("shadowplayer-route-demo.json")',
+            'import("shadowplayer-route-demo.json")',
+            'new URL("shadowplayer-route-demo.json", import.meta.url)',
+            'other.href = "shadowplayer-route-demo.json";',
+            'other.src = "shadowplayer-route-demo.json";',
+            'download.download = "other.json";',
+        ):
+            expected = "other.json" if "other.json" in reference else label
+            with self.subTest(reference=reference):
+                self.assertIn(expected, _extract_js_references(block + "\n" + reference, parent))
+
+    def test_route_download_label_does_not_hide_missing_loaded_asset(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            site = Path(temporary)
+            (site / "assets").mkdir()
+            (site / "404.html").write_text("<p>Not found</p>", encoding="utf-8")
+            (site / "index.html").write_text('<script src="assets/route-demo.js"></script>', encoding="utf-8")
+            (site / "assets" / "route-demo.js").write_text(
+                'fetch("shadowplayer-route-demo.json");\n', encoding="utf-8",
+            )
+            tracked = {"index.html", "404.html", "assets/route-demo.js"}
+            with self.assertRaisesRegex(OutputError, "untracked asset"):
+                _collect_asset_closure(site, tracked, {"index.html"})
+
     def test_learning_labels(self) -> None:
         cases = (
             ("app-ui/learning-data.mjs", 'const names = ["manifest.json", "samples.json"];'),
@@ -534,3 +585,4 @@ class DocumentAndBoundaryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+# Signature: OpenAI-Codex_GitHubREPOManager02
