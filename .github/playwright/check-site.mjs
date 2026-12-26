@@ -767,6 +767,81 @@ async function waitForFilmNavigationTarget(page, route, expectedTitle, dictionar
   return { selector, ready, stable, first, second };
 }
 
+// Snapshot the same conditions during readiness polling and timeout diagnosis.
+function readTourJumpState({ expectedUrl, expectedTitle, expectedMime, waitForReady }) {
+  const player = document.querySelector("[data-film-player]");
+  const video = player?.querySelector(":scope > video[data-film-video]");
+  const selected = document.querySelector('[data-film-select="01-tour"]');
+  const title = player?.querySelector("[data-film-player-title]");
+  const mp4Sources = [...(video?.querySelectorAll('source[type="video/mp4"]') || [])];
+  const mp4SourceMatches = mp4Sources.length === 1 && mp4Sources[0].src === expectedUrl;
+  const nativeSupport = video?.canPlayType(expectedMime) || "";
+  const download = player?.querySelector('a[data-film-download="mp4"]');
+  const expectedFilename = new URL(expectedUrl).pathname.split("/").pop();
+  const downloadAvailable = Boolean(download && !download.hidden && download.href === expectedUrl &&
+    download.download === expectedFilename && download.getClientRects().length > 0);
+  const visible = Boolean(player && !player.hidden && getComputedStyle(player).display !== "none");
+  const selectedTitleMatches = title?.tagName === "H3" && title.textContent.trim() === expectedTitle;
+  const cardCount = document.querySelectorAll("[data-film-select]").length;
+  const pressed = selected?.getAttribute("aria-pressed") === "true";
+  const paused = video?.paused === true;
+  const sourceMatches = video?.currentSrc === expectedUrl;
+  const loadedMetadata = Boolean(video && video.readyState >= 1 && video.error === null);
+  const videoWidth = video?.videoWidth ?? 0;
+  const videoHeight = video?.videoHeight ?? 0;
+  const durationSeconds = video?.duration ?? NaN;
+  const ready = visible && cardCount === 4 && pressed && selectedTitleMatches && paused && mp4SourceMatches &&
+    (nativeSupport ? sourceMatches && loadedMetadata && Number.isFinite(videoWidth) && videoWidth > 0 &&
+      Number.isFinite(videoHeight) && videoHeight > 0 && Number.isFinite(durationSeconds) &&
+      durationSeconds >= 1 && durationSeconds <= 600 : downloadAvailable);
+  if (waitForReady && !ready) return false;
+
+  const active = document.activeElement;
+  const focus = active === video ? "video" : active?.matches("[data-film-jump]") ? "jump"
+    : player?.contains(active) ? "player-control" : active === document.body ? "body" : "elsewhere";
+  return {
+    selectedId: selected?.dataset.filmSelect || "",
+    selected: pressed,
+    selectedTitleMatches,
+    visible,
+    cardCount,
+    nativeSupport,
+    mp4SourceCount: mp4Sources.length,
+    mp4SourceMatches,
+    downloadAvailable,
+    sourceMatches,
+    loadedMetadata,
+    hasMediaError: !video || video.error !== null,
+    mediaErrorCode: video?.error?.code ?? null,
+    paused,
+    videoWidth,
+    videoHeight,
+    durationSeconds,
+    readyState: video?.readyState ?? null,
+    networkState: video?.networkState ?? null,
+    focus,
+  };
+}
+
+function describeTourJumpWait(state, diagnostics) {
+  const requests = diagnostics.tourMp4RequestRecords;
+  const statuses = [...new Set(requests.flatMap((record) => record.response ? [record.response.status] : []))];
+  const failures = diagnostics.deferredTourMp4Aborts.length + diagnostics.tourMp4UnscopedFailures.length;
+  let stage;
+  if (!state.visible || !state.selected || !state.selectedTitleMatches || state.cardCount !== 4) stage = "selection";
+  else if (!state.paused) stage = "unexpected-playback";
+  else if (!state.mp4SourceMatches) stage = "source-element";
+  else if (!state.nativeSupport) stage = "download-fallback";
+  else if (state.mediaErrorCode !== null) stage = state.mediaErrorCode === 3 ? "media-decode" : "media-error";
+  else if (!requests.length) stage = "no-mp4-request";
+  else if (!statuses.length) stage = "no-mp4-http-response";
+  else if (!state.sourceMatches) stage = "current-source";
+  else if (!state.loadedMetadata || !state.videoWidth || !state.videoHeight ||
+    !Number.isFinite(state.durationSeconds) || state.durationSeconds < 1 || state.durationSeconds > 600) stage = "native-metadata";
+  else stage = "ready-after-deadline";
+  return `Stage=${stage}, focus=${state.focus}, requests=${requests.length}, HTTP=${statuses.join("/") || "none"}, requestFailures=${failures}, readyState=${state.readyState}, networkState=${state.networkState}, mediaError=${state.mediaErrorCode ?? "none"}, paused=${state.paused}, size=${state.videoWidth}x${state.videoHeight}.`;
+}
+
 async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAssetRequests, diagnostics) {
   const pageLang = await page.locator("html").getAttribute("lang").catch(() => "") || "";
   const expectedTitle = await expectedFilmSectionTitle(pageLang);
@@ -915,11 +990,13 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
     probe(engine, route, viewport, "film-jump-control", jumpValid,
       `Count=${snapshot.jumpCount}, tag=${snapshot.jumpTag || "missing"}, width=${snapshot.jumpSize[0].toFixed(2)}, height=${snapshot.jumpSize[1].toFixed(2)}, lang=${pageLang || "missing"}, labelMatch=${snapshot.jumpLabel === expectedTitle}, visible=${snapshot.jumpVisible} (${snapshot.jumpVisibleReason}), inViewport=${snapshot.jumpInViewport}, stable=${navigation.stable}, dictionaryHTTP=${diagnostics.filmStringsState.status ?? "missing"}, title copies=${snapshot.jumpTitleCount}.`);
     if (!jumpValid) return;
+    let selectionProbeReported = false;
+    let stage = "focus-jump";
     try {
       const jump = page.locator("[data-film-jump]");
-      await jump.focus();
-      if (viewport === "desktop" || viewport === "mobile") {
-        diagnostics.tourMp4CloseWindow.selectionStartedAt = Date.now();
+      await jump.focus({ timeout: 3_000 });
+      if (!await jump.evaluate((node) => document.activeElement === node)) {
+        throw new Error("The film jump did not receive keyboard focus.");
       }
       const nativeSupportBeforeSelection = await page.evaluate((expectedMime) => {
         const video = document.querySelector("[data-film-player] video[data-film-video]");
@@ -928,61 +1005,36 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
       const fullAssetProofPromise = nativeSupportBeforeSelection
         ? verifyPublishedTourMp4().catch(() => null)
         : Promise.resolve(null);
+      if (viewport === "desktop" || viewport === "mobile") {
+        diagnostics.tourMp4CloseWindow.selectionStartedAt = Date.now();
+      }
+      stage = "press-enter";
       await page.keyboard.press("Enter");
-      await page.waitForFunction(({ expectedUrl, expectedTitle, expectedMime }) => {
-        const player = document.querySelector("[data-film-player]");
-        const video = player?.querySelector(":scope > video[data-film-video]");
-        const selected = document.querySelector('[data-film-select="01-tour"]');
-        const playerTitle = player?.querySelector("[data-film-player-title]");
-        const mp4Sources = [...(video?.querySelectorAll('source[type="video/mp4"]') || [])];
-        const mp4SourceMatches = mp4Sources.length === 1 && mp4Sources[0].src === expectedUrl;
-        const nativeSupport = video?.canPlayType(expectedMime) || "";
-        const download = player?.querySelector('a[data-film-download="mp4"]');
-        const expectedFilename = new URL(expectedUrl).pathname.split("/").pop();
-        const downloadAvailable = Boolean(download && !download.hidden && download.href === expectedUrl &&
-          download.download === expectedFilename && download.getClientRects().length > 0);
-        const cards = document.querySelectorAll("[data-film-select]");
-        const visible = Boolean(player && !player.hidden && getComputedStyle(player).display !== "none");
-        const selectedAndVisible = visible && cards.length === 4 && selected?.getAttribute("aria-pressed") === "true" &&
-          playerTitle?.tagName === "H3" && playerTitle.textContent.trim() === expectedTitle && video?.paused === true && mp4SourceMatches;
-        const nativeMetadataReady = Boolean(video && video.currentSrc === expectedUrl && video.readyState >= 1 &&
-          video.error === null && Number.isFinite(video.videoWidth) && video.videoWidth > 0 &&
-          Number.isFinite(video.videoHeight) && video.videoHeight > 0 && Number.isFinite(video.duration) &&
-          video.duration >= 1 && video.duration <= 600);
-        return selectedAndVisible && (nativeSupport ? nativeMetadataReady : downloadAvailable);
-      }, { expectedUrl: TOUR_MP4_URL, expectedTitle: expectedTourTitle, expectedMime: TOUR_MP4_MIME }, { timeout: TOUR_MP4_READY_TIMEOUT_MS });
-      const playbackState = await page.evaluate(({ expectedUrl, expectedTitle, expectedMime }) => {
-        const player = document.querySelector("[data-film-player]");
-        const video = player?.querySelector(":scope > video[data-film-video]");
-        const selected = document.querySelector('[data-film-select="01-tour"]');
-        const playerTitle = player?.querySelector("[data-film-player-title]");
-        const mp4Sources = [...(video?.querySelectorAll('source[type="video/mp4"]') || [])];
-        const mp4SourceMatches = mp4Sources.length === 1 && mp4Sources[0].src === expectedUrl;
-        const nativeSupport = video?.canPlayType(expectedMime) || "";
-        const download = player?.querySelector('a[data-film-download="mp4"]');
-        const expectedFilename = new URL(expectedUrl).pathname.split("/").pop();
-        const downloadAvailable = Boolean(download && !download.hidden && download.href === expectedUrl &&
-          download.download === expectedFilename && download.getClientRects().length > 0);
-        return {
-          selectedId: selected?.dataset.filmSelect || "",
-          selected: selected?.getAttribute("aria-pressed") === "true",
-          selectedTitleMatches: playerTitle?.tagName === "H3" && playerTitle.textContent.trim() === expectedTitle,
-          visible: Boolean(player && !player.hidden && getComputedStyle(player).display !== "none"),
-          nativeSupport,
-          mp4SourceCount: mp4Sources.length,
-          mp4SourceMatches,
-          downloadAvailable,
-          downloadHref: download?.href || "",
-          downloadName: download?.download || "",
-          sourceMatches: video?.currentSrc === expectedUrl,
-          loadedMetadata: Boolean(video && video.readyState >= 1 && video.error === null),
-          hasMediaError: !video || video.error !== null,
-          paused: video?.paused === true,
-          videoWidth: video?.videoWidth ?? 0,
-          videoHeight: video?.videoHeight ?? 0,
-          durationSeconds: video?.duration ?? NaN,
-        };
-      }, { expectedUrl: TOUR_MP4_URL, expectedTitle: expectedTourTitle, expectedMime: TOUR_MP4_MIME });
+      stage = "wait-for-player";
+      const expected = { expectedUrl: TOUR_MP4_URL, expectedTitle: expectedTourTitle, expectedMime: TOUR_MP4_MIME };
+      let selectionInTime = true;
+      let handle;
+      try {
+        handle = await page.waitForFunction(readTourJumpState, { ...expected, waitForReady: true },
+          { polling: 100, timeout: TOUR_MP4_READY_TIMEOUT_MS });
+      } catch (error) {
+        if (error?.name !== "TimeoutError") throw error;
+        selectionInTime = false;
+        stage = "snapshot-after-deadline";
+        // Diagnostic only: a state observed after the readiness deadline cannot pass.
+        handle = await page.waitForFunction(readTourJumpState, { ...expected, waitForReady: false },
+          { polling: 100, timeout: NAVIGATION_PAINT_TIMEOUT_MS });
+      }
+      stage = "read-player-state";
+      let playbackState;
+      try {
+        playbackState = await handle.jsonValue();
+      } finally {
+        await handle.dispose();
+      }
+      const timeoutEvidence = selectionInTime ? "" : describeTourJumpWait(playbackState, diagnostics);
+      if (timeoutEvidence) console.log(`Film jump readiness timeout ${engine}/${viewport}: ${timeoutEvidence}`);
+      stage = "verify-mp4-response";
       const nativeAvailable = playbackState.nativeSupport.length > 0;
       const manifestProof = nativeAvailable ? await fullAssetProofPromise : null;
       const playbackResponseRecord = diagnostics.tourMp4RequestRecords.find((requestRecord) =>
@@ -990,8 +1042,9 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
         diagnostics.tourMp4RequestRecords.find((requestRecord) => requestRecord.response);
       const playbackResponse = playbackResponseRecord?.response;
       const mediaResponseValid = Boolean(playbackResponseRecord && hasValidTourMp4PlaybackResponse(playbackResponseRecord, manifestProof));
-      const commonStateValid = playbackState.selectedId === "01-tour" && playbackState.selected && playbackState.visible &&
-        playbackState.selectedTitleMatches && playbackState.mp4SourceMatches && playbackState.paused;
+      const commonStateValid = selectionInTime && playbackState.selectedId === "01-tour" && playbackState.selected &&
+        playbackState.visible && playbackState.cardCount === 4 && playbackState.selectedTitleMatches &&
+        playbackState.mp4SourceMatches && playbackState.paused;
       const manifestDurationMatches = Boolean(manifestProof && Number.isFinite(playbackState.durationSeconds) &&
         Math.abs(playbackState.durationSeconds - manifestProof.duration) <= 1);
       const nativePlaybackValid = nativeAvailable && commonStateValid && playbackState.sourceMatches &&
@@ -1013,7 +1066,9 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
       console.log(`Tour MP4 native evidence ${engine}/${viewport}: validResponse=${mediaResponseValid}; status=${playbackResponse?.status ?? "missing"}; headers=${playbackResponse?.contentType || "missing"},range=${playbackResponse?.contentRange || "not-exposed"},length=${playbackResponse?.contentLength || "not-exposed"}; resourceType=${playbackResponse?.resourceType || "missing"}; size=${playbackState.videoWidth}x${playbackState.videoHeight}; duration=${playbackState.durationSeconds}; manifest=${manifestProof?.duration ?? "missing"}; bytesProof=${bytesProof}.`);
       console.log(`Film jump MP4 ${engine}/${viewport}: native=${playbackState.nativeSupport || "native-unavailable"}; playback-verified=${nativePlaybackValid}; exact-download-fallback-verified=${fallbackValid}${nativeAvailable ? "" : "; playback not claimed"}.`);
       probe(engine, route, viewport, "keyboard-film-jump-native-or-download-fallback", selectionStateValid,
-        `Selected=${playbackState.selectedId}, pressed=${playbackState.selected}, title01 H3=${playbackState.selectedTitleMatches}, visible=${playbackState.visible}, MP4 source element count=${playbackState.mp4SourceCount}, exact source element=${playbackState.mp4SourceMatches}, canPlayType=${playbackState.nativeSupport || "native-unavailable"}, native currentSrc=${playbackState.sourceMatches}, loadedmetadata=${playbackState.loadedMetadata}, media error=${playbackState.hasMediaError}, paused=${playbackState.paused}, valid HTTP MP4 response=${mediaResponseValid}, full-file proof=${Boolean(manifestProof)}, manifest duration match=${manifestDurationMatches}, exact visible download fallback=${playbackState.downloadAvailable}, download pointer actionable=${downloadPointerActionable}${nativeAvailable ? "" : " (native-unavailable; not counted as playback)"}.`);
+        timeoutEvidence || `Selected=${playbackState.selectedId}, pressed=${playbackState.selected}, title01 H3=${playbackState.selectedTitleMatches}, visible=${playbackState.visible}, MP4 source element count=${playbackState.mp4SourceCount}, exact source element=${playbackState.mp4SourceMatches}, canPlayType=${playbackState.nativeSupport || "native-unavailable"}, native currentSrc=${playbackState.sourceMatches}, loadedmetadata=${playbackState.loadedMetadata}, media error=${playbackState.hasMediaError}, paused=${playbackState.paused}, valid HTTP MP4 response=${mediaResponseValid}, full-file proof=${Boolean(manifestProof)}, manifest duration match=${manifestDurationMatches}, exact visible download fallback=${playbackState.downloadAvailable}, download pointer actionable=${downloadPointerActionable}${nativeAvailable ? "" : " (native-unavailable; not counted as playback)"}.`);
+      selectionProbeReported = true;
+      stage = "close-player";
       const close = page.locator("[data-film-close]");
       let closeConfirmed = false;
       if (await close.count() === 1 && await close.isVisible()) {
@@ -1058,7 +1113,11 @@ async function inspectFilmNavigation(page, engine, route, viewport, legacyTourAs
       probe(engine, route, viewport, "film-jump-mp4-close", selectionStateValid && closeConfirmed,
         `Selected=${playbackState.selectedId}, native=${nativeAvailable ? "available" : "unavailable"}, exact fallback=${playbackState.downloadAvailable}, paused=${playbackState.paused}, close control confirmed=${closeConfirmed}.`);
     } catch (error) {
-      probe(engine, route, viewport, "keyboard-film-jump-native-or-download-fallback", false, error.message);
+      const detail = `Stage=${stage}: ${error.message}`;
+      if (!selectionProbeReported) {
+        probe(engine, route, viewport, "keyboard-film-jump-native-or-download-fallback", false, detail);
+      }
+      probe(engine, route, viewport, "film-jump-mp4-close", false, detail);
     }
     return;
   }
@@ -1505,3 +1564,4 @@ await main();
 
 // Modified by: OpenAI-Codex_UXFix04
 // Modified by: OpenAI-Codex_UXFix06_W02b
+// Modified by: OpenAI-Codex_UXFix08_W01

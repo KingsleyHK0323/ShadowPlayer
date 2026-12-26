@@ -108,6 +108,12 @@ Each reader stage has a deadline. The browser check has a six-minute hard limit,
 
 <!-- OpenAI-Codex_UXFix07_W02 -->
 
+On ordinary English pages, the site omits the lang query parameter. Opening a film creates a share URL with exactly one lang parameter set to the active site language, including lang=en for English. To verify that caption selection stays independent, capture the full film URL before switching subtitles and require it to stay identical. Also verify the site language selector, document language, and text direction while checking the selected subtitle track.
+
+At the narrow Firefox viewport, retain the existing native media or download fallback requirements and the media diagnostic markers, including the MP4 close and abort evidence. Diagnostic output helps locate a failure without changing the acceptance criteria. Hosted validation of this revision is pending.
+
+<!-- OpenAI-Codex_UXFix08_W02 -->
+
 ## Languages
 
 English is the default source, and the site includes translated catalogs for all 17 additional locales: `zh-Hant`, `zh-Hans`, `ja`, `ko`, `fr`, `de`, `es`, `pt-BR`, `it`, `ru`, `pl`, `tr`, `ar`, `hi`, `id`, `th`, and `vi`. All six app-preview screens and the 17 feature walkthroughs use the same language picker. Internal links receive the selected `?lang=` value as soon as a language is selected and immediately before navigation, so cross-page language retention does not depend on optional preference storage. Persistent locale storage remains opt-in. A locale without an available translated catalog falls back to English and announces that fallback. Arabic uses right-to-left layout while keeping game-scene coordinates left-to-right.

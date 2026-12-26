@@ -252,18 +252,19 @@ async function assertAccessibleControls(context, page, locale, copy) {
   requireCheck(state.trackMode === "showing", "CAPTION_TRACK_NOT_SHOWING", locale);
 }
 
-async function captionSnapshot(page, trackLocale, siteLocale) {
-  return page.evaluate(({ trackLocale, siteLocale }) => {
+async function captionSnapshot(page, trackLocale, siteLocale, playbackUrl) {
+  return page.evaluate(({ trackLocale, siteLocale, playbackUrl }) => {
     const active = document.activeElement;
     const select = document.querySelector("[data-film-caption-language]");
     const track = document.querySelector("[data-film-player] > video[data-film-video] > track[data-film-track]");
     const value = select?.value === trackLocale && select.selectedOptions[0]?.lang === trackLocale;
     const language = track?.srclang === trackLocale;
     const mode = track?.track?.mode;
-    const site = document.querySelector("#locale-select")?.value === siteLocale &&
-      document.documentElement.lang === siteLocale &&
-      document.documentElement.dir === (siteLocale === "ar" ? "rtl" : "ltr") &&
-      new URL(location.href).searchParams.get("lang") === (siteLocale === "en" ? null : siteLocale);
+    const picker = document.querySelector("#locale-select")?.value === siteLocale;
+    const documentLanguage = document.documentElement.lang === siteLocale;
+    const direction = document.documentElement.dir === (siteLocale === "ar" ? "rtl" : "ltr");
+    const url = location.href === playbackUrl;
+    const site = picker && documentLanguage && direction && url;
     let focus = "OTHER";
     if (active === select && select) focus = "CAPTION";
     else if (active?.matches("[data-film-rate]")) focus = "SPEED";
@@ -271,35 +272,38 @@ async function captionSnapshot(page, trackLocale, siteLocale) {
     else if (active?.matches("[data-film-player] > video[data-film-video]")) focus = "VIDEO";
     else if (active?.matches("[data-film-close]")) focus = "CLOSE";
     return { focus, value, language, mode: mode === "showing" ? "SHOWING" : mode === "hidden"
-      ? "HIDDEN" : mode === "disabled" ? "DISABLED" : "ABSENT", ready: track?.readyState === 2, site };
-  }, { trackLocale, siteLocale });
+      ? "HIDDEN" : mode === "disabled" ? "DISABLED" : "ABSENT", ready: track?.readyState === 2,
+      site, picker, documentLanguage, direction, url };
+  }, { trackLocale, siteLocale, playbackUrl });
 }
 
 function reportCaptionState(state, phase, locale) {
   const status = value => value ? "OK" : "FAIL";
   process.stdout.write("READERQA|CAPTION_STATE|phase=" + phase + "|locale=" + locale + "|focus=" + state.focus +
     "|select=" + status(state.value) + "|srclang=" + status(state.language) +
-    "|mode=" + state.mode + "|ready=" + status(state.ready) + "|site=" + status(state.site) + "\n");
+    "|mode=" + state.mode + "|ready=" + status(state.ready) + "|site=" + status(state.site) +
+    "|picker=" + status(state.picker) + "|lang=" + status(state.documentLanguage) +
+    "|dir=" + status(state.direction) + "|url=" + status(state.url) + "\n");
   return state.value && state.language && state.mode === "SHOWING" && state.ready && state.site;
 }
 
-async function waitForCaption(page, trackLocale, phase, siteLocale) {
+async function waitForCaption(page, trackLocale, phase, siteLocale, playbackUrl) {
   await page.waitForFunction(expected => {
     const track = document.querySelector("[data-film-player] > video[data-film-video] > track[data-film-track]");
     return track?.readyState === 3 ||
       (track?.srclang === expected && track.readyState === 2 && track.track?.mode === "showing");
   }, trackLocale, { timeout: 15_000 });
-  const state = await captionSnapshot(page, trackLocale, siteLocale);
+  const state = await captionSnapshot(page, trackLocale, siteLocale, playbackUrl);
   requireCheck(reportCaptionState(state, phase, siteLocale), "CAPTION_TRACK_STATE", siteLocale);
 }
 
-async function tabFromCaptionToClose(page, locale) {
+async function tabFromCaptionToClose(page, locale, playbackUrl) {
   const allowed = new Set(["SPEED", "MUTE", "VIDEO", "CLOSE"]);
   const logged = new Set();
-  let stable = reportCaptionState(await captionSnapshot(page, locale, locale), "BEFORE_SHIFT_TAB", locale);
+  let stable = reportCaptionState(await captionSnapshot(page, locale, locale, playbackUrl), "BEFORE_SHIFT_TAB", locale);
   for (let step = 0; step < TAB_LIMIT; step += 1) {
     await page.keyboard.press("Shift+Tab");
-    const state = await captionSnapshot(page, locale, locale);
+    const state = await captionSnapshot(page, locale, locale, playbackUrl);
     const phase = step === 0 ? "FIRST_SHIFT_TAB" : state.focus === "CLOSE" ? "CLOSE_REACHED" : "REVERSE_FOCUS";
     const signature = JSON.stringify([phase, state]);
     if (!logged.has(signature)) {
@@ -376,10 +380,13 @@ async function runLocale(browser, locale, speech) {
     });
     const direction = locale === "ar" ? "rtl" : "ltr";
     await stage("SITE_LOCALE_APPLIED", locale, 10_000, async () => {
-      await page.waitForFunction(expected => document.documentElement.lang === expected &&
-        document.documentElement.dir === (expected === "ar" ? "rtl" : "ltr") &&
-        new URL(location.href).searchParams.get("lang") === (expected === "en" ? null : expected),
-      locale, { timeout: 8_000 });
+      await page.waitForFunction(expected => {
+        const values = new URL(location.href).searchParams.getAll("lang");
+        const validQuery = expected === "en" ? values.length === 0 : values.length === 1 && values[0] === expected;
+        return validQuery && document.documentElement.lang === expected &&
+          document.documentElement.dir === (expected === "ar" ? "rtl" : "ltr") &&
+          document.querySelector("#locale-select")?.value === expected;
+      }, locale, { timeout: 8_000 });
       if (openedNavigation) {
         await page.keyboard.press("Escape");
         await page.waitForFunction(selector => document.querySelector(selector)?.getAttribute("aria-expanded") === "false" &&
@@ -408,7 +415,7 @@ async function runLocale(browser, locale, speech) {
         "KEYBOARD_LOCALE_TAB_STABILITY", locale);
       await observe("FILM_ENTRY");
     });
-    await stage("FILM_OPEN", locale, 12_000, async () => {
+    const playbackUrl = await stage("FILM_OPEN", locale, 12_000, async () => {
       await page.keyboard.press("Enter");
       await page.waitForFunction(() => {
         const player = document.querySelector("[data-film-player]");
@@ -417,7 +424,17 @@ async function runLocale(browser, locale, speech) {
         return Boolean(player && !player.hidden && video?.paused && document.activeElement === video &&
           card?.getAttribute("aria-pressed") === "true");
       }, null, { timeout: 10_000 });
+      const url = new URL(page.url());
+      // The site picker omits default English, but opening the player writes an explicit share language.
+      const shareLanguage = url.searchParams.getAll("lang");
+      const shareFilm = url.searchParams.getAll("film");
+      const shareTime = url.searchParams.getAll("t");
+      requireCheck(url.origin === site.origin && url.pathname === site.pathname && url.hash === "#films" &&
+        shareLanguage.length === 1 && shareLanguage[0] === locale &&
+        shareFilm.length === 1 && shareFilm[0] === "01-tour" &&
+        shareTime.length === 1 && shareTime[0] === "0", "FILM_SHARE_URL_BASELINE", locale);
       await observe("FILM_TITLE");
+      return url.href;
     });
 
     await stage("SPEED_FOCUS", locale, 10_000, async () => {
@@ -435,29 +452,29 @@ async function runLocale(browser, locale, speech) {
     const alternate = locale === "en" ? "zh-Hant" : "en";
     await stage("CAPTION_ALTERNATE_SELECT", locale, 10_000, async () => {
       await chooseSelectByKeyboard(page, captions, alternate, locale);
-      const state = await captionSnapshot(page, alternate, locale);
+      const state = await captionSnapshot(page, alternate, locale, playbackUrl);
       reportCaptionState(state, "ALTERNATE_COMMITTED", locale);
       requireCheck(state.value && state.site, "CAPTION_ALTERNATE_SELECTION", locale);
     });
     await stage("CAPTION_ALTERNATE_LOAD", locale, 16_000, () =>
-      waitForCaption(page, alternate, "ALTERNATE_LOADED", locale));
+      waitForCaption(page, alternate, "ALTERNATE_LOADED", locale, playbackUrl));
     await stage("CAPTION_SELECT", locale, 10_000, async () => {
       await chooseSelectByKeyboard(page, captions, locale, locale);
-      const state = await captionSnapshot(page, locale, locale);
+      const state = await captionSnapshot(page, locale, locale, playbackUrl);
       reportCaptionState(state, "TARGET_COMMITTED", locale);
       requireCheck(state.value && state.site, "CAPTION_SELECTION", locale);
     });
-    await stage("CAPTION_LOAD", locale, 16_000, () => waitForCaption(page, locale, "TARGET_LOADED", locale));
+    await stage("CAPTION_LOAD", locale, 16_000, () => waitForCaption(page, locale, "TARGET_LOADED", locale, playbackUrl));
     await stage("ACCESSIBILITY_TREE", locale, 10_000, async () => {
       await assertAccessibleControls(context, page, locale, copy);
       process.stdout.write("READERQA|AX_EVIDENCE|code=CHROME_AX_CONTROLS_CONFIRMED|locale=" + locale + "\n");
     });
 
     await stage("CLOSE_FOCUS", locale, 10_000, async () => {
-      const stable = await tabFromCaptionToClose(page, locale);
+      const stable = await tabFromCaptionToClose(page, locale, playbackUrl);
       await requireFocused(page, "[data-film-close]", "KEYBOARD_CLOSE_FOCUS", locale);
       await observe("CLOSE_CONTROL");
-      const state = await captionSnapshot(page, locale, locale);
+      const state = await captionSnapshot(page, locale, locale, playbackUrl);
       const stableAtClose = reportCaptionState(state, "CLOSE_BEFORE_ACTIVATION", locale);
       requireCheck(stable && stableAtClose, "KEYBOARD_CAPTION_TAB_STABILITY", locale);
     });
@@ -615,3 +632,5 @@ main().catch(error => {
 // OpenAI-Codex_UXFix07_W03
 
 // OpenAI-Codex_UXFix07_W03b
+
+// OpenAI-Codex_UXFix08_W03
