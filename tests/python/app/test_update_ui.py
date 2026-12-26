@@ -109,6 +109,8 @@ class Widget:
         self.bindings = {}
         self.grid_options = {}
         self.pack_options = {}
+        self.row_layout = {}
+        self.column_layout = {}
         self.requested_width = 120
         self.requested_height = 22
         self.exists = True
@@ -141,8 +143,11 @@ class Widget:
     def winfo_viewable(self):
         return self.visible and self.winfo_exists()
 
-    def columnconfigure(self, _index, **_options):
-        pass
+    def columnconfigure(self, index, **options):
+        self.column_layout.setdefault(index, {}).update(options)
+
+    def rowconfigure(self, index, **options):
+        self.row_layout.setdefault(index, {}).update(options)
 
     def grid(self, **options):
         self.grid_options = options
@@ -736,6 +741,9 @@ class UpdateUITests(unittest.TestCase):
         installer = self.button(ui.translate("Open installer", "zh-HK"))
         cancel = self.button(ui.translate("Cancel", "zh-HK"))
         viewport = check.parent.parent.parent
+        # OpenAI-Codex_SourceCode02: The scrolling viewport expands in both axes.
+        self.assertEqual(viewport.parent.row_layout[0]["weight"], 1)
+        self.assertEqual(viewport.parent.column_layout[0]["weight"], 1)
         configure = viewport.bindings["<Configure>"]
         configure(types.SimpleNamespace(width=500))
         self.assertEqual([item.grid_options["row"] for item in (check, download, installer)], [0, 0, 0])

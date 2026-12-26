@@ -104,6 +104,7 @@ def _reveal_on_canvas(canvas, widget):
         pass
 
 
+# OpenAI-Codex_SourceCode01
 class _ScrollPage:
     """Reflow to the viewport, retaining horizontal access for fixed-size canvases."""
 
@@ -121,28 +122,46 @@ class _ScrollPage:
         self.content = ttk.Frame(self.canvas, style="App.TFrame")
         self._item = self.canvas.create_window(0, 0, anchor="nw", window=self.content)
         self._width = 0
-        self._pending = False
+        self._horizontal_visible = False
+        self._sync_job = None
+        self._destroyed = False
         self.canvas.bind("<Configure>", self._schedule, add="+")
         self.content.bind("<Configure>", self._schedule, add="+")
+        self.frame.bind("<Destroy>", self._on_destroy, add="+")
 
     def _schedule(self, _event=None):
-        if not self._pending:
-            self._pending = True
-            self.frame.after_idle(self._sync)
+        if not self._destroyed and self._sync_job is None:
+            self._sync_job = self.frame.after_idle(self._sync)
+
+    def _on_destroy(self, event):
+        if event.widget is not self.frame or self._destroyed:
+            return
+        self._destroyed = True
+        job, self._sync_job = self._sync_job, None
+        if job is not None:
+            try:
+                self.frame.after_cancel(job)
+            except tk.TclError:
+                pass
 
     def _sync(self):
-        self._pending = False
+        self._sync_job = None
+        if self._destroyed:
+            return
         try:
             viewport = max(1, self.canvas.winfo_width())
             width = max(viewport, self.minimum_width)
             if width != self._width:
-                self._width = width
                 self.canvas.itemconfigure(self._item, width=width)
-                if width > viewport:
+                self._width = width
+            horizontal_needed = width > viewport
+            if horizontal_needed != self._horizontal_visible:
+                if horizontal_needed:
                     self.horizontal.grid(row=1, column=0, sticky="ew")
                 else:
                     self.horizontal.grid_remove()
                     self.canvas.xview_moveto(0)
+                self._horizontal_visible = horizontal_needed
             self.canvas.configure(scrollregion=self.canvas.bbox("all"))
         except tk.TclError:
             pass

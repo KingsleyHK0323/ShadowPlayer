@@ -1,8 +1,10 @@
 """Offline synthetic tests for bounded visual-label search. OpenAI-Codex_beta35_frame_search."""
 
+from contextlib import closing, nullcontext
 from pathlib import Path
 import sys
 import unittest
+import warnings
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
@@ -22,6 +24,26 @@ from shadowplayer_worker.perception.visual_frame_search import search_visual_lab
 
 @unittest.skipIf(Image is None, "Synthetic visual search tests require Pillow")
 class VisualFrameSearchTests(unittest.TestCase):
+    # OpenAI-Codex_SourceCode01
+    def test_quick_chroma_preserves_pixel_order_without_deprecated_reads(self):
+        colors = ((0, 0, 0), (255, 0, 0), (0, 255, 0), (0, 0, 255), (1, 1, 0), (20, 30, 50))
+        pixels = bytes(channel for pixel in (colors + colors[::-1]) * 2 for channel in pixel)
+        guard = (
+            patch.object(Image.Image, "getdata", side_effect=AssertionError("Deprecated pixel read"))
+            if hasattr(Image.Image, "get_flattened_data") else nullcontext()
+        )
+        with (
+            closing(Image.frombytes("RGB", (6, 4), pixels)) as image,
+            warnings.catch_warnings(record=True) as reported,
+            guard,
+        ):
+            chroma = _frame_search._quick_chroma_grid(image, (0, 0, 6, 4))
+
+        pairs = ((85, 85), (255, 0), (0, 255), (0, 0), (128, 127), (51, 76))
+        expected = tuple(channel for pair in (pairs + pairs[::-1]) * 2 for channel in pair)
+        self.assertEqual(chroma, expected)
+        self.assertFalse(any(issubclass(item.category, DeprecationWarning) for item in reported))
+
     def icon(self, color=(220, 30, 30), size=64, kind="eight"):
         base = Image.new("RGB", (64, 64), (20, 20, 20))
         draw = ImageDraw.Draw(base)

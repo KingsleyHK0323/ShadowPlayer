@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
@@ -143,11 +144,13 @@ class _Widget:
         self.bindings = {}
         self.protocols = {}
         self.destroyed = False
+        self.grid_visible = False
         self.height = 200
         self.rooty = 0
         toolkit.widgets.append(self)
 
-    def grid(self, **_kwargs): pass
+    def grid(self, **_kwargs): self.grid_visible = True
+    def grid_remove(self): self.grid_visible = False
     def columnconfigure(self, *_args, **_kwargs): pass
     def rowconfigure(self, *_args, **_kwargs): pass
     def withdraw(self): pass
@@ -299,6 +302,11 @@ class HistoricalLocalWaitTests(unittest.TestCase):
                     "Allow more time for this local request only",
                 )
                 self.assertFalse(check.options["variable"].get())
+                self.assertTrue(check.grid_visible)
+                self.assertEqual(check.master.kind, "Frame")
+                self.assertEqual(check.master.master.kind, "Canvas")
+                self.assertTrue(any(widget.kind == "Frame" and widget.master is check.master
+                                    and not widget.grid_visible for widget in toolkit.widgets))
                 if action == "cancel":
                     check.options["variable"].set(True)
                     toolkit.button("Cancel").options["command"]()
@@ -311,10 +319,11 @@ class HistoricalLocalWaitTests(unittest.TestCase):
                     send.options["command"]()
 
             toolkit = _Toolkit(drive)
-            output = _show_review(
-                None, state["review"], lambda: current[0], toolkit, toolkit,
-                make_historical_wait_selection=make_choice,
-            )
+            with patch("shadowplayer_worker.app.display_language.current", return_value="en-US"):
+                output = _show_review(
+                    None, state["review"], lambda: current[0], toolkit, toolkit,
+                    make_historical_wait_selection=make_choice,
+                )
             outputs.append(output)
             if action == "send":
                 self.assertIs(type(output), HistoricalWaitSelection)
@@ -654,3 +663,4 @@ def ast_source(node):
 if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect
+# Signature: OpenAI-Codex_SourceCode03

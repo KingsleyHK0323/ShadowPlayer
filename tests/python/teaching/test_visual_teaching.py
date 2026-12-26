@@ -1,10 +1,12 @@
 """Offline synthetic tests for human-confirmed visual teaching. OpenAI-Codex_beta_scope_qa."""
 
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from pathlib import Path
 import math
 import sys
 import unittest
+import warnings
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
@@ -21,6 +23,7 @@ from shadowplayer_worker.teaching.visual_teaching import (
     VisualFeature,
     VisualTeachingModel,
     _feature_distance,
+    _flattened_pixels,
     _shape_consistent,
     extract_masked_region_feature,
     visual_examples_from_dict,
@@ -63,6 +66,37 @@ class VisualFeatureTests(unittest.TestCase):
 
     def feature(self, image):
         return extract_masked_region_feature(image, mask_applied=True)
+
+    # OpenAI-Codex_SourceCode01
+    def test_feature_preserves_pixel_order_without_deprecated_reads(self):
+        dark_then_light = (32,) * 12 + (224,) * 12
+        pixels = bytes(dark_then_light * 8 + dark_then_light[::-1] * 8)
+        guard = (
+            patch.object(Image.Image, "getdata", side_effect=AssertionError("Deprecated pixel read"))
+            if hasattr(Image.Image, "get_flattened_data") else nullcontext()
+        )
+        with (
+            closing(Image.frombytes("L", (24, 16), pixels)) as image,
+            warnings.catch_warnings(record=True) as reported,
+            guard,
+        ):
+            feature = self.feature(image)
+
+        dark_then_light_grid = (86,) * 12 + (170,) * 12
+        self.assertEqual(feature.luma_grid, dark_then_light_grid * 8 + dark_then_light_grid[::-1] * 8)
+        self.assertEqual(feature.chroma_grid, (85, 85) * (CHROMA_VALUE_COUNT // 2))
+        self.assertEqual(feature.mean_luminance_q255, 128)
+        self.assertEqual(feature.contrast_q255, 96)
+        self.assertFalse(any(issubclass(item.category, DeprecationWarning) for item in reported))
+
+    def test_pixel_reader_keeps_the_legacy_sequence_without_copying_it(self):
+        pixels = [(9, 1, 3), (0, 8, 2)]
+
+        class LegacyImage:
+            def getdata(self):
+                return pixels
+
+        self.assertIs(_flattened_pixels(LegacyImage()), pixels)
 
     def test_photometric_change_and_two_x_scale_keep_spatial_pattern_close(self):
         base_image = self.icon()

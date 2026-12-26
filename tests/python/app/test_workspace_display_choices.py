@@ -42,9 +42,16 @@ class FakeVariable:
 class FakeWidget:
     _next_name = 0
 
-    def __init__(self, *_args, **kwargs):
+    def __init__(self, master=None, **kwargs):
         type(self)._next_name += 1
         self.name = f".fake{type(self)._next_name}"
+        self.master = master
+        self.children = []
+        if master is not None:
+            master.children.append(self)
+        self.visible = True
+        self.exists = True
+        self.width = 900
         self.options = dict(kwargs)
         self.bindings = {}
         self.rows = {}
@@ -57,7 +64,39 @@ class FakeWidget:
         return None
 
     def grid(self, **_kwargs):
-        return None
+        self.visible = True
+
+    def grid_remove(self):
+        self.visible = False
+
+    def winfo_width(self):
+        return self.width
+
+    def winfo_height(self):
+        return 400
+
+    def winfo_reqwidth(self):
+        return 100
+
+    def winfo_reqheight(self):
+        return 600
+
+    def winfo_exists(self):
+        return self.exists
+
+    def winfo_children(self):
+        return tuple(self.children)
+
+    def winfo_toplevel(self):
+        return self if self.master is None else self.master.winfo_toplevel()
+
+    def event_generate(self, sequence):
+        for callback in tuple(self.bindings.get(sequence, ())):
+            callback(SimpleNamespace(widget=self, width=self.width))
+
+    def destroy(self):
+        self.exists = False
+        self.event_generate("<Destroy>")
 
     def configure(self, **kwargs):
         self.options.update(kwargs)
@@ -124,6 +163,43 @@ class FakeWidget:
         return None
 
 
+class FakeCanvas(FakeWidget):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._next_idle = 0
+        self.pending = {}
+        self.place_size = None
+        self.tk = SimpleNamespace(call=self._font_call)
+
+    @staticmethod
+    def _font_call(*args):
+        if args != ("font", "measure", "TkDefaultFont", "M"):
+            raise AssertionError("Unexpected workspace font query")
+        return 8
+
+    def create_window(self, _x, _y, *, window, anchor):
+        self.content = window
+        return 1
+
+    def itemconfigure(self, item, *, width, height):
+        if item != 1:
+            raise AssertionError("Unexpected workspace window item")
+        self.place_size = (width, height)
+
+    def after_idle(self, callback):
+        self._next_idle += 1
+        token = f"idle-{self._next_idle}"
+        self.pending[token] = callback
+        return token
+
+    def after_cancel(self, token):
+        del self.pending[token]
+
+    def run_idle(self):
+        for token in tuple(self.pending):
+            self.pending.pop(token)()
+
+
 class FakeCombo(FakeWidget):
     def __init__(self, *_args, **kwargs):
         super().__init__(*_args, **kwargs)
@@ -159,6 +235,7 @@ class FakeNotebook(FakeWidget):
 
 
 class FakeToolkit:
+    Canvas = FakeCanvas
     Frame = FakeWidget
     Label = FakeWidget
     Scrollbar = FakeWidget
@@ -247,6 +324,41 @@ class WorkspaceDisplayChoiceTests(unittest.TestCase):
             self.assertEqual(panel.filter_var.get(), "JSON")
             self.assertEqual(panel.query_var.get(), "Keep this user search text")
 
+    def test_workspace_viewport_runs_panel_layout_and_more_actions(self):
+        panel = self._workspace_panel()
+        canvas = panel.shell._workspace_scroll_canvas
+        self.assertIs(canvas.content._workspace_scroll_canvas, canvas)
+        canvas.run_idle()
+        self.assertEqual(canvas.place_size, (900, 600))
+        self.assertFalse(panel._narrow_layout)
+
+        canvas.width = 420
+        canvas.event_generate("<Configure>")
+        canvas.run_idle()
+        self.assertEqual(canvas.place_size, (420, 600))
+        self.assertTrue(panel._narrow_layout)
+        self.assertFalse(panel._extra_actions.visible)
+        panel._toggle_more_actions()
+        self.assertTrue(panel._extra_actions.visible)
+        self.assertEqual(len(canvas.pending), 1)
+
+    def test_workspace_viewport_cancels_queued_resize_when_destroyed(self):
+        for target in ("canvas", "content"):
+            with self.subTest(target=target):
+                panel = self._workspace_panel()
+                canvas = panel.shell._workspace_scroll_canvas
+                self.assertEqual(len(canvas.pending), 1)
+                stale_resize = next(iter(canvas.pending.values()))
+                (canvas if target == "canvas" else canvas.content).destroy()
+                self.assertFalse(canvas.pending)
+
+                # Geometry events already queued must not reopen the idle callback.
+                canvas.event_generate("<Configure>")
+                canvas.content.event_generate("<Configure>")
+                stale_resize()
+                self.assertFalse(canvas.pending)
+                self.assertIsNone(canvas.place_size)
+
     def test_steps_business_handler_runs_after_choice_value_is_restored(self):
         with patch.object(display_choices.display_language, "current", return_value="en-US"), \
                 patch.object(display_choices.display_language, "text", side_effect=self._translated):
@@ -297,3 +409,5 @@ class WorkspaceDisplayChoiceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+# Signature: OpenAI-Codex_DesktopFix01_SC04

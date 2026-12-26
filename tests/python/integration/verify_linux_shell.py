@@ -15,6 +15,7 @@ OpenAI-Codex_SourceCode02
 from __future__ import annotations
 
 from contextlib import ExitStack
+from enum import Enum
 import os
 from pathlib import Path
 import signal
@@ -49,6 +50,66 @@ class _CheckFailure(RuntimeError):
         self.stage = stage
         self.code = code
         self.line = line
+
+
+# OpenAI-Codex_SourceCode05
+class _CallbackPhase(Enum):
+    STARTUP = "STARTUP"
+    NOTICE_XDG = "NOTICE_XDG"
+    HOME = "HOME"
+    SETTINGS_LAYOUT = "SETTINGS_LAYOUT"
+    UPDATE_REFUSAL = "UPDATE_REFUSAL"
+    UPDATE_CHOICES = "UPDATE_CHOICES"
+    MONITOR = "MONITOR"
+    TEACH = "TEACH"
+    IMITATE = "IMITATE"
+    AI_ASSIST = "AI_ASSIST"
+    LEARNING_DATA = "LEARNING_DATA"
+    HOME_RETURN = "HOME_RETURN"
+    SHUTDOWN = "SHUTDOWN"
+
+
+_CALLBACK_MODULES = {
+    "__main__": "verify_linux_shell",
+    "verify_linux_shell": "verify_linux_shell",
+    "verify_shell_common": "verify_shell_common",
+    "tkinter": "tkinter",
+    "tkinter.ttk": "ttk",
+    "shadowplayer_worker.app.desktop_shell": "desktop_shell",
+    "shadowplayer_worker.app.display_language_ui": "display_language_ui",
+    "shadowplayer_worker.app.learning_workspace_ui": "learning_workspace_ui",
+    "shadowplayer_worker.app.privacy_notice_ui": "privacy_notice_ui",
+    "shadowplayer_worker.app.scope_preview": "scope_preview",
+    "shadowplayer_worker.app.update_ui": "update_ui",
+    "shadowplayer_worker.practice.visual_play": "visual_play",
+}
+_CALLBACK_EXCEPTION_KINDS = (
+    (_CheckFailure, "CheckFailure"),
+    (AssertionError, "AssertionError"),
+    (AttributeError, "AttributeError"),
+    (IndexError, "IndexError"),
+    (KeyError, "KeyError"),
+    (NameError, "NameError"),
+    (OSError, "OSError"),
+    (RuntimeError, "RuntimeError"),
+    (TypeError, "TypeError"),
+    (ValueError, "ValueError"),
+    (tk.TclError, "TclError"),
+)
+
+
+class _CallbackFailure(_CheckFailure):
+    def __init__(self, exc_type, trace, phase: _CallbackPhase) -> None:
+        while trace is not None and trace.tb_next is not None:
+            trace = trace.tb_next
+        line = 0 if trace is None else trace.tb_lineno
+        module_name = None if trace is None else trace.tb_frame.f_globals.get("__name__")
+        super().__init__("CALLBACK", "TK_CALLBACK_EXCEPTION", line)
+        self.module = _CALLBACK_MODULES.get(module_name, "other") if type(module_name) is str else "other"
+        self.exception_kind = next(
+            (label for kind, label in _CALLBACK_EXCEPTION_KINDS if exc_type is kind), "other",
+        )
+        self.phase = phase.value
 
 
 class _WallTimeout(BaseException):
@@ -415,6 +476,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
         "driver_started": False,
         "driver_finished": False,
         "failure": None,
+        "callback_phase": _CallbackPhase.STARTUP,
         "page_trace": [],
         "api": None,
         "registration": [],
@@ -622,9 +684,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
         return original_play_main(*args, **kwargs)
 
     def record_callback_exception(root, exc_type, _exc_value, tb) -> None:
-        state["failure"] = _CheckFailure(
-            "CALLBACK", "TK_CALLBACK_EXCEPTION", _last_traceback_line(tb),
-        )
+        state["failure"] = _CallbackFailure(exc_type, tb, state["callback_phase"])
         owner = state["root"] if state["root"] is not None else root
         try:
             owner.after_idle(owner.destroy)
@@ -689,16 +749,28 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                 "X11", "NATIVE_WINDOW_REGISTRATION_FAILED",
             )
 
+            state["callback_phase"] = _CallbackPhase.HOME
             navigation = shell_navigation(root, EXPECTED_PAGE_LABELS)
             _require(selected_pages(navigation) == ("Home",),
                      "NAVIGATION", "HOME_NOT_SELECTED")
             state["page_trace"].append("Home")
             check_home_steps(root, EXPECTED_PAGE_LABELS)
+            state["callback_phase"] = _CallbackPhase.SETTINGS_LAYOUT
             check_shell_layout(root, EXPECTED_PAGE_LABELS, "Settings")
+            state["callback_phase"] = _CallbackPhase.UPDATE_REFUSAL
             check_update_refusal(root)
+            state["callback_phase"] = _CallbackPhase.UPDATE_CHOICES
             _check_linux_update_choices(root, reveal)
 
+            page_phases = {
+                "Game Monitor": _CallbackPhase.MONITOR,
+                "Teach": _CallbackPhase.TEACH,
+                "Imitate": _CallbackPhase.IMITATE,
+                "AI assist": _CallbackPhase.AI_ASSIST,
+                "Learning data": _CallbackPhase.LEARNING_DATA,
+            }
             for label in EXPECTED_PAGE_LABELS[1:]:
+                state["callback_phase"] = page_phases[label]
                 open_navigation(root, navigation[label])
                 reveal(root, navigation[label])
                 navigation[label].invoke()
@@ -843,6 +915,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                         "New in-memory visual project created. No view, input, or teaching permission was restored.",
                     ), "LEARNING_DATA", "IN_MEMORY_PROJECT_STATUS_MISSING")
 
+            state["callback_phase"] = _CallbackPhase.HOME_RETURN
             open_navigation(root, navigation["Home"])
             reveal(root, navigation["Home"])
             navigation["Home"].invoke()
@@ -889,6 +962,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                 for path in state["preference_paths"]
             ), "ISOLATION", "PREFERENCE_PATH_ESCAPED_SANDBOX")
 
+            state["callback_phase"] = _CallbackPhase.SHUTDOWN
             close_command = root.protocol("WM_DELETE_WINDOW")
             _require(type(close_command) is str and bool(close_command),
                      "SHUTDOWN", "CLOSE_PROTOCOL_MISSING")
@@ -1125,7 +1199,9 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
             signal.signal(signal.SIGALRM, wall_timeout)
             signal.setitimer(signal.ITIMER_REAL, WALL_TIMEOUT_SECONDS)
             try:
+                state["callback_phase"] = _CallbackPhase.NOTICE_XDG
                 check_relative_xdg_notice()
+                state["callback_phase"] = _CallbackPhase.STARTUP
                 result = scope_preview.main([])
             finally:
                 signal.setitimer(signal.ITIMER_REAL, 0)
@@ -1169,8 +1245,14 @@ def main() -> int:
         print("LINUX_SHELL_UI_FAILED stage=WALL code=WALL_TIMEOUT", file=sys.stderr)
         return 1
     except _CheckFailure as error:
+        callback_context = ""
+        if isinstance(error, _CallbackFailure):
+            callback_context = (
+                f" module={error.module} exception_kind={error.exception_kind} phase={error.phase}"
+            )
         print(
-            f"LINUX_SHELL_UI_FAILED stage={error.stage} code={error.code} line={error.line}",
+            f"LINUX_SHELL_UI_FAILED stage={error.stage} code={error.code} line={error.line}"
+            f"{callback_context}",
             file=sys.stderr,
         )
         return 1

@@ -112,13 +112,14 @@ class HistoricalLocalFailureTests(unittest.TestCase):
             HistoricalReviewFailureCode.TRANSPORT_TIMEOUT,
             lambda *_args, **_kwargs: (_ for _ in ()).throw(TimeoutError(secret_detail)),
         ))
-        http_error = HTTPError(
+        # OpenAI-Codex_SourceCode02: The synthetic transport raises a file-like error.
+        with HTTPError(
             "http://127.0.0.1/private-path", 503, secret_detail, None, None,
-        )
-        self.assertNotIn(secret_detail, self._assert_code(
-            HistoricalReviewFailureCode.CONNECTION_OR_HTTP_FAILURE,
-            lambda *_args, **_kwargs: (_ for _ in ()).throw(http_error),
-        ))
+        ) as http_error:
+            self.assertNotIn(secret_detail, self._assert_code(
+                HistoricalReviewFailureCode.CONNECTION_OR_HTTP_FAILURE,
+                lambda *_args, **_kwargs: (_ for _ in ()).throw(http_error),
+            ))
         self.assertNotIn("private-path", historical_review_failure_message(
             HistoricalReviewFailureCode.CONNECTION_OR_HTTP_FAILURE,
         ))

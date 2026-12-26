@@ -1,7 +1,9 @@
 """Presentation and responsive layout for the embedded training pages.
 
-Signatures: OpenAI-Codex_Training49, OpenAI-Codex_SourceCode04
+Signatures: OpenAI-Codex_Training49, OpenAI-Codex_SourceCode04, OpenAI-Codex_SourceCode01
 """
+
+import re
 
 # Exact app-owned labels only. Other messages use the shared display dictionary.
 _TRAINING_MESSAGES = {
@@ -15,7 +17,7 @@ _TRAINING_MESSAGES = {
     "Starting a new Teach round clears the current {0} in-memory samples and model. Export the learning ZIP first if you want to keep them.": (
         "Starting a new Teach round clears the current {0} in-memory samples and model. Export the learning ZIP first if you want to keep them.",
         "開始新的示範教學回合會清除目前記憶體中的 {0} 個樣本及模型。如要保留，請先匯出學習 ZIP。",
-        "開始新的示範教學回合會清除目前記憶體中的 {0} 個樣本及模型。如要保留，請先匯出學習 ZIP。",
+        "開始新的示範教學回合會清除目前記憶體中的 {0} 個樣本和模型。如要保留，請先匯出學習 ZIP。",
         "开始新的示范教学回合会清除当前内存中的 {0} 个样本和模型。如需保留，请先导出学习 ZIP。",
     ),
 }
@@ -25,10 +27,16 @@ def training_text(source, code=None):
     from shadowplayer_worker.app import display_language as language
 
     code = language.current() if code is None else code
-    if source in _TRAINING_MESSAGES:
-        index = {"en-GB": 0, "zh-HK": 1, "zh-TW": 2, "zh-CN": 3}.get(code)
-        return source if index is None else _TRAINING_MESSAGES[source][index]
-    return language.lines(source, code)
+    index = {"en-GB": 0, "zh-HK": 1, "zh-TW": 2, "zh-CN": 3}.get(code)
+    parts = re.split(r"(\r\n|\r|\n)", source)
+    for position in range(0, len(parts), 2):
+        line = parts[position]
+        translations = _TRAINING_MESSAGES.get(line)
+        if translations is None:
+            parts[position] = language.text(line, code)
+        elif index is not None:
+            parts[position] = translations[index]
+    return "".join(parts)
 
 
 def training_palette():

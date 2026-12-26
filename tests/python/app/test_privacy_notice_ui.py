@@ -11,6 +11,7 @@ from shadowplayer_worker.app import privacy_notice_ui as notice_ui
 from shadowplayer_worker.app import scope_preview as scope_module
 
 
+# OpenAI-Codex_SourceCode05
 class StartupNoticeWindowRegistrationTests(unittest.TestCase):
     def _fake_tkinter_modules(self):
         tkinter_module = ModuleType("tkinter")
@@ -38,7 +39,12 @@ class StartupNoticeWindowRegistrationTests(unittest.TestCase):
         tkinter_module.Tk = Mock(return_value=root)
         api = SimpleNamespace(register_application_window=Mock(return_value=True))
         registered_tk = scope_module._RegisteredTkModule(tkinter_module, api)
-        stop_after_registration = RuntimeError("stop before constructing notice content")
+        link_open = Mock()
+
+        def stop_after_registration(window):
+            api.register_application_window.assert_called_once_with(window)
+            self.assertIs(window, root)
+            raise RuntimeError("stop before constructing notice content")
 
         with patch.dict(sys.modules, {
             "tkinter": tkinter_module,
@@ -49,7 +55,7 @@ class StartupNoticeWindowRegistrationTests(unittest.TestCase):
                         notice_ui, "_install_language_ui",
                         side_effect=stop_after_registration) as install:
                     with self.assertRaisesRegex(RuntimeError, "before constructing notice content"):
-                        notice_ui.run_startup_notice(registered_tk, Mock(), Mock())
+                        notice_ui.run_startup_notice(registered_tk, Mock(), link_open)
 
         tkinter_module.Tk.assert_called_once_with(className="ShadowPlayer")
         api.register_application_window.assert_called_once_with(root)
@@ -59,6 +65,7 @@ class StartupNoticeWindowRegistrationTests(unittest.TestCase):
             f"{notice_ui.PRODUCT_VERSION_LABEL} — 條款、私隱與資料使用",
         )
         install.assert_called_once_with(root)
+        link_open.assert_not_called()
 
     def test_unregistered_notice_root_is_destroyed_before_notice_content_is_built(self):
         root = Mock()
@@ -72,12 +79,14 @@ class StartupNoticeWindowRegistrationTests(unittest.TestCase):
         root.title.side_effect = title
         root.winfo_screenwidth.return_value = 1600
         root.winfo_screenheight.return_value = 900
-        root.winfo_class.return_value = "Shadowplayer"
+        root.winfo_class.return_value = "ShadowPlayer"
         root.winfo_ismapped.return_value = 1
         tkinter_module, font_module = self._fake_tkinter_modules()
         tkinter_module.Tk = Mock(return_value=root)
         api = SimpleNamespace(register_application_window=Mock(return_value=False))
         registered_tk = scope_module._RegisteredTkModule(tkinter_module, api)
+        ttk = Mock()
+        link_open = Mock()
 
         with patch.dict(sys.modules, {
             "tkinter": tkinter_module,
@@ -86,13 +95,16 @@ class StartupNoticeWindowRegistrationTests(unittest.TestCase):
             with patch.object(notice_ui.language, "current", return_value="en-US"):
                 with patch.object(notice_ui, "_install_language_ui") as install:
                     result = notice_ui.run_startup_notice(
-                        registered_tk, Mock(), Mock(),
+                        registered_tk, ttk, link_open,
                     )
 
         api.register_application_window.assert_called_once_with(root)
         root.withdraw.assert_called_once_with()
         root.destroy.assert_called_once_with()
+        self.assertEqual(registered_tk.last_registration_reason, "native_rejected")
         install.assert_not_called()
+        self.assertEqual(ttk.mock_calls, [])
+        link_open.assert_not_called()
         self.assertEqual(result, (False, False))
 
 
@@ -235,7 +247,7 @@ class _NoticeWidget:
 
 
 class NoticeGuidanceInteractionTests(unittest.TestCase):
-    def _run_notice(self, interaction, **notice_options):
+    def _run_notice(self, interaction, *, link_open=None, **notice_options):
         root = _NoticeWidget("Tk")
         widgets = [root]
 
@@ -272,7 +284,8 @@ class NoticeGuidanceInteractionTests(unittest.TestCase):
                 patch.object(notice_ui.language, "select", wraps=notice_ui.language.select) as select, \
                 patch.object(notice_ui, "_install_language_ui", return_value=root.language_controller), \
                 patch.object(notice_ui, "_apply_notice_theme", return_value="Test Font") as theme:
-            result = notice_ui.run_startup_notice(tk, ttk, Mock(), **notice_options)
+            opener = Mock() if link_open is None else link_open
+            result = notice_ui.run_startup_notice(tk, ttk, opener, **notice_options)
         return result, select, theme
 
     def _widget(self, widgets, kind, text):
@@ -445,8 +458,10 @@ class NoticeGuidanceInteractionTests(unittest.TestCase):
                     else:
                         self._widget(widgets, "Button", "Cancel").options["command"]()
 
-                result, _select, _theme = self._run_notice(interact)
+                link_open = Mock()
+                result, _select, _theme = self._run_notice(interact, link_open=link_open)
                 self.assertEqual(result, (False, False))
+                link_open.assert_not_called()
 
     def test_guidance_covers_each_supported_language(self):
         for code in notice_ui._DISPLAY_LANGUAGE_CODES:

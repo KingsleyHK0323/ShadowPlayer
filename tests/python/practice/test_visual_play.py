@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+from shadowplayer_worker.app.training_ui import training_palette
 from shadowplayer_worker.devices import input_devices as devices
 from shadowplayer_worker.practice import visual_play as play
 from shadowplayer_worker.learning.play_style import PlayStyle
@@ -61,30 +62,47 @@ class EmbeddedControllerTests(unittest.TestCase):
         neutral = SimpleNamespace(predict_supported_with_reason=lambda *_: (0.0, "supported"))
         self.assertIs(type(play.resolve_imitation_action(neutral, 0, 20)), float)
 
+    # OpenAI-Codex_SourceCode01
+    def _embedded_button_environment(self):
+        return dict(
+            tk=SimpleNamespace(Button=Mock(side_effect=lambda *args, **kwargs: Mock())),
+            training_palette=training_palette,
+            training_font=Mock(return_value=("Test", 11)),
+            bind_training_text=lambda widget, *args, **kwargs: widget,
+            bind_training_wrap=Mock(),
+            root=object(),
+            surface=object(),
+        )
+
     def test_embedded_navigation_buttons_only_change_pages(self):
         source = Path(play.__file__).read_text(encoding="utf-8")
         main = next(node for node in ast.parse(source).body
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
-        loop = next(node for node in ast.walk(main)
-                    if isinstance(node, ast.For) and isinstance(node.iter, ast.Call)
-                    and isinstance(node.iter.func, ast.Name)
-                    and node.iter.func.id == "embedded_learning_links")
+        factory = next(node for node in main.body
+                       if isinstance(node, ast.FunctionDef) and node.name == "page_button")
+        links = next(
+            node for node in ast.walk(main)
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.ListComp)
+            and any(isinstance(target, ast.Name) and target.id == "links"
+                    for target in node.targets)
+        )
+        code = compile(ast.Module(body=[factory, links], type_ignores=[]), "<navigation>", "exec")
         for mode, expected in (("Teach", ("imitate", "learning_data")),
                                ("Imitation", ("teach", "learning_data"))):
-            buttons = []
-            navigate = Mock()
-            def button(_parent, **options):
-                buttons.append(options)
-                return SimpleNamespace(pack=lambda **_: None)
-            env = dict(tk=SimpleNamespace(Button=button), navigation=object(),
-                       embedded_learning_links=play.embedded_learning_links,
-                       embedded_mode=mode, navigate_to_page=navigate)
-            exec(compile(ast.Module(body=[loop], type_ignores=[]), "<navigation>", "exec"), env)
-            navigate.assert_not_called()
-            for item in buttons:
-                self.assertTrue(item["takefocus"])
-                item["command"]()
-            self.assertEqual(tuple(call.args[0] for call in navigate.call_args_list), expected)
+            with self.subTest(mode=mode):
+                navigate = Mock()
+                env = self._embedded_button_environment()
+                env.update(navigation=object(), embedded_learning_links=play.embedded_learning_links,
+                           embedded_mode=mode, navigate_to_page=navigate)
+                exec(code, env)
+                navigate.assert_not_called()
+                button_calls = env["tk"].Button.call_args_list
+                self.assertEqual(len(button_calls), 2)
+                for button_call in button_calls:
+                    self.assertIs(button_call.args[0], env["navigation"])
+                    self.assertIs(button_call.kwargs["takefocus"], True)
+                    button_call.kwargs["command"]()
+                self.assertEqual(tuple(call.args[0] for call in navigate.call_args_list), expected)
         with self.assertRaises(ValueError):
             play.embedded_learning_links("unknown")
 
@@ -923,26 +941,54 @@ class EmbeddedControllerTests(unittest.TestCase):
         nested = {node.name: node for node in ast.walk(main)
                   if isinstance(node, ast.FunctionDef)}
 
-        refresh = nested["refresh_embedded_start_button"]
-        self.assertIn("_policy_transaction_failed", {
-            node.attr for node in ast.walk(refresh) if isinstance(node, ast.Attribute)
-        })
-
-        start_button_call = next(
-            node for node in ast.walk(main)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "Button"
-            and any(keyword.arg == "command" and isinstance(keyword.value, ast.Name)
-                    and keyword.value.id == "start_embedded_play"
-                    for keyword in node.keywords)
+        page_assignments = {
+            node.targets[0].id: node for node in ast.walk(main)
+            if isinstance(node, ast.Assign) and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id in ("selected_label", "embedded_start_button")
+            and not (isinstance(node.value, ast.Constant) and node.value.value is None)
+        }
+        ui_nodes = [
+            nested["page_button"], nested["start_embedded_play"],
+            nested["refresh_embedded_start_button"], page_assignments["selected_label"],
+            page_assignments["embedded_start_button"],
+        ]
+        env = self._embedded_button_environment()
+        policy = PlayStyle()
+        status = Mock()
+        env.update(controls=object(), embedded_mode="Teach", policy=policy,
+                   guidance_status=None, status=status)
+        exec(compile(ast.Module(body=ui_nodes, type_ignores=[]), "<start button>", "exec"), env)
+        start, stop, supplement = Mock(return_value=True), Mock(), Mock()
+        controller = play.EmbeddedPlayController(
+            env["surface"], "Teach", policy, start, stop, Mock(return_value=False),
+            env["refresh_embedded_start_button"], supplement, get_policy=lambda: policy,
         )
-        self.assertIsNotNone(start_button_call)
-        embedded_start = nested["start_embedded_play"]
-        self.assertTrue(any(
-            isinstance(node, ast.ExceptHandler)
-            and isinstance(node.type, ast.Name) and node.type.id == "RuntimeError"
-            for node in ast.walk(embedded_start)
-        ))
+        env["controller"] = controller
+        button = env["embedded_start_button"]
+        button_call = env["tk"].Button.call_args
+        self.assertEqual(button_call.kwargs["text"], "Start Teach")
+        self.assertIs(button_call.kwargs["takefocus"], True)
+        command = button_call.kwargs["command"]
+        controller.refresh_policy_state()
+        button.configure.assert_called_with(state="normal")
+        self.assertIs(command(), True)
+        start.assert_called_once_with("Teach")
+        start.reset_mock()
+
+        with self.assertRaisesRegex(RuntimeError, "controller is disabled"):
+            controller.replace_policy_transactionally(PlayStyle())
+        stop.assert_called_once()
+        button.configure.assert_called_with(state="disabled")
+        self.assertIs(command(), False)
+        status.set.assert_called_once_with(
+            "This controller is disabled because its policy could not be restored safely.",
+        )
+        button.configure.assert_called_with(state="disabled")
+        start.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "disabled"):
+            controller.start_supplement(1, 0)
+        supplement.assert_not_called()
 
         supplement_start = nested["start_supplement_round"]
         self.assertIn("_require_policy_controller_usable", {

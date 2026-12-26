@@ -59,6 +59,8 @@ def _reveal_workspace_control(widget):
         return
     canvas = shell._workspace_scroll_canvas
     canvas.update_idletasks()
+    if not canvas.winfo_exists() or not shell.winfo_exists() or not widget.winfo_exists():
+        return
     extent = getattr(shell, "_workspace_extent", None)
     if not extent:
         return
@@ -113,13 +115,14 @@ def _scrollable_workspace(parent, tk, ttk):
     vertical.grid(row=0, column=1, sticky="ns")
     horizontal.grid(row=1, column=0, sticky="ew")
     shell = ttk.Frame(canvas, style="Panel.TFrame")
-    shell._workspace_scroll_canvas = canvas
+    # The panel exposes the outer frame, while content controls use the inner shell.
+    outer._workspace_scroll_canvas = shell._workspace_scroll_canvas = canvas
     window = canvas.create_window(0, 0, window=shell, anchor="nw")
-    state = {"pending": None}
+    state = {"pending": None, "closed": False}
 
     def resize():
         state["pending"] = None
-        if not canvas.winfo_exists():
+        if state["closed"] or not canvas.winfo_exists() or not shell.winfo_exists():
             return
         layout = getattr(shell, "_workspace_layout", None)
         if layout is not None:
@@ -139,16 +142,21 @@ def _scrollable_workspace(parent, tk, ttk):
             canvas.configure(scrollregion=(0, 0, *extent))
 
     def schedule(_event=None):
-        if state["pending"] is None:
+        if not state["closed"] and state["pending"] is None:
             state["pending"] = canvas.after_idle(resize)
 
-    shell._workspace_schedule_scroll = schedule
+    outer._workspace_schedule_scroll = shell._workspace_schedule_scroll = schedule
+
     def cleanup(event):
-        if event.widget is canvas and state["pending"] is not None:
+        if event.widget is not canvas and event.widget is not shell:
+            return
+        state["closed"] = True
+        if state["pending"] is not None:
             canvas.after_cancel(state["pending"])
             state["pending"] = None
 
     canvas.bind("<Destroy>", cleanup)
+    shell.bind("<Destroy>", cleanup)
     canvas.bind("<Configure>", schedule)
     shell.bind("<Configure>", schedule)
     schedule()
@@ -2741,3 +2749,4 @@ class LearningWorkspacePanel:
             self._pending_step_warning = None
         self.status_var.set(message)
 # Signature: OpenAI-Codex_SourceCode04
+# Signature: OpenAI-Codex_DesktopFix01_SC04

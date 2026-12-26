@@ -160,6 +160,7 @@ class TrainingLayoutTests(unittest.TestCase):
         viewport.bindings["<Configure>"][0][0](None)
         self.assertEqual(label.options["wraplength"], 860)
 
+    # OpenAI-Codex_SourceCode01
     def test_training_labels_in_all_five_languages(self):
         expected = {
             "en-US": ("Start Teach", "Start Imitate", "Input device settings…"),
@@ -181,6 +182,13 @@ class TrainingLayoutTests(unittest.TestCase):
                 }[code]
                 self.assertEqual(training_ui.training_text(long_source + "\n" + sources[0], code),
                                  expected_long + "\n" + labels[0])
+                unknown = "My own caption"
+                self.assertEqual(
+                    training_ui.training_text(
+                        long_source + "\r\n" + sources[0] + "\r" + unknown + "\n", code,
+                    ),
+                    expected_long + "\r\n" + labels[0] + "\r" + unknown + "\n",
+                )
 
     def test_score_labels_translate_without_changing_measured_values(self):
         source = "Human    12/3  •  42 px\nTeach    No completed round\nImitation    1/0  •  7 px"
@@ -209,7 +217,7 @@ class TrainingLayoutTests(unittest.TestCase):
             with self.subTest(code=code):
                 template = training_ui.training_text(source, code)
                 self.assertEqual(template.format(12), text)
-                self.assertIn("0", template.format(0))
+                self.assertEqual(template.format(0), text.replace(" 12 ", " 0 "))
 
     def test_variable_refresh_keeps_english_source_and_disposes_trace(self):
         from shadowplayer_worker.app import display_language as language
@@ -226,6 +234,8 @@ class TrainingLayoutTests(unittest.TestCase):
                 widget._shadowplayer_refresh_choice_labels("zh-HK")
                 self.assertEqual(display.get(), "開始示範教學")
                 self.assertEqual(source.get(), "Start Teach")
+                source.set("Start Teach\nKeyboard only. Additional device inputs are off.")
+                self.assertEqual(display.get(), "開始示範教學\n只使用鍵盤。其他裝置輸入已關閉。")
                 source.set("Start Imitate")
                 self.assertEqual(display.get(), "開始模仿")
                 language.select("en-US")

@@ -57,6 +57,17 @@ _DOCSTRING_STATUS_RE = re.compile(
     r"^(?P<description>\S(?:.*\S)?)\s+\.\.\.\s*"
     r"(?P<status>ok|FAIL|ERROR|skipped(?:\s+.+)?)$"
 )
+_PYTHON_WARNING_RE = re.compile(
+    r"[A-Za-z]:[\\/](?:[^<>:\"|?*\\/\x00-\x1f\x7f]+[\\/])*"
+    r"[^<>:\"|?*\\/\x00-\x1f\x7f]+\.py:[1-9][0-9]{0,8}: "
+    r"(?:DeprecationWarning|PendingDeprecationWarning|ResourceWarning|RuntimeWarning|"
+    r"FutureWarning|UserWarning|SyntaxWarning|ImportWarning|BytesWarning|"
+    r"EncodingWarning|UnicodeWarning): [^\x00-\x1f\x7f]+"
+)
+_WARNING_SOURCE_RE = re.compile(
+    r" {2}(?!test_[A-Za-z0-9_]+\s+\(|(?:Ran [0-9]|OK\b|FAILED\b))"
+    r"\S[^\x00-\x1f\x7f]*"
+)
 _RUN_SUMMARY_RE = re.compile(r"^Ran ([0-9]+) tests? in ([0-9]+(?:\.[0-9]+)?)s$")
 _OK_SUMMARY_RE = re.compile(r"^OK(?:\s+\((?P<details>.*)\))?$")
 _FAILED_SUMMARY_RE = re.compile(r"^FAILED\s+\((?P<details>.*)\)$")
@@ -395,6 +406,7 @@ def parse_unittest_output(lines: Iterable[str]) -> tuple[int, int, int] | None:
     results: dict[str, str] = {}
     active_id: str | None = None
     active_requires_docstring = False
+    warning_source_allowed: bool | None = None
     invalid = False
     subtest_seen = False
     ran: list[int] = []
@@ -402,7 +414,7 @@ def parse_unittest_output(lines: Iterable[str]) -> tuple[int, int, int] | None:
     failed_summaries: list[dict[str, int] | None] = []
 
     def finish(status: str | None) -> None:
-        nonlocal active_id, active_requires_docstring, invalid
+        nonlocal active_id, active_requires_docstring, warning_source_allowed, invalid
         if active_id is None or status not in {"ok", "skipped", "FAIL", "ERROR"}:
             invalid = True
         elif active_id in results:
@@ -411,6 +423,7 @@ def parse_unittest_output(lines: Iterable[str]) -> tuple[int, int, int] | None:
             results[active_id] = status
         active_id = None
         active_requires_docstring = False
+        warning_source_allowed = None
 
     for line in lines:
         text = line.rstrip("\r\n")
@@ -434,11 +447,15 @@ def parse_unittest_output(lines: Iterable[str]) -> tuple[int, int, int] | None:
             if tail.startswith(" ("):
                 subtest_seen = True
                 continue
-            if active_id is not None or identifier in results:
+            if (
+                active_id is not None or identifier in results
+                or ran or ok_summaries or failed_summaries
+            ):
                 invalid = True
                 active_id = None
                 active_requires_docstring = False
             active_id = identifier
+            warning_source_allowed = None
             normalized_tail = tail.strip()
             if normalized_tail:
                 if normalized_tail.startswith("("):
@@ -448,11 +465,33 @@ def parse_unittest_output(lines: Iterable[str]) -> tuple[int, int, int] | None:
                 status = _parse_status(normalized_tail)
                 if status is not None:
                     finish(status)
+                elif (
+                    normalized_tail.startswith("... ")
+                    and _PYTHON_WARNING_RE.fullmatch(normalized_tail[4:])
+                ):
+                    # Python can write a warning on unittest's pending status line.
+                    warning_source_allowed = True
                 elif normalized_tail != "...":
                     invalid = True
                     active_id = None
             else:
                 active_requires_docstring = True
+            continue
+
+        if active_id is not None and warning_source_allowed is not None:
+            status = _parse_status(text)
+            if status is not None and text == text.strip() and not text.startswith("..."):
+                finish(status)
+            elif _PYTHON_WARNING_RE.fullmatch(text):
+                warning_source_allowed = True
+            elif (
+                warning_source_allowed and status is None
+                and _WARNING_SOURCE_RE.fullmatch(text)
+                and _DOCSTRING_STATUS_RE.fullmatch(text.strip()) is None
+            ):
+                warning_source_allowed = False
+            else:
+                invalid = True
             continue
 
         if active_id is not None:
@@ -630,3 +669,4 @@ if __name__ == "__main__":
     raise SystemExit(main())
 
 # OpenAI-Codex_SourceCode04
+# Signature: OpenAI-Codex_Metrics45r_SC04

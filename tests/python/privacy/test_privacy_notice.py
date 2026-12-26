@@ -1235,7 +1235,31 @@ class AppWiringTests(unittest.TestCase):
                            for k in n.keywords)]
         self.assertEqual(len(buttons), 1)
         self.assertTrue(any(k.arg == "command" and isinstance(k.value, ast.Lambda)
-                            and expression(k.value.body, "allow()") for k in buttons[0].keywords))
+                            and expression(k.value.body, "confirm_monitor_window()")
+                            for k in buttons[0].keywords))
+        # OpenAI-Codex_SourceCode03: the button must deny a cancelled or stale selection.
+        confirm = functions["confirm_monitor_window"]
+        guarded_checks = (
+            'active_page != "monitor" or ui_test_screen2',
+            'not 0 <= index < len(items)',
+            'not monitor_ui.confirm_window(messagebox, root, selected.title, selected.pid, language.current())',
+            'active_page != "monitor" or generation != visual_scope_generation'
+            ' or picker.current() != index or not 0 <= index < len(items) or items[index] is not selected',
+        )
+        guards = [node for node in confirm.body if isinstance(node, ast.If)]
+        self.assertEqual(len(guards), len(guarded_checks))
+        for node, condition in zip(guards, guarded_checks):
+            self.assertTrue(expression(node.test, condition), condition)
+            self.assertIsInstance(node.body[-1], ast.Return)
+            self.assertIsNone(node.body[-1].value)
+        self.assertEqual(len(call_named(confirm, "monitor_ui.confirm_window")), 1)
+        self.assertEqual(len(call_named(confirm, "allow")), 1)
+        self.assertIsInstance(confirm.body[-1], ast.Return)
+        self.assertTrue(expression(confirm.body[-1].value, "allow()"))
+        self.assertFalse(call_named(confirm, "complete_notice_decision"))
+        self.assertFalse(call_named(confirm, "ai_send_gate.arm"))
+        self.assertFalse(any(isinstance(node, ast.Name) and node.id == "vision_scope_reviewed"
+                             for node in ast.walk(confirm)))
 
     def test_ai_consent_contract_rejects_in_memory_mutations(self):
         # OpenAI-Codex
@@ -1247,7 +1271,8 @@ class AppWiringTests(unittest.TestCase):
                 "source_authorization_bypassed", "source_callback_removed",
                 "preflight_callback_removed", "source_callback_authorization_bypassed",
                 "transport_first_check_bypassed", "transport_second_check_bypassed",
-                "transport_revoke_removed"):
+                "transport_revoke_removed", "window_confirmation_bypassed",
+                "window_confirmation_stale_selection_allowed"):
             altered = copy.deepcopy(original)
             inspect = next(n for n in ast.walk(altered)
                            if isinstance(n, ast.FunctionDef) and n.name == "inspect_with_ai")
@@ -1304,6 +1329,20 @@ class AppWiringTests(unittest.TestCase):
                                       and ast.unparse(n.test)
                                       == "not authorized_source_is_current(api, target, source_label, application_pid)")
                 callback_guard.test = ast.Constant(value=False)
+            elif mutation == "window_confirmation_bypassed":
+                button = next(node for node in ast.walk(altered) if isinstance(node, ast.Call)
+                              and ast.unparse(node.func) == "ttk.Button"
+                              and any(item.arg == "text" and isinstance(item.value, ast.Constant)
+                                      and item.value.value == "Allow selected window"
+                                      for item in node.keywords))
+                command = next(item.value for item in button.keywords if item.arg == "command")
+                command.body = ast.parse("allow()", mode="eval").body
+            elif mutation == "window_confirmation_stale_selection_allowed":
+                confirm = next(node for node in ast.walk(altered)
+                               if isinstance(node, ast.FunctionDef) and node.name == "confirm_monitor_window")
+                guard = next(node for node in confirm.body if isinstance(node, ast.If)
+                             and "generation != visual_scope_generation" in ast.unparse(node.test))
+                guard.test = ast.Constant(value=False)
             else:
                 transport = next(n for n in altered.body
                                  if isinstance(n, ast.FunctionDef)

@@ -5,7 +5,7 @@ OpenAI-Codex_vision; embedded-page integration OpenAI-Codex. Supplement inputs b
 
 from __future__ import annotations
 
-# Embedded presentation: OpenAI-Codex_SourceCode04
+# Embedded presentation: OpenAI-Codex_SourceCode04, OpenAI-Codex_SourceCode01
 
 import json
 import sys
@@ -1554,7 +1554,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         bind_training_text(apply_button, "Apply")
         bind_training_text(cancel_button, "Cancel")
         bind_training_columns(dialog, (apply_button, cancel_button), maximum=2, inset=48)
-        input_status_label = ttk.Label(footer, textvariable=input_status, wraplength=1, justify="left")
+        input_status_label = ttk.Label(footer, wraplength=1, justify="left")
+        bind_training_variable(input_status_label, input_status)
         input_status_label.pack(fill="x", anchor="w")
         bind_training_wrap(input_status_label, dialog, inset=48)
         bind_training_scroll(settings_canvas, settings_body)

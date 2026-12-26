@@ -7,7 +7,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
+from urllib.error import HTTPError
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_REPOSITORY_ROOT / "src" / "python"))
@@ -1503,6 +1504,67 @@ class ProviderTests(unittest.TestCase):
             with self.subTest(length=len(literal), prefix=literal[:8]), self.assertRaises(ProviderError):
                 MultimodalClient(config, transport).inspect(png(), {}, confirmed=True)
             transport.assert_called_once()
+
+    def test_http_error_closes_without_reading_its_body_or_exposing_details(self):
+        # OpenAI-Codex_SourceCode02
+        credential = "synthetic-offline-test-key"
+        detail = "synthetic-http-error-detail"
+        private_path = "synthetic-private-path"
+        cleanup_detail = "synthetic-cleanup-error"
+        endpoint = PROVIDER_DEFAULTS["openai"][1]
+        cases = (
+            ("signal_review", ProviderConfig(
+                "cloud", endpoint, "offline-model", credential, provider="openai",
+            ), ProviderError),
+            ("historical_review", ProviderConfig(
+                "local", PROVIDER_DEFAULTS["ollama_local"][1], "llava:7b",
+                provider="ollama_local",
+            ), HistoricalReviewFailure),
+        )
+        for purpose, config, failure_type in cases:
+            for failure_point in ("open", "read"):
+                for close_fails in (False, True):
+                    with self.subTest(purpose=purpose, point=failure_point, close_fails=close_fails):
+                        error_body = Mock(spec_set=("close", "read"))
+                        if close_fails:
+                            error_body.close.side_effect = OSError(cleanup_detail)
+                        error = HTTPError(
+                            f"{config.endpoint}/{private_path}", 503, f"{detail} {credential}",
+                            None, error_body,
+                        )
+                        response = MagicMock()
+                        response.__enter__.return_value = response
+                        response.read.side_effect = error
+                        if failure_point == "open":
+                            transport = Mock(side_effect=error)
+                        else:
+                            transport = Mock(return_value=response)
+                        client = MultimodalClient(config, transport)
+                        context = {"dx": 0, "dy": 1}
+                        prepared = client.prepare_request(None, context, purpose=purpose)
+                        with self.assertRaises(failure_type) as caught:
+                            client.inspect(
+                                None, context, confirmed=True, prepared_request=prepared, purpose=purpose,
+                            )
+
+                        self.assertIs(type(caught.exception), failure_type)
+                        if purpose == "historical_review":
+                            self.assertIs(
+                                caught.exception.code, HistoricalReviewFailureCode.CONNECTION_OR_HTTP_FAILURE,
+                            )
+                        else:
+                            self.assertEqual(str(caught.exception), "Model endpoint returned HTTP 503")
+                        self.assertTrue(caught.exception.__suppress_context__)
+                        for marker in (detail, credential, private_path, cleanup_detail):
+                            self.assertNotIn(marker, str(caught.exception))
+                        transport.assert_called_once()
+                        error_body.close.assert_called_once_with()
+                        error_body.read.assert_not_called()
+                        if failure_point == "read":
+                            response.read.assert_called_once()
+                            response.__exit__.assert_called_once()
+                        else:
+                            response.__enter__.assert_not_called()
 
     def test_unexpected_transport_error_is_not_retried_or_reclassified(self):
         # OpenAI-Codex

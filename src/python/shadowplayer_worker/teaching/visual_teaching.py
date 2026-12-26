@@ -236,6 +236,15 @@ def _pillow_image_module():
     return Image
 
 
+# OpenAI-Codex_SourceCode01
+def _flattened_pixels(image):
+    """Read pixels in row order with the native sequence for each Pillow version."""
+    get_flattened_data = getattr(image, "get_flattened_data", None)
+    if get_flattened_data is not None:
+        return get_flattened_data()
+    return image.getdata()  # Older Pillow versions do not deprecate this API.
+
+
 def extract_masked_region_feature(
     image,
     *,
@@ -275,7 +284,7 @@ def extract_masked_region_feature(
     rgba.close()
     black.close()
     try:
-        rgb_pixels = list(visible.getdata())
+        rgb_pixels = _flattened_pixels(visible)
         luminance = [
             (0.2126 * red + 0.7152 * green + 0.0722 * blue) / 255.0
             for red, green, blue in rgb_pixels
@@ -308,10 +317,10 @@ def extract_masked_region_feature(
             luma_grid = tuple(
                 max(0, min(255, round(128 + max(-3.0, min(3.0,
                     (value / 255.0 - mean_luminance) / normalizer)) * (127 / 3))))
-                for value in luma_canvas.getdata()
+                for value in _flattened_pixels(luma_canvas)
             )
             chroma_values = []
-            for red, green, blue in color_canvas.getdata():
+            for red, green, blue in _flattened_pixels(color_canvas):
                 total = red + green + blue
                 if total == 0:
                     red_chroma = green_chroma = 85

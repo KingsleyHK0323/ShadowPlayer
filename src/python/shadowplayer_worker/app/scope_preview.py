@@ -161,13 +161,16 @@ class _RegisteredTkModule:
         self.last_registered = False
         self.last_registration_reason = "registration_error"
         try:
+            from shadowplayer_worker.devices.linux_x11 import APPLICATION_WINDOW_CLASSES
+
             if type(expected_title) is not str or not expected_title:
                 self.last_registration_reason = "invalid_title"
                 return False
             if window.title() != expected_title:
                 self.last_registration_reason = "title_mismatch"
                 return False
-            if window.winfo_class() != "ShadowPlayer":
+            # OpenAI-Codex_SourceCode03: Tk may title-case the application class.
+            if window.winfo_class() not in APPLICATION_WINDOW_CLASSES:
                 self.last_registration_reason = "tk_class_mismatch"
                 return False
             window.update_idletasks()

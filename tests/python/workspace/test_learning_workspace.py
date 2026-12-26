@@ -655,10 +655,13 @@ class LearningWorkspaceTests(unittest.TestCase):
             owner, source, destination, states,
         )
         owner._sync_dirty = lambda current: LearningWorkspacePanel._sync_dirty(owner, current)
+        validation_updates = []
         state = {
             "document": document,
             "editor": SimpleNamespace(get=lambda *_args: draft),
             "tab": "child-tab",
+            "dirty": True,
+            "validation": SimpleNamespace(set=validation_updates.append),
         }
         owner.documents[owner._key(document.path)] = state
 
@@ -676,6 +679,7 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertIs(owner.documents[owner._key(renamed_file)], state)
         self.assertEqual(editor_path.value, "game-data · Renamed JSON folder/child.json")
         self.assertIn("* Unsaved", owner.editor_tabs.labels["child-tab"])
+        self.assertEqual(validation_updates, [])
         self.assertEqual(len(steps), 1)
         self.assertEqual(steps[0][0][0], "rename_item")
         self.assertEqual(steps[0][0][2], (("JSON folder", "Renamed JSON folder"),))
@@ -1726,3 +1730,4 @@ class LearningWorkspaceTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect
+# Signature: OpenAI-Codex_DesktopFix01_SC04

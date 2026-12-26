@@ -123,7 +123,52 @@ def _fixture_client() -> _FakeClient:
     return _FakeClient(run_payloads, jobs, _log(lines, bom=True))
 
 
+_INLINE_WARNING = (
+    r"D:\a\Synthetic\Synthetic\src\python\example.py:278: "
+    "DeprecationWarning: synthetic compatibility warning"
+)
+_TEST_ROW = "test_warning (tests.python.synthetic.Suite.test_warning)"
+
+
 class ParseOutputTests(unittest.TestCase):
+    def test_inline_python_warning_keeps_the_test_open_until_status(self) -> None:
+        lines = [
+            f"{_TEST_ROW} ... {_INLINE_WARNING}",
+            "  example.call()",
+            r"C:\hostedtoolcache\windows\Python\3.14.11\x64\Lib\sample.py:538: "
+            "ResourceWarning: synthetic cleanup warning",
+            "  resource.close()",
+            "ok",
+            "Ran 1 test in 0.001s",
+            "OK",
+        ]
+        self.assertEqual(metrics.parse_unittest_output(lines), (1, 0, 0))
+
+    def test_inline_warning_rejects_ambiguous_or_incomplete_rows(self) -> None:
+        header = f"{_TEST_ROW} ... {_INLINE_WARNING}"
+        summary = ["Ran 1 test in 0.001s", "OK"]
+        cases = (
+            [f"{_TEST_ROW} ... DeprecationWarning: unlocated", "ok"],
+            [f"{_TEST_ROW} ... example.py:278: DeprecationWarning: relative path", "ok"],
+            [f"{_TEST_ROW} ... " + _INLINE_WARNING.replace(":278:", ":0:"), "ok"],
+            [f"{_TEST_ROW} ... " + _INLINE_WARNING.replace(".py:", ".txt:"), "ok"],
+            [f"{_TEST_ROW} ... " + _INLINE_WARNING.replace("DeprecationWarning", "FakeWarning"), "ok"],
+            [header, "  ok"],
+            [header, "  sample() ... ok", "ok"],
+            [header, f"  {_TEST_ROW} (value=1) ... FAIL", "ok"],
+            [header, "unexpected output", "ok"],
+            [header, "  first_call()", "  unexpected second line", "ok"],
+            [header, "  example.call()"],
+            [header, "ok", "ok"],
+        )
+        for index, lines in enumerate(cases):
+            with self.subTest(case=index):
+                self.assertIsNone(metrics.parse_unittest_output(lines + summary))
+
+        late = [header, "ok", "Ran 2 tests in 0.001s", "OK",
+                "test_extra (tests.python.synthetic.Suite.test_extra) ... ok"]
+        self.assertIsNone(metrics.parse_unittest_output(late))
+
     def test_direct_docstring_and_delayed_status_rows(self) -> None:
         lines = [
             "test_direct (tests.python.sample.test_metrics.Suite.test_direct) ... ok",
@@ -223,6 +268,54 @@ class ParseOutputTests(unittest.TestCase):
 
 
 class CollectionTests(unittest.TestCase):
+    def test_hosted_warning_suite_populates_counts_without_publishing_log_text(self) -> None:
+        client = _fixture_client()
+        lines = [
+            f"test_case_{number} (tests.python.synthetic.Suite.test_case_{number}) ... "
+            + ("skipped 'synthetic'" if number < 31 else "ok")
+            for number in range(1922)
+        ]
+        lines.extend([
+            f"{_TEST_ROW} ... {_INLINE_WARNING}",
+            "  example.call()",
+            _INLINE_WARNING,
+            "  example.call_again()",
+            "ok",
+            "test_compat (tests.python.synthetic.Suite.test_compat) ... " + _INLINE_WARNING,
+            "  example.compat()",
+            "ok",
+            "test_cleanup (tests.python.synthetic.Suite.test_cleanup) ... "
+            r"C:\hostedtoolcache\windows\Python\3.14.11\x64\Lib\sample.py:538: "
+            "ResourceWarning: synthetic cleanup warning",
+            "  resource.close()",
+            "ok",
+            "Ran 1925 tests in 1.925s",
+            "OK (skipped=31)",
+        ])
+        for invalid in (False, True):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as directory:
+                hosted_lines = [
+                    line.replace(":278:", ":0:") if invalid else line for line in lines
+                ]
+                client.logs = _log([_ts(1, line) for line in hosted_lines])
+                expected = (None, None, None) if invalid else (1894, 31, 0)
+                target = Path(directory)
+                with mock.patch.object(metrics, "_GitHubClient", return_value=client):
+                    self.assertEqual(metrics.main(["--out", str(target)]), 0)
+                payload = (target / "data" / "tests.json").read_text(encoding="utf-8")
+                exported = json.loads(payload)
+                self.assertTrue(exported["available"])
+                self.assertEqual(
+                    (exported["passed"], exported["skipped"], exported["failed"]), expected,
+                )
+                self.assertEqual(exported["conclusion"], "failure")
+                self.assertEqual(
+                    client.byte_routes, [f"/repos/{metrics.REPOSITORY}/actions/jobs/111/logs"],
+                )
+                self.assertNotIn("synthetic compatibility warning", payload)
+                self.assertNotIn("hostedtoolcache", payload)
+                self.assertNotIn("tests.python.synthetic", payload)
+
     def test_newest_allowed_event_and_whole_run_conclusion(self) -> None:
         client = _fixture_client()
         record = metrics.collect_metrics(client)
@@ -423,3 +516,4 @@ if __name__ == "__main__":
     unittest.main()
 
 # OpenAI-Codex_SourceCode04
+# Signature: OpenAI-Codex_Metrics45r_SC04

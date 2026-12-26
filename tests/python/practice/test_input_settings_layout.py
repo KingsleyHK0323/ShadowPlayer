@@ -34,6 +34,7 @@ class InputSettingsLayoutTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     visual_play._input_settings_window_bounds(*dimensions)
 
+    # OpenAI-Codex_SourceCode01
     def test_dialog_keeps_scrollable_settings_and_footer_separate(self):
         source_text = Path(visual_play.__file__).read_text(encoding="utf-8")
         tree = ast.parse(source_text)
@@ -59,16 +60,21 @@ class InputSettingsLayoutTests(unittest.TestCase):
             source.index('footer.pack(side="bottom", fill="x"'),
             source.index('scroll_area.pack(fill="both", expand=True)'),
         )
-        self.assertIn('ttk.Button(footer, text="Apply"', source)
-        self.assertIn('ttk.Button(footer, text="Cancel"', source)
-        apply_pack = source.index('apply_button.pack(side="right"')
-        cancel_pack = source.index('cancel_button.pack(side="right"')
-        status_pack = source.index('input_status_label.pack(side="left"')
-        self.assertLess(apply_pack, status_pack)
-        self.assertLess(cancel_pack, status_pack)
-        self.assertIn('input_status_label.bind("<Configure>", resize_input_status_label, add="+")', source)
-        self.assertIn("wraplength = max(120, event.width - 8)", source)
-        self.assertIn("if wraplength != input_status_wraplength[0]:", source)
+        self.assertIn("button_row = ttk.Frame(footer)", source)
+        button_row_pack = source.index('button_row.pack(side="bottom", anchor="e", fill="x")')
+        status_pack = source.index('input_status_label.pack(fill="x", anchor="w")')
+        self.assertLess(button_row_pack, status_pack)
+        self.assertIn('ttk.Button(button_row, text="Apply", command=apply_settings)', source)
+        self.assertIn('ttk.Button(button_row, text="Cancel", command=dialog.destroy)', source)
+        self.assertIn('bind_training_text(apply_button, "Apply")', source)
+        self.assertIn('bind_training_text(cancel_button, "Cancel")', source)
+        self.assertIn(
+            "bind_training_columns(dialog, (apply_button, cancel_button), maximum=2, inset=48)",
+            source,
+        )
+        self.assertIn("input_status_label = ttk.Label(footer,", source)
+        self.assertIn("bind_training_variable(input_status_label, input_status)", source)
+        self.assertIn("bind_training_wrap(input_status_label, dialog, inset=48)", source)
         self.assertIn('dialog.geometry(f"{width}x{height}+{left}+{top}")', source)
         self.assertIn("dialog.minsize(min(width, 760), min(height, 480))", source)
         self.assertNotIn("footer = ttk.Frame(settings_body)", source)

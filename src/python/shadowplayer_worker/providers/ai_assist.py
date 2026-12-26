@@ -1309,6 +1309,11 @@ class MultimodalClient:
             with self._transport(request, timeout=transport_timeout) as response:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
         except HTTPError as error:
+            # OpenAI-Codex_SourceCode02: urllib can raise before entering the response context.
+            try:
+                error.close()
+            except Exception:
+                pass  # Keep the original failure classification if cleanup itself fails.
             if historical_local:
                 raise HistoricalReviewFailure(
                     HistoricalReviewFailureCode.CONNECTION_OR_HTTP_FAILURE,

@@ -247,7 +247,8 @@ def _quick_chroma_grid(image, rect):
         canvas.paste(resized, ((target_width - content_width) // 2,
                                (target_height - content_height) // 2))
         chroma = []
-        for red, green, blue in canvas.getdata():
+        # OpenAI-Codex_SourceCode01
+        for red, green, blue in _teaching._flattened_pixels(canvas):
             total = red + green + blue
             if total == 0:
                 red_chroma = green_chroma = 85

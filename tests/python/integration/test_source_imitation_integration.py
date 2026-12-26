@@ -318,6 +318,7 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
 
     desktop_shell = object.__new__(DesktopShell)
     desktop_shell._hosts = {page: make_page_host(page) for page in page_names}
+    desktop_shell.page_frames = {page: object() for page in page_names}
     desktop_shell.nav_buttons = {
         page: Mock(spec_set=["configure", "focus_set"]) for page in page_names
     }
@@ -396,6 +397,7 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
         "comparison_holdout_snapshot": None,
         "comparison_inputs": [],
         "desktop_shell": desktop_shell,
+        "page_frames": desktop_shell.page_frames,
         "clear_frame_search": lambda *_args, **_kwargs: None,
         "export_review_provenance": _Value(False),
         "export_review_epoch": [0],
@@ -1013,23 +1015,59 @@ class SourceImitationIntegrationTests(unittest.TestCase):
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
         calls = [node for node in ast.walk(main) if isinstance(node, ast.Call)]
 
-        def configured_column(index, *, weight, minsize):
-            return any(
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "imitate_layout"
-                and node.func.attr == "columnconfigure"
-                and len(node.args) == 1
-                and isinstance(node.args[0], ast.Constant)
-                and node.args[0].value == index
-                and {keyword.arg: ast.literal_eval(keyword.value)
-                     for keyword in node.keywords if keyword.arg in {"weight", "minsize"}}
-                == {"weight": weight, "minsize": minsize}
-                for node in calls
-            )
+        # OpenAI-Codex_SourceCode03: exercise the responsive column callback.
+        layout = Mock()
+        game_host = Mock()
+        game_host.winfo_reqwidth.return_value = 544
+        policy_host = Mock()
+        policy_host.winfo_reqwidth.return_value = 220
+        namespace = {
+            "imitate_layout": layout,
+            "imitate_column_widths": [(0, 0)],
+            "imitate_game_scroll_host": game_host,
+            "imitate_game_vertical_scroll": Mock(winfo_reqwidth=Mock(return_value=16)),
+            "source_policy_scroll_host": policy_host,
+            "strategy_buttons": Mock(winfo_reqwidth=Mock(return_value=172)),
+            "source_policy_actions": Mock(winfo_reqwidth=Mock(return_value=160)),
+            "source_policy_scrollbar": Mock(winfo_reqwidth=Mock(return_value=16)),
+        }
+        definitions = {
+            node.name: node for node in ast.walk(main) if isinstance(node, ast.FunctionDef)
+        }
+        focus_inset = next(
+            node for node in main.body if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "scroll_focus_inset"
+                    for target in node.targets)
+        )
+        reflow_module = ast.Module(
+            body=[focus_inset, definitions["reflow_imitate_layout"]], type_ignores=[],
+        )
+        exec(compile(reflow_module, str(source), "exec"), namespace)
+        reflow = namespace["reflow_imitate_layout"]
 
-        self.assertTrue(configured_column(0, weight=0, minsize=552))
-        self.assertTrue(configured_column(1, weight=1, minsize=220))
+        reflow(SimpleNamespace(widget=layout, width=772))
+        self.assertEqual(
+            [entry.args for entry in layout.columnconfigure.call_args_list], [(0,), (1,)],
+        )
+        self.assertEqual([entry.kwargs for entry in layout.columnconfigure.call_args_list], [
+            {"weight": 0, "minsize": 552}, {"weight": 1, "minsize": 220},
+        ])
+        game_host.grid_configure.assert_called_once_with(padx=(0, 8))
+        policy_host.grid_configure.assert_called_once_with(row=0, column=1, pady=0)
+        layout.columnconfigure.reset_mock()
+        reflow(SimpleNamespace(widget=object(), width=540))
+        reflow(SimpleNamespace(widget=layout, width=772))
+        layout.columnconfigure.assert_not_called()
+
+        reflow(SimpleNamespace(widget=layout, width=771))
+        self.assertEqual(
+            [entry.args for entry in layout.columnconfigure.call_args_list], [(0,), (1,)],
+        )
+        self.assertEqual([entry.kwargs for entry in layout.columnconfigure.call_args_list], [
+            {"weight": 1, "minsize": 0}, {"weight": 0, "minsize": 0},
+        ])
+        game_host.grid_configure.assert_called_with(padx=0)
+        policy_host.grid_configure.assert_called_with(row=1, column=0, pady=(8, 0))
         left_host = next(
             node for node in calls
             if isinstance(node.func, ast.Attribute)
@@ -1152,15 +1190,14 @@ class SourceImitationIntegrationTests(unittest.TestCase):
             and isinstance(node.func.value, ast.Name)
             and node.func.value.id == "tk" and node.func.attr == "Text"
             and any(keyword.arg == "width" and isinstance(keyword.value, ast.Constant)
-                    and keyword.value.value == 40 for keyword in node.keywords)
+                    and keyword.value.value == 1 for keyword in node.keywords)
+            and node.args and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == "source_policy_report_frame"
         )
-        self.assertTrue(any(keyword.arg == "height" and isinstance(keyword.value, ast.Constant)
-                            and keyword.value.value == 8 for keyword in report.keywords))
-
-        definitions = {
-            node.name: node for node in ast.walk(main)
-            if isinstance(node, ast.FunctionDef)
-        }
+        self.assertEqual(
+            {keyword.arg: ast.literal_eval(keyword.value) for keyword in report.keywords},
+            {"wrap": "word", "width": 1, "height": 8, "state": "disabled", "takefocus": True},
+        )
 
         class FakeCanvas:
             def __init__(self, *, top, height):
@@ -1219,7 +1256,8 @@ class SourceImitationIntegrationTests(unittest.TestCase):
             "source_policy_status_label": labels[2],
         }
         helpers = ast.fix_missing_locations(ast.Module(
-            body=[definitions[name] for name in (
+            body=[focus_inset] + [definitions[name] for name in (
+                "scroll_viewport_extent",
                 "update_source_policy_scroll_region",
                 "resize_source_policy_viewport",
                 "reveal_source_policy_focus",
@@ -1227,17 +1265,18 @@ class SourceImitationIntegrationTests(unittest.TestCase):
             type_ignores=[],
         ))
         exec(compile(helpers, str(source), "exec"), namespace)
-        for width in (300, 700):
+        for width, expected_width, expected_wrap in ((100, 96, 80), (300, 296, 272), (700, 696, 672)):
             namespace["resize_source_policy_viewport"](SimpleNamespace(width=width))
-            self.assertEqual(canvas.calls[-1][0], "itemconfigure")
-            self.assertEqual(canvas.calls[-1][2]["width"], width)
-            self.assertEqual(labels[0].values[-1]["wraplength"], max(160, width - 24))
+            self.assertEqual(canvas.calls[-1], ("itemconfigure", "source-policy-window",
+                                                {"width": expected_width}))
+            for label in labels:
+                self.assertEqual(label.values[-1]["wraplength"], expected_wrap)
         namespace["update_source_policy_scroll_region"]()
         self.assertEqual(canvas.calls[-1], ("configure", {"scrollregion": (0, 0, 700, 1000)}))
         namespace["reveal_source_policy_focus"](SimpleNamespace(
             widget=FakeFocusWidget(top=410, height=40),
         ))
-        self.assertAlmostEqual(canvas.start, 0.29)
+        self.assertAlmostEqual(canvas.start, 0.292)
         canvas.height = 600
         current_start = canvas.start
         namespace["reveal_source_policy_focus"](SimpleNamespace(
@@ -1260,33 +1299,21 @@ class SourceImitationIntegrationTests(unittest.TestCase):
                     and keyword.value.id == "HEIGHT" for keyword in node.keywords)
             for node in visual_calls
         ))
-        embedded_button_texts = [
-            keyword.value.value
-            for node in visual_calls
-            if isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "tk"
-            and node.func.attr == "Button"
-            for keyword in node.keywords
-            if keyword.arg == "text"
-            and isinstance(keyword.value, ast.Constant)
-            and isinstance(keyword.value.value, str)
+        embedded_buttons = [
+            node for node in visual_calls
+            if isinstance(node.func, ast.Name) and node.func.id == "page_button"
+            and len(node.args) == 3 and ast.unparse(node.args[0]) == "controls"
         ]
-        self.assertIn("Stop and clear session", embedded_button_texts)
-        self.assertTrue(any(
-            keyword.arg == "text"
-            and isinstance(keyword.value, ast.JoinedStr)
-            and any(isinstance(part, ast.FormattedValue)
-                    and isinstance(part.value, ast.Name)
-                    and part.value.id == "selected_label"
-                    for part in keyword.value.values)
-            for node in visual_calls
-            if isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "tk"
-            and node.func.attr == "Button"
-            for keyword in node.keywords
-        ))
+        self.assertEqual(
+            [ast.unparse(node.args[2]) for node in embedded_buttons
+             if ast.unparse(node.args[1]) == "'Stop and clear session'"],
+            ["lambda: controller.stop()"],
+        )
+        self.assertEqual(
+            [ast.unparse(node.args[2]) for node in embedded_buttons
+             if ast.unparse(node.args[1]) == "selected_label"],
+            ["start_embedded_play"],
+        )
         readme = (SOURCE_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("vertically scrollable right pane", readme)
 
@@ -1405,8 +1432,14 @@ class SourceImitationIntegrationTests(unittest.TestCase):
             "imitate_game_canvas": canvas,
             "imitate_game_window": "imitate-game-window",
         }
+        focus_inset = next(
+            node for node in main.body if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "scroll_focus_inset"
+                    for target in node.targets)
+        )
         helpers = ast.fix_missing_locations(ast.Module(
-            body=[definitions[name] for name in (
+            body=[focus_inset] + [definitions[name] for name in (
+                "scroll_viewport_extent",
                 "update_imitate_game_scroll_region",
                 "resize_imitate_game_viewport",
                 "reveal_imitate_game_focus",
@@ -1416,7 +1449,7 @@ class SourceImitationIntegrationTests(unittest.TestCase):
         ))
         exec(compile(helpers, str(source), "exec"), namespace)
 
-        for width, expected_wrap in ((520, 472), (360, 312), (208, 160)):
+        for width, expected_wrap in ((520, 468), (360, 308), (208, 160)):
             canvas.width = width
             namespace["resize_imitate_game_viewport"](SimpleNamespace(width=width))
             self.assertEqual(label_a.values[-1]["wraplength"], expected_wrap)
@@ -1430,8 +1463,8 @@ class SourceImitationIntegrationTests(unittest.TestCase):
         namespace["reveal_imitate_game_focus"](SimpleNamespace(
             widget=FakeFocus(left=540, top=410, width=100, height=40),
         ))
-        self.assertAlmostEqual(canvas.x_start, 0.1 + 70 / 640)
-        self.assertAlmostEqual(canvas.y_start, 0.29)
+        self.assertAlmostEqual(canvas.x_start, 0.1 + 72 / 640)
+        self.assertAlmostEqual(canvas.y_start, 0.292)
         canvas.width = 760
         canvas.height = 600
         previous_view = (canvas.x_start, canvas.y_start)

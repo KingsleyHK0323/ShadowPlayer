@@ -11,10 +11,11 @@ import stat
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.response import addinfourl
 
@@ -531,6 +532,34 @@ class UpdateServiceTests(unittest.TestCase):
             launcher.assert_not_called()
             self.assertEqual(sha(verified.path.read_bytes()), offer.sha256)
 
+    @contextmanager
+    def _windows_stat_views(self, target, host_os):
+        """Simulate the metadata fields Windows reports for a handle and a path."""
+        real_lstat = Path.lstat
+        real_fstat = os.fstat
+        initial = real_lstat(target)
+        default_birthtime = getattr(initial, "st_birthtime_ns", initial.st_ctime_ns)
+        handle_overrides, path_overrides = {}, {}
+
+        def view(info, overrides):
+            fields = {
+                name: getattr(info, name) for name in (
+                    "st_mode", "st_dev", "st_ino", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns",
+                )
+            }
+            fields["st_file_attributes"] = getattr(info, "st_file_attributes", 0)
+            fields["st_birthtime_ns"] = getattr(info, "st_birthtime_ns", default_birthtime)
+            fields.update(overrides)
+            return SimpleNamespace(**fields)
+
+        def lstat(path):
+            original = real_lstat(path)
+            return view(original, path_overrides) if path == target else original
+
+        with patch.object(Path, "lstat", lstat), \
+                patch.object(host_os, "fstat", side_effect=lambda fd: view(real_fstat(fd), handle_overrides)):
+            yield handle_overrides, path_overrides
+
     def test_windows_setup_download_publishes_one_private_file_and_locks_it_at_handoff(self):
         release, files = fixture()
         service = updates.UpdateService(Transport([release], files))
@@ -561,7 +590,9 @@ class UpdateServiceTests(unittest.TestCase):
                     self.assertEqual(list(destination.rglob("*" + offer.name)), [verified.path])
                     return child
 
-                with patch.object(updates, "_windows_path_locker", return_value=pin), \
+                metadata = (nullcontext() if sys.platform == "win32"
+                            else self._windows_stat_views(verified.path, host_os))
+                with metadata, patch.object(updates, "_windows_path_locker", return_value=pin), \
                         patch.object(updates.subprocess, "Popen", side_effect=observe_launch) as launch:
                     self.assertIs(service.install(verified, consent=True), child)
                 launch.assert_called_once()
@@ -569,6 +600,42 @@ class UpdateServiceTests(unittest.TestCase):
             self.assertEqual(list(verified.path.parent.iterdir()), [verified.path])
             self.assertEqual(pinned, [])
             child.wait.assert_not_called()
+
+    def test_windows_installer_checks_identity_and_each_views_change_time(self):
+        # OpenAI-Codex_SourceCode02
+        release, files = fixture()
+        service = updates.UpdateService(Transport([release], files))
+        offer = self.check(service, kind="setup")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder).resolve(strict=True) / offer.name
+            path.write_bytes(files[offer.url])
+            original_info = path.lstat()
+            with path.open("rb") as stream, patch.object(updates, "os", Mock(wraps=os)) as host_os, \
+                    self._windows_stat_views(path, host_os) as (handle, name):
+                handle["st_ctime_ns"] = 30
+                name["st_ctime_ns"] = 20
+                recheck = updates._verify_open_installer(stream, path, offer, lambda: False, windows_views=True)
+                recheck()
+
+                changes = (
+                    (handle, "st_ctime_ns", 31),
+                    (name, "st_ctime_ns", 21),
+                    (name, "st_ino", original_info.st_ino + 1),
+                    (name, "st_nlink", 2),
+                    (name, "st_size", offer.size + 1),
+                    (name, "st_mtime_ns", original_info.st_mtime_ns + 1),
+                    (name, "st_birthtime_ns", -1),
+                )
+                for metadata, field, value in changes:
+                    with self.subTest(field=field, handle=metadata is handle), \
+                            patch.dict(metadata, {field: value}), self.assertRaises(updates.UpdateError):
+                        recheck()
+                recheck()
+
+                stream.seek(0)
+                with patch.dict(name, {"st_ino": original_info.st_ino + 1}), \
+                        self.assertRaises(updates.UpdateError):
+                    updates._verify_open_installer(stream, path, offer, lambda: False, windows_views=True)
 
     def test_windows_setup_does_not_launch_a_replacement_private_directory(self):
         release, files = fixture()

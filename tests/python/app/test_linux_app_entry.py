@@ -13,27 +13,39 @@ from shadowplayer_worker.app import privacy_notice_ui as notice_ui
 
 
 class LinuxAppEntryTests(unittest.TestCase):
+    # OpenAI-Codex_SourceCode05
     def test_startup_notice_uses_registered_tk_only_on_linux(self):
         source = Path(scope_module.__file__).read_text(encoding="utf-8")
         main = next(node for node in ast.parse(source).body
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
-        calls = [node for node in ast.walk(main) if isinstance(node, ast.Call)
-                 and isinstance(node.func, ast.Name)
-                 and node.func.id == "run_startup_notice"]
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(len(calls[0].args), 3)
-        choice = calls[0].args[0]
-        self.assertIsInstance(choice, ast.IfExp)
-        self.assertEqual(ast.dump(choice.test), ast.dump(
-            ast.parse("registered_tk is not None", mode="eval").body))
-        self.assertEqual(ast.dump(choice.body), ast.dump(ast.Name(id="registered_tk", ctx=ast.Load())))
-        self.assertEqual(ast.dump(choice.orelse), ast.dump(ast.Name(id="tk", ctx=ast.Load())))
-        expression = compile(ast.Expression(choice), "<notice-choice>", "eval")
-        native, registered = object(), object()
-        self.assertIs(eval(expression, {"__builtins__": {}},
-                           {"tk": native, "registered_tk": registered}), registered)
-        self.assertIs(eval(expression, {"__builtins__": {}},
-                           {"tk": native, "registered_tk": None}), native)
+        calls = sorted(
+            (node for node in ast.walk(main) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == "run_startup_notice"),
+            key=lambda node: node.lineno,
+        )
+        self.assertEqual(len(calls), 2)
+        native, registered, ttk = object(), [], object()
+        for call, notice_options, expected_options in (
+            (calls[0], {}, {}),
+            (calls[0], {"storage_available": False}, {"storage_available": False}),
+            (calls[1], {}, {"storage_available": False}),
+        ):
+            self.assertEqual(len(call.args), 3)
+            expression = compile(ast.Expression(call), "<notice-call>", "eval")
+            for adapter in (None, registered):
+                with self.subTest(line=call.lineno, uses_registered_tk=adapter is not None, options=notice_options):
+                    notice = Mock(return_value=(False, False))
+                    link_open = Mock()
+                    result = eval(expression, {"__builtins__": {}}, {
+                        "run_startup_notice": notice, "tk": native, "registered_tk": adapter,
+                        "ttk": ttk, "webbrowser": SimpleNamespace(open=link_open),
+                        "notice_options": notice_options,
+                    })
+                    self.assertEqual(result, (False, False))
+                    notice.assert_called_once_with(
+                        native if adapter is None else registered, ttk, link_open, **expected_options,
+                    )
+                    link_open.assert_not_called()
 
     def test_startup_notice_registration_failure_is_not_accepted(self):
         window = Mock()
@@ -48,24 +60,27 @@ class LinuxAppEntryTests(unittest.TestCase):
                 scope_module.main([])
 
     def test_linux_tk_factory_registers_its_own_root_with_shadowplayer_class(self):
-        root = Mock()
-        tkinter_module = SimpleNamespace(Tk=Mock(return_value=root), Label=object())
-        api = SimpleNamespace(register_application_window=Mock(return_value=True))
-        registered_tk = scope_module._RegisteredTkModule(tkinter_module, api)
+        for window_class in ("Shadowplayer", "ShadowPlayer"):
+            with self.subTest(window_class=window_class):
+                root = Mock()
+                tkinter_module = SimpleNamespace(Tk=Mock(return_value=root), Label=object())
+                api = SimpleNamespace(register_application_window=Mock(return_value=True))
+                registered_tk = scope_module._RegisteredTkModule(tkinter_module, api)
 
-        created = registered_tk.Tk()
-        title = "ShadowPlayer"
-        root.title.return_value = title
-        root.winfo_class.return_value = "Shadowplayer"
-        root.winfo_ismapped.return_value = 1
+                created = registered_tk.Tk()
+                title = "ShadowPlayer"
+                root.title.return_value = title
+                root.winfo_class.return_value = window_class
+                root.winfo_ismapped.return_value = 1
 
-        self.assertIs(created, root)
-        tkinter_module.Tk.assert_called_once_with(className="ShadowPlayer")
-        api.register_application_window.assert_not_called()
-        self.assertTrue(registered_tk.register_tk_window(root, title))
-        api.register_application_window.assert_called_once_with(root)
-        self.assertTrue(registered_tk.last_registered)
-        self.assertIs(registered_tk.Label, tkinter_module.Label)
+                self.assertIs(created, root)
+                tkinter_module.Tk.assert_called_once_with(className="ShadowPlayer")
+                api.register_application_window.assert_not_called()
+                self.assertTrue(registered_tk.register_tk_window(root, title))
+                api.register_application_window.assert_called_once_with(root)
+                self.assertTrue(registered_tk.last_registered)
+                self.assertEqual(registered_tk.last_registration_reason, "registered")
+                self.assertIs(registered_tk.Label, tkinter_module.Label)
 
     def test_failed_window_registration_returns_false_for_caller_cleanup(self):
         root = Mock()
@@ -80,6 +95,7 @@ class LinuxAppEntryTests(unittest.TestCase):
         self.assertFalse(registered_tk.register_tk_window(root, "ShadowPlayer"))
 
         self.assertFalse(registered_tk.last_registered)
+        self.assertEqual(registered_tk.last_registration_reason, "native_rejected")
         api.register_application_window.assert_called_once_with(root)
 
     def test_failed_native_registration_disables_capture_without_destroying_the_app(self):
@@ -114,24 +130,30 @@ class LinuxAppEntryTests(unittest.TestCase):
         api = SimpleNamespace(register_application_window=Mock(return_value=True))
         registered_tk = scope_module._RegisteredTkModule(tkinter_module, api)
         root.title.return_value = "Stale title"
+        root.winfo_class.return_value = "ShadowPlayer"
 
         self.assertFalse(registered_tk.register_tk_window(root, "ShadowPlayer"))
+        self.assertEqual(registered_tk.last_registration_reason, "title_mismatch")
 
         root.update_idletasks.assert_not_called()
         api.register_application_window.assert_not_called()
 
     def test_registration_rejects_wrong_window_class_before_backend_call(self):
-        root = Mock()
-        tkinter_module = SimpleNamespace(Tk=Mock(return_value=root))
-        api = SimpleNamespace(register_application_window=Mock(return_value=True))
-        registered_tk = scope_module._RegisteredTkModule(tkinter_module, api)
-        root.title.return_value = "ShadowPlayer"
-        root.winfo_class.return_value = "UnexpectedWindowClass"
+        for window_class in ("UnexpectedWindowClass", "shadowplayer", "SHADOWPLAYER", "ShadowPlayer "):
+            with self.subTest(window_class=window_class):
+                root = Mock()
+                tkinter_module = SimpleNamespace(Tk=Mock(return_value=root))
+                api = SimpleNamespace(register_application_window=Mock(return_value=True))
+                registered_tk = scope_module._RegisteredTkModule(tkinter_module, api)
+                root.title.return_value = "ShadowPlayer"
+                root.winfo_class.return_value = window_class
+                root.winfo_ismapped.return_value = 1
 
-        self.assertFalse(registered_tk.register_tk_window(root, "ShadowPlayer"))
+                self.assertFalse(registered_tk.register_tk_window(root, "ShadowPlayer"))
 
-        root.update_idletasks.assert_not_called()
-        api.register_application_window.assert_not_called()
+                self.assertEqual(registered_tk.last_registration_reason, "tk_class_mismatch")
+                root.update_idletasks.assert_not_called()
+                api.register_application_window.assert_not_called()
 
     def test_registration_waits_for_map_with_a_bounded_tk_timer(self):
         root = Mock()
@@ -146,7 +168,14 @@ class LinuxAppEntryTests(unittest.TestCase):
         root.winfo_ismapped.side_effect = [0, 1]
         root.bind.return_value = "map-binding"
         root.after.return_value = "map-timeout"
-        root.wait_variable.side_effect = lambda variable: variable.set(True)
+        def notify_mapping(_variable):
+            mapped = root.bind.call_args.args[1]
+            mapped(SimpleNamespace(widget=Mock()))
+            marker.set.assert_not_called()
+            mapped(SimpleNamespace(widget=root))
+            marker.set.assert_called_once_with(True)
+
+        root.wait_variable.side_effect = notify_mapping
 
         self.assertTrue(registered_tk.register_tk_window(root, "ShadowPlayer"))
 
@@ -169,9 +198,11 @@ class LinuxAppEntryTests(unittest.TestCase):
         root.winfo_ismapped.return_value = 0
         root.bind.return_value = "map-binding"
         root.after.return_value = "map-timeout"
-        root.wait_variable.side_effect = lambda variable: variable.set(True)
+        root.wait_variable.side_effect = lambda _variable: root.after.call_args.args[1]()
 
         self.assertFalse(registered_tk.register_tk_window(root, "ShadowPlayer"))
+        self.assertEqual(registered_tk.last_registration_reason, "map_timeout")
+        marker.set.assert_called_once_with(True)
 
         root.after.assert_called_once()
         root.after_cancel.assert_called_once_with("map-timeout")

@@ -15,6 +15,87 @@ from shadowplayer_worker.app.desktop_shell import (
 )
 
 
+# OpenAI-Codex_SourceCode01
+class ScrollPageTests(unittest.TestCase):
+    def make_page(self):
+        frame, content, canvas, vertical, horizontal = (Mock() for _ in range(5))
+        canvas.create_window.return_value = 1
+        canvas.winfo_width.return_value = 490
+        canvas.bbox.return_value = (0, 0, 510, 800)
+        with (
+            patch.multiple(desktop_shell.ttk, Frame=Mock(side_effect=[frame, content]),
+                           Scrollbar=Mock(side_effect=[vertical, horizontal])),
+            patch.object(desktop_shell.tk, "Canvas", return_value=canvas),
+        ):
+            return desktop_shell._ScrollPage(Mock(), minimum_width=510)
+
+    def test_pending_sync_is_coalesced_and_cancelled_on_its_own_widget(self):
+        page = self.make_page()
+        page.frame.after_idle.side_effect = ["after#first", "after#second"]
+        page.canvas.bind.assert_called_once_with("<Configure>", page._schedule, add="+")
+        page.content.bind.assert_called_once_with("<Configure>", page._schedule, add="+")
+        page.frame.bind.assert_called_once_with("<Destroy>", page._on_destroy, add="+")
+        canvas_configure = page.canvas.bind.call_args.args[1]
+        content_configure = page.content.bind.call_args.args[1]
+        destroy = page.frame.bind.call_args.args[1]
+
+        canvas_configure()
+        content_configure()
+        page.frame.after_idle.assert_called_once_with(page._sync)
+        destroy(Mock(widget=page.content))
+        page.frame.after_cancel.assert_not_called()
+        page.frame.after_idle.call_args.args[0]()
+        page.canvas.itemconfigure.assert_called_once_with(1, width=510)
+        page.canvas.configure.assert_called_with(scrollregion=(0, 0, 510, 800))
+
+        content_configure()
+        self.assertEqual(page.frame.after_idle.call_count, 2)
+        stale_sync = page.frame.after_idle.call_args.args[0]
+        destroy(Mock(widget=page.frame))
+        destroy(Mock(widget=page.frame))
+        page.frame.after_cancel.assert_called_once_with("after#second")
+        page.canvas.after_cancel.assert_not_called()
+        page.content.after_cancel.assert_not_called()
+
+        page.canvas.winfo_width.reset_mock()
+        canvas_configure()
+        content_configure()
+        stale_sync()
+        self.assertEqual(page.frame.after_idle.call_count, 2)
+        page.canvas.winfo_width.assert_not_called()
+
+    def test_scrollbar_follows_viewport_when_content_width_stays_fixed(self):
+        page = self.make_page()
+        page.frame.after_idle.return_value = "after#layout"
+
+        def resize(width):
+            page.canvas.winfo_width.return_value = width
+            page.canvas.bind.call_args.args[1]()
+            page.frame.after_idle.call_args.args[0]()
+
+        resize(490)
+        resize(470)
+        page.horizontal.grid.assert_called_once_with(row=1, column=0, sticky="ew")
+        page.horizontal.grid_remove.assert_not_called()
+        page.canvas.xview_moveto.assert_not_called()
+        page.canvas.itemconfigure.assert_called_once_with(1, width=510)
+
+        resize(510)
+        page.horizontal.grid_remove.assert_called_once_with()
+        page.canvas.xview_moveto.assert_called_once_with(0)
+        page.canvas.itemconfigure.assert_called_once_with(1, width=510)
+
+        resize(509)
+        self.assertEqual(page.horizontal.grid.call_count, 2)
+        page.horizontal.grid_remove.assert_called_once_with()
+        page.canvas.itemconfigure.assert_called_once_with(1, width=510)
+
+        resize(640)
+        self.assertEqual(page.horizontal.grid_remove.call_count, 2)
+        page.canvas.itemconfigure.assert_called_with(1, width=640)
+        page.canvas.configure.assert_called_with(scrollregion=(0, 0, 510, 800))
+
+
 class DesktopShellGeometryTests(unittest.TestCase):
     def test_initial_navigation_uses_restored_language(self):
         with (

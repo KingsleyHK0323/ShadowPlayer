@@ -5666,25 +5666,36 @@ class ScopeTests(unittest.TestCase):
         self.assertTrue(checkbuttons)
         for call in checkbuttons:
             self.assertFalse({keyword.arg for keyword in call.keywords} & {"wraplength", "justify"})
+        # OpenAI-Codex_SourceCode03: verify the Monitor canvas, independent of the root size.
         scrollbars = [
-            node for node in calls
-            if isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "ttk"
-            and node.func.attr == "Scrollbar"
+            node for node in calls if ast.unparse(node.func) == "ttk.Scrollbar"
+            and [ast.unparse(arg) for arg in node.args] == ["monitor_scroll_shell"]
         ]
-        orientations = {
-            keyword.value.value for node in scrollbars for keyword in node.keywords
-            if keyword.arg == "orient" and isinstance(keyword.value, ast.Constant)
-        }
-        self.assertTrue({"horizontal", "vertical"}.issubset(orientations))
-        self.assertTrue(any(
-            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "minsize"
-            and len(node.args) == 2
-            and [arg.value for arg in node.args if isinstance(arg, ast.Constant)] == [1180, 760]
-            for node in calls
-        ))
+        self.assertEqual(len(scrollbars), 2)
+        self.assertEqual(
+            {(ast.literal_eval(options["orient"]), ast.unparse(options["command"]))
+             for options in ({keyword.arg: keyword.value for keyword in node.keywords}
+                             for node in scrollbars)},
+            {("horizontal", "monitor_scroll_canvas.xview"),
+             ("vertical", "monitor_scroll_canvas.yview")},
+        )
+        self.assertIn(
+            "monitor_scroll_canvas.configure(xscrollcommand=monitor_horizontal_scroll.set, "
+            "yscrollcommand=monitor_vertical_scroll.set)",
+            [ast.unparse(node) for node in calls],
+        )
+        self.assertIn(
+            "configure_window(root, window_geometry, preserve_geometry=ui_test_screen2)",
+            [ast.unparse(node) for node in calls],
+        )
+        from shadowplayer_worker.app.desktop_shell import configure_window
+
+        root = Mock()
+        root.winfo_screenwidth.return_value = 640
+        root.winfo_screenheight.return_value = 480
+        configure_window(root, "1180x760")
+        root.minsize.assert_called_once_with(608, 416)
+        root.geometry.assert_called_once_with("608x416")
 
     def test_comparison_callbacks_are_preflighted_isolated_and_background_only(self):
         source = Path(__file__).resolve().parents[3] / "src" / "python" / "shadowplayer_worker" / "app" / "scope_preview.py"
@@ -7652,8 +7663,24 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("request_baseline_revision == reading_baseline_revision", inspect)
         self.assertIn("local_change_reference is None", inspect)
         review_source = (source_path.parents[1] / "providers" / "ai_request_preview.py").read_text(encoding="utf-8")
-        self.assertIn("earlier references and comparison summaries", review_source)
-        self.assertIn("stay local. Only the current prepared image is shown here.", review_source)
+        review_module = ast.parse(review_source)
+        review_copy = next(
+            ast.literal_eval(node.value) for node in review_module.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "_REVIEW_COPY"
+                    for target in node.targets)
+        )
+        self.assertIn("earlier references and comparison summaries stay local.",
+                      review_copy["geometry"][0])
+        self.assertIn("one authorized masked image and the request instructions",
+                      review_copy["scope_boundary"][0])
+        self.assertIn("Earlier images and comparison summaries stay on this device.",
+                      review_copy["scope_boundary"][0])
+        review_dialog = next(node for node in review_module.body
+                             if isinstance(node, ast.FunctionDef) and node.name == "_run_review")
+        preview_calls = [ast.unparse(node) for node in ast.walk(review_dialog)
+                         if isinstance(node, ast.Call) and ast.unparse(node.func) == "Image.open"]
+        self.assertEqual(preview_calls, ["Image.open(BytesIO(review.image_png))"])
 
         preparation = next(
             node for node in ast.walk(nested["inspect_with_ai"])

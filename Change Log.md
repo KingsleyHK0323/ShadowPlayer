@@ -14,6 +14,13 @@
 - When Linux XDG settings storage is unsafe or unavailable, require notice consent for the current session. Disable saving the notice decision and app preferences and skip automatic update checks without falling back to another settings directory. <!-- OpenAI-Codex_SourceCode04 -->
 - Extend the planned Linux screen-region guard to cover sessions identified only by `XDG_SESSION_TYPE=wayland` or `WAYLAND_SOCKET` when `WAYLAND_DISPLAY` is unset. Keep region capture limited to eligible X11 primary displays and require authorization for eligible XWayland windows. Hosted validation is pending. <!-- OpenAI-Codex_SourceCode04 -->
 
+- Localize Teach controls, multiline guidance and score labels across all five display languages. Include Pillow-backed image checks in hosted acceptance and count their results only when the checks run.
+- Cancel pending workspace and navigation layout callbacks when their views close. Verify that an unsaved draft stays open after its file or folder is renamed.
+- Recheck the approved Windows Setup EXE by open file handle and pathname at handoff, using matching file identity, metadata and SHA-256.
+- Require an approved Tk window class and native X11 registration before the Linux notice is shown. Keep notice acceptance, capture authorization and per-request AI approval separate. Show only the current authorized masked image in the request preview.
+- Close AI HTTP error responses without reading or exposing their bodies.
+- Report GitHub-hosted Python test counts only when unique test IDs, complete statuses and summary totals agree. Recognize supported Windows warning continuations and leave unverifiable counts unavailable. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_SourceCode04 -->
+
 ## Unreleased — Linux ELF dependency validation
 
 - At `e3115ee`, the Windows suite reported 1,885 tests with 31 skipped. The five hosted UI checks and the five-seed synthetic baseline passed. All six installer scenarios passed, covering both EXE and MSI for a fresh install, an upgrade from the v1.0.0 MSI, and an upgrade from the v1.0.0 Setup EXE. The published Snapshot v1.0.1 still refers to `4033c71`. [Windows hosted run 51957515787](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51957515787)

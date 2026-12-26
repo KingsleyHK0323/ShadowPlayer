@@ -307,15 +307,33 @@ def _identity(info):
     return info.st_dev, info.st_ino
 
 
-def _file_stamp(info):
+def _file_stamp(info, *, windows_views=False):
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         _unsafe_handoff()
-    return (*_identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    shared = (*_identity(info), info.st_nlink, info.st_size, info.st_mtime_ns)
+    if windows_views:
+        birthtime = getattr(info, "st_birthtime_ns", None)
+        if type(birthtime) is not int:
+            _unsafe_handoff()
+        shared += (birthtime,)
+    return (*shared, info.st_ctime_ns)
 
 
-def _verify_open_installer(stream, path, offer, cancel):
+def _verify_open_installer(stream, path, offer, cancel, *, windows_views=False):
     before = os.fstat(stream.fileno())
-    stamp = _file_stamp(before)
+    handle_stamp = _file_stamp(before, windows_views=windows_views)
+
+    def path_stamp():
+        return _file_stamp(_regular_path(path).lstat(), windows_views=windows_views)
+
+    expected_path_stamp = handle_stamp
+    if windows_views:
+        # OpenAI-Codex_SourceCode02: Windows fstat and lstat can report different
+        # ctime values for the same file. Compare identity and shared metadata
+        # across views, and recheck each complete stamp on its own.
+        expected_path_stamp = path_stamp()
+        if handle_stamp[:-1] != expected_path_stamp[:-1]:
+            _unsafe_handoff()
     if before.st_size != offer.size:
         _fail()
     digest = hashlib.sha256()
@@ -334,8 +352,8 @@ def _verify_open_installer(stream, path, offer, cancel):
         _fail()
 
     def recheck():
-        if (_file_stamp(os.fstat(stream.fileno())) != stamp
-                or _file_stamp(_regular_path(path).lstat()) != stamp):
+        if (_file_stamp(os.fstat(stream.fileno()), windows_views=windows_views) != handle_stamp
+                or path_stamp() != expected_path_stamp):
             _unsafe_handoff()
 
     recheck()
@@ -467,7 +485,7 @@ def _private_windows_installer(path, offer, cancel, private_directory):
         for directory in reversed(path.parents):
             pin(directory, leases, directory=True)
         stream = pin(path, leases, directory=False)
-        check_file = _verify_open_installer(stream, path, offer, cancel)
+        check_file = _verify_open_installer(stream, path, offer, cancel, windows_views=True)
 
         def recheck():
             if _directory_identity(path.parent) != private_directory[1]:
