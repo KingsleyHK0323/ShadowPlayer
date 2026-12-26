@@ -7,6 +7,7 @@ OpenAI-Codex_SourceCode02
 
 import hashlib
 import ast
+from dataclasses import replace
 import io
 import json
 import os
@@ -55,6 +56,8 @@ from shadowplayer_worker.workspace.learning_workspace import (
     validate_document_text,
 )
 from shadowplayer_worker.learning import learning_package as package
+from shadowplayer_worker.learning.learning_review import examples_from_rows
+from shadowplayer_worker.app import display_language
 from shadowplayer_worker.workspace import learning_workspace as workspace_api
 from shadowplayer_worker.workspace import learning_workspace_drop as drop_api
 from shadowplayer_worker.workspace import learning_workspace_store as store_api
@@ -1887,6 +1890,104 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertEqual(summary["visual_datasets"], 2)
         self.assertEqual(summary["visual_projects"], 0)
         self.assertEqual(summary["visual_labels"], 2)
+
+    # OpenAI-Codex_SourceCode04
+    def test_v8_inspection_distinguishes_all_base_shapes_and_counts_only_saved_review_claims(self):
+        policy = self._trained_workspace_policy()
+        projects = self._visual_projects()
+        sources = ("manual_keyboard",) * 17 + ("reviewed_ai_annotation",) * 3
+        examples = list(examples_from_rows(policy.trained_samples(), sources))
+        examples[0] = replace(examples[0], round_completed=True)
+        examples[1] = replace(examples[1], round_completed=False)
+        examples[-3] = replace(examples[-3], ai_mode="local")
+        examples[-2] = replace(examples[-2], ai_mode="cloud")
+        options = dict(source_category="mixed", consent_scope="this_local_export_only", sample_sources=sources)
+        bases = (
+            package.prepare_package_preview(policy, **options),
+            package.prepare_learning_bundle_preview(policy, **options, visual_examples=projects[0]),
+            package.prepare_multi_visual_bundle_preview(policy, **options, visual_projects=projects),
+        )
+        paths = []
+        for base_version, base in enumerate(bases, start=5):
+            with self.subTest(base_version=base_version):
+                plan = package.prepare_review_provenance_preview(base, examples)
+                path = self.root / f"review-v8-from-v{base_version}.zip"
+                package.save_package_preview(plan, path)
+                paths.append(path)
+                digest = hashlib.sha256(plan.data).hexdigest()
+
+                report = check_file_integrity(self.root, path)
+                self.assertTrue(report["valid"], report["issues"])
+                self.assertEqual((report["record_count"], report["sha256"]), (20, digest))
+                model = report["model"]
+                self.assertEqual((model["package_version"], model["review_base_version"]), (8, base_version))
+                self.assertEqual(model["sample_count"], 20)
+                self.assertEqual(model["action_counts"], {-1: 10, 0: 0, 1: 10})
+                self.assertEqual(model["sample_source_counts"], {"manual_keyboard": 17, "reviewed_ai_annotation": 3})
+                self.assertEqual((model["source_category"], model["consent_scope"]),
+                                 ("mixed", "this_local_export_only"))
+                self.assertEqual(model["temporal_status"], "not_included")
+                self.assertEqual(model["review_summary"], {
+                    "completed": 1, "interrupted": 1, "round_unknown": 18,
+                    "ai_local": 1, "ai_cloud": 1, "ai_unknown": 1,
+                })
+                expected_projects = (
+                    [], [{"examples": 2, "labels": 2}],
+                    [{"examples": 2, "labels": 2}, {"examples": 2, "labels": 1}],
+                )[base_version - 5]
+                self.assertEqual(model["visual_project_counts"], expected_projects)
+                self.assertEqual(model["visual_model_status"],
+                                 "data_only_not_activated" if expected_projects else "not_included")
+
+                panel = object.__new__(LearningWorkspacePanel)
+                panel._selected_view = Mock(return_value=(self.root, path, False))
+                panel.documents = {}
+                panel.details_var = Mock()
+                panel._set_status = Mock()
+                panel.on_load_package = Mock(side_effect=AssertionError("Inspect must not load a model"))
+                with patch.object(display_language, "_CURRENT_LANGUAGE", "en-US"):
+                    panel.inspect_selected()
+                details = panel.details_var.set.call_args.args[0]
+                self.assertIn(digest, details)
+                self.assertIn("v8 package · 20 Signal Catch sample(s)", details)
+                self.assertIn(f"Review validated v8 from v{base_version}", details)
+                self.assertIn("1 local, 1 cloud and 1 not recorded", details)
+                self.assertIn("unverified claims", details)
+                self.assertIn("3 explicitly reviewed AI label(s)", details)
+                if base_version == 5:
+                    self.assertNotIn("Visual teaching data only", details)
+                elif base_version == 6:
+                    self.assertIn("Packaged visual dataset 1: 2 example(s), 2 confirmed label(s).", details)
+                else:
+                    self.assertIn("Visual project 2: 2 example(s), 1 confirmed label(s).", details)
+                panel._refresh_localized_details("zh-HK")
+                self.assertIn(f"基於 v{base_version}", panel.details_var.set.call_args.args[0])
+                panel.on_load_package.assert_not_called()
+                self.assertEqual(path.read_bytes(), plan.data)
+
+        totals = summarize_workspace(self.root)
+        self.assertEqual((totals["valid_models"], totals["model_samples"]), (3, 60))
+        self.assertEqual((totals["visual_examples"], totals["visual_labels"]), (6, 5))
+        self.assertEqual((totals["visual_datasets"], totals["visual_projects"]), (1, 2))
+
+        with package.ZipFile(paths[-1]) as archive:
+            valid_manifest = json.loads(archive.read("manifest.json"))
+            payload = archive.read("samples.json")
+        for name, field, value, problem in (
+            ("corrupt-review", "review_sha256", "0" * 64, "digest does not match"),
+            ("unknown-version", "version", 9, "Unsupported learning project version"),
+        ):
+            with self.subTest(name=name):
+                manifest = dict(valid_manifest)
+                manifest[field] = value
+                original = package._archive_bytes(package._encode(manifest), payload)
+                path = self.root / f"{name}.zip"
+                path.write_bytes(original)
+                report = check_file_integrity(self.root, path)
+                self.assertFalse(report["valid"])
+                self.assertIsNone(report["model"])
+                self.assertTrue(any(problem in issue for issue in report["issues"]))
+                self.assertEqual(path.read_bytes(), original)
 
     def test_rejected_v7_project_keeps_zip_bytes_and_invalidates_the_whole_report(self):
         preview = self._v7_preview()

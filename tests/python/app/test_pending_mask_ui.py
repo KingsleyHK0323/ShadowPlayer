@@ -127,6 +127,7 @@ class PendingMaskTests(unittest.TestCase):
             current_reading_scope_key=lambda: ("synthetic",),
             poll_ai=Mock(), clear=Mock(), show=Mock(), update_export_button=Mock(),
             clear_historical_candidate=Mock(), invalidate_digit_strip=Mock(),
+            update_bar_measurement_controls=Mock(),
             cancel_bar_measurement_gesture=Mock(), cancel_pending_region_selection=Mock(),
             stop_visual_teaching=Mock(), invalidate_local_change_comparison=Mock(),
             invalidate_screen_review=Mock(), pause_monitoring=Mock(),
@@ -160,6 +161,7 @@ class PendingMaskTests(unittest.TestCase):
         app["numeric_confirmation_expiry"][0] = "numeric-confirmation-timer"
         self.assertIsNone(app["numeric_reading_ticket"][0])
         app["begin_mask_selection"]()
+        app["update_bar_measurement_controls"].assert_called_once_with()
         self.assertIsNone(app["numeric_confirmation_pending"][0])
         self.assertIsNone(app["numeric_confirmation_expiry"][0])
         app["root"].after_cancel.assert_called_once_with("numeric-confirmation-timer")
@@ -194,12 +196,17 @@ class PendingMaskTests(unittest.TestCase):
         self.assertEqual(tuple(app["vision_masks"]), before)
         self.assertFalse(app["vision_scope_reviewed"].get())
         self.assert_vision_state(app, "normal")
+        self.assertEqual(app["update_bar_measurement_controls"].call_count, 2)
         app["inspect_with_ai"]()
         app["prepare_masked_png"].assert_not_called()
         app["Thread"].assert_not_called()
 
     def test_only_current_drag_updates_masks_and_requires_fresh_review_each_time(self):
         app, _client = self.fixture()
+        bar_updates = []
+        app["update_bar_measurement_controls"].side_effect = lambda: bar_updates.append(
+            (app["mask_mode"], app["show"].call_count),
+        )
         first = SimpleNamespace(x=5, y=6)
         last = SimpleNamespace(x=10, y=12)
         app["begin_mask_selection"]()
@@ -207,10 +214,12 @@ class PendingMaskTests(unittest.TestCase):
         app["visual_frame_id"] += 1
         app["finish"](last)
         self.assertIs(app["mask_mode"], True)
+        self.assertEqual(bar_updates, [(True, 0)])
         self.assertEqual(app["vision_masks"], [(20, 20, 24, 24)])
         app["begin"](first)
         app["finish"](last)
         self.assertIs(app["mask_mode"], False)
+        self.assertEqual(bar_updates, [(True, 0), (False, 1)])
         self.assertEqual(app["vision_masks"], [(20, 20, 24, 24), (5, 6, 10, 12)])
         self.assertEqual(app["frame"].getpixel((6, 8)), (0, 0, 0))
         self.assertEqual(app["frame"].getpixel((12, 12)), (240, 240, 240))
@@ -222,6 +231,7 @@ class PendingMaskTests(unittest.TestCase):
         self.assert_vision_state(app, "disabled")
         self.assertFalse(app["vision_scope_reviewed"].get())
         app["cancel_mask_selection"]()
+        self.assertEqual(bar_updates, [(True, 0), (False, 1), (True, 1), (False, 1)])
         self.assertEqual(app["vision_masks"], [(20, 20, 24, 24), (5, 6, 10, 12)])
 
     def test_pending_mask_revokes_open_confirmation_even_if_cancelled_before_return(self):
@@ -426,9 +436,24 @@ class EmptyStateActionTests(unittest.TestCase):
         app["configure_ai"].assert_called_once_with(button)
         app["show_page"].assert_not_called()
 
+    def supplementary_guidance_app(self):
+        from shadowplayer_worker.learning.play_style import PlayStyle
+        from shadowplayer_worker.teaching.teach_rounds import MAX_REVISION
+
+        app = dict(
+            vars(scope_preview), model=None, pending_teach_outcome=None,
+            PlayStyle=PlayStyle, MAX_TEACH_ROUND_REVISION=MAX_REVISION,
+            teach_round_active=False, teach_round_busy=False, teach_round_serial=0,
+            teach_controller=SimpleNamespace(start_supplement=Mock()),
+            language=display_language, shell_text=lambda text, _code: text,
+        )
+        install_callbacks(app, ("supplementary_teach_guidance", "refresh_home_onboarding"))
+        return app
+
     def test_learning_teach_action_handles_zero_short_and_ready_models_and_uses_draft_guard(self):
         workspace = object()
-        app = dict(
+        app = self.supplementary_guidance_app()
+        app.update(
             active_page="learning_data", learning_content=workspace, learning_tabs=Mock(),
             learning_summary=Mock(), learning_quality_summary=Mock(), learning_quality_label=object(),
             model=None, model_source="", format_quality_summary=Mock(),
@@ -438,7 +463,8 @@ class EmptyStateActionTests(unittest.TestCase):
         app["workspace_panel"].confirm_pending_changes.return_value = False
         install_callbacks(app, ("open_teach_from_learning", "refresh_learning_summary", "show_page"))
         button = self.add_button(app, "learning_open_teach_button", "learning_open_teach", "Open Teach")
-        for model in (None, SimpleNamespace(sample_count=11, ready=False)):
+        for model in (None, SimpleNamespace(sample_count=0, ready=False),
+                      SimpleNamespace(sample_count=11, ready=False)):
             with self.subTest(model=model):
                 app["model"] = model
                 app["refresh_learning_summary"]()
@@ -457,31 +483,205 @@ class EmptyStateActionTests(unittest.TestCase):
         button.invoke()
         app["show_page"].assert_called_once_with("teach")
 
-    def test_ai_monitor_action_navigates_without_capture_and_keeps_zero_mask_scope_available(self):
+    def test_home_and_learning_guide_existing_examples_to_the_available_supplement_action(self):
+        # OpenAI-Codex_SourceCode05: run both production refresh callbacks in each display language.
+        from shadowplayer_worker.app.training_ui import training_text
+
+        app = self.supplementary_guidance_app()
+        app.update(
+            learning_summary=Value(""), learning_quality_summary=Value(""), learning_quality_label=object(),
+            model_source="keep-examples.zip", format_quality_summary=Mock(return_value="Synthetic quality"),
+            workspace_panel=Mock(), show_page=Mock(), home_step_hint=Value(""), home_teach_link=object(),
+        )
+        for name in ("home_learning_intro", "home_step_guidance", "learning_open_teach_button"):
+            app[name] = self.Button(None, name=name, text="", command=Mock(), takefocus=False)
+            app[name].pack()
+        install_callbacks(app, ("refresh_learning_summary",))
+        available = app["teach_controller"]
+        outcomes = (
+            (11, None, available, "Start supplementary Teach…"),
+            (11, object(), available, "Review pending round…"),
+            (app["PlayStyle"].CAPACITY, None, available, None),
+            (11, None, None, None),
+        )
+        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            app["language"] = SimpleNamespace(
+                current=lambda: code, text=lambda message: display_language.text(message, code),
+            )
+            for count, pending, controller, action in outcomes:
+                with self.subTest(language=code, count=count, pending=pending is not None, action=action):
+                    model = SimpleNamespace(sample_count=count, ready=False)
+                    app.update(model=model, pending_teach_outcome=pending, teach_controller=controller)
+                    app["refresh_home_onboarding"]()
+                    app["refresh_learning_summary"]()
+                    hint = app["home_step_hint"].get()
+                    self.assertIn(app["supplementary_teach_guidance"](), display_language.MESSAGES)
+                    self.assertEqual(app["learning_summary"].get().splitlines(), [
+                        f"{count} samples · not ready to imitate (needs at least 12 samples and two actions) "
+                        "· Source: keep-examples.zip. Screenshots are not stored.", hint,
+                    ])
+                    self.assertIsNone(app["home_learning_intro"].pack_options)
+                    self.assertIsNone(app["home_step_guidance"].pack_options)
+                    self.assertNotIn(training_text("Start Teach", code), hint)
+                    for control in ("Start supplementary Teach…", "Review pending round…"):
+                        expected = action == control or (action == "Start supplementary Teach…" and pending is None)
+                        self.assertEqual(training_text(control, code) in hint, expected)
+                    if count == app["PlayStyle"].CAPACITY:
+                        self.assertIn("2,048", hint)
+                    if code.startswith("zh-"):
+                        self.assertNotEqual(hint, app["supplementary_teach_guidance"]())
+                    self.assertIs(app["model"], model)
+                    self.assertIs(app["pending_teach_outcome"], pending)
+
+        for model, prefix in (
+            (None, "Complete a Teach round first."),
+            (SimpleNamespace(sample_count=0, ready=False), "Complete a Teach round first."),
+            (SimpleNamespace(sample_count=12, ready=True), "A model is ready."),
+        ):
+            app["model"] = model
+            app["refresh_home_onboarding"]()
+            app["refresh_learning_summary"]()
+            self.assertTrue(app["home_step_hint"].get().startswith(prefix))
+            self.assertIs(app["home_learning_intro"].pack_options["before"], app["home_teach_link"])
+            self.assertIsNotNone(app["home_step_guidance"].pack_options)
+            self.assertEqual(len(app["learning_summary"].get().splitlines()), 1)
+        available.start_supplement.assert_not_called()
+        app["show_page"].assert_not_called()
+
+
+    def empty_ai_monitor_app(self, *, collapsed=False):
+        # OpenAI-Codex_SourceCode05: model the shell handoff without opening or selecting a window.
+        root = Mock()
+        root.winfo_viewable.return_value = True
+        root.grab_current.return_value = None
+        root.tk.call.return_value = (str(root),)
+        root.tk.splitlist.side_effect = tuple
+        initial_focus, monitor_nav, nav_toggle = (Mock(), Mock(), Mock())
+        for control in (initial_focus, monitor_nav, nav_toggle):
+            control.winfo_viewable.return_value = True
+            control.winfo_toplevel.return_value = root
+        root.focus_displayof.return_value = initial_focus
+        picker = Mock()
+        picker.winfo_viewable.return_value = True
+        picker.instate.return_value = True
+        picker.current.return_value = -1
+        picker.get.return_value = ""
         app = dict(
             vars(scope_preview), active_page="ai_assist", ai_content=object(), ai_page_toolbar=object(),
             ai_scope_summary=Mock(), ai_scope_crop_hint=Mock(), ai_scope_crop_hint_text=Mock(),
-            ai_scope_mask_hint=Mock(), ai_mask_tools_button=Mock(),
-            frame=None, photo=None, source_rect=None, source_size=None, source_label=None,
-            mask_mode=False, vision_masks=(), preview_running=False, frame_timestamp=None,
-            monitor_tools=Mock(), root=Mock(),
+            ai_scope_mask_hint=Mock(), ai_mask_tools_button=Mock(), root=root, picker=picker,
+            frame=None, photo=None, target=None, source_rect=None, source_size=None, source_label=None,
+            mask_mode=False, crop_mode=False, vision_masks=(), preview_running=False, frame_timestamp=None,
+            visual_scope_mode=None, frame_search_shutdown=False, frame_search_page_revision=5,
+            monitor_tools=Mock(), desktop_shell=SimpleNamespace(
+                nav_buttons={"monitor": monitor_nav}, _nav_toggle=nav_toggle,
+            ), confirm_monitor_window=Mock(), start_monitoring=Mock(), inspect_with_ai=Mock(),
         )
-        app["show_page"] = Mock(side_effect=lambda page: app.update(active_page=page))
+
+        def switch_page(page):
+            app.update(active_page=page, frame_search_page_revision=6)
+            root.focus_displayof.return_value = nav_toggle if collapsed else monitor_nav
+
+        app["show_page"] = Mock(side_effect=switch_page)
         install_callbacks(app, ("update_ai_scope_summary", "open_monitor_from_ai_scope",
                                 "optional_mask_scope_ready"))
         button = self.add_button(app, "ai_scope_monitor_button", "ai_open_game_monitor", "Open Game Monitor")
+        return app, button
+
+    def assert_ai_monitor_jump_only_focuses(self, app):
+        app["monitor_tools"].toggle.invoke.assert_not_called()
+        app["root"].after_idle.assert_not_called()
+        app["root"].after.assert_not_called()
+        app["root"].update.assert_not_called()
+        app["picker"].focus_force.assert_not_called()
+        app["picker"].set.assert_not_called()
+        app["picker"].current.assert_called()
+        self.assertTrue(all(not arguments.args and not arguments.kwargs
+                            for arguments in app["picker"].current.call_args_list))
+        app["picker"].event_generate.assert_not_called()
+        app["confirm_monitor_window"].assert_not_called()
+        app["start_monitoring"].assert_not_called()
+        app["inspect_with_ai"].assert_not_called()
+
+    def test_ai_monitor_action_navigates_without_capture_and_keeps_zero_mask_scope_available(self):
+        app, button = self.empty_ai_monitor_app()
         app["update_ai_scope_summary"]()
         self.assertEqual(button.pack_options["before"], app["ai_page_toolbar"])
         button.invoke()
         app["show_page"].assert_called_once_with("monitor")
-        app["monitor_tools"].toggle.invoke.assert_not_called()
-        app["root"].after_idle.assert_not_called()
+        app["picker"].focus_set.assert_called_once_with()
+        app["picker"].instate.assert_called_once_with(("readonly", "!disabled"))
+        app["root"].update_idletasks.assert_not_called()
+        self.assert_ai_monitor_jump_only_focuses(app)
 
         app.update(frame=SimpleNamespace(width=480, height=300), source_rect=(0, 0, 480, 300),
                    source_size=(480, 300), source_label="Synthetic local source")
         app["update_ai_scope_summary"]()
         self.assertIsNone(button.pack_options)
         self.assertIn("0 black exclusion mask(s)", app["ai_scope_summary"].set.call_args.args[0])
+
+    def test_ai_monitor_action_can_focus_after_the_narrow_page_layout(self):
+        app, button = self.empty_ai_monitor_app(collapsed=True)
+        picker, root = app["picker"], app["root"]
+        picker.winfo_viewable.return_value = False
+        root.update_idletasks.side_effect = lambda: setattr(picker.winfo_viewable, "return_value", True)
+        button.invoke()
+        root.update_idletasks.assert_called_once_with()
+        picker.focus_set.assert_called_once_with()
+        self.assert_ai_monitor_jump_only_focuses(app)
+
+    def test_ai_monitor_action_preserves_focus_for_changed_or_ineligible_scope(self):
+        for reason in ("source_before", "source_after", "focus_before", "focus_after",
+                       "grab", "dialog", "revision", "page", "unmapped", "layout_focus", "selection", "shutdown"):
+            with self.subTest(reason=reason):
+                app, button = self.empty_ai_monitor_app()
+                picker, root = app["picker"], app["root"]
+                if reason == "source_before":
+                    app["target"] = object()
+                elif reason == "focus_before":
+                    root.focus_displayof.return_value = None
+                else:
+                    normal_switch = app["show_page"].side_effect
+
+                    def switch_page(page):
+                        normal_switch(page)
+                        if reason == "source_after":
+                            app["visual_scope_mode"] = "one_shot_region"
+                        elif reason == "focus_after":
+                            other_control = Mock()
+                            other_control.winfo_toplevel.return_value = root
+                            root.focus_displayof.return_value = other_control
+                        elif reason == "grab":
+                            root.grab_current.return_value = object()
+                        elif reason == "dialog":
+                            root.tk.call.return_value = (str(root), ".other")
+                        elif reason == "revision":
+                            app["frame_search_page_revision"] += 1
+                        elif reason == "page":
+                            app["active_page"] = "teach"
+                        elif reason == "unmapped":
+                            picker.winfo_viewable.return_value = False
+                        elif reason == "layout_focus":
+                            picker.winfo_viewable.return_value = False
+
+                            def finish_layout():
+                                picker.winfo_viewable.return_value = True
+                                root.focus_displayof.return_value = None
+
+                            root.update_idletasks.side_effect = finish_layout
+                        elif reason == "selection":
+                            picker.current.return_value = 0
+                        elif reason == "shutdown":
+                            app["frame_search_shutdown"] = True
+
+                    app["show_page"].side_effect = switch_page
+                button.invoke()
+                app["show_page"].assert_called_once_with("monitor")
+                picker.focus_set.assert_not_called()
+                app["monitor_tools"].toggle.invoke.assert_not_called()
+                root.after_idle.assert_not_called()
+                root.after.assert_not_called()
+
 
     def test_ai_mask_action_reveals_cancel_without_canceling_or_reauthorizing(self):
         app = dict(

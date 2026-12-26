@@ -1,0 +1,368 @@
+"""Exercise the Monitor's masked bar-review sequence with synthetic frames.
+
+OpenAI-Codex_SourceCode01
+"""
+
+from dataclasses import replace
+from datetime import datetime
+from os import getpid
+from queue import Empty, Queue
+from threading import Event, Lock
+from types import SimpleNamespace
+import tkinter as tk
+import unittest
+from unittest.mock import Mock
+
+from PIL import Image, ImageDraw
+
+from .test_pending_mask_ui import Value, install_callbacks
+from shadowplayer_worker.app import display_language, monitor_ui, scope_preview
+from shadowplayer_worker.app.preview_polling import discard_dimension_mismatch
+from shadowplayer_worker.app.visual_frame_search_ui import FrameSearchCoordinator
+from shadowplayer_worker.devices.human_input import format_quality_summary
+from shadowplayer_worker.devices.window_geometry import MonitorGeometry, make_window_geometry
+from shadowplayer_worker.perception.bar_measurement import calibrate, measure, sample_bar
+from shadowplayer_worker.perception.observation_locator import LocationSession
+from shadowplayer_worker.perception.scope_reading import NumericReadingSession
+from shadowplayer_worker.providers.ai_assist import ProviderConfig
+from shadowplayer_worker.providers.ai_request_preview import ReviewEpoch
+from shadowplayer_worker.teaching.visual_teaching_runtime import VisualTeachingProject
+
+
+SIZE = (64, 40)
+BAR = (8, 8, 48, 20)
+OLD_MASK = (1, 1, 3, 3)
+NEW_MASK = (54, 24, 60, 30)
+
+_CALLBACKS = (
+    "begin", "finish", "begin_mask_selection", "cancel_mask_selection",
+    "retained_scope_snapshot", "retained_scope_snapshot_is_current",
+    "_current_visual_source_is_current", "retained_scope_source_is_current",
+    "current_reading_scope_key", "local_change_scope_is_current",
+    "bar_selection_conflicts", "bar_operation_is_current", "current_bar_measurement_context",
+    "bar_frame_was_bound", "sync_bar_measurement_frame", "draw_bar_measurement_region",
+    "set_bar_measurement_form", "update_bar_measurement_controls", "clear_bar_measurement",
+    "cancel_bar_measurement_gesture", "apply_bar_measurement_rectangle",
+    "sample_current_bar", "confirm_bar_colors_and_calibrate", "measure_current_bar",
+    "poll_preview", "pause_monitoring", "stop_monitoring", "discard_preview_results",
+    "confirm_monitor_window", "allow", "handle_focus_loss", "clear",
+    "optional_mask_scope_ready", "update_ai_scope_summary", "update_ai_buttons", "update_export_button",
+    "refresh_learning_summary", "refresh_monitor_presentation", "update_monitor_buttons", "show",
+    "clear_reading_baseline", "clear_numeric_confirmation", "clear_numeric_reading",
+    "refresh_numeric_confirmation_button", "clear_scene_history", "invalidate_analysis",
+    "clear_historical_candidate", "_cancel_historical_work", "update_historical_controls",
+    "historical_binding_is_current", "historical_local_configuration_is_current",
+    "clear_location_preview", "refresh_ai_location_choices",
+    "invalidate_local_change_comparison", "set_local_change_details",
+    "update_local_change_controls", "note_local_change_frame_arrived",
+    "cancel_visual_mouse_click", "cancel_pending_region_selection", "stop_active_practice",
+    "invalidate_digit_strip", "cancel_digit_strip_selection", "stop_visual_teaching",
+    "_release_visual_inputs", "clear_visual_alignment", "clear_visual_prediction",
+    "update_one_direction_controls", "update_mouse_record_controls", "_visual_enabled_sources",
+    "visual_keyboard_focus_is_ready", "render_visual_examples", "clear_visual_evaluation",
+    "set_visual_evaluation_status", "render_visual_project_export_choices",
+    "refresh_screen_review_choices", "refresh_frame_search_label_choices", "_screen_review_project_rows",
+    "invalidate_screen_review", "clear_screen_review_appearance", "update_screen_review_controls",
+    "clear_frame_search", "_cancel_frame_search_after", "draw_frame_search_result",
+)
+
+
+def preview_photo(image):
+    width, height = image.size
+    return SimpleNamespace(width=lambda: width, height=lambda: height)
+
+
+class MonitorReviewSequenceTests(unittest.TestCase):
+    def setUp(self):
+        bounds = (0, 0, *SIZE)
+        geometry = make_window_geometry(
+            SIZE, (0, 0), SIZE, 96, 1, bounds, (MonitorGeometry(1, bounds, True),),
+        )
+        self.target = scope_preview.Target(31, 41, 51, "Synthetic source", "Fixture", SIZE, geometry)
+        api = Mock(spec=("identify", "foreground_pid", "render"))
+        api.identify.return_value = self.target
+        api.foreground_pid.return_value = getpid()
+        project = VisualTeachingProject()
+        self.app = app = dict(vars(scope_preview))
+        app.update(
+            active_page="monitor", language=display_language, monitor_ui=monitor_ui, api=api,
+            target=self.target, items=[self.target], source_label="Synthetic source",
+            source_rect=bounds, source_size=SIZE, visual_scope_mode="selected_window",
+            visual_frame_id=1, visual_frame_captured_at_ms=0, visual_scope_generation=2,
+            visual_scope_time_origin=10.0, visual_frame_captured_at_monotonic=10.0,
+            frame_timestamp="synthetic", frame=self.image(16, (OLD_MASK,)), vision_masks=[OLD_MASK],
+            preview_running=True, preview_generation=1, preview_stop_event=Event(),
+            preview_lock=Lock(), preview_results=Queue(), preview_poll_loop=Mock(), Empty=Empty,
+            ui_test_screen2=False, monotonic=lambda: 10.0, datetime=datetime,
+            Image=Image, ImageTk=SimpleNamespace(PhotoImage=preview_photo), tk=tk,
+            ProviderConfig=ProviderConfig, discard_dimension_mismatch=discard_dimension_mismatch,
+            visual_project=project, visual_projects={"Fixture": project},
+            session=scope_preview.AnalysisSession(), ai_review_epoch=ReviewEpoch(),
+            historical_review_epoch=ReviewEpoch(), ai_send_gate=scope_preview.OneShotSendGate(),
+            numeric_reading_session=NumericReadingSession(), location_session=LocationSession(),
+            frame_search_coordinator=FrameSearchCoordinator(),
+            bar_measurement_state=scope_preview.BarMeasurementReviewState(),
+            bar_direction_tokens={"Left to right": "left_to_right"},
+            bar_direction_edges={"left_to_right": ("left edge", "right edge")},
+            sample_bar=sample_bar, calibrate_bar=calibrate, measure_bar=measure,
+            format_quality_summary=format_quality_summary, Queue=Queue,
+        )
+        self.addCleanup(self.close_retained_frame)
+        self.addCleanup(app["frame_search_coordinator"].cancel)
+        app.update(dict.fromkeys("""
+            start photo fixed_crop_snapshot narrow_gesture_snapshot
+            visual_scope_display_geometry digit_strip_panel digit_strip_selection_snapshot
+            visual_region_frame_id visual_region_generation region_selection_token region_selection_cancel
+            visual_alignment_context visual_controller_after visual_controller_session visual_mouse_click_binding
+            visual_mouse_click_press visual_mouse_click_button visual_prediction_token visual_prediction
+            visual_prediction_binding visual_evaluation_job visual_export_tree screen_review_plan
+            screen_review_appearance_session screen_review_project_signature frame_search_snapshot
+            frame_search_frame frame_search_project frame_search_model frame_search_label frame_search_outcome
+            frame_search_token frame_search_after location_display one_direction_action_panel
+            one_direction_keyboard_button practice_run practice_window practice_context practice_poll_after
+            practice_poll_ticket bar_selection_start bar_selection_snapshot bar_selection_generation
+            local_change_reference local_change_result reading_baseline reading_baseline_scope
+            reading_baseline_frame_id reading_baseline_captured_at_ms ai_config ai_local_model_proof
+            ai_location_context ai_inspection ai_observation ai_visual_verification ai_signal_binding
+            ai_active_mailbox ai_worker_scope ai_worker_after ai_worker_token ai_result_request_token
+            ai_review_token historical_request_permit historical_review_mailbox historical_review_after
+            historical_review_plan historical_review_suggestion historical_comparison_result
+            historical_comparison_dataset historical_comparison_examples historical_comparison_model
+            historical_comparison_examples_digest historical_comparison_model_digest historical_comparison_holdout
+            historical_review_busy_kind model model_source workspace_panel
+        """.split()))
+        app.update(dict.fromkeys("""
+            crop_mode mask_mode visual_region_mode digit_strip_selection_mode visual_keyboard_focus
+            screen_review_updating_choices frame_search_shutdown bar_measurement_mode local_change_busy
+            ai_worker_busy ai_review_busy historical_review_busy ai_reviewed comparison_busy
+        """.split(), False))
+        app.update(dict.fromkeys("""
+            visual_scope_revision location_revision frame_search_generation local_change_generation
+            reading_baseline_revision historical_review_generation bar_measurement_generation
+        """.split(), 0))
+        for name in """
+            numeric_selection_epoch numeric_reading_revision scene_history_revision
+            scene_history_expiry_serial bar_roles_revision
+        """.split():
+            app[name] = [0]
+        for name in """
+            numeric_reading_ticket numeric_reading_expiry numeric_confirmation_pending
+            numeric_confirmation_expiry scene_history_ticket scene_history_session scene_history_expiry
+            primary_display_dpi_window
+        """.split():
+            app[name] = [None]
+        app.update(
+            bar_form_update=[False], one_direction_focus_handoff=[False], export_operation_active=[False],
+            bar_selection_masks=(), visual_pressed_keys=set(), visual_source_vars={},
+            region_delivery_images={}, frame_search_label_choices={}, one_direction_buttons={},
+            screen_review_snapshots=[], screen_review_projects_by_slot={}, review_examples=(), log_lines=[],
+            ai_reviews=SimpleNamespace(records=()), location_views={
+                name: {"selector": Mock(), "message": Value("")} for name in ("monitor_ai", "ai")
+            },
+        )
+
+        # Only the window-manager/device boundary and Tk ports are replaced.
+        for name in """
+            status live_badge bar_sample_text bar_measurement_status numeric_history_text
+            frame_search_status frame_search_label_var screen_review_bounds_text screen_review_status
+            ai_scope_summary ai_scope_crop_hint_text ai_text analysis_text scene_category_history_text
+            historical_suggestion_text historical_review_status local_change_status visual_prediction_text
+            visual_region_status visual_project_status visual_mouse_strength_var learning_summary
+            learning_quality_summary bar_direction_var bar_x_var bar_y_var bar_width_var bar_height_var
+        """.split():
+            app[name] = Value("")
+        for name in """
+            visual_teach_consent screen_review_confirmed export_training export_model export_log
+            export_review_provenance vision_scope_reviewed scene_category_history_opt_in bar_roles_confirmed
+        """.split():
+            app[name] = Value(False)
+        app["numeric_confirmation_busy"] = [False]
+        app["offset_x"], app["offset_y"] = Value("0"), Value("0")
+        for name in """
+            root canvas picker messagebox monitor_guide monitor_tools offset_x_box offset_y_box
+            bar_select_button bar_apply_button bar_sample_button bar_calibrate_button bar_measure_button
+            bar_clear_button numeric_confirmation_button preview_start_button preview_pause_button
+            preview_stop_button ai_scope_monitor_button ai_mask_tools_button ai_scope_mask_hint
+            ai_scope_crop_hint ai_page_toolbar ai_inspect_button ai_page_inspect_button ai_read_button
+            ai_page_read_button vision_scope_review_check ai_page_vision_check mask_cancel_button
+            ai_accept_button ai_page_accept_button ai_reject_button ai_page_reject_button
+            review_provenance_choice export_button learning_export_button learning_open_teach_button
+            learning_quality_label local_change_save_button local_change_compare_button
+            local_change_clear_button local_change_details_button local_change_details_frame
+            local_change_details_text frame_search_label_combo frame_search_run_button
+            frame_search_cancel_button frame_search_clear_button screen_review_preview_button
+            screen_review_consent_check screen_review_run_button screen_review_clear_button
+            historical_request_button historical_adopt_button historical_reject_button
+            historical_export_button visual_record_button visual_keyboard_focus_button
+            visual_mouse_left_button visual_mouse_stop_button visual_mouse_right_button
+            visual_mouse_strength_scale visual_mouse_strength_button visual_evaluation_panel
+            visual_evaluation_summary visual_review_frame visual_review_actions visual_export_selection
+            visual_remove_button visual_export_button
+        """.split():
+            app[name] = Mock(name=name)
+        for name in ("review_tree", "screen_review_project_tree", "screen_review_result_tree",
+                     "visual_review_tree", "visual_evaluation_tree"):
+            app[name] = Mock(name=name)
+            app[name].selection.return_value = ()
+            app[name].get_children.return_value = ()
+        app["picker"].current.return_value = 0
+        app["canvas"].winfo_width.return_value = 328
+        app["canvas"].winfo_height.return_value = 188
+        install_callbacks(app, _CALLBACKS)
+        app["show"]()
+        app["pause_monitoring"]()
+
+    def close_retained_frame(self):
+        if self.app["frame"] is not None:
+            self.app["frame"].close()
+
+    def image(self, filled, masks=()):
+        with Image.new("RGB", SIZE, (18, 30, 190)) as frame:
+            ImageDraw.Draw(frame).rectangle((8, 8, 8 + filled - 1, 19), fill=(235, 32, 20))
+            retained = scope_preview.apply_exclusion_masks(frame, masks)
+        self.addCleanup(retained.close)
+        return retained
+
+    def deliver_preview(self, filled):
+        app = self.app
+        self.assertFalse(app["preview_running"])
+        app["preview_running"] = True
+        generation = app["preview_generation"]
+        elapsed_ms = app["visual_frame_captured_at_ms"] + 200
+        stamp = scope_preview.PreviewCaptureStamp(
+            "synthetic", elapsed_ms, app["visual_scope_time_origin"] + elapsed_ms / 1000,
+        )
+        app["preview_results"].put((generation, self.image(filled, tuple(app["vision_masks"])), stamp, None))
+        app["poll_preview"](generation)
+        self.assertTrue(app["preview_results"].empty())
+        self.assert_button("bar_measure_button", "disabled")
+        app["pause_monitoring"]()
+
+    def assert_button(self, name, state):
+        self.app[name].configure.assert_called_with(state=state)
+
+    def calibrate_paused_frame(self):
+        app = self.app
+        app["bar_direction_var"].set("Left to right")
+        for name, value in zip(("bar_x_var", "bar_y_var", "bar_width_var", "bar_height_var"),
+                               ("8", "8", "40", "12"), strict=True):
+            app[name].set(value)
+        app["apply_bar_measurement_rectangle"]()
+        self.assertEqual(app["bar_measurement_state"].region, BAR)
+        app["sample_current_bar"]()
+        app["confirm_bar_colors_and_calibrate"]()
+        self.assertIsNone(app["bar_measurement_state"].calibration)
+        app["bar_roles_confirmed"].set(True)
+        app["confirm_bar_colors_and_calibrate"]()
+        self.assertIsNotNone(app["bar_measurement_state"].calibration)
+        self.assert_button("bar_measure_button", "disabled")
+
+    def measure_pixels(self, expected):
+        app = self.app
+        self.assert_button("bar_measure_button", "normal")
+        app["measure_current_bar"]()
+        state = app["bar_measurement_state"]
+        self.assertEqual(state.measurement.filled_pixels, expected)
+        self.assertEqual(state.measurement.axis_length, 40)
+        self.assertEqual(state.measurement_token.frame_id, app["visual_frame_id"])
+        self.assertEqual(state.measurement_token, state.current)
+        return state.measurement
+
+    def test_mask_gesture_updates_bar_controls_without_restoring_prior_consent(self):
+        app = self.app
+        self.calibrate_paused_frame()
+        self.deliver_preview(24)
+        measured = self.measure_pixels(24)
+        paused_frame = app["frame"]
+        app["vision_scope_reviewed"].set(True)
+        app["numeric_history_text"].set("Previous synthetic reading")
+        app["numeric_confirmation_pending"][0] = object()
+        app["historical_review_suggestion"] = object()
+        start, end = SimpleNamespace(x=54, y=24), SimpleNamespace(x=60, y=30)
+        bar_control = app["bar_measure_button"].configure
+        bar_refreshes = []
+        bar_control.side_effect = lambda **options: bar_refreshes.append(
+            (app["mask_mode"], id(app["frame"]), options["state"]),
+        )
+
+        app["begin_mask_selection"]()
+        app["begin"](start)
+        self.assertIn((True, id(paused_frame), "disabled"), bar_refreshes)
+        self.assertEqual(bar_refreshes[-1], (True, id(paused_frame), "disabled"))
+        bar_refreshes.clear()
+        app["cancel_mask_selection"]()
+        app["finish"](end)  # A queued release from the cancelled drag must do nothing.
+        self.assertTrue(bar_refreshes, "Cancelling a mask must refresh the paused bar controls")
+        self.assertEqual(bar_refreshes[-1], (False, id(paused_frame), "normal"))
+        self.assertIs(app["frame"], paused_frame)
+        self.assertEqual(app["vision_masks"], [OLD_MASK])
+        self.assertEqual(paused_frame.getpixel((2, 2)), (0, 0, 0))
+        self.assertIs(app["bar_measurement_state"].measurement, measured)
+        self.assertFalse(app["vision_scope_reviewed"].get())
+        self.assertEqual(app["numeric_history_text"].get(), "")
+        self.assertIsNone(app["numeric_confirmation_pending"][0])
+        self.assertIsNone(app["historical_review_suggestion"])
+
+        app["begin_mask_selection"]()
+        app["begin"](start)
+        bar_refreshes.clear()
+        app["finish"](end)
+        self.assertIsNot(app["frame"], paused_frame)
+        self.assertEqual(app["vision_masks"], [OLD_MASK, NEW_MASK])
+        self.assertEqual(app["frame"].getpixel((2, 2)), (0, 0, 0))
+        self.assertEqual(app["frame"].getpixel((56, 26)), (0, 0, 0))
+        self.assertTrue(bar_refreshes, "Applying a mask must refresh the bar controls")
+        self.assertEqual(bar_refreshes[-1], (False, id(app["frame"]), "disabled"))
+        self.assertIsNone(app["bar_measurement_state"].calibration)
+        self.assertIsNone(app["bar_measurement_state"].measurement)
+        self.assertIsNone(app["bar_measurement_state"].measurement_token)
+        self.assertFalse(app["vision_scope_reviewed"].get())
+        self.assertEqual(app["numeric_history_text"].get(), "")
+        app["api"].render.assert_not_called()
+
+    def test_new_frame_source_confirmation_and_revocation_do_not_reuse_an_estimate(self):
+        app = self.app
+        self.calibrate_paused_frame()
+        self.deliver_preview(24)
+        first = self.measure_pixels(24)
+        self.assertIn("60.00%", app["bar_measurement_status"].get())
+        calibration = app["bar_measurement_state"].calibration
+        self.deliver_preview(29)
+        self.assertIs(app["bar_measurement_state"].calibration, calibration)
+        self.assertIsNone(app["bar_measurement_state"].measurement)
+        self.assertNotIn("60.00%", app["bar_measurement_status"].get())
+        self.assertIsNot(self.measure_pixels(29), first)
+
+        second_target = replace(self.target, handle=32, pid=42, title="Alternate synthetic source")
+        app["items"] = [second_target]
+        app["api"].identify.return_value = second_target
+        app["messagebox"].askokcancel.side_effect = [False, True]
+        app["confirm_monitor_window"]()
+        app["api"].render.assert_not_called()
+        self.assertIs(app["target"], self.target)
+
+        app["api"].render.return_value = self.image(12)
+        app["confirm_monitor_window"]()
+        self.assertIs(app["target"], second_target)
+        app["api"].render.assert_called_once_with(second_target.handle, second_target.size)
+        self.assertTrue(all(call.kwargs["default"] == "cancel"
+                            for call in app["messagebox"].askokcancel.call_args_list))
+        self.assertEqual(app["vision_masks"], [])
+        self.assertIsNone(app["bar_measurement_state"].calibration)
+        self.assertIsNone(app["bar_measurement_state"].measurement)
+        self.assert_button("bar_measure_button", "disabled")
+
+        self.calibrate_paused_frame()
+        self.deliver_preview(20)
+        self.measure_pixels(20)
+        app["begin_mask_selection"]()
+        app["api"].foreground_pid.return_value = 0
+        app["cancel_mask_selection"]()
+        self.assert_button("bar_measure_button", "disabled")
+        app["handle_focus_loss"]()
+        self.assertIsNone(app["frame"])
+        self.assertIsNone(app["target"])
+        self.assertIsNone(app["bar_measurement_state"].measurement_token)
+        self.assertIsNone(app["bar_measurement_state"].measurement)
+        self.assert_button("bar_measure_button", "disabled")
+        app["api"].render.assert_called_once()

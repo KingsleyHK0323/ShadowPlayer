@@ -144,6 +144,19 @@ _WORKSPACE_LABELS = {
         "文字已變更。請再次驗證語法。",
         "文本已更改。请再次验证语法。",
     ),
+    "Visual teaching data: {0} example(s), {1} dataset/project-scoped confirmed label entries "
+    "across {2} packaged visual dataset(s) and {3} independent visual project(s). "
+    "These counts exclude Signal Catch samples.": (
+        "Visual teaching data: {0} example(s), {1} dataset/project-scoped confirmed label entries "
+        "across {2} packaged visual dataset(s) and {3} independent visual project(s). "
+        "These counts exclude Signal Catch samples.",
+        "視覺教學資料：{2} 個已封裝的視覺資料集及 {3} 個獨立視覺專案共有 {0} 個示例，"
+        "以及 {1} 筆依資料集或專案計算的已確認標籤。上述統計不包含 Signal Catch 樣本。",
+        "視覺教學資料：{2} 個已封裝的視覺資料集及 {3} 個獨立視覺專案共有 {0} 個示例，"
+        "以及 {1} 筆依資料集或專案計算的已確認標籤。上述統計不包含 Signal Catch 樣本。",
+        "视觉教学数据：{2} 个已打包的视觉数据集和 {3} 个独立视觉项目共有 {0} 个示例，"
+        "以及 {1} 项按数据集或项目统计的已确认标签。以上统计不包含 Signal Catch 样本。",
+    ),
     "Unreadable root": (
         "Unreadable root",
         "無法讀取的根目錄",
@@ -230,7 +243,8 @@ def _workspace_message(message, code=None):
     if isinstance(message, str):
         return message
     template, *values = message
-    return language.text(template, code).format(*(
+    translate = _workspace_label if template in _WORKSPACE_LABELS else language.text
+    return translate(template, code).format(*(
         _workspace_message(value, code) if isinstance(value, tuple) else value
         for value in values
     ))
@@ -2329,10 +2343,11 @@ class LearningWorkspacePanel:
                 ("Teach quality: {0}", workspace.format_quality_summary(model.get("teach_quality"))),
                 ("The ZIP was inspected without replacing the active in-memory model.",),
             ))
-            version = model.get("package_version")
+            review_base_version = model.get("review_base_version")
+            data_version = review_base_version or model["package_version"]
             if model.get("visual_example_count", 0):
                 visual_actions = model["visual_action_counts"]
-                if version == 7:
+                if data_version == 7:
                     visual_unit_name = "independent visual project(s)"
                 else:
                     visual_unit_name = "packaged visual dataset(s)"
@@ -2345,12 +2360,12 @@ class LearningWorkspacePanel:
                 ))
                 for project_index, project in enumerate(
                         model.get("visual_project_counts", ()), start=1):
-                    unit_name = "Visual project" if version == 7 else "Packaged visual dataset"
+                    unit_name = "Visual project" if data_version == 7 else "Packaged visual dataset"
                     lines.append((
                         "{0} {1}: {2} example(s), {3} confirmed label(s).",
                         (unit_name,), project_index, f"{project['examples']:,}", f"{project['labels']:,}",
                     ))
-                if version == 6:
+                if data_version == 6:
                     lines.append(("Import may separate a v6 dataset into region projects by normalized region.",))
             if model.get("continuous_action_min") is not None:
                 lines.append((
@@ -2362,7 +2377,7 @@ class LearningWorkspacePanel:
                 model["temporal_status"], f"{model['temporal_sample_count']:,}",
             ))
             visual_count = model.get("visual_example_count", 0)
-            if version in (6, 7):
+            if data_version in (6, 7):
                 source_counts = model.get("sample_source_counts") or {}
                 if model.get("sample_count", 0) and source_counts:
                     ai_rows = source_counts.get("reviewed_ai_annotation", 0)
@@ -2391,6 +2406,15 @@ class LearningWorkspacePanel:
                 lines.append((
                     "Source category: {0} · export scope: {1} · sample times are relative elapsed seconds, not wall-clock timestamps.",
                     model["source_category"], model["consent_scope"],
+                ))
+            review = model.get("review_summary")
+            if review is not None:
+                lines.append((
+                    "Review validated v8 from v{0}. {1} completed, {2} interrupted and {3} with unknown round status. "
+                    "AI modes include {4} local, {5} cloud and {6} not recorded. "
+                    "These fields are unverified claims from the saved file.\n\n",
+                    review_base_version, review["completed"], review["interrupted"], review["round_unknown"],
+                    review["ai_local"], review["ai_cloud"], review["ai_unknown"],
                 ))
         if external_change:
             lines.append(("Disk SHA-256 differs from the open editor snapshot; reload or compare before saving.",))
@@ -2423,7 +2447,9 @@ class LearningWorkspacePanel:
              summary["valid_sqlite_databases"], summary["invalid_sqlite_databases"], f"{summary['sqlite_rows']:,}"),
             ("ZIP action rows left/neutral/right: {0}/{1}/{2}", counts[-1], counts[0], counts[1]),
             (
-                "Visual teaching data: {0} example(s), {1} dataset/project-scoped confirmed label entries across {2} packaged v6 dataset(s) and {3} v7 project(s); counted separately from Signal Catch samples.",
+                "Visual teaching data: {0} example(s), {1} dataset/project-scoped confirmed label entries "
+                "across {2} packaged visual dataset(s) and {3} independent visual project(s). "
+                "These counts exclude Signal Catch samples.",
                 summary["visual_examples"], summary["visual_labels"],
                 summary["visual_datasets"], summary["visual_projects"],
             ),

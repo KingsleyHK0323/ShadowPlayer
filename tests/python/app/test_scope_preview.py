@@ -4554,6 +4554,8 @@ class ScopeTests(unittest.TestCase):
                     root=root, dialog=dialog, desktop_theme=theme, desktop_shell=shell,
                     imitate_layout=Mock(), reflow_imitate_layout=Mock(),
                     refresh_monitor_presentation=Mock(), show_home_panel=Mock(),
+                    active_page="learning_data" if name == "locale saved" else "home",
+                    model=SimpleNamespace(sample_count=11, ready=False), refresh_learning_summary=Mock(),
                 )
                 exec(compiled, env)
                 env["make_save_settings"]()()
@@ -4574,6 +4576,7 @@ class ScopeTests(unittest.TestCase):
                 controller.refresh.assert_called_once_with()
                 theme.apply_desktop_theme.assert_called_once_with(root, locale="zh-HK")
                 shell.refresh_text.assert_called_once_with("zh-HK")
+                self.assertEqual(env["refresh_learning_summary"].call_count, int(name == "locale saved"))
                 dialog.destroy.assert_called_once_with()
 
     def test_both_manual_update_entries_leave_the_language_to_the_dialog(self):

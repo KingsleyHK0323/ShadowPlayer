@@ -931,6 +931,25 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "PlayStyle 尚未就緒。若要保留目前示例，請前往示範教學，選擇「開始補充示範教學…」以記錄不同動作。接著選擇「覆核待處理回合…」，然後確認新增。",
         "PlayStyle 尚未就绪。若要保留现有示例，请前往示范教学，选择“开始补充示范教学…”以记录不同动作。然后选择“复核待处理回合…”，并确认追加。",
     ),
+    # OpenAI-Codex_SourceCode05: show the applicable next step without risking the current examples.
+    "Open Teach and choose Review pending round… to inspect the pending round. Your existing examples are kept.": (
+        "Open Teach and choose Review pending round… to inspect the pending round. Your existing examples are kept.",
+        "請前往示範教學，選擇「覆核待處理回合…」以查看該回合。現有示例會保留。",
+        "請前往示範教學，選擇「覆核待處理回合…」以查看該回合。現有示例會保留。",
+        "请前往示范教学，选择“复核待处理回合…”以查看该轮。现有示例会保留。",
+    ),
+    "PlayStyle has reached its 2,048-example limit. You can export your current examples from Learning data.": (
+        "PlayStyle has reached its 2,048-example limit. You can export your current examples from Learning data.",
+        "PlayStyle 已達 2,048 筆示例上限。你可在學習資料頁面匯出現有示例。",
+        "PlayStyle 已達 2,048 筆示例上限。你可以在學習資料頁面匯出現有示例。",
+        "PlayStyle 已达到 2,048 条示例上限。你可以在学习数据页面导出现有示例。",
+    ),
+    "Open Teach to check supplementary teaching availability. Your existing examples are kept.": (
+        "Open Teach to check supplementary teaching availability. Your existing examples are kept.",
+        "請前往示範教學查看補充教學是否可用。現有示例會保留。",
+        "請前往示範教學查看是否可以進行補充教學。現有示例會保留。",
+        "请前往示范教学查看是否可以进行补充教学。现有示例会保留。",
+    ),
     "PlayStyle is ready. Choose Start Imitate to begin an in-app round.": (
         "PlayStyle is ready. Choose Start Imitate to begin an in-app round.",
         "PlayStyle 已就緒。請選擇「開始模仿」以開始 App 內的回合。",

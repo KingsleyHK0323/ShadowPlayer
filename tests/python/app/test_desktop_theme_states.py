@@ -181,6 +181,98 @@ class DesktopThemeStateTests(unittest.TestCase):
         self.assert_border(name, disabled, self.colors["border"])
 
 
+class DesktopThemeScaleTests(unittest.TestCase):
+    # OpenAI-Codex_SourceCode01
+    def test_refresh_updates_only_pixel_options_after_the_root_has_been_themed(self):
+        root = Mock()
+        root.winfo_fpixels.return_value = 120
+        style = _StyleRecorder()
+        cases = (
+            (1.25, (15, 10), (10, 8), (15, 9), 38),
+            (1.5, (18, 12), (12, 9), (18, 10), 45),
+            (2.0, (24, 16), (16, 12), (24, 14), 60),
+            (1.0, (12, 8), (8, 6), (12, 7), 30),
+        )
+
+        with (
+            patch.object(desktop_theme.ttk, "Style", return_value=style) as make_style,
+            patch.object(desktop_theme.tkfont, "families", return_value=("Noto Sans CJK TC",)) as families,
+            patch.object(style, "configure", wraps=style.configure) as configure,
+            patch.object(style, "theme_use", wraps=style.theme_use) as theme_use,
+        ):
+            desktop_theme.refresh_desktop_theme_scale(root, 1.25)
+            make_style.assert_not_called()
+            desktop_theme.apply_desktop_theme(root, "zh-HK")
+            configure.reset_mock()
+            make_style.reset_mock()
+            desktop_theme.refresh_desktop_theme_scale(Mock(), 2.0)
+            make_style.assert_not_called()
+
+            for scale, button, field, tab, row_height in cases:
+                with self.subTest(scale=scale):
+                    root.winfo_fpixels.return_value = 96 * scale
+                    desktop_theme.refresh_desktop_theme_scale(root, scale)
+                    self.assertEqual(style.lookup("TButton", "padding"), button)
+                    self.assertEqual(style.lookup("SelectedNav.TButton", "padding"), button)
+                    for name in ("TEntry", "Readonly.TEntry", "TCombobox", "Workspace.Treeview.Heading"):
+                        self.assertEqual(style.lookup(name, "padding"), field)
+                    self.assertEqual(style.lookup("TNotebook.Tab", "padding"), tab)
+                    self.assertEqual(style.lookup("Treeview", "rowheight"), row_height)
+                    self.assertEqual(style.lookup("Workspace.Treeview", "rowheight"), row_height)
+                    self.assertEqual(style.lookup(".", "font"), ("Noto Sans CJK TC", 11))
+                    count = 0 if scale == 1.25 else 8
+                    self.assertEqual(configure.call_count, count)
+                    configure.reset_mock()
+                    desktop_theme.refresh_desktop_theme_scale(root, scale)
+                    configure.assert_not_called()
+
+            theme_use.assert_called_once_with("clam")
+            families.assert_called_once_with(root)
+            self.assertEqual(make_style.call_count, 3)
+            desktop_theme.refresh_desktop_theme_scale(root, 1.001)
+            configure.assert_not_called()
+            self.assertEqual(make_style.call_count, 3)
+
+            # A scale change can alter rows without changing the rounded padding.
+            desktop_theme.refresh_desktop_theme_scale(root, 1.02)
+            self.assertEqual(
+                [(entry.args, entry.kwargs) for entry in configure.call_args_list],
+                [(("Treeview",), {"rowheight": 31}), (("Workspace.Treeview",), {"rowheight": 31})],
+            )
+
+            root.winfo_fpixels.return_value = 192
+            desktop_theme.apply_desktop_theme(root, "zh-HK")
+            configure.reset_mock()
+            make_style.reset_mock()
+            desktop_theme.refresh_desktop_theme_scale(root, 2.0)
+            configure.assert_not_called()
+            make_style.assert_not_called()
+
+    def test_reentrant_configure_does_not_apply_geometry_twice(self):
+        root = Mock()
+        root.winfo_fpixels.return_value = 120
+        style = _StyleRecorder()
+        write_style = style.configure
+
+        def configure_and_reenter(name, **values):
+            write_style(name, **values)
+            desktop_theme.refresh_desktop_theme_scale(root, 2.0)
+
+        with (
+            patch.object(desktop_theme.ttk, "Style", return_value=style) as make_style,
+            patch.object(desktop_theme.tkfont, "families", return_value=("DejaVu Sans",)),
+        ):
+            desktop_theme.apply_desktop_theme(root)
+            root.winfo_fpixels.return_value = 192
+            make_style.reset_mock()
+            with patch.object(style, "configure", side_effect=configure_and_reenter) as configure:
+                desktop_theme.refresh_desktop_theme_scale(root, 2.0)
+                self.assertEqual(configure.call_count, 8)
+            make_style.assert_called_once_with(root)
+            self.assertEqual(style.lookup("TButton", "padding"), (24, 16))
+            self.assertEqual(style.lookup("Treeview", "rowheight"), 60)
+
+
 # OpenAI-Codex_SourceCode02: verify font selection without creating a Tk root.
 class DesktopThemeFontTests(unittest.TestCase):
     def test_each_application_enumerates_families_once_and_refreshes_the_snapshot(self):

@@ -9,7 +9,7 @@ from tkinter import ttk
 import unicodedata
 
 from shadowplayer_worker.app import display_language as language
-from shadowplayer_worker.app import navigation_icons
+from shadowplayer_worker.app import desktop_theme, navigation_icons
 from shadowplayer_worker.privacy import privacy_notice
 
 # Signature: OpenAI-Codex_SourceCode05
@@ -533,8 +533,11 @@ class DesktopShell:
     def _on_configure(self, event):
         widget = event.widget
         if widget is self.root or widget is self.shell:
+            scale = self._scale()
+            # OpenAI-Codex_SourceCode01: Tk has reported a new scale before navigation is refit.
+            desktop_theme.refresh_desktop_theme_scale(self.root, scale)
             self._resize_navigation(event.width)
-            if self._nav_canvas.winfo_viewable() == 1 and self._nav_layout_scale != self._scale():
+            if self._nav_canvas.winfo_viewable() == 1 and self._nav_layout_scale != scale:
                 self._reflow_children(self._nav_content, self._nav_canvas.winfo_width())
             return
         # A canvas scroll moves its embedded frame and can emit Configure without a resize.

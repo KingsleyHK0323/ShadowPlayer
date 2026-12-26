@@ -157,6 +157,54 @@ def _last_traceback_line(tb) -> int:
     return line
 
 
+# OpenAI-Codex_SourceCode03: read only the registered Openbox client on the existing X11 connection.
+def _check_openbox_size_limits(words):
+    _require(bool(words) and 0 <= words[0] < 1 << 32, "X11", "OPENBOX_FRAME_HINTS_INVALID")
+    flags = words[0]
+
+    def size_at(offset):
+        size = words[offset:offset + 2]
+        _require(len(size) == 2 and all(0 <= extent < 1 << 31 for extent in size),
+                 "X11", "OPENBOX_FRAME_HINTS_INVALID")
+        return size
+
+    minimum = size_at(5) if flags & (1 << 4) else (0, 0)  # PMinSize
+    if minimum == (0, 0) and flags & (1 << 8):  # PBaseSize substitutes for an unset minimum.
+        minimum = size_at(15)
+    if flags & (1 << 5):  # PMaxSize: an unadvertised maximum does not cap resizing.
+        maximum = size_at(7)
+        _require(max(1, minimum[0]) < maximum[0], "X11", "OPENBOX_FRAME_WIDTH_LOCKED")
+        _require(max(1, minimum[1]) < maximum[1], "X11", "OPENBOX_FRAME_HEIGHT_LOCKED")
+
+
+def _check_openbox_shell_frame(root, api, tk_xid, client_xid):
+    stage = "X11"
+    _require(root.winfo_id() == tk_xid and type(client_xid) is int
+             and 0 < client_xid < 1 << 32,
+             stage, "OPENBOX_FRAME_IDENTITY_INVALID")
+    try:
+        client = api._get_client()
+        _require(client_xid in client._registered_application_windows
+                 and client._application_window_is_current(client_xid) is True,
+                 stage, "OPENBOX_FRAME_IDENTITY_INVALID")
+        window = client._window(client_xid)
+        atoms = client._Xatom
+        # Bound the read to the ICCCM structure. Missing fields are ignored unless advertised.
+        hints = window.get_property(atoms.WM_NORMAL_HINTS, atoms.WM_SIZE_HINTS, 0, 18)
+        if hints is not None:
+            _require(hints.property_type == atoms.WM_SIZE_HINTS and hints.format == 32,
+                     stage, "OPENBOX_FRAME_HINTS_INVALID")
+            _check_openbox_size_limits(tuple(hints.value))
+        _require(root.winfo_id() == tk_xid
+                 and client._application_window_is_current(client_xid) is True,
+                 stage, "OPENBOX_FRAME_IDENTITY_CHANGED")
+    except _CheckFailure:
+        raise
+    except Exception as error:
+        raise _CheckFailure(stage, "OPENBOX_FRAME_HINTS_UNAVAILABLE",
+                            _last_traceback_line(error.__traceback__)) from None
+
+
 def _validate_host() -> tuple[Path, Path]:
     _require(sys.platform == "linux", "HOST", "LINUX_REQUIRED")
     _require(sys.implementation.name == "cpython", "HOST", "CPYTHON_REQUIRED")
@@ -652,7 +700,9 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
             )
             item["native_current"] = len(current_ids) == 1
             item["registered"] = len(current_ids) == 1
+            item["client_xid"] = current_ids[0] if len(current_ids) == 1 else None
         except Exception:
+            item["client_xid"] = None
             item["native_pid"] = None
             item["native_current"] = False
             item["registered"] = False
@@ -789,7 +839,9 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
             state["callback_phase"] = _CallbackPhase.HOME_STEPS
             check_home_steps(root, EXPECTED_PAGE_LABELS)
             state["callback_phase"] = _CallbackPhase.SETTINGS_LAYOUT
+            _check_openbox_shell_frame(root, state["api"], registration["xid"], registration["client_xid"])
             check_shell_layout(root, EXPECTED_PAGE_LABELS, "Settings")
+            _check_openbox_shell_frame(root, state["api"], registration["xid"], registration["client_xid"])
             state["callback_phase"] = _CallbackPhase.UPDATE_REFUSAL
             check_update_refusal(root)
             state["callback_phase"] = _CallbackPhase.UPDATE_CHOICES

@@ -4,7 +4,7 @@ Only the caller's own synthetic application is inspected. No native input,
 screen capture, network request, or installation is performed here.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import sys
 import time
@@ -506,6 +506,19 @@ def _check_empty_state_actions(root, labels):
             or not any(item.winfo_class() in ("Label", "TLabel") and item.winfo_viewable() == 1
                        and displayed_text(item) == unauthorized_copy for item in widgets(monitor_center))):
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_SCOPE_NOT_EMPTY", root)
+
+    # OpenAI-Codex_SourceCode05: use the existing authorization panel and observe the App handoff.
+    try:
+        allow_window = button(monitor_center.master, _shell_caption("Allow selected window"), allow_wrap=True)
+    except AssertionError:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_AUTHORIZATION_CONTROL_NOT_UNIQUE", root) from None
+    pickers = [item for item in allow_window.master.master.winfo_children() if item.winfo_class() == "TCombobox"]
+    if len(pickers) != 1:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_SOURCE_PICKER_NOT_UNIQUE", root)
+    picker, = pickers
+    if not picker.instate(("readonly", "!disabled")) or picker.current() != -1 or picker.get() != "":
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_SOURCE_PICKER_NOT_READONLY_EMPTY", root)
+    _require_empty_state_action_focus(root, picker, "MONITOR_SOURCE_PICKER")
 
     _check_narrow_monitor_toolbar(root, preview[0])
     require_page("monitor", "monitor_configure_ai")
@@ -1394,10 +1407,11 @@ def _check_native_shell_contract(root):
         raise AssertionError("The native shell is not normally visible")
 
 
-def check_shell_layout(root, labels, settings_label, *, layout_trace=None):
+# OpenAI-Codex_SourceCode02: isolate the time spent in the single narrow locale exercise.
+def check_shell_layout(root, labels, settings_label, *, layout_trace=None, locales_phase=None):
     """Exercise layout and optionally track the Windows driver's bounded Tk event processing."""
     if layout_trace is None:
-        return _check_shell_layout(root, labels, settings_label)
+        return _check_shell_layout(root, labels, settings_label, locales_phase=locales_phase)
 
     from tkinter import TclError
 
@@ -1415,7 +1429,7 @@ def check_shell_layout(root, labels, settings_label, *, layout_trace=None):
     binding = None
     try:
         binding = root.bind_class("all", "<Configure>", record_configure, add="+")
-        return _check_shell_layout(root, labels, settings_label)
+        return _check_shell_layout(root, labels, settings_label, locales_phase=locales_phase)
     finally:
         try:
             if binding:
@@ -1426,7 +1440,7 @@ def check_shell_layout(root, labels, settings_label, *, layout_trace=None):
             _LAYOUT_TRACE.reset(token)
 
 
-def _check_shell_layout(root, labels, settings_label):
+def _check_shell_layout(root, labels, settings_label, *, locales_phase=None):
     """Exercise navigation focus at narrow and wide sizes and larger Tk scale."""
     from tkinter import ttk
     from shadowplayer_worker.app import desktop_theme, display_language
@@ -1498,7 +1512,8 @@ def _check_shell_layout(root, labels, settings_label):
                     _check_scaled_narrow_settings(root, nav[initial], settings_label)
                     if str(nav[initial].cget("style")) != SELECTED_STYLE:
                         raise AssertionError("Settings changed the active page")
-                    _check_narrow_locales(root, labels, initial, settings_label, style, padding)
+                    with (nullcontext() if locales_phase is None else locales_phase()):
+                        _check_narrow_locales(root, labels, initial, settings_label, style, padding)
                     _layout_mark("home_links", locale=original_language)
                     _check_home_legal_links(root, labels, initial)
                 continue  # Keep the existing navigation geometry cases below.

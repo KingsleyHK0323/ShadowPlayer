@@ -13,7 +13,7 @@ OpenAI-Codex_SourceCode03
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from enum import Enum
 from math import ceil
 import os
@@ -85,6 +85,7 @@ class _DriverPhase(Enum):
     HOME = "HOME"
     HOME_STEPS = "HOME_STEPS"
     SETTINGS_LAYOUT = "SETTINGS_LAYOUT"
+    SETTINGS_LOCALES = "SETTINGS_LOCALES"
     UPDATE_REFUSAL = "UPDATE_REFUSAL"
     MONITOR = "MONITOR"
     TEACH = "TEACH"
@@ -103,10 +104,15 @@ class _UiBudget:
     def __init__(self, *, clock=time.monotonic):
         self._clock = clock
         now = clock()
+        self._started_at = now
         self.total_deadline = now + UI_TOTAL_TIMEOUT_MS / 1000
         self.phase_window = (_DriverPhase.STARTUP, now + UI_PHASE_TIMEOUT_MS / 1000)
         self.layout_trace = None
         self._layout_failure = None
+        self._settings_layout_entered = False
+        self._locales_entered = False
+        self._layout_elapsed = None
+        self._locales_elapsed = None
 
     @property
     def phase(self):
@@ -114,10 +120,61 @@ class _UiBudget:
 
     def enter(self, phase):
         now = self._clock()
-        failure = self.expired(now)
-        if failure is not None:
-            raise failure
+        self.check_layout(now=now)
+        if _DriverPhase.SETTINGS_LOCALES in (phase, self.phase):
+            raise _CheckFailure(self.phase.value, "UI_LOCALES_PHASE_ORDER", sys._getframe().f_lineno)
+        if phase is _DriverPhase.SETTINGS_LAYOUT:
+            if self._settings_layout_entered:
+                raise _CheckFailure(self.phase.value, "UI_LOCALES_PHASE_ORDER", sys._getframe().f_lineno)
+            self._settings_layout_entered = True
+        if self.phase is _DriverPhase.SETTINGS_LAYOUT and self._locales_entered:
+            self.require_settings_locales()
+            self._layout_elapsed = UI_PHASE_TIMEOUT_MS / 1000 - (self.phase_window[1] - now)
         self.phase_window = (phase, now + UI_PHASE_TIMEOUT_MS / 1000)
+
+    # OpenAI-Codex_SourceCode02: pause the parent allocation without changing the session deadline.
+    @contextmanager
+    def settings_locales(self, *, on_phase_change=None):
+        now = self._clock()
+        self.check_layout(now=now)
+        if self.phase is not _DriverPhase.SETTINGS_LAYOUT or self._locales_entered:
+            raise _CheckFailure(self.phase.value, "UI_LOCALES_PHASE_ORDER", sys._getframe().f_lineno)
+        self._locales_entered = True
+        parent_remaining = self.phase_window[1] - now
+        self.phase_window = (_DriverPhase.SETTINGS_LOCALES, now + UI_PHASE_TIMEOUT_MS / 1000)
+        if on_phase_change is not None:
+            on_phase_change()
+        self.check_layout()
+
+        # A body exception keeps the original failure and the child phase for diagnostics.
+        yield
+
+        finished = self._clock()
+        self.check_layout(now=finished)
+        child_elapsed = UI_PHASE_TIMEOUT_MS / 1000 - (self.phase_window[1] - finished)
+        self.phase_window = (_DriverPhase.SETTINGS_LAYOUT, finished + parent_remaining)
+        if on_phase_change is not None:
+            on_phase_change()
+        self.check_layout()
+        self._locales_elapsed = child_elapsed
+
+    def require_settings_locales(self):
+        if self._locales_elapsed is None:
+            raise _CheckFailure(self.phase.value, "UI_LOCALES_PHASE_INCOMPLETE", sys._getframe().f_lineno)
+
+    def settings_timings_ms(self):
+        now = self._clock()
+        self.check_layout(now=now)
+        self.require_settings_locales()
+        if self._layout_elapsed is None:
+            raise _CheckFailure(self.phase.value, "UI_LOCALES_PHASE_INCOMPLETE", sys._getframe().f_lineno)
+        layout_ms = int(self._layout_elapsed * 1000)
+        locales_ms = int(self._locales_elapsed * 1000)
+        total_ms = int((now - self._started_at) * 1000)
+        if (not 0 <= layout_ms < UI_PHASE_TIMEOUT_MS or not 0 <= locales_ms < UI_PHASE_TIMEOUT_MS
+                or not layout_ms + locales_ms <= total_ms < UI_TOTAL_TIMEOUT_MS):
+            raise _CheckFailure(self.phase.value, "UI_SETTINGS_TIMING_INVALID", sys._getframe().f_lineno)
+        return layout_ms, locales_ms, total_ms
 
     def remaining_ms(self):
         deadline = min(self.total_deadline, self.phase_window[1])
@@ -139,18 +196,19 @@ class _UiBudget:
 
     def describe_timeout(self, failure, frame, *, remember=False):
         trace = self.layout_trace
-        if (trace is None or failure.stage != _DriverPhase.SETTINGS_LAYOUT.value
+        if (trace is None or failure.stage not in (
+                _DriverPhase.SETTINGS_LAYOUT.value, _DriverPhase.SETTINGS_LOCALES.value)
                 or failure.code not in ("UI_TOTAL_TIMEOUT", "UI_PHASE_TIMEOUT")):
             return failure
-        if remember and self._layout_failure is not None:
+        if self._layout_failure is not None:
             return self._layout_failure
         detailed = _layout_timeout_failure(failure, trace.snapshot, frame)
         if remember:
             self._layout_failure = detailed
         return detailed
 
-    def check_layout(self):
-        failure = self.expired()
+    def check_layout(self, *, now=None):
+        failure = self.expired(now)
         if failure is not None:
             raise self.describe_timeout(failure, sys._getframe(1), remember=True)
 
@@ -252,6 +310,86 @@ def _last_traceback_line(tb) -> int:
         line = tb.tb_lineno
         tb = tb.tb_next
     return line
+
+
+# OpenAI-Codex_SourceCode03: inspect only the mapped root and its own Win32 wrapper.
+class _Win32ShellFrameApi:
+    def __init__(self):
+        import ctypes as ct
+
+        self._ct = ct
+        self._native = native = ct.WinDLL("user32", use_last_error=True)
+        native.GetAncestor.argtypes = [ct.c_void_p, ct.c_uint]
+        native.GetAncestor.restype = ct.c_void_p
+        native.GetWindowThreadProcessId.argtypes = [ct.c_void_p, ct.POINTER(ct.c_uint32)]
+        native.GetWindowThreadProcessId.restype = ct.c_uint32
+        native.IsWindowVisible.argtypes = [ct.c_void_p]
+        native.IsWindowVisible.restype = ct.c_int
+        native.GetWindowLongPtrW.argtypes = [ct.c_void_p, ct.c_int]
+        native.GetWindowLongPtrW.restype = ct.c_ssize_t
+        native.GetWindowTextW.argtypes = [ct.c_void_p, ct.POINTER(ct.c_wchar), ct.c_int]
+        native.GetWindowTextW.restype = ct.c_int
+
+    def top_level(self, hwnd):
+        return self._native.GetAncestor(hwnd, 2)  # GA_ROOT
+
+    def process_id(self, hwnd):
+        pid = self._ct.c_uint32()
+        if not self._native.GetWindowThreadProcessId(hwnd, self._ct.byref(pid)):
+            return None
+        return pid.value
+
+    def is_visible(self, hwnd):
+        return bool(self._native.IsWindowVisible(hwnd))
+
+    def style(self, hwnd):
+        self._ct.set_last_error(0)
+        value = self._native.GetWindowLongPtrW(hwnd, -16)  # GWL_STYLE
+        if value == 0 and self._ct.get_last_error() != 0:
+            raise OSError("The owned window style is unavailable")
+        return value & 0xFFFFFFFF  # The returned style is a 32-bit DWORD.
+
+    def has_title(self, hwnd, expected):
+        # Leave room for a character beyond the expected title to reject prefixes.
+        buffer = self._ct.create_unicode_buffer(len(expected) + 2)
+        length = self._native.GetWindowTextW(hwnd, buffer, len(buffer))
+        return length == len(expected) and buffer.value == expected
+
+
+def _check_win32_shell_frame(root, *, api=None):
+    stage = "SETTINGS_LAYOUT"
+    _check(root.winfo_toplevel() is root and root.state() == "normal"
+           and root.winfo_ismapped() == 1 and root.winfo_viewable() == 1,
+           stage, "WIN32_FRAME_NOT_MAPPED")
+    try:
+        inner = root.winfo_id()
+        _check(type(inner) is int and 0 < inner < 1 << 64, stage, "WIN32_FRAME_TK_HANDLE")
+        if api is None:
+            api = _Win32ShellFrameApi()
+        pid = os.getpid()
+        _check(api.process_id(inner) == pid, stage, "WIN32_FRAME_TK_OWNER")
+        hwnd = api.top_level(inner)
+        _check(type(hwnd) is int and 0 < hwnd < 1 << 64, stage, "WIN32_FRAME_HANDLE")
+        _check(api.process_id(hwnd) == pid, stage, "WIN32_FRAME_OWNER")
+        _check(api.is_visible(hwnd), stage, "WIN32_FRAME_NOT_VISIBLE")
+        style = api.style(hwnd)
+        _check(style & 0x40000000 == 0, stage, "WIN32_FRAME_IS_CHILD")  # WS_CHILD
+        for mask, code in (
+            (0x00C00000, "WIN32_FRAME_CAPTION_MISSING"),  # WS_CAPTION
+            (0x00040000, "WIN32_FRAME_RESIZE_MISSING"),   # WS_THICKFRAME
+            (0x00010000, "WIN32_FRAME_MAXIMIZE_MISSING"),  # WS_MAXIMIZEBOX
+            (0x00080000, "WIN32_FRAME_SYSTEM_MENU_MISSING"),  # WS_SYSMENU
+        ):
+            _check(style & mask == mask, stage, code)
+        _check(api.has_title(hwnd, "ShadowPlayer"), stage, "WIN32_FRAME_TITLE_MISMATCH")
+        _check(root.winfo_id() == inner and api.process_id(inner) == pid
+               and api.top_level(inner) == hwnd and api.process_id(hwnd) == pid,
+               stage, "WIN32_FRAME_IDENTITY_CHANGED")
+    except _CheckFailure:
+        raise
+    except Exception as error:
+        raise _CheckFailure(stage, "WIN32_FRAME_QUERY_FAILED",
+                            _last_traceback_line(error.__traceback__)) from None
 
 
 def _emit_failure(stage: str, code: str, line: int, *, driver_failure: _DriverFailure | None = None) -> int:
@@ -1867,6 +2005,15 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
         budget.enter(phase)
         schedule_phase_timer(root)
 
+    @contextmanager
+    def locales_phase(root):
+        if state["failure"] is not None:
+            raise state["failure"]
+        with budget.settings_locales(on_phase_change=lambda: schedule_phase_timer(root)):
+            yield
+            if state["failure"] is not None:
+                raise state["failure"]
+
     def drive(root) -> None:
         state["driver_started"] = True
 
@@ -1892,7 +2039,14 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
             check_home_steps(root, EXPECTED_PAGE_LABELS)
             budget.layout_trace = ShellLayoutTrace(budget.check_layout)
             enter_phase(root, _DriverPhase.SETTINGS_LAYOUT)
-            check_shell_layout(root, EXPECTED_PAGE_LABELS, "Settings", layout_trace=budget.layout_trace)
+            check_shell_layout(
+                root, EXPECTED_PAGE_LABELS, "Settings", layout_trace=budget.layout_trace,
+                locales_phase=lambda: locales_phase(root),
+            )
+            budget.check()
+            budget.require_settings_locales()
+            _check_win32_shell_frame(root)
+            budget.check()
             enter_phase(root, _DriverPhase.UPDATE_REFUSAL)
             check_update_refusal(root)
 
@@ -2120,7 +2274,7 @@ def main() -> int:
             result = _run_ui(runner_temp, source_root, budget)
             if result != 0:
                 return result
-            budget.check()
+            layout_ms, locales_ms, total_ms = budget.settings_timings_ms()
         finally:
             watchdog.cancel()
     except _CheckFailure as error:
@@ -2129,6 +2283,7 @@ def main() -> int:
     except Exception as error:
         return _emit_failure("HARNESS", "UNEXPECTED_EXCEPTION", _last_traceback_line(error.__traceback__))
 
+    print(f"APP_SHELL_UI_TIMING layout_ms={layout_ms} locales_ms={locales_ms} total_ms={total_ms}")
     print("APP_SHELL_UI_OK")
     return 0
 

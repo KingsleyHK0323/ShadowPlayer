@@ -63,7 +63,7 @@ $driverDiagnosticPattern = (
     '\AAPP_SHELL_UI_FAILED stage=DRIVER code=UNEXPECTED_DRIVER_EXCEPTION line=(?<line>' + $driverLinePattern + ')' +
     ' module=(?<module>verify_app_shell_ui|verify_shell_common|tkinter|ttk|desktop_shell|display_language_ui|learning_workspace_ui|monitor_ui|scope_preview|training_ui|update_ui|visual_play|other)' +
     ' exception_kind=(?<exception_kind>AssertionError|AttributeError|IndexError|KeyError|NameError|OSError|RuntimeError|TypeError|ValueError|TclError|other)' +
-    ' phase=(?<phase>STARTUP|NATIVE_CAPTURE|HOME|HOME_STEPS|SETTINGS_LAYOUT|UPDATE_REFUSAL|MONITOR|TEACH|IMITATE|AI_ASSIST|AI_REQUEST_REVIEW|PROVIDER_DIALOG|LEARNING_DATA|HOME_RETURN|SHUTDOWN)' +
+    ' phase=(?<phase>STARTUP|NATIVE_CAPTURE|HOME|HOME_STEPS|SETTINGS_LAYOUT|SETTINGS_LOCALES|UPDATE_REFUSAL|MONITOR|TEACH|IMITATE|AI_ASSIST|AI_REQUEST_REVIEW|PROVIDER_DIALOG|LEARNING_DATA|HOME_RETURN|SHUTDOWN)' +
     ' caller_line=(?<caller_line>' + $driverLinePattern + ') inner_line=\k<line>\z'
 )
 
@@ -197,7 +197,8 @@ try {
                 $module = $driverMatch.Groups['module'].Value
                 $exceptionKind = $driverMatch.Groups['exception_kind'].Value
                 $phase = $driverMatch.Groups['phase'].Value
-                $isSettingsLayoutFailure = $module -ceq 'verify_shell_common' -and $phase -ceq 'SETTINGS_LAYOUT'
+                $isSettingsLayoutFailure = $module -ceq 'verify_shell_common' -and
+                    $phase -cin @('SETTINGS_LAYOUT', 'SETTINGS_LOCALES')
                 $safeFailure = (
                     "APP_SHELL_UI_FAILED stage=DRIVER code=UNEXPECTED_DRIVER_EXCEPTION file=$scriptBase line=$lineNumber" +
                     " module=$module exception_kind=$exceptionKind phase=$phase caller_line=$callerLine inner_line=$lineNumber"
@@ -283,6 +284,33 @@ try {
     }
 
     $safeSuccessLines = @("$($spec.SuccessMarker) file=$scriptBase")
+    if ($Kind -ceq 'app_shell') {
+        # OpenAI-Codex_SourceCode02: publish only one bounded timing record from a successful shell run.
+        $timingLines = @($output | Where-Object {
+            ([string]$_).StartsWith('APP_SHELL_UI_TIMING', [StringComparison]::Ordinal)
+        })
+        if ($timingLines.Count -ne 1) {
+            Stop-HostedUiCheck -Stage 'timing' -Code 'unexpected_count'
+        }
+        if ($timingLines[0] -isnot [string]) {
+            Stop-HostedUiCheck -Stage 'timing' -Code 'invalid_format'
+        }
+        $phasePattern = '(?:0|[1-9][0-9]{0,4})'
+        $timingPattern = '\AAPP_SHELL_UI_TIMING layout_ms=(?<layout>' + $phasePattern +
+            ') locales_ms=(?<locales>' + $phasePattern + ') total_ms=(?<total>' + $phasePattern + ')\z'
+        $timingMatch = [regex]::Match($timingLines[0], $timingPattern)
+        if (-not $timingMatch.Success) {
+            Stop-HostedUiCheck -Stage 'timing' -Code 'invalid_format'
+        }
+        $layoutMs = [int]$timingMatch.Groups['layout'].Value
+        $localesMs = [int]$timingMatch.Groups['locales'].Value
+        $totalMs = [int]$timingMatch.Groups['total'].Value
+        if ($layoutMs -ge 20000 -or $localesMs -ge 20000 -or $totalMs -ge 90000 -or
+            ($layoutMs + $localesMs) -gt $totalMs) {
+            Stop-HostedUiCheck -Stage 'timing' -Code 'invalid_bounds'
+        }
+        $safeSuccessLines += "WINDOWS_APP_SHELL_TIMING_OK layout_ms=$layoutMs locales_ms=$localesMs total_ms=$totalMs"
+    }
     if ($Kind -ceq 'teach') {
         # OpenAI-Codex_SourceCode01: publish only the bounded synthetic timing fields.
         $timingLines = @($output | Where-Object {

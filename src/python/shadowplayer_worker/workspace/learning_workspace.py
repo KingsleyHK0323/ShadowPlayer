@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import difflib
@@ -2039,9 +2040,12 @@ def check_file_integrity(
         model, "package_version",
         getattr(getattr(model, "provenance", None), "package_version", None),
     )
-    if package_version in (6, 7):
+    # OpenAI-Codex_SourceCode04: v8 keeps the data shape of its validated base package.
+    review_base_version = model.review_base_version if package_version == 8 else None
+    data_version = review_base_version if review_base_version is not None else package_version
+    if data_version in (6, 7):
         policy = model.play_style
-        if package_version == 6:
+        if data_version == 6:
             visual_examples = tuple(model.visual_examples)
             visual_projects = (visual_examples,) if visual_examples else ()
         else:
@@ -2070,17 +2074,31 @@ def check_file_integrity(
     if isinstance(sample_sources, tuple):
         source_counts = {category: sample_sources.count(category) for category in sorted(set(sample_sources))}
     visual_summary = _visual_projects_summary(visual_projects)
-    if package_version not in (6, 7):
+    if data_version not in (6, 7):
         algorithm = model_algorithm(policy, samples, temporal_model)
+    review_summary = None
+    if review_base_version is not None:
+        round_counts = Counter(completed for completed, _mode in model.review_provenance)
+        mode_counts = Counter(mode for _completed, mode in model.review_provenance)
+        review_summary = {
+            "completed": round_counts[True],
+            "interrupted": round_counts[False],
+            "round_unknown": round_counts[None],
+            "ai_local": mode_counts["local"],
+            "ai_cloud": mode_counts["cloud"],
+            "ai_unknown": mode_counts["unknown"],
+        }
     result["valid"] = True
     result["record_count"] = len(samples)
     result["model"] = {
         "algorithm": algorithm,
         "package_version": package_version,
+        "review_base_version": review_base_version,
+        "review_summary": review_summary,
         "time_basis": {
             "signal_catch": "elapsed_seconds_relative_to_first_row",
             "visual": "relative_milliseconds_within_segment",
-        } if package_version in (6, 7) else "elapsed_seconds_relative_to_first_row",
+        } if data_version in (6, 7) else "elapsed_seconds_relative_to_first_row",
         "ready": bool(policy is not None and policy.ready),
         "sample_count": policy.sample_count if policy is not None else 0,
         **action_summary,
@@ -2099,8 +2117,7 @@ def check_file_integrity(
         ),
         "temporal_status": (
             "included" if temporal_model is not None else
-            "not_included" if package_version == 5 else
-            "not_included" if package_version in (6, 7) else
+            "not_included" if data_version in (5, 6, 7) else
             "not_available_in_legacy_format"
         ),
         "temporal_sample_count": len(getattr(model, "temporal_indices", ())),
@@ -2193,12 +2210,14 @@ def summarize_workspace(
         elif report["valid"]:
             result["valid_models"] += 1
             result["model_samples"] += report["record_count"]
-            result["visual_examples"] += report["model"]["visual_example_count"]
-            result["visual_labels"] += report["model"]["visual_label_count"]
-            if report["model"]["package_version"] == 6:
-                result["visual_datasets"] += report["model"]["visual_project_count"]
-            elif report["model"]["package_version"] == 7:
-                result["visual_projects"] += report["model"]["visual_project_count"]
+            model_info = report["model"]
+            result["visual_examples"] += model_info["visual_example_count"]
+            result["visual_labels"] += model_info["visual_label_count"]
+            data_version = model_info["review_base_version"] or model_info["package_version"]
+            if data_version == 6:
+                result["visual_datasets"] += model_info["visual_project_count"]
+            elif data_version == 7:
+                result["visual_projects"] += model_info["visual_project_count"]
             for action, count in report["model"]["action_counts"].items():
                 result["model_action_counts"][action] += count
             minimum = report["model"]["continuous_action_min"]

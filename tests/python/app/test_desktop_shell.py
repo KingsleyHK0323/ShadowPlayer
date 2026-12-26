@@ -265,6 +265,35 @@ class DesktopShellGeometryTests(unittest.TestCase):
         self.assertEqual(profile_options["width"], probe_options["width"])
         profile.pack.assert_called_once_with(fill="x", pady=2)
 
+    # OpenAI-Codex_SourceCode01
+    def test_only_root_and_shell_configures_refresh_theme_before_navigation(self):
+        root = Mock()
+        root.winfo_fpixels.return_value = 120
+        shell = desktop_shell.DesktopShell.__new__(desktop_shell.DesktopShell)
+        shell.root = root
+        shell.shell = Mock()
+        child = Mock(master=shell.shell)
+        shell._nav_content = Mock()
+        shell._nav_canvas = Mock(winfo_viewable=Mock(return_value=0))
+        shell._resize_navigation = Mock()
+        shell._reflow_children = Mock()
+
+        with patch.object(desktop_shell.desktop_theme, "refresh_desktop_theme_scale") as refresh:
+            ordered = Mock()
+            ordered.attach_mock(refresh, "theme")
+            ordered.attach_mock(shell._resize_navigation, "navigation")
+            shell._on_configure(Mock(widget=root, width=720))
+            root.winfo_fpixels.return_value = 192
+            shell._on_configure(Mock(widget=shell.shell, width=740))
+            shell._on_configure(Mock(widget=child, width=400))
+
+        self.assertEqual(
+            [(entry[0], entry.args) for entry in ordered.mock_calls],
+            [("theme", (root, 1.25)), ("navigation", (720,)),
+             ("theme", (root, 2.0)), ("navigation", (740,))],
+        )
+        shell._reflow_children.assert_called_once_with(child, 400)
+
     def test_sidebar_preserves_manual_visibility_across_resizing_and_scaling(self):
         # OpenAI-Codex_SourceCode03: exercise the same callbacks used by the Tk bindings.
         root = Mock()

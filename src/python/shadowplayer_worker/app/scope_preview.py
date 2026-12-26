@@ -6083,19 +6083,22 @@ def main(argv=None, *, _dpi_context_active=False):
     ttk.Label(home_learning_card,
               text="Signal Catch examples and per-request AI review are available in the local preview. External-game training and AI takeover are unavailable.",
               wraplength=650, justify="left").pack(anchor="w", pady=(4, 0))
-    ttk.Label(
+    home_learning_intro = ttk.Label(
         home_learning_card,
         text="Open Teach and choose Start Teach to record the in-app Signal Catch canvas. "
              "After a completed round, open Imitate to try the selected model. "
              "Use Learning data to export or load a local ZIP. No external window or AI setup is needed.",
         wraplength=650, justify="left",
-    ).pack(anchor="w", pady=(4, 6))
-    for label, command in (
-        ("1. Teach", lambda: show_page("teach")),
-        ("2. Imitate", lambda: show_page("imitate")),
-        ("3. Review & Export ZIP", lambda: open_learning_workspace_from("home")),
+    )
+    home_learning_intro.pack(anchor="w", pady=(4, 6))
+    home_teach_link = ttk.Button(home_learning_card, command=lambda: show_page("teach"))
+    for label, button in (
+        ("1. Teach", home_teach_link),
+        ("2. Imitate", ttk.Button(home_learning_card, command=lambda: show_page("imitate"))),
+        ("3. Review & Export ZIP", ttk.Button(
+            home_learning_card, command=lambda: open_learning_workspace_from("home"),
+        )),
     ):
-        button = ttk.Button(home_learning_card, command=command)
         button.pack(fill="x", pady=2)
         desktop_shell.localize(button, label, language.current())
     home_step_hint = tk.StringVar()
@@ -6109,8 +6112,30 @@ def main(argv=None, *, _dpi_context_active=False):
         language.current(),
     )
 
+    def supplementary_teach_guidance():
+        # OpenAI-Codex_SourceCode05: point to the applicable action without starting a round.
+        if pending_teach_outcome is not None:
+            return ("Open Teach and choose Review pending round… to inspect the pending round. "
+                    "Your existing examples are kept.")
+        if model.sample_count >= PlayStyle.CAPACITY:
+            return ("PlayStyle has reached its 2,048-example limit. You can export your current examples "
+                    "from Learning data.")
+        if (teach_round_active or teach_round_busy or teach_round_serial >= MAX_TEACH_ROUND_REVISION
+                or not callable(getattr(teach_controller, "start_supplement", None))):
+            return "Open Teach to check supplementary teaching availability. Your existing examples are kept."
+        return playstyle_imitation_guidance(model)
+
     def refresh_home_onboarding():
         ready = getattr(model, "ready", False) is True
+        if not ready and getattr(model, "sample_count", 0):
+            home_learning_intro.pack_forget()
+            home_step_guidance.pack_forget()
+            home_step_hint.set(language.text(supplementary_teach_guidance()))
+            return
+        if not home_learning_intro.winfo_manager():
+            home_learning_intro.pack(before=home_teach_link, anchor="w", pady=(4, 6))
+        if not home_step_guidance.winfo_manager():
+            home_step_guidance.pack(anchor="w", pady=(2, 0))
         hint = (
             "A model is ready. Open Imitate to try it, then review and export in Learning data."
             if ready else
@@ -10327,7 +10352,10 @@ def main(argv=None, *, _dpi_context_active=False):
             learning_summary.set("No samples are stored. Start Teach to record a new in-app Signal Catch demonstration.")
         else:
             readiness = "ready to imitate" if ready else "not ready to imitate (needs at least 12 samples and two actions)"
-            learning_summary.set(f"{sample_count} samples · {readiness} · Source: {source}. Screenshots are not stored.")
+            summary = f"{sample_count} samples · {readiness} · Source: {source}. Screenshots are not stored."
+            if not ready:
+                summary += "\n" + language.text(supplementary_teach_guidance())
+            learning_summary.set(summary)
         if workspace_panel is not None:
             workspace_panel.update_active_model()
 
@@ -17101,6 +17129,36 @@ def main(argv=None, *, _dpi_context_active=False):
     def open_monitor_from_ai_scope():
         if active_page != "ai_assist":
             return
+        # OpenAI-Codex_SourceCode05: keep the empty-scope handoff on the existing picker.
+        def empty_scope():
+            return (frame is None and photo is None and target is None and source_label is None
+                    and source_rect is None and source_size is None and visual_scope_mode is None
+                    and not preview_running and not crop_mode and mask_mode is False and not vision_masks)
+
+        def owned_focus_without_dialog():
+            if frame_search_shutdown:
+                return None
+            try:
+                if not root.winfo_viewable() or root.grab_current() is not None:
+                    return None
+                focused = root.focus_displayof()
+                if (focused is not None and focused.winfo_toplevel() is root and focused.winfo_viewable()
+                        and root.tk.splitlist(root.tk.call("wm", "stackorder", str(root))) == (str(root),)):
+                    return focused
+            except (tk.TclError, KeyError):
+                pass
+            return None
+
+        def picker_is_unselected():
+            return picker.current() == -1 and picker.get() == ""
+
+        monitor_revision = None
+        if empty_scope() and owned_focus_without_dialog() is not None:
+            try:
+                if picker_is_unselected():
+                    monitor_revision = frame_search_page_revision + 1
+            except tk.TclError:
+                pass
         crop_repair = mask_mode is False and signal_review_frame_fit(frame) in _SIGNAL_REVIEW_CROP_GUIDANCE
         show_page("monitor")
         if active_page != "monitor":
@@ -17111,6 +17169,22 @@ def main(argv=None, *, _dpi_context_active=False):
                     "The retained frame was cleared. In Game Monitor, authorize a source "
                     "at least 480×300 again, then crop if needed."
                 )
+            elif (monitor_revision is not None and monitor_revision == frame_search_page_revision
+                  and empty_scope()):
+                try:
+                    # A newly gridded page may still need its first layout before it can take focus.
+                    if not picker.winfo_viewable():
+                        root.update_idletasks()
+                    # The shell focuses the selected navigation control during this transition.
+                    focused = owned_focus_without_dialog()
+                    if (active_page == "monitor" and frame_search_page_revision == monitor_revision
+                            and empty_scope() and (focused is desktop_shell.nav_buttons["monitor"]
+                                                   or focused is desktop_shell._nav_toggle)
+                            and picker.winfo_viewable() and picker.instate(("readonly", "!disabled"))
+                            and picker_is_unselected()):
+                        picker.focus_set()
+                except (tk.TclError, KeyError):
+                    pass
             return
         if not monitor_tools.open:
             monitor_tools.toggle.invoke()
@@ -17627,6 +17701,7 @@ def main(argv=None, *, _dpi_context_active=False):
             except ValueError:
                 home_feedback.set("Choose a supported display language.")
                 return
+            language_changed = selected_display_language != language.current()
             selected_update_permission = (
                 update_choice.get() if update_changed[0] else update_state.permission
             )
@@ -17680,6 +17755,9 @@ def main(argv=None, *, _dpi_context_active=False):
             imitate_layout.after_idle(reflow_imitate_layout)
             refresh_monitor_presentation()
             show_home_panel()
+            if (language_changed and active_page == "learning_data"
+                    and model is not None and model.sample_count and not model.ready):
+                refresh_learning_summary()
             dialog.destroy()
 
         footer = ttk.Frame(panel, style="Panel.TFrame")
@@ -19723,6 +19801,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     return
                 mask_mode = False
                 update_ai_buttons()
+                update_bar_measurement_controls()
                 status.set(
                     f"Black exclusion mask {len(vision_masks)} applied to this selected image. "
                     "Review the black overlay, then separately confirm each vision request."
@@ -19813,6 +19892,8 @@ def main(argv=None, *, _dpi_context_active=False):
         narrow_gesture_snapshot = None
         fixed_crop_snapshot = None
         canvas.delete("outline")
+        # OpenAI-Codex_SourceCode05: recheck progress-bar availability even when already paused.
+        update_bar_measurement_controls()
         status.set("Drag over sensitive content to black it out before local analysis or vision. Masks are shown in black.")
 
     def cancel_mask_selection():
@@ -19825,6 +19906,7 @@ def main(argv=None, *, _dpi_context_active=False):
         vision_scope_reviewed.set(False)
         mask_mode = False
         update_ai_buttons()
+        update_bar_measurement_controls()
         status.set("Mask selection cancelled. Applied masks were kept. Review the image before giving new vision consent.")
 
     def clear_exclusion_masks():

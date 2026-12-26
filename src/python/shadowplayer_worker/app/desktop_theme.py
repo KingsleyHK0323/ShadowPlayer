@@ -95,6 +95,51 @@ def font_family_for_locale(root, locale="en"):
     return _select_font_family(root, locale, _available_font_families(root))
 
 
+_THEME_PIXEL_OPTIONS_ATTR = "_shadowplayer_theme_pixel_options"
+_REFRESHING_PIXELS = object()
+
+
+def _theme_pixel_options(scale):
+    small, tab, medium, large, row_height = (
+        max(1, round(value * scale)) for value in (6, 7, 8, 12, 30)
+    )
+    field_padding = (medium, small)
+    return {
+        "TButton": {"padding": (large, medium)},
+        "TEntry": {"padding": field_padding},
+        "Readonly.TEntry": {"padding": field_padding},
+        "TCombobox": {"padding": field_padding},
+        "TNotebook.Tab": {"padding": (large, tab)},
+        "Treeview": {"rowheight": row_height},
+        "Workspace.Treeview": {"rowheight": row_height},
+        "Workspace.Treeview.Heading": {"padding": field_padding},
+    }
+
+
+# OpenAI-Codex_SourceCode01: only refresh pixel options on an already themed root.
+def refresh_desktop_theme_scale(root, scale):
+    """Follow Tk's reported scale without reselecting the theme or fonts."""
+    root_state = vars(root)
+    previous = root_state.get(_THEME_PIXEL_OPTIONS_ATTR)
+    if previous is None or previous is _REFRESHING_PIXELS:
+        return
+    options = _theme_pixel_options(scale)
+    if options == previous:
+        return
+
+    root_state[_THEME_PIXEL_OPTIONS_ATTR] = _REFRESHING_PIXELS
+    applied = {}
+    try:
+        style = ttk.Style(root)
+        for name, values in options.items():
+            if values != previous.get(name):
+                style.configure(name, **values)
+        applied = options
+    finally:
+        # If a style write raised, let the next Configure refresh every pixel option.
+        root_state[_THEME_PIXEL_OPTIONS_ATTR] = applied
+
+
 def apply_desktop_theme(root, locale="en"):
     """Apply the shared ttk appearance and return its public design resources."""
     style = ttk.Style(root)
@@ -113,9 +158,7 @@ def apply_desktop_theme(root, locale="en"):
         "TkFixedFont",
     )
     scale = max(0.75, root.winfo_fpixels("1i") / 96.0)
-
-    def px(value):
-        return max(1, round(value * scale))
+    pixel_options = _theme_pixel_options(scale)
 
     root.configure(background=c["background"])
     style.configure(".", background=c["background"], foreground=c["text"], font=body)
@@ -133,7 +176,7 @@ def apply_desktop_theme(root, locale="en"):
 
     style.configure("TButton", background=c["raised"], foreground=c["text"],
                     bordercolor=c["border"], lightcolor=c["border"], darkcolor=c["border"],
-                    focuscolor=c["focus"], padding=(px(12), px(8)), font=body)
+                    focuscolor=c["focus"], font=body, **pixel_options["TButton"])
     style.map("TButton",
               background=[("disabled", c["panel"]), ("pressed", c["selection"]),
                           ("active", c["readonly"])],
@@ -180,7 +223,7 @@ def apply_desktop_theme(root, locale="en"):
         edge = c["readonly_border"] if readonly_style else c["field_border"]
         style.configure(name, fieldbackground=fill, background=c["raised"],
                         foreground=c["text"], bordercolor=edge, lightcolor=edge, darkcolor=edge,
-                        insertcolor=c["text"], padding=(px(8), px(6)))
+                        insertcolor=c["text"], **pixel_options[name])
         style.map(name, fieldbackground=[("disabled", c["panel"]), ("readonly", c["readonly"])],
                   foreground=[("disabled", c["disabled"]), ("readonly", c["text"])],
                   bordercolor=field_border_states, lightcolor=field_border_states,
@@ -191,16 +234,17 @@ def apply_desktop_theme(root, locale="en"):
                   background=[("active", c["raised"])])
     style.configure("TNotebook", background=c["background"], bordercolor=c["border"])
     style.configure("TNotebook.Tab", background=c["panel"], foreground=c["muted"],
-                    padding=(px(12), px(7)), focuscolor=c["focus"])
+                    focuscolor=c["focus"], **pixel_options["TNotebook.Tab"])
     style.map("TNotebook.Tab", background=[("selected", c["raised"]), ("active", c["readonly"])],
               foreground=[("selected", c["text"])])
     for name in ("Treeview", "Workspace.Treeview"):
         style.configure(name, background=c["field"], fieldbackground=c["field"],
-                        foreground=c["text"], rowheight=px(30), bordercolor=c["border"])
+                        foreground=c["text"], bordercolor=c["border"], **pixel_options[name])
         style.map(name, background=[("selected", c["selection"])],
                   foreground=[("selected", c["text"])], bordercolor=[("focus", c["focus"])])
     style.configure("Workspace.Treeview.Heading", background=c["raised"], foreground=c["text"],
-                    font=section, padding=(px(8), px(6)))
+                    font=section, **pixel_options["Workspace.Treeview.Heading"])
+    vars(root)[_THEME_PIXEL_OPTIONS_ATTR] = pixel_options
     return MappingProxyType({"colors": COLORS, "layout": LAYOUT, "fonts": FONT_POINTS,
                              "family": family, "styles": STYLE_NAMES})
 
