@@ -1,4 +1,5 @@
 {
+  "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "de",
   "dir": "ltr",
   "status": "translated",
@@ -1434,7 +1435,18 @@
     "Upgrading from v1.0.0 and asked for the original MSI?": "Aktualisieren Sie von v1.0.0 und wird das ursprüngliche MSI verlangt?",
     "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "Wenn Windows Installer beim Upgrade danach fragt, verwenden Sie das ursprüngliche MSI aus dem offiziellen v1.0.0-Release.",
     "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "Löschen Sie den Windows-Installer-Cache nicht. Das ursprüngliche MSI kann helfen, garantiert aber kein erfolgreiches Upgrade.",
-    "Windows learning-file tests and optional AI review are shown with their current limits.": "Windows-Lerndateitests und optionale KI-Prüfung werden mit ihren aktuellen Grenzen gezeigt."
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "Windows-Lerndateitests und optionale KI-Prüfung werden mit ihren aktuellen Grenzen gezeigt.",
+    "Try a nine-move example": "Beispiel mit neun Zügen ausprobieren",
+    "The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.": "Die Route ist ein Beispiel. Training und Vergleiche laufen hier im Browser. Die Wiedergabe folgt den aufgezeichneten Zügen.",
+    "Try the full learning demo": "Vollständige Lerndemo ausprobieren",
+    "What each feature does": "Was die einzelnen Funktionen tun",
+    "Illustration": "Illustration",
+    "Working prototype": "Funktionsfähiger Prototyp",
+    "Verified in hosted tests": "In gehosteten Tests verifiziert",
+    "Not verified on real devices": "Auf echten Geräten nicht verifiziert",
+    "The website previews use simulated actions.": "Die Website-Vorschauen verwenden simulierte Aktionen.",
+    "The route board learns from your examples and compares your next move.": "Das Routenbrett lernt aus deinen Beispielen und vergleicht deinen nächsten Zug.",
+    "Real gameplay and physical input devices still need testing.": "Echtes Gameplay und physische Eingabegeräte müssen noch getestet werden."
   },
   "guideSync47By": "OpenAI-Codex_GuideSync47",
   "signature": "OpenAI-Codex",

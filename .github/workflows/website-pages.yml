@@ -780,5 +780,6 @@ jobs:
           steps.install_reader.outcome == 'success' }}
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        working-directory: ${{ github.workspace }}
         shell: bash
-        run: bash .github/playwright/run-reader.sh
+        run: bash "$GITHUB_WORKSPACE/.github/playwright/run-reader.sh"

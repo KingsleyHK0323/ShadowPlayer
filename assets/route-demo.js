@@ -10,6 +10,7 @@
   const controls = root.querySelector("[data-route-controls]");
   const status = root.querySelector("[data-route-status]");
   const resetButton = root.querySelector("[data-route-reset]");
+  const exampleButton = root.querySelector("[data-route-example]");
   const previousButton = root.querySelector("[data-route-previous]");
   const playButton = root.querySelector("[data-route-play]");
   const nextButton = root.querySelector("[data-route-next]");
@@ -31,7 +32,7 @@
   const learning = root.querySelector(".route-learning");
   const learningActions = root.querySelector(".route-learning-actions");
   const boardPanel = root.querySelector(".route-board-panel");
-  const required = [grid, help, fallback, controls, status, resetButton, previousButton, playButton, nextButton, progress, progressValue, trainButton, selectButton, followButton, retryButton, anotherButton, returnButton, clearButton, learningStatus, demoCount, correctionCount, matchCount, routeDemoNote, routeLearningNote, learning, learningActions, boardPanel];
+  const required = [grid, help, fallback, controls, status, resetButton, exampleButton, previousButton, playButton, nextButton, progress, progressValue, trainButton, selectButton, followButton, retryButton, anotherButton, returnButton, clearButton, learningStatus, demoCount, correctionCount, matchCount, routeDemoNote, routeLearningNote, learning, learningActions, boardPanel];
   if (required.some((element) => !element)) return;
 
   const t = (key, params = {}) => window.shadowPlayerI18n?.t(key, params) ?? key.replace(/\{([a-zA-Z][\w]*)\}/g, (_, name) => String(params[name] ?? `{${name}}`));
@@ -80,6 +81,7 @@
   let lastComparison = null;
   let stateRevision = 0;
   let importPending = false;
+  const exampleRoute = Object.freeze([12, 13, 19, 25, 26, 27, 28, 29, 23, 17]);
 
   const journeySteps = [
     { id: "record", label: "Record a route", hint: "Record moves to the target on the board." },
@@ -326,6 +328,7 @@
     const hasData = hasDemoData();
     exportButton.disabled = !hasData || !model || typeof model.createDemoSnapshot !== "function";
     clearAllButton.disabled = !hasData;
+    exampleButton.disabled = !canLoadExample();
     importButton.disabled = importPending || !model || typeof model.validateDemoSnapshot !== "function";
     importButton.setAttribute("aria-busy", String(importPending));
   }
@@ -463,6 +466,24 @@
       setRouteStatus("Move {moves}. Continue to the target at row 3, column 6.", { moves: route.length - 1 });
     }
     if (focus) cells[next].focus();
+  }
+
+  function canLoadExample() {
+    return Boolean(model) && !hasDemoData() && lastComparison === null &&
+      mode === "route" && !playing && !importPending && route.length === 1 && player === start;
+  }
+
+  function loadExampleRoute() {
+    if (!canLoadExample() || exampleRoute[0] !== start ||
+        exampleRoute[exampleRoute.length - 1] !== goal || exampleRoute.length > maxRouteSteps) return;
+    for (let i = 1; i < exampleRoute.length; i += 1) {
+      const from = exampleRoute[i - 1];
+      const to = exampleRoute[i];
+      const action = actionBetween(from, to);
+      if (!action || neighbor(from, action) !== to || (to === goal && i !== exampleRoute.length - 1)) return;
+    }
+    for (const next of exampleRoute.slice(1)) moveTo(next);
+    if (complete && !trainButton.disabled) trainButton.focus();
   }
 
   function setPlayhead(value, announce = true) {
@@ -908,6 +929,7 @@
   nextButton.addEventListener("click", () => stepPlayback(1));
   playButton.addEventListener("click", playPlayback);
   resetButton.addEventListener("click", reset);
+  exampleButton.addEventListener("click", loadExampleRoute);
   trainButton.addEventListener("click", trainFromRecordedRoute);
   selectButton.addEventListener("click", beginTestSelection);
   followButton.addEventListener("click", () => {
@@ -925,6 +947,7 @@
   clearAllButton.addEventListener("click", clearAllDemoData);
   motion.addEventListener("change", onMotionPreferenceChange);
   window.addEventListener("shadowplayer:localechange", () => {
+    exampleButton.textContent = t("Try a nine-move example");
     render();
     if (lastRouteStatus) status.textContent = t(lastRouteStatus.key, lastRouteStatus.params);
     if (lastLearningStatus?.prediction) learningStatus.textContent = describePrediction(prediction);
@@ -942,3 +965,4 @@
 // Modified by: OpenAI-Codex
 // Updated by: OpenAI-Codex_Board47
 // Modified by: OpenAI-Codex_UXWeb
+// Modified by: OpenAI-Codex_UXJourney03

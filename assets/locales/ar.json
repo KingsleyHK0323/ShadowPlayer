@@ -1,4 +1,5 @@
 {
+  "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "ar",
   "dir": "rtl",
   "status": "translated",
@@ -1438,6 +1439,17 @@
     "Upgrading from v1.0.0 and asked for the original MSI?": "هل طُلب ملف MSI الأصلي عند الترقية من v1.0.0؟",
     "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "إذا طلب Windows Installer ملف MSI أثناء الترقية، فاستخدم الملف الأصلي من الإصدار الرسمي v1.0.0.",
     "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "لا تحذف ذاكرة Windows Installer المؤقتة. قد يساعد ملف MSI الأصلي لكنه لا يضمن نجاح الترقية.",
-    "Windows learning-file tests and optional AI review are shown with their current limits.": "تُعرض اختبارات ملفات التعلم في Windows ومراجعة الذكاء الاصطناعي الاختيارية مع حدودها الحالية."
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "تُعرض اختبارات ملفات التعلم في Windows ومراجعة الذكاء الاصطناعي الاختيارية مع حدودها الحالية.",
+    "Try a nine-move example": "جرّب مثالًا من تسع حركات",
+    "The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.": "المسار مثال. يجري التدريب والمقارنة هنا في متصفحك. يتبع التشغيل الحركات المسجلة.",
+    "Try the full learning demo": "جرّب عرض التعلّم الكامل",
+    "What each feature does": "ما الذي تفعله كل ميزة",
+    "Illustration": "رسم توضيحي",
+    "Working prototype": "نموذج أولي يعمل",
+    "Verified in hosted tests": "تم التحقق في اختبارات مستضافة",
+    "Not verified on real devices": "لم يُتحقق على أجهزة حقيقية",
+    "The website previews use simulated actions.": "تستخدم معاينات الموقع إجراءات محاكاة.",
+    "The route board learns from your examples and compares your next move.": "تتعلم لوحة المسار من أمثلتك وتقارن حركتك التالية.",
+    "Real gameplay and physical input devices still need testing.": "لا تزال تجربة اللعب الفعلية وأجهزة الإدخال المادية بحاجة إلى اختبار."
   }
 }

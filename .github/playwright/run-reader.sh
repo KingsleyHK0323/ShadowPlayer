@@ -57,8 +57,9 @@ fi
 
 if [ "$(printenv READER_SESSION_READY 2>/dev/null)" != "1" ]; then
   export READER_SESSION_READY=1
+  # Modified by: OpenAI-Codex_GitHubREPOManager01
   exec dbus-run-session -- xvfb-run -a \
-    -s '-screen 0 1440x900x24 -nolisten tcp' bash "$0"
+    -s '-screen 0 1440x900x24 -nolisten tcp' bash "$SCRIPT_DIR/run-reader.sh"
 fi
 
 umask 077

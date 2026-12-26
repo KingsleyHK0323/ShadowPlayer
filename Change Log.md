@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- 2026-12-26 - Refine media-source failure and keyboard retry checks, restore player focus and playback on retry, and retain caption synchronization checks. Refine narrow and German navigation, the 1,180px layout, locale-picker checks, and Orca reader-check expectations. Hosted gates remain pending. <!-- OpenAI-Codex_UXFix04 -->
+
+- 2026-12-26 - Add scoped feature evidence to the guide and prepare localized route-journey copy. Refresh the guide locale cache and preserve existing verification limits. <!-- OpenAI-Codex_UXJourney03 -->
+
 - 2026-12-26 - Keep the Optional AI label and film chapter text readable in compact layouts. Align regression fixtures with localized nested links and the current catalog revision. <!-- OpenAI-Codex_UXReadyW02 -->
 
 - 2026-12-26 - Align cache references for narrow-screen Optional and profile controls and film chapter typography. Document test-order dependencies while retaining all failure reporting and deployment gates. <!-- OpenAI-Codex_W02 -->

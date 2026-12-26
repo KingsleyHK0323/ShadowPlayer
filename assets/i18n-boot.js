@@ -1,4 +1,4 @@
-import { initI18n } from "./i18n.js?v=guide47-1";
+import { initI18n } from "./i18n.js?v=uxjourney03-1";
 
 await initI18n();
 
@@ -6,8 +6,8 @@ const isHome = Boolean(document.querySelector("[data-route-demo]"));
 if (isHome) {
   await import("./home-interactions.js?v=20261215-qa-1");
   await import("./route-learning-model.js?v=ux47-1");
-  await import("./route-demo.js?v=ux47-1");
-  await import("./system.js?v=ux47-1");
+  await import("./route-demo.js?v=uxjourney03-1");
+  await import("./system.js?v=uxfix04-1");
   await import("./motion/motion.js");
   await import("./layout/layout.js");
   await import("./diagrams/mount.js");
@@ -23,3 +23,5 @@ if (isHome) {
 // Modified by: OpenAI-Codex_UXWeb
 
 // Modified by: OpenAI-Codex_GuideSync47
+// Modified by: OpenAI-Codex_UXJourney03
+// Modified by: OpenAI-Codex_UXFix04

@@ -12,9 +12,9 @@
   <link rel="icon" href="assets/brand/shadowplayer-app-icon.ico" type="image/x-icon">
   <link rel="icon" href="assets/brand/shadowplayer-app-icon-96.png" type="image/png" sizes="96x96">
   <link rel="apple-touch-icon" href="assets/brand/shadowplayer-app-icon.png">
-  <link rel="stylesheet" href="assets/site.css?v=20261212-locale-announcement-1">
+  <link rel="stylesheet" href="assets/site.css?v=uxfix04-1">
   <link rel="stylesheet" href="assets/visit-guide.css?v=ux47-1"> <!-- OpenAI-Codex_Clarity47, OpenAI-Codex_Cache47 -->
-  <script type="module" src="assets/i18n-boot.js?v=guide47-1"></script>
+  <script type="module" src="assets/i18n-boot.js?v=uxjourney03-1"></script>
   <!-- OpenAI-Codex_links -->
   <link rel="stylesheet" href="assets/legal-links.css">
   <link rel="stylesheet" href="assets/privacy.css">
@@ -93,9 +93,23 @@
                 <a href="https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/50966585734">Open GitHub Windows run</a>
                 <a href="installed-files.html">Installed file details</a>
                 <a href="#compatibility">View compatibility limits</a>
+<a href="#feature-evidence">What each feature does</a>
               </nav>
             </section>
-          </article>
+          <section class="visit-status-summary" id="feature-evidence" aria-labelledby="feature-evidence-heading">
+<h3 id="feature-evidence-heading">What each feature does</h3>
+<dl class="visit-status-facts">
+<div><dt>Illustration</dt><dd>The website previews use simulated actions.</dd></div>
+<div><dt>Working prototype</dt><dd>The route board learns from your examples and compares your next move.</dd></div>
+<div><dt>Verified in hosted tests</dt><dd>The cited GitHub Actions run 50966585734 at commit 4033c715 covers saving and reopening a synthetic learning file, plus EXE/MSI install, upgrade, removal, and first-screen checks.</dd></div>
+<div><dt>Not verified on real devices</dt><dd>Real gameplay and physical input devices still need testing.</dd></div>
+</dl>
+            <div class="visit-status-links">
+              <a href="index.html#route-demo">Try the full learning demo</a>
+            </div>
+</section>
+<!-- Modified by: OpenAI-Codex_UXJourney03 -->
+</article>
           <article class="guide-topic" id="getting-started" data-guide-topic><p class="topic-label">Getting started</p><h2>Installation and first steps</h2><p>Download the unsigned Windows x64 test installers from GitHub Releases. Verify the release tag and SHA-256 before running an installer, then review the installation records.</p><p><a href="https://github.com/KingsleyHK0323/ShadowPlayer/releases">GitHub Releases</a> · <a href="installed-files.html">Installed file details</a></p>
 <details class="installed-detail"><summary>Upgrading from v1.0.0 and asked for the original MSI?</summary><p>Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.</p><p><a href="https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0">GitHub Releases</a> · <code>ShadowPlayer_1.0.0_x64_en-US.msi</code></p><p>Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.</p></details></article>
           <article class="guide-topic" id="model-connections" data-guide-topic><p class="topic-label">Configuration</p><h2>AI provider preview</h2><p>The pushed AI-review prototype lists seven provider options: DeepSeek, Anthropic, OpenAI, OpenRouter, Kimi (Moonshot), Ollama Cloud, and local Ollama. A custom OpenAI-compatible endpoint can also be configured.</p><p>Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.</p><p>OpenRouter received a limited synthetic numerical check in v1.0.0. This does not verify other providers or general model behavior.</p><p>DeepSeek is text-only. Anthropic uses the Messages protocol; both Ollama modes use Ollama native chat. OpenAI, OpenRouter, Moonshot/Kimi, and custom endpoints use OpenAI-compatible chat completions.</p><p>Cloud requests require HTTPS and may incur provider charges. API keys are kept for the session only. Canceling sends nothing; there is no automatic provider fallback.</p><p>These provider options describe a prototype, not a release support guarantee. <a href="https://github.com/KingsleyHK0323/ShadowPlayer/blob/Source_Code/README.md">See the Source_Code README for setup details.</a></p></article>
@@ -125,3 +139,4 @@
 <!-- Modified by: OpenAI-Codex_UXWeb -->
 
 <!-- Modified by: OpenAI-Codex_GuideSync47 -->
+<!-- Modified by: OpenAI-Codex_UXFix04 -->

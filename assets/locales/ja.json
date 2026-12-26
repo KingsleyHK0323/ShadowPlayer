@@ -1,4 +1,5 @@
 {
+  "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "ja",
   "dir": "ltr",
   "status": "translated",
@@ -1436,7 +1437,18 @@
     "Upgrading from v1.0.0 and asked for the original MSI?": "v1.0.0 からの更新中に元の MSI を求められましたか？",
     "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "更新時に Windows Installer が要求した場合は、公式 v1.0.0 リリースの元の MSI を使用してください。",
     "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "Windows Installer のキャッシュを削除しないでください。元の MSI が役立つ場合もありますが、更新の成功は保証されません。",
-    "Windows learning-file tests and optional AI review are shown with their current limits.": "Windows の学習ファイルテストと任意の AI レビュー、および現在の制限を示しています。"
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "Windows の学習ファイルテストと任意の AI レビュー、および現在の制限を示しています。",
+    "Try a nine-move example": "9手の例を試す",
+    "The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.": "この経路はサンプルです。学習と比較はこのブラウザー内で実行されます。再生では記録した動作をたどります。",
+    "Try the full learning demo": "学習デモ全体を試す",
+    "What each feature does": "各機能の内容",
+    "Illustration": "イメージ",
+    "Working prototype": "動作する試作版",
+    "Verified in hosted tests": "ホスト型テストで検証済み",
+    "Not verified on real devices": "実機では未検証",
+    "The website previews use simulated actions.": "サイトのプレビューでは模擬動作を使います。",
+    "The route board learns from your examples and compares your next move.": "経路ボードはあなたの例から学習し、次の動作を比較します。",
+    "Real gameplay and physical input devices still need testing.": "実際のゲームプレイと物理入力デバイスは引き続きテストが必要です。"
   },
   "guideSync47By": "OpenAI-Codex_GuideSync47",
   "signature": "OpenAI-Codex"

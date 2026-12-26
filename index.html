@@ -11,14 +11,14 @@
   <link rel="icon" href="assets/brand/shadowplayer-app-icon-96.png" type="image/png" sizes="96x96">
   <link rel="apple-touch-icon" href="assets/brand/shadowplayer-app-icon.png">
   <meta name="theme-color" content="#000000">
-  <link rel="stylesheet" href="assets/system.css?v=ux47-1">
+  <link rel="stylesheet" href="assets/system.css?v=uxfix04-1">
   <link rel="stylesheet" href="assets/ui/cards.css">
   <link rel="stylesheet" href="assets/motion/motion.css">
   <link rel="stylesheet" href="assets/backgrounds/backgrounds.css">
   <link rel="stylesheet" href="assets/layout/layout.css">
   <link rel="stylesheet" href="assets/icons/icon.css">
   <link rel="stylesheet" href="assets/diagrams/diagram.css">
-  <link rel="stylesheet" href="assets/route-demo.css?v=ux47-1">
+  <link rel="stylesheet" href="assets/route-demo.css?v=uxjourney03-1">
   <link rel="stylesheet" href="assets/home-interactions.css">
   <style>
   :root {
@@ -393,6 +393,10 @@
           </div>
           <div class="route-controls" data-route-controls hidden>
             <p class="route-demo-note">The cyan trail replays the route you entered. It remains separate from the local learner's guesses.</p>
+            <div class="route-example">
+              <button class="btn btn--secondary" type="button" data-route-example aria-describedby="route-example-note" disabled>Try a nine-move example</button>
+              <p id="route-example-note">The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.</p>
+            </div>
             <div class="route-playback">
               <label for="route-progress">Shadow trail progress</label>
               <input id="route-progress" type="range" min="0" max="0" step="1" value="0" aria-valuetext="Record a route to enable playback." aria-controls="route-grid" data-route-progress disabled>
@@ -431,6 +435,16 @@
             </section>
           </div>
         </div>
+        <details class="route-feature-guide">
+          <summary>What each feature does</summary>
+          <dl>
+            <div><dt>Illustration</dt><dd>The website previews use simulated actions.</dd></div>
+            <div><dt>Working prototype</dt><dd>The route board learns from your examples and compares your next move.</dd></div>
+            <div><dt>Verified in hosted tests</dt><dd>Matches count only moves that agree with the prediction shown before your choice.</dd></div>
+            <div><dt>Not verified on real devices</dt><dd>Real gameplay and physical input devices still need testing.</dd></div>
+          </dl>
+          <a href="guide.html#current-status">Current status</a>
+        </details>
       </div>
     </section>
 
@@ -512,8 +526,8 @@
     </div>
   </footer>
 
-  <script type="module" src="assets/i18n-boot.js?v=guide47-1"></script>
-  <script type="module" src="assets/films.mjs?v=film44-gain12"></script> <!-- OpenAI-Codex_website01 -->
+  <script type="module" src="assets/i18n-boot.js?v=uxjourney03-1"></script>
+  <script type="module" src="assets/films.mjs?v=uxfix04-1"></script> <!-- OpenAI-Codex_website01 -->
   <script type="module" src="assets/releases.mjs?v=sync45-1"></script> <!-- OpenAI-Codex_Website01 -->
 </body>
 </html>
@@ -522,3 +536,5 @@
 <!-- Modified by: OpenAI-Codex_GuideSync47 -->
 
 <!-- Modified by: OpenAI-Codex_W02 -->
+<!-- Modified by: OpenAI-Codex_UXJourney03 -->
+<!-- Modified by: OpenAI-Codex_UXFix04 -->

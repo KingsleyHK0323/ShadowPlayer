@@ -286,3 +286,16 @@ body[data-learning-data] .ld-tree-quick-entry { display: none; }
 @media (max-width: 900px) {
   .feature-app-menu .nav-ai-optional { grid-column: 1 / -1; }
 }
+/* Give long localized feature names a full line without splitting words. */
+@media (max-width: 900px) {
+  .feature-app-menu a, .feature-app-menu a > span {
+    overflow-wrap: normal;
+    word-break: normal;
+    hyphens: none;
+  }
+}
+@media (max-width: 600px) {
+  .feature-app-menu { grid-template-columns: minmax(0, 1fr); }
+  .feature-app-menu a { min-inline-size: 0; min-block-size: 44px; }
+}
+/* Modified by: OpenAI-Codex_UXFix04 */

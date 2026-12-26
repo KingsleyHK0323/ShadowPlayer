@@ -1,4 +1,5 @@
 {
+  "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "zh-Hant",
   "dir": "ltr",
   "status": "translated",
@@ -1436,7 +1437,18 @@
     "Upgrading from v1.0.0 and asked for the original MSI?": "正從 v1.0.0 升級，並被要求提供原版 MSI？",
     "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "若 Windows Installer 在升級時要求 MSI，請從官方 v1.0.0 發行頁取得原版 MSI。",
     "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "請勿刪除 Windows Installer 快取。原版 MSI 可能有幫助，但無法保證升級成功。",
-    "Windows learning-file tests and optional AI review are shown with their current limits.": "此圖說明 Windows 學習檔測試、選用 AI 審查及目前限制。"
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "此圖說明 Windows 學習檔測試、選用 AI 審查及目前限制。",
+    "Try a nine-move example": "試用九步範例",
+    "The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.": "這條路線是範例。訓練與比較在此瀏覽器中執行。重播會依照記錄的動作進行。",
+    "Try the full learning demo": "試用完整學習示範",
+    "What each feature does": "各功能的用途",
+    "Illustration": "示意",
+    "Working prototype": "可運作的原型",
+    "Verified in hosted tests": "託管測試已驗證",
+    "Not verified on real devices": "尚未以真實裝置驗證",
+    "The website previews use simulated actions.": "網站預覽使用模擬動作。",
+    "The route board learns from your examples and compares your next move.": "路線棋盤會從你的範例學習，並比較你的下一步。",
+    "Real gameplay and physical input devices still need testing.": "實際遊戲操作與實體輸入裝置仍需測試。"
   },
   "modifiedBy": "OpenAI-Codex"
 }

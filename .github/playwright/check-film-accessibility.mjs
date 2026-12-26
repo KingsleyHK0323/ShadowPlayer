@@ -2,12 +2,13 @@ import { chromium } from "playwright";
 
 const PUBLIC_BASE = new URL("https://kingsleyhk0323.github.io/ShadowPlayer/");
 const FILM_VIDEO_PREFIX = new URL("videos/01-tour/", PUBLIC_BASE).pathname;
+const FAILURE_VIDEO_PREFIX = new URL("videos/02-website/", PUBLIC_BASE).pathname;
 const checks = [];
 
 let blockedRequests = 0;
 let mediaMode = "allow";
 let slowRequestCount = 0;
-let failedMediaRequests = 0;
+const failedMediaRequests = new Set();
 let releaseSlowGate = null;
 let slowGate = null;
 let signalSlowRequest = null;
@@ -116,19 +117,20 @@ async function main() {
         await route.abort("blockedbyclient");
         return;
       }
-      const isFilmMp4 = url.pathname.startsWith(FILM_VIDEO_PREFIX) && url.pathname.toLowerCase().endsWith(".mp4");
-      if (isFilmMp4 && mediaMode === "slow") {
+      const isSlowFilm = url.pathname.startsWith(FILM_VIDEO_PREFIX) && url.pathname.toLowerCase().endsWith(".mp4");
+      const isFailureFilm = url.pathname.startsWith(FAILURE_VIDEO_PREFIX) && /\.(mp4|webm)$/i.test(url.pathname);
+      if (isSlowFilm && mediaMode === "slow") {
         slowRequestCount += 1;
         if (slowRequestCount === 1) signalSlowRequest?.();
         if (slowGate) await slowGate;
         await route.continue();
         return;
       }
-      if (isFilmMp4 && mediaMode === "fail") {
-        failedMediaRequests += 1;
+      if (isFailureFilm && mediaMode === "fail") {
+        failedMediaRequests.add(url.href);
         await route.fulfill({
           status: 503,
-          contentType: "video/mp4",
+          contentType: url.pathname.toLowerCase().endsWith(".webm") ? "video/webm" : "video/mp4",
           headers: { "cache-control": "no-store" },
           body: "",
         });
@@ -158,6 +160,7 @@ async function main() {
 
     if (pageReady) {
       const card = page.locator('[data-film-select="01-tour"]');
+      const failureCard = page.locator('[data-film-select="02-website"]');
       const video = page.locator("[data-film-player] > video[data-film-video]");
       const captionLanguage = page.locator("[data-film-caption-language]");
       const closeButton = page.locator("[data-film-close]");
@@ -236,21 +239,41 @@ async function main() {
       record("keyboard-close-player", keyboardClose);
 
       mediaMode = "fail";
-      failedMediaRequests = 0;
+      failedMediaRequests.clear();
       let failurePrompt = false;
+      let failedSources = [];
       try {
-        await card.focus();
+        await video.evaluate((node) => {
+          window.__filmFailureEvidence = [];
+          node.addEventListener("error", (event) => {
+            const target = event.target;
+            const url = target instanceof HTMLSourceElement ? target.src
+              : target === node && node.error ? node.currentSrc : "";
+            if (url) window.__filmFailureEvidence.push(url);
+          }, true);
+        });
+        await failureCard.focus();
         await page.keyboard.press("Enter");
-        failurePrompt = await waitFor(page, () => {
+        await page.waitForFunction((prefix) => {
+          const player = document.querySelector("[data-film-player]");
+          const node = player?.querySelector(":scope > video[data-film-video]");
           const status = document.querySelector("[data-film-status]");
           const retry = document.querySelector("[data-film-retry]");
-          const node = document.querySelector("[data-film-player] > video[data-film-video]");
-          return Boolean(status?.getAttribute("role") === "status" && status.textContent?.trim() && retry && !retry.hidden && node?.error);
-        }, 15_000);
-      } catch {
-        failurePrompt = false;
+          const selected = document.querySelector('[data-film-select="02-website"]');
+          const sources = Array.from(node?.querySelectorAll(":scope > source") || [], (source) => source.src);
+          return Boolean(player && !player.hidden && selected?.getAttribute("aria-pressed") === "true" &&
+            status?.getAttribute("role") === "status" && status.textContent?.trim() && retry && !retry.hidden &&
+            retry.getClientRects().length && sources.length && sources.every((url) =>
+              url.startsWith(prefix) && window.__filmFailureEvidence.includes(url)));
+        }, new URL("videos/02-website/", PUBLIC_BASE).href, { timeout: 15_000 });
+        failedSources = await video.evaluate((node) =>
+          Array.from(node.querySelectorAll(":scope > source"), (source) => source.src));
+        failurePrompt = failedSources.length > 0 && failedSources.every((url) => failedMediaRequests.has(url)) &&
+          await retryButton.isVisible();
+      } catch (error) {
+        if (error?.name !== "TimeoutError") throw error;
       }
-      record("media-failure-announces-retry", failurePrompt && failedMediaRequests > 0);
+      record("media-failure-announces-retry", failurePrompt);
 
       mediaMode = "allow";
       let retryRecovered = false;
@@ -258,14 +281,17 @@ async function main() {
         try {
           await retryButton.focus();
           await page.keyboard.press("Enter");
-          retryRecovered = await waitFor(page, () => {
-            const status = document.querySelector("[data-film-status]");
-            const retry = document.querySelector("[data-film-retry]");
+          await page.waitForFunction((sources) => {
             const node = document.querySelector("[data-film-player] > video[data-film-video]");
-            return Boolean(node && node.readyState >= 2 && !node.error && retry?.hidden && !status?.textContent?.trim());
-          }, 25_000);
-        } catch {
-          retryRecovered = false;
+            const retry = document.querySelector("[data-film-retry]");
+            const status = document.querySelector("[data-film-status]");
+            return Boolean(node && document.activeElement === node && sources.includes(node.currentSrc) &&
+              node.readyState >= 2 && !node.error && !node.paused && node.currentTime > 0.1 &&
+              retry?.hidden && !status?.textContent?.trim());
+          }, failedSources, { timeout: 25_000 });
+          retryRecovered = true;
+        } catch (error) {
+          if (error?.name !== "TimeoutError") throw error;
         }
       }
       record("keyboard-retry-recovers-media", retryRecovered);
@@ -361,7 +387,7 @@ async function main() {
       let replayedFromBeginning = false;
       if (reachedEnded) {
         try {
-          await card.focus();
+          await failureCard.focus();
           await page.keyboard.press("Enter");
           replayedFromBeginning = await waitFor(page, () => {
             const node = document.querySelector("[data-film-player] > video[data-film-video]");
@@ -419,3 +445,5 @@ void main();
 // OpenAI-Codex_film44_isolation_qa
 
 // OpenAI-Codex_Website03UXQA
+
+// OpenAI-Codex_Website03_UXFix04

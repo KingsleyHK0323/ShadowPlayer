@@ -709,7 +709,7 @@ html:not([data-tone="dark"]) :is(.frame--cta, .frame--lit, .footer--statement) {
   transition: opacity 120ms var(--ease), transform 120ms var(--ease), visibility 0s linear 120ms;
 }
 /* Modified by: OpenAI-Codex_WebNav47 */
-@media (min-width: 1280px) {
+@media (min-width: 1440px) {
   /* hover opens the full-width panel after 150ms of intent; a click on the word goes to its page */
   .nav__item:hover > .nav__menu, .nav__item:focus-within > .nav__menu {
     opacity: 1; visibility: visible; transform: none; transition-duration: 200ms, 200ms, 0s; transition-delay: 150ms, 150ms, 150ms;
@@ -724,7 +724,7 @@ html:not([data-tone="dark"]) :is(.frame--cta, .frame--lit, .footer--statement) {
 .menu-card { display: grid; gap: var(--s-3); }
 .menu-card .panel { --ratio: 56.25%; }
 
-@media (max-width: 1279px) {
+@media (max-width: 1439px) {
   .nav__links, .nav__actions { display: none; }
   /* the menu button takes the secondary button's look on a 44px tap area */
   .nav__toggle {
@@ -767,7 +767,7 @@ html:not([data-tone="dark"]) :is(.frame--cta, .frame--lit, .footer--statement) {
   body.nav-locked { overflow: hidden; }
 }
 /* Tablet and phone widths through 1279px keep the primary action in the bar and move the words into the sheet. */
-@media (max-width: 1279px) {
+@media (max-width: 1439px) {
   .nav__bar { gap: var(--s-3); }
   .nav:not(.is-open) .nav__actions { display: flex; margin-left: auto; }
   .nav:not(.is-open) .nav__actions > :not(.btn--primary) { display: none; }
@@ -794,7 +794,7 @@ html[dir="rtl"] .nav__toggle { margin-left: 0; margin-right: auto; }
 html[dir="rtl"] .nav__link::before, html[dir="rtl"] .nav__link[aria-current="page"]::after { transform-origin: right; }
 /* Modified by: OpenAI-Codex */
 /* no script: the sheet cannot open, so the words stay in the bar (it scrolls sideways) and the dead menu button goes */
-@media (scripting: none) and (max-width: 1279px) {
+@media (scripting: none) and (max-width: 1439px) {
   .nav__links { display: flex; overflow-x: auto; scrollbar-width: none; margin-right: var(--s-3); padding-right: var(--s-2); border-right: 1px solid var(--line); }   /* stops short of the button, and a hairline marks where the row is cut (it scrolls) */
   .nav__toggle { display: none; }
 }
@@ -812,7 +812,7 @@ html[dir="rtl"] .nav__link::before, html[dir="rtl"] .nav__link[aria-current="pag
    .nav--split: the words left, the name in the middle, the actions right (shops, hotels, restaurants)
    .nav--tone: the bar on the page's inverse ground, a band of colour over a light page (x.ai's black
               bar); the panel under it stays on the page ground */
-@media (min-width: 1280px) {
+@media (min-width: 1440px) {
   .nav--split .nav__bar, .nav--centre .nav__bar { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
   .nav--split .nav__logo { grid-column: 2; grid-row: 1; font-size: 26px; }
   .nav--split .nav__links { grid-column: 1; grid-row: 1; }
@@ -1091,7 +1091,7 @@ html[data-buttons] .btn--xl::after { width: 0.6em; height: 0.6em; }
   }
   .btn--xl .m-arrow { margin-right: 0; }
 }
-@media (max-width: 1279px) {
+@media (max-width: 1439px) {
   .nav.is-open .nav__actions { min-width: 0; max-width: 100%; }
   .nav.is-open .nav__actions .btn {
     min-width: 0; max-width: 100%; height: auto; min-height: 48px;
@@ -1366,3 +1366,37 @@ main > .photo-band--hero:first-child > .photo-band__text { padding-top: calc(var
 .stack-5 > * + * { margin-top: var(--s-5); }
 .stack-6 > * + * { margin-top: var(--s-6); }
 /* Modified by: OpenAI-Codex_UXWeb */
+/* Reserve room for the language control and long navigation labels. */
+.nav__bar > .locale-host { min-inline-size: 0; }
+.nav__bar > .locale-host .locale-picker { min-block-size: 44px; }
+@media (min-width: 1440px) {
+  .nav--centre .nav__bar:has(> .locale-host) {
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    gap: clamp(12px, 1.5vw, 28px);
+  }
+  .nav--centre .nav__bar > .locale-host { grid-column: 4; grid-row: 1; }
+  .nav--centre .nav__links { flex-wrap: wrap; align-content: center; min-inline-size: 0; }
+  .nav--centre .nav__item { height: auto; }
+  .nav--centre .nav__link { min-block-size: 28px; height: auto; }
+}
+@media (max-width: 900px) {
+  .nav--home:not(.is-open) .nav__actions { display: none; }
+  .nav--home:not(.is-open) .nav__toggle { margin: 0; }
+  .nav--home .nav__bar > .locale-host { margin-inline-start: auto; }
+}
+@media (max-width: 420px) {
+  :root:has(.nav--home) { --nav: 104px; }
+  .nav--home .nav__bar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 1fr) 44px;
+    align-items: center;
+    gap: 0 8px;
+    padding-block: 3px;
+  }
+  .nav--home .nav__logo { grid-column: 1; grid-row: 1; justify-self: start; }
+  .nav--home .nav__toggle { grid-column: 2; grid-row: 1; }
+  .nav--home .nav__bar > .locale-host { grid-column: 1 / -1; grid-row: 2; margin: 0; }
+  .nav--home .locale-picker select { max-inline-size: min(12rem, 100%); }
+}
+/* Modified by: OpenAI-Codex_UXFix04 */

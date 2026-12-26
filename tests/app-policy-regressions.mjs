@@ -54,7 +54,7 @@ const sourceLocale = readJson("assets/locales/en.json").messages;
 assert.deepEqual(Object.keys(sourcePolicy.messages).sort(), sortedPolicyKeys, "English policy catalog contains the original 56 and 40 added keys.");
 assert.ok(sourcePolicy.modifiedBy?.includes("OpenAI-Codex"), "English policy catalog is signed.");
 assert.deepEqual(uiKeys.filter((key) => !(key in sourceLocale)), [], "English locale source contains every new Settings label.");
-assert.equal(Object.keys(sourceLocale).length, 1428, "The English locale count includes eight Windows app policy labels, 66 UX47 labels and 12 status labels.");
+assert.equal(Object.keys(sourceLocale).length, 1439, "The English locale count includes eight Windows app policy labels, 66 UX47 labels and 12 status labels and 11 journey labels.");
 
 // Preserve the original Website policy wording with per-locale hashes that work
 // from a source archive and do not depend on the current Git HEAD.
@@ -107,8 +107,9 @@ const policyElements = [...html.matchAll(/\bdata-policy="(p\d+)"/g)].map((match)
 assert.deepEqual([...new Set(policyElements)].sort((left, right) => Number(left.slice(1)) - Number(right.slice(1))), policyKeys, "Static HTML contains exactly one source node for each policy key.");
 assert.equal(policyElements.length, policyKeys.length, "Policy keys are not duplicated in the HTML template.");
 assert.match(html, /This section covers only this website and its browser features, not the Windows application\./);
-assert.match(html, /<script\s+type="module"\s+src="assets\/legal\.js\?v=ux47-1"/);
-assert.ok(read("assets/i18n.js").includes("encodeURIComponent(code)}.json?v=guide47-1"), "Locale catalog requests use the current cache revision.");
+assert.match(html, /<script\s+type="module"\s+src="assets\/legal\.js\?v=uxfix04-1"/);
+assert.ok(read("assets/i18n.js").includes("encodeURIComponent(code)}.json?v=uxjourney03-1"), "Locale catalog requests use the current cache revision.");
+assert.match(read("assets/legal.js"), /i18n\.js\?v=uxjourney03-1/, "Legal pages import the current locale module.");
 assert.match(read("assets/legal.js"), /\.policy-index a, \.policy-footer nav a/);
 assert.doesNotMatch(read("assets/legal.js"), /\.policy-footer nav[^\n]*setAttribute\(["']aria-label/);
 assert.match(read("assets/i18n.js"), /const names = \["aria-label", "aria-valuetext", "alt", "placeholder", "title"\]/, "Settings navigation labels are localized through the shared attribute flow.");
@@ -161,9 +162,22 @@ for (const file of appUiFiles) {
   assert.doesNotMatch(appHtml, /notice-acceptance\.json|data-windows-consent/i, `${file} does not collect Windows consent in the browser preview.`);
 }
 
+// Check the fixed journey keys without requiring translated text to differ from English.
+const journeyKeys = ["Try a nine-move example","The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.","Try the full learning demo","What each feature does","Illustration","Working prototype","Verified in hosted tests","Not verified on real devices","The website previews use simulated actions.","The route board learns from your examples and compares your next move.","Real gameplay and physical input devices still need testing."];
+for (const key of journeyKeys) {
+  assert.equal(sourceLocale[key], key, "English journey source matches " + key);
+  for (const locale of locales) {
+    const messages = readJson("assets/locales/" + locale + ".json").messages;
+    assert.ok(typeof messages[key] === "string" && messages[key].trim(), locale + " translates " + key);
+  }
+}
+
 console.log(`App policy regressions passed: ${locales.length} locale catalogs, ${policyKeys.length} policy keys, 12 indexed sections, seven provider links and six Settings entry points.`);
 // Modified by: OpenAI-Codex_UXWeb
 
 // Modified by: OpenAI-Codex_GuideSync47
 
 // Modified by: OpenAI-Codex_PolicyW02
+// Modified by: OpenAI-Codex_UXJourney03
+
+// OpenAI-Codex_Website03Cache

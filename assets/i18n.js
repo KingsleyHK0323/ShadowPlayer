@@ -118,7 +118,7 @@ async function fetchLocale(code) {
   const entry = localeCatalog.find((item) => item.code === code);
   if (!entry) return null;
   try {
-    const data = await fetchLocaleJson(new URL(`./locales/${encodeURIComponent(code)}.json?v=guide47-1`, import.meta.url));
+    const data = await fetchLocaleJson(new URL(`./locales/${encodeURIComponent(code)}.json?v=uxjourney03-1`, import.meta.url));
     if (data.locale !== code || !data.messages || typeof data.messages !== "object") return null;
     const resolved = { ...data, dir: data.dir === "rtl" ? "rtl" : entry.dir };
     localeCache.set(code, resolved);
@@ -242,8 +242,16 @@ function prepareStableAnchors() {
 }
 
 function createPicker() {
-  const host = document.querySelector("[data-locale-host], .policy-language, .theme-picker, .nav__actions");
-  if (!host) return;
+  let host = document.querySelector(".locale-host[data-locale-host], .policy-language");
+  if (!host) {
+    const anchor = document.querySelector(".nav__actions, .theme-picker");
+    if (!anchor) return;
+    host = document.createElement("div");
+    host.className = "locale-host";
+    host.setAttribute("data-locale-host", "");
+    if (anchor.matches(".theme-picker")) anchor.after(host);
+    else anchor.before(host);
+  }
   const wrapper = document.createElement("label");
   wrapper.className = "locale-picker";
   wrapper.setAttribute("data-locale-picker", "");
@@ -273,7 +281,7 @@ function createPicker() {
   picker.addEventListener("change", () => void selectLocale(picker.value, true));
 }
 
-async function selectLocale(requested, persist) {
+async function selectLocale(requested, persist, preloaded) {
   const requestId = ++localeRequestId;
   setLocaleStatus("");
   const requestedEntry = localeCatalog.find((item) => item.code === requested) || localeCatalog[0];
@@ -283,7 +291,7 @@ async function selectLocale(requested, persist) {
   let policy = true;
   try {
     [loaded, policy] = await Promise.all([
-      fetchLocale(requestedEntry.code),
+      preloaded === undefined ? fetchLocale(requestedEntry.code) : Promise.resolve(preloaded),
       loadPolicy ? loadPolicy(requestedEntry.code) : true,
     ]);
   } catch {
@@ -302,7 +310,7 @@ async function selectLocale(requested, persist) {
   document.documentElement.dir = resolved.dir;
   translateDocument(resolved);
   syncLocaleFlow(currentRequestedLocale);
-  if (loadPolicy) (isAvailable ? policy : englishPolicy)();
+  if (loadPolicy) (isAvailable ? policy : englishPolicy)?.();
   syncLocalizedSeo(resolved);
   if (pickerLabel) pickerLabel.firstChild.nodeValue = message("Language");
   if (picker) picker.setAttribute("aria-label", message("Choose language"));
@@ -351,8 +359,17 @@ export async function initI18n(policyLoader) {
   loadPolicy = policyLoader;
   const queryLocale = new URLSearchParams(window.location.search).get(localeQueryKey);
   if (localeCatalog.some((item) => item.code === queryLocale)) currentRequestedLocale = queryLocale;
-  if (loadPolicy) englishPolicy = await loadPolicy("en");
-  english = await fetchLocale("en");
+  let saved = "en";
+  try { if (window.shadowPrivacy?.preferences) saved = localStorage.getItem(localeStorageKey) || "en"; } catch { /* English remains the default. */ }
+  const requested = queryLocale || saved;
+  const target = localeCatalog.find((item) => item.code === requested)?.code || "en";
+  const englishLoad = fetchLocale("en");
+  const targetLoad = target === "en" ? englishLoad : fetchLocale(target);
+  const [englishResult, targetResult, policyResult] = await Promise.all([
+    englishLoad, targetLoad, loadPolicy ? loadPolicy("en") : null,
+  ]);
+  english = englishResult;
+  englishPolicy = policyResult;
   if (!english) {
     // Static English is the fallback, while other catalogs and the picker still work.
     english = { locale: "en", dir: "ltr", status: "source-complete", messages: {} };
@@ -361,10 +378,7 @@ export async function initI18n(policyLoader) {
   prepareStableAnchors();
   currentLocale = english;
   createPicker();
-  let saved = "en";
-  try { if (window.shadowPrivacy?.preferences) saved = localStorage.getItem(localeStorageKey) || "en"; } catch { /* English remains the default. */ }
-  const requested = new URLSearchParams(window.location.search).get(localeQueryKey) || saved;
-  await selectLocale(requested, false);
+  await selectLocale(requested, false, target === "en" ? english : targetResult);
 }
 
 window.shadowPlayerI18n = {
@@ -380,3 +394,5 @@ window.shadowPlayerI18n = {
 // Modified by: OpenAI-Codex_WebDelivery
 
 // Modified by: OpenAI-Codex_GuideSync47
+// Modified by: OpenAI-Codex_UXJourney03
+// Modified by: OpenAI-Codex_UXFix04

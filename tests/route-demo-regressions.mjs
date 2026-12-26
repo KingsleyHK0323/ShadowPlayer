@@ -7,7 +7,23 @@ const model = require("../assets/route-learning-model.js");
 const routeSource = await readFile(new URL("../assets/route-demo.js", import.meta.url), "utf8");
 const cssSource = await readFile(new URL("../assets/route-demo.css", import.meta.url), "utf8");
 const modelSource = await readFile(new URL("../assets/route-learning-model.js", import.meta.url), "utf8");
+const homeSource = await readFile(new URL("../index.html", import.meta.url), "utf8");
+const teachSource = await readFile(new URL("../app-ui/teach.html", import.meta.url), "utf8");
+const imitateSource = await readFile(new URL("../app-ui/imitate.html", import.meta.url), "utf8");
 const localeCodes = ["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"];
+const journeyKeys = [
+  "Try a nine-move example",
+  "The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.",
+  "Try the full learning demo",
+  "What each feature does",
+  "Illustration",
+  "Working prototype",
+  "Verified in hosted tests",
+  "Not verified on real devices",
+  "The website previews use simulated actions.",
+  "The route board learns from your examples and compares your next move.",
+  "Real gameplay and physical input devices still need testing.",
+];
 const translationKeys = [
   "Learning steps",
   "Record a route",
@@ -139,6 +155,31 @@ function assertSequence(source, ...needles) {
   }
 }
 
+const exampleSource = routeSection("  function canLoadExample()", "  function setPlayhead(value, announce = true)");
+const exampleGuard = routeSection("  function canLoadExample()", "  function loadExampleRoute()");
+assert.match(exampleGuard, /Boolean\(model\) && !hasDemoData\(\) && lastComparison === null/);
+assert.match(exampleGuard, /mode === "route" && !playing && !importPending && route\.length === 1 && player === start/);
+const exampleMatch = routeSource.match(/const exampleRoute = Object\.freeze\((\[[^\]]+\])\);/);
+assert.ok(exampleMatch, "example route must be a literal");
+assert.deepEqual(JSON.parse(exampleMatch[1]), recordedRoute);
+assertSequence(exampleSource,
+  "if (!canLoadExample() || exampleRoute[0] !== start",
+  "const action = actionBetween(from, to);",
+  "if (!action || neighbor(from, action) !== to",
+  "for (const next of exampleRoute.slice(1)) moveTo(next);",
+  "if (complete && !trainButton.disabled) trainButton.focus();"
+);
+assert.doesNotMatch(exampleSource, /trainFromRecordedRoute\(|beginTestSelection\(|selectTestStart\(/);
+assert.match(routeSource, /exampleButton\.addEventListener\("click", loadExampleRoute\)/);
+assert.match(routeSource, /exampleButton\.disabled = !canLoadExample\(\)/);
+assert.match(homeSource, /data-route-example[^>]*>Try a nine-move example<\/button>/);
+for (const source of [teachSource, imitateSource]) {
+  assert.match(source, /href="\.\.\/index\.html#route-demo"[^>]*>Try the full learning demo<\/a>/);
+}
+for (const key of journeyKeys) assert.ok(homeSource.includes(">" + key + "<") || teachSource.includes(">" + key + "<") || imitateSource.includes(">" + key + "<"), "missing visible text: " + key);
+assert.match(cssSource, /\.route-example \.btn \{[\s\S]*?min-height: 44px;/);
+assert.match(cssSource, /\.route-feature-guide :focus-visible/);
+
 const importSource = routeSection("async function importDemoData()", "function clearAllDemoData()");
 assertSequence(importSource,
   "if (!Number.isFinite(file.size) || file.size > 128000) {",
@@ -202,7 +243,7 @@ const placeholders = (value) => [...(value.matchAll(/\{([a-zA-Z][\w]*)\}/g))].ma
 for (const localeCode of localeCodes) {
   const locale = JSON.parse(await readFile(new URL(`../assets/locales/${localeCode}.json`, import.meta.url), "utf8"));
   assert.equal(locale.locale, localeCode, `locale identity mismatch: ${localeCode}`);
-  for (const key of translationKeys) {
+  for (const key of [...translationKeys, ...journeyKeys]) {
     assert.equal(typeof locale.messages?.[key], "string", `missing ${localeCode} translation: ${key}`);
     assert.ok(locale.messages[key].trim(), `empty ${localeCode} translation: ${key}`);
     assert.deepEqual(placeholders(locale.messages[key]), placeholders(key), `placeholder mismatch in ${localeCode}: ${key}`);
@@ -212,3 +253,4 @@ console.log(`route demo regressions passed (${translationKeys.length} keys acros
 
 // Modified by: OpenAI-Codex_Board47
 // Modified by: OpenAI-Codex_UXWeb
+// Modified by: OpenAI-Codex_UXJourney03

@@ -1,4 +1,5 @@
 {
+  "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "vi",
   "dir": "ltr",
   "status": "translated",
@@ -1438,6 +1439,17 @@
     "Upgrading from v1.0.0 and asked for the original MSI?": "Đang nâng cấp từ v1.0.0 và được yêu cầu MSI gốc?",
     "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "Nếu Windows Installer yêu cầu khi nâng cấp, hãy dùng MSI gốc từ bản phát hành chính thức v1.0.0.",
     "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "Đừng xóa bộ nhớ đệm Windows Installer. MSI gốc có thể giúp nhưng không đảm bảo nâng cấp thành công.",
-    "Windows learning-file tests and optional AI review are shown with their current limits.": "Các thử nghiệm tệp học trên Windows và đánh giá AI tùy chọn được trình bày cùng giới hạn hiện tại."
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "Các thử nghiệm tệp học trên Windows và đánh giá AI tùy chọn được trình bày cùng giới hạn hiện tại.",
+    "Try a nine-move example": "Thử ví dụ chín bước",
+    "The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.": "Lộ trình là một ví dụ. Việc huấn luyện và so sánh chạy ngay trong trình duyệt. Phát lại sẽ theo các bước đã ghi.",
+    "Try the full learning demo": "Thử toàn bộ bản demo học tập",
+    "What each feature does": "Chức năng của từng tính năng",
+    "Illustration": "Minh họa",
+    "Working prototype": "Nguyên mẫu hoạt động",
+    "Verified in hosted tests": "Đã xác minh trong kiểm thử trên máy chủ",
+    "Not verified on real devices": "Chưa xác minh trên thiết bị thật",
+    "The website previews use simulated actions.": "Bản xem trước của trang web dùng hành động mô phỏng.",
+    "The route board learns from your examples and compares your next move.": "Bảng lộ trình học từ ví dụ của bạn và so sánh bước tiếp theo.",
+    "Real gameplay and physical input devices still need testing.": "Trò chơi thực tế và thiết bị nhập vật lý vẫn cần được kiểm thử."
   }
 }

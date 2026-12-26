@@ -59,7 +59,7 @@ for (const file of appScreens) {
   if (["app-ui/teach.html", "app-ui/imitate.html", "app-ui/ai-assist.html"].includes(file)) {
     assert.match(html, /feature-pages\.js\?v=20261215-qa-1/, `${file} must load the current feature-page behavior.`);
   }
-  assert.match(html, /mobile-nav\.css\?v=ux47-w04/, `${file} must load the current responsive menu layout.`);
+  assert.match(html, /mobile-nav\.css\?v=uxfix04-1/, `${file} must load the current responsive menu layout.`);
   assert.match(html, /class="mobile-nav-toggle"[^>]*data-mobile-nav-toggle[^>]*aria-controls="([^"]+)"[^>]*aria-expanded="false"[^>]*aria-label="Menu"/,
     `${file} must provide an accessible collapsed navigation control.`);
   assertNamedLinks(html, file);
@@ -120,7 +120,7 @@ assert.match(home, /<body\b[^>]*\bdata-locale-flow\b/i, "Homepage locale changes
 assert.match(home, /id="hero-h"\s+data-i18n-key="AI gameplay assistant for gamers"/);
 assert.match(homeInteractions, /shadowplayer:localechange[\s\S]*?updateHeadline|addEventListener\("shadowplayer:localechange", updateHeadline\)/);
 assert.match(homeInteractions, /shadowPlayerI18n\?\.t\(sourceKey\)/);
-assert.match(home, /system\.css\?v=ux47-1/, "The mobile homepage must load the refreshed natural-height rules.");
+assert.match(home, /system\.css\?v=uxfix04-1/, "The mobile homepage must load the refreshed natural-height rules.");
 assert.match(systemCss, /@media\s*\(max-width:\s*639px\)[\s\S]*?height:\s*auto;\s*min-height:\s*0;/,
   "Homepage sections use natural content height on phones.");
 assert.match(system, /requestAnimationFrame\([\s\S]*?\.nav__links a\[href\][\s\S]*?\.focus\(\{\s*preventScroll:\s*true\s*\}\)/);
@@ -160,7 +160,7 @@ for (const catalog of catalogs) {
 }
 assert.equal(catalogs[0].messages["AI gameplay assistant for gamers"], "AI gameplay assistant for gamers");
 assert.notEqual(catalogs.find((catalog) => catalog.locale === "zh-Hant").messages["AI gameplay assistant for gamers"], catalogs[0].messages["AI gameplay assistant for gamers"]);
-assert.equal(sourceKeys.length, 1428, "The locale source dictionary count must match the documented total.");
+assert.equal(sourceKeys.length, 1439, "The locale source dictionary count must match the documented total.");
 for (const catalog of catalogs) {
   for (const key of ["Menu", "Open navigation", "Close navigation"]) {
     assert.ok(catalog.messages[key], `${catalog.locale} is missing ${key}.`);
@@ -226,7 +226,7 @@ for (const file of publicPages) {
   assert.match(html, /<h1\b/i, `${file} must have a page heading.`);
 }
 for (const file of pages.filter((page) => page !== "legal.html")) {
-  assert.match(read(file), new RegExp("i18n-boot\\.js\\?v=" + (["index.html", "guide.html", "usage-guide.html", "installed-files.html"].includes(file) ? "guide47-1" : "ux47-1")), `${file} must load the fresh shared locale flow.`);
+  assert.match(read(file), new RegExp("i18n-boot\\.js\\?v=" + "uxjourney03-1"), `${file} must load the fresh shared locale flow.`);
 }
 
 const mediaChangeHandlers = [];
@@ -360,9 +360,10 @@ assert.ok(i18n.includes('if (!anchor || anchor.hasAttribute("download")) return;
 assert.ok(i18n.includes('if (anchor.hasAttribute("download")) return;'),
   "Bulk locale changes preserve download links.");
 assert.match(i18n, /locale-navigation\.mjs\?v=ux47-1/, "The locale helper uses the current cache revision.");
-assert.match(read("assets/i18n-boot.js"), /i18n\.js\?v=guide47-1/, "The bootstrap loads the current locale module.");
-assert.match(read("assets/legal.js"), /i18n\.js\?v=ux47-1/, "Legal pages use the same locale revision.");
-assert.match(read("legal.html"), /legal\.js\?v=ux47-1/, "Legal pages load the current bootstrap.");
+assert.match(read("assets/i18n-boot.js"), /i18n\.js\?v=uxjourney03-1/, "The bootstrap loads the current locale module.");
+assert.match(read("assets/i18n-boot.js"), /import\("\.\/route-demo\.js\?v=uxjourney03-1"\)/, "The homepage route demo uses the current cache revision.");
+assert.match(read("assets/legal.js"), /i18n\.js\?v=uxjourney03-1/, "Legal pages use the same locale revision.");
+assert.match(read("legal.html"), /legal\.js\?v=uxfix04-1/, "Legal pages load the current bootstrap.");
 for (const page of pages) {
   for (const code of localeCodes) {
     const href = localizedInternalHref(page + "?view=1#section", { base: localeRoot, root: localeRoot, locale: code });
@@ -378,14 +379,14 @@ for (const page of pages) {
 
 // Verify scoped status copy and its locale/cache chain.
 for (const page of ["index.html", "guide.html", "usage-guide.html", "installed-files.html"]) {
-  assert.ok(read(page).includes("i18n-boot.js?v=guide47-1"), page + " loads the current locale bootstrap.");
+  assert.ok(read(page).includes("i18n-boot.js?v=" + "uxjourney03-1"), page + " loads the current locale bootstrap.");
 }
 for (const page of ["guide.html", "installed-files.html"]) {
   const html = read(page);
   assert.ok(html.includes("https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0"), "Official fixed release link.");
   assert.ok(html.includes("ShadowPlayer_1.0.0_x64_en-US.msi"), "Original MSI is identified.");
 }
-assert.match(read("assets/i18n.js"), /\.json\?v=guide47-1/, "Locale files use the current revision.");
+assert.match(read("assets/i18n.js"), /\.json\?v=uxjourney03-1/, "Locale files use the current revision.");
 for (const catalog of catalogs) {
   for (const key of [
     "Snapshot v1.0.1 is an unsigned Windows x64 test build for preparing and reopening synthetic learning files. It is not a complete game-playing application.",
@@ -405,3 +406,22 @@ assert.match(mobileNavCss, /\.feature-app-menu \.nav-ai-optional\s*\{\s*grid-col
 // Modified by: OpenAI-Codex_Optional47
 // Modified by: OpenAI-Codex_UXFix02
 // Modified by: OpenAI-Codex_UXReady02
+
+const evidenceGuide = read("guide.html");
+const evidenceSection = evidenceGuide.match(/<section\b[^>]*id="feature-evidence"[^>]*>[\s\S]*?<\/section>/)?.[0];
+assert.ok(evidenceSection, "Feature evidence has a stable anchor.");
+assert.ok(evidenceGuide.includes('href="#feature-evidence"'), "The status section links to feature evidence.");
+for (const label of ["What each feature does", "Illustration", "Working prototype", "Verified in hosted tests", "Not verified on real devices"]) {
+  assert.ok(evidenceSection.includes(label), "Feature evidence includes " + label);
+}
+assert.ok(evidenceSection.includes("The cited GitHub Actions run 50966585734 at commit 4033c715 covers saving and reopening a synthetic learning file, plus EXE/MSI install, upgrade, removal, and first-screen checks."), "Hosted evidence retains its exact scope.");
+assert.ok(evidenceSection.includes("Real gameplay and physical input devices still need testing."), "Real-device limits remain explicit.");
+// Modified by: OpenAI-Codex_UXJourney03
+
+for (const file of ["guide.html", "usage-guide.html", "architecture.html", "api-docs.html", "installed-files.html", "legal.html"]) {
+  assert.match(read(file), /site\.css\?v=uxfix04-1/, file + " loads the current documentation styles.");
+}
+for (const file of [...appScreens, "installed-files.html"]) {
+  assert.match(read(file), /mobile-nav\.css\?v=uxfix04-1/, file + " loads the current responsive navigation styles.");
+}
+// OpenAI-Codex_Website03Cache

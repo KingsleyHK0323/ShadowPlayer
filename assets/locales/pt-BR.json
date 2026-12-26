@@ -1,4 +1,5 @@
 {
+  "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "pt-BR",
   "dir": "ltr",
   "status": "translated",
@@ -1436,7 +1437,18 @@
     "Upgrading from v1.0.0 and asked for the original MSI?": "Está atualizando da v1.0.0 e foi solicitado o MSI original?",
     "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "Se o Windows Installer solicitar durante a atualização, use o MSI original da versão oficial v1.0.0.",
     "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "Não exclua o cache do Windows Installer. O MSI original pode ajudar, mas não garante o sucesso da atualização.",
-    "Windows learning-file tests and optional AI review are shown with their current limits.": "Os testes de arquivos de aprendizado no Windows e a revisão opcional por IA aparecem com seus limites atuais."
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "Os testes de arquivos de aprendizado no Windows e a revisão opcional por IA aparecem com seus limites atuais.",
+    "Try a nine-move example": "Experimentar um exemplo de nove movimentos",
+    "The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.": "A rota é um exemplo. O treinamento e as comparações ocorrem aqui no navegador. A reprodução segue os movimentos registrados.",
+    "Try the full learning demo": "Experimentar a demonstração completa de aprendizado",
+    "What each feature does": "O que cada recurso faz",
+    "Illustration": "Ilustração",
+    "Working prototype": "Protótipo funcional",
+    "Verified in hosted tests": "Verificado em testes hospedados",
+    "Not verified on real devices": "Não verificado em dispositivos reais",
+    "The website previews use simulated actions.": "As prévias do site usam ações simuladas.",
+    "The route board learns from your examples and compares your next move.": "O tabuleiro aprende com seus exemplos e compara seu próximo movimento.",
+    "Real gameplay and physical input devices still need testing.": "A jogabilidade real e os dispositivos físicos de entrada ainda precisam de testes."
   },
   "modifiedBy": "OpenAI-Codex",
   "ux47By": "OpenAI-Codex_EuropeTerms"

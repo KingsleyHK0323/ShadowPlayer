@@ -55,8 +55,33 @@ function appUrl(page, language = "en") {
   return url.href;
 }
 
+async function waitForBoot(page) {
+  // HTML language can already match before the bootstrap installs navigation.
+  await page.evaluate(async (timeout) => {
+    const scripts = [...document.querySelectorAll('script[type="module"][src]')]
+      .filter((script) => new URL(script.src).pathname.endsWith("/assets/i18n-boot.js"));
+    if (scripts.length !== 1) throw new Error("Expected one locale bootstrap module.");
+    const src = new URL(scripts[0].src);
+    if (src.origin !== location.origin) throw new Error("Locale bootstrap is not same-origin.");
+    let timer;
+    try {
+      await Promise.race([
+        import(src.href),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Locale bootstrap did not complete.")), timeout); })
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }, DEFAULT_TIMEOUT_MS);
+}
+
+async function gotoReady(page, url, options) {
+  const response = await page.goto(url, options);
+  await waitForBoot(page);
+  return response;
+}
 async function waitForLocale(page, language) {
-  await page.waitForFunction((expected) => document.documentElement.lang === expected, language, { timeout: DEFAULT_TIMEOUT_MS });
+  await page.waitForFunction((expected) => document.documentElement.lang === expected && window.shadowPlayerI18n?.locale === expected, language, { timeout: DEFAULT_TIMEOUT_MS });
 }
 
 async function checkNoHorizontalOverflow(page, label) {
@@ -102,7 +127,7 @@ async function checkLocaleNarrow(page) {
   await page.setViewportSize({ width: 320, height: 760 });
   for (const locale of locales) {
     for (const target of ["home", "teach", "imitate"]) {
-      await page.goto(target === "home" ? homeUrl(locale) : appUrl(target, locale), { waitUntil: "domcontentloaded" });
+      await gotoReady(page, target === "home" ? homeUrl(locale) : appUrl(target, locale), { waitUntil: "domcontentloaded" });
       await waitForLocale(page, locale);
       ensure(await page.locator("html").getAttribute("dir") === (locale === "ar" ? "rtl" : "ltr"), "Unexpected locale direction.");
       const toggle = page.locator(target === "home" ? ".nav__toggle" : "[data-mobile-nav-toggle]");
@@ -124,7 +149,7 @@ async function checkOptionalPreviewNavigation(page) {
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 844 });
     for (const screen of ["index", "monitor", "teach", "imitate", "ai-assist", "learning-data"]) {
-      await page.goto(appUrl(screen), { waitUntil: "domcontentloaded" });
+      await gotoReady(page, appUrl(screen), { waitUntil: "domcontentloaded" });
       const toggle = page.locator("[data-mobile-nav-toggle]");
       const menu = page.locator(screen === "index" ? "#home-menu" : screen === "monitor" ? "#monitor-menu" : "#feature-app-menu");
       for (const locale of locales) {
@@ -176,6 +201,7 @@ async function checkOptionalPreviewNavigation(page) {
       ]);
       ensure(response && response.ok(), "Optional AI navigation did not load a successful document.");
       await page.waitForURL(url => url.pathname.endsWith("/app-ui/ai-assist.html") && url.searchParams.get("lang") === "vi");
+      await waitForBoot(page);
       await waitForLocale(page, "vi");
     }
   }
@@ -185,7 +211,7 @@ async function checkPreviewHomeDisclosure(page, locales) {
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 844 });
     for (const locale of locales) {
-      await page.goto(appUrl("index", "en"), { waitUntil: "domcontentloaded" });
+      await gotoReady(page, appUrl("index", "en"), { waitUntil: "domcontentloaded" });
       await page.locator("#locale-select").selectOption(locale);
       await waitForLocale(page, locale);
       const toggle = page.locator("[data-mobile-nav-toggle]");
@@ -217,7 +243,7 @@ async function checkPreviewHomeDisclosure(page, locales) {
     }
   }
   await page.setViewportSize({ width: 1180, height: 844 });
-  await page.goto(appUrl("index", "en"), { waitUntil: "domcontentloaded" });
+  await gotoReady(page, appUrl("index", "en"), { waitUntil: "domcontentloaded" });
   const profile = page.locator(".home-brand-block > .home-profile-link");
   const toggle = page.locator("[data-mobile-nav-toggle]");
   ensure(await profile.isVisible(), "Desktop profile is unavailable.");
@@ -253,7 +279,7 @@ async function checkPreviewNoScript(browser) {
 async function checkFilmChapterReadability(page) {
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 844 });
-    await page.goto(homeUrl(width === 320 ? "de" : "ar", "films"), { waitUntil: "domcontentloaded" });
+    await gotoReady(page, homeUrl(width === 320 ? "de" : "ar", "films"), { waitUntil: "domcontentloaded" });
     await page.locator('[data-film-select="01-tour"]').click();
     const chapters = page.locator("[data-film-chapters] [data-film-chapter]");
     await chapters.first().waitFor({ state: "visible" });
@@ -347,7 +373,7 @@ async function brokenWords(page, selector) {
           range.setEnd(node, match.index + match[0].length);
           const rects = [...range.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0);
           const lineTops = [...new Set(rects.map((rect) => Math.round(rect.top)))];
-          if (lineTops.length > 1) broken.push({ selector: root.className || root.tagName, length: match[0].length, lines: lineTops.length });
+          if (lineTops.length > 1) broken.push({ selector: root.className || root.tagName, word: match[0].slice(0, 60), length: match[0].length, lines: lineTops.length });
         }
       }
     }
@@ -357,12 +383,12 @@ async function brokenWords(page, selector) {
 
 async function checkNoBrokenWords(page, selector, label) {
   const broken = await brokenWords(page, selector);
-  ensure(broken.length === 0, `${label}: ${broken.length} word fragment(s) span multiple lines.`);
+  ensure(broken.length === 0, `${label}: word fragments span multiple lines: ${JSON.stringify(broken)}`);
 }
 
 async function checkMobileLocaleLayout(page, language, expectRtl, selector, expectedVisibleText, label) {
   await page.setViewportSize({ width: 320, height: 760 });
-  await page.goto(language.startsWith("app:") ? appUrl(language.slice(4), expectRtl ? "ar" : "de") : homeUrl(expectRtl ? "ar" : "de"), { waitUntil: "domcontentloaded" });
+  await gotoReady(page, language.startsWith("app:") ? appUrl(language.slice(4), expectRtl ? "ar" : "de") : homeUrl(expectRtl ? "ar" : "de"), { waitUntil: "domcontentloaded" });
   const requested = expectRtl ? "ar" : "de";
   await waitForLocale(page, requested);
   const direction = await page.locator("html").getAttribute("dir");
@@ -392,7 +418,7 @@ async function checkMobileLocaleLayout(page, language, expectRtl, selector, expe
 
 async function checkFeatureInteractions(page) {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(appUrl("teach", "en"), { waitUntil: "domcontentloaded" });
+  await gotoReady(page, appUrl("teach", "en"), { waitUntil: "domcontentloaded" });
   const start = page.locator("[data-teach-start]");
   await start.waitFor({ state: "visible" });
   await start.click();
@@ -401,7 +427,7 @@ async function checkFeatureInteractions(page) {
   const actions = await page.locator("[data-teach-list] > li:not(.teach-empty)").allTextContents();
   ensure(actions.length === 2 && actions[0].includes("Move right") && actions[1].includes("Jump"), "Teach preview did not retain the two selected sample actions.");
 
-  await page.goto(appUrl("imitate", "en"), { waitUntil: "domcontentloaded" });
+  await gotoReady(page, appUrl("imitate", "en"), { waitUntil: "domcontentloaded" });
   const stage = page.locator("[data-imitate-stage]");
   await stage.waitFor({ state: "visible" });
   const before = await stage.getAttribute("data-step");
@@ -421,7 +447,7 @@ async function completeRecordedRoute(page, interaction) {
     else await locator.click();
   };
   await page.setViewportSize(interaction === "touch" ? { width: 390, height: 844 } : { width: 1180, height: 900 });
-  await page.goto(homeUrl("en", "route-demo"), { waitUntil: "domcontentloaded" });
+  await gotoReady(page, homeUrl("en", "route-demo"), { waitUntil: "domcontentloaded" });
   const grid = page.locator("[data-route-grid]");
   await grid.waitFor({ state: "visible" });
   if (interaction === "keyboard") {
@@ -540,14 +566,16 @@ async function checkExportReloadImportAndClear(page) {
   ensure(exported.examples.some((example) => example.kind === "correction") && exported.matches === 1, "The downloaded file did not retain correction and match results.");
 
   await page.reload({ waitUntil: "domcontentloaded" });
+  await waitForBoot(page);
   await page.locator("[data-route-grid]").waitFor({ state: "visible" });
   const blank = await boardState(page);
   ensure(blank.position === "12" && blank.routeTiles === 1 && blank.demos === "0" && blank.corrections === "0" && blank.matches === "0", "Reload did not reopen the route demo in a blank in-memory state.");
   const memoryNote = await page.locator(".route-learning-note").innerText();
   ensure(/page memory/i.test(memoryNote) && /reload|leaving/i.test(memoryNote) && /discard/i.test(memoryNote), "The route demo did not explain that in-memory data may be discarded.");
 
-  await page.goto(appUrl("teach", "en"), { waitUntil: "domcontentloaded" });
+  await gotoReady(page, appUrl("teach", "en"), { waitUntil: "domcontentloaded" });
   await page.goBack({ waitUntil: "domcontentloaded" });
+  await waitForBoot(page);
   await page.locator("[data-route-grid]").waitFor({ state: "visible" });
   const returned = await boardState(page);
   ensure(returned.position === "12" && returned.routeTiles === 1 && returned.demos === "0", "Returning to the reloaded page did not show its blank demo state.");
@@ -585,6 +613,234 @@ async function checkExportReloadImportAndClear(page) {
   ensure(cleared.position === "12" && cleared.routeTiles === 1 && cleared.demos === "0" && cleared.corrections === "0" && cleared.matches === "0", "Accepting Clear all did not clear the route and learning data.");
 }
 
+async function boardStorageSnapshot(page) {
+  return page.evaluate(async () => {
+    const entries = (storage) => Array.from({ length: storage.length }, (_, i) => storage.key(i))
+      .filter((key) => key !== null).sort().map((key) => [key, storage.getItem(key)]);
+    const databases = typeof window.indexedDB?.databases === "function"
+      ? (await window.indexedDB.databases()).map(({ name, version }) => [name, version]).sort() : null;
+    const cacheNames = window.caches ? (await window.caches.keys()).sort() : null;
+    return JSON.stringify({ local: entries(localStorage), session: entries(sessionStorage),
+      databases, cacheNames, cookies: document.cookie });
+  });
+}
+
+async function checkBoardCloseReopen(context, pageErrors) {
+  const url = homeUrl("en", "route-demo");
+  let recording;
+  let reopened;
+  const watchErrors = (page) => {
+    page.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
+    page.on("pageerror", (error) => pageErrors.push(safeDetail(error)));
+  };
+  const checkMemoryNotice = async (page) => {
+    const note = await page.locator(".route-learning-note").innerText();
+    ensure(/page memory only/i.test(note) && /not saved to device storage/i.test(note)
+      && /leaving|reloading/i.test(note), "The board did not explain its page-only memory.");
+  };
+  const checkEmpty = async (page) => {
+    const state = await boardState(page);
+    ensure(state.position === "12" && state.routeTiles === 1 && state.demos === "0"
+      && state.corrections === "0" && state.matches === "0", "A newly opened board retained previous demo data.");
+    await checkMemoryNotice(page);
+  };
+  try {
+    recording = await context.newPage();
+    watchErrors(recording);
+    await recording.goto(url, { waitUntil: "domcontentloaded" });
+    await waitForBoot(recording);
+    await waitForLocale(recording, "en");
+    await recording.locator("[data-route-grid]").waitFor({ state: "visible" });
+    await checkEmpty(recording);
+    const before = await boardStorageSnapshot(recording);
+
+    await recording.locator('[data-route-grid] [data-cell="12"]').focus();
+    for (const key of ROUTE_KEYS) await recording.keyboard.press(key);
+    await recording.waitForFunction(() => /Route complete in 9 moves/i.test(document.querySelector("[data-route-status]")?.textContent || ""));
+    ensure(await recording.locator('[data-route-grid] [data-cell="17"]').evaluate((cell) => cell.classList.contains("is-player")),
+      "The recorded route did not reach the target.");
+    await recording.locator("[data-learning-train]").click();
+    await recording.waitForFunction(() => document.querySelector("[data-learning-demo-count]")?.textContent === "9");
+    const learned = await boardState(recording);
+    ensure(learned.position === "17" && learned.routeTiles === 10 && learned.demos === "9",
+      "The closing-tab fixture did not contain a recorded and learned route.");
+    await checkMemoryNotice(recording);
+    ensure(await boardStorageSnapshot(recording) === before, "Recording or learning changed browser storage.");
+
+    await recording.close();
+    recording = undefined;
+    reopened = await context.newPage();
+    watchErrors(reopened);
+    await reopened.goto(url, { waitUntil: "domcontentloaded" });
+    await waitForBoot(reopened);
+    await waitForLocale(reopened, "en");
+    await reopened.locator("[data-route-grid]").waitFor({ state: "visible" });
+    await checkEmpty(reopened);
+    ensure(await boardStorageSnapshot(reopened) === before, "Closing and reopening the board changed browser storage.");
+  } finally {
+    if (recording && !recording.isClosed()) await recording.close();
+    if (reopened && !reopened.isClosed()) await reopened.close();
+  }
+}
+const JOURNEY_KEYS = [
+  "Try a nine-move example",
+  "The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.",
+  "Try the full learning demo",
+  "What each feature does",
+  "Illustration",
+  "Working prototype",
+  "Verified in hosted tests",
+  "Not verified on real devices",
+  "The website previews use simulated actions.",
+  "The route board learns from your examples and compares your next move.",
+  "Real gameplay and physical input devices still need testing."
+];
+const JOURNEY_LOCALES = ["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"];
+
+async function journeyText(page, keys) {
+  await page.waitForFunction(() => typeof window.shadowPlayerI18n?.t === "function");
+  const values = await page.evaluate((items) => items.map((key) => window.shadowPlayerI18n.t(key)), keys);
+  ensure(values.every((value) => typeof value === "string" && value.trim()), "Journey copy is missing.");
+  return values;
+}
+
+async function checkJourneyCopy(page, scope, keys) {
+  for (const value of await journeyText(page, keys)) {
+    ensure(await scope.getByText(value, { exact: true }).first().isVisible(), "A visible journey explanation is missing.");
+  }
+}
+
+async function openJourneyLink(page) {
+  const [label] = await journeyText(page, [JOURNEY_KEYS[2]]);
+  const link = page.getByRole("link", { name: label, exact: true }).first();
+  await link.waitFor({ state: "visible" });
+  const target = new URL(await link.evaluate((el) => el.href));
+  ensure(target.origin === FIXED_ORIGIN && target.pathname === new URL("index.html", FIXED_BASE).pathname
+    && target.hash === "#route-demo", "The learning demo link points to the wrong page.");
+  await link.click();
+  await page.waitForURL((url) => url.origin === FIXED_ORIGIN && url.pathname === target.pathname && url.hash === "#route-demo");
+  await waitForBoot(page);
+  await page.locator("[data-route-grid]").waitFor({ state: "visible" });
+}
+
+async function checkJourneyLinks(page) {
+  await page.setViewportSize({ width: 1180, height: 900 });
+  const guide = new URL("guide.html", FIXED_BASE);
+  guide.searchParams.set("lang", "en");
+  guide.hash = "feature-evidence";
+  await gotoReady(page, guide.href, { waitUntil: "domcontentloaded" });
+  await waitForLocale(page, "en");
+  const evidence = page.locator("#feature-evidence");
+  await evidence.waitFor({ state: "visible" });
+  await checkJourneyCopy(page, evidence, JOURNEY_KEYS.slice(3));
+  await openJourneyLink(page);
+  for (const screen of ["teach", "imitate"]) {
+    await gotoReady(page, appUrl(screen, "en"), { waitUntil: "domcontentloaded" });
+    await waitForLocale(page, "en");
+    const note = page.locator(".visit-preview-note");
+    await note.waitFor({ state: "visible" });
+    const explanation = await note.innerText();
+    ensure(/Teach/i.test(explanation) && /separate|cannot|does not|doesn't/i.test(explanation),
+      "The preview did not explain that its sample is separate from Teach.");
+    await openJourneyLink(page);
+  }
+}
+
+async function checkJourneyLocales(page) {
+  const errors = await page.evaluate(async ({ locales, keys, base }) => {
+    const checks = await Promise.all(locales.map(async (locale) => {
+      const url = new URL("assets/locales/" + locale + ".json", base).href;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 9000);
+      try {
+        const response = await fetch(url, { redirect: "error", cache: "no-store", signal: controller.signal });
+        if (!response.ok || response.url !== url) return locale;
+        const doc = await response.json();
+        if (doc.locale !== locale || !doc.messages || keys.some((key) =>
+          typeof doc.messages[key] !== "string" || !doc.messages[key].trim() || (locale === "en" && doc.messages[key] !== key))) return locale;
+        return null;
+      } catch { return locale; }
+      finally { clearTimeout(timer); }
+    }));
+    return checks.filter(Boolean);
+  }, { locales: JOURNEY_LOCALES, keys: JOURNEY_KEYS, base: FIXED_BASE });
+  ensure(errors.length === 0, "Journey translations are incomplete: " + errors.join(", "));
+}
+
+async function checkJourneyExample(page) {
+  await page.setViewportSize({ width: 1180, height: 900 });
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await gotoReady(page, homeUrl("en", "route-demo"), { waitUntil: "domcontentloaded" });
+  await waitForLocale(page, "en");
+  const grid = page.locator("[data-route-grid]");
+  const example = page.locator("[data-route-example]");
+  await grid.waitFor({ state: "visible" });
+  await example.waitFor({ state: "visible" });
+  await checkJourneyCopy(page, page.locator("#route-demo"), JOURNEY_KEYS.slice(0, 2));
+  const empty = await boardState(page);
+  ensure(empty.position === "12" && empty.routeTiles === 1 && empty.demos === "0"
+    && empty.corrections === "0" && empty.matches === "0" && await example.isEnabled(),
+    "The example was activated before an explicit choice.");
+
+  await grid.locator('[data-cell="13"]').click();
+  const partial = await boardState(page);
+  ensure(partial.position === "13" && partial.routeTiles === 2 && await example.isDisabled(),
+    "The example could replace an existing route.");
+  await page.locator("[data-route-reset]").click();
+  ensure(await example.isEnabled(), "The example did not become available after resetting the route.");
+  await example.click();
+  const loaded = await boardState(page);
+  ensure(loaded.position === "17" && loaded.routeTiles === 10 && loaded.demos === "0"
+    && loaded.corrections === "0" && loaded.matches === "0" && await example.isDisabled(),
+    "The example did not load exactly one untrained nine-move route.");
+
+  await page.locator("[data-learning-train]").click();
+  await page.waitForFunction(() => document.querySelector("[data-learning-demo-count]")?.textContent === "9");
+  const progress = page.locator("[data-route-progress]");
+  ensure(await progress.getAttribute("max") === "9", "The example has the wrong replay length.");
+  await progress.focus();
+  await page.keyboard.press("Home");
+  const path = [];
+  for (let step = 0; step <= ROUTE_CELLS.length; step++) {
+    if (step) await page.keyboard.press("ArrowRight");
+    path.push(await grid.locator(".is-shadow-position").getAttribute("data-cell"));
+  }
+  ensure(path.join(",") === [12, ...ROUTE_CELLS].join(","), "The example replay differs from the nine-move route.");
+  await page.locator("[data-route-play]").click();
+  await page.waitForFunction(() => /Recorded route replay complete/i.test(document.querySelector("[data-route-status]")?.textContent || ""));
+  const replayed = await boardState(page);
+  ensure(replayed.position === "17" && replayed.routeTiles === 10 && replayed.demos === "9",
+    "Replay changed the recorded route or its training.");
+
+  await page.locator("[data-learning-select]").click();
+  await grid.locator('[data-cell="12"]').click();
+  await page.waitForFunction(() => document.querySelector("[data-route-grid]")?.dataset.mode === "testing");
+  ensure(await grid.locator(".is-predicted").getAttribute("data-cell") === "13", "The trained example did not suggest its first move.");
+  await grid.locator('[data-cell="18"]').click();
+  await page.waitForFunction(() => document.querySelector("[data-learning-correction-count]")?.textContent === "1");
+  ensure(await page.locator("[data-route-comparison]").getAttribute("data-result") === "different",
+    "The different move was not shown as a correction.");
+  await page.locator("[data-learning-retry]").click();
+  await page.waitForFunction(() => document.querySelector("[data-route-grid] .is-predicted")?.getAttribute("data-cell") === "18");
+  await page.locator("[data-learning-follow]").click();
+  await page.waitForFunction(() => document.querySelector("[data-learning-match-count]")?.textContent === "1");
+  ensure(await page.locator("[data-route-comparison]").getAttribute("data-result") === "matched",
+    "Following the correction did not produce a match.");
+  await page.locator("[data-learning-return]").click();
+  const returned = await boardState(page);
+  ensure(returned.position === "17" && returned.routeTiles === 10 && returned.demos === "9"
+    && returned.corrections === "1" && returned.matches === "1", "Testing changed the original recorded route.");
+  const cleared = await expectDialog(page, () => page.locator("[data-route-clear-all]").click(), CONFIRM_CLEAR, true);
+  ensure(cleared?.matched, "Clearing the example did not request confirmation.");
+  await page.waitForFunction(() => document.querySelector("[data-learning-status]")?.textContent === "All demo data cleared from this page.");
+  const blank = await boardState(page);
+  ensure(blank.position === "12" && blank.routeTiles === 1 && blank.demos === "0" && blank.corrections === "0"
+    && blank.matches === "0" && await example.isEnabled(), "Clearing did not restore the empty example state.");
+  await example.click();
+  const restarted = await boardState(page);
+  ensure(restarted.position === "17" && restarted.routeTiles === 10 && restarted.demos === "0",
+    "The example could not be restarted after clearing.");
+}
 async function runEngine(name, browserType, launchOptions) {
   let browser;
   try {
@@ -613,7 +869,7 @@ async function runEngine(name, browserType, launchOptions) {
       return;
     }
     if (url.origin !== FIXED_ORIGIN || !["http:", "https:"].includes(url.protocol)) {
-      crossOriginRequests.push("cross-origin request blocked");
+      crossOriginRequests.push((url.protocol === "http:" || url.protocol === "https:") ? url.origin + url.pathname.slice(0, 120) : url.protocol + " (" + route.request().resourceType() + ")");
       await route.abort("blockedbyclient");
       return;
     }
@@ -638,12 +894,12 @@ async function runEngine(name, browserType, launchOptions) {
   try {
     await stage(name, "header-layout-1180", async () => {
       await page.setViewportSize({ width: 1180, height: 900 });
-      await page.goto(homeUrl("en"), { waitUntil: "domcontentloaded" });
+      await gotoReady(page, homeUrl("en"), { waitUntil: "domcontentloaded" });
       await page.locator(".nav__bar").waitFor({ state: "visible" });
       for (const width of [1180, 1279, 1280, 1366]) {
         for (const locale of ["en", "de", "ar"]) {
           await page.setViewportSize({ width, height: 900 });
-          await page.goto(homeUrl(locale), { waitUntil: "domcontentloaded" });
+          await gotoReady(page, homeUrl(locale), { waitUntil: "domcontentloaded" });
           await waitForLocale(page, locale);
           await checkNavigationLayout(page);
         }
@@ -652,13 +908,13 @@ async function runEngine(name, browserType, launchOptions) {
 
     await stage(name, "keyboard-focus", async () => {
       await page.setViewportSize({ width: 390, height: 844 });
-      await page.goto(homeUrl("en"), { waitUntil: "domcontentloaded" });
+      await gotoReady(page, homeUrl("en"), { waitUntil: "domcontentloaded" });
       await keyboardNavigateHome(page);
     });
 
     await stage(name, "mobile-touch-navigation", async () => {
       await page.setViewportSize({ width: 390, height: 844 });
-      await page.goto(homeUrl("en"), { waitUntil: "domcontentloaded" });
+      await gotoReady(page, homeUrl("en"), { waitUntil: "domcontentloaded" });
       await touchHomeMenu(page);
       await checkNoHorizontalOverflow(page, "mobile homepage");
     });
@@ -699,7 +955,7 @@ async function runEngine(name, browserType, launchOptions) {
 
     await stage(name, "board-touch-smoke", async () => {
       await page.setViewportSize({ width: 390, height: 844 });
-      await page.goto(homeUrl("en", "route-demo"), { waitUntil: "domcontentloaded" });
+      await gotoReady(page, homeUrl("en", "route-demo"), { waitUntil: "domcontentloaded" });
       await page.locator("[data-route-grid]").waitFor({ state: "visible" });
       await activateTouch(page, page.locator('[data-route-grid] [data-cell="13"]'));
       await page.waitForFunction(() => document.querySelector('[data-route-grid] [data-cell="13"]')?.classList.contains("is-player"));
@@ -720,8 +976,22 @@ async function runEngine(name, browserType, launchOptions) {
         await completeRecordedRoute(page, "touch");
       });
     }
+    await stage(name, "journey-evidence-links", async () => {
+      await checkJourneyLinks(page);
+    });
+    if (name === "chromium") {
+      await stage(name, "journey-locales", async () => {
+        await checkJourneyLocales(page);
+      });
+    }
+    await stage(name, "journey-example", async () => {
+      await checkJourneyExample(page);
+    });
+    await stage(name, "board-close-reopen-memory", async () => {
+      await checkBoardCloseReopen(context, pageErrors);
+    });
   } finally {
-    record(name, "same-origin-only", crossOriginRequests.length === 0, crossOriginRequests.length ? `${crossOriginRequests.length} non-same-origin request(s) were blocked.` : "");
+    record(name, "same-origin-only", crossOriginRequests.length === 0, crossOriginRequests.length ? `${crossOriginRequests.length} non-same-origin request(s) were blocked: ${crossOriginRequests.slice(0, 3).join("; ")}` : "");
     record(name, "read-only-requests", outboundRequests.length === 0, outboundRequests.length ? `${outboundRequests.length} non-read-only request(s) were blocked.` : "");
     record(name, "http-status", badStatuses.length === 0, badStatuses.length ? `${badStatuses.length} same-origin HTTP error(s): ${badStatuses.slice(0, 3).map((item) => `${item.status} ${item.path}`).join(", ")}.` : "");
     record(name, "page-errors", pageErrors.length === 0, pageErrors.length ? `${pageErrors.length} uncaught page error(s): ${pageErrors.slice(0, 2).join("; ")}` : "");
@@ -753,8 +1023,12 @@ async function main() {
 await main();
 
 // OpenAI-Codex_Website03UXQA
+// Modified by: OpenAI-Codex_UXVerify03_W03
+// Modified by: OpenAI-Codex_UXJourney03_W03
 // Modified by: OpenAI-Codex_W03
 
 // Modified by: OpenAI-Codex_Optional47
 
 // Modified by: OpenAI-Codex_UXReady02_W03
+
+// Modified by: OpenAI-Codex_UXFix04

@@ -1,4 +1,5 @@
 {
+  "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "ru",
   "dir": "ltr",
   "status": "translated",
@@ -1436,7 +1437,18 @@
     "Upgrading from v1.0.0 and asked for the original MSI?": "Обновляетесь с v1.0.0 и запрошен исходный MSI?",
     "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "Если Windows Installer запросит MSI при обновлении, используйте исходный MSI из официального выпуска v1.0.0.",
     "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "Не удаляйте кэш Windows Installer. Исходный MSI может помочь, но не гарантирует успешного обновления.",
-    "Windows learning-file tests and optional AI review are shown with their current limits.": "Показаны тесты файлов обучения Windows и необязательная проверка ИИ с текущими ограничениями."
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "Показаны тесты файлов обучения Windows и необязательная проверка ИИ с текущими ограничениями.",
+    "Try a nine-move example": "Попробовать пример из девяти ходов",
+    "The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.": "Маршрут приведён как пример. Обучение и сравнение выполняются в вашем браузере. При воспроизведении используются записанные ходы.",
+    "Try the full learning demo": "Попробовать полную учебную демонстрацию",
+    "What each feature does": "Что делает каждая функция",
+    "Illustration": "Иллюстрация",
+    "Working prototype": "Рабочий прототип",
+    "Verified in hosted tests": "Проверено в размещённых тестах",
+    "Not verified on real devices": "Не проверено на реальных устройствах",
+    "The website previews use simulated actions.": "В превью сайта используются смоделированные действия.",
+    "The route board learns from your examples and compares your next move.": "Доска маршрута учится на ваших примерах и сравнивает ваш следующий ход.",
+    "Real gameplay and physical input devices still need testing.": "Реальный игровой процесс и физические устройства ввода ещё требуют проверки."
   },
   "guideSync47By": "OpenAI-Codex_GuideSync47",
   "signature": "OpenAI-Codex"

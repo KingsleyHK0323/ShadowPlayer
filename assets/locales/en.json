@@ -1,4 +1,5 @@
 {
+  "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "en",
   "dir": "ltr",
   "status": "source-complete",
@@ -1436,7 +1437,18 @@
     "Upgrading from v1.0.0 and asked for the original MSI?": "Upgrading from v1.0.0 and asked for the original MSI?",
     "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.",
     "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.",
-    "Windows learning-file tests and optional AI review are shown with their current limits.": "Windows learning-file tests and optional AI review are shown with their current limits."
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "Windows learning-file tests and optional AI review are shown with their current limits.",
+    "Try a nine-move example": "Try a nine-move example",
+    "The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.": "The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.",
+    "Try the full learning demo": "Try the full learning demo",
+    "What each feature does": "What each feature does",
+    "Illustration": "Illustration",
+    "Working prototype": "Working prototype",
+    "Verified in hosted tests": "Verified in hosted tests",
+    "Not verified on real devices": "Not verified on real devices",
+    "The website previews use simulated actions.": "The website previews use simulated actions.",
+    "The route board learns from your examples and compares your next move.": "The route board learns from your examples and compares your next move.",
+    "Real gameplay and physical input devices still need testing.": "Real gameplay and physical input devices still need testing."
   },
   "modifiedBy": "OpenAI-Codex"
 }

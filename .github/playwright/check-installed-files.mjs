@@ -9,6 +9,41 @@ const PAGE_SIZE = 50;
 const DATA_LIMIT = 8 * 1024 * 1024;
 const ACTION_TIMEOUT_MS = 3_000;
 
+export async function openLocalePicker(page) {
+  const picker = page.locator("#locale-select");
+  await picker.waitFor({ state: "attached", timeout: 8000 });
+  if (await picker.count() !== 1) throw new Error("Expected exactly one language selector.");
+  if (await picker.isVisible()) return async () => {};
+
+  const toggle = page.locator("[data-mobile-nav-toggle]");
+  await toggle.waitFor({ state: "visible", timeout: 6000 });
+  if (await toggle.count() !== 1) throw new Error("Expected one mobile navigation toggle.");
+  const id = await toggle.getAttribute("aria-controls");
+  if (!id || !/^[A-Za-z][A-Za-z0-9_-]*$/.test(id)) throw new Error("Invalid mobile navigation target.");
+  const panel = page.locator('[id="' + id + '"]');
+  if (await panel.count() !== 1) throw new Error("Mobile navigation target is missing.");
+  const opened = await toggle.getAttribute("aria-expanded") !== "true";
+  if (opened) await toggle.click({ timeout: 4000 });
+  await page.waitForFunction((target) => {
+    const button = document.querySelector("[data-mobile-nav-toggle]");
+    const menu = document.getElementById(target);
+    return button?.getAttribute("aria-expanded") === "true" && menu?.hidden === false;
+  }, id, { timeout: 3000 });
+  await panel.waitFor({ state: "visible", timeout: 3000 });
+  await picker.waitFor({ state: "visible", timeout: 8000 });
+
+  return async () => {
+    if (!opened) return;
+    await page.keyboard.press("Escape");
+    await page.waitForFunction((target) => {
+      const button = document.querySelector("[data-mobile-nav-toggle]");
+      const menu = document.getElementById(target);
+      return button?.getAttribute("aria-expanded") === "false" && menu?.hidden === true
+        && document.activeElement === button;
+    }, id, { timeout: 3000 });
+    await panel.waitFor({ state: "hidden", timeout: 3000 });
+  };
+}
 export async function checkInstalledFiles(page, { engine, viewport } = {}) {
   const runLabel = `${String(engine || "unknown")}/${String(viewport?.name || "unknown")}`;
   const fail = (code) => { throw new Error(`installed-files ${runLabel}: ${code}`); };
@@ -273,26 +308,31 @@ export async function checkInstalledFiles(page, { engine, viewport } = {}) {
 
   if (engine === "Chromium" && viewport?.name === "mobile") {
     await choose("v1.0.0", "setup");
-    const picker = page.locator("#locale-select");
-    await picker.waitFor({ state: "visible", timeout: 8_000 }).catch(() => fail("language-picker-unavailable"));
-    if (await picker.locator('option[value="ar"]').count() !== 1) fail("arabic-option-unavailable");
-    await picker.selectOption("ar", { timeout: ACTION_TIMEOUT_MS });
-    const arabicReady = await page.waitForFunction(() => document.documentElement.lang === "ar" &&
-      document.documentElement.dir === "rtl" && new URL(location.href).searchParams.get("lang") === "ar", null,
-    { timeout: 10_000 }).then(() => true).catch(() => false);
-    if (!arabicReady) fail("rtl-switch-failed");
-    const rtlPath = await page.locator("[data-installed-list] .installed-full-path").first().evaluate((node) => ({
-      value: node.textContent,
-      direction: node.dir,
-    }));
-    if (rtlPath.direction !== "ltr" || !records.get("v1.0.0\u0000setup").entries.some((entry) => entry.path === rtlPath.value)) {
-      fail("rtl-path-direction-mismatch");
+    const closePicker = await openLocalePicker(page);
+    try {
+      const picker = page.locator("#locale-select");
+      await picker.waitFor({ state: "visible", timeout: 8_000 }).catch(() => fail("language-picker-unavailable"));
+      if (await picker.locator('option[value="ar"]').count() !== 1) fail("arabic-option-unavailable");
+      await picker.selectOption("ar", { timeout: ACTION_TIMEOUT_MS });
+      const arabicReady = await page.waitForFunction(() => document.documentElement.lang === "ar" &&
+        document.documentElement.dir === "rtl" && new URL(location.href).searchParams.get("lang") === "ar", null,
+      { timeout: 10_000 }).then(() => true).catch(() => false);
+      if (!arabicReady) fail("rtl-switch-failed");
+      const rtlPath = await page.locator("[data-installed-list] .installed-full-path").first().evaluate((node) => ({
+        value: node.textContent,
+        direction: node.dir,
+      }));
+      if (rtlPath.direction !== "ltr" || !records.get("v1.0.0\u0000setup").entries.some((entry) => entry.path === rtlPath.value)) {
+        fail("rtl-path-direction-mismatch");
+      }
+      await picker.selectOption("en", { timeout: ACTION_TIMEOUT_MS });
+      const englishReady = await page.waitForFunction(() => document.documentElement.lang === "en" &&
+        document.documentElement.dir === "ltr" && !new URL(location.href).searchParams.has("lang"), null,
+      { timeout: 10_000 }).then(() => true).catch(() => false);
+      if (!englishReady) fail("locale-reset-failed");
+    } finally {
+      await closePicker();
     }
-    await picker.selectOption("en", { timeout: ACTION_TIMEOUT_MS });
-    const englishReady = await page.waitForFunction(() => document.documentElement.lang === "en" &&
-      document.documentElement.dir === "ltr" && !new URL(location.href).searchParams.has("lang"), null,
-    { timeout: 10_000 }).then(() => true).catch(() => false);
-    if (!englishReady) fail("locale-reset-failed");
   }
 
   await search.fill("", { timeout: ACTION_TIMEOUT_MS });
@@ -313,3 +353,5 @@ export async function checkInstalledFiles(page, { engine, viewport } = {}) {
 
 // Modified by: OpenAI-Codex_verify_pages45
 // Modified by: OpenAI-Codex_Website01
+
+// Modified by: OpenAI-Codex_UXFix04

@@ -121,7 +121,7 @@ function nav() {
     if (nav.classList.contains('is-open') && e.target.closest?.('a[href]')) setOpen(false);
   });
   // Modified by: OpenAI-Codex_WebNav47
-  window.matchMedia('(min-width: 1280px)').addEventListener('change', e => { if (e.matches) setOpen(false); });
+  window.matchMedia('(min-width: 1440px)').addEventListener('change', e => { if (e.matches) setOpen(false); });
 }
 
 function tabs() {
@@ -614,3 +614,4 @@ else init();
 
 export default { init };
 // Modified by: OpenAI-Codex_UXWeb
+// Modified by: OpenAI-Codex_UXFix04

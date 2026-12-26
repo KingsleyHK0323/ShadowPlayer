@@ -935,7 +935,7 @@ if (page && hero) {
       const pending = state.pendingSeek;
       const position = pending && pending.id === id && pending.token === state.selectionToken
         ? pending.seconds : Number.isFinite(ui.video.currentTime) ? ui.video.currentTime : 0;
-      void selectFilm(id, { seekSeconds: position, updateUrl: false, focus: false, forceReload: true });
+      void selectFilm(id, { seekSeconds: position, updateUrl: false, focus: true, autoplay: true, forceReload: true });
     } else {
       void loadManifest(true);
     }
@@ -1061,3 +1061,5 @@ if (page && hero) {
   void loadMessages();
   void loadManifest();
 }
+
+// OpenAI-Codex_Website03_UXFix04

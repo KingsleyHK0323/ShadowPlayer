@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { appendFile, readFile } from "node:fs/promises";
 import { chromium, firefox, webkit } from "playwright";
-import { checkInstalledFiles } from "./check-installed-files.mjs";
+import { checkInstalledFiles, openLocalePicker } from "./check-installed-files.mjs";
 
 const FIXED_BASE_URL = "https://kingsleyhk0323.github.io/ShadowPlayer/";
 const BASE_URL = new URL(FIXED_BASE_URL);
@@ -670,29 +670,25 @@ async function switchLocaleAndReturn(page, engine, route) {
   const viewport = "mobile";
   const picker = page.locator("#locale-select");
   try {
-    await picker.waitFor({ state: "visible", timeout: 8_000 });
-  } catch (error) {
-    recordFailure(engine, route, viewport, "locale-picker", `Language selector is not ready: ${error.message}`);
-    return;
-  }
-  const pickerCount = await picker.count();
-  const traditionalChineseOptionCount = await picker.locator('option[value="zh-Hant"]').count();
-  probe(engine, route, viewport, "locale-picker", pickerCount === 1 && traditionalChineseOptionCount === 1, `Expected one visible selector with a Traditional Chinese option; selectors=${pickerCount}, options=${traditionalChineseOptionCount}.`);
-  if (pickerCount !== 1) return;
-
-  try {
-    await picker.selectOption("zh-Hant", { timeout: 4_000 });
-    await page.waitForFunction(() => document.documentElement.lang === "zh-Hant" && new URL(location.href).searchParams.get("lang") === "zh-Hant", null, { timeout: 10_000 });
-    probe(engine, route, viewport, "locale-to-zh-hant", true, "Language did not switch to Traditional Chinese.");
-
-    await picker.selectOption("en", { timeout: 4_000 });
-    await page.waitForFunction(() => document.documentElement.lang === "en" && !new URL(location.href).searchParams.has("lang"), null, { timeout: 10_000 });
-    probe(engine, route, viewport, "locale-return-to-english", true, "Language did not return to English.");
+    const closePicker = await openLocalePicker(page);
+    try {
+      const pickerCount = await picker.count();
+      const traditionalChineseOptionCount = await picker.locator('option[value="zh-Hant"]').count();
+      probe(engine, route, viewport, "locale-picker", pickerCount === 1 && traditionalChineseOptionCount === 1, "Expected one visible selector with a Traditional Chinese option; selectors=" + pickerCount + ", options=" + traditionalChineseOptionCount + ".");
+      if (pickerCount !== 1 || traditionalChineseOptionCount !== 1) return;
+      await picker.selectOption("zh-Hant", { timeout: 4000 });
+      await page.waitForFunction(() => document.documentElement.lang === "zh-Hant" && new URL(location.href).searchParams.get("lang") === "zh-Hant", null, { timeout: 10000 });
+      probe(engine, route, viewport, "locale-to-zh-hant", true, "Language did not switch to Traditional Chinese.");
+      await picker.selectOption("en", { timeout: 4000 });
+      await page.waitForFunction(() => document.documentElement.lang === "en" && !new URL(location.href).searchParams.has("lang"), null, { timeout: 10000 });
+      probe(engine, route, viewport, "locale-return-to-english", true, "Language did not return to English.");
+    } finally {
+      await closePicker();
+    }
   } catch (error) {
     recordFailure(engine, route, viewport, "locale-round-trip", error.message);
   }
 }
-
 function expectedFilmForRoute(route) {
   if (DOCUMENT_FILM_ROUTE.has(route)) return "02-website";
   return route === "./" ? null : "04-tutorial";
@@ -1462,3 +1458,5 @@ await main();
 // OpenAI-Codex_NavD19
 // Modified by: OpenAI-Codex_CheckSite46c
 // Modified by: OpenAI-Codex_Website01
+
+// Modified by: OpenAI-Codex_UXFix04

@@ -1,4 +1,5 @@
 {
+  "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "th",
   "dir": "ltr",
   "status": "translated",
@@ -1438,6 +1439,17 @@
     "Upgrading from v1.0.0 and asked for the original MSI?": "กำลังอัปเกรดจาก v1.0.0 และถูกขอ MSI ต้นฉบับหรือไม่",
     "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "หาก Windows Installer ขอ MSI ระหว่างอัปเกรด ให้ใช้ MSI ต้นฉบับจากรุ่นทางการ v1.0.0",
     "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "อย่าลบแคช Windows Installer MSI ต้นฉบับอาจช่วยได้แต่ไม่รับประกันว่าการอัปเกรดจะสำเร็จ",
-    "Windows learning-file tests and optional AI review are shown with their current limits.": "แสดงการทดสอบไฟล์การเรียนรู้บน Windows และการตรวจสอบ AI แบบเลือกใช้พร้อมข้อจำกัดปัจจุบัน"
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "แสดงการทดสอบไฟล์การเรียนรู้บน Windows และการตรวจสอบ AI แบบเลือกใช้พร้อมข้อจำกัดปัจจุบัน",
+    "Try a nine-move example": "ลองตัวอย่างเก้าจังหวะ",
+    "The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.": "เส้นทางนี้เป็นตัวอย่าง การฝึกและการเปรียบเทียบทำงานในเบราว์เซอร์ของคุณ การเล่นซ้ำจะตามการเคลื่อนไหวที่บันทึกไว้",
+    "Try the full learning demo": "ลองเดโมการเรียนรู้แบบเต็ม",
+    "What each feature does": "แต่ละฟีเจอร์ทำอะไร",
+    "Illustration": "ภาพประกอบ",
+    "Working prototype": "ต้นแบบที่ใช้งานได้",
+    "Verified in hosted tests": "ตรวจสอบแล้วในการทดสอบแบบโฮสต์",
+    "Not verified on real devices": "ยังไม่ตรวจสอบบนอุปกรณ์จริง",
+    "The website previews use simulated actions.": "ภาพตัวอย่างของเว็บไซต์ใช้การกระทำจำลอง",
+    "The route board learns from your examples and compares your next move.": "กระดานเส้นทางเรียนรู้จากตัวอย่างของคุณและเปรียบเทียบการเคลื่อนไหวถัดไป",
+    "Real gameplay and physical input devices still need testing.": "การเล่นเกมจริงและอุปกรณ์อินพุตจริงยังต้องทดสอบ"
   }
 }

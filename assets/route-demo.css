@@ -243,3 +243,49 @@
 
 /* Modified by: OpenAI-Codex */
 /* Modified by: OpenAI-Codex_UXWeb */
+
+
+.route-example {
+  display: grid;
+  justify-items: start;
+  gap: .45rem;
+  min-width: 0;
+}
+.route-example .btn {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 44px;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.route-example p { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.route-feature-guide {
+  margin-block-start: 1rem;
+  padding: .75rem 1rem;
+  border: 1px solid var(--control-edge);
+  border-radius: var(--r-md, 12px);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.route-feature-guide summary {
+  min-height: 44px;
+  padding-block: .65rem;
+  color: var(--ink);
+  cursor: pointer;
+}
+.route-feature-guide dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: .75rem;
+  margin-block: .5rem;
+}
+.route-feature-guide dt { color: var(--ink); font-weight: 650; }
+.route-feature-guide dd { margin: .25rem 0 0; color: var(--muted); }
+.route-feature-guide a { display: inline-flex; align-items: center; min-height: 44px; }
+.route-feature-guide :focus-visible, .route-example .btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Modified by: OpenAI-Codex_UXJourney03 */

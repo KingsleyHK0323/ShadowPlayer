@@ -1,4 +1,5 @@
 {
+  "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "tr",
   "dir": "ltr",
   "status": "translated",
@@ -1438,6 +1439,17 @@
     "Upgrading from v1.0.0 and asked for the original MSI?": "v1.0.0 sürümünden yükseltirken özgün MSI mı istendi?",
     "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "Windows Installer yükseltme sırasında isterse resmi v1.0.0 sürümündeki özgün MSI dosyasını kullanın.",
     "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "Windows Installer önbelleğini silmeyin. Özgün MSI yardımcı olabilir ancak yükseltmenin başarılı olacağını garanti etmez.",
-    "Windows learning-file tests and optional AI review are shown with their current limits.": "Windows öğrenme dosyası testleri ve isteğe bağlı AI incelemesi mevcut sınırlarıyla gösterilir."
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "Windows öğrenme dosyası testleri ve isteğe bağlı AI incelemesi mevcut sınırlarıyla gösterilir.",
+    "Try a nine-move example": "Dokuz hamlelik örneği dene",
+    "The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.": "Rota bir örnektir. Eğitim ve karşılaştırmalar bu tarayıcıda çalışır. Yeniden oynatma kayıtlı hamleleri izler.",
+    "Try the full learning demo": "Tam öğrenme demosunu dene",
+    "What each feature does": "Her özellik ne yapar",
+    "Illustration": "Görsel örnek",
+    "Working prototype": "Çalışan prototip",
+    "Verified in hosted tests": "Barındırılan testlerde doğrulandı",
+    "Not verified on real devices": "Gerçek cihazlarda doğrulanmadı",
+    "The website previews use simulated actions.": "Site önizlemeleri benzetilmiş eylemler kullanır.",
+    "The route board learns from your examples and compares your next move.": "Rota tahtası örneklerinizden öğrenir ve sonraki hamlenizi karşılaştırır.",
+    "Real gameplay and physical input devices still need testing.": "Gerçek oyun ve fiziksel girdi cihazları hâlâ test edilmelidir."
   }
 }

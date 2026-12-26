@@ -1,4 +1,5 @@
 {
+  "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "hi",
   "dir": "ltr",
   "status": "translated",
@@ -1438,6 +1439,17 @@
     "Upgrading from v1.0.0 and asked for the original MSI?": "v1.0.0 से अपग्रेड करते समय मूल MSI माँगा गया?",
     "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "यदि अपग्रेड के दौरान Windows Installer माँगे, तो आधिकारिक v1.0.0 रिलीज़ की मूल MSI फ़ाइल इस्तेमाल करें।",
     "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "Windows Installer की कैश न हटाएँ। मूल MSI मदद कर सकती है, लेकिन अपग्रेड की सफलता की गारंटी नहीं देती।",
-    "Windows learning-file tests and optional AI review are shown with their current limits.": "Windows की शिक्षण फ़ाइल जाँच और वैकल्पिक AI समीक्षा मौजूदा सीमाओं सहित दिखाई गई हैं।"
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "Windows की शिक्षण फ़ाइल जाँच और वैकल्पिक AI समीक्षा मौजूदा सीमाओं सहित दिखाई गई हैं।",
+    "Try a nine-move example": "नौ चालों का उदाहरण आज़माएँ",
+    "The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.": "यह मार्ग एक उदाहरण है। प्रशिक्षण और तुलना यहीं आपके ब्राउज़र में होती है। रीप्ले दर्ज की गई चालों का अनुसरण करता है।",
+    "Try the full learning demo": "पूरा सीखने का डेमो आज़माएँ",
+    "What each feature does": "हर सुविधा क्या करती है",
+    "Illustration": "चित्रण",
+    "Working prototype": "काम करने वाला प्रोटोटाइप",
+    "Verified in hosted tests": "होस्ट किए गए परीक्षणों में सत्यापित",
+    "Not verified on real devices": "असली उपकरणों पर सत्यापित नहीं",
+    "The website previews use simulated actions.": "वेबसाइट की झलकियों में सिमुलेट की गई क्रियाएँ हैं।",
+    "The route board learns from your examples and compares your next move.": "मार्ग बोर्ड आपके उदाहरणों से सीखता है और आपकी अगली चाल की तुलना करता है।",
+    "Real gameplay and physical input devices still need testing.": "वास्तविक गेमप्ले और भौतिक इनपुट उपकरणों का परीक्षण अभी बाकी है।"
   }
 }

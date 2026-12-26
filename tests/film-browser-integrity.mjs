@@ -66,3 +66,20 @@ test("native subtitle disabled-state and Chrome decode checks remain present", (
 });
 
 // OpenAI-Codex_D15
+
+test("film accessibility failure checks require source errors and blocked requests before keyboard playback", async () => {
+  const accessibility = await readFile(new URL("../.github/playwright/check-film-accessibility.mjs", import.meta.url), "utf8");
+  const player = await readFile(new URL("../assets/films.mjs", import.meta.url), "utf8");
+  assert.match(accessibility, /isFailureFilm = .*FAILURE_VIDEO_PREFIX.*mp4\|webm/);
+  assert.match(accessibility, /failedMediaRequests\.add\(url\.href\)/);
+  assert.match(accessibility, /sources\.every\(\(url\) =>\s*url\.startsWith\(prefix\) && window\.__filmFailureEvidence\.includes\(url\)\)/);
+  assert.match(accessibility, /failedSources\.every\(\(url\) => failedMediaRequests\.has\(url\)\)/);
+  assert.match(accessibility, /document\.activeElement === node && sources\.includes\(node\.currentSrc\)/);
+  assert.match(accessibility, /!node\.paused && node\.currentTime > 0\.1/);
+  assert.match(accessibility, /await failureCard\.focus\(\)/);
+  assert.match(player, /seekSeconds: position, updateUrl: false, focus: true, autoplay: true, forceReload: true/);
+  assert.match(player, /source\.addEventListener\("error", \(\) => \{/);
+  assert.match(player, /state\.currentSources\.every\(\(candidate\) => state\.failedSources\.has\(candidate\)\)/);
+});
+
+// OpenAI-Codex_Website03_UXFix04

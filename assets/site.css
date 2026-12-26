@@ -509,3 +509,22 @@ body { background: var(--bg); color: var(--ink); font-family: "Chivo", system-ui
     overflow-wrap: anywhere;
   }
 }
+/* Keep language selection available outside the collapsed navigation. */
+.header-inner > .locale-host { min-inline-size: 0; }
+.header-inner > .locale-host .locale-picker select { min-block-size: 44px; }
+@media (max-width: 72rem) {
+  .header-inner { gap: .5rem 1rem; }
+  .site-nav { min-inline-size: 0; flex-wrap: wrap; }
+}
+@media (max-width: 48rem) {
+  .header-inner > .mobile-nav-toggle, .header-inner > .site-nav-toggle { order: 1; }
+  .header-inner > .locale-host { order: 2; }
+  .site-header:has([data-mobile-nav-toggle][aria-expanded="true"]) .theme-picker { display: flex; }
+}
+@media (max-width: 30rem) {
+  .header-inner > .locale-host .locale-picker { font-size: 0; gap: 0; }
+  .header-inner > .locale-host .locale-picker select {
+    font-size: 14px; inline-size: 8rem; max-inline-size: 100%;
+  }
+}
+/* Modified by: OpenAI-Codex_UXFix04 */

@@ -1,4 +1,5 @@
 {
+  "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "pl",
   "dir": "ltr",
   "status": "translated",
@@ -1438,6 +1439,17 @@
     "Upgrading from v1.0.0 and asked for the original MSI?": "Aktualizujesz z v1.0.0 i wymagany jest oryginalny MSI?",
     "Use the original MSI from the official v1.0.0 release if Windows Installer requests it during an upgrade.": "Jeśli Windows Installer poprosi o MSI podczas aktualizacji, użyj oryginalnego MSI z oficjalnego wydania v1.0.0.",
     "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed.": "Nie usuwaj pamięci podręcznej Windows Installer. Oryginalny MSI może pomóc, ale nie gwarantuje powodzenia aktualizacji.",
-    "Windows learning-file tests and optional AI review are shown with their current limits.": "Pokazano testy plików uczenia w Windows i opcjonalny przegląd AI wraz z bieżącymi ograniczeniami."
+    "Windows learning-file tests and optional AI review are shown with their current limits.": "Pokazano testy plików uczenia w Windows i opcjonalny przegląd AI wraz z bieżącymi ograniczeniami.",
+    "Try a nine-move example": "Wypróbuj przykład dziewięciu ruchów",
+    "The route is a sample. Training and comparisons run here in your browser. Replay follows the recorded moves.": "Trasa jest przykładem. Uczenie i porównania odbywają się w przeglądarce. Odtwarzanie przebiega według zapisanych ruchów.",
+    "Try the full learning demo": "Wypróbuj pełną demonstrację uczenia",
+    "What each feature does": "Co robi każda funkcja",
+    "Illustration": "Ilustracja",
+    "Working prototype": "Działający prototyp",
+    "Verified in hosted tests": "Zweryfikowano w testach hostowanych",
+    "Not verified on real devices": "Nie zweryfikowano na rzeczywistych urządzeniach",
+    "The website previews use simulated actions.": "Podglądy witryny używają symulowanych działań.",
+    "The route board learns from your examples and compares your next move.": "Plansza uczy się z Twoich przykładów i porównuje Twój następny ruch.",
+    "Real gameplay and physical input devices still need testing.": "Rzeczywista rozgrywka i fizyczne urządzenia wejściowe nadal wymagają testów."
   }
 }
