@@ -382,8 +382,11 @@ class DebianPythonSymbolWarningTests(unittest.TestCase):
                 return [f"libc6:amd64\tamd64\t{status}\t{version}"]
             if tool == "apt-cache":
                 origin = "azure.archive.ubuntu.com" if official else "archive.ubuntu.com.example.invalid"
-                return [f"  Installed: {version}", "  Version table:",
-                        f" *** {version} 500", f"        500 http://{origin}/ubuntu noble-updates/main amd64 Packages"]
+                return self.noble_archive_policy_fixture([
+                    f" *** {version} 500",
+                    f"        500 http://{origin}/ubuntu noble-updates/main amd64 Packages",
+                    "        100 /var/lib/dpkg/status",
+                ], version=version)[1]
             self.fail(f"Unexpected read-only tool {tool}")
 
         def system_library(path):
@@ -416,8 +419,11 @@ class DebianPythonSymbolWarningTests(unittest.TestCase):
     def test_diversion_package_cache_proves_the_exact_architecture(self):
         version = "2.39-0ubuntu8.7"
         identity = [f"libc6:amd64\tamd64\tinstall ok installed\t{version}"]
-        policy = [f"  Installed: {version}", f" *** {version} 500",
-                  "        500 http://azure.archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages"]
+        _, policy = self.noble_archive_policy_fixture([
+            f" *** {version} 500",
+            "        500 http://azure.archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages",
+            "        100 /var/lib/dpkg/status",
+        ], version=version)
         checked = {}
         with patch.object(linux_build, "_diversion_query", side_effect=[identity, policy, identity]) as query:
             self.assertEqual(linux_build._installed_ubuntu_package("libc6", checked), "libc6:amd64")
@@ -436,9 +442,16 @@ class DebianPythonSymbolWarningTests(unittest.TestCase):
 
     # OpenAI-Codex_SourceCode05
     @staticmethod
-    def noble_archive_policy_fixture(index_rows, *, installed="2.39-0ubuntu8.7", version="2.39-0ubuntu8.7"):
-        identity = [f"libc6:amd64\tamd64\tinstall ok installed\t{version}"]
-        policy = [f"  Installed: {installed}", "  Version table:", *index_rows]
+    def noble_archive_policy_fixture(index_rows, *, installed=None, candidate=None,
+                                     version="2.39-0ubuntu8.7", package="libc6", architecture="amd64"):
+        installed = version if installed is None else installed
+        candidate = installed if candidate is None else candidate
+        binary_package = package if architecture == "all" else f"{package}:{architecture}"
+        identity = [f"{binary_package}\t{architecture}\tinstall ok installed\t{version}"]
+        policy = [
+            f"{package}:", f"  Installed: {installed}", f"  Candidate: {candidate}",
+            "  Version table:", *index_rows,
+        ]
         return identity, policy
 
     def test_diversion_accepts_official_regional_ec2_archive_indexes(self):
@@ -518,6 +531,100 @@ class DebianPythonSymbolWarningTests(unittest.TestCase):
                 self.assertEqual(checked, {})
                 self.assertNotIn("/var/lib", str(failure.exception))
                 self.assertNotIn("2.39-0ubuntu8", str(failure.exception))
+
+    # OpenAI-Codex_SourceCode05
+    def test_diversion_accepts_apt_phased_and_signed_headers_with_ascii_padding(self):
+        identity, policy = self.noble_archive_policy_fixture([
+            "     2.39-0ubuntu8.8 -25 (phased 20%)",
+            "        500 http://azure.archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages",
+            " *** 2.39-0ubuntu8.7 -100 (phased 0%)  ",
+            "\t500 http://azure.archive.ubuntu.com/ubuntu noble/main amd64 Packages\t ",
+            "        100 /var/lib/dpkg/status",
+        ], candidate="2.39-0ubuntu8.8")
+        policy[0] = "libc6:amd64:"
+        policy[1] += "\t"
+        checked = {}
+        with patch.object(linux_build, "_diversion_query", side_effect=[identity, policy]):
+            self.assertEqual(linux_build._installed_ubuntu_package("libc6", checked), "libc6:amd64")
+        self.assertEqual(checked, {"libc6": "libc6:amd64", "libc6:amd64": "libc6:amd64"})
+
+    def test_diversion_does_not_borrow_archive_from_later_phased_version(self):
+        version = "2.39-0ubuntu8.7"
+        newer = "2.39-0ubuntu8.8"
+        identity, policy = self.noble_archive_policy_fixture([
+            f" *** {version} 100",
+            "        100 /var/lib/dpkg/status",
+            f"     {newer} -25 (phased 20%)",
+            "        500 https://azure.archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages",
+        ], candidate=newer)
+        checked = {}
+        with (patch.object(linux_build, "_diversion_query", side_effect=[identity, policy]),
+              self.assertRaisesRegex(linux_build.LinuxBuildError,
+                                     "detail=index-missing package=libc6 candidate=different "
+                                     "phased-installed=no phased-other=yes source=status-only") as failure):
+            linux_build._installed_ubuntu_package("libc6", checked)
+        self.assertEqual(checked, {})
+        for private in (version, newer, "azure.archive", "/var/lib"):
+            self.assertNotIn(private, str(failure.exception))
+
+    def test_diversion_policy_rejects_bad_structure_even_after_official_index(self):
+        version = "2.39-0ubuntu8.7"
+        index = "        500 http://archive.ubuntu.com/ubuntu noble/main amd64 Packages"
+        current = f" *** {version} 500"
+        cases = (
+            (3, "  Version tables:", "policy-header-format"),
+            (2, "  Candidate: 2.39-0ubuntu8.8", "candidate-version-not-indexed"),
+            (1, "  Installed: (none)", "installed-version-mismatch"),
+            (0, "libc6:all:", "policy-header-format"),
+            (4, f"     {version} 500", "installed-marker-mismatch"),
+            (4, " *** 2.39-0ubuntu8.8 500", "installed-marker-mismatch"),
+            (4, index, "index-before-version"),
+            (6, current, "duplicate-version"),
+            (6, "  Version table:", "version-header-format"),
+            (6, "     2.39-0ubuntu8.8 -25 (phased 101%)", "version-header-format"),
+            (6, "     2.39-0ubuntu8.8 -25 (unknown 20%)", "version-header-format"),
+            (6, "        private-token", "index-row-format"),
+            (6, "\u00a0" + index, "policy-text-format"),
+            (6, "        -500 https://archive.ubuntu.com/ubuntu noble/main amd64 Packages", "index-priority"),
+        )
+        for position, line, detail in cases:
+            with self.subTest(detail=detail):
+                identity, policy = self.noble_archive_policy_fixture([current, index, f"     {version}+1 500"])
+                policy[position] = line
+                checked = {}
+                with (patch.object(linux_build, "_diversion_query", side_effect=[identity, policy]),
+                      self.assertRaisesRegex(linux_build.LinuxBuildError, f"detail={detail}") as failure):
+                    linux_build._installed_ubuntu_package("libc6", checked)
+                self.assertEqual(checked, {})
+                self.assertNotIn("archive.ubuntu.com", str(failure.exception))
+                self.assertNotIn("private-token", str(failure.exception))
+
+    def test_diversion_rejects_mixed_origin_without_disclosing_unlisted_package(self):
+        package = "private-package-id"
+        identity, policy = self.noble_archive_policy_fixture([
+            " *** 2.39-0ubuntu8.7 500",
+            "        500 https://archive.ubuntu.com/ubuntu noble/main amd64 Packages",
+            "        500 https://private.example/ubuntu noble/main amd64 Packages",
+        ], package=package)
+        with (patch.object(linux_build, "_diversion_query", side_effect=[identity, policy]),
+              self.assertRaisesRegex(linux_build.LinuxBuildError,
+                                     "detail=index-mirror package=other candidate=same "
+                                     "phased-installed=no phased-other=no "
+                                     r"source=third-party\+ubuntu-archive") as failure):
+            linux_build._installed_ubuntu_package(package, {})
+        self.assertNotIn(package, str(failure.exception))
+        self.assertNotIn("private.example", str(failure.exception))
+
+    def test_diversion_requires_the_bare_apt_lookup_for_architecture_all(self):
+        identity, policy = self.noble_archive_policy_fixture([
+            " *** 2.39-0ubuntu8.7 500",
+            "        500 https://archive.ubuntu.com/ubuntu noble/main amd64 Packages",
+        ], package="public-data", architecture="all", candidate="(none)")
+        checked = {}
+        with patch.object(linux_build, "_diversion_query", side_effect=[identity, policy]) as query:
+            self.assertEqual(linux_build._installed_ubuntu_package("public-data:all", checked), "public-data")
+            self.assertEqual(query.call_args.args, ("apt-cache", "policy", "--", "public-data"))
+        self.assertEqual(checked, {"public-data:all": "public-data"})
 
     def test_diversion_rejects_disagreeing_dpkg_identity_before_archive_lookup(self):
         cases = (

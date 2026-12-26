@@ -1055,39 +1055,162 @@ _UBUNTU_EC2_REGIONS = frozenset((
     "mx-central-1", "sa-east-1", "sa-west-1", "us-east-1", "us-east-2", "us-west-1", "us-west-2",
 ))
 _UBUNTU_NOBLE_INDEX = re.compile(
-    r"\s+[0-9]+ https?://(?P<host>[a-z0-9.-]+)/ubuntu/? "
+    r" -?[0-9]+ https?://(?P<host>[a-z0-9.-]+)/ubuntu/? "
     r"(?P<suite>[a-z0-9-]+)/(?P<component>[a-z0-9-]+) (?P<architecture>[a-z0-9-]+) Packages"
 )
-_APT_POLICY_URL_ROW = re.compile(r"\s+[0-9]+ [a-zA-Z][a-zA-Z0-9+.-]*:")
+
+
+def _ubuntu_archive_host(host):
+    if host == "security.ubuntu.com":
+        return "security"
+    ec2_suffix = ".ec2.archive.ubuntu.com"
+    if host.endswith(ec2_suffix):
+        return "archive" if host.removesuffix(ec2_suffix) in _UBUNTU_EC2_REGIONS else None
+    if (host != "ec2.archive.ubuntu.com"
+            and re.fullmatch(r"(?:[a-z0-9-]+\.)?archive\.ubuntu\.com", host) is not None):
+        return "archive"
+    return None
 
 
 def _ubuntu_noble_index_rejection(line):
     index = _UBUNTU_NOBLE_INDEX.fullmatch(line)
     if index is None:
         return "index-format"
-    host = index["host"]
-    suite = index["suite"]
-    if host == "security.ubuntu.com":
-        suites = ("noble-security",)
-    else:
-        ec2_suffix = ".ec2.archive.ubuntu.com"
-        if host.endswith(ec2_suffix):
-            mirror_allowed = host.removesuffix(ec2_suffix) in _UBUNTU_EC2_REGIONS
-        else:
-            mirror_allowed = (
-                host != "ec2.archive.ubuntu.com"
-                and re.fullmatch(r"(?:[a-z0-9-]+\.)?archive\.ubuntu\.com", host) is not None
-            )
-        if not mirror_allowed:
-            return "index-mirror"
-        suites = ("noble", "noble-updates", "noble-security")
-    if suite not in suites:
+    origin = _ubuntu_archive_host(index["host"])
+    if origin is None:
+        return "index-mirror"
+    suites = ("noble-security",) if origin == "security" else ("noble", "noble-updates", "noble-security")
+    if index["suite"] not in suites:
         return "index-suite"
     if index["component"] not in ("main", "universe"):
         return "index-component"
     if index["architecture"] not in ("amd64", "all"):
         return "index-architecture"
     return None
+
+
+# APT 2.7.14 apt-private/private-show.cc Policy() emits the C-locale grammar below.
+# OpenAI-Codex_SourceCode05
+_APT_POLICY_VERSION = r"[0-9][A-Za-z0-9:.+~\-]{0,127}"
+_APT_POLICY_VERSION_ROW = re.compile(
+    rf"(?: (?P<installed>\*\*\*) +| {{5}})(?P<version>{_APT_POLICY_VERSION}) +"
+    r"(?P<priority>-?[0-9]{1,10})(?: \(phased (?P<phase>[0-9]{1,3})%\))?"
+)
+_APT_POLICY_INDEX_ROW = re.compile(r" {7,}(?P<priority>-?[0-9]{1,10}) +(?P<source>\S.*)")
+_APT_POLICY_PUBLIC_PACKAGES = frozenset((
+    "libc6", "libc-bin", "libgcc-s1", "libstdc++6", "libssl3t64", "libzstd1", "zlib1g",
+    "libtcl8.6", "libtk8.6", "libx11-6", "libxext6", "libxrender1", "libxfixes3", "libxi6",
+    "libxcomposite1", "libfontconfig1", "libfreetype6", "libxcursor1", "libxinerama1",
+    "libxkbcommon0", "libxrandr2", "libxss1",
+))
+
+
+def _require_ubuntu_apt_policy(policy, *, package, architecture, version):
+    candidate_kind = "unread"
+    phases = {"installed": "unread", "other": "no"}
+    sources = set()
+    rejected_indexes = set()
+
+    def fail(detail):
+        public_package = package if package in _APT_POLICY_PUBLIC_PACKAGES else "other"
+        source = "+".join(sorted(sources - {"status"})) or ("status-only" if sources else "none")
+        return _diversion_failed(
+            "package-archive-origin",
+            detail=f"{detail} package={public_package} candidate={candidate_kind} "
+                   f"phased-installed={phases['installed']} phased-other={phases['other']} source={source}",
+        )
+
+    # Do not use str.strip() or splitlines() here: non-ASCII whitespace is not APT syntax.
+    if any(re.fullmatch(r"[ -~\t]*", line) is None for line in policy):
+        raise fail("policy-text-format")
+    lines = [line.expandtabs(8).rstrip(" ") for line in policy]
+    if (len(lines) < 4 or lines[0] not in (f"{package}:", f"{package}:{architecture}:")
+            or lines[3] != "  Version table:"):
+        raise fail("policy-header-format")
+    installed = re.fullmatch(rf"  Installed: +({_APT_POLICY_VERSION}|\(none\))", lines[1])
+    candidate = re.fullmatch(rf"  Candidate: +({_APT_POLICY_VERSION}|\(none\))", lines[2])
+    if installed is None or candidate is None:
+        raise fail("policy-header-format")
+    candidate_version = candidate[1]
+    if candidate_version == "(none)":
+        candidate_kind = "none"
+    else:
+        candidate_kind = "same" if candidate_version == version else "different"
+    if installed[1] != version:
+        raise fail("installed-version-mismatch")
+
+    current = None
+    versions = set()
+    installed_markers = 0
+    for line in lines[4:]:
+        header = _APT_POLICY_VERSION_ROW.fullmatch(line)
+        if header is not None:
+            current = header["version"]
+            if current in versions:
+                raise fail("duplicate-version")
+            versions.add(current)
+            phase = header["phase"]
+            if phase is not None and int(phase) > 100:
+                raise fail("version-header-format")
+            if current == version:
+                phases["installed"] = "yes" if phase is not None else "no"
+            elif phase is not None:
+                phases["other"] = "yes"
+            if header["installed"] is not None:
+                installed_markers += 1
+                if current != version:
+                    raise fail("installed-marker-mismatch")
+            continue
+
+        row = _APT_POLICY_INDEX_ROW.fullmatch(line)
+        if row is None:
+            # No source row may inherit the previous version past an unrecognised heading.
+            if line.startswith("       "):
+                if current == version:
+                    sources.add("index-format")
+                raise fail("index-row-format")
+            raise fail("version-header-format")
+        if current is None:
+            raise fail("index-before-version")
+        if current != version:
+            continue
+        # Only ASCII space/tab was admitted above; preserve token contents exactly.
+        normalized = " ".join(row["source"].split())
+        if normalized == "/var/lib/dpkg/status":
+            sources.add("status")
+            continue
+        index_line = f" {row['priority']} {normalized}"
+        detail = _ubuntu_noble_index_rejection(index_line)
+        if int(row["priority"]) <= 0 and detail is None:
+            detail = "index-priority"
+        if detail is None:
+            sources.add("ubuntu-archive")
+            continue
+        rejected_indexes.add(detail)
+        if detail == "index-mirror":
+            sources.add("third-party")
+        elif detail == "index-format":
+            url = normalized.split(" ", 1)[0]
+            advertised_host = re.fullmatch(r"https?://([a-z0-9.-]+)(?:/[^ ]*)?", url)
+            origin = _ubuntu_archive_host(advertised_host[1]) if advertised_host is not None else None
+            sources.add("third-party" if advertised_host is not None and origin is None else "index-format")
+        else:
+            sources.add("archive-rejected")
+
+    if version not in versions:
+        raise fail("installed-version-not-indexed")
+    if installed_markers != 1:
+        raise fail("installed-marker-mismatch")
+    if candidate_version != "(none)" and candidate_version not in versions:
+        raise fail("candidate-version-not-indexed")
+    if rejected_indexes:
+        detail = next(reason for reason in (
+            "index-architecture", "index-component", "index-suite", "index-mirror",
+            "index-format", "index-priority",
+        ) if reason in rejected_indexes)
+        raise fail(detail)
+    if "ubuntu-archive" not in sources:
+        raise fail("index-missing")
 
 
 def _dpkg_diversion_blocks(lines):
@@ -1140,6 +1263,8 @@ def _diversion_query(tool, *arguments):
     if (result.returncode != 0 or result.stderr
             or len(result.stdout) > MAX_ELF_RESOLVER_STDERR):
         raise _diversion_failed("query-failed", operation=operation)
+    if tool == "apt-cache":
+        return result.stdout.removesuffix("\n").split("\n")
     return result.stdout.splitlines()
 
 
@@ -1211,36 +1336,14 @@ def _installed_ubuntu_package(spec, checked):
             or (binary_arch and binary_arch != architecture)):
         raise _diversion_failed("package-architecture")
     qualified = f"{binary_base}:{architecture}"
-    version_header = re.compile(r"\s*(?:\*\*\* )?([A-Za-z0-9:.+~\-]+) [0-9]+")
     # apt indexes Architecture: all packages under the bare package name.
     policy_spec = binary_base if architecture == "all" else qualified
     policy = _diversion_query("apt-cache", "policy", "--", policy_spec)
-    if [line.strip() for line in policy if line.strip().startswith("Installed:")] != [f"Installed: {version}"]:
-        raise _diversion_failed("package-archive-origin", detail="installed-version-mismatch")
-    in_version = False
-    seen_version = False
-    rejected_indexes = set()
-    for line in policy:
-        header = version_header.fullmatch(line)
-        if header is not None:
-            in_version = header[1] == version
-            seen_version = seen_version or in_version
-        elif in_version and _APT_POLICY_URL_ROW.match(line):
-            rejection = _ubuntu_noble_index_rejection(line)
-            if rejection is not None:
-                rejected_indexes.add(rejection)
-                continue
-            # Bare-name lookup proves this architecture only. A qualified lookup does
-            # not establish which binary an independent bare-name query would select.
-            checked[spec] = binary
-            checked[qualified] = binary
-            return binary
-    detail = next(
-        (reason for reason in ("index-architecture", "index-component", "index-suite",
-                               "index-mirror", "index-format") if reason in rejected_indexes),
-        "index-missing" if seen_version else "installed-version-not-indexed",
-    )
-    raise _diversion_failed("package-archive-origin", detail=detail)
+    _require_ubuntu_apt_policy(policy, package=binary_base, architecture=architecture, version=version)
+    # A qualified lookup does not establish which binary a separate bare-name query selects.
+    checked[spec] = binary
+    checked[qualified] = binary
+    return binary
 
 
 def _diversion_owner(path, from_line, to_line, *, alias_only=False):

@@ -460,18 +460,142 @@ jobs:
           python-version: 3.14.11
           architecture: x64
 
-      - name: Install Ubuntu X11, Tk and package tools from official apt
+      - name: Install Ubuntu X11, Tk and package tools using fresh signed Noble indexes
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends --yes \
+          # OpenAI-Codex_GitHubREPOManager02
+          fail_apt_scope() { printf '%s\n' "$1" >&2; exit 1; }
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,19}$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,5}$ &&
+             -z "${APT_CONFIG:-}" ]] || fail_apt_scope 'Unexpected run identity or APT configuration override.'
+          suffix="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          config="/etc/apt/apt.conf.d/99shadowplayer-noble-$suffix"
+          source_dir="/etc/apt/shadowplayer-noble-$suffix"
+          state_dir="/var/lib/apt/shadowplayer-noble-$suffix"
+          keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+          for path in / /etc /etc/apt /etc/apt/apt.conf.d /var /var/lib /var/lib/apt /usr /usr/share /usr/share/keyrings "$keyring"; do
+            if [[ "$path" == "$keyring" ]]; then
+              [[ -f "$path" && -r "$path" ]] || fail_apt_scope 'The Ubuntu archive keyring is unavailable.'
+            else
+              [[ -d "$path" && -x "$path" ]] || fail_apt_scope 'An APT parent is not a traversable directory.'
+            fi
+            [[ ! -L "$path" ]] || fail_apt_scope 'An APT parent or keyring is a symbolic link.'
+            identity="$(stat -c '%u %a' -- "$path")"
+            [[ "$identity" =~ ^0[[:space:]]([0-7]{3,4})$ ]] &&
+              (( (8#${BASH_REMATCH[1]} & 8#022) == 0 )) || fail_apt_scope 'An APT parent or keyring is not root-controlled.'
+          done
+          for path in "$config" "$source_dir" "$state_dir"; do
+            [[ ! -e "$path" && ! -L "$path" ]] || fail_apt_scope 'The per-run APT configuration or state already exists.'
+          done
+          sudo mkdir -m 0755 -- "$source_dir" "$state_dir"
+          sudo mkdir -m 0755 -- "$source_dir/sourceparts" "$source_dir/preferences.d" "$state_dir/lists" "$state_dir/archives"
+          write_new_apt_file() {
+            sudo bash -euc 'set -o noclobber; [[ ! -e "$1" && ! -L "$1" ]]; umask 022; cat > "$1"' bash "$1"
+          }
+          write_new_apt_file "$source_dir/ubuntu.sources" <<'SOURCES'
+          Types: deb
+          URIs: https://archive.ubuntu.com/ubuntu
+          Suites: noble noble-updates
+          Components: main universe
+          Architectures: amd64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+          Types: deb
+          URIs: https://security.ubuntu.com/ubuntu
+          Suites: noble-security
+          Components: main universe
+          Architectures: amd64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          SOURCES
+          write_new_apt_file "$source_dir/preferences" </dev/null
+          # Fixed literal URLs and the Ubuntu keyring exclude alternate mirrors and third-party indexes.
+          # A system-level drop-in is needed because build.py queries APT with a minimal environment.
+          write_new_apt_file "$config" <<APT_CONFIG_FILE
+          Dir::Etc::sourcelist "$source_dir/ubuntu.sources";
+          Dir::Etc::sourceparts "$source_dir/sourceparts";
+          Dir::Etc::preferences "$source_dir/preferences";
+          Dir::Etc::preferencesparts "$source_dir/preferences.d";
+          Dir::State::lists "$state_dir/lists";
+          Dir::Cache::archives "$state_dir/archives";
+          Dir::Cache::pkgcache "";
+          Dir::Cache::srcpkgcache "";
+          Acquire::AllowInsecureRepositories "false";
+          Acquire::AllowDowngradeToInsecureRepositories "false";
+          Acquire::Check-Valid-Until "true";
+          APT::Get::AllowUnauthenticated "false";
+          APT::Get::allow-downgrades "false";
+          APT_CONFIG_FILE
+          require_apt_option() {
+            local active
+            active="$(/usr/bin/apt-config shell CHECK "$1")"
+            [[ "$active" == "CHECK='$2'" ]] || fail_apt_scope 'The effective APT configuration does not match the isolated Noble settings.'
+          }
+          require_apt_option Dir::Etc::sourcelist "$source_dir/ubuntu.sources"
+          require_apt_option Dir::Etc::sourceparts "$source_dir/sourceparts"
+          require_apt_option Dir::Etc::preferences "$source_dir/preferences"
+          require_apt_option Dir::Etc::preferencesparts "$source_dir/preferences.d"
+          require_apt_option Dir::State::lists "$state_dir/lists"
+          require_apt_option Dir::Cache::archives "$state_dir/archives"
+          require_apt_option Dir::Cache::pkgcache ""
+          require_apt_option Dir::Cache::srcpkgcache ""
+          require_apt_option Acquire::AllowInsecureRepositories false
+          require_apt_option Acquire::AllowDowngradeToInsecureRepositories false
+          require_apt_option Acquire::Check-Valid-Until true
+          require_apt_option APT::Get::AllowUnauthenticated false
+          require_apt_option APT::Get::allow-downgrades false
+          sudo /usr/bin/apt-get update --error-on=any
+          verify_ubuntu_indexes() {
+            local policy
+            policy="$(LC_ALL=C /usr/bin/apt-cache policy 2>&1)" || fail_apt_scope 'The runner user could not read APT policy.'
+            if ! printf '%s\n' "$policy" | LC_ALL=C awk '
+              function reject() { invalid = 1; exit 1 }
+              NF == 0 || $0 == "Package files:" || $0 == "Pinned packages:" { next }
+              $1 ~ /^[0-9]+$/ {
+                if (state) reject()
+                if (NF == 2 && $2 == "/var/lib/dpkg/status") next
+                if (NF != 5 || $4 !~ /^(amd64|all)$/ || $5 != "Packages") reject()
+                arch = $4
+                if (split($3, fields, "/") != 2 || fields[2] !~ /^(main|universe)$/) reject()
+                suite = fields[1]
+                component = fields[2]
+                if (suite !~ /^(noble|noble-updates|noble-security)$/) reject()
+                host = suite == "noble-security" ? "security.ubuntu.com" : "archive.ubuntu.com"
+                if ($2 != "https://" host "/ubuntu" && $2 != "https://" host "/ubuntu/") reject()
+                state = 1
+                next
+              }
+              $1 == "release" && NF == 2 {
+                if (state == 0 && $2 == "a=now") next
+                if (state != 1 || $2 !~ /(^|,)o=Ubuntu(,|$)/ || $2 !~ ("(^|,)a=" suite "(,|$)") ||
+                    $2 !~ ("(^|,)c=" component "(,|$)") || $2 !~ ("(^|,)b=" arch "(,|$)")) reject()
+                state = 2
+                next
+              }
+              $1 == "origin" && NF == 2 && state == 2 && $2 == host {
+                if (arch == "amd64") seen[suite "/" component] = 1
+                state = 0
+                next
+              }
+              { reject() }
+              END {
+                if (invalid || state || length(seen) != 6) exit 1
+              }'; then
+              fail_apt_scope 'APT policy did not expose exactly the signed Ubuntu Noble main/universe indexes; packaging stopped.'
+            fi
+          }
+          verify_ubuntu_indexes
+          # Fixed application/runtime inputs: C/C++, GLib, compression, OpenSSL and PNG.
+          sudo /usr/bin/apt-get install --no-remove --no-install-recommends --yes \
             xvfb xauth x11-utils openbox dbus-x11 \
             libtk8.6 libtcl8.6 \
             libxcomposite1 libxfixes3 libxrender1 libxext6 libx11-6 \
             libxft2 libfontconfig1 libfreetype6 libxi6 libxinerama1 \
             libxcursor1 libxrandr2 libxss1 libxkbcommon0 \
-            file binutils dpkg-dev
+            file binutils dpkg-dev \
+            libc6:amd64 libc-bin:amd64 libgcc-s1:amd64 libstdc++6:amd64 \
+            libglib2.0-0t64:amd64 zlib1g:amd64 libssl3t64:amd64 libpng16-16t64:amd64
+          verify_ubuntu_indexes
+          printf '%s\n' 'Verified fresh Ubuntu Noble main/universe indexes for the packaging job.'
 
       - name: Create and verify the isolated Linux build environment
         shell: bash
