@@ -287,7 +287,8 @@ for (const route of expectedRoutes) {
     .filter((tag) => attribute(tag, "src")?.startsWith(expectedModulePath));
   assert.equal(filmModuleTags.length, 1, route + " loads its one film module");
   assert.equal(attribute(filmModuleTags[0], "type"), "module", route + " loads the film module as an ES module");
-  assert.equal(attribute(filmModuleTags[0], "src"), expectedModulePath + "?v=film44-gain12",
+  const expectedModuleVersion = route === "index.html" ? "uxfix04-1" : "film44-gain12";
+  assert.equal(attribute(filmModuleTags[0], "src"), expectedModulePath + "?v=" + expectedModuleVersion,
     route + " loads the current version of its film module");
   for (const tag of assetTags) {
     assert.doesNotMatch(tag, /assets\/tour\.(?:js|css)(?:[?#"'\s>])/i, route + " no longer loads the old tour assets");
@@ -535,3 +536,5 @@ for (const value of ["tour", "full", "teaser", "trailer", "01-tour", "03-trailer
 console.log("Static film subtitle, provenance, safe-link, and migration contracts: four hash-verified English masters, 68 NOTE-signed translations, 72 VTTs, 30 routes.");
 // Modified by: OpenAI-Codex_Film30D15
 // Modified by: OpenAI-Codex_Website01
+
+// OpenAI-Codex_Website03

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 2026-12-26 - Check the cache versions separately for the homepage film player, film links on other pages, subtitle resources, and media files. <!-- OpenAI-Codex_Website03 -->
+
 - 2026-12-26 - Refine media-source failure and keyboard retry checks, restore player focus and playback on retry, and retain caption synchronization checks. Refine narrow and German navigation, the 1,180px layout, locale-picker checks, and Orca reader-check expectations. Hosted gates remain pending. <!-- OpenAI-Codex_UXFix04 -->
 
 - 2026-12-26 - Add scoped feature evidence to the guide and prepare localized route-journey copy. Refresh the guide locale cache and preserve existing verification limits. <!-- OpenAI-Codex_UXJourney03 -->
