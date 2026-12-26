@@ -86,8 +86,8 @@ def safe_link(kind, name, target):
 
 
 def no_links(path):
-    current = Path("/")
     require(path.is_absolute() and ".." not in path.parts, "unsafe_path")
+    current = Path(path.anchor)  # OpenAI-Codex_SourceCode05
     for part in path.parts[1:]:
         current /= part
         try:

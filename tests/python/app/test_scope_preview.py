@@ -4376,6 +4376,7 @@ class ScopeTests(unittest.TestCase):
         schedule, resize_content, bind = env["make_focus_callbacks"]()
         bind(host, callback=schedule, board_geometry=schedule)
         board.bind.assert_called_once_with("<FocusIn>", schedule, add="+")
+        board_focus_callback = board.bind.call_args.args[1]
         ring.bind.assert_any_call("<Configure>", schedule, add="+")
 
         for state in ("board_stays_focused", "content_reflows_after_focus",
@@ -4410,7 +4411,7 @@ class ScopeTests(unittest.TestCase):
                     resize_content(SimpleNamespace(widget=host, width=1700, height=950))
                     schedule(SimpleNamespace(widget=ring))
                 else:
-                    board.bind.call_args.args[1](SimpleNamespace(widget=board))
+                    board_focus_callback(SimpleNamespace(widget=board))
                     schedule(SimpleNamespace(widget=host))
                 root.after_idle.assert_called_once()
                 if state == "page_left_before_idle":

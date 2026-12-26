@@ -1187,15 +1187,36 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
         ) == "Stopped", stage, "IMITATION_STOP_STATUS_NOT_SET")
         state["imitation_actions"].append(final_left)
 
-    def _review_export_dialog(dialog, decision: str):
-        cancel = _button(dialog, "Cancel", "EXPORT", "PREVIEW_CANCEL")
-        confirm = _button(dialog, "Confirm", "EXPORT", "PREVIEW_CONFIRM")
-        toggle = _button(dialog, "Show SHA-256 details", "EXPORT", "PREVIEW_DETAILS")
-        _check(all(button.winfo_toplevel() is dialog for button in (cancel, confirm, toggle)),
+    # OpenAI-Codex_SourceCode01: Test ownership and uniqueness before waiting for X11 child mapping.
+    def _export_preview_controls(dialog):
+        controls = {}
+        for label, code in (
+            ("Cancel", "PREVIEW_CANCEL"),
+            ("Confirm", "PREVIEW_CONFIRM"),
+            ("Show SHA-256 details", "PREVIEW_DETAILS"),
+        ):
+            matches = _buttons(dialog, label, include_unmapped=True)
+            _check(bool(matches), "EXPORT", code + "_MISSING")
+            _check(len(matches) == 1, "EXPORT", code + "_NOT_UNIQUE")
+            controls[code] = matches[0]
+        return controls
+
+    def _review_export_dialog(dialog, decision: str, controls):
+        from verify_shell_common import displayed_text
+
+        cancel = controls["PREVIEW_CANCEL"]
+        confirm = controls["PREVIEW_CONFIRM"]
+        toggle = controls["PREVIEW_DETAILS"]
+        _check(all(button.winfo_toplevel() is dialog for button in controls.values()),
                "EXPORT", "PREVIEW_CONTROL_OWNERSHIP")
+        for code, button in controls.items():
+            _check(button.winfo_exists() == 1 and button.winfo_ismapped() == 1
+                   and button.winfo_viewable() == 1 and _reachable_in_root(dialog, button),
+                   "EXPORT", code + "_NOT_REACHABLE")
+            _check(str(button.cget("state")) != "disabled", "EXPORT", code + "_DISABLED")
         _check(str(cancel.cget("default")) == "active"
                and str(confirm.cget("default")) != "active"
-               and dialog.focus_lastfor() is cancel,
+               and dialog.focus_lastfor() is cancel and dialog.focus_get() is cancel,
                "EXPORT", "PREVIEW_CANCEL_NOT_DEFAULT")
 
         texts = [widget for widget in _widgets(dialog)
@@ -1228,7 +1249,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
         toggle.invoke()
         dialog.update_idletasks()
         _check(details.winfo_viewable() == 1
-               and str(toggle.cget("text")) == "Hide SHA-256 details",
+               and displayed_text(toggle) == "Hide SHA-256 details",
                "EXPORT", "PREVIEW_DETAILS_NOT_EXPANDED")
         hash_rows = tuple(details.get("1.0", "end-1c").splitlines())
         _check(len(hash_rows) > 1 and hash_rows[0].startswith("Archive: ")
@@ -1249,6 +1270,12 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
         review_deadline = min(state["deadline"], state["overall_deadline"], time.monotonic() + 8.0)
         review_timer = None
         reviewed_hashes = ()
+        wait_code = "EXPORT_PREVIEW_TIMEOUT"
+
+        def retry_review(code):
+            nonlocal review_timer, wait_code
+            wait_code = code
+            review_timer = root.after(POLL_INTERVAL_MS, review_when_ready)
 
         def review_when_ready():
             nonlocal review_timer, reviewed_hashes, dismissed
@@ -1257,8 +1284,8 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
                 if state["failure"] is not None:
                     _destroy_after_failure(root)
                     return
-                _check(state["active_root"] is root and time.monotonic() < review_deadline,
-                       "EXPORT", "EXPORT_PREVIEW_TIMEOUT")
+                _check(state["active_root"] is root, "EXPORT", "EXPORT_PREVIEW_ROOT_CHANGED")
+                _check(time.monotonic() < review_deadline, "EXPORT", wait_code)
                 previews = [
                     widget for widget in root.winfo_children()
                     if widget not in existing_children and isinstance(widget, tk.Toplevel)
@@ -1268,14 +1295,19 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
                 _check(len(previews) <= 1, "EXPORT", "EXPORT_PREVIEW_NOT_UNIQUE")
                 dialog = previews[0] if previews else None
                 if dialog is None or not dialog.winfo_viewable() or root.grab_current() is not dialog:
-                    review_timer = root.after(POLL_INTERVAL_MS, review_when_ready)
+                    retry_review("EXPORT_PREVIEW_TIMEOUT")
                     return
-                if decision == "escape":
-                    focused = dialog.focus_get()
-                    if focused is None or focused is not dialog.focus_lastfor():
-                        review_timer = root.after(POLL_INTERVAL_MS, review_when_ready)
+
+                controls = _export_preview_controls(dialog)
+                for code, button in controls.items():
+                    if button.winfo_ismapped() != 1 or button.winfo_viewable() != 1:
+                        retry_review(code + "_MAP_TIMEOUT")
                         return
-                reviewed_hashes = _review_export_dialog(dialog, decision)
+                if dialog.focus_get() is not controls["PREVIEW_CANCEL"]:
+                    retry_review("PREVIEW_CANCEL_FOCUS_TIMEOUT")
+                    return
+
+                reviewed_hashes = _review_export_dialog(dialog, decision, controls)
                 _check(dialog.winfo_exists() == 0, "EXPORT", "EXPORT_PREVIEW_NOT_DISMISSED")
                 dismissed = True
                 state["confirmation_titles"].append("Review local export")

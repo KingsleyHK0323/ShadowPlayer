@@ -149,6 +149,8 @@ python -B -m unittest discover -s tests/python -t . -v
 
 The next candidate is **Snapshot Version 1.0.2**, with planned tag `Snapshot-v1.0.2`. See the [Windows candidate guide](packaging/windows/beta/ReleaseInstructions.md) for the x64 Setup and MSI, and the [Linux packaging notes](packaging/linux/README.md) for the Ubuntu 24.04 x86-64 DEB and tar.gz. <!-- OpenAI-Codex_SourceCode01 -->
 
+The Linux package inventory checker starts at the root of the path being checked, including when that path is on a different Windows drive. After data verification, a trusted `Source_Code` push can provide a source SBOM artifact for manual review. It is keyed to the commit SHA and retained for three days in GitHub Actions. It stays out of Release attachments. Installation acceptance and the installed-file inventory require separate evidence. <!-- OpenAI-Codex_SourceCode01 -->
+
 The Windows and Linux development builds share six pages. Use **Home**, **Game Monitor**, **Teach**, **Imitate**, **AI assist** and **Learning data**. **Settings → Display language** offers English (US), English (UK), Hong Kong and Taiwan Traditional Chinese, and Simplified Chinese. Teach controls, guidance and score labels use those five languages. Remembering your language requires preference storage and is separate from accepting the notice. The Quick start above applies to the published Windows x64 Snapshot v1.0.1.
 
 In **Game Monitor**, the controller option uses **WinMM slot 0** on Windows and **Linux index 0** on Linux. The separate **Practice** round uses a fixed controller slot 0. In **Teach → Input device settings…**, use **Joystick slot and control mapping** to select the slot and controls for each device for the current session. <!-- OpenAI-Codex_SourceCode01 -->

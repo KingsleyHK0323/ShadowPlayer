@@ -477,14 +477,22 @@ class LinuxReleaseAssetTests(unittest.TestCase):
         with self.assertRaisesRegex(OutputError, "untracked asset"):
             _collect_asset_closure(self.site, self.tracked | {other}, {other})
         (self.site / other).write_text('fetch("data/latest-release.json");', encoding="utf-8")
-        with self.assertRaisesRegex(OutputError, "untracked asset: assets/data/latest-release.json"):
+        with self.assertRaisesRegex(
+            OutputError,
+            r"^Linux and current Windows release metadata must not use asset aliases: assets/data/latest-release\.json$",
+        ):
             _collect_asset_closure(self.site, self.tracked | {other}, {other})
+        legacy_tracked = {"404.html", other}
+        with self.assertRaisesRegex(
+            OutputError, r"^A public page references an untracked asset: assets/data/latest-release\.json$"
+        ):
+            _collect_asset_closure(self.site, legacy_tracked, {other})
         (self.site / other).write_text('fetch("version.json");', encoding="utf-8")
         with self.assertRaisesRegex(OutputError, "must not use asset aliases"):
             _collect_asset_closure(self.site, self.tracked | {other}, {other})
         # A legacy checkout without the Linux loader still follows the existing rules.
         (self.site / self.inventory_path).write_text("{}", encoding="utf-8")
-        self.assertEqual(_collect_asset_closure(self.site, {"404.html", other}, {other}), set())
+        self.assertEqual(_collect_asset_closure(self.site, legacy_tracked, {other}), set())
 
 
 class SitemapTests(unittest.TestCase):

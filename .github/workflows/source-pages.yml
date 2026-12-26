@@ -359,6 +359,23 @@ jobs:
         with:
           path: ${{ steps.prepare.outputs.out }}
 
+      # OpenAI-Codex_GitHubREPOManager02
+      - name: Upload the verified source SBOM for manual review
+        if: >-
+          ${{ success() &&
+          github.repository == 'KingsleyHK0323/ShadowPlayer' &&
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/Source_Code' &&
+          steps.prepare.outputs.source_sha == github.sha &&
+          steps.verify.outputs.verified == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: shadowplayer-source-sbom-${{ steps.prepare.outputs.source_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.prepare.outputs.out }}/docs/sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 3
+
   deploy:
     name: Deploy to GitHub Pages
     needs: package

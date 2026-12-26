@@ -9,6 +9,9 @@ The planned tag is `Snapshot-v1.0.2`. The published Windows x64 Snapshot remains
 - Prepare Ubuntu 24.04 x86-64 DEB and tar.gz candidates with their SHA-256 checksums. Plan X11 UI checks under Xvfb, package and archive install checks, and learning-file exchange with Windows. Keep Linux release and installed-inventory metadata separate from Windows metadata on Pages.
 - Update nested viewport focus checks for the full 480 × 300 Teach board. Retain hosted narrow-window checks and diagnostics for Imitate and Settings. Physical devices and external games still require acceptance testing.
 - Record verified Windows Python suite counts before the runner replays captured diagnostics. Use verified step metadata when the job log is unavailable. Leave unverified totals unavailable and keep suite counts separate from the overall workflow result.
+- Check Linux package inventory paths from their own filesystem roots so cross-drive checks on Windows use the intended files.
+- Allow trusted `Source_Code` pushes to upload the verified source SBOM for manual review. Keep the commit-specific GitHub Actions artifact for three days, outside Release attachments. Installation acceptance and the installed-file inventory require separate evidence.
+- Retain the Imitate focus callback across test resets. During Teach export checks, wait for the preview controls to appear and Cancel to receive focus, then verify reachability.
 
 <!-- Signature: OpenAI-Codex_SourceCode01 -->
 

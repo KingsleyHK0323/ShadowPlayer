@@ -73,6 +73,23 @@ class LinuxSnapshotIdentityTests(unittest.TestCase):
                     with self.assertRaisesRegex(linux_inventory.InventoryError, "^artifact_names$"):
                         linux_inventory.artifact_hashes(root)
 
+    def test_inventory_regular_rejects_missing_and_unsafe_paths(self):
+        # OpenAI-Codex_SourceCode05
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve(strict=True)
+            file_name = linux_inventory.SUMS
+            with self.assertRaisesRegex(linux_inventory.InventoryError, "^missing_path$"):
+                linux_inventory.regular(root / file_name, 1024)
+
+            for form, path in (
+                ("relative", Path(file_name)),
+                ("parent traversal", root / ".." / root.name / file_name),
+            ):
+                with self.subTest(form=form), self.assertRaisesRegex(
+                    linux_inventory.InventoryError, "^unsafe_path$",
+                ):
+                    linux_inventory.regular(path, 1024)
+
 
 class PythonNoticeTests(unittest.TestCase):
     def setUp(self):
