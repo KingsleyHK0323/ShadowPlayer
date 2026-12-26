@@ -421,10 +421,15 @@ class DesktopShell:
         except (KeyError, tk.TclError):
             pass
 
-    def _layout_navigation(self, width):
-        self._nav_toggle.configure(text=shell_text(
+    def _refresh_navigation_caption(self):
+        caption = shell_text(
             "Collapse navigation" if self._nav_visible else "Expand navigation", self._language,
-        ))
+        )
+        if str(self._nav_toggle.cget("text")) != caption:
+            self._nav_toggle.configure(text=caption)
+
+    def _layout_navigation(self, width):
+        self._refresh_navigation_caption()
         if self._nav_visible:
             self.sidebar.grid()
             self.host.grid_configure(column=1, columnspan=1, padx=(0, 8))
@@ -471,15 +476,25 @@ class DesktopShell:
         return widget
 
     def refresh_text(self, code):
+        previous_language = self._language
         self._language = code
-        self._nav_toggle.configure(text=shell_text(
-            "Collapse navigation" if self._nav_visible else "Expand navigation", code,
-        ))
+        self._refresh_navigation_caption()
         parents = set()
         for widget, source in self._localized:
             try:
-                widget.configure(text=shell_text(source, code))
-                parents.add(widget.master)
+                parent = widget.master
+                caption = shell_text(source, code)
+                if str(widget.cget("text")) != caption:
+                    # A synchronous reflow will refresh wrapped buttons whose translation is unchanged.
+                    keep_wrapped = (
+                        isinstance(widget, ttk.Button)
+                        and caption == shell_text(source, previous_language)
+                        and isinstance(parent, (tk.Frame, ttk.Frame, tk.Toplevel))
+                        and parent.winfo_width() > 1
+                    )
+                    if not keep_wrapped:
+                        widget.configure(text=caption)
+                parents.add(parent)
             except tk.TclError:
                 pass
         for parent in parents:
@@ -539,6 +554,8 @@ class DesktopShell:
             if navigation:
                 self._nav_layout_scale = scale
             padding_cache = {}
+            # OpenAI-Codex_SourceCode01: named font metrics can change between reflows.
+            measured_widths = {}
             for child in widget.winfo_children():
                 source = next((text for item, text in self._localized if item is child), None)
                 if source is not None and isinstance(child, ttk.Button):
@@ -546,9 +563,13 @@ class DesktopShell:
                         scale = self._scale()
                     style = str(child.cget("style")) or "TButton"
                     font = ttk.Style(child).lookup(style, "font") or "TkDefaultFont"
+                    font_key = str(font)
 
                     def measure(text):
-                        return int(child.tk.call("font", "measure", font, text))
+                        key = (font_key, text)
+                        if key not in measured_widths:
+                            measured_widths[key] = int(child.tk.call("font", "measure", font, text))
+                        return measured_widths[key]
 
                     def measure_padding(image="", image_width=0):
                         return self._measure_button_padding(style, measure, padding_cache, image, image_width)

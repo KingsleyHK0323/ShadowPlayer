@@ -181,6 +181,75 @@ class DesktopThemeStateTests(unittest.TestCase):
         self.assert_border(name, disabled, self.colors["border"])
 
 
+# OpenAI-Codex_SourceCode02: verify font selection without creating a Tk root.
+class DesktopThemeFontTests(unittest.TestCase):
+    def test_each_application_enumerates_families_once_and_refreshes_the_snapshot(self):
+        style = _StyleRecorder()
+        root = Mock()
+        other_root = Mock()
+        fallback = Mock()
+        fallback.actual.return_value = "Tk Default Family"
+        cases = (
+            (
+                root, "zh-HK", 96.0,
+                ("Courier New", "Noto Sans CJK TC", "microsoft jhenghei ui",
+                 "Noto Sans CJK SC", "MICROSOFT JhengHei UI", "cascadia mono"),
+                "MICROSOFT JhengHei UI", "Cascadia Mono", (12, 8),
+            ),
+            (
+                root, "zh-TW", 96.0,
+                ("Noto Sans TC", "noto sans CJK TC", "courier new"),
+                "noto sans CJK TC", "Courier New", (12, 8),
+            ),
+            (
+                root, "zh-CN", 144.0,
+                ("Noto Sans CJK SC", "Microsoft JhengHei UI", "microsoft YaHei UI",
+                 "DejaVu Sans Mono", "consolas"),
+                "microsoft YaHei UI", "Consolas", (18, 12),
+            ),
+            (
+                other_root, "en-GB", 144.0, ("Unrelated Family",),
+                "Tk Default Family", "TkFixedFont", (18, 12),
+            ),
+        )
+        with (
+            patch.object(desktop_theme.ttk, "Style", return_value=style),
+            patch.object(desktop_theme.tkfont, "families") as families,
+            patch.object(desktop_theme.tkfont, "nametofont", return_value=fallback) as named_font,
+        ):
+            for window, locale, dpi, installed, body, mono, padding in cases:
+                with self.subTest(locale=locale, dpi=dpi):
+                    families.reset_mock()
+                    families.return_value = installed
+                    window.winfo_fpixels.return_value = dpi
+                    resources = desktop_theme.apply_desktop_theme(window, locale)
+                    families.assert_called_once_with(window)
+                    self.assertEqual(resources["family"], body)
+                    self.assertEqual(style.lookup(".", "font"), (body, 11))
+                    self.assertEqual(style.lookup("Code.TLabel", "font"), (mono, 10))
+                    self.assertEqual(style.lookup("TButton", "padding"), padding)
+            named_font.assert_called_once_with("TkDefaultFont", root=other_root)
+            fallback.actual.assert_called_once_with("family")
+
+    def test_standalone_family_lookup_retains_default_order_and_tk_fallback(self):
+        root = Mock()
+        fallback = Mock()
+        fallback.actual.return_value = "Default With Original Case"
+        with (
+            patch.object(desktop_theme.tkfont, "families", side_effect=[("Arial", "noto sans"), ()]) as families,
+            patch.object(desktop_theme.tkfont, "nametofont", return_value=fallback) as named_font,
+        ):
+            self.assertEqual(desktop_theme.font_family_for_locale(root), "noto sans")
+            families.assert_called_once_with(root)
+            named_font.assert_not_called()
+
+            families.reset_mock()
+            self.assertEqual(desktop_theme.font_family_for_locale(root, "zh_Hans"), "Default With Original Case")
+            families.assert_called_once_with(root)
+            named_font.assert_called_once_with("TkDefaultFont", root=root)
+            fallback.actual.assert_called_once_with("family")
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -4,10 +4,12 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import MagicMock, Mock, call, patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import verify_shell_common as common
 from verify_app_shell_ui import _CheckFailure, _DriverPhase, _UiBudget
 from verify_shell_common import ShellLayoutTrace, _drain_tk_events
 
@@ -156,6 +158,123 @@ class TestShellLayoutTimeout(unittest.TestCase):
             )
         self.assertEqual(failure.exception.stage, "SETTINGS_LAYOUT")
         self.assertTrue(failure.exception.code.startswith("UI_PHASE_TIMEOUT_"))
+
+
+# OpenAI-Codex_SourceCode04
+class TestShellLookupCost(unittest.TestCase):
+    def setUp(self):
+        self.root = MagicMock(winfo_width=Mock(return_value=720), winfo_height=Mock(return_value=540))
+        self.root.__str__.return_value = "."
+        self.root.tk.splitlist.side_effect = tuple
+        self.root.tk.call.side_effect = self.read_tree
+        self.widgets = {}
+        self.native_only = []
+        self.root.nametowidget.side_effect = lambda name: self.widgets[name][0]
+        self.sidebar = Mock()
+        self.sidebar.winfo_children.side_effect = lambda: [
+            widget for widget, _kind, _options in self.widgets.values() if widget.master is self.sidebar
+        ]
+
+    def read_tree(self, *args):
+        if args == ("tk", "scaling"):
+            return 4 / 3
+        command, query, path, mode, selected_style = args
+        self.assertEqual((command, query, path, selected_style),
+                         ("apply", common._SHELL_TREE_QUERY, ".", common.SELECTED_STYLE))
+        if mode == "all":
+            return (*self.widgets, *self.native_only)
+        if mode == "buttons":
+            return tuple((path, kind) for path, (_widget, kind, _options) in self.widgets.items())
+        self.assertEqual(mode, "selected")
+        return tuple(
+            path for path, (_widget, kind, options) in self.widgets.items()
+            if kind == "TButton" and options["style"] == selected_style
+        )
+
+    def add_button(self, path, text, *, style="", master=None, visible=1):
+        widget = Mock(master=master, winfo_viewable=Mock(return_value=visible))
+        widget.winfo_class.return_value = "TButton"
+        widget.winfo_toplevel.return_value = self.root
+        widget.instate.return_value = False
+        options = {"textvariable": "", "text": text, "style": style}
+        widget.cget.side_effect = options.__getitem__
+        self.widgets[path] = (widget, "TButton", options)
+        return widget
+
+    def test_navigation_reads_each_sibling_caption_once_and_rechecks_after_changes(self):
+        labels = ("Home", "Teach", "Imitate", "Game Monitor", "AI assist", "Learning data")
+        controls = [
+            self.add_button(f".nav{i}", label, master=self.sidebar,
+                            style=common.SELECTED_STYLE if i == 0 else "")
+            for i, label in enumerate(labels)
+        ]
+        self.widgets[".nav1"][2].update(textvariable="::teach")
+        controls[1].getvar.return_value = "Teach"
+        with patch.object(common, "_shell_caption", side_effect=lambda caption: caption):
+            self.assertEqual(common.navigation(self.root, labels), dict(zip(labels, controls, strict=True)))
+            self.root.tk.call.assert_called_once_with(
+                "apply", common._SHELL_TREE_QUERY, ".", "selected", common.SELECTED_STYLE,
+            )
+            self.sidebar.winfo_children.assert_called_once_with()
+            for i, widget in enumerate(controls):
+                calls = [call("textvariable")] if i == 1 else [call("textvariable"), call("text")]
+                self.assertEqual(widget.cget.call_args_list, calls)
+            controls[1].getvar.assert_called_once_with("::teach")
+
+        replacement = self.add_button(".nav1", "示範", master=self.sidebar)
+        with patch.object(common, "_shell_caption",
+                          side_effect=lambda caption: "示範" if caption == "Teach" else caption):
+            self.assertIs(common.navigation(self.root, labels)["Teach"], replacement)
+            self.add_button(".duplicate_caption", "示範", master=self.sidebar, visible=0)
+            with self.assertRaises(common.ShellCheckFailure) as failure:
+                common.navigation(self.root, labels)
+            self.assertEqual(failure.exception.code, "NAVIGATION_BUTTON_NOT_UNIQUE")
+
+        self.add_button(".hidden_selected", "Home", style=common.SELECTED_STYLE, visible=0)
+        with self.assertRaises(common.ShellCheckFailure) as failure:
+            common.navigation(self.root, labels)
+        self.assertEqual(failure.exception.code, "SELECTED_NAVIGATION_NOT_UNIQUE")
+
+    def test_toggle_rereads_live_text_and_rejects_a_hidden_duplicate(self):
+        toggle = self.add_button(".toggle", "Expand\nnavigation")
+        other = self.add_button(".action", "Save")
+        with patch.object(common, "_shell_caption", side_effect=lambda caption: caption):
+            self.assertIs(common._navigation_toggle(self.root)[0], toggle)
+            for item in (toggle, other):
+                self.assertEqual(item.cget.call_args_list, [call("textvariable"), call("text")])
+            toggle.instate.assert_called_once_with(("disabled",))
+
+            self.widgets[".toggle"][2]["text"] = "Save"
+            with self.assertRaises(common.ShellCheckFailure) as missing:
+                common._navigation_toggle(self.root)
+            self.assertEqual(missing.exception.code, "TOGGLE_NOT_UNIQUE")
+
+            self.widgets[".toggle"][2]["text"] = "Collapse navigation"
+            self.assertEqual(common._navigation_toggle(self.root)[3], "Collapse navigation")
+            self.add_button(".hidden_toggle", "Expand navigation", visible=0)
+            with self.assertRaises(common.ShellCheckFailure) as failure:
+                common._navigation_toggle(self.root)
+            self.assertEqual(failure.exception.code, "TOGGLE_NOT_UNIQUE")
+
+    def test_tree_query_errors_propagate(self):
+        error = RuntimeError("Synthetic Tk tree failure")
+        self.root.tk.call.side_effect = error
+        with self.assertRaises(RuntimeError) as failure:
+            list(common._shell_tree(self.root, "buttons"))
+        self.assertIs(failure.exception, error)
+
+    def test_tab_traversal_keeps_the_native_focus_events_and_finishes_the_cycle(self):
+        first = self.add_button(".first", "Home")
+        second = self.add_button(".second", "Teach")
+        self.native_only.append(".tcl_only")
+        self.root.focus_get.side_effect = (first, second, second, first, first, second)
+        self.assertEqual(common._tab_traversal(self.root), {first, second})
+        self.root.tk.call.assert_called_once_with(
+            "apply", common._SHELL_TREE_QUERY, ".", "all", common.SELECTED_STYLE,
+        )
+        self.assertEqual(first.event_generate.call_args_list, [call("<KeyPress-Tab>", when="tail")] * 2)
+        second.event_generate.assert_called_once_with("<KeyPress-Tab>", when="tail")
+        self.assertEqual(self.root.update.call_count, 3)
 
 
 if __name__ == "__main__":

@@ -148,6 +148,43 @@ def widgets(parent):
         yield from widgets(child)
 
 
+# OpenAI-Codex_SourceCode04
+_SHELL_TREE_QUERY = ("parent mode selectedStyle", """
+    set pending [lreverse [winfo children $parent]]
+    set result {}
+    while {[llength $pending]} {
+        set child [lindex $pending end]
+        set pending [lreplace $pending end end]
+        if {$mode eq "all"} {
+            lappend result $child
+        } else {
+            set kind [winfo class $child]
+            if {$mode eq "selected"} {
+                if {$kind eq "TButton" && [$child cget -style] eq $selectedStyle} {
+                    lappend result $child
+                }
+            } elseif {$kind eq "Button" || $kind eq "TButton"} {
+                lappend result [list $child $kind]
+            }
+        }
+        lappend pending {*}[lreverse [winfo children $child]]
+    }
+    return $result
+""")
+
+
+def _shell_tree(root, mode):
+    """Read the owned Tk tree in one call, keeping hidden widgets in scope."""
+    rows = root.tk.call("apply", _SHELL_TREE_QUERY, str(root), mode, SELECTED_STYLE)
+    for row in root.tk.splitlist(rows):
+        path, kind = root.tk.splitlist(row) if mode == "buttons" else (row, "")
+        try:
+            widget = root.nametowidget(str(path))
+        except KeyError:
+            continue  # Tkinter's winfo_children also omits Tcl-only widgets.
+        yield widget, str(kind)
+
+
 def displayed_text(widget):
     try:
         variable = str(widget.cget("textvariable"))
@@ -187,18 +224,29 @@ def button(parent, label, *, direct=False, allow_wrap=False):
     return matches[0]
 
 
+def _buttons_by_caption(items, captions):
+    """Match a fresh read of each caption against all captions at this UI checkpoint."""
+    matches = {caption: [] for caption in captions}
+    for item in items:
+        visible = displayed_text(item)
+        for caption, candidates in matches.items():
+            if _caption_matches(visible, caption):
+                candidates.append(item)
+    return matches
+
+
 def navigation(root, labels):
-    selected = [
-        child for child in widgets(root)
-        if child.winfo_class() == "TButton"
-        and str(child.cget("style")) == SELECTED_STYLE
-    ]
+    selected = [item for item, _kind in _shell_tree(root, "selected")]
     if len(selected) != 1:
         raise ShellCheckFailure("SHELL_NAVIGATION", "SELECTED_NAVIGATION_NOT_UNIQUE", root)
     parent = selected[0].master
     try:
-        return {label: button(parent, _shell_caption(label), direct=True, allow_wrap=True)
-                for label in labels}
+        captions = {label: _shell_caption(label) for label in labels}
+        siblings = (item for item in parent.winfo_children() if item.winfo_class() in ("Button", "TButton"))
+        matches = _buttons_by_caption(siblings, captions.values())
+        if any(len(items) != 1 for items in matches.values()):
+            raise AssertionError("Shell button is missing or ambiguous")
+        return {label: matches[caption][0] for label, caption in captions.items()}
     except AssertionError:
         raise ShellCheckFailure("SHELL_NAVIGATION", "NAVIGATION_BUTTON_NOT_UNIQUE", root) from None
 
@@ -224,27 +272,27 @@ def _shell_caption(source):
 def _navigation_toggle(root):
     expanded = _shell_caption("Collapse navigation")
     collapsed = _shell_caption("Expand navigation")
-    matches = [
-        item for item in widgets(root)
-        if item.winfo_class() in ("Button", "TButton")
-        and any(_caption_matches(displayed_text(item), caption) for caption in (expanded, collapsed))
-    ]
+    matches = []
+    for item, kind in _shell_tree(root, "buttons"):
+        visible = displayed_text(item)
+        if any(_caption_matches(visible, caption) for caption in (expanded, collapsed)):
+            matches.append((item, kind, visible))
     if len(matches) != 1:
         raise ShellCheckFailure("SHELL_NAVIGATION", "TOGGLE_NOT_UNIQUE", root)
-    toggle = matches[0]
-    disabled = (toggle.instate(("disabled",)) if toggle.winfo_class() == "TButton"
+    toggle, kind, visible = matches[0]
+    disabled = (toggle.instate(("disabled",)) if kind == "TButton"
                 else str(toggle.cget("state")) == "disabled")
     if toggle.winfo_viewable() != 1 or disabled:
         raise ShellCheckFailure("SHELL_NAVIGATION", "TOGGLE_UNAVAILABLE", root)
-    return toggle, expanded, collapsed
+    return toggle, expanded, collapsed, visible
 
 
 def _set_navigation_visibility(root, nav_button, visible):
     # Deliver Configure and Map/Unmap events before reading the paired state.
     _layout_update(root)
-    toggle, expanded, collapsed = _navigation_toggle(root)
+    toggle, expanded, collapsed, caption = _navigation_toggle(root)
     currently_visible = nav_button.winfo_viewable() == 1
-    if not _caption_matches(displayed_text(toggle), expanded if currently_visible else collapsed):
+    if not _caption_matches(caption, expanded if currently_visible else collapsed):
         raise ShellCheckFailure("SHELL_NAVIGATION", "TOGGLE_CAPTION_BEFORE_INVOCATION", root)
     if currently_visible != visible:
         reveal(root, toggle, target="NAV_TOGGLE")
@@ -664,7 +712,7 @@ def _resize(root, width, height, *, geometry=None):
 def _tab_traversal(root, *, stop_at=None, on_focus=None):
     """Send Tk Tab events to actual focus and require a complete, bounded cycle."""
     visited = set()
-    limit = sum(1 for _item in widgets(root)) + 2
+    limit = sum(1 for _item in _shell_tree(root, "all")) + 2
     for _ in range(limit):
         previous = root.focus_get()
         if previous is None or previous.winfo_toplevel() is not root:
@@ -719,13 +767,6 @@ def _check_active_page_tab_order(root, labels, initial):
         if str(nav[page].cget("style")) != SELECTED_STYLE:
             raise AssertionError("Page navigation did not select the intended page")
 
-    def named_control(label):
-        matches = [item for item in widgets(root) if item.winfo_class() in ("TButton", "Button")
-                   and _caption_matches(displayed_text(item), label)]
-        if len(matches) != 1:
-            raise AssertionError("A page focus witness is missing or ambiguous")
-        return matches[0]
-
     def check_page(active, pages, *, required=None):
         visited = _tab_traversal(root)
         if required is not None and required not in visited:
@@ -745,8 +786,14 @@ def _check_active_page_tab_order(root, labels, initial):
     try:
         if initial != "home":
             activate("home")
-        home_control = named_control(_shell_caption("Check for updates…"))
-        teach_control = named_control(display_language.text("Start Teach", display_language.current()))
+        home_label = _shell_caption("Check for updates…")
+        teach_label = display_language.text("Start Teach", display_language.current())
+        witnesses = _buttons_by_caption(
+            (item for item, _kind in _shell_tree(root, "buttons")), (home_label, teach_label),
+        )
+        if any(len(items) != 1 for items in witnesses.values()):
+            raise AssertionError("A page focus witness is missing or ambiguous")
+        home_control, teach_control = witnesses[home_label][0], witnesses[teach_label][0]
         home_page, teach_page, pages = _page_hosts(home_control, teach_control, len(labels))
         root.focus_force()  # Activate only the hosted test's own Tk toplevel.
         _layout_update(root)
@@ -765,8 +812,8 @@ def _check_active_page_tab_order(root, labels, initial):
 def _exercise_scaled_narrow_navigation(root, nav, initial):
     """Open the collapsed sidebar through its real keyboard focus route."""
     _layout_update(root)
-    toggle, expanded, collapsed = _navigation_toggle(root)
-    if nav[initial].winfo_viewable() or not _caption_matches(displayed_text(toggle), collapsed):
+    toggle, expanded, collapsed, caption = _navigation_toggle(root)
+    if nav[initial].winfo_viewable() or not _caption_matches(caption, collapsed):
         raise ShellCheckFailure("SHELL_NAVIGATION", "NARROW_SIDEBAR_NOT_COLLAPSED", root)
     reveal(root, toggle, target="NAV_TOGGLE")
     root.focus_force()  # Activate only the hosted test's own Tk toplevel.

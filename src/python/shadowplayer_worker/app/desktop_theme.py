@@ -74,17 +74,25 @@ STYLE_NAMES = (
 )
 
 
-def font_family_for_locale(root, locale="en"):
-    """Choose an installed family, falling back to Tk's default family."""
+# OpenAI-Codex_SourceCode02: share one installed-family snapshot within each theme application.
+def _available_font_families(root):
+    return {name.casefold(): name for name in tkfont.families(root)}
+
+
+def _select_font_family(root, locale, available):
     tag = str(locale or "en").replace("_", "-").lower()
     key = "zh-Hant" if tag in ("zh-hant", "zh-tw", "zh-hk", "zh-mo") else (
         "zh-Hans" if tag in ("zh", "zh-hans", "zh-cn", "zh-sg") else tag.split("-")[0]
     )
-    available = {name.casefold(): name for name in tkfont.families(root)}
     for name in FONT_FAMILIES.get(key, ()) + FONT_FAMILIES["default"]:
         if name.casefold() in available:
             return available[name.casefold()]
     return tkfont.nametofont("TkDefaultFont", root=root).actual("family")
+
+
+def font_family_for_locale(root, locale="en"):
+    """Choose an installed family, falling back to Tk's default family."""
+    return _select_font_family(root, locale, _available_font_families(root))
 
 
 def apply_desktop_theme(root, locale="en"):
@@ -93,14 +101,15 @@ def apply_desktop_theme(root, locale="en"):
     if "clam" in style.theme_names():
         style.theme_use("clam")
     c = COLORS
-    family = font_family_for_locale(root, locale)
+    available = _available_font_families(root)
+    family = _select_font_family(root, locale, available)
     body = (family, FONT_POINTS["body"])
     small = (family, FONT_POINTS["small"])
     section = (family, FONT_POINTS["section"], "bold")
     title = (family, FONT_POINTS["title"], "bold")
     mono_family = next(
         (name for name in ("Cascadia Mono", "Consolas", "DejaVu Sans Mono", "Courier New")
-         if name.casefold() in {f.casefold() for f in tkfont.families(root)}),
+         if name.casefold() in available),
         "TkFixedFont",
     )
     scale = max(0.75, root.winfo_fpixels("1i") / 96.0)

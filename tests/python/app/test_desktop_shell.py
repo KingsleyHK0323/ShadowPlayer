@@ -472,6 +472,60 @@ class DesktopShellGeometryTests(unittest.TestCase):
             shell._reflow_children(frame, 220)
         self.assertEqual(button.caption, "Settings")
 
+    def test_navigation_measures_each_font_and_text_once_per_reflow(self):
+        # OpenAI-Codex_SourceCode01
+        font_width = {"NavFont": 5, "OtherFont": 5}
+        tk = Mock()
+        tk.call.side_effect = lambda _command, _operation, font, text: len(text) * font_width[font]
+
+        class Button:
+            def __init__(self, style):
+                self.style = style
+                self.caption = "Home"
+                self.tk = tk
+
+            def cget(self, option):
+                return self.style if option == "style" else self.caption
+
+            def configure(self, *, text):
+                self.caption = text
+
+        buttons = (Button("TButton"), Button("Accent.TButton"), Button("SelectedNav.TButton"))
+
+        class Frame:
+            def winfo_children(self):
+                return buttons
+
+        shell = object.__new__(desktop_shell.DesktopShell)
+        shell.root = Mock()
+        shell.root.winfo_fpixels.return_value = 96
+        shell._nav_content = Frame()
+        shell._localized = [(button, "Home") for button in buttons]
+        shell._language = "en-US"
+        shell._nav_icon_pages = dict(zip(buttons, ("home", "teach", "imitate"), strict=True))
+        shell._navigation_button_padding = Mock(return_value=10)
+        style = Mock()
+        style.lookup.side_effect = (
+            lambda name, _option: "OtherFont" if name == "Accent.TButton" else "NavFont"
+        )
+
+        with patch.multiple(desktop_shell.ttk, Frame=Frame, Button=Button, Style=Mock(return_value=style)):
+            shell._reflow_children(shell._nav_content, 30)
+            self.assertEqual([button.caption for button in buttons], ["Home", "Home", "Home"])
+            self.assertCountEqual(
+                [call.args for call in tk.call.call_args_list],
+                [("font", "measure", font, text)
+                 for font in font_width for text in ("H", "o", "m", "e", "Home")],
+            )
+            tk.call.reset_mock()
+            font_width["NavFont"] = 10  # The same Tk font name now has a different size.
+            shell._reflow_children(shell._nav_content, 30)
+            self.assertEqual([button.caption for button in buttons], ["Ho\nme", "Home", "Ho\nme"])
+            measurements = [call.args for call in tk.call.call_args_list]
+            self.assertEqual(len(measurements), len(set(measurements)))
+            self.assertIn(("font", "measure", "NavFont", "Home"), measurements)
+            self.assertIn(("font", "measure", "OtherFont", "Home"), measurements)
+
     # OpenAI-Codex_SourceCode04: simulate ttk minimum requests and Configure feedback.
     def test_navigation_wrap_and_icons_follow_geometry_instead_of_its_previous_layout(self):
         source = "Learning data"
@@ -598,7 +652,16 @@ class DesktopShellGeometryTests(unittest.TestCase):
             self.assertIs(shell._nav_attached_images[button], initial_image)
             self.assertEqual(render.call_count, 1)
 
+            button.configure.reset_mock()
+            shell._nav_toggle.cget.return_value = "Collapse navigation"
+            shell._nav_toggle.configure.reset_mock()
+            shell.refresh_text("en-GB")
+            self.assertEqual(button.cget("text"), selected_caption)
+            button.configure.assert_not_called()
+            shell._nav_toggle.configure.assert_not_called()
+
             shell.refresh_text("zh-HK")
+            shell._nav_toggle.configure.assert_called_once_with(text="收合導覽")
             check_fit(shell_text(source, "zh-HK"), 110, with_icon=True)
             resize(250)
             dpi[0] = 2
