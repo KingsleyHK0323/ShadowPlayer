@@ -35,7 +35,7 @@ import time
 
 REPOSITORY = "KingsleyHK0323/ShadowPlayer"
 EXPECTED_NOTICE_TITLE_PARTS = (
-    "ShadowPlayer Snapshot v1.0.1",
+    "ShadowPlayer Snapshot v1.0.2",
     "Terms, privacy and data use",
 )
 PRACTICE_WINDOW_TITLE = "ShadowPlayer Practice"
@@ -770,3 +770,4 @@ if __name__ == "__main__":
 
 # OpenAI-Codex_linux_launch_qa
 # Signature: OpenAI-Codex_SourceCode03
+# Signature: OpenAI-Codex_Snapshot102_SC04

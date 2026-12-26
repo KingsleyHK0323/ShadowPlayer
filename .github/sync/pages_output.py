@@ -1,6 +1,7 @@
 """Build a bounded GitHub Pages output from tracked public website artifacts."""
 
 # Modified by: OpenAI-Codex_pages_output45
+# Modified by: OpenAI-Codex_GitHubREPOManager01
 
 from __future__ import annotations
 
@@ -169,6 +170,17 @@ RELEASE_GENERATED_ROOT_REFERENCES = frozenset(
         "data/tests.json",
         "docs/sbom.cdx.json",
     }
+)
+LINUX_RELEASE_MODULE = "assets/linux-release.mjs"
+LINUX_METADATA_PATHS = frozenset({"assets/linux-release.json", "assets/installed-linux.json"})
+LINUX_METADATA_REFERENCES = frozenset("./" + PurePosixPath(path).name for path in LINUX_METADATA_PATHS)
+LINUX_REFERENCE_FILENAMES = frozenset({"linux-release.json", "installed-linux.json", "latest-release.json", "version.json"})
+LINUX_RELEASE_URL_DECLARATIONS_RE = re.compile(
+    r'(?m)^const ROOT = new URL\("\.\./", import\.meta\.url\);\r?\n'
+    r'const RELEASE_URL = new URL\("(?P<release>\./linux-release\.json)", import\.meta\.url\);\r?\n'
+    r'const INVENTORY_URL = new URL\("(?P<inventory>\./installed-linux\.json)", import\.meta\.url\);\r?\n'
+    r'const LATEST_RELEASE_URL = new URL\("(?P<latest>data/latest-release\.json)", ROOT\);\r?\n'
+    r'const VERSION_URL = new URL\("(?P<version>version\.json)", ROOT\);[ \t]*\r?$'
 )
 OPTIONAL_JS_REFERENCE_FEATURES = {
     ("assets/system.js", "effects/fx.js"): "effects",
@@ -530,11 +542,25 @@ def _extract_js_references(text: str, parent_path: str = "") -> tuple[str, ...]:
         contexts = list(ROUTE_DOWNLOAD_LABEL_RE.finditer(uncommented))
         if len(contexts) == 1 and _js_code_at_offset(uncommented, contexts[0].start()):
             download_span = contexts[0].span("label")
+    if parent_path == LINUX_RELEASE_MODULE:
+        declarations = list(LINUX_RELEASE_URL_DECLARATIONS_RE.finditer(uncommented))
+        if len(declarations) != 1 or not _js_code_at_offset(uncommented, declarations[0].start()):
+            raise OutputError("Linux release URLs must use the approved module and repository-root declarations")
+        declaration = declarations[0]
+        generated_linux_spans = {declaration.span("latest"), declaration.span("version")}
+        metadata_linux_spans = {declaration.span("release"), declaration.span("inventory")}
     found: list[str] = []
     for match in JS_RESOURCE_RE.finditer(uncommented):
         path = match.group("path")
         if download_span is not None and match.span("path") == download_span:
             continue
+        if parent_path == LINUX_RELEASE_MODULE:
+            if match.span("path") in generated_linux_spans:
+                # Pages generates these two root documents after copying tracked assets.
+                continue
+            filename = PurePosixPath(unquote(urlsplit(path).path)).name.casefold()
+            if filename in LINUX_REFERENCE_FILENAMES and match.span("path") not in metadata_linux_spans:
+                raise OutputError("Unexpected Linux release or Windows release-data reference in the Linux module")
         if urlsplit(path).path in label_references:
             prefix = uncommented[: match.start()]
             if not JS_LOAD_EXPRESSION_RE.search(prefix):
@@ -938,6 +964,34 @@ def _validate_public_document(relative: str, raw: bytes) -> None:
         raise OutputError(f"Source document failed public-English content checks: {relative}")
 
 
+def _is_linux_metadata_alias(relative: str) -> bool:
+    return (
+        relative.casefold().startswith("assets/")
+        and PurePosixPath(relative).name.casefold() in LINUX_REFERENCE_FILENAMES
+        and relative not in LINUX_METADATA_PATHS
+    )
+
+
+def _linux_metadata_present(site: Path, tracked: set[str]) -> bool:
+    """Accept no Linux publication files or the exact pair of tracked regular files."""
+    if any(_is_linux_metadata_alias(relative) for relative in tracked):
+        raise OutputError("Linux and current Windows release metadata must not use asset aliases")
+    present: set[str] = set()
+    for relative in sorted(LINUX_METADATA_PATHS):
+        path = _site_file(site, relative)
+        _assert_no_reparse_chain(path.parent, require_exists=True)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or _is_reparse_stat(info):
+            raise OutputError(f"Linux publication metadata must be a regular file: {relative}")
+        present.add(relative)
+    if present != tracked.intersection(LINUX_METADATA_PATHS) or (present and present != LINUX_METADATA_PATHS):
+        raise OutputError("Linux publication metadata must be absent or present together as two tracked files")
+    return bool(present)
+
+
 def _collect_asset_closure(
     site: Path,
     tracked: set[str],
@@ -946,6 +1000,8 @@ def _collect_asset_closure(
     allowed_video_paths: Iterable[str] = (),
 ) -> set[str]:
     selected: set[str] = set()
+    linux_module_tracked = LINUX_RELEASE_MODULE in tracked
+    linux_metadata_present = linux_module_tracked and _linux_metadata_present(site, tracked)
     page_sequence = tuple(page_paths)
     optional_features = _site_optional_features(site, tracked, page_sequence)
     queue: list[str] = list(page_sequence) + ["404.html"]
@@ -995,11 +1051,15 @@ def _collect_asset_closure(
                 continue
             if parent == "assets/releases.mjs" and unquote(candidate_path) in RELEASE_GENERATED_ROOT_REFERENCES:
                 continue
+            if parent == LINUX_RELEASE_MODULE and reference in LINUX_METADATA_REFERENCES and not linux_metadata_present:
+                continue
             if PurePosixPath(unquote(candidate_path)).suffix.casefold() not in MEDIA_REFERENCE_SUFFIXES:
                 continue
             relative = resolve_local_reference(parent, reference)
             if relative is None:
                 continue
+            if linux_module_tracked and _is_linux_metadata_alias(relative):
+                raise OutputError(f"Linux and current Windows release metadata must not use asset aliases: {relative}")
             if PurePosixPath(relative).name.casefold() in GENERATED_DATA_NAMES:
                 continue
             if relative.startswith("videos/"):

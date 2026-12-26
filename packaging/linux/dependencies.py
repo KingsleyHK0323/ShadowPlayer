@@ -26,7 +26,7 @@ PYTHON_VERSION = (3, 14, 11)
 MAX_METADATA_BYTES = 8 * 1024 * 1024
 MAX_WHEEL_BYTES = 256 * 1024 * 1024
 MAX_TOTAL_WHEEL_BYTES = 512 * 1024 * 1024
-USER_AGENT = "ShadowPlayer-Linux-Packaging/1.0.1"
+USER_AGENT = "ShadowPlayer-Linux-Packaging/1.0.2"
 
 PINNED_WHEELS = (
     ("altgraph", "altgraph", "0.17.5", "altgraph-0.17.5-py2.py3-none-any.whl",
@@ -292,3 +292,4 @@ if __name__ == "__main__":
 
 
 # OpenAI-Codex_linux_packaging
+# Signature: OpenAI-Codex_Snapshot102_SC04

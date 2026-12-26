@@ -22,10 +22,11 @@ import tempfile
 from dependencies import PINNED_WHEELS, PYTHON_VERSION
 
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
+PRODUCT_VERSION_LABEL = f"ShadowPlayer Snapshot v{VERSION}"
 ARCHITECTURE = "amd64"
-DEB_FILENAME = "ShadowPlayer_1.0.1_amd64.deb"
-TAR_FILENAME = "ShadowPlayer_1.0.1_linux-x86_64.tar.gz"
+DEB_FILENAME = f"ShadowPlayer_{VERSION}_amd64.deb"
+TAR_FILENAME = f"ShadowPlayer_{VERSION}_linux-x86_64.tar.gz"
 CHECKSUM_FILENAME = "SHA256SUMS-linux-x86_64.txt"
 MAX_NOTICE_FILE_BYTES = 2 * 1024 * 1024
 MAX_NOTICE_TOTAL_BYTES = 8 * 1024 * 1024
@@ -567,7 +568,7 @@ def _prepare_notices(notices_dir: Path) -> None:
     if len(staged) > MAX_NOTICE_FILES or sum(size for _name, size in staged) > MAX_NOTICE_TOTAL_BYTES:
         raise LinuxBuildError("The third-party notice set exceeds its size limits.")
     lines = [
-        "ShadowPlayer Snapshot v1.0.1 Linux x86-64 third-party notices.",
+        f"{PRODUCT_VERSION_LABEL} Linux x86-64 third-party notices.",
         "Original notice and license file contents are preserved in this directory.",
         "",
         "Pinned build distributions:",
@@ -1604,7 +1605,7 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
         "\n"
         "Package: shadowplayer\n"
         "Architecture: any\n"
-        "Description: ShadowPlayer Snapshot v1.0.1\n"
+        f"Description: {PRODUCT_VERSION_LABEL}\n"
         " Noncommercial desktop game-learning application.\n"
     )
     _write_exclusive(control_dir / "control", source_control.encode("utf-8"))
@@ -1832,7 +1833,7 @@ def _desktop_entry() -> bytes:
         "[Desktop Entry]\n"
         "Type=Application\n"
         "Name=ShadowPlayer\n"
-        "Comment=ShadowPlayer Snapshot v1.0.1\n"
+        f"Comment={PRODUCT_VERSION_LABEL}\n"
         "Exec=/usr/bin/shadowplayer\n"
         "Icon=/opt/shadowplayer/_internal/shadowplayer_worker/assets/shadowplayer-app-icon.png\n"
         "Terminal=false\n"
@@ -1875,7 +1876,7 @@ def _debian_package(app_root: Path, output_path: Path, work_root: Path) -> None:
         "Priority: optional\n"
         f"Installed-Size: {(installed_size + 1023) // 1024}\n"
         f"Depends: {dependencies}\n"
-        "Description: ShadowPlayer Snapshot v1.0.1\n"
+        f"Description: {PRODUCT_VERSION_LABEL}\n"
         " Noncommercial desktop game-learning application.\n"
     )
     _write_exclusive(debian_control, control.encode("utf-8"))
@@ -2103,3 +2104,4 @@ if __name__ == "__main__":
 # OpenAI-Codex_LinuxPack
 # Signature: OpenAI-Codex_SourceCode04
 # Signature: OpenAI-Codex_DualFix07_SC04
+# Signature: OpenAI-Codex_Snapshot102_SC04

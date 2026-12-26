@@ -1,6 +1,7 @@
 #Requires -Version 7.2
 # OpenAI-Codex
 # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_SourceCode05
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$PackageDirectory,
@@ -14,18 +15,17 @@ $ProgressPreference = 'SilentlyContinue'
 Import-Module ([IO.Path]::Combine($PSScriptRoot, 'WindowsCandidate.MsiTools.psm1')) -Force -ErrorAction Stop
 Assert-GitHubHostedWindows
 
-$msiFileName = 'ShadowPlayer_1.0.1_x64_en-US.msi'
-$setupFileName = 'ShadowPlayer_1.0.1_x64-setup.exe'
+$msiFileName = 'ShadowPlayer_1.0.2_x64_en-US.msi'
+$setupFileName = 'ShadowPlayer_1.0.2_x64-setup.exe'
 $productName = 'ShadowPlayer'
-$productVersion = '1.0.1'
+$productVersion = '1.0.2'
 $manufacturer = 'KingsleyHK0323'
-$productCode = '{88286D65-1B19-4DE5-9623-CD172180311A}'
+$productCode = '{AA6813F0-3B0B-45E5-AB00-5AFC45510E25}'
 $upgradeCode = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
 $previousProductCode = '{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}'
-$legacyMsiLength = [long]27602944
-$legacyMsiSha256 = 'bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35'
-$legacyMsiResourceName = 'ShadowPlayer.Legacy100.msi'
-$fatalErrorInstruction = 'Setup could not complete. If an upgrade cannot find the v1.0.0 installation source, cancel and use the verified Setup package containing the recovery source. For other failures, review the Windows Installer message and local log.'
+$previousSnapshotProductCode = '{88286D65-1B19-4DE5-9623-CD172180311A}'
+$recoveryPins = @(Get-ShadowPlayerRecoveryMsiPins)
+$fatalErrorInstruction = 'Setup could not complete. If an upgrade cannot verify or find the previous ShadowPlayer source, cancel and use the verified ShadowPlayer Setup EXE containing the recovery sources. For other failures, review the Windows Installer message and local log.'
 $shortcutComponentGuid = '{35F5F153-91D8-4053-9C0E-F2C7840B60D5}'
 $footerMagic = 'SPSETUPMSI000001'
 $footerSize = 56
@@ -102,24 +102,39 @@ function Assert-SetupEmbeddedMsi {
     if ((Get-Sha256Hex -Path $TemporaryPath) -cne $ExpectedMsiSha256) { throw 'Setup executable embedded bytes do not equal the standalone MSI.' }
 }
 
-function Assert-SetupEmbeddedLegacyMsi {
+function Assert-SetupEmbeddedLegacyMsis {
     param([Parameter(Mandatory = $true)][string]$SetupPath)
     $setupBytes = [IO.File]::ReadAllBytes($SetupPath)
     $assembly = [Reflection.Assembly]::Load([byte[]]$setupBytes)
     if (-not [string]::IsNullOrEmpty([string]$assembly.Location)) { throw 'Setup metadata must be inspected from the verified package bytes.' }
     $resourceNames = @($assembly.GetManifestResourceNames())
-    $legacyResourceNames = @($resourceNames | Where-Object { [string]$_ -ceq $legacyMsiResourceName })
-    if ($legacyResourceNames.Count -ne 1) { throw 'Setup must contain exactly one v1.0.0 recovery MSI resource with the fixed name.' }
-    $legacyStream = $assembly.GetManifestResourceStream($legacyMsiResourceName)
-    if ($null -eq $legacyStream) { throw 'Setup v1.0.0 recovery MSI resource cannot be opened.' }
-    try {
-        if (-not $legacyStream.CanSeek -or [long]$legacyStream.Length -ne $legacyMsiLength) { throw 'Setup v1.0.0 recovery MSI resource length is invalid.' }
-        $legacyHasher = [Security.Cryptography.SHA256]::Create()
-        try { $legacySha = [Convert]::ToHexString($legacyHasher.ComputeHash($legacyStream)).ToLowerInvariant() }
-        finally { $legacyHasher.Dispose() }
-        if ($legacySha -cne $legacyMsiSha256) { throw 'Setup v1.0.0 recovery MSI resource SHA-256 is invalid.' }
+    if ($resourceNames.Count -ne $recoveryPins.Count) { throw 'Setup must contain exactly the two pinned recovery MSI resources.' }
+    foreach ($pin in $recoveryPins) {
+        $matches = @($resourceNames | Where-Object { [string]$_ -ceq $pin.ResourceName })
+        if ($matches.Count -ne 1) { throw "Setup recovery MSI resource for $($pin.Version) is missing or duplicated." }
+        $legacyStream = $assembly.GetManifestResourceStream($pin.ResourceName)
+        if ($null -eq $legacyStream) { throw "Setup recovery MSI resource for $($pin.Version) cannot be opened." }
+        try {
+            if (-not $legacyStream.CanSeek -or [long]$legacyStream.Length -ne $pin.Length) {
+                throw "Setup recovery MSI resource length is invalid for $($pin.Version)."
+            }
+            $legacyHasher = [Security.Cryptography.SHA256]::Create()
+            try { $legacySha = [Convert]::ToHexString($legacyHasher.ComputeHash($legacyStream)).ToLowerInvariant() }
+            finally { $legacyHasher.Dispose() }
+            if ($legacySha -cne $pin.Sha256) { throw "Setup recovery MSI resource SHA-256 is invalid for $($pin.Version)." }
+        }
+        finally { $legacyStream.Dispose() }
     }
-    finally { $legacyStream.Dispose() }
+}
+
+function Assert-CandidatePeIdentity {
+    param([string]$Path, [string]$Description)
+    $metadata = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    if ($metadata.ProductName -cne $productName -or $metadata.CompanyName -cne $manufacturer -or
+        $metadata.FileDescription -cne $Description -or $metadata.FileVersion -cne "$productVersion.0" -or
+        $metadata.ProductVersion -cne "$productVersion.0") {
+        throw "Candidate PE identity is invalid for $Description."
+    }
 }
 
 $packageRoot = Get-CanonicalPath $PackageDirectory
@@ -156,7 +171,8 @@ try {
     $tempCreated = $true
     $embeddedMsi = Join-Path $tempWork 'embedded.msi'
     Assert-SetupEmbeddedMsi -SetupPath $setupPath -MsiPath $msiPath -ExpectedMsiSha256 $msiSha -TemporaryPath $embeddedMsi
-    Assert-SetupEmbeddedLegacyMsi -SetupPath $setupPath
+    Assert-CandidatePeIdentity -Path $setupPath -Description 'ShadowPlayer Setup'
+    Assert-SetupEmbeddedLegacyMsis -SetupPath $setupPath
 
     $installer = New-WindowsInstallerCom
     $database = $installer.OpenDatabase($msiPath, 0)
@@ -166,12 +182,9 @@ try {
     )) {
         if (-not $properties.ContainsKey($pair[0]) -or $properties[$pair[0]] -cne $pair[1]) { throw "MSI property mismatch: $($pair[0])" }
     }
-    $secureCustomProperties = if ($properties.ContainsKey('SecureCustomProperties')) {
-        @([string]$properties['SecureCustomProperties'] -split ';')
-    } else { @() }
-    if (-not ($secureCustomProperties -ccontains 'SPPREVIOUS') -or
-        -not ($secureCustomProperties -ccontains 'SPNEWER')) {
-        throw 'MSI must secure both related-product action properties.'
+    if (-not $properties.ContainsKey('SecureCustomProperties') -or
+        $properties['SecureCustomProperties'] -cne 'SPPREVIOUS;SPPREVIOUS101;SPOLDER;SPNEWER') {
+        throw 'MSI must secure exactly the supported removal and related-product detection properties.'
     }
     if ($properties.ContainsKey('ALLUSERS') -or $properties.ContainsKey('MSIINSTALLPERUSER')) { throw 'MSI must be fixed per-user without machine-context switching properties.' }
     if ($properties.ContainsKey('ARPINSTALLLOCATION')) { throw 'MSI must not advertise an unresolved ARPINSTALLLOCATION property.' }
@@ -215,31 +228,31 @@ try {
     }
     $fatalErrorTextRows = @($controlRows | Where-Object { [string]$_.Dialog_ -ceq 'FatalErrorDlg' -and [string]$_.Control -ceq 'ErrorText' })
     if ($fatalErrorTextRows.Count -ne 1 -or [string]$fatalErrorTextRows[0].Text -cne $fatalErrorInstruction) {
-        throw 'MSI FatalErrorDlg must direct a missing v1.0.0 source upgrade to cancel and use the recovery Setup package.'
+        throw 'MSI FatalErrorDlg must direct a failed previous-source upgrade to cancel and use the verified recovery Setup EXE.'
     }
     if (-not ($tables -ccontains 'Upgrade')) { throw 'MSI Upgrade table is missing.' }
     $upgradeRows = @(Read-MsiRows -Database $database -Table 'Upgrade' -Columns @(
         'UpgradeCode','VersionMin','VersionMax','Language','Attributes','Remove','ActionProperty'
     ))
-    $previousUpgradeRows = @($upgradeRows | Where-Object { [string]$_.ActionProperty -ceq 'SPPREVIOUS' })
-    $newerUpgradeRows = @($upgradeRows | Where-Object { [string]$_.ActionProperty -ceq 'SPNEWER' })
-    if ($upgradeRows.Count -ne 2 -or $previousUpgradeRows.Count -ne 1 -or $newerUpgradeRows.Count -ne 1) {
-        throw 'MSI Upgrade table must contain exactly the previous-product and newer-product rows.'
+    $expectedUpgradeRows = @(
+        @('SPPREVIOUS','1.0.0','1.0.0','1033',768,'ALL'),
+        @('SPPREVIOUS101','1.0.1','1.0.1','1033',768,'ALL'),
+        @('SPOLDER',$null,'1.0.2',$null,2,$null),
+        @('SPNEWER','1.0.2',$null,$null,258,$null)
+    )
+    if ($upgradeRows.Count -ne $expectedUpgradeRows.Count) {
+        throw 'MSI Upgrade must have two exact removal rows and two detect-only rows.'
     }
-    $previousUpgrade = $previousUpgradeRows[0]
-    if ([string]$previousUpgrade.UpgradeCode -cne $upgradeCode -or
-        [string]$previousUpgrade.VersionMin -cne '1.0.0' -or
-        [string]$previousUpgrade.VersionMax -cne '1.0.0' -or
-        [int]$previousUpgrade.Language -ne 1033 -or [int]$previousUpgrade.Attributes -ne 768 -or
-        [string]$previousUpgrade.Remove -cne 'ALL') {
-        throw 'MSI previous-product row must match the inclusive 1.0.0 upgrade contract.'
-    }
-    $newerUpgrade = $newerUpgradeRows[0]
-    if ([string]$newerUpgrade.UpgradeCode -cne $upgradeCode -or
-        [string]$newerUpgrade.VersionMin -cne '1.0.1' -or $null -ne $newerUpgrade.VersionMax -or
-        [int]$newerUpgrade.Language -ne 1033 -or [int]$newerUpgrade.Attributes -ne 258 -or
-        $null -ne $newerUpgrade.Remove) {
-        throw 'MSI newer-product detection row must match the inclusive 1.0.1 and later contract.'
+    foreach ($expectedUpgradeRow in $expectedUpgradeRows) {
+        $matchingRows = @($upgradeRows | Where-Object { [string]$_.ActionProperty -ceq $expectedUpgradeRow[0] })
+        if ($matchingRows.Count -ne 1) { throw "MSI Upgrade action property is missing or repeated: $($expectedUpgradeRow[0])." }
+        $upgradeRow = $matchingRows[0]
+        if ([string]$upgradeRow.UpgradeCode -cne $upgradeCode -or
+            $upgradeRow.VersionMin -cne $expectedUpgradeRow[1] -or $upgradeRow.VersionMax -cne $expectedUpgradeRow[2] -or
+            $upgradeRow.Language -cne $expectedUpgradeRow[3] -or [int]$upgradeRow.Attributes -ne $expectedUpgradeRow[4] -or
+            $upgradeRow.Remove -cne $expectedUpgradeRow[5]) {
+            throw "MSI Upgrade contract differs for $($expectedUpgradeRow[0])."
+        }
     }
     if (-not ($tables -ccontains 'Signature')) { throw 'MSI Signature table is missing.' }
     $signatureRows = @(Read-MsiRows -Database $database -Table 'Signature' -Columns @('Signature','FileName','MinVersion','MaxVersion','MinSize','MaxSize','MinDate','MaxDate','Languages'))
@@ -366,14 +379,15 @@ try {
     $launchConditions = @(Read-MsiRows -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description'))
     $expectedLaunchConditions = @(
         'VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)',
-        ('NOT SPPREVIOUS OR SPPREVIOUS="' + $previousProductCode + '"'),
+        ('(NOT SPPREVIOUS OR SPPREVIOUS="{0}") AND (NOT SPPREVIOUS101 OR SPPREVIOUS101="{1}") AND NOT (SPPREVIOUS AND SPPREVIOUS101)' -f $previousProductCode, $previousSnapshotProductCode),
+        '(NOT SPOLDER AND NOT SPPREVIOUS AND NOT SPPREVIOUS101) OR (SPPREVIOUS AND SPOLDER=SPPREVIOUS) OR (SPPREVIOUS101 AND SPOLDER=SPPREVIOUS101)',
         'Installed OR NOT SPNEWER'
     )
     $launchConditionSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($row in $launchConditions) {
         if (-not $launchConditionSet.Add([string]$row.Condition)) { throw 'MSI launch conditions contain a duplicate row.' }
     }
-    if ($launchConditions.Count -ne 3 -or -not $launchConditionSet.SetEquals([string[]]$expectedLaunchConditions)) {
+    if ($launchConditions.Count -ne 4 -or -not $launchConditionSet.SetEquals([string[]]$expectedLaunchConditions)) {
         throw 'MSI must preserve the platform condition, reject unknown or multiple previous products, and allow newer-product detection only for an installed product.'
     }
     $executeRows = @(Read-MsiRows -Database $database -Table 'InstallExecuteSequence' -Columns @('Action','Condition','Sequence'))
@@ -389,7 +403,7 @@ try {
         if ($executeMap[$orderedActions[$index]] -le $executeMap[$orderedActions[$index - 1]]) { throw 'MSI execute sequence action order is invalid.' }
     }
     $removePreviousRows = @($executeRows | Where-Object { [string]$_.Action -ceq 'RemoveExistingProducts' })
-    $expectedRemoveCondition = 'NOT Installed AND SPPREVIOUS="' + $previousProductCode + '"'
+    $expectedRemoveCondition = ('NOT Installed AND NOT SPNEWER AND ((SPPREVIOUS="{0}" AND NOT SPPREVIOUS101 AND SPOLDER=SPPREVIOUS) OR (SPPREVIOUS101="{1}" AND NOT SPPREVIOUS AND SPOLDER=SPPREVIOUS101))' -f $previousProductCode, $previousSnapshotProductCode)
     if ($executeMap['AppSearch'] -ne 50 -or $executeMap['LaunchConditions'] -ne 100 -or
         $executeMap['FindRelatedProducts'] -ne 60 -or
         $executeMap['InstallInitialize'] -ne 1500 -or $executeMap['ProcessComponents'] -ne 1600 -or
@@ -465,6 +479,12 @@ try {
         $expected = $payloadById[$candidateFile.Name]
         if ([long]$candidateFile.Length -ne [long]$expected.size -or (Get-Sha256Hex -Path $candidateFile.FullName) -cne [string]$expected.sha256) {
             throw "Embedded cabinet payload bytes differ from the external manifest for file key $($candidateFile.Name)."
+        }
+        if ([string]$expected.path -ceq 'ShadowPlayer.exe') {
+            Assert-CandidatePeIdentity -Path $candidateFile.FullName -Description 'ShadowPlayer'
+        }
+        if ([string]$expected.path -ceq 'ShadowPlayerPractice.exe') {
+            Assert-CandidatePeIdentity -Path $candidateFile.FullName -Description 'ShadowPlayer Practice'
         }
         $payloadById.Remove($candidateFile.Name)
     }

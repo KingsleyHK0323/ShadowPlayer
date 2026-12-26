@@ -1,8 +1,37 @@
+# Snapshot Version 1.0.2 — Windows Candidate Guide
+
+ShadowPlayer Snapshot v1.0.2 is an unpublished candidate. The planned GitHub title is `Snapshot Version 1.0.2` and the planned tag is `Snapshot-v1.0.2`. The published [v1.0.0](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0) and [Snapshot-v1.0.1](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.0.1) pages contain earlier builds. A release title or tag alone cannot establish the candidate's identity or authorize publication. <!-- OpenAI-Codex_SourceCode02 -->
+
+## Before an authorized upgrade
+
+1. Close ShadowPlayer after making an external backup of the complete workspace, databases, and any files stored separately. A learning ZIP contains only the data selected for export. Keep the backup outside the installation directory and retain it until you have checked your data.
+2. Obtain one approved Windows x64 candidate installer and match its name, complete SHA-256, and source commit to the approved artifact record. The unsigned files are `ShadowPlayer_1.0.2_x64-setup.exe` and `ShadowPlayer_1.0.2_x64_en-US.msi`. Stop if the source, filename, or hash is missing or differs.
+3. Prefer the verified Setup EXE when upgrading from v1.0.0 or Snapshot v1.0.1. If the earlier Setup removed its temporary MSI, candidate Setup can register the matching embedded MSI as a replacement source for the single verified predecessor installed under your Windows account. The standalone candidate MSI contains neither earlier MSI. Keep the Windows Installer-managed cache in place. The planned tests cover a missing temporary source with the managed cache intact. <!-- OpenAI-Codex_SourceCode05 -->
+
+## If Windows Installer asks for the original MSI
+
+Cancel the prompt until you verify which earlier version is installed for your Windows account. Obtain the original MSI from the corresponding official release. Compare its exact filename and complete SHA-256. Use `Get-FileHash -LiteralPath '<downloaded MSI>' -Algorithm SHA256` in PowerShell.
+
+| Installed predecessor | Original MSI | SHA-256 |
+| --- | --- | --- |
+| v1.0.0 | [ShadowPlayer_1.0.0_x64_en-US.msi](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/ShadowPlayer_1.0.0_x64_en-US.msi) | `bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35` |
+| Snapshot v1.0.1 | [ShadowPlayer_1.0.1_x64_en-US.msi](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.0.1/ShadowPlayer_1.0.1_x64_en-US.msi) | `9c03aa6ac100a850a6c3666206223f2fe2fa7f18bbc8eedf5a6d1206e66d3ab8` |
+
+Retry with the verified candidate Setup. If Windows Installer still asks for the old source and offers **Browse**, select the matching original MSI from the table after verifying its full SHA-256. Select it as the source file without running it. If the exact file is missing, the hash differs, several predecessor registrations exist, or the prompt continues, stop the upgrade and keep your backup. Leave the Windows Installer cache, registry, and learning files in place. <!-- OpenAI-Codex_SourceCode05 -->
+
+## After installation
+
+Open ShadowPlayer from the Start Menu and compare the full **About** source commit with the approved artifact record. Confirm that your external backup is intact. Hosted validation is planned for fresh installs and both prior versions. These checks do not replace manual acceptance of real user data or devices.
+
+Keep the same verified Setup EXE and MSI pair for maintenance of 1.0.2. A separate build can have the same filename and version with a different PackageCode. Do not run the published v1.0.0 Setup or MSI after installing 1.0.2. The v1.0.0 installer uses the same installation directory and lacks a newer-version check. <!-- OpenAI-Codex_SourceCode05 -->
+
+---
+
 # ShadowPlayer 1.0.0 Public Beta — Acceptance Guide
 
 Use the [v1.0.0 release page](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0) in KingsleyHK0323/ShadowPlayer. Confirm the exact tag v1.0.0 and source commit 2bb66caabbc54034872e876dc94f62937ac6e1fe. The current GitHub release display title, **ShadowPlayer 1.0.0 testing Version**, differs from the installed Start Menu title, **ShadowPlayer 1.0.0 Public Beta**. The release title is editable and the existing v1.0.0 Release body still names the earlier title **ShadowPlayer 1.0.0 Public Beta**. When these names differ, verify the repository, exact version tag, source commit, selected installer filename and full SHA-256. Stop if the source, version, filename or checksum is missing or differs. The [latest GitHub Release page](https://github.com/KingsleyHK0323/ShadowPlayer/releases/latest) is only a pointer. The 0.0.1 UI-only preview is separate. This acceptance build does not establish Windows 10/11, human, live-game, or real-AI acceptance. <!-- OpenAI-Codex --> <!-- Signature: OpenAI-Codex_SourceCode01 -->
 
-This guide applies only to the published v1.0.0 release. It is not a download or validation guide for the unpublished Snapshot v1.0.1 candidate. Do not use the v1.0.0 release or tag to identify Snapshot v1.0.1. The candidate's Start Menu launcher label is `ShadowPlayer`, while its first-use notice title is `ShadowPlayer Snapshot v1.0.1 — Terms, privacy and data use`. <!-- OpenAI-Codex -->
+This historical guide applies only to the published v1.0.0 release. The published Snapshot v1.0.1 uses the Start Menu launcher label `ShadowPlayer` and the first-use notice title `ShadowPlayer Snapshot v1.0.1 — Terms, privacy and data use`. Use the appropriate release tag and checksum for each version. <!-- OpenAI-Codex -->
 
 ## 1. Choose and verify one installer
 

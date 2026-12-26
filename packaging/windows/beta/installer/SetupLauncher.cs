@@ -1,4 +1,6 @@
 // OpenAI-Codex
+// OpenAI-Codex_SourceCode05
+// OpenAI-Codex_SourceCode02
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -12,9 +14,9 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("ShadowPlayer Setup")]
 [assembly: AssemblyCompany("KingsleyHK0323")]
 [assembly: AssemblyProduct("ShadowPlayer")]
-[assembly: AssemblyVersion("1.0.1.0")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
-[assembly: AssemblyInformationalVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyInformationalVersion("1.0.2.0")]
 
 internal static class SetupLauncher
 {
@@ -24,22 +26,64 @@ internal static class SetupLauncher
     private const int SilentArgumentError = 87;
     private const int SetupFailure = 2;
     private const int UnsupportedOperatingSystem = 50;
-    private const string LegacyProductCode = "{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}";
-    private const string LegacyMsiFileName = "ShadowPlayer_1.0.0_x64_en-US.msi";
-    private const string LegacyMsiResourceName = "ShadowPlayer.Legacy100.msi";
-    private const string LegacyMsiSha256 = "bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35";
-    private const long LegacyMsiLength = 27602944L;
+    private const string UpgradeCode = "{4A5315AC-1648-50E0-A775-EA9B27AE5C70}";
+    private const string CurrentProductCode = "{AA6813F0-3B0B-45E5-AB00-5AFC45510E25}";
+    private const string CurrentPackageCode = "@@CURRENT_MSI_PACKAGE_CODE@@";
+    private const string CurrentProductVersion = "1.0.2";
+    private const string CurrentMsiFileName = "ShadowPlayer_1.0.2_x64_en-US.msi";
+    private const string ExpectedPublisher = "KingsleyHK0323";
     private const uint UserUnmanagedContext = 2;
     private const uint MsiErrorSuccess = 0;
-    private const uint MsiErrorUnknownProduct = 1605;
+    private const uint MsiErrorNoMoreItems = 259;
     private const uint MsiSourceListProduct = 0;
     private const uint MsiSourceTypeNetwork = 1;
     private const uint MsiSourceIndex = 1;
+    private const int ProductCodeBufferCapacity = 39;
     private const int MsiPropertyBufferCapacity = 256;
+
+    // These identities bind the staged bytes to one registered, current-user product.
+    private static readonly RecoveryMsi Legacy100 = new RecoveryMsi(
+        "{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}", "@@LEGACY100_PACKAGE_CODE@@",
+        "1.0.0", "ShadowPlayer 1.0.0 Public Beta", "ShadowPlayer_1.0.0_x64_en-US.msi",
+        "ShadowPlayer.Legacy100.msi", 27602944L,
+        "bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35");
+    private static readonly RecoveryMsi Legacy101 = new RecoveryMsi(
+        "{88286D65-1B19-4DE5-9623-CD172180311A}", "@@LEGACY101_PACKAGE_CODE@@",
+        "1.0.1", "ShadowPlayer", "ShadowPlayer_1.0.1_x64_en-US.msi",
+        "ShadowPlayer.Legacy101.msi", 27680768L,
+        "9c03aa6ac100a850a6c3666206223f2fe2fa7f18bbc8eedf5a6d1206e66d3ab8");
     private const string CurrentMsiSourceFailureMessage =
         "Setup could not verify its installer source. Keep the existing ShadowPlayer installation and data in place and contact support before retrying.";
     private const string LegacyMsiSourceFailureMessage =
         "Setup could not verify or restore the previous installer source. Keep the existing ShadowPlayer installation and data in place and contact support before retrying.";
+
+    private const string RelatedProductFailureMessage =
+        "Setup found an unverified, duplicate, or newer ShadowPlayer installation. Keep the installation and data in place.";
+
+    private sealed class RecoveryMsi
+    {
+        public readonly string ProductCode;
+        public readonly string PackageCode;
+        public readonly string Version;
+        public readonly string ProductName;
+        public readonly string FileName;
+        public readonly string ResourceName;
+        public readonly long Length;
+        public readonly string Sha256;
+
+        public RecoveryMsi(string productCode, string packageCode, string version, string productName,
+                           string fileName, string resourceName, long length, string sha256)
+        {
+            ProductCode = productCode;
+            PackageCode = packageCode;
+            Version = version;
+            ProductName = productName;
+            FileName = fileName;
+            ResourceName = resourceName;
+            Length = length;
+            Sha256 = sha256;
+        }
+    }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct RtlOsVersionInfo
@@ -90,6 +134,31 @@ internal static class SetupLauncher
         string source,
         uint index);
 
+    [DllImport("msi.dll", EntryPoint = "MsiEnumRelatedProductsW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern uint MsiEnumRelatedProductsW(
+        string upgradeCode, uint reserved, uint index, [Out] StringBuilder productCode);
+
+    [DllImport("msi.dll", EntryPoint = "MsiSourceListEnumSourcesW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern uint MsiSourceListEnumSourcesW(
+        string productCode, string userSid, uint context, uint options, uint index,
+        [Out] StringBuilder source, ref uint sourceLength);
+
+    private const int StandardOutputHandle = -11;
+    private const uint FileTypePipe = 3;
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern IntPtr GetStdHandle(int standardHandle);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern uint GetFileType(IntPtr handle);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool WriteFile(
+        IntPtr handle, byte[] buffer, uint bytesToWrite, out uint bytesWritten, IntPtr overlapped);
+
     [STAThread]
     private static int Main(string[] args)
     {
@@ -112,13 +181,14 @@ internal static class SetupLauncher
         {
             if (!Environment.Is64BitOperatingSystem || !IsWindows10OrLater())
             {
-                ShowMessage("ShadowPlayer Snapshot v1.0.1 requires 64-bit Windows 10 or later.", "Unsupported Windows version", MessageBoxIcon.Error, silent); // OpenAI-Codex_SourceCode01
+                ShowMessage("ShadowPlayer Snapshot v1.0.2 requires 64-bit Windows 10 or later.", "Unsupported Windows version", MessageBoxIcon.Error, silent); // OpenAI-Codex_SourceCode01
                 return UnsupportedOperatingSystem;
             }
 
+            RecoveryMsi legacy = SelectRecoveryMsi();
             string setupPath = Assembly.GetExecutingAssembly().Location;
             temporaryDirectory = CreateUniqueDirectory(Path.GetTempPath(), "ShadowPlayerSetup-");
-            string msiPath = Path.Combine(temporaryDirectory, "ShadowPlayer_1.0.1_x64_en-US.msi");
+            string msiPath = Path.Combine(temporaryDirectory, CurrentMsiFileName);
             embeddedMsiPath = msiPath;
             ExtractAndVerifyEmbeddedMsi(setupPath, msiPath);
             embeddedMsiVerified = true;
@@ -133,7 +203,11 @@ internal static class SetupLauncher
             stableMsiSourceLock = OpenVerifiedMsiSource(
                 stableMsiPath, stableMsiLength, ExpectedMsiSha256,
                 CurrentMsiSourceFailureMessage);
-            legacyMsiSourceLock = RestoreLegacyInstallerSourceIfNeeded();
+            legacyMsiSourceLock = RestoreLegacyInstallerSourceIfNeeded(legacy);
+            if (silent)
+            {
+                WriteHostedSourceEvidence(legacy, legacyMsiSourceLock);
+            }
 
             logPath = CreateInstallerLogPath();
             string msiexecPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "msiexec.exe");
@@ -321,72 +395,179 @@ internal static class SetupLauncher
         }
     }
 
-    private static FileStream RestoreLegacyInstallerSourceIfNeeded()
+    private static RecoveryMsi SelectRecoveryMsi()
     {
+        var productCode = new StringBuilder(ProductCodeBufferCapacity);
+        uint first = MsiEnumRelatedProductsW(UpgradeCode, 0, 0, productCode);
+        if (first == MsiErrorNoMoreItems)
+        {
+            return null;
+        }
+        if (first != MsiErrorSuccess
+            || MsiEnumRelatedProductsW(UpgradeCode, 0, 1, new StringBuilder(ProductCodeBufferCapacity))
+                != MsiErrorNoMoreItems)
+        {
+            throw new InvalidOperationException(RelatedProductFailureMessage);
+        }
+
+        string registeredProduct = productCode.ToString();
+        if (string.Equals(registeredProduct, CurrentProductCode, StringComparison.OrdinalIgnoreCase))
+        {
+            VerifyInstalledProduct(CurrentProductCode, CurrentPackageCode, CurrentProductVersion, "ShadowPlayer");
+            return null;
+        }
+
+        RecoveryMsi legacy = null;
+        if (string.Equals(registeredProduct, Legacy100.ProductCode, StringComparison.OrdinalIgnoreCase))
+        {
+            legacy = Legacy100;
+        }
+        else if (string.Equals(registeredProduct, Legacy101.ProductCode, StringComparison.OrdinalIgnoreCase))
+        {
+            legacy = Legacy101;
+        }
+        if (legacy == null)
+        {
+            throw new InvalidOperationException(RelatedProductFailureMessage);
+        }
+
+        VerifyInstalledProduct(legacy.ProductCode, legacy.PackageCode, legacy.Version, legacy.ProductName);
+        if (!string.Equals(ReadSourceListPackageName(legacy.ProductCode), legacy.FileName, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
+        }
+        return legacy;
+    }
+
+    private static void VerifyInstalledProduct(string productCode, string expectedPackageCode,
+                                               string version, string productName)
+    {
+        Guid registeredPackage;
+        Guid expectedPackage;
+        if (!string.Equals(ReadInstalledProductProperty(productCode, "State"), "5", StringComparison.Ordinal)
+            || !string.Equals(ReadInstalledProductProperty(productCode, "InstalledProductName"), productName, StringComparison.Ordinal)
+            || !string.Equals(ReadInstalledProductProperty(productCode, "VersionString"), version, StringComparison.Ordinal)
+            || !string.Equals(ReadInstalledProductProperty(productCode, "Publisher"), ExpectedPublisher, StringComparison.Ordinal)
+            || !Guid.TryParse(ReadInstalledProductProperty(productCode, "PackageCode"), out registeredPackage)
+            || !Guid.TryParseExact(expectedPackageCode, "B", out expectedPackage)
+            || registeredPackage != expectedPackage)
+        {
+            throw new InvalidOperationException(RelatedProductFailureMessage);
+        }
+    }
+
+    private static string ReadInstalledProductProperty(string productCode, string property)
+    {
+        var value = new StringBuilder(MsiPropertyBufferCapacity);
+        uint length = (uint)MsiPropertyBufferCapacity;
+        uint result = MsiGetProductInfoExW(productCode, null, UserUnmanagedContext, property, value, ref length);
+        if (result != MsiErrorSuccess || length >= (uint)MsiPropertyBufferCapacity
+            || length != (uint)value.Length)
+        {
+            throw new InvalidOperationException(RelatedProductFailureMessage);
+        }
+        return value.ToString();
+    }
+
+    private static string ReadSourceListPackageName(string productCode)
+    {
+        var value = new StringBuilder(MsiPropertyBufferCapacity);
+        uint length = (uint)MsiPropertyBufferCapacity;
+        uint result = MsiSourceListGetInfoW(productCode, null, UserUnmanagedContext,
+            MsiSourceListProduct, "PackageName", value, ref length);
+        if (result != MsiErrorSuccess || length >= (uint)MsiPropertyBufferCapacity
+            || length != (uint)value.Length)
+        {
+            throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
+        }
+        return value.ToString();
+    }
+
+    private static void WriteHostedSourceEvidence(RecoveryMsi legacy, FileStream sourceLock)
+    {
+        string evidence;
+        if (legacy == null && sourceLock == null)
+        {
+            evidence = "SHADOWPLAYER_SETUP_SOURCE_READY=FRESH\n";
+        }
+        else if (sourceLock != null && object.ReferenceEquals(legacy, Legacy100))
+        {
+            evidence = "SHADOWPLAYER_SETUP_SOURCE_READY=LEGACY100\n";
+        }
+        else if (sourceLock != null && object.ReferenceEquals(legacy, Legacy101))
+        {
+            evidence = "SHADOWPLAYER_SETUP_SOURCE_READY=LEGACY101\n";
+        }
+        else
+        {
+            return;
+        }
+
         try
         {
-            string state;
-            uint stateResult = ReadLegacyProductProperty("State", out state);
-            if (stateResult == MsiErrorUnknownProduct)
+            IntPtr handle = GetStdHandle(StandardOutputHandle);
+            if (handle == IntPtr.Zero || handle == new IntPtr(-1) || GetFileType(handle) != FileTypePipe)
             {
-                return null;
-            }
-            if (stateResult != MsiErrorSuccess || !string.Equals(state, "5", StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
+                return;
             }
 
-            string productName;
-            string version;
-            string publisher;
-            ReadLegacyProductProperty("InstalledProductName", out productName);
-            ReadLegacyProductProperty("VersionString", out version);
-            ReadLegacyProductProperty("Publisher", out publisher);
-            string packageName = ReadLegacySourceListPackageName();
-            if (!string.Equals(productName, "ShadowPlayer 1.0.0 Public Beta", StringComparison.Ordinal)
-                || !string.Equals(version, "1.0.0", StringComparison.Ordinal)
-                || !string.Equals(publisher, "KingsleyHK0323", StringComparison.Ordinal)
-                || !string.Equals(packageName, LegacyMsiFileName, StringComparison.Ordinal))
+            // Use the inherited pipe directly so the WinExe needs no console or output encoding.
+            byte[] bytes = Encoding.ASCII.GetBytes(evidence);
+            uint written;
+            if (!WriteFile(handle, bytes, (uint)bytes.Length, out written, IntPtr.Zero)
+                || written != (uint)bytes.Length)
             {
-                throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
+                return;
             }
+        }
+        catch (Exception)
+        {
+            // The test verifies missing evidence. Output errors must not interrupt installation.
+        }
+    }
 
-            Stream legacyResource = Assembly.GetExecutingAssembly().GetManifestResourceStream(LegacyMsiResourceName);
-            if (legacyResource == null)
-            {
-                throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
-            }
+    private static FileStream RestoreLegacyInstallerSourceIfNeeded(RecoveryMsi legacy)
+    {
+        if (legacy == null)
+        {
+            return null;
+        }
 
-            string legacySourcePath;
-            using (legacyResource)
+        try
+        {
+            string sourcePath;
+            using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream(legacy.ResourceName))
             {
-                legacySourcePath = StoreVerifiedMsiSource(
-                    legacyResource, LegacyMsiFileName, LegacyMsiSha256,
-                    LegacyMsiLength, LegacyMsiSourceFailureMessage);
+                sourcePath = StoreVerifiedMsiSource(
+                    resource, legacy.FileName, legacy.Sha256, legacy.Length, LegacyMsiSourceFailureMessage);
             }
 
             FileStream sourceLock = OpenVerifiedMsiSource(
-                legacySourcePath, LegacyMsiLength, LegacyMsiSha256,
-                LegacyMsiSourceFailureMessage);
+                sourcePath, legacy.Length, legacy.Sha256, LegacyMsiSourceFailureMessage);
             try
             {
-                EnsureNoReparseAncestors(legacySourcePath);
-                uint addResult = MsiSourceListAddSourceExW(
-                    LegacyProductCode, null, UserUnmanagedContext,
-                    MsiSourceTypeNetwork | MsiSourceListProduct, Path.GetDirectoryName(legacySourcePath),
-                    MsiSourceIndex);
-                if (addResult != MsiErrorSuccess)
+                EnsureNoReparseAncestors(sourcePath);
+                if (SelectRecoveryMsi() != legacy)
+                {
+                    throw new InvalidOperationException(RelatedProductFailureMessage);
+                }
+
+                string sourceDirectory = Path.GetDirectoryName(sourcePath);
+                uint result = MsiSourceListAddSourceExW(legacy.ProductCode, null, UserUnmanagedContext,
+                    MsiSourceTypeNetwork | MsiSourceListProduct, sourceDirectory, MsiSourceIndex);
+                if (result != MsiErrorSuccess)
                 {
                     throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
                 }
-                EnsureNoReparseAncestors(legacySourcePath);
+                VerifyRegisteredSource(legacy, sourceDirectory);
+                EnsureNoReparseAncestors(sourcePath);
                 return sourceLock;
             }
             catch
             {
                 try { sourceLock.Dispose(); }
                 catch { }
-                throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
+                throw;
             }
         }
         catch
@@ -395,61 +576,16 @@ internal static class SetupLauncher
         }
     }
 
-    private static uint ReadLegacyProductProperty(string property, out string value)
+    private static void VerifyRegisteredSource(RecoveryMsi legacy, string sourceDirectory)
     {
-        value = null;
-        if (!string.Equals(property, "State", StringComparison.Ordinal)
-            && !string.Equals(property, "InstalledProductName", StringComparison.Ordinal)
-            && !string.Equals(property, "VersionString", StringComparison.Ordinal)
-            && !string.Equals(property, "Publisher", StringComparison.Ordinal))
-        {
-            throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
-        }
-
-        try
-        {
-            StringBuilder valueBuffer = new StringBuilder(MsiPropertyBufferCapacity);
-            uint valueLength = (uint)MsiPropertyBufferCapacity;
-            uint result = MsiGetProductInfoExW(
-                LegacyProductCode, null, UserUnmanagedContext, property,
-                valueBuffer, ref valueLength);
-            if (result == MsiErrorUnknownProduct)
-            {
-                return result;
-            }
-            if (result != MsiErrorSuccess
-                || valueLength >= (uint)MsiPropertyBufferCapacity
-                || valueLength != (uint)valueBuffer.Length)
-            {
-                throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
-            }
-            value = valueBuffer.ToString();
-            return result;
-        }
-        catch
-        {
-            throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
-        }
-    }
-
-    private static string ReadLegacySourceListPackageName()
-    {
-        try
-        {
-            StringBuilder valueBuffer = new StringBuilder(MsiPropertyBufferCapacity);
-            uint valueLength = (uint)MsiPropertyBufferCapacity;
-            uint result = MsiSourceListGetInfoW(
-                LegacyProductCode, null, UserUnmanagedContext,
-                MsiSourceListProduct, "PackageName", valueBuffer, ref valueLength);
-            if (result != MsiErrorSuccess
-                || valueLength >= (uint)MsiPropertyBufferCapacity
-                || valueLength != (uint)valueBuffer.Length)
-            {
-                throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
-            }
-            return valueBuffer.ToString();
-        }
-        catch
+        var registeredSource = new StringBuilder(32768);
+        uint length = (uint)registeredSource.Capacity;
+        uint result = MsiSourceListEnumSourcesW(legacy.ProductCode, null, UserUnmanagedContext,
+            MsiSourceTypeNetwork | MsiSourceListProduct, 0, registeredSource, ref length);
+        if (result != MsiErrorSuccess || length >= (uint)registeredSource.Capacity
+            || length != (uint)registeredSource.Length
+            || !string.Equals(registeredSource.ToString().TrimEnd('\\'), sourceDirectory, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(ReadSourceListPackageName(legacy.ProductCode), legacy.FileName, StringComparison.Ordinal))
         {
             throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
         }
@@ -486,8 +622,16 @@ internal static class SetupLauncher
             }
             source.Position = 0;
 
-            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string localAppData = Environment.GetFolderPath(
+                Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify);
             if (string.IsNullOrEmpty(localAppData))
+            {
+                throw new InvalidOperationException(failureMessage);
+            }
+            localAppData = Path.GetFullPath(localAppData);
+            string driveRoot = Path.GetPathRoot(localAppData);
+            if (driveRoot == null || driveRoot.Length != 3 || driveRoot[1] != ':' || driveRoot[2] != '\\'
+                || new DriveInfo(driveRoot).DriveType != DriveType.Fixed)
             {
                 throw new InvalidOperationException(failureMessage);
             }

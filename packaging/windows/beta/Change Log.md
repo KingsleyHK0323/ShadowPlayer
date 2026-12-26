@@ -1,5 +1,12 @@
 # Change Log
 
+## Unreleased Windows Snapshot v1.0.2 candidate
+
+- Advance the Windows x64 payload, manifest, MSI, and PE version identities to 1.0.2. Use a new ProductCode and preserve the UpgradeCode and component keys.
+- Plan verified source recovery from either published v1.0.0 or Snapshot v1.0.1 MSI embedded in the candidate Setup. Select the source only for a unique, exact current-user predecessor.
+- Expand hosted Windows validation to ten planned cases across fresh installs and both earlier MSI and Setup paths. Record no passing results or release publication here.
+- Document the official original MSI hashes and the recovery steps for a missing source. <!-- OpenAI-Codex_SourceCode02 -->
+
 ## Windows 1.0.1 candidate identity and install scope
 
 - Document the 1.0.1 candidate product and launcher identity, PE publisher metadata, and MSI and Setup EXE filenames.

@@ -1,5 +1,6 @@
-# PyInstaller one-folder build for the Linux x86-64 Snapshot v1.0.1.
+# PyInstaller one-folder build for the Linux x86-64 Snapshot v1.0.2.
 # OpenAI-Codex_linux_packaging
+# Signature: OpenAI-Codex_Snapshot102_SC04
 
 from pathlib import Path
 import os

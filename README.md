@@ -147,6 +147,8 @@ python -B -m unittest discover -s tests/python -t . -v
 <details>
 <summary>Unreleased desktop and update features</summary>
 
+The next candidate is **Snapshot Version 1.0.2**, with planned tag `Snapshot-v1.0.2`. See the [Windows candidate guide](packaging/windows/beta/ReleaseInstructions.md) for the x64 Setup and MSI, and the [Linux packaging notes](packaging/linux/README.md) for the Ubuntu 24.04 x86-64 DEB and tar.gz. <!-- OpenAI-Codex_SourceCode01 -->
+
 The Windows and Linux development builds share six pages. Use **Home**, **Game Monitor**, **Teach**, **Imitate**, **AI assist** and **Learning data**. **Settings → Display language** offers English (US), English (UK), Hong Kong and Taiwan Traditional Chinese, and Simplified Chinese. Teach controls, guidance and score labels use those five languages. Remembering your language requires preference storage and is separate from accepting the notice. The Quick start above applies to the published Windows x64 Snapshot v1.0.1.
 
 In **Game Monitor**, the controller option uses **WinMM slot 0** on Windows and **Linux index 0** on Linux. The separate **Practice** round uses a fixed controller slot 0. In **Teach → Input device settings…**, use **Joystick slot and control mapping** to select the slot and controls for each device for the current session. <!-- OpenAI-Codex_SourceCode01 -->
@@ -154,6 +156,8 @@ In **Game Monitor**, the controller option uses **WinMM slot 0** on Windows and 
 Use **Check for updates…** on Home to allow a GitHub release check. Automatic checks at startup are opt-in and can be turned off in Settings. Review the source, version, unsigned publisher, filename, size and SHA-256 before separately approving a download. The app verifies the size and SHA-256 and preserves existing files. Opening a supported installer requires separate approval. The Windows Setup EXE is rechecked at handoff. Windows MSI requires manual installation. On Linux, opening a verified DEB requires a supported system handler, and a tar.gz archive must be extracted manually. A matching checksum verifies the file contents. The packages are unsigned.
 
 If a manual Windows MSI upgrade asks for a missing earlier installer, cancel and keep your learning files. Open the manual update check, select **Windows setup (EXE)** and verify it separately. Use Setup only if it matches the version of the new MSI. If that Setup is unavailable or the upgrade still fails, follow the Windows prompt and supply the official MSI for the currently installed version. Verify its filename and checksum. Leave the Windows Installer cache and registry intact. Recovery depends on what Windows Installer can restore. <!-- OpenAI-Codex_SourceCode01 -->
+
+The candidate Setup EXE can register the matching embedded MSI when it finds exactly one eligible v1.0.0 or Snapshot v1.0.1 installation under the current Windows account. Only Setup carries the predecessor MSI files. Planned testing leaves the Windows Installer-managed cache in place. A missing or damaged cache remains outside that coverage. <!-- OpenAI-Codex_SourceCode01 -->
 
 On Linux, if the XDG settings location is unsafe or unavailable, you must accept the notice for the current session. The app disables saving consent and preferences and skips automatic update checks. It uses no fallback settings directory.
 

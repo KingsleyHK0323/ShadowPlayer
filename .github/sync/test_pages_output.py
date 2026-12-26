@@ -1,6 +1,7 @@
 """Pure and filesystem-boundary checks for pages_output."""
 
 # Modified by: OpenAI-Codex_pages_output45
+# Modified by: OpenAI-Codex_GitHubREPOManager01
 
 from __future__ import annotations
 
@@ -382,6 +383,108 @@ class PublicPageTests(unittest.TestCase):
         )
         with self.assertRaises(OutputError):
             release_resource_paths({"assets/releases.mjs"})
+
+
+class LinuxReleaseAssetTests(unittest.TestCase):
+    module_path = "assets/linux-release.mjs"
+    strings_path = "assets/linux-strings.json"
+    release_path = "assets/linux-release.json"
+    inventory_path = "assets/installed-linux.json"
+    module_text = (
+        'const ROOT = new URL("../", import.meta.url);\n'
+        'const RELEASE_URL = new URL("./linux-release.json", import.meta.url);\n'
+        'const INVENTORY_URL = new URL("./installed-linux.json", import.meta.url);\n'
+        'const LATEST_RELEASE_URL = new URL("data/latest-release.json", ROOT);\n'
+        'const VERSION_URL = new URL("version.json", ROOT);\n'
+        'const STRINGS_URL = new URL("./linux-strings.json?v=linux102-2", import.meta.url);\n'
+    )
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.site = Path(temporary.name)
+        (self.site / "assets").mkdir()
+        (self.site / "404.html").write_text("<p>Not found</p>", encoding="utf-8")
+        (self.site / "index.html").write_text(
+            '<script type="module" src="assets/linux-release.mjs?v=linux102-3"></script>', encoding="utf-8"
+        )
+        (self.site / self.module_path).write_text(self.module_text, encoding="utf-8")
+        (self.site / self.strings_path).write_text("{}", encoding="utf-8")
+        self.tracked = {"404.html", "index.html", self.module_path, self.strings_path}
+
+    def test_exact_linux_module_needs_no_unpublished_metadata(self) -> None:
+        expected = {self.module_path, self.strings_path}
+        self.assertEqual(_collect_asset_closure(self.site, self.tracked, {"index.html"}), expected)
+
+    def test_linux_metadata_requires_the_complete_tracked_pair(self) -> None:
+        release = self.site / self.release_path
+        inventory = self.site / self.inventory_path
+        pair = {self.release_path, self.inventory_path}
+        for relative in pair:
+            with self.subTest(tracked_but_missing=relative):
+                with self.assertRaisesRegex(OutputError, "absent or present together"):
+                    _collect_asset_closure(self.site, self.tracked | {relative}, {"index.html"})
+        release.write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(OutputError, "absent or present together"):
+            _collect_asset_closure(self.site, self.tracked | {self.release_path}, {"index.html"})
+        inventory.write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(OutputError, "two tracked files"):
+            _collect_asset_closure(self.site, self.tracked | {self.inventory_path}, {"index.html"})
+        (self.site / "assets" / "unused.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(
+            _collect_asset_closure(self.site, self.tracked | pair | {"assets/unused.json"}, {"index.html"}),
+            {self.module_path, self.strings_path} | pair,
+        )
+
+    def test_linux_metadata_refuses_links_directories_and_case_aliases(self) -> None:
+        release = self.site / self.release_path
+        inventory = self.site / self.inventory_path
+        inventory.write_text("{}", encoding="utf-8")
+        release.mkdir()
+        tracked = self.tracked | {self.release_path, self.inventory_path}
+        with self.assertRaisesRegex(OutputError, "regular file"):
+            _collect_asset_closure(self.site, tracked, {"index.html"})
+        release.rmdir()
+        with self.assertRaisesRegex(OutputError, "must not use asset aliases"):
+            _collect_asset_closure(
+                self.site, self.tracked | {"assets/Linux-Release.json", self.inventory_path}, {"index.html"}
+            )
+        try:
+            release.symlink_to(inventory)
+        except (OSError, NotImplementedError):
+            return
+        with self.assertRaisesRegex(OutputError, "regular file"):
+            _collect_asset_closure(self.site, tracked, {"index.html"})
+
+    def test_linux_url_exception_requires_exact_unaliased_declarations(self) -> None:
+        for text in (
+            self.module_text.replace('new URL("../",', 'new URL("./",'),
+            self.module_text.replace('new URL("version.json", ROOT)', 'new URL("version.json", import.meta.url)'),
+            self.module_text.replace('"data/latest-release.json"', '"assets/data/latest-release.json"'),
+            self.module_text.replace('"./installed-linux.json"', '"./installed-linux.json?unexpected=1"'),
+            "/*\n" + self.module_text + "\n*/\n",
+            self.module_text + 'fetch("assets/version.json");\n',
+            self.module_text + 'fetch("./linux-release.json");\n',
+        ):
+            with self.subTest(text=text):
+                (self.site / self.module_path).write_text(text, encoding="utf-8")
+                with self.assertRaises(OutputError):
+                    _collect_asset_closure(self.site, self.tracked, {"index.html"})
+
+    def test_other_modules_keep_their_normal_reference_rules(self) -> None:
+        other = "assets/other.mjs"
+        (self.site / other).write_text(self.module_text, encoding="utf-8")
+        with self.assertRaisesRegex(OutputError, "untracked asset"):
+            _collect_asset_closure(self.site, self.tracked | {other}, {other})
+        (self.site / other).write_text('fetch("data/latest-release.json");', encoding="utf-8")
+        with self.assertRaisesRegex(OutputError, "untracked asset: assets/data/latest-release.json"):
+            _collect_asset_closure(self.site, self.tracked | {other}, {other})
+        (self.site / other).write_text('fetch("version.json");', encoding="utf-8")
+        with self.assertRaisesRegex(OutputError, "must not use asset aliases"):
+            _collect_asset_closure(self.site, self.tracked | {other}, {other})
+        # A legacy checkout without the Linux loader still follows the existing rules.
+        (self.site / self.inventory_path).write_text("{}", encoding="utf-8")
+        self.assertEqual(_collect_asset_closure(self.site, {"404.html", other}, {other}), set())
 
 
 class SitemapTests(unittest.TestCase):

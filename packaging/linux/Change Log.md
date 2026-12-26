@@ -1,5 +1,16 @@
 # Change Log
 
+## 1.0.2 — Linux packaging candidate (unreleased)
+
+- Set the Linux product label, Debian package version, and versioned artifact
+  names for Snapshot v1.0.2. Keep the installer layout and executable names.
+- Match the installed first-run notice and public inventory to 1.0.2. Keep the
+  checksum filename and schema. Require the exact same-run artifact names
+  and hashes for each inventory stage.
+- Add regression checks that bind the build and inventory identities and
+  reject the previous snapshot's artifact filenames. Hosted package and
+  installation verification remain pending. <!-- OpenAI-Codex_Snapshot102_SC04 -->
+
 ## 1.0.1 — Linux packaging candidate (unreleased)
 
 - Added a hosted Linux inventory that compares package-owned files with the

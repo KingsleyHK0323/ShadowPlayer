@@ -12,9 +12,10 @@ import struct
 import sys
 
 
-VERSION = "1.0.1"
-NOTICE_STAGE_NAME = "ShadowPlayer_1.0.1_x64_notices"
-UPSTREAM_LICENSE_STAGE_NAME = "ShadowPlayer_1.0.1_x64_licenses"
+# OpenAI-Codex_SourceCode02
+VERSION = "1.0.2"
+NOTICE_STAGE_NAME = "ShadowPlayer_1.0.2_x64_notices"
+UPSTREAM_LICENSE_STAGE_NAME = "ShadowPlayer_1.0.2_x64_licenses"
 EXPECTED_PYTHON_VERSION = "3.14.11"
 EXPECTED_PYINSTALLER_VERSION = "6.22.3"
 EXPECTED_TCL_VERSION = "9.0"

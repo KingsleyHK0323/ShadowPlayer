@@ -125,6 +125,25 @@ def _fixture_client() -> _FakeClient:
     return _FakeClient(run_payloads, jobs, _log(lines, bom=True))
 
 
+def _counts_fixture(totals="total=3 passed=3 skipped=0 failed=0"):
+    client = _fixture_client()
+    job = next(iter(client.jobs.values()))["jobs"][0]
+    job["started_at"] = "2026-12-22T00:00:59Z"
+    job["completed_at"] = "2026-12-22T00:03:20Z"
+    unit = job["steps"][0]
+    unit["number"] = 9
+    marker = {
+        "name": metrics.COUNTS_STEP_PREFIX + totals,
+        "number": 10,
+        "started_at": "2026-12-22T00:02:00Z",
+        "completed_at": "2026-12-22T00:02:01Z",
+        "status": "completed",
+        "conclusion": "success",
+    }
+    job["steps"].append(marker)
+    return client, job, unit, marker
+
+
 _INLINE_WARNING = (
     r"D:\a\Synthetic\Synthetic\src\python\example.py:278: "
     "DeprecationWarning: synthetic compatibility warning"
@@ -346,8 +365,117 @@ class CollectionTests(unittest.TestCase):
                 self.assertTrue(record["available"])
                 self.assertEqual((record["passed"], record["skipped"], record["failed"]),
                                  (None, None, None))
-                self.assertEqual(diagnostic, metrics._Diagnostic(*expected))
+                fallback = "step_missing" if expected[0] == "log_read_failed" else None
+                self.assertEqual(diagnostic, metrics._Diagnostic(*expected, fallback=fallback))
                 self.assertEqual(len(client.byte_routes), 1)
+
+    def test_verified_metadata_recovers_success_and_test_failure_after_log_read_error(self):
+        cases = (
+            ("success", "total=2091 passed=2057 skipped=34 failed=0", (2057, 34, 0)),
+            ("failure", "total=3 passed=1 skipped=1 failed=1", (1, 1, 1)),
+        )
+        for conclusion, totals, expected in cases:
+            with self.subTest(conclusion=conclusion):
+                client, _job, unit, _marker = _counts_fixture(totals)
+                unit["conclusion"] = conclusion
+                client.logs = None
+                record, diagnostic = metrics._collect_metrics(client)
+                self.assertEqual((record["passed"], record["skipped"], record["failed"]), expected)
+                self.assertEqual(record["conclusion"], "failure")
+                self.assertEqual(diagnostic, metrics._Diagnostic("success", fallback="verified"))
+                self.assertEqual(len(client.json_routes), 3)
+                self.assertEqual(client.byte_routes, [
+                    f"/repos/{metrics.REPOSITORY}/actions/jobs/111/logs",
+                ])
+
+    def test_metadata_requires_a_single_adjacent_completed_step_in_the_same_attempt(self):
+        for issue, expected in (
+            ("duplicate", "step_ambiguous"),
+            ("number", "step_sequence"),
+            ("order", "step_sequence"),
+            ("interposed", "step_sequence"),
+            ("number_duplicate", "step_sequence"),
+            ("head", "step_identity"),
+            ("missing_job_start", "step_time_window"),
+            ("early", "step_time_window"),
+            ("late", "step_time_window"),
+            ("after_run", "step_time_window"),
+            ("failed_marker", "step_conclusion"),
+            ("cancelled_job", "step_conclusion"),
+            ("unavailable", "counts_unavailable"),
+            ("junk", "counts_format"),
+            ("sum", "counts_arithmetic"),
+            ("verdict", "counts_conclusion"),
+        ):
+            with self.subTest(issue=issue):
+                client, job, _unit, marker = _counts_fixture()
+                client.logs = None
+                if issue == "duplicate":
+                    job["steps"].append(dict(marker, number=11))
+                elif issue == "number":
+                    marker["number"] = 11
+                elif issue == "order":
+                    job["steps"].reverse()
+                elif issue == "interposed":
+                    job["steps"].insert(1, {"name": "Other", "number": 11})
+                elif issue == "number_duplicate":
+                    job["steps"].append({"name": "Other", "number": 10})
+                elif issue == "head":
+                    del job["head_sha"]
+                elif issue == "missing_job_start":
+                    del job["started_at"]
+                elif issue == "early":
+                    marker["started_at"] = "2026-12-22T00:01:59Z"
+                elif issue == "late":
+                    marker.update(started_at="2026-12-22T00:04:01Z",
+                                  completed_at="2026-12-22T00:04:02Z")
+                    job["completed_at"] = "2026-12-22T00:04:10Z"
+                    for value in client.runs.values():
+                        for run in value["workflow_runs"]:
+                            run["completed_at"] = "2026-12-22T00:04:20Z"
+                elif issue == "after_run":
+                    marker.update(started_at="2026-12-22T00:03:31Z",
+                                  completed_at="2026-12-22T00:03:32Z")
+                    job["completed_at"] = "2026-12-22T00:03:35Z"
+                elif issue == "failed_marker":
+                    marker["conclusion"] = "failure"
+                elif issue == "cancelled_job":
+                    job["conclusion"] = "cancelled"
+                elif issue == "unavailable":
+                    marker["name"] = metrics.COUNTS_STEP_PREFIX + "unavailable"
+                elif issue == "junk":
+                    marker["name"] += " extra"
+                elif issue == "sum":
+                    marker["name"] = metrics.COUNTS_STEP_PREFIX + "total=4 passed=3 skipped=0 failed=0"
+                else:
+                    marker["name"] = metrics.COUNTS_STEP_PREFIX + "total=3 passed=2 skipped=0 failed=1"
+
+                record, diagnostic = metrics._collect_metrics(client)
+                self.assertTrue(record["available"])
+                self.assertEqual((record["passed"], record["skipped"], record["failed"]),
+                                 (None, None, None))
+                self.assertEqual(diagnostic, metrics._Diagnostic("log_read_failed", fallback=expected))
+                self.assertEqual(len(client.byte_routes), 1)
+
+    def test_readable_log_must_agree_with_new_metadata(self):
+        for shown, code, expected in (
+            ("total=3 passed=3 skipped=0 failed=0", "success", (3, 0, 0)),
+            ("total=4 passed=4 skipped=0 failed=0", "count_metadata_conflict", (None, None, None)),
+            ("unavailable", "count_metadata_conflict", (None, None, None)),
+        ):
+            with self.subTest(shown=shown):
+                client, _job, _unit, _marker = _counts_fixture(shown)
+                record, diagnostic = metrics._collect_metrics(client)
+                self.assertEqual((record["passed"], record["skipped"], record["failed"]), expected)
+                self.assertEqual(diagnostic.code, code)
+
+    def test_metadata_is_not_a_fallback_for_readable_but_invalid_suite(self):
+        client, _job, _unit, _marker = _counts_fixture()
+        client.logs = _log([_ts(1, "Ran 3 tests in 0.1s"), _ts(2, "OK")])
+        record, diagnostic = metrics._collect_metrics(client)
+        self.assertEqual((record["passed"], record["skipped"], record["failed"]), (None, None, None))
+        self.assertEqual(diagnostic.code, "count_mismatch")
+        self.assertIsNone(diagnostic.fallback)
 
     def test_step_timestamp_errors_are_classified_without_a_log_request(self) -> None:
         for missing in (True, False):

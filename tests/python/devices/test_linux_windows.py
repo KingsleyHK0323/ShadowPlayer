@@ -491,18 +491,18 @@ class FakePixmap:
         self.freed += 1
 
 
-def _x11_client(*, include_ewmh=True, wm_frame_matches=False, existing_pid=None):
+def _x11_client(*, include_ewmh=True, wm_frame_matches=False, existing_pid=None,
+                notice_title="ShadowPlayer Snapshot v1.0.2 — Terms, privacy and data use"):
     display = FakeXDisplay()
     root = FakeXWindow(display, 1, 0)
     frame = FakeXWindow(
         display, 9, 1,
-        title="ShadowPlayer Snapshot v1.0.1 — Terms, privacy and data use"
-        if wm_frame_matches else "",
+        title=notice_title if wm_frame_matches else "",
         wm_class=("wm", "ShadowPlayer") if wm_frame_matches else (),
     )
     client = FakeXWindow(
         display, 10, 9, size=(700, 500),
-        title="ShadowPlayer Snapshot v1.0.1 — Terms, privacy and data use",
+        title=notice_title,
         wm_class=("shadowplayer", "ShadowPlayer"), pid=existing_pid,
     )
     tk_inner = FakeXWindow(display, 11, 10, size=(700, 500))
@@ -609,6 +609,22 @@ class LinuxX11IdentityTests(unittest.TestCase):
                 client.wm_class = ("Shadowplayer", class_name)
                 self.assertFalse(x11.register_application_window(11))
                 self.assertEqual(x11._registered_application_windows, set())
+
+    def test_old_snapshot_notice_is_rejected_during_registration_and_revalidation(self):
+        # OpenAI-Codex_SourceCode03: the old version is a negative fixed fixture.
+        old_title = "ShadowPlayer Snapshot v1.0.1 — Terms, privacy and data use"
+        stale, _display, stale_client, _canvas, _other = _x11_client(notice_title=old_title)
+        self.assertFalse(stale.register_application_window(11))
+        self.assertEqual(stale._registration_failure, "title")
+        self.assertIsNone(stale._window_pid(stale_client))
+
+        current, display, client, _canvas, _other = _x11_client()
+        self.assertTrue(current.register_application_window(11))
+        self.assertTrue(current._application_window_is_current(client.id))
+        client.properties[display.atoms["_NET_WM_NAME"]] = FakeProperty(
+            old_title.encode("utf-8"), display.atoms["UTF8_STRING"], 8,
+        )
+        self.assertFalse(current._application_window_is_current(client.id))
 
     def test_registration_reports_only_fixed_failure_categories(self):
         x11, _display, _client, _canvas, _other = _x11_client(include_ewmh=False)

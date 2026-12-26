@@ -28,6 +28,9 @@ BRANCH = "Source_Code"
 ALLOWED_EVENTS = ("push", "workflow_dispatch")
 TARGET_JOB = "Build and test Windows beta candidate"
 TARGET_STEP = "Run the complete Python suite and .NET host integration"
+COUNTS_STEP_LABEL = "ShadowPlayer Python counts v1"
+COUNTS_STEP_PREFIX = COUNTS_STEP_LABEL + " | "
+MAX_COUNTS_STEP_DELAY = timedelta(minutes=2)
 MODIFIED_BY = "OpenAI-Codex_SourceCode04"
 
 MAX_JSON_BYTES = 8 * 1024 * 1024
@@ -45,6 +48,10 @@ _ROUTE_ATTEMPT_JOBS_RE = re.compile(
 )
 _ROUTE_JOB_LOG_RE = re.compile(
     r"^/repos/KingsleyHK0323/ShadowPlayer/actions/jobs/[1-9][0-9]*/logs$"
+)
+_VERIFIED_COUNTS_RE = re.compile(
+    r"total=([1-9][0-9]{0,7}) passed=(0|[1-9][0-9]{0,7}) "
+    r"skipped=(0|[1-9][0-9]{0,7}) failed=(0|[1-9][0-9]{0,7})"
 )
 _TEST_HEADER_RE = re.compile(
     r"^(?P<name>test_[A-Za-z0-9_]+)\s+"
@@ -92,6 +99,7 @@ class _Diagnostic(NamedTuple):
     declared: int | None = None
     summary: str | None = None
     summaries: int | None = None
+    fallback: str | None = None
 
 
 def _emit_diagnostic(diagnostic: _Diagnostic) -> None:
@@ -104,6 +112,8 @@ def _emit_diagnostic(diagnostic: _Diagnostic) -> None:
             f"summary={diagnostic.summary}",
             f"summaries={diagnostic.summaries}",
         ))
+    if diagnostic.fallback is not None:
+        fields.append(f"fallback={diagnostic.fallback}")
     print("METRICS45 " + " ".join(fields), file=sys.stderr)
 
 
@@ -361,7 +371,66 @@ def _find_target_step(client: _Client, run: Mapping[str, object]) -> dict[str, o
             continue
         job_completions.append(candidate_completed_at)
     run_completed_at = max(job_completions) if jobs_proven and job_completions else None
-    return {"job_id": job_id, "step": step, "run_completed_at": run_completed_at}
+    return {"job_id": job_id, "job": job, "step": step, "run_completed_at": run_completed_at}
+
+
+# OpenAI-Codex_SourceCode04: Accept only the adjacent step from the same hosted attempt.
+def _counts_metadata(
+    run: Mapping[str, object], job: Mapping[str, object], unit: Mapping[str, object],
+) -> tuple[tuple[int, int, int] | None, str]:
+    steps = job["steps"]
+    markers = [
+        (index, item) for index, item in enumerate(steps)
+        if isinstance(item, dict) and isinstance(item.get("name"), str)
+        and (item["name"] == COUNTS_STEP_LABEL
+             or item["name"].startswith((COUNTS_STEP_LABEL + " ", COUNTS_STEP_LABEL + "|")))
+    ]
+    if not markers:
+        return None, "step_missing"
+    if len(markers) != 1:
+        return None, "step_ambiguous"
+    if job.get("head_sha") != run.get("head_sha"):
+        return None, "step_identity"
+    index, marker = markers[0]
+    unit_number = _positive_int(unit.get("number"))
+    marker_number = _positive_int(marker.get("number"))
+    if (index == 0 or steps[index - 1] is not unit or unit_number is None
+            or marker_number != unit_number + 1
+            or sum(isinstance(item, dict) and _positive_int(item.get("number"))
+                   in (unit_number, marker_number) for item in steps) != 2):
+        return None, "step_sequence"
+    if (marker.get("status") != "completed" or marker.get("conclusion") != "success"
+            or job.get("conclusion") not in {"success", "failure"}
+            or (unit.get("conclusion") == "failure" and job.get("conclusion") != "failure")):
+        return None, "step_conclusion"
+
+    job_start = _parse_utc(job.get("started_at"))
+    unit_start = _parse_utc(unit.get("started_at"))
+    unit_end = _parse_utc(unit.get("completed_at"))
+    marker_start = _parse_utc(marker.get("started_at"))
+    marker_end = _parse_utc(marker.get("completed_at"))
+    job_end = _parse_utc(job.get("completed_at"))
+    run_end = _parse_utc(run.get("completed_at"))
+    if (None in (job_start, unit_start, unit_end, marker_start, marker_end, job_end)
+            or not job_start <= unit_start <= unit_end <= marker_start <= marker_end <= job_end
+            or (run_end is not None and marker_end > run_end)
+            or marker_end - unit_end > MAX_COUNTS_STEP_DELAY):
+        return None, "step_time_window"
+
+    name = marker["name"]
+    if name == COUNTS_STEP_PREFIX + "unavailable":
+        return None, "counts_unavailable"
+    if not name.startswith(COUNTS_STEP_PREFIX):
+        return None, "counts_format"
+    match = _VERIFIED_COUNTS_RE.fullmatch(name[len(COUNTS_STEP_PREFIX):])
+    if match is None:
+        return None, "counts_format"
+    total, passed, skipped, failed = map(int, match.groups())
+    if total > MAX_LOG_BYTES or total != passed + skipped + failed:
+        return None, "counts_arithmetic"
+    if (failed == 0) != (unit["conclusion"] == "success"):
+        return None, "counts_conclusion"
+    return (passed, skipped, failed), "verified"
 
 
 def _timestamped_step_lines(text: str, step: Mapping[str, object]) -> list[str] | None:
@@ -713,6 +782,19 @@ def _collect_metrics(client: _Client) -> tuple[dict[str, object], _Diagnostic]:
         "durationSeconds": _duration_seconds(run, completed_at),
     }
     counts, diagnostic = _step_counts(client, step_info)
+    if diagnostic.code == "log_read_failed" or counts is not None:
+        metadata, status = _counts_metadata(run, step_info["job"], step)
+        if diagnostic.code == "log_read_failed":
+            diagnostic = diagnostic._replace(fallback=status)
+            if metadata is not None:
+                counts = metadata
+                diagnostic = diagnostic._replace(code="success")
+        elif status != "step_missing" and metadata != counts:
+            counts = None
+            diagnostic = diagnostic._replace(
+                code="count_metadata_conflict",
+                fallback="counts_mismatch" if metadata is not None else status,
+            )
     if counts is not None:
         record["passed"], record["skipped"], record["failed"] = counts
     return record, diagnostic

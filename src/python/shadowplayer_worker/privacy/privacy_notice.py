@@ -20,7 +20,8 @@ from shadowplayer_worker.privacy.verified_storage import write_verified_exclusiv
 
 NOTICE_VERSION = "2026-12-16-r1"
 NOTICE_LAST_UPDATED = "2026-12-16"
-PRODUCT_VERSION_LABEL = "ShadowPlayer Snapshot v1.0.1"  # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_SourceCode01, OpenAI-Codex_SourceCode03
+PRODUCT_VERSION_LABEL = "ShadowPlayer Snapshot v1.0.2"
 DEVELOPMENT_BUILD_LABEL = "Development build from source checkout"
 ACCEPTANCE_BUILD_LABEL = "Acceptance build"
 BUILD_SOURCE_UNVERIFIED_LABEL = "Build source not verified"

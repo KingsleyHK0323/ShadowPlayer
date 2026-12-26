@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import sys
 
+from shadowplayer_worker.privacy.privacy_notice import PRODUCT_VERSION_LABEL
+
 
 MAX_CAPTURE_PIXELS = 16_777_216
 MAX_WINDOW_CANDIDATES = 2_048
@@ -36,13 +38,14 @@ FORBIDDEN_WINDOW_TYPES = (
     "_NET_WM_WINDOW_TYPE_DESKTOP",
     "_NET_WM_WINDOW_TYPE_DOCK",
 )
+# OpenAI-Codex_SourceCode03: match only shipped application and notice titles.
 APPLICATION_WINDOW_TITLES = frozenset((
     "ShadowPlayer",
     "ShadowPlayer UI Test — Screen 2",
-    "ShadowPlayer Snapshot v1.0.1 — Terms, privacy and data use",
-    "ShadowPlayer Snapshot v1.0.1 — 條款、私隱與資料使用",
-    "ShadowPlayer Snapshot v1.0.1 — 條款、隱私與資料使用",
-    "ShadowPlayer Snapshot v1.0.1 — 条款、隐私与数据使用",
+    f"{PRODUCT_VERSION_LABEL} — Terms, privacy and data use",
+    f"{PRODUCT_VERSION_LABEL} — 條款、私隱與資料使用",
+    f"{PRODUCT_VERSION_LABEL} — 條款、隱私與資料使用",
+    f"{PRODUCT_VERSION_LABEL} — 条款、隐私与数据使用",
 ))
 
 

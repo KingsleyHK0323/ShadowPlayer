@@ -1,5 +1,17 @@
 # Change Log
 
+## Unreleased — Snapshot Version 1.0.2
+
+The planned tag is `Snapshot-v1.0.2`. The published Windows x64 Snapshot remains v1.0.1. Candidate validation is pending.
+
+- Prepare unsigned Windows x64 Setup and MSI packages at product version `1.0.2` and PE version `1.0.2.0`. Setup checks the current user's installed product and can register the matching verified embedded MSI for one eligible v1.0.0 or Snapshot v1.0.1 installation. Only Setup carries the predecessor MSI files.
+- Plan ten Windows hosted cases. Run both installer formats for a fresh install and upgrades from the published MSI and Setup of each predecessor. Verify the old Setup's temporary MSI is gone, keep the managed cache intact, and check source registration, learning-file preservation and removal. The Setup evidence identifies the selected source before Windows Installer runs. Actual use of the restored source requires separate evidence.
+- Prepare Ubuntu 24.04 x86-64 DEB and tar.gz candidates with their SHA-256 checksums. Plan X11 UI checks under Xvfb, package and archive install checks, and learning-file exchange with Windows. Keep Linux release and installed-inventory metadata separate from Windows metadata on Pages.
+- Update nested viewport focus checks for the full 480 × 300 Teach board. Retain hosted narrow-window checks and diagnostics for Imitate and Settings. Physical devices and external games still require acceptance testing.
+- Record verified Windows Python suite counts before the runner replays captured diagnostics. Use verified step metadata when the job log is unavailable. Leave unverified totals unavailable and keep suite counts separate from the overall workflow result.
+
+<!-- Signature: OpenAI-Codex_SourceCode01 -->
+
 ## Unreleased — Controller labels and MSI recovery guidance
 
 - Localize the fixed controller slot 0 label in Practice and the configurable joystick mapping in Teach. Show WinMM slot 0 on Windows and Linux index 0 on Linux in Game Monitor. Report device status using the current backend's slot name.

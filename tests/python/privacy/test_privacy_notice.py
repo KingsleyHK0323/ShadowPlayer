@@ -767,7 +767,7 @@ class NoticeStorageTests(unittest.TestCase):
         self.assertIn("revokes existing capture and AI access", body)
         self.assertIn("tries one fixed key-down/key-up pair", body)
         self.assertIn("does not retry, and does not restart capture or AI access", body)
-        self.assertIn("ShadowPlayer Snapshot v1.0.1", body)  # OpenAI-Codex_SourceCode01
+        self.assertIn("ShadowPlayer Snapshot v1.0.2", body)  # OpenAI-Codex_SourceCode01
         self.assertIn("Development build from source checkout · Build source not verified", body)
         self.assertIn("A missing action remains unknown and distinct from an observed 0.0 action.", body)
         self.assertIn("The fixed on-screen Imitate pane presents each bounded direction as one attempt.", body)
@@ -830,6 +830,36 @@ class DialogMockTests(unittest.TestCase):
             and label in getattr(widget, "text", "")
             for widget in about_ttk.widgets
         ))
+
+    def test_localized_snapshot_notice_titles_match_the_exact_x11_allowlist(self):
+        # OpenAI-Codex_SourceCode03: compare real dialog titles with the native contract.
+        from shadowplayer_worker.devices.linux_x11 import APPLICATION_WINDOW_TITLES
+
+        expected_suffixes = {
+            "en-GB": "Terms, privacy and data use",
+            "en-US": "Terms, privacy and data use",
+            "zh-HK": "條款、私隱與資料使用",
+            "zh-TW": "條款、隱私與資料使用",
+            "zh-CN": "条款、隐私与数据使用",
+        }
+        startup_titles = set()
+        for code, suffix in expected_suffixes.items():
+            with self.subTest(code=code):
+                title = f"ShadowPlayer Snapshot v1.0.2 — {suffix}"
+                tk = FakeTk(lambda root: root.bindings["<Escape>"](None))
+                ttk = FakeTtk()
+                open_link = Mock()
+                tk.register_tk_window = Mock(side_effect=lambda _window, text: text in APPLICATION_WINDOW_TITLES)
+                with fake_tkinter_font(), patch.object(notice_ui.language, "_CURRENT_LANGUAGE", code):
+                    self.assertEqual(notice_ui.run_startup_notice(tk, ttk, open_link), (False, False))
+                tk.register_tk_window.assert_called_once_with(tk.root, title)
+                self.assertEqual(tk.root.title(), title)
+                self.assertTrue(ttk.widgets)
+                self.assertTrue(tk.root.destroyed)
+                open_link.assert_not_called()
+                startup_titles.add(title)
+        self.assertEqual(APPLICATION_WINDOW_TITLES,
+                         startup_titles | {"ShadowPlayer", "ShadowPlayer UI Test — Screen 2"})
 
     def test_cancel_escape_and_window_close_do_not_accept(self):
         for action_name in ("cancel", "escape", "close"):

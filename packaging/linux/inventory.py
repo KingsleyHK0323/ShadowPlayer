@@ -20,10 +20,10 @@ import tarfile
 
 AUTHOR = "OpenAI-Codex_LinuxPack"
 REPOSITORY = "KingsleyHK0323/ShadowPlayer"
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 ARTIFACTS = {
-    "deb": "ShadowPlayer_1.0.1_amd64.deb",
-    "tar": "ShadowPlayer_1.0.1_linux-x86_64.tar.gz",
+    "deb": f"ShadowPlayer_{VERSION}_amd64.deb",
+    "tar": f"ShadowPlayer_{VERSION}_linux-x86_64.tar.gz",
 }
 SUMS = "SHA256SUMS-linux-x86_64.txt"
 STAGES = ("before", "installed", "launched", "removed")
@@ -447,3 +447,5 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+# Signature: OpenAI-Codex_Snapshot102_SC04

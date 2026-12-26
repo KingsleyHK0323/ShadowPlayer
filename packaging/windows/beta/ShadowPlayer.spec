@@ -1,5 +1,6 @@
-# PyInstaller one-folder build for the Windows 1.0.1 Public Beta.
+# PyInstaller one-folder build for ShadowPlayer Snapshot v1.0.2 on Windows.
 # OpenAI-Codex
+# OpenAI-Codex_SourceCode02
 
 from pathlib import Path
 import os
@@ -23,7 +24,7 @@ runner_temp_value = os.environ.get("RUNNER_TEMP")
 public_commit = os.environ.get("GITHUB_SHA")
 if not runner_temp_value or not public_commit:
     raise SystemExit("The hosted runner build identity is unavailable.")
-commit_file = Path(runner_temp_value) / "ShadowPlayer_1.0.1_x64_notices" / "build-commit.txt"
+commit_file = Path(runner_temp_value) / "ShadowPlayer_1.0.2_x64_notices" / "build-commit.txt"
 try:
     commit_contents = commit_file.read_bytes()
 except OSError:
@@ -180,6 +181,6 @@ COLLECT(
     merge_data_toc(gui_analysis.datas, practice_analysis.datas),
     strip=False,
     upx=False,
-    name="ShadowPlayer_1.0.1_x64",
+    name="ShadowPlayer_1.0.2_x64",
     contents_directory="_internal",
 )

@@ -356,6 +356,32 @@ class DesktopShellGeometryTests(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertIsNone(desktop_shell.update_identity(label))
 
+    def test_current_snapshot_identity_reaches_both_update_entry_points(self):
+        # OpenAI-Codex_SourceCode03: use the shipped label for both platform adapters.
+        self.assertEqual(desktop_shell.privacy_notice.PRODUCT_VERSION_LABEL, "ShadowPlayer Snapshot v1.0.2")
+        self.assertEqual(desktop_shell.update_identity(desktop_shell.privacy_notice.PRODUCT_VERSION_LABEL),
+                         ("1.0.2", "snapshot"))
+        for platform, update_platform_name in (("win32", "windows"), ("linux", "linux")):
+            with self.subTest(platform=platform):
+                ui = Mock()
+                parent, on_permission, permission_current = Mock(), Mock(), Mock()
+                with patch.dict(sys.modules, {"shadowplayer_worker.app.update_ui": ui}):
+                    desktop_shell.open_update_settings(parent, platform=platform, language=None)
+                    desktop_shell.start_update_check(
+                        parent, platform=platform, permission=False, on_permission=on_permission,
+                        permission_current=permission_current, language=None,
+                    )
+                ui.open_update_dialog.assert_called_once_with(
+                    parent, current_version="1.0.2", platform=update_platform_name,
+                    channel="snapshot", language=None,
+                )
+                ui.check_on_startup.assert_called_once_with(
+                    parent, current_version="1.0.2", platform=update_platform_name,
+                    channel="snapshot", permission=False, on_permission=on_permission,
+                    permission_current=permission_current, language=None,
+                )
+                on_permission.assert_not_called()
+
     def test_update_entry_points_use_identity_and_reject_invalid_labels(self):
         ui = Mock()
         parent, permission, on_permission, current = Mock(), True, Mock(), Mock(return_value=True)

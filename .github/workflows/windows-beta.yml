@@ -1,5 +1,6 @@
 # Authored by: OpenAI-Codex
 # Modified by: OpenAI-Codex_GitHubREPOManager02
+# Modified by: OpenAI-Codex_GitHubREPOManager01
 name: Windows beta candidate
 
 on:
@@ -15,6 +16,25 @@ on:
   workflow_dispatch:
 
 permissions: {}
+
+# Published migration inputs. Candidate artifacts use a separate 1.0.2 identity.
+env:
+  LEGACY_100_MSI_ID: '914490137'
+  LEGACY_100_MSI_URL: 'https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/ShadowPlayer_1.0.0_x64_en-US.msi'
+  LEGACY_100_MSI_BYTES: '27602944'
+  LEGACY_100_MSI_SHA256: 'bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35'
+  LEGACY_100_SETUP_ID: '914490139'
+  LEGACY_100_SETUP_URL: 'https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/ShadowPlayer_1.0.0_x64-setup.exe'
+  LEGACY_100_SETUP_BYTES: '27617336'
+  LEGACY_100_SETUP_SHA256: '85894309e4244f8976af1a026dfc6efa164a10418754e9962e114c7aa349d245'
+  LEGACY_101_MSI_ID: '919512809'
+  LEGACY_101_MSI_URL: 'https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.0.1/ShadowPlayer_1.0.1_x64_en-US.msi'
+  LEGACY_101_MSI_BYTES: '27680768'
+  LEGACY_101_MSI_SHA256: '9c03aa6ac100a850a6c3666206223f2fe2fa7f18bbc8eedf5a6d1206e66d3ab8'
+  LEGACY_101_SETUP_ID: '919512813'
+  LEGACY_101_SETUP_URL: 'https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.0.1/ShadowPlayer_1.0.1_x64-setup.exe'
+  LEGACY_101_SETUP_BYTES: '27695672'
+  LEGACY_101_SETUP_SHA256: 'd0e5cdebc3a0130d2b78f1d5b6f29137c78591b635af154f9950ea52849a1355'
 
 jobs:
   build:
@@ -32,6 +52,7 @@ jobs:
       msi_sha256: ${{ steps.package.outputs.msi_sha256 }}
       setup_sha256: ${{ steps.package.outputs.setup_sha256 }}
       manifest_sha256: ${{ steps.package.outputs.manifest_sha256 }}
+      source_sha: ${{ steps.package.outputs.source_sha }}
     steps:
       - name: Checkout the triggering Source_Code commit
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -119,8 +140,71 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $python = $env:SHADOWPLAYER_PYTHON
           if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'The isolated Python executable is unavailable.' }
-          & $python -B -m unittest discover -s tests/python -t . -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # OpenAI-Codex_GitHubREPOManager02
+          $runnerTemp = Get-Item -LiteralPath $env:RUNNER_TEMP -Force
+          if (-not $runnerTemp.PSIsContainer) { throw 'The runner temporary directory is unavailable.' }
+          for ($directory = $runnerTemp; $null -ne $directory; $directory = $directory.Parent) {
+            if ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+              throw 'The runner temporary directory has a reparse-point ancestor.'
+            }
+          }
+          $stderrPath = Join-Path $runnerTemp.FullName ('shadowplayer-python-unit-' + [Guid]::NewGuid().ToString('N') + '.stderr')
+          $stderrCapture = [IO.File]::Open($stderrPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+          try {
+            $startInfo = [Diagnostics.ProcessStartInfo]::new()
+            $startInfo.FileName = $python
+            $startInfo.WorkingDirectory = (Get-Location).ProviderPath
+            $startInfo.UseShellExecute = $false
+            $startInfo.RedirectStandardError = $true
+            $startInfo.Environment['PYTHONIOENCODING'] = 'utf-8'
+            foreach ($argument in @('-B', '-m', 'unittest', 'discover', '-s', 'tests/python', '-t', '.', '-v')) {
+              $startInfo.ArgumentList.Add($argument)
+            }
+            $suiteProcess = [Diagnostics.Process]::Start($startInfo)
+            try {
+              $copyStderr = $suiteProcess.StandardError.BaseStream.CopyToAsync($stderrCapture)
+              Wait-Process -InputObject $suiteProcess
+              $copyStderr.GetAwaiter().GetResult()
+              $suiteExitCode = $suiteProcess.ExitCode
+            } finally {
+              try {
+                if (-not $suiteProcess.HasExited) { $suiteProcess.Kill($true) }
+              } finally {
+                $suiteProcess.Dispose()
+              }
+            }
+
+            $stderrCapture.Flush()
+            try {
+              $PSNativeCommandUseErrorActionPreference = $false
+              if (Test-Path -LiteralPath '.github/sync/record_counts.py' -PathType Leaf) {
+                & $python -B .github/sync/record_counts.py --log $stderrPath
+                if ($LASTEXITCODE -ne 0) { Write-Warning 'Verified Python test counts are unavailable.' }
+              } else {
+                Write-Warning 'The Python test count recorder is unavailable.'
+              }
+            } finally {
+              $stderrCapture.Position = 0
+              $consoleOutput = [Console]::OpenStandardOutput()
+              $stderrCapture.CopyTo($consoleOutput)
+              $consoleOutput.Flush()
+            }
+          } finally {
+            $stderrCapture.Dispose()
+          }
+          if ($suiteExitCode -isnot [int]) { throw 'The Python test suite did not produce a valid exit code.' }
+          exit $suiteExitCode
+      - name: ShadowPlayer Python counts v1 | ${{ steps.unit.outputs.verified_counts || 'unavailable' }}
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env:
+          SHADOWPLAYER_VERIFIED_PYTHON_COUNTS: ${{ steps.unit.outputs.verified_counts }}
+        run: |
+          if ($env:SHADOWPLAYER_VERIFIED_PYTHON_COUNTS -cmatch '\Atotal=[0-9]+ passed=[0-9]+ skipped=[0-9]+ failed=[0-9]+\z') {
+            Write-Output 'SHADOWPLAYER_PYTHON_COUNTS_V1_RECORDED'
+          } else {
+            Write-Output 'SHADOWPLAYER_PYTHON_COUNTS_V1_UNAVAILABLE'
+          }
       - name: Verify hosted workspace UI integration
         id: workspace_ui
         if: ${{ !cancelled() && steps.unit.outcome == 'success' }}
@@ -350,7 +434,7 @@ jobs:
       - name: Download and verify the official Tcl and Tk license texts
         shell: pwsh
         env:
-          TCLTK_LICENSE_DIRECTORY: ${{ runner.temp }}/ShadowPlayer_1.0.1_x64_licenses
+          TCLTK_LICENSE_DIRECTORY: ${{ runner.temp }}/ShadowPlayer_1.0.2_x64_licenses
         run: |
           $ErrorActionPreference = 'Stop'
           if (Test-Path -LiteralPath $env:TCLTK_LICENSE_DIRECTORY) { throw 'The Tcl/Tk license directory must be new.' }
@@ -434,7 +518,7 @@ jobs:
       - name: Prepare bundle notices from verified Tcl and Tk licenses
         shell: pwsh
         env:
-          TCLTK_LICENSE_DIRECTORY: ${{ runner.temp }}/ShadowPlayer_1.0.1_x64_licenses
+          TCLTK_LICENSE_DIRECTORY: ${{ runner.temp }}/ShadowPlayer_1.0.2_x64_licenses
         run: |
           $ErrorActionPreference = 'Stop'
           $python = $env:SHADOWPLAYER_PYTHON
@@ -448,7 +532,7 @@ jobs:
           $python = $env:SHADOWPLAYER_PYTHON
           $distRoot = Join-Path $env:RUNNER_TEMP 'ShadowPlayerDist'
           $workRoot = Join-Path $env:RUNNER_TEMP 'ShadowPlayerBuild'
-          $payload = Join-Path $distRoot 'ShadowPlayer_1.0.1_x64'
+          $payload = Join-Path $distRoot 'ShadowPlayer_1.0.2_x64'
           if (Test-Path -LiteralPath $distRoot) { throw 'The isolated PyInstaller dist path must be new.' }
           if (Test-Path -LiteralPath $workRoot) { throw 'The isolated PyInstaller work path must be new.' }
           & $python -B -m PyInstaller --distpath "$env:RUNNER_TEMP/ShadowPlayerDist" --workpath "$env:RUNNER_TEMP/ShadowPlayerBuild" packaging/windows/beta/ShadowPlayer.spec
@@ -462,15 +546,51 @@ jobs:
           $python = $env:SHADOWPLAYER_PYTHON
           & $python -B packaging/windows/beta/stage_bundle.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $payload = Join-Path $env:RUNNER_TEMP 'ShadowPlayerDist/ShadowPlayer_1.0.1_x64'
+          $payload = Join-Path $env:RUNNER_TEMP 'ShadowPlayerDist/ShadowPlayer_1.0.2_x64'
           if (-not (Test-Path -LiteralPath $payload -PathType Container)) { throw 'The staged onedir payload is missing.' }
 
-      - name: Download and verify the published v1.0.0 MSI for candidate migration
-        id: build_previous_msi
+      - name: Verify both published Windows upgrade baselines
         shell: pwsh
         env:
-          EXPECTED_MSI_BYTES: '27602944'
-          EXPECTED_MSI_SHA256: bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Assert-PublishedRelease([string]$Tag, [long]$ReleaseId, [string]$Title, [hashtable[]]$Pins) {
+            $headers = @{
+              Accept = 'application/vnd.github+json'
+              Authorization = "Bearer $env:GH_TOKEN"
+              'X-GitHub-Api-Version' = '2022-11-28'
+            }
+            try {
+              $release = Invoke-RestMethod -Uri "https://api.github.com/repos/KingsleyHK0323/ShadowPlayer/releases/tags/$Tag" -Method Get -Headers $headers -MaximumRedirection 0 -TimeoutSec 20
+            } catch {
+              throw "Could not read metadata for the pinned release $Tag."
+            }
+            if ([long]$release.id -ne $ReleaseId -or $release.tag_name -cne $Tag -or $release.name -cne $Title -or $release.draft -cne $false -or $release.prerelease -cne $false) {
+              throw "The published release identity does not match the pin for $Tag."
+            }
+            foreach ($pin in $Pins) {
+              $name = [IO.Path]::GetFileName(([Uri]$pin.Url).AbsolutePath)
+              $assets = @($release.assets | Where-Object { $_.name -ceq $name })
+              if ($assets.Count -ne 1) { throw "The pinned installer name is missing or duplicated for $Tag." }
+              $asset = $assets[0]
+              if ([long]$asset.id -ne $pin.Id -or [long]$asset.size -ne $pin.Bytes -or $asset.digest -cne "sha256:$($pin.Sha256)" -or $asset.browser_download_url -cne $pin.Url) {
+                throw "The published installer metadata does not match the pin for $Tag."
+              }
+            }
+          }
+          Assert-PublishedRelease -Tag 'v1.0.0' -ReleaseId 490819095 -Title 'ShadowPlayer 1.0.0 testing Version' -Pins @(
+            @{ Id = [long]$env:LEGACY_100_MSI_ID; Url = $env:LEGACY_100_MSI_URL; Bytes = [long]$env:LEGACY_100_MSI_BYTES; Sha256 = $env:LEGACY_100_MSI_SHA256 },
+            @{ Id = [long]$env:LEGACY_100_SETUP_ID; Url = $env:LEGACY_100_SETUP_URL; Bytes = [long]$env:LEGACY_100_SETUP_BYTES; Sha256 = $env:LEGACY_100_SETUP_SHA256 }
+          )
+          Assert-PublishedRelease -Tag 'Snapshot-v1.0.1' -ReleaseId 492247994 -Title 'Snapshot v1.0.1' -Pins @(
+            @{ Id = [long]$env:LEGACY_101_MSI_ID; Url = $env:LEGACY_101_MSI_URL; Bytes = [long]$env:LEGACY_101_MSI_BYTES; Sha256 = $env:LEGACY_101_MSI_SHA256 },
+            @{ Id = [long]$env:LEGACY_101_SETUP_ID; Url = $env:LEGACY_101_SETUP_URL; Bytes = [long]$env:LEGACY_101_SETUP_BYTES; Sha256 = $env:LEGACY_101_SETUP_SHA256 }
+          )
+
+      - name: Download and verify both published MSIs for candidate migration
+        id: build_previous_msi
+        shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           function Assert-NoReparseAncestors([string]$Path) {
@@ -485,45 +605,107 @@ jobs:
               $current = $parent.FullName
             }
           }
+          function Assert-PinnedInstallerUri([Uri]$RequestUri) {
+            if ($null -eq $RequestUri -or -not $RequestUri.IsAbsoluteUri -or
+                $RequestUri.Scheme -cne 'https' -or $RequestUri.Port -ne 443 -or
+                $RequestUri.Host -cnotin @('github.com','release-assets.githubusercontent.com') -or
+                $RequestUri.UserInfo -ne '' -or $RequestUri.Fragment -ne '') {
+              throw 'Installer URI is outside the approved GitHub HTTPS boundary.'
+            }
+          }
           function Save-PinnedAsset([string]$Uri, [string]$Path, [long]$ExpectedBytes, [string]$ExpectedSha256) {
             $fullPath = [IO.Path]::GetFullPath($Path)
             $runnerRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($env:RUNNER_TEMP)) + [IO.Path]::DirectorySeparatorChar
             if (-not $fullPath.StartsWith($runnerRoot, [StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $fullPath)) { throw 'A previous installer destination is not new and isolated.' }
             Assert-NoReparseAncestors $fullPath
-            $sourceUri = [Uri]$Uri
-            if (-not $sourceUri.IsAbsoluteUri -or $sourceUri.Scheme -cne 'https' -or $sourceUri.Host -cne 'github.com') { throw 'The previous installer URL must use pinned GitHub HTTPS.' }
-            $handler = [Net.Http.HttpClientHandler]::new()
-            $handler.MaxAutomaticRedirections = 5
-            $client = [Net.Http.HttpClient]::new($handler)
-            $client.Timeout = [TimeSpan]::FromSeconds(45)
-            $client.MaxResponseContentBufferSize = $ExpectedBytes
-            $response = $null
-            try {
-              $response = $client.GetAsync($sourceUri, [Net.Http.HttpCompletionOption]::ResponseContentRead).GetAwaiter().GetResult()
-              [void]$response.EnsureSuccessStatusCode()
-              $finalUri = $response.RequestMessage.RequestUri
-              if ($null -eq $finalUri -or $finalUri.Scheme -cne 'https' -or $finalUri.Host -cnotin @('github.com','release-assets.githubusercontent.com') -or $response.Content.Headers.ContentLength -ne $ExpectedBytes) { throw 'The previous installer response is outside its pinned HTTPS size limits.' }
-              $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
-              if ($bytes.LongLength -ne $ExpectedBytes -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne $ExpectedSha256) { throw 'The previous installer bytes do not match the pinned size and SHA-256.' }
-              $stream = [IO.File]::Open($fullPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-              try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+            if ($ExpectedBytes -lt 1 -or $ExpectedBytes -ge [int]::MaxValue -or $ExpectedSha256 -cnotmatch '^[0-9a-f]{64}$') {
+              throw 'Installer size or SHA-256 pin is invalid.'
             }
-            catch { throw 'The published v1.0.0 MSI failed its bounded HTTPS, size or SHA-256 check.' }
+            $requestUri = $null
+            if (-not [Uri]::TryCreate($Uri, [UriKind]::Absolute, [ref]$requestUri) -or $requestUri.Host -cne 'github.com') {
+              throw 'Installer source must start at its pinned GitHub URL.'
+            }
+            Assert-PinnedInstallerUri $requestUri
+
+            $handler = [Net.Http.HttpClientHandler]::new()
+            $handler.AllowAutoRedirect = $false
+            $handler.UseCookies = $false
+            $client = [Net.Http.HttpClient]::new($handler)
+            $client.Timeout = [Threading.Timeout]::InfiniteTimeSpan
+            $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(45))
+            $failureCode = 'transport'
+            try {
+              for ($redirects = 0; ; $redirects++) {
+                $failureCode = 'transport'
+                $response = $client.GetAsync($requestUri, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $deadline.Token).GetAwaiter().GetResult()
+                try {
+                  $status = [int]$response.StatusCode
+                  if ($status -in @(301,302,303,307,308)) {
+                    $failureCode = 'redirect-limit'
+                    if ($redirects -ge 5) { throw 'Installer redirect limit exceeded.' }
+                    $failureCode = 'redirect-target'
+                    $location = $response.Headers.Location
+                    if ($null -eq $location) { throw 'Installer redirect has no target.' }
+                    $requestUri = [Uri]::new($requestUri, $location)
+                    Assert-PinnedInstallerUri $requestUri
+                    continue
+                  }
+
+                  $failureCode = "http-$status"
+                  if ($status -lt 200 -or $status -ge 300) { throw 'Installer response is not successful.' }
+                  $failureCode = 'content-length'
+                  if ($response.Content.Headers.ContentLength -ne $ExpectedBytes) { throw 'Installer response length differs from its pin.' }
+
+                  $failureCode = 'body-read'
+                  $buffer = [byte[]]::new([int]$ExpectedBytes + 1)
+                  $received = 0
+                  $body = $response.Content.ReadAsStream($deadline.Token)
+                  while ($received -lt $buffer.Length) {
+                    $count = $body.ReadAsync($buffer, $received, $buffer.Length - $received, $deadline.Token).GetAwaiter().GetResult()
+                    if ($count -eq 0) { break }
+                    $received += $count
+                  }
+                  $failureCode = 'body-length'
+                  if ($received -ne $ExpectedBytes) { throw 'Installer body length differs from its pin.' }
+
+                  $failureCode = 'sha256'
+                  $hasher = [Security.Cryptography.SHA256]::Create()
+                  try { $digest = [Convert]::ToHexString($hasher.ComputeHash($buffer, 0, $received)).ToLowerInvariant() }
+                  finally { $hasher.Dispose() }
+                  if ($digest -cne $ExpectedSha256) { throw 'Installer body hash differs from its pin.' }
+
+                  $failureCode = 'file-write'
+                  Assert-NoReparseAncestors $fullPath
+                  $output = [IO.File]::Open($fullPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                  try { $output.Write($buffer, 0, $received) } finally { $output.Dispose() }
+                  break
+                }
+                finally { $response.Dispose() }
+              }
+            }
+            catch {
+              if ($deadline.IsCancellationRequested) { $failureCode = 'timeout' }
+              throw "Pinned installer download failed ($failureCode)."
+            }
             finally {
-              if ($null -ne $response) { $response.Dispose() }
+              $deadline.Dispose()
               $client.Dispose()
             }
             Assert-NoReparseAncestors $fullPath
             $item = Get-Item -LiteralPath $fullPath -Force
-            if ($item.Length -ne $ExpectedBytes -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'The previous installer file is not the pinned regular file.' }
+            if ($item.PSIsContainer -or $item.Length -ne $ExpectedBytes -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'The previous installer file is not the pinned regular file.' }
           }
-          $downloadRoot = Join-Path $env:RUNNER_TEMP "shadowplayer-build-previous-v1.0.0-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $downloadRoot = Join-Path $env:RUNNER_TEMP "shadowplayer-build-migration-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           if (Test-Path -LiteralPath $downloadRoot) { throw 'The previous MSI directory must be new.' }
+          Assert-NoReparseAncestors $downloadRoot
           [void][IO.Directory]::CreateDirectory($downloadRoot)
           Assert-NoReparseAncestors $downloadRoot
           $previousPath = Join-Path $downloadRoot 'ShadowPlayer_1.0.0_x64_en-US.msi'
-          Save-PinnedAsset -Uri 'https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/ShadowPlayer_1.0.0_x64_en-US.msi' -Path $previousPath -ExpectedBytes ([long]$env:EXPECTED_MSI_BYTES) -ExpectedSha256 $env:EXPECTED_MSI_SHA256
+          $snapshotPath = Join-Path $downloadRoot 'ShadowPlayer_1.0.1_x64_en-US.msi'
+          Save-PinnedAsset -Uri $env:LEGACY_100_MSI_URL -Path $previousPath -ExpectedBytes ([long]$env:LEGACY_100_MSI_BYTES) -ExpectedSha256 $env:LEGACY_100_MSI_SHA256
+          Save-PinnedAsset -Uri $env:LEGACY_101_MSI_URL -Path $snapshotPath -ExpectedBytes ([long]$env:LEGACY_101_MSI_BYTES) -ExpectedSha256 $env:LEGACY_101_MSI_SHA256
           "previous_msi_path=$previousPath" >> $env:GITHUB_OUTPUT
+          "previous_snapshot_msi_path=$snapshotPath" >> $env:GITHUB_OUTPUT
 
       - name: Build the onedir payload and validate its manifest
         id: package
@@ -533,10 +715,11 @@ jobs:
           MANIFEST_PATH: ${{ runner.temp }}/shadowplayer-payload-${{ github.run_id }}-${{ github.run_attempt }}.json
           OUTPUT_DIRECTORY: ${{ runner.temp }}/shadowplayer-installers-${{ github.run_id }}-${{ github.run_attempt }}
           PREVIOUS_MSI_PATH: ${{ steps.build_previous_msi.outputs.previous_msi_path }}
+          PREVIOUS_SNAPSHOT_MSI_PATH: ${{ steps.build_previous_msi.outputs.previous_snapshot_msi_path }}
         run: |
           $ErrorActionPreference = 'Stop'
           $python = $env:SHADOWPLAYER_PYTHON
-          $payload = Join-Path $env:RUNNER_TEMP 'ShadowPlayerDist/ShadowPlayer_1.0.1_x64'
+          $payload = Join-Path $env:RUNNER_TEMP 'ShadowPlayerDist/ShadowPlayer_1.0.2_x64'
           if (-not (Test-Path -LiteralPath $payload -PathType Container)) { throw 'The expected PyInstaller onedir payload is missing.' }
           if (Test-Path -LiteralPath $env:MANIFEST_PATH) { throw 'The external manifest path must be new.' }
           if (Test-Path -LiteralPath $env:OUTPUT_DIRECTORY) { throw 'The installer output directory must be new.' }
@@ -550,7 +733,7 @@ jobs:
           $rootKeys = [string[]]@($manifest.Keys)
           [Array]::Sort($rootKeys, [StringComparer]::Ordinal)
           if (($rootKeys -join '|') -cne 'architecture|files|schema|version') { throw 'The manifest has an unexpected top-level schema.' }
-          if ($manifest.schema -cne 'shadowplayer-windows-payload/1' -or $manifest.version -cne '1.0.1' -or $manifest.architecture -cne 'x64') { throw 'The manifest identity is invalid.' }
+          if ($manifest.schema -cne 'shadowplayer-windows-payload/1' -or $manifest.version -cne '1.0.2' -or $manifest.architecture -cne 'x64') { throw 'The manifest identity is invalid.' }
           $files = @($manifest.files)
           if ($files.Count -eq 0) { throw 'The manifest file list must be non-empty.' }
           $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -572,12 +755,12 @@ jobs:
             $previous = $path
           }
           $manifestHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $env:MANIFEST_PATH).Hash.ToLowerInvariant()
-          if ([string]::IsNullOrWhiteSpace($env:PREVIOUS_MSI_PATH)) { throw 'The verified v1.0.0 MSI is required for candidate migration data.' }
-          & pwsh -NoLogo -NoProfile -NonInteractive -File packaging/windows/beta/installer/Build-WindowsCandidate.ps1 -PayloadRoot $payload -ManifestPath $env:MANIFEST_PATH -OutputDirectory $env:OUTPUT_DIRECTORY -ExpectedManifestSha256 $manifestHash -PreviousMsiPath $env:PREVIOUS_MSI_PATH
+          if ([string]::IsNullOrWhiteSpace($env:PREVIOUS_MSI_PATH) -or [string]::IsNullOrWhiteSpace($env:PREVIOUS_SNAPSHOT_MSI_PATH)) { throw 'Both verified published MSIs are required for candidate migration data.' }
+          & pwsh -NoLogo -NoProfile -NonInteractive -File packaging/windows/beta/installer/Build-WindowsCandidate.ps1 -PayloadRoot $payload -ManifestPath $env:MANIFEST_PATH -OutputDirectory $env:OUTPUT_DIRECTORY -ExpectedManifestSha256 $manifestHash -PreviousMsiPath $env:PREVIOUS_MSI_PATH -PreviousSnapshotMsiPath $env:PREVIOUS_SNAPSHOT_MSI_PATH
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $children = @(Get-ChildItem -LiteralPath $env:OUTPUT_DIRECTORY -Force)
           if (@($children | Where-Object { $_.PSIsContainer }).Count -ne 0) { throw 'The installer output must not contain subdirectories.' }
-          $expectedNames = [string[]]@('ShadowPlayer_1.0.1_x64_en-US.msi', 'ShadowPlayer_1.0.1_x64-setup.exe')
+          $expectedNames = [string[]]@('ShadowPlayer_1.0.2_x64_en-US.msi', 'ShadowPlayer_1.0.2_x64-setup.exe')
           $actualNames = [string[]]@($children | ForEach-Object { $_.Name })
           [Array]::Sort($expectedNames, [StringComparer]::Ordinal)
           [Array]::Sort($actualNames, [StringComparer]::Ordinal)
@@ -585,12 +768,12 @@ jobs:
           foreach ($child in $children) {
             if ($child.Length -le 0 -or ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Installer artifacts must be non-empty regular files.' }
           }
-          $msi = Join-Path $env:OUTPUT_DIRECTORY 'ShadowPlayer_1.0.1_x64_en-US.msi'
-          $setup = Join-Path $env:OUTPUT_DIRECTORY 'ShadowPlayer_1.0.1_x64-setup.exe'
+          $msi = Join-Path $env:OUTPUT_DIRECTORY 'ShadowPlayer_1.0.2_x64_en-US.msi'
+          $setup = Join-Path $env:OUTPUT_DIRECTORY 'ShadowPlayer_1.0.2_x64-setup.exe'
           $msiHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash.ToLowerInvariant()
           $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLowerInvariant()
           $sums = Join-Path $env:OUTPUT_DIRECTORY 'SHA256SUMS.txt'
-          $sumLines = @("$msiHash  ShadowPlayer_1.0.1_x64_en-US.msi", "$setupHash  ShadowPlayer_1.0.1_x64-setup.exe")
+          $sumLines = @("$msiHash  ShadowPlayer_1.0.2_x64_en-US.msi", "$setupHash  ShadowPlayer_1.0.2_x64-setup.exe")
           $lf = [string][char]10
           $sumContent = ($sumLines -join $lf) + $lf
           [IO.File]::WriteAllText($sums, $sumContent, [Text.UTF8Encoding]::new($false))
@@ -609,8 +792,8 @@ jobs:
         with:
           name: ${{ steps.package.outputs.artifact_name }}
           path: |
-            ${{ steps.package.outputs.output_directory }}/ShadowPlayer_1.0.1_x64_en-US.msi
-            ${{ steps.package.outputs.output_directory }}/ShadowPlayer_1.0.1_x64-setup.exe
+            ${{ steps.package.outputs.output_directory }}/ShadowPlayer_1.0.2_x64_en-US.msi
+            ${{ steps.package.outputs.output_directory }}/ShadowPlayer_1.0.2_x64-setup.exe
             ${{ steps.package.outputs.output_directory }}/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 3
@@ -655,6 +838,8 @@ jobs:
             "- Publisher PowerShell syntax result: $env:PUBLISHER_PARSE_RESULT",
             "- Synthetic QA result: $env:BASELINE_RESULT",
             "- Candidate packaging result: $env:PACKAGE_RESULT",
+            '- Installed-candidate results are reported by the ten installer matrix jobs.',
+            '- Setup upgrade checks require the published Setup extraction to be gone and the Windows Installer managed cache to remain present.',
             "- Payload manifest SHA-256: $env:MANIFEST_SHA256",
             "- MSI SHA-256: $env:MSI_SHA256",
             "- Setup EXE SHA-256: $env:SETUP_SHA256"
@@ -682,6 +867,8 @@ jobs:
           - fresh
           - upgrade
           - setup-upgrade
+          - snapshot-upgrade
+          - snapshot-setup-upgrade
     permissions:
       contents: read
     steps:
@@ -696,12 +883,17 @@ jobs:
         env:
           CANDIDATE_KIND: ${{ matrix.kind }}
           CANDIDATE_SCENARIO: ${{ matrix.scenario }}
+          BUILD_SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Tests require a GitHub-hosted Actions environment.' }
           if ($env:GITHUB_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer' -or $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or $env:RUNNER_OS -cne 'Windows') { throw 'Tests are restricted to the official Source_Code Windows run.' }
-          if ($env:CANDIDATE_KIND -notin @('msi', 'exe')) { throw 'Unknown installation test kind.' }
-          if ($env:CANDIDATE_SCENARIO -notin @('fresh', 'upgrade', 'setup-upgrade')) { throw 'Unknown installation test scenario.' }
+          if ($env:CANDIDATE_KIND -cnotin @('msi', 'exe')) { throw 'Unknown installation test kind.' }
+          if ($env:CANDIDATE_SCENARIO -cnotin @('fresh', 'upgrade', 'setup-upgrade', 'snapshot-upgrade', 'snapshot-setup-upgrade')) { throw 'Unknown installation test scenario.' }
+          $checkoutSha = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $checkoutSha -cne $env:GITHUB_SHA -or $checkoutSha -cne $env:BUILD_SOURCE_SHA) {
+            throw 'The installer test must use the same source commit as the successful build.'
+          }
 
       - name: Require a fresh artifact directory
         shell: pwsh
@@ -725,7 +917,7 @@ jobs:
           SETUP_SHA256: ${{ needs.build.outputs.setup_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $expectedNames = [string[]]@('ShadowPlayer_1.0.1_x64_en-US.msi', 'ShadowPlayer_1.0.1_x64-setup.exe', 'SHA256SUMS.txt')
+          $expectedNames = [string[]]@('ShadowPlayer_1.0.2_x64_en-US.msi', 'ShadowPlayer_1.0.2_x64-setup.exe', 'SHA256SUMS.txt')
           $files = @(Get-ChildItem -LiteralPath $env:ARTIFACT_DIRECTORY -Force)
           if ($files.Count -ne 3 -or @($files | Where-Object { $_.PSIsContainer }).Count -ne 0) { throw 'The downloaded artifact must contain exactly three files.' }
           $names = [string[]]@($files | ForEach-Object { $_.Name })
@@ -735,25 +927,21 @@ jobs:
           foreach ($file in $files) {
             if ($file.Length -le 0 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Downloaded artifacts must be non-empty regular files.' }
           }
-          $msiHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $env:ARTIFACT_DIRECTORY 'ShadowPlayer_1.0.1_x64_en-US.msi')).Hash.ToLowerInvariant()
-          $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $env:ARTIFACT_DIRECTORY 'ShadowPlayer_1.0.1_x64-setup.exe')).Hash.ToLowerInvariant()
+          $msiHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $env:ARTIFACT_DIRECTORY 'ShadowPlayer_1.0.2_x64_en-US.msi')).Hash.ToLowerInvariant()
+          $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $env:ARTIFACT_DIRECTORY 'ShadowPlayer_1.0.2_x64-setup.exe')).Hash.ToLowerInvariant()
           if ($msiHash -cne $env:MSI_SHA256.ToLowerInvariant() -or $setupHash -cne $env:SETUP_SHA256.ToLowerInvariant()) { throw 'Downloaded artifact hashes do not match the successful build outputs.' }
           $sumPath = Join-Path $env:ARTIFACT_DIRECTORY 'SHA256SUMS.txt'
           $lf = [string][char]10
           $sumText = [IO.File]::ReadAllText($sumPath, [Text.UTF8Encoding]::new($false, $true)).Replace([string]([char]13 + [char]10), $lf)
-          $expectedSums = "$msiHash  ShadowPlayer_1.0.1_x64_en-US.msi$lf$setupHash  ShadowPlayer_1.0.1_x64-setup.exe$lf"
+          $expectedSums = "$msiHash  ShadowPlayer_1.0.2_x64_en-US.msi$lf$setupHash  ShadowPlayer_1.0.2_x64-setup.exe$lf"
           if ($sumText -cne $expectedSums) { throw 'SHA256SUMS.txt does not match the two installer files.' }
 
-      - name: Download and verify the published v1.0.0 installers for upgrade
+      - name: Download and verify the published installers for the selected upgrade
         id: previous_assets
-        if: ${{ matrix.scenario == 'upgrade' || matrix.scenario == 'setup-upgrade' }}
+        if: ${{ matrix.scenario != 'fresh' }}
         shell: pwsh
         env:
-          EXPECTED_MSI_BYTES: '27602944'
-          EXPECTED_MSI_SHA256: bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35
           CANDIDATE_SCENARIO: ${{ matrix.scenario }}
-          EXPECTED_SETUP_BYTES: '27617336'
-          EXPECTED_SETUP_SHA256: 85894309e4244f8976af1a026dfc6efa164a10418754e9962e114c7aa349d245
         run: |
           $ErrorActionPreference = 'Stop'
           function Assert-NoReparseAncestors([string]$Path) {
@@ -768,48 +956,116 @@ jobs:
               $current = $parent.FullName
             }
           }
+          function Assert-PinnedInstallerUri([Uri]$RequestUri) {
+            if ($null -eq $RequestUri -or -not $RequestUri.IsAbsoluteUri -or
+                $RequestUri.Scheme -cne 'https' -or $RequestUri.Port -ne 443 -or
+                $RequestUri.Host -cnotin @('github.com','release-assets.githubusercontent.com') -or
+                $RequestUri.UserInfo -ne '' -or $RequestUri.Fragment -ne '') {
+              throw 'Installer URI is outside the approved GitHub HTTPS boundary.'
+            }
+          }
           function Save-PinnedAsset([string]$Uri, [string]$Path, [long]$ExpectedBytes, [string]$ExpectedSha256) {
             $fullPath = [IO.Path]::GetFullPath($Path)
             $runnerRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($env:RUNNER_TEMP)) + [IO.Path]::DirectorySeparatorChar
             if (-not $fullPath.StartsWith($runnerRoot, [StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $fullPath)) { throw 'A previous installer destination is not new and isolated.' }
             Assert-NoReparseAncestors $fullPath
-            $sourceUri = [Uri]$Uri
-            if (-not $sourceUri.IsAbsoluteUri -or $sourceUri.Scheme -cne 'https' -or $sourceUri.Host -cne 'github.com') { throw 'The previous installer URL must use pinned GitHub HTTPS.' }
-            $handler = [Net.Http.HttpClientHandler]::new()
-            $handler.MaxAutomaticRedirections = 5
-            $client = [Net.Http.HttpClient]::new($handler)
-            $client.Timeout = [TimeSpan]::FromSeconds(45)
-            $client.MaxResponseContentBufferSize = $ExpectedBytes
-            $response = $null
-            try {
-              $response = $client.GetAsync($sourceUri, [Net.Http.HttpCompletionOption]::ResponseContentRead).GetAwaiter().GetResult()
-              [void]$response.EnsureSuccessStatusCode()
-              $finalUri = $response.RequestMessage.RequestUri
-              if ($null -eq $finalUri -or $finalUri.Scheme -cne 'https' -or $finalUri.Host -cnotin @('github.com','release-assets.githubusercontent.com') -or $response.Content.Headers.ContentLength -ne $ExpectedBytes) { throw 'The previous installer response is outside its pinned HTTPS size limits.' }
-              $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
-              if ($bytes.LongLength -ne $ExpectedBytes -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne $ExpectedSha256) { throw 'The previous installer bytes do not match the pinned size and SHA-256.' }
-              $stream = [IO.File]::Open($fullPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-              try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+            if ($ExpectedBytes -lt 1 -or $ExpectedBytes -ge [int]::MaxValue -or $ExpectedSha256 -cnotmatch '^[0-9a-f]{64}$') {
+              throw 'Installer size or SHA-256 pin is invalid.'
             }
-            catch { throw 'The published v1.0.0 installer failed its bounded HTTPS, size or SHA-256 check.' }
+            $requestUri = $null
+            if (-not [Uri]::TryCreate($Uri, [UriKind]::Absolute, [ref]$requestUri) -or $requestUri.Host -cne 'github.com') {
+              throw 'Installer source must start at its pinned GitHub URL.'
+            }
+            Assert-PinnedInstallerUri $requestUri
+
+            $handler = [Net.Http.HttpClientHandler]::new()
+            $handler.AllowAutoRedirect = $false
+            $handler.UseCookies = $false
+            $client = [Net.Http.HttpClient]::new($handler)
+            $client.Timeout = [Threading.Timeout]::InfiniteTimeSpan
+            $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(45))
+            $failureCode = 'transport'
+            try {
+              for ($redirects = 0; ; $redirects++) {
+                $failureCode = 'transport'
+                $response = $client.GetAsync($requestUri, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $deadline.Token).GetAwaiter().GetResult()
+                try {
+                  $status = [int]$response.StatusCode
+                  if ($status -in @(301,302,303,307,308)) {
+                    $failureCode = 'redirect-limit'
+                    if ($redirects -ge 5) { throw 'Installer redirect limit exceeded.' }
+                    $failureCode = 'redirect-target'
+                    $location = $response.Headers.Location
+                    if ($null -eq $location) { throw 'Installer redirect has no target.' }
+                    $requestUri = [Uri]::new($requestUri, $location)
+                    Assert-PinnedInstallerUri $requestUri
+                    continue
+                  }
+
+                  $failureCode = "http-$status"
+                  if ($status -lt 200 -or $status -ge 300) { throw 'Installer response is not successful.' }
+                  $failureCode = 'content-length'
+                  if ($response.Content.Headers.ContentLength -ne $ExpectedBytes) { throw 'Installer response length differs from its pin.' }
+
+                  $failureCode = 'body-read'
+                  $buffer = [byte[]]::new([int]$ExpectedBytes + 1)
+                  $received = 0
+                  $body = $response.Content.ReadAsStream($deadline.Token)
+                  while ($received -lt $buffer.Length) {
+                    $count = $body.ReadAsync($buffer, $received, $buffer.Length - $received, $deadline.Token).GetAwaiter().GetResult()
+                    if ($count -eq 0) { break }
+                    $received += $count
+                  }
+                  $failureCode = 'body-length'
+                  if ($received -ne $ExpectedBytes) { throw 'Installer body length differs from its pin.' }
+
+                  $failureCode = 'sha256'
+                  $hasher = [Security.Cryptography.SHA256]::Create()
+                  try { $digest = [Convert]::ToHexString($hasher.ComputeHash($buffer, 0, $received)).ToLowerInvariant() }
+                  finally { $hasher.Dispose() }
+                  if ($digest -cne $ExpectedSha256) { throw 'Installer body hash differs from its pin.' }
+
+                  $failureCode = 'file-write'
+                  Assert-NoReparseAncestors $fullPath
+                  $output = [IO.File]::Open($fullPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                  try { $output.Write($buffer, 0, $received) } finally { $output.Dispose() }
+                  break
+                }
+                finally { $response.Dispose() }
+              }
+            }
+            catch {
+              if ($deadline.IsCancellationRequested) { $failureCode = 'timeout' }
+              throw "Pinned installer download failed ($failureCode)."
+            }
             finally {
-              if ($null -ne $response) { $response.Dispose() }
+              $deadline.Dispose()
               $client.Dispose()
             }
             Assert-NoReparseAncestors $fullPath
             $item = Get-Item -LiteralPath $fullPath -Force
-            if ($item.Length -ne $ExpectedBytes -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'The previous installer file is not the pinned regular file.' }
+            if ($item.PSIsContainer -or $item.Length -ne $ExpectedBytes -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'The previous installer file is not the pinned regular file.' }
           }
-          $previousRoot = Join-Path $env:RUNNER_TEMP "shadowplayer-previous-v1.0.0-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if ($env:CANDIDATE_SCENARIO -cin @('upgrade', 'setup-upgrade')) {
+            $msiPin = @{ Uri = $env:LEGACY_100_MSI_URL; ExpectedBytes = [long]$env:LEGACY_100_MSI_BYTES; ExpectedSha256 = $env:LEGACY_100_MSI_SHA256 }
+            $setupPin = @{ Uri = $env:LEGACY_100_SETUP_URL; ExpectedBytes = [long]$env:LEGACY_100_SETUP_BYTES; ExpectedSha256 = $env:LEGACY_100_SETUP_SHA256 }
+          } elseif ($env:CANDIDATE_SCENARIO -cin @('snapshot-upgrade', 'snapshot-setup-upgrade')) {
+            $msiPin = @{ Uri = $env:LEGACY_101_MSI_URL; ExpectedBytes = [long]$env:LEGACY_101_MSI_BYTES; ExpectedSha256 = $env:LEGACY_101_MSI_SHA256 }
+            $setupPin = @{ Uri = $env:LEGACY_101_SETUP_URL; ExpectedBytes = [long]$env:LEGACY_101_SETUP_BYTES; ExpectedSha256 = $env:LEGACY_101_SETUP_SHA256 }
+          } else {
+            throw 'A published upgrade baseline is required for this download.'
+          }
+          $previousRoot = Join-Path $env:RUNNER_TEMP "shadowplayer-previous-$env:CANDIDATE_SCENARIO-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           if (Test-Path -LiteralPath $previousRoot) { throw 'The previous installer directory must be new.' }
+          Assert-NoReparseAncestors $previousRoot
           [void][IO.Directory]::CreateDirectory($previousRoot)
           Assert-NoReparseAncestors $previousRoot
-          $previousMsi = Join-Path $previousRoot 'ShadowPlayer_1.0.0_x64_en-US.msi'
-          Save-PinnedAsset -Uri 'https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/ShadowPlayer_1.0.0_x64_en-US.msi' -Path $previousMsi -ExpectedBytes ([long]$env:EXPECTED_MSI_BYTES) -ExpectedSha256 $env:EXPECTED_MSI_SHA256
+          $previousMsi = Join-Path $previousRoot ([IO.Path]::GetFileName(([Uri]$msiPin.Uri).AbsolutePath))
+          Save-PinnedAsset @msiPin -Path $previousMsi
           "previous_msi_path=$previousMsi" >> $env:GITHUB_OUTPUT
-          if ($env:CANDIDATE_SCENARIO -ceq 'setup-upgrade') {
-            $previousSetup = Join-Path $previousRoot 'ShadowPlayer_1.0.0_x64-setup.exe'
-            Save-PinnedAsset -Uri 'https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/ShadowPlayer_1.0.0_x64-setup.exe' -Path $previousSetup -ExpectedBytes ([long]$env:EXPECTED_SETUP_BYTES) -ExpectedSha256 $env:EXPECTED_SETUP_SHA256
+          if ($env:CANDIDATE_SCENARIO -cin @('setup-upgrade', 'snapshot-setup-upgrade')) {
+            $previousSetup = Join-Path $previousRoot ([IO.Path]::GetFileName(([Uri]$setupPin.Uri).AbsolutePath))
+            Save-PinnedAsset @setupPin -Path $previousSetup
             "previous_setup_path=$previousSetup" >> $env:GITHUB_OUTPUT
           }
 
@@ -838,15 +1094,15 @@ jobs:
             '-MsiSha256', $env:MSI_SHA256,
             '-SetupSha256', $env:SETUP_SHA256
           )
-          if ($env:CANDIDATE_SCENARIO -in @('upgrade', 'setup-upgrade')) {
-            if ([string]::IsNullOrWhiteSpace($env:PREVIOUS_MSI_PATH)) { throw 'The upgrade scenario requires the verified v1.0.0 MSI.' }
+          if ($env:CANDIDATE_SCENARIO -cne 'fresh') {
+            if ([string]::IsNullOrWhiteSpace($env:PREVIOUS_MSI_PATH)) { throw 'The upgrade scenario requires its selected verified MSI.' }
             $arguments += @('-PreviousMsiPath', $env:PREVIOUS_MSI_PATH)
           }
           elseif (-not [string]::IsNullOrWhiteSpace($env:PREVIOUS_MSI_PATH)) { throw 'The fresh scenario must not receive a previous MSI.' }
-          if ($env:CANDIDATE_SCENARIO -ceq 'setup-upgrade') {
-            if ([string]::IsNullOrWhiteSpace($env:PREVIOUS_SETUP_PATH)) { throw 'The Setup upgrade scenario requires the verified v1.0.0 Setup EXE.' }
+          if ($env:CANDIDATE_SCENARIO -cin @('setup-upgrade', 'snapshot-setup-upgrade')) {
+            if ([string]::IsNullOrWhiteSpace($env:PREVIOUS_SETUP_PATH)) { throw 'The Setup upgrade scenario requires its selected verified Setup EXE.' }
             $arguments += @('-PreviousSetupPath', $env:PREVIOUS_SETUP_PATH)
           }
-          elseif (-not [string]::IsNullOrWhiteSpace($env:PREVIOUS_SETUP_PATH)) { throw 'Only the Setup upgrade scenario may receive a previous Setup EXE.' }
+          elseif (-not [string]::IsNullOrWhiteSpace($env:PREVIOUS_SETUP_PATH)) { throw 'Only a Setup upgrade scenario may receive a previous Setup EXE.' }
           & pwsh -NoLogo -NoProfile -NonInteractive -File ./packaging/windows/beta/installer/Test-InstalledCandidate.ps1 @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -83,6 +83,28 @@ function Assert-NoReparseAncestors {
     }
 }
 
+# OpenAI-Codex_SourceCode05: immutable MSI bytes from the two published release assets.
+function Get-ShadowPlayerRecoveryMsiPins {
+    [pscustomobject]@{
+        Version = '1.0.0'
+        ProductCode = '{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}'
+        ProductName = 'ShadowPlayer 1.0.0 Public Beta'
+        FileName = 'ShadowPlayer_1.0.0_x64_en-US.msi'
+        ResourceName = 'ShadowPlayer.Legacy100.msi'
+        Length = [long]27602944
+        Sha256 = 'bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35'
+    }
+    [pscustomobject]@{
+        Version = '1.0.1'
+        ProductCode = '{88286D65-1B19-4DE5-9623-CD172180311A}'
+        ProductName = 'ShadowPlayer'
+        FileName = 'ShadowPlayer_1.0.1_x64_en-US.msi'
+        ResourceName = 'ShadowPlayer.Legacy101.msi'
+        Length = [long]27680768
+        Sha256 = '9c03aa6ac100a850a6c3666206223f2fe2fa7f18bbc8eedf5a6d1206e66d3ab8'
+    }
+}
+
 function Read-ShadowPlayerManifest {
     param(
         [Parameter(Mandatory = $true)][string]$ManifestPath,
@@ -116,8 +138,8 @@ function Read-ShadowPlayerManifest {
     foreach ($requiredKey in @('schema','version','architecture','files')) {
         if (@($topKeys | Where-Object { $_ -ceq $requiredKey }).Count -ne 1) { throw 'The payload manifest uses incorrect field casing or omits a required field.' }
     }
-    if ([string]$manifest.schema -cne 'shadowplayer-windows-payload/1' -or [string]$manifest.version -cne '1.0.1' -or [string]$manifest.architecture -cne 'x64') {
-        throw 'The payload manifest must identify schema shadowplayer-windows-payload/1, version 1.0.1, and x64.'
+    if ([string]$manifest.schema -cne 'shadowplayer-windows-payload/1' -or [string]$manifest.version -cne '1.0.2' -or [string]$manifest.architecture -cne 'x64') {
+        throw 'The payload manifest must identify schema shadowplayer-windows-payload/1, version 1.0.2, and x64.'
     }
     if ($manifest.files -isnot [System.Collections.IList] -or $manifest.files -is [string] -or $manifest.files -is [System.Collections.IDictionary]) {
         throw 'The payload manifest files field must be a JSON array.'
@@ -465,4 +487,4 @@ function Export-MsiStream {
     }
 }
 
-Export-ModuleMember -Function Assert-GitHubHostedWindows,Get-Sha256Hex,Get-Sha256TextHex,Get-CanonicalPath,Test-PathWithin,Assert-NoReparseAncestors,Read-ShadowPlayerManifest,Assert-SafeRelativePayloadPath,Get-PhysicalPayloadFiles,Assert-PayloadMatchesManifest,New-DeterministicGuid,New-MsiPayloadPlan,New-WindowsInstallerCom,Release-ComReference,Add-MsiTable,Add-MsiRow,Add-MsiStream,Read-MsiRows,Export-MsiStream
+Export-ModuleMember -Function Assert-GitHubHostedWindows,Get-Sha256Hex,Get-Sha256TextHex,Get-CanonicalPath,Test-PathWithin,Assert-NoReparseAncestors,Get-ShadowPlayerRecoveryMsiPins,Read-ShadowPlayerManifest,Assert-SafeRelativePayloadPath,Get-PhysicalPayloadFiles,Assert-PayloadMatchesManifest,New-DeterministicGuid,New-MsiPayloadPlan,New-WindowsInstallerCom,Release-ComReference,Add-MsiTable,Add-MsiRow,Add-MsiStream,Read-MsiRows,Export-MsiStream
