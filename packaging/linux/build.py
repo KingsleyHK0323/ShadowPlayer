@@ -1233,12 +1233,14 @@ def _dpkg_diversion_blocks(lines):
     return pairs, consumed
 
 
-def _diversion_failed(reason, *, operation=None, detail=None):
+def _diversion_failed(reason, *, operation=None, detail=None, stage=None):
     context = f"reason={reason}"
     if operation is not None:
         context += f" operation={operation}"
     if detail is not None:
         context += f" detail={detail}"
+    if stage is not None:
+        context += f" stage={stage}"
     return LinuxBuildError(f"The system library diversion could not be verified ({context}).")
 
 
@@ -1277,17 +1279,20 @@ def _root_controlled(path):
 
 def _diversion_system_library(value):
     if _SYSTEM_LIBRARY_RECORD.fullmatch(value) is None:
-        raise _diversion_failed("system-path")
+        raise _diversion_failed("system-path", detail="path-format")
     path = Path(value)
     try:
         _root_controlled(path)
         resolved = path.resolve(strict=True)
         _root_controlled(resolved)
+    except LinuxBuildError:
+        raise
     except (OSError, RuntimeError, ValueError):
-        raise _diversion_failed("system-path") from None
-    if (_SYSTEM_LIBRARY_RECORD.fullmatch(str(resolved)) is None
-            or not _regular_file(resolved, limit=MAX_DIVERSION_LIBRARY_BYTES)):
-        raise _diversion_failed("system-path")
+        raise _diversion_failed("system-path", detail="unresolvable") from None
+    if _SYSTEM_LIBRARY_RECORD.fullmatch(str(resolved)) is None:
+        raise _diversion_failed("system-path", detail="canonical-format")
+    if not _regular_file(resolved, limit=MAX_DIVERSION_LIBRARY_BYTES):
+        raise _diversion_failed("system-path", detail="file-type-or-size")
     return resolved
 
 
@@ -1298,8 +1303,10 @@ def _diversion_archive(value):
         parent = path.parent.resolve(strict=True)
         _root_controlled(path.parent)
         _root_controlled(parent)
+    except LinuxBuildError:
+        raise
     except (OSError, RuntimeError, ValueError):
-        raise _diversion_failed("archive-path") from None
+        raise _diversion_failed("archive-path", detail="unresolvable") from None
     if _SYSTEM_LIBRARY_RECORD.fullmatch(str(parent / path.name)) is None:
         raise _diversion_failed("archive-path")
     try:
@@ -1386,40 +1393,123 @@ def _diversion_library_checksum(path, package, recorded_paths):
         raise _diversion_failed("library-checksum")
 
 
-def _diversion_elf(path, soname):
+_DIVERSION_SONAME = re.compile(r"(?:lib|ld-)[A-Za-z0-9_.+-]{1,128}\.so(?:\.[A-Za-z0-9_.+-]+)?")
+
+
+def _diversion_elf_soname(path):
     info = "\n".join(_diversion_query("readelf", "--file-header", "--dynamic", "--wide", str(path)))
+    names = re.findall(r"\(SONAME\).*?\[([A-Za-z0-9_+.-]+)\]", info)
     if (re.search(r"^\s*Class:\s+ELF64\s*$", info, re.MULTILINE) is None
             or re.search(r"^\s*Machine:.*X86-64\s*$", info, re.MULTILINE | re.IGNORECASE) is None
             or re.search(r"^\s*Type:\s+DYN\b", info, re.MULTILINE) is None
-            or re.findall(r"\(SONAME\).*?\[([A-Za-z0-9_+.-]+)\]", info) != [soname]
-            or info.count("(SONAME)") != 1):
+            or len(names) != 1 or info.count("(SONAME)") != 1):
+        raise _diversion_failed("library-elf")
+    return names[0]
+
+
+def _diversion_elf(path, soname):
+    if _diversion_elf_soname(path) != soname:
         raise _diversion_failed("library-elf")
 
 
-def _verify_dpkg_diversion(package, original, archive, traces, dependencies, checked, evidence):
-    if (original == archive or _SYSTEM_LIBRARY_RECORD.fullmatch(original) is None
-            or _SYSTEM_LIBRARY_RECORD.fullmatch(archive) is None):
-        raise _diversion_failed("system-path")
+# OpenAI-Codex_SourceCode05
+def _diversion_check(stage, check, *args):
+    try:
+        return check(*args)
+    except LinuxBuildError as error:
+        raise LinuxBuildError(f"{error} (stage={stage}).") from None
+
+
+def _diversion_identical_files(bundled, provided):
+    try:
+        with bundled.open("rb") as left, provided.open("rb") as right:
+            remaining = MAX_DIVERSION_LIBRARY_BYTES
+            while True:
+                chunk = left.read(min(remaining + 1, 65536))
+                if chunk != right.read(min(remaining + 1, 65536)) or len(chunk) > remaining:
+                    return False
+                if not chunk:
+                    return remaining < MAX_DIVERSION_LIBRARY_BYTES
+                remaining -= len(chunk)
+    except OSError:
+        raise _diversion_failed("resolver-provider", detail="bundle-read") from None
+
+
+def _verify_bundled_diversion_candidate(value, path, soname, provided, app_root, elf_paths, bundled_sonames):
+    if (str(path) != value or ".." in path.parts or path.name != soname or path not in elf_paths
+            or not isinstance(bundled_sonames, dict) or bundled_sonames.get(soname) != path):
+        raise _diversion_failed("resolver-provider", detail="bundle-inventory")
+    try:
+        if (path.resolve(strict=True) != path
+                or any(_is_reparse(item) for item in (path, *path.parents) if item.is_relative_to(app_root))
+                or not _regular_file(path, limit=MAX_DIVERSION_LIBRARY_BYTES)):
+            raise _diversion_failed("resolver-provider", detail="bundle-path")
+    except LinuxBuildError:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        raise _diversion_failed("resolver-provider", detail="bundle-path") from None
+    _diversion_elf(path, soname)
+    if not _diversion_identical_files(path, provided):
+        raise _diversion_failed("resolver-provider", detail="bundle-content")
+
+
+def _verify_diversion_candidates(candidates, *, soname, provided, app_root, elf_paths, bundled_sonames):
+    system_matched = False
+    bundle_matched = False
+    for value in sorted(candidates):
+        path = Path(value)
+        if app_root is not None and path.is_absolute() and path.is_relative_to(app_root):
+            _diversion_check(
+                "resolver", _verify_bundled_diversion_candidate,
+                value, path, soname, provided, app_root, elf_paths, bundled_sonames,
+            )
+            bundle_matched = True
+        elif _diversion_check("resolver", _diversion_system_library, value) == provided:
+            system_matched = True
+        else:
+            raise _diversion_failed("resolver-provider", detail="conflicting-system-candidate", stage="resolver")
+    if not system_matched:
+        raise _diversion_failed("resolver-provider", detail="no-system-candidate", stage="resolver")
+    return bundle_matched
+
+
+def _verify_dpkg_diversion(package, original, archive, traces, dependencies, checked, evidence, *,
+                           app_root=None, elf_paths=frozenset(), bundled_sonames=(),
+                           local_shlibs=None, explicit_providers=None):
+    if _SYSTEM_LIBRARY_RECORD.fullmatch(original) is None:
+        raise _diversion_failed("system-path", detail="path-format", stage="original")
+    if original == archive or _SYSTEM_LIBRARY_RECORD.fullmatch(archive) is None:
+        raise _diversion_failed("system-path", detail="path-format", stage="archive")
     soname = PurePosixPath(original).name
-    if re.fullmatch(r"(?:lib|ld-)[A-Za-z0-9_.+-]{1,128}\.so(?:\.[A-Za-z0-9_.+-]+)?", soname) is None:
+    if _DIVERSION_SONAME.fullmatch(soname) is None:
         raise _diversion_failed("library-soname")
     if (_diversion_query("dpkg-divert", "--admindir=/var/lib/dpkg", "--listpackage", original) != [package]
             or _diversion_query("dpkg-divert", "--admindir=/var/lib/dpkg", "--truename", original) != [archive]):
         raise _diversion_failed("diversion-database")
     diverter = _installed_ubuntu_package(package, checked)
     evidence["diverter"] = diverter.split(":", 1)[0]
-    provided = _diversion_system_library(original)
-    archived = _diversion_archive(archive)
-    merged_alias = (original.startswith(("/lib/", "/lib64/"))
-                    and str(provided).startswith(("/usr/lib/", "/usr/lib64/"))
-                    and _diversion_system_library("/usr" + original) == provided)
-    if archived is None and not merged_alias:
-        raise _diversion_failed("archive-not-merged")
+    provided = _diversion_check("original", _diversion_system_library, original)
+    archived = _diversion_check("archive", _diversion_archive, archive)
+    merged_alias = (
+        original.startswith(("/lib/", "/lib64/"))
+        and str(provided).startswith(("/usr/lib/", "/usr/lib64/"))
+        and _diversion_check("merged-alias", _diversion_system_library, "/usr" + original) == provided
+    )
+    if archived is None and (not merged_alias or archive != original + ".usr-is-merged"):
+        raise _diversion_failed("archive-not-merged", stage="archive")
     if archived is not None and archived == provided:
-        raise _diversion_failed("archive-path")
-    eligible = traces.get(soname, ())
-    if not eligible or any(_diversion_system_library(path) != provided for path in sorted(eligible)):
-        raise _diversion_failed("resolver-provider")
+        raise _diversion_failed("archive-path", detail="same-file", stage="archive")
+    if app_root is not None and traces and soname not in traces:
+        # A diversion can name a versioned file while the trace names its public SONAME.
+        soname = _diversion_check("resolver", _diversion_elf_soname, provided)
+        if (_DIVERSION_SONAME.fullmatch(soname) is None
+                or _diversion_check("resolver", _diversion_system_library,
+                                    str(PurePosixPath(original).with_name(soname))) != provided):
+            raise _diversion_failed("resolver-provider", detail="soname-alias", stage="resolver")
+    bundle_matched = _verify_diversion_candidates(
+        traces.get(soname, ()), soname=soname, provided=provided,
+        app_root=app_root, elf_paths=elf_paths, bundled_sonames=bundled_sonames,
+    )
     from_line = f"diversion by {package} from: {original}"
     to_line = f"diversion by {package} to: {archive}"
     owner = _diversion_owner(str(provided), from_line, to_line)
@@ -1430,32 +1520,52 @@ def _verify_dpkg_diversion(package, original, archive, traces, dependencies, che
     owner_spec = _installed_ubuntu_package(owner, checked)
     provider_package = owner_spec.split(":", 1)[0]
     evidence["provider"] = provider_package
-    _diversion_elf(provided, soname)
+    _diversion_check("original", _diversion_elf, provided, soname)
     recorded_paths = {str(provided).lstrip("/"), original.lstrip("/")}
-    _diversion_library_checksum(provided, owner_spec, recorded_paths)
+    _diversion_check("original", _diversion_library_checksum, provided, owner_spec, recorded_paths)
     evidence["soname"] = soname
-    if provider_package not in dependencies:
-        raise _diversion_failed("missing-provider-dependency")
     if archived is not None:
-        _diversion_elf(archived, soname)
-        _diversion_library_checksum(archived, owner_spec, recorded_paths)
+        _diversion_check("archive", _diversion_elf, archived, soname)
+        _diversion_check("archive", _diversion_library_checksum, archived, owner_spec, recorded_paths)
+    if provider_package not in dependencies:
+        # Only the exact local self-dependency observed for identical bytes may be replaced.
+        local_providers = () if local_shlibs is None else local_shlibs.get(soname, ())
+        if (explicit_providers is None or not bundle_matched
+                or set(local_providers).isdisjoint(("", owner, owner_spec, provider_package))):
+            raise _diversion_failed("missing-provider-dependency")
+        explicit_providers.add(provider_package)
     return provider_package, soname
 
 
-def _verify_dpkg_diversions(pairs, stdout, dependencies):
+def _verify_dpkg_diversions(pairs, stdout, dependencies, *, app_root=None, elf_paths=frozenset(),
+                            bundled_sonames=(), explicit_providers=None):
     traces = {}
-    for line in stdout.splitlines():
+    local_shlibs = {}
+    records = stdout.splitlines()
+    lookup = re.compile(
+        rf"dpkg-shlibdeps: debug:  Looking up shlibs dependency of ([A-Za-z0-9_+.-]+) "
+        rf"provided by '({_DEBIAN_PACKAGE_SPEC})?'"
+    )
+    for index, line in enumerate(records):
         match = re.fullmatch(r"dpkg-shlibdeps: debug: Library ([A-Za-z0-9_+.-]+) found in (.+)", line)
         if match is not None:
             traces.setdefault(match[1], set()).add(match[2])
+        elif (explicit_providers is not None and index + 1 < len(records)
+              and records[index + 1] == "dpkg-shlibdeps: debug:  Found shadowplayer in debian/shlibs.local"):
+            match = lookup.fullmatch(line)
+            if match is not None:
+                local_shlibs.setdefault(match[1], set()).add(match[2] or "")
     checked = {}
     proved = set()
+    pending_providers = None if explicit_providers is None else set()
     failures = _DpkgFailures()
     for (package, original, archive), line in pairs.items():
         evidence = {}
         try:
             proved.add(_verify_dpkg_diversion(
                 package, original, archive, traces, dependencies, checked, evidence,
+                app_root=app_root, elf_paths=elf_paths, bundled_sonames=bundled_sonames,
+                local_shlibs=local_shlibs, explicit_providers=pending_providers,
             ))
         except LinuxBuildError as error:
             # Names appear only after their package or file proof succeeds.
@@ -1466,6 +1576,8 @@ def _verify_dpkg_diversions(pairs, stdout, dependencies):
             context = " ".join((f"line={line}", *verified))
             failures.add((str(error), verified), f"{error} ({context}).")
     failures.fail_if_present()
+    if explicit_providers is not None:
+        explicit_providers.update(pending_providers)
     return proved
 
 
@@ -1671,12 +1783,16 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
     if any(re.fullmatch(package_name + relation, part) is None for part in parts):
         raise LinuxBuildError("The ELF dependency resolver returned an invalid Debian field.")
     included_names = {part.split(" ", maxsplit=1)[0] for part in parts}
+    diversion_providers = set()
     if diversion_pairs:
-        proved = _verify_dpkg_diversions(diversion_pairs, result.stdout, included_names)
+        proved = _verify_dpkg_diversions(
+            diversion_pairs, result.stdout, included_names, app_root=canonical_root,
+            elf_paths=elf_paths, bundled_sonames=sonames, explicit_providers=diversion_providers,
+        )
         names = ", ".join(f"{package}/{soname}" for package, soname in sorted(proved)[:MAX_ELF_REPORTED_REASONS])
         sys.stderr.write(f"dpkg-shlibdeps verified system library diversions: {len(proved)} ({names}).\n")
     explicit = []
-    for package in EXPLICIT_RUNTIME_DEPENDENCIES:
+    for package in dict.fromkeys((*EXPLICIT_RUNTIME_DEPENDENCIES, *sorted(diversion_providers))):
         if re.fullmatch(package_name, package) is None:
             raise LinuxBuildError("An explicit Linux runtime dependency is invalid.")
         if package not in included_names:
@@ -1767,7 +1883,7 @@ def _debian_package(app_root: Path, output_path: Path, work_root: Path) -> None:
         raise LinuxBuildError("The Debian archive did not build cleanly.")
     try:
         identity = subprocess.run(
-            ["dpkg-deb", "--field", str(output_path), "Package", "Version", "Architecture"],
+            ["dpkg-deb", "--field", str(output_path), "Package", "Version", "Architecture", "Depends"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", check=False,
         )
@@ -1781,7 +1897,7 @@ def _debian_package(app_root: Path, output_path: Path, work_root: Path) -> None:
     if (identity.returncode != 0 or identity.stderr.strip()
             or identity.stdout.splitlines() != [
                 "Package: shadowplayer", f"Version: {VERSION}",
-                f"Architecture: {ARCHITECTURE}",
+                f"Architecture: {ARCHITECTURE}", f"Depends: {dependencies}",
             ]
             or contents.returncode != 0 or contents.stderr.strip()):
         raise LinuxBuildError("The Debian archive identity or contents are invalid.")

@@ -337,9 +337,10 @@ class DebianPythonSymbolWarningTests(unittest.TestCase):
             f"symbol {symbol}: it's probably a plugin"
         )
 
-    def resolve(self, lines, *, stdout="shlibs:Depends=libc6 (>= 2.34)\n", returncode=0):
+    def resolve(self, lines, *, stdout="shlibs:Depends=libc6 (>= 2.34)\n", returncode=0, inventory=None):
         result = SimpleNamespace(returncode=returncode, stdout=stdout, stderr="\n".join(lines))
-        inventory = ((self.runtime, self.extension), ("libpython3.14.so.1.0",))
+        if inventory is None:
+            inventory = ((self.runtime, self.extension), ("libpython3.14.so.1.0",))
         scan_dir = Path(tempfile.mkdtemp(dir=self.workspace))
         with (patch.object(linux_build, "_elf_inventory", return_value=inventory),
               patch.object(linux_build.shutil, "which", return_value="readelf"),
@@ -737,6 +738,188 @@ class DebianPythonSymbolWarningTests(unittest.TestCase):
             linux_build._diversion_elf(payload, "libc.so.6")
             with self.assertRaisesRegex(linux_build.LinuxBuildError, "reason=library-elf"):
                 linux_build._diversion_elf(payload, "libother.so.6")
+
+    # OpenAI-Codex_SourceCode05
+    def run_readline_diversion(self, *, candidates=None, system_candidate=True, bundle_candidate=True,
+                               local_lookup="", keep_dependency=True, contents=b"matching library",
+                               in_inventory=True, different_alias=False, bundle_elf_soname=None,
+                               versioned_file=True):
+        soname = "libreadline.so.8"
+        package = "libreadline8t64"
+        qualified = f"{package}:amd64"
+        version = "8.2-4build1"
+        alias = f"/lib/x86_64-linux-gnu/{soname}"
+        original = alias + ".2" if versioned_file else alias
+        archive = original + ".usr-is-merged"
+        canonical = PurePosixPath("/usr" + alias + ".2")
+        bundled = self.app_root / soname
+        bundled.write_bytes(contents)
+        system_bytes = self.workspace / "system-library-fixture"
+        system_bytes.write_bytes(b"matching library")
+        lines = self.diversion_lines(package, original, archive)
+        pair = [lines[1].strip(), lines[3].strip()]
+        actual_comparison = linux_build._diversion_identical_files
+
+        def database(tool, *args):
+            if "--listpackage" in args:
+                return [package]
+            if "--truename" in args:
+                return [archive]
+            if "--search" in args:
+                return pair + ([f"{qualified}: {canonical}"] if args[-1] == str(canonical) else [])
+            if "--show" in args:
+                return [f"{qualified}\tamd64\tinstall ok installed\t{version}"]
+            if tool == "apt-cache":
+                return self.noble_archive_policy_fixture([
+                    f" *** {version} 500",
+                    "        500 https://archive.ubuntu.com/ubuntu noble/main amd64 Packages",
+                    "        100 /var/lib/dpkg/status",
+                ], version=version, package=package)[1]
+            if tool == "readelf":
+                label = (bundle_elf_soname or soname) if args[-1] == str(bundled) else soname
+                return [
+                    "  Class: ELF64", "  Type: DYN (Shared object file)",
+                    "  Machine: Advanced Micro Devices X86-64", f" 0x01 (SONAME) [{label}]",
+                ]
+            self.fail(f"Unexpected read-only tool {tool}")
+
+        def system_library(value):
+            if value in (original, str(canonical), "/usr" + alias):
+                return canonical
+            if value == alias:
+                return canonical.with_name("libother.so.8.2") if different_alias else canonical
+            if value == "/usr/lib/x86_64-linux-gnu/libother.so.8":
+                return canonical.with_name("libother.so.8.2")
+            raise linux_build._diversion_failed("system-path", detail="path-format")
+
+        files = (self.runtime, self.extension)
+        sonames = {"libpython3.14.so.1.0": self.runtime, soname: bundled}
+        if in_inventory:
+            files += (bundled,)
+        traces = list(candidates or ())
+        if system_candidate:
+            traces.append(alias)
+        if bundle_candidate:
+            traces.append(str(bundled))
+        stdout = "".join(f"dpkg-shlibdeps: debug: Library {soname} found in {path}\n" for path in traces)
+        if local_lookup is not None:
+            stdout += (
+                f"dpkg-shlibdeps: debug:  Looking up shlibs dependency of {soname} provided by '{local_lookup}'\n"
+                "dpkg-shlibdeps: debug:  Found shadowplayer in debian/shlibs.local\n"
+            )
+        stdout += f"shlibs:Depends=libc6 (>= 2.34){', ' + package if keep_dependency else ''}\n"
+        with (patch.object(linux_build, "_diversion_query", side_effect=database),
+              patch.object(linux_build, "_diversion_system_library", side_effect=system_library),
+              patch.object(linux_build, "_diversion_archive", return_value=None),
+              patch.object(linux_build, "_diversion_identical_files",
+                           side_effect=lambda path, _canonical: actual_comparison(path, system_bytes)) as compare,
+              patch.object(linux_build, "_diversion_library_checksum") as checksum):
+            fields, diagnostic, _process, _readelf = self.resolve(lines, stdout=stdout, inventory=(files, sonames))
+        self.assertEqual(checksum.call_args.args, (
+            canonical, qualified, {str(canonical).lstrip("/"), original.lstrip("/")},
+        ))
+        return fields, diagnostic, compare.call_count
+
+    def test_diversion_maps_versioned_real_file_to_soname_with_checked_bundle_and_system(self):
+        for versioned_file in (False, True):
+            with self.subTest(versioned_file=versioned_file):
+                fields, diagnostic, comparisons = self.run_readline_diversion(versioned_file=versioned_file)
+                self.assertEqual(fields, "libc6 (>= 2.34), libreadline8t64, libxi6")
+                self.assertEqual(comparisons, 1)
+                self.assertEqual(
+                    diagnostic,
+                    "dpkg-shlibdeps verified system library diversions: 1 (libreadline8t64/libreadline.so.8).\n",
+                )
+
+    def test_diversion_requires_identical_bundle_and_exact_local_self_exclusion_to_add_dependency(self):
+        fields, _diagnostic, comparisons = self.run_readline_diversion(keep_dependency=False)
+        self.assertEqual(fields, "libc6 (>= 2.34), libxi6, libreadline8t64")
+        self.assertEqual(comparisons, 1)
+        for options in ({"local_lookup": None}, {"local_lookup": "unrelated"}, {"bundle_candidate": False}):
+            with (self.subTest(options=options),
+                  self.assertRaisesRegex(linux_build.LinuxBuildError, "reason=missing-provider-dependency")):
+                self.run_readline_diversion(keep_dependency=False, **options)
+
+    def test_diversion_rejects_unproved_candidates_without_disclosing_paths(self):
+        bad_path = str(self.workspace / "PRIVATE-CANDIDATE" / "libreadline.so.8")
+        traversal = str(self.app_root / ".." / "PRIVATE-TRAVERSAL" / "libreadline.so.8")
+        cases = (
+            ({"system_candidate": False}, "no-system-candidate"),
+            ({"candidates": [bad_path]}, "path-format"),
+            ({"candidates": [traversal]}, "bundle-inventory"),
+            ({"candidates": ["/usr/lib/x86_64-linux-gnu/libother.so.8"]}, "conflicting-system-candidate"),
+            ({"different_alias": True}, "soname-alias"),
+            ({"in_inventory": False}, "bundle-inventory"),
+            ({"contents": b"matching librarY"}, "bundle-content"),
+            ({"bundle_elf_soname": "libunverified.so.8"}, "library-elf"),
+        )
+        for options, reason in cases:
+            with (self.subTest(reason=reason),
+                  self.assertRaisesRegex(linux_build.LinuxBuildError, reason) as failure):
+                self.run_readline_diversion(**options)
+            message = str(failure.exception)
+            self.assertIn("stage=resolver", message)
+            for private in ("PRIVATE-CANDIDATE", "PRIVATE-TRAVERSAL", "libunverified.so.8", "/usr/lib/"):
+                self.assertNotIn(private, message)
+
+    def test_diversion_rejects_bundle_reparse_and_preserves_parent_ownership_reason(self):
+        bundled = self.app_root / "libreadline.so.8"
+        bundled.write_bytes(b"matching library")
+        with (patch.object(linux_build, "_is_reparse", side_effect=lambda path: path == self.app_root),
+              patch.object(linux_build, "_diversion_elf") as elf,
+              self.assertRaisesRegex(linux_build.LinuxBuildError, "detail=bundle-path")):
+            linux_build._verify_bundled_diversion_candidate(
+                str(bundled), bundled, bundled.name, bundled, self.app_root,
+                frozenset((bundled,)), {bundled.name: bundled},
+            )
+        elf.assert_not_called()
+
+        def root_metadata(path):
+            return SimpleNamespace(st_uid=0, st_mode=0o40777 if path.name == "lib" else 0o100644)
+
+        with (patch.object(Path, "lstat", autospec=True, side_effect=root_metadata),
+              self.assertRaisesRegex(linux_build.LinuxBuildError, "reason=path-owner.*stage=original") as failure):
+            linux_build._diversion_check(
+                "original", linux_build._diversion_system_library, "/lib/PRIVATE-LIBRARY.so.8",
+            )
+        self.assertNotIn("PRIVATE-LIBRARY", str(failure.exception))
+
+    def test_deb_readback_requires_the_final_depends_field(self):
+        dependencies, _diagnostic, _comparisons = self.run_readline_diversion(keep_dependency=False)
+        (self.app_root / "LICENSE").write_bytes(b"license fixture")
+        members = "\n".join((
+            "./opt/shadowplayer/ShadowPlayer", "./opt/shadowplayer/ShadowPlayerPractice",
+            "./opt/shadowplayer/_internal/", "./usr/bin/shadowplayer -> /opt/shadowplayer/ShadowPlayer",
+            "./usr/share/applications/shadowplayer.desktop",
+        ))
+        for observed in (dependencies, "libc6 (>= 2.34), libxi6"):
+            with self.subTest(observed=observed):
+                work_root = Path(tempfile.mkdtemp(dir=self.workspace))
+                archive = work_root / "fixture.deb"
+
+                def deb_tool(args, **_kwargs):
+                    if args[1] == "--build":
+                        archive.write_bytes(b"deb fixture")
+                        stdout = ""
+                    elif args[1] == "--field":
+                        self.assertEqual(args[3:], ["Package", "Version", "Architecture", "Depends"])
+                        stdout = (
+                            f"Package: shadowplayer\nVersion: {linux_build.VERSION}\n"
+                            f"Architecture: {linux_build.ARCHITECTURE}\nDepends: {observed}\n"
+                        )
+                    else:
+                        self.assertEqual(args[1], "--contents")
+                        stdout = members
+                    return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+                with (patch.object(linux_build, "_debian_dependencies", return_value=dependencies),
+                      patch.object(Path, "symlink_to"),
+                      patch.object(linux_build.subprocess, "run", side_effect=deb_tool)):
+                    if observed == dependencies:
+                        linux_build._debian_package(self.app_root, archive, work_root)
+                    else:
+                        with self.assertRaisesRegex(linux_build.LinuxBuildError, "identity or contents"):
+                            linux_build._debian_package(self.app_root, archive, work_root)
 
     def test_dpkg_environment_excludes_loader_overrides_only_in_child(self):
         loader_vars = {"LD_LIBRARY_PATH": "/private/python", "LD_PRELOAD": "/private/preload",
