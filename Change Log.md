@@ -4,7 +4,9 @@
 
 - Use client-only capture for the explicitly verified first-party Windows Practice child. General window capture is unchanged.
 - Update the two Windows acceptance substitutes for Practice capture. Add fixed Linux registration counts and Practice failure diagnostics.
-- Hosted verification remains pending. <!-- OpenAI-Codex_SourceCode05 -->
+- Windows hosted run 51944968665 at 91554fc passed five UI checks and six EXE/MSI installation scenarios.
+- Linux run 51944968689 at the same commit failed four Xvfb checks. The candidate corrects exact Tk/X11 class comparisons while keeping product names unchanged.
+- Hosted verification of the Linux corrections remains pending. <!-- OpenAI-Codex_SourceCode05 -->
 
 ## Unreleased — Linux capture and platform verification
 

@@ -120,6 +120,23 @@ class DeviceClassificationTests(unittest.TestCase):
 
 
 class RegisteredCanvasTests(unittest.TestCase):
+    def test_canvas_requires_exact_tk_class_not_instance_name(self):
+        for class_name in ("Shadowplayer", "ShadowPlayer"):
+            with self.subTest(class_name=class_name):
+                canvas = _validated_canvas_window(
+                    self._display(wm_class=("shadowplayer", class_name)),
+                    SimpleNamespace(IsViewable=2), SimpleNamespace(CARDINAL=6),
+                    100, 300, (480, 300),
+                )
+                self.assertEqual(canvas.id, 300)
+        for class_name in ("shadowplayer", "SHADOWPLAYER", " Shadowplayer", "Shadowplayer "):
+            with self.subTest(class_name=class_name), self.assertRaises(OSError):
+                _validated_canvas_window(
+                    self._display(wm_class=("Shadowplayer", class_name)),
+                    SimpleNamespace(IsViewable=2), SimpleNamespace(CARDINAL=6),
+                    100, 300, (480, 300),
+                )
+
     def _display(self, *, pid=None, wm_class=("shadowplayer", "ShadowPlayer"),
                  root_map=2, canvas_map=2, size=(480, 300), parent_id=100):
         root = FakeWindow(100, map_state=root_map, wm_class=wm_class,
@@ -178,3 +195,5 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_LinuxInputs
 # Signature: OpenAI-Codex_LinuxCore
 # Signature: OpenAI-Codex_SourceCode04
+
+# Signature: OpenAI-Codex_DualFix03_SC01

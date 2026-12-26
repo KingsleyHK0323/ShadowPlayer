@@ -167,7 +167,7 @@ class _RegisteredTkModule:
             if window.title() != expected_title:
                 self.last_registration_reason = "title_mismatch"
                 return False
-            if window.winfo_class() != "ShadowPlayer":
+            if window.winfo_class() != "Shadowplayer":
                 self.last_registration_reason = "tk_class_mismatch"
                 return False
             window.update_idletasks()
@@ -4144,7 +4144,7 @@ def capture_masked_monitor_snapshot(api, target, source_rect, masks, *, on_captu
 
 def _bound_practice_is_current(api, host, target, is_current):
     from shadowplayer_worker.practice.practice_host import (
-        PracticeHost, PRACTICE_CLIENT_SIZE, PRACTICE_WINDOW_CLASS, PRACTICE_WINDOW_TITLE,
+        PracticeHost, PRACTICE_CLIENT_SIZE, PRACTICE_WINDOW_TITLE, practice_window_class_matches,
     )
 
     try:
@@ -4156,7 +4156,7 @@ def _bound_practice_is_current(api, host, target, is_current):
             and type(host.pid) is int and host.pid > 0
             and target.handle == host.hwnd and target.pid == host.pid
             and target.title == PRACTICE_WINDOW_TITLE
-            and target.kind == PRACTICE_WINDOW_CLASS
+            and practice_window_class_matches(target.kind) is True
             and target.size == PRACTICE_CLIENT_SIZE
             and target_identity_matches(api, target, api.identify(target.handle))
             and host.is_alive() is True and is_current() is True
@@ -15375,7 +15375,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     and candidate.pid == host.pid
                     and candidate.thread > 0
                     and candidate.title == practice_host_module.PRACTICE_WINDOW_TITLE
-                    and candidate.kind == practice_host_module.PRACTICE_WINDOW_CLASS
+                    and practice_host_module.practice_window_class_matches(candidate.kind) is True
                     and candidate.size == practice_host_module.PRACTICE_CLIENT_SIZE
                     and candidate.geometry is not None
                 )

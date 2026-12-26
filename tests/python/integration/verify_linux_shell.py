@@ -492,7 +492,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
             registration = state["registration"][0]
             _require(
                 registration["title"] == "ShadowPlayer"
-                and registration["class_name"] == "ShadowPlayer"
+                and registration["class_name"] == "Shadowplayer"
                 and registration["mapped"] is True
                 and registration["viewable"] is True
                 and registration["api_result"] is True

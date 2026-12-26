@@ -22,6 +22,8 @@ from PIL import Image, ImageDraw
 FRAME_WIDTH = 480
 FRAME_HEIGHT = 300
 WINDOW_CLASS_NAME = "ShadowPlayerPracticeV1"
+# The host recognizes this fixed Linux child status without reading stderr.
+LINUX_BACKEND_INIT_EXIT_CODE = 20
 WINDOW_TITLE = "ShadowPlayer Practice"
 PROTOCOL_VERSION = 1
 MAX_JSONL_BYTES = 512
@@ -467,6 +469,8 @@ def run_target_process(stdin, stdout, win32_api=None, *, window_api=None) -> int
             win32_api if win32_api is not None else _default_window_api()
         )
     except Exception:
+        if sys.platform == "linux" and win32_api is None and window_api is None:
+            return LINUX_BACKEND_INIT_EXIT_CODE
         return 2
     started_at = _monotonic(api)
 
@@ -1006,3 +1010,4 @@ if __name__ == "__main__":
 # OpenAI-Codex_SourceCode02
 # OpenAI-Codex_LinuxPractice
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode03

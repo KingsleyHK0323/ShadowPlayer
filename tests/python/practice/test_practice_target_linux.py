@@ -238,7 +238,7 @@ class FakeTk:
 
     def Tk(self, *, className):
         self.events.append(("Tk", className))
-        self.display.tk_client.wm_class = ("shadowplayerpractice", className)
+        self.display.tk_client.wm_class = ("shadowplayerpractice", "Shadowplayerpracticev1")
         root = FakeRoot(self.events, self.display)
         self.roots.append(root)
         return root
@@ -317,7 +317,7 @@ class PracticeTargetLinuxTests(unittest.TestCase):
         self.assertNotIn(("overrideredirect", True), events)
         self.assertIn(("focusmodel", "passive"), events)
         self.assertEqual(display.resource_ids, [INNER_XID] * 4)
-        self.assertIn(("get_wm_class", ("shadowplayerpractice", "ShadowPlayerPracticeV1")), events)
+        self.assertIn(("get_wm_class", ("shadowplayerpractice", "Shadowplayerpracticev1")), events)
         self.assertIn(("get_wm_name", "ShadowPlayer Practice"), events)
         self.assertEqual(root.label.options["takefocus"], False)
         properties = {item[0]: item for item in display.window.properties}
@@ -366,6 +366,21 @@ class PracticeTargetLinuxTests(unittest.TestCase):
                 else:
                     self.assertIsNone(backend._mapped_client_binding(INNER_XID))
                 self.assertEqual(display.window.properties, [])
+                backend.close()
+
+    def test_tk_class_spelling_is_exact(self):
+        for class_name, accepted in (
+            ("Shadowplayerpracticev1", True),
+            ("ShadowPlayerPracticeV1", True),
+            ("shadowplayerpracticev1", False),
+            ("Shadowplayerpracticev2", False),
+        ):
+            with self.subTest(class_name=class_name):
+                backend, _tk, display, _photos, _events = make_backend(window_options={
+                    "wm_class": ("shadowplayerpractice", class_name),
+                    "wm_name": "ShadowPlayer Practice", "viewable": True,
+                })
+                self.assertEqual(backend._has_window_identity(display.window), accepted)
                 backend.close()
 
     def test_matching_existing_pid_is_accepted(self):
@@ -545,3 +560,4 @@ class PracticeTargetLinuxTests(unittest.TestCase):
 
 # OpenAI-Codex_LinuxPractice
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode03

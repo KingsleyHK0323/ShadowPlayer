@@ -111,7 +111,7 @@ def main(argv=None) -> int:
         target = api.identify(handle)
         if (target is None or target.handle != handle or target.pid != pid
                 or target.title != "ShadowPlayer Practice"
-                or target.kind != "ShadowPlayerPracticeV1"
+                or target.kind != "Shadowplayerpracticev1"
                 or target.size != PRACTICE_SIZE):
             raise RuntimeError
 
@@ -179,3 +179,5 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_LinuxCore
 
 # Signature: OpenAI-Codex_SC01
+
+# Signature: OpenAI-Codex_DualFix03_SC01

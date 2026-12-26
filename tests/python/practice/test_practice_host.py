@@ -278,6 +278,7 @@ class PracticeHostTests(SyntheticPracticeEnvironment, unittest.TestCase):
         expected = {
             "spawn", "pipe_io", "pipe_eof", "protocol", "identity", "launch_timeout",
             "child_protocol_error", "child_window_error", "child_launch_timeout",
+            "child_backend_error",
             "child_step_timeout", "child_idle_timeout", "child_target_closed", "unknown",
         }
         self.assertEqual(practice_host._PRACTICE_HOST_ERROR_CODES, frozenset(expected))
@@ -869,6 +870,38 @@ class PracticeHostTests(SyntheticPracticeEnvironment, unittest.TestCase):
                 with self.assertRaises(PracticeHostError):
                     host.send_step(frame_id, sequence, action, authorize=lambda: True)
                 self.assertEqual(len(self.messages(process)), 1)
+
+    def test_practice_window_class_matches_only_exact_platform_names(self):
+        class StringSubclass(str):
+            pass
+
+        for platform, canonical in (("linux", True), ("win32", False), ("darwin", False)):
+            with self.subTest(platform=platform), patch.object(practice_host.sys, "platform", platform):
+                self.assertTrue(practice_host.practice_window_class_matches("ShadowPlayerPracticeV1"))
+                self.assertEqual(
+                    practice_host.practice_window_class_matches("Shadowplayerpracticev1"), canonical,
+                )
+                for value in ("shadowplayerpracticev1", "Shadowplayerpracticev2",
+                              StringSubclass("ShadowPlayerPracticeV1"), None, True):
+                    self.assertFalse(practice_host.practice_window_class_matches(value))
+
+    def test_linux_backend_init_exit_is_distinct_from_other_pipe_eof(self):
+        for exit_code, expected in ((20, "child_backend_error"), (2, "pipe_eof")):
+            process = MemoryPopen()
+
+            def fail_open(_message):
+                process.finish(exit_code)
+                return None
+
+            process.response_factory = fail_open
+            with self.subTest(exit_code=exit_code), patch.object(practice_host.sys, "platform", "linux"):
+                with self.assertRaises(PracticeHostError) as raised:
+                    PracticeHost.launch(
+                        SESSION_ID, "dry", 0,
+                        popen_factory=lambda *_args, **_kwargs: process,
+                        api=FakeWindowApi(pid=process.pid),
+                    )
+                self.assertEqual(raised.exception.code, expected)
 
     def test_window_identity_and_geometry_are_compared_before_each_authorized_write(self):
         host, process, api, _captured = self.make_host()

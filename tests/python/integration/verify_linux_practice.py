@@ -23,7 +23,6 @@ if str(PYTHON_SOURCE) not in sys.path:
 
 
 WINDOW_TITLE = "ShadowPlayer Practice"
-WINDOW_CLASS = "ShadowPlayerPracticeV1"
 WINDOW_SIZE = (480, 300)
 
 
@@ -31,10 +30,13 @@ WINDOW_SIZE = (480, 300)
 _LAUNCH_FAILURE_CODES = frozenset({
     "spawn", "pipe_io", "pipe_eof", "protocol", "identity", "launch_timeout",
     "child_protocol_error", "child_window_error", "child_launch_timeout",
+    "child_backend_error",
     "child_step_timeout", "child_idle_timeout", "child_target_closed", "unknown",
 })
 
 def _verified_target(api, handle, pid):
+    from shadowplayer_worker.practice.practice_host import practice_window_class_matches
+
     target = api.identify(handle)
     return (
         target is not None
@@ -45,7 +47,7 @@ def _verified_target(api, handle, pid):
         and type(getattr(target, "thread", None)) is int
         and target.thread > 0
         and getattr(target, "title", None) == WINDOW_TITLE
-        and getattr(target, "kind", None) == WINDOW_CLASS
+        and practice_window_class_matches(getattr(target, "kind", None))
         and getattr(target, "size", None) == WINDOW_SIZE
         and getattr(target, "geometry", None) is not None
     )

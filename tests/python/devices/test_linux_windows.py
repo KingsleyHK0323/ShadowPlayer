@@ -492,6 +492,21 @@ def _x11_client(*, include_ewmh=True, wm_frame_matches=False, existing_pid=None)
 
 
 class LinuxX11IdentityTests(unittest.TestCase):
+    def test_registration_checks_exact_tk_class_and_preserves_raw_kind(self):
+        for class_name in ("Shadowplayer", "ShadowPlayer"):
+            with self.subTest(class_name=class_name):
+                x11, _display, client, _canvas, _other = _x11_client()
+                client.wm_class = ("shadowplayer", class_name)
+                self.assertTrue(x11.register_application_window(11))
+                self.assertEqual(x11._window_class(client), class_name)
+                self.assertEqual(x11._registered_application_windows, {10})
+        for class_name in ("shadowplayer", "SHADOWPLAYER", " Shadowplayer", "Shadowplayer "):
+            with self.subTest(class_name=class_name):
+                x11, _display, client, _canvas, _other = _x11_client()
+                client.wm_class = ("Shadowplayer", class_name)
+                self.assertFalse(x11.register_application_window(11))
+                self.assertEqual(x11._registered_application_windows, set())
+
     def test_registration_reports_only_fixed_failure_categories(self):
         x11, _display, _client, _canvas, _other = _x11_client(include_ewmh=False)
         self.assertFalse(x11.register_application_window(11))
@@ -720,3 +735,5 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_SC01
 
 # Signature: OpenAI-Codex_SC01
+
+# Signature: OpenAI-Codex_DualFix03_SC01

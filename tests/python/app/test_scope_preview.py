@@ -10145,11 +10145,39 @@ class PlatformRuntimeFactoryTests(unittest.TestCase):
 
 
 class LinuxTkRegistrationDiagnosticTests(unittest.TestCase):
+    def test_bound_practice_uses_shared_class_contract(self):
+        # OpenAI-Codex_SourceCode05
+        from shadowplayer_worker.practice import practice_host
+
+        class FakeHost:
+            pid = 42
+            hwnd = 99
+
+            def is_alive(self):
+                return True
+
+        target = Target(
+            99, 42, 7, practice_host.PRACTICE_WINDOW_TITLE,
+            "Shadowplayerpracticev1", practice_host.PRACTICE_CLIENT_SIZE, object(),
+        )
+        api = SimpleNamespace(identify=Mock(return_value=target))
+        with (
+            patch.object(practice_host, "PracticeHost", FakeHost),
+            patch.object(practice_host, "practice_window_class_matches", return_value=True) as matches,
+            patch.object(scope_module, "target_identity_matches", return_value=True),
+        ):
+            host = FakeHost()
+            self.assertTrue(scope_module._bound_practice_is_current(api, host, target, lambda: True))
+            matches.assert_called_once_with(target.kind)
+            matches.return_value = False
+            self.assertFalse(scope_module._bound_practice_is_current(api, host, target, lambda: True))
+            api.identify.assert_called_once_with(target.handle)
+
     def test_registration_reasons_preserve_native_gate(self):
         # OpenAI-Codex_SourceCode05
         window = Mock()
         window.title.return_value = "ShadowPlayer"
-        window.winfo_class.return_value = "ShadowPlayer"
+        window.winfo_class.return_value = "Shadowplayer"
         window.winfo_ismapped.return_value = 1
         api = Mock()
         api.register_application_window.return_value = True
@@ -10160,6 +10188,14 @@ class LinuxTkRegistrationDiagnosticTests(unittest.TestCase):
         api.register_application_window.assert_called_once_with(window)
         api.reset_mock()
 
+        for class_name in ("ShadowPlayer", "SHADOWPLAYER", "Shadowplayer "):
+            with self.subTest(class_name=class_name):
+                window.winfo_class.return_value = class_name
+                self.assertFalse(adapter.register_tk_window(window, "ShadowPlayer"))
+                self.assertEqual(adapter.last_registration_reason, "tk_class_mismatch")
+                api.register_application_window.assert_not_called()
+        window.winfo_class.return_value = "Shadowplayer"
+
         self.assertFalse(adapter.register_tk_window(window, ""))
         self.assertEqual(adapter.last_registration_reason, "invalid_title")
         self.assertFalse(adapter.register_tk_window(window, "Other"))
@@ -10167,7 +10203,7 @@ class LinuxTkRegistrationDiagnosticTests(unittest.TestCase):
         window.winfo_class.return_value = "Other"
         self.assertFalse(adapter.register_tk_window(window, "ShadowPlayer"))
         self.assertEqual(adapter.last_registration_reason, "tk_class_mismatch")
-        window.winfo_class.return_value = "ShadowPlayer"
+        window.winfo_class.return_value = "Shadowplayer"
         window.winfo_ismapped.return_value = 0
         with patch.object(adapter, "_wait_for_mapping", return_value=False):
             self.assertFalse(adapter.register_tk_window(window, "ShadowPlayer"))

@@ -377,6 +377,16 @@ class PracticeProtocolTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), b"")
         self.assertEqual(api.open_calls, 0)
 
+    def test_linux_backend_initialization_failure_has_a_fixed_exit_status(self):
+        for platform, expected in (("linux", 20), ("win32", 2)):
+            with self.subTest(platform=platform), patch.object(target.sys, "platform", platform), \
+                    patch.object(target, "_default_window_api", side_effect=OSError("private detail")):
+                output = io.BytesIO()
+                self.assertEqual(
+                    target.run_target_process(io.BytesIO(line(open_message())), output), expected,
+                )
+                self.assertEqual(output.getvalue(), b"")
+
     def test_linux_native_backend_is_selected_lazily_without_changing_protocol(self):
         from shadowplayer_worker.practice import practice_target_linux
 

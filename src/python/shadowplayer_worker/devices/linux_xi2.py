@@ -8,6 +8,7 @@ import select
 import sys
 
 from .input_devices import SOURCE_STYLUS, SOURCE_TOUCHSCREEN, PointerInput, validate_sources
+from .linux_x11 import APPLICATION_WINDOW_CLASSES
 
 
 _CANVAS_SIZE = (480, 300)
@@ -89,17 +90,15 @@ def _validated_canvas_window(display, X, Xatom, expected_root_xid, canvas_xid,
     for window_id in path[1:]:
         window = windows[window_id]
         classes = window.get_wm_class()
-        class_values = []
-        if isinstance(classes, (tuple, list)):
-            for value in classes:
-                if isinstance(value, bytes):
-                    try:
-                        value = value.decode("utf-8", "strict")
-                    except UnicodeError:
-                        continue
-                if isinstance(value, str):
-                    class_values.append(value)
-        if "ShadowPlayer" not in class_values:
+        if not isinstance(classes, (tuple, list)) or len(classes) != 2:
+            continue
+        class_name = classes[1]
+        if isinstance(class_name, bytes):
+            try:
+                class_name = class_name.decode("utf-8", "strict")
+            except UnicodeError:
+                continue
+        if type(class_name) is not str or class_name not in APPLICATION_WINDOW_CLASSES:
             continue
         prop = window.get_full_property(atom, Xatom.CARDINAL)
         values = getattr(prop, "value", None)
@@ -304,3 +303,5 @@ class _LinuxXI2CanvasStream:
 # Signature: OpenAI-Codex_LinuxInputs
 # Signature: OpenAI-Codex_LinuxCore
 # Signature: OpenAI-Codex_SourceCode04
+
+# Signature: OpenAI-Codex_DualFix03_SC01

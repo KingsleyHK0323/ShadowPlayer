@@ -16,6 +16,8 @@ import time
 
 
 FRAME_SIZE = (480, 300)
+# Tk title-cases the X11 WM_CLASS class component.
+TK_PRACTICE_WINDOW_CLASS = "Shadowplayerpracticev1"
 MAX_READ_BYTES = 513
 MAPPING_TIMEOUT_SECONDS = 1.0
 MAPPING_POLL_SECONDS = 0.01
@@ -129,7 +131,7 @@ class ShadowPlayerPracticeLinuxV1:
             return (
                 isinstance(instance, str) and bool(instance)
                 and isinstance(class_name, str)
-                and class_name == self._window_class_name
+                and class_name in (self._window_class_name, TK_PRACTICE_WINDOW_CLASS)
                 and title == self._window_title
             )
         except Exception:
@@ -371,3 +373,4 @@ class ShadowPlayerPracticeLinuxV1:
 
 # OpenAI-Codex_LinuxPractice
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode03

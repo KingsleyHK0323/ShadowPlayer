@@ -11,6 +11,7 @@ MAX_WINDOW_CANDIDATES = 2_048
 MAX_TREE_DEPTH = 12
 MAX_TREE_NODES = 4_096
 X11_PIXEL_DPI = 96
+APPLICATION_WINDOW_CLASSES = frozenset(("Shadowplayer", "ShadowPlayer"))
 X11_FAILURE_CODES = frozenset((
     "none", "platform", "dependency", "display", "extension", "resources",
     "query", "geometry", "unavailable",
@@ -340,7 +341,7 @@ class LinuxX11Client:
             return (
                 getattr(attributes, "map_state", None) == self._X.IsViewable
                 and not getattr(attributes, "override_redirect", False)
-                and self._window_class(window) == "ShadowPlayer"
+                and self._window_class(window) in APPLICATION_WINDOW_CLASSES
                 and self._window_title(window) in APPLICATION_WINDOW_TITLES
                 and pid == os.getpid()
             )
@@ -363,7 +364,7 @@ class LinuxX11Client:
                         or getattr(attributes, "override_redirect", False)):
                     continue
                 viewable_seen = True
-                if self._window_class(candidate) != "ShadowPlayer":
+                if self._window_class(candidate) not in APPLICATION_WINDOW_CLASSES:
                     continue
                 class_seen = True
                 if self._window_title(candidate) not in APPLICATION_WINDOW_TITLES:
@@ -974,14 +975,14 @@ class LinuxX11Client:
     def _window_class(self, window) -> str:
         try:
             values = window.get_wm_class()
-            if not isinstance(values, (tuple, list)) or not values:
+            if not isinstance(values, (tuple, list)) or len(values) != 2:
                 return ""
             value = values[-1]
             if isinstance(value, bytes):
                 value = value.decode("utf-8", "strict")
             if not isinstance(value, str):
                 return ""
-            return " ".join(value.split())[:120]
+            return value if len(value) <= 120 else ""
         except Exception:
             return ""
 
@@ -1053,3 +1054,5 @@ class LinuxX11Client:
 # Signature: OpenAI-Codex_SC01
 
 # Signature: OpenAI-Codex_SC01
+
+# Signature: OpenAI-Codex_DualFix03_SC01

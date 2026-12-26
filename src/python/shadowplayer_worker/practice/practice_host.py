@@ -24,12 +24,14 @@ PROTOCOL_VERSION = 1
 PROTOCOL_LINE_LIMIT = 512
 PRACTICE_WINDOW_TITLE = "ShadowPlayer Practice"
 PRACTICE_WINDOW_CLASS = "ShadowPlayerPracticeV1"
+LINUX_BACKEND_INIT_EXIT_CODE = 20
 PRACTICE_CLIENT_SIZE = (480, 300)
 _GROUP_LIMITS = {"training": 45, "dry": 20, "evaluation": 20}
 _SESSION_PATTERN = re.compile(r"[0-9a-f]{32}\Z", re.ASCII)
 _PRACTICE_HOST_ERROR_CODES = frozenset({
     "spawn", "pipe_io", "pipe_eof", "protocol", "identity", "launch_timeout",
     "child_protocol_error", "child_window_error", "child_launch_timeout",
+    "child_backend_error",
     "child_step_timeout", "child_idle_timeout", "child_target_closed", "unknown",
 })
 _CHILD_STARTUP_ERROR_CODES = {
@@ -127,6 +129,14 @@ class _DispatchPermit:
             }
             self._state = transitions.get(self._state, self._state)
             return self._state
+
+
+def practice_window_class_matches(kind) -> bool:
+    """Match the fixed native class and the exact Linux Tk spelling."""
+    return type(kind) is str and (
+        kind == PRACTICE_WINDOW_CLASS
+        or (sys.platform == "linux" and kind == "Shadowplayerpracticev1")
+    )
 
 
 class PracticeHostError(RuntimeError):
@@ -739,7 +749,7 @@ class PracticeHost:
                 and type(getattr(identity, "thread", None)) is int
                 and identity.thread > 0
                 and getattr(identity, "title", None) == PRACTICE_WINDOW_TITLE
-                and getattr(identity, "kind", None) == PRACTICE_WINDOW_CLASS
+                and practice_window_class_matches(getattr(identity, "kind", None))
                 and getattr(identity, "size", None) == PRACTICE_CLIENT_SIZE
                 and getattr(identity, "geometry", None) is not None
             )
@@ -851,6 +861,18 @@ class PracticeHost:
                         "Practice target command failed.", code="pipe_io",
                     ) from None
                 if type(response) is bytes and not response:
+                    if opening and sys.platform == "linux":
+                        remaining = self._deadline_remaining(deadline, self._clock)
+                        exit_code = None
+                        if remaining > 0:
+                            try:
+                                exit_code = process.wait(timeout=min(0.1, remaining))
+                            except (AttributeError, OSError, subprocess.TimeoutExpired):
+                                pass
+                        if type(exit_code) is int and exit_code == LINUX_BACKEND_INIT_EXIT_CODE:
+                            raise PracticeHostError(
+                                "Practice target could not be started.", code="child_backend_error",
+                            )
                     raise PracticeHostError(
                         "Practice target protocol error.", code="pipe_eof",
                     )
