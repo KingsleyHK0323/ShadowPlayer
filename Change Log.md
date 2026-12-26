@@ -1,5 +1,11 @@
 # Change Log
 
+## Unreleased — Linux Teach canvas validation
+
+- [Linux hosted run 51948902722](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51948902722) reported 1,855 Python tests with 3 skipped. Standalone Xvfb capture, input and Practice checks passed. The full app shell failed at Teach canvas capture, and the input check reported XI2 as unavailable.
+- Allow up to 48 levels of X11 ancestry for registered first-party canvases and retain the 12-level limit for external windows.
+- Update the hosted shell check to scroll the Teach canvas into view and verify captured pixels at 1920 × 1080 under Xvfb. Correct XI2 calls for python-xlib 0.33. Hosted validation of the candidate and physical XI2 device testing are pending. <!-- OpenAI-Codex_SourceCode05 -->
+
 ## Unreleased — Cross-platform validation corrections
 
 - Read X11 pixel format information from the Python Xlib connection and reject unsupported image byte orders.

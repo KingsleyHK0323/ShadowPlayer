@@ -14,7 +14,9 @@ from shadowplayer_worker.devices.window_action import Direction
 from shadowplayer_worker.devices.window_geometry import (
     MonitorGeometry, make_display_geometry, make_window_geometry,
 )
-from shadowplayer_worker.devices.linux_x11 import LinuxX11Client, LinuxX11Unavailable
+from shadowplayer_worker.devices.linux_x11 import (
+    MAX_TREE_NODES, LinuxX11Client, LinuxX11Unavailable,
+)
 from shadowplayer_worker.app.scope_preview import Target
 
 
@@ -492,6 +494,73 @@ def _x11_client(*, include_ewmh=True, wm_frame_matches=False, existing_pid=None)
 
 
 class LinuxX11IdentityTests(unittest.TestCase):
+    # OpenAI-Codex_SourceCode03: model the nested Tk scroll and frame windows.
+    def _nested_canvas(self, depth):
+        x11, display, client, canvas, other = _x11_client()
+        self.assertTrue(x11.register_application_window(11))
+        parent = 11
+        for index in range(depth):
+            xid = 100 + index
+            display.windows[xid] = FakeXWindow(display, xid, parent)
+            parent = xid
+        canvas.parent_id = parent
+        return x11, display, client, canvas, other
+
+    def test_registered_nested_canvas_uses_only_its_bounded_path(self):
+        x11, _display, _client, canvas, _other = self._nested_canvas(14)
+        self.assertIsNone(x11._window_path_to_root(canvas.id))
+        path = x11._registered_canvas_path_to_root(canvas.id)
+        self.assertIsNotNone(path)
+        image = FakeImage((480, 300))
+        with patch.dict(os.environ, {"WAYLAND_DISPLAY": ""}), \
+                patch.object(x11, "_name_window_pixmap", return_value=None), \
+                patch.object(x11, "_decode_image", return_value=image):
+            self.assertIs(x11.capture_canvas(canvas.id, (480, 300)), image)
+        self.assertEqual(canvas.image_calls, 1)
+        image.close()
+        self.assertFalse(x11._stacking_uncovered(canvas.id, (0, 0, 480, 300), 480, 300))
+
+    def test_nested_canvas_rejects_unregistered_cycles_and_excess_depth(self):
+        x11, display, _client, canvas, _other = self._nested_canvas(14)
+        x11._registered_application_windows.clear()
+        self.assertIsNone(x11._registered_canvas_path_to_root(canvas.id))
+        x11._registered_application_windows.add(10)
+        display.windows[100].parent_id = canvas.id
+        self.assertIsNone(x11._registered_canvas_path_to_root(canvas.id))
+        deep, _display, _client, deep_canvas, _other = self._nested_canvas(48)
+        self.assertIsNone(deep._registered_canvas_path_to_root(deep_canvas.id))
+        self.assertIsNone(deep.capture_canvas(deep_canvas.id, (480, 300)))
+
+    def test_nested_canvas_rejects_excess_stacking_candidates(self):
+        x11, display, _client, canvas, _other = self._nested_canvas(14)
+        path = x11._registered_canvas_path_to_root(canvas.id)
+        root = display.windows[1]
+        children = (display.windows[9],) * (MAX_TREE_NODES + 1)
+        with patch.object(root, "query_tree", return_value=SimpleNamespace(children=children)):
+            self.assertFalse(x11._stacking_uncovered(
+                canvas.id, (0, 0, 480, 300), 480, 300, registered_canvas_path=path))
+
+    def test_nested_canvas_checks_cover_and_reparenting(self):
+        x11, display, _client, canvas, _other = self._nested_canvas(14)
+        path = x11._registered_canvas_path_to_root(canvas.id)
+        display.windows[300] = FakeXWindow(display, 300, canvas.parent_id, size=(40, 30))
+        rect = (0, 0, 480, 300)
+        self.assertFalse(x11._stacking_uncovered(
+            canvas.id, rect, 480, 300, registered_canvas_path=path))
+        self.assertTrue(x11._stacking_uncovered(
+            canvas.id, rect, 480, 300, masks=((0, 0, 40, 30),),
+            registered_canvas_path=path))
+        del display.windows[300]
+        image = FakeImage((480, 300))
+        canvas.on_get_image = lambda: setattr(canvas, "parent_id", 11)
+        with patch.dict(os.environ, {"WAYLAND_DISPLAY": ""}), \
+                patch.object(x11, "_name_window_pixmap", return_value=None), \
+                patch.object(x11, "_decode_image", return_value=image):
+            self.assertIsNone(x11.capture_canvas(canvas.id, (480, 300)))
+        self.assertEqual(image.closed, 1)
+        self.assertFalse(x11._stacking_uncovered(
+            canvas.id, rect, 480, 300, registered_canvas_path=path))
+
     def test_registration_checks_exact_tk_class_and_preserves_raw_kind(self):
         for class_name in ("Shadowplayer", "ShadowPlayer"):
             with self.subTest(class_name=class_name):

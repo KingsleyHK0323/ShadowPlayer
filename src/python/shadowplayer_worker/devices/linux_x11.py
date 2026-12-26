@@ -9,6 +9,8 @@ import sys
 MAX_CAPTURE_PIXELS = 16_777_216
 MAX_WINDOW_CANDIDATES = 2_048
 MAX_TREE_DEPTH = 12
+# OpenAI-Codex_SourceCode03: only registered in-app canvases use this larger bound.
+MAX_REGISTERED_CANVAS_DEPTH = 48
 MAX_TREE_NODES = 4_096
 X11_PIXEL_DPI = 96
 APPLICATION_WINDOW_CLASSES = frozenset(("Shadowplayer", "ShadowPlayer"))
@@ -298,12 +300,25 @@ class LinuxX11Client:
             return None
 
     def _window_path_to_root(self, handle: int) -> tuple[int, ...] | None:
+        return self._bounded_window_path_to_root(handle, MAX_TREE_DEPTH)
+
+    def _registered_canvas_path_to_root(self, handle: int) -> tuple[int, ...] | None:
+        path = self._bounded_window_path_to_root(handle, MAX_REGISTERED_CANVAS_DEPTH)
+        if path is None:
+            return None
+        clients = tuple(client for client in self._registered_application_windows
+                        if client in path[1:-1])
+        if len(clients) != 1 or not self._application_window_is_current(clients[0]):
+            return None
+        return path
+
+    def _bounded_window_path_to_root(self, handle: int, max_depth: int) -> tuple[int, ...] | None:
         try:
             if type(handle) is not int or handle <= 0 or handle == self._root_id:
                 return None
             path = []
             current_id = handle
-            for _ in range(MAX_TREE_DEPTH):
+            for _ in range(max_depth):
                 if current_id in path:
                     return None
                 path.append(current_id)
@@ -427,7 +442,7 @@ class LinuxX11Client:
         if (type(size) is not tuple or size != (480, 300)
                 or type(handle) is not int or handle <= 0):
             return None
-        path = self._window_path_to_root(handle)
+        path = self._registered_canvas_path_to_root(handle)
         if path is None or len(path) < 3:
             return None
         app_clients = tuple(
@@ -447,7 +462,7 @@ class LinuxX11Client:
                 or (int(geometry.width), int(geometry.height)) != size):
             return None
         try:
-            origin = self._absolute_origin(window)
+            origin = self._absolute_origin(window, max_depth=MAX_REGISTERED_CANVAS_DEPTH)
         except Exception:
             return None
         pixmap = self._name_window_pixmap(window, size)
@@ -474,7 +489,8 @@ class LinuxX11Client:
                 except Exception:
                     pass
         if (os.environ.get("WAYLAND_DISPLAY")
-                or not self._stacking_uncovered(handle, (0, 0, *size), *size)):
+                or not self._stacking_uncovered(
+                    handle, (0, 0, *size), *size, registered_canvas_path=path)):
             return None
         image = None
         try:
@@ -482,7 +498,8 @@ class LinuxX11Client:
                 window, size, int(geometry.depth), int(attributes.visual),
             )
             if (not self._canvas_capture_is_current(handle, path, app_client, size, origin)
-                    or not self._stacking_uncovered(handle, (0, 0, *size), *size)):
+                    or not self._stacking_uncovered(
+                        handle, (0, 0, *size), *size, registered_canvas_path=path)):
                 return None
             result, image = image, None
             return result
@@ -498,12 +515,12 @@ class LinuxX11Client:
             attributes = window.get_attributes()
             geometry = window.get_geometry()
             return (
-                self._window_path_to_root(handle) == path
+                self._registered_canvas_path_to_root(handle) == path
                 and self._application_window_is_current(app_client)
                 and getattr(attributes, "map_state", None) == self._X.IsViewable
                 and not getattr(attributes, "override_redirect", False)
                 and (int(geometry.width), int(geometry.height)) == size
-                and self._absolute_origin(window) == origin
+                and self._absolute_origin(window, max_depth=MAX_REGISTERED_CANVAS_DEPTH) == origin
             )
         except Exception:
             return False
@@ -775,7 +792,7 @@ class LinuxX11Client:
             return False
 
     def _stacking_uncovered(self, handle: int, source_rect, width: int, height: int,
-                            masks=()) -> bool:
+                            masks=(), *, registered_canvas_path=None) -> bool:
         try:
             rect = self._validated_rect(source_rect, width, height)
             validated_masks = tuple(
@@ -783,25 +800,42 @@ class LinuxX11Client:
             )
             if len(validated_masks) > 64:
                 return False
+            max_depth = MAX_TREE_DEPTH
+            if registered_canvas_path is not None:
+                if self._registered_canvas_path_to_root(handle) != registered_canvas_path:
+                    return False
+                max_depth = MAX_REGISTERED_CANVAS_DEPTH
             target = self._window(handle)
-            target_x, target_y = self._absolute_origin(target)
+            target_x, target_y = self._absolute_origin(target, max_depth=max_depth)
             target_root_rect = (
                 target_x + rect[0], target_y + rect[1],
                 target_x + rect[2], target_y + rect[3],
             )
             chain = []
             current = target
-            for _ in range(MAX_TREE_DEPTH):
+            for _ in range(max_depth):
+                if registered_canvas_path is not None:
+                    if (len(chain) >= len(registered_canvas_path) - 1
+                            or self._resource_id(current) != registered_canvas_path[len(chain)]):
+                        return False
                 chain.append(current)
                 parent = current.query_tree().parent
                 if self._resource_id(parent) == self._root_id:
+                    if (registered_canvas_path is not None
+                            and len(chain) != len(registered_canvas_path) - 1):
+                        return False
                     break
                 current = parent
             else:
                 return False
+            checked_nodes = 0
             for node in reversed(chain):
                 parent = node.query_tree().parent
                 siblings = parent.query_tree().children
+                if registered_canvas_path is not None:
+                    checked_nodes += len(siblings)
+                    if checked_nodes > MAX_TREE_NODES:
+                        return False
                 node_id = self._resource_id(node)
                 position = next((index for index, value in enumerate(siblings)
                                  if self._resource_id(value) == node_id), None)
@@ -810,7 +844,7 @@ class LinuxX11Client:
                 for sibling in siblings[position + 1:]:
                     if not self._viewable(sibling):
                         continue
-                    sibling_rect = self._window_root_rect(sibling)
+                    sibling_rect = self._window_root_rect(sibling, max_depth=max_depth)
                     overlap = (
                         max(target_root_rect[0], sibling_rect[0]),
                         max(target_root_rect[1], sibling_rect[1]),
@@ -825,7 +859,8 @@ class LinuxX11Client:
                     )
                     if not self._rectangle_covered(local_overlap, validated_masks):
                         return False
-            return True
+            return (registered_canvas_path is None
+                    or self._registered_canvas_path_to_root(handle) == registered_canvas_path)
         except Exception:
             return False
 
@@ -995,10 +1030,10 @@ class LinuxX11Client:
         except (OSError, ValueError):
             return False
 
-    def _absolute_origin(self, window) -> tuple[int, int]:
+    def _absolute_origin(self, window, *, max_depth=MAX_TREE_DEPTH) -> tuple[int, int]:
         x = y = 0
         current = window
-        for _ in range(MAX_TREE_DEPTH):
+        for _ in range(max_depth):
             geometry = current.get_geometry()
             x += int(geometry.x)
             y += int(geometry.y)
@@ -1010,8 +1045,8 @@ class LinuxX11Client:
             current = parent
         raise OSError("The X11 window origin could not be verified")
 
-    def _window_root_rect(self, window) -> tuple[int, int, int, int]:
-        x, y = self._absolute_origin(window)
+    def _window_root_rect(self, window, *, max_depth=MAX_TREE_DEPTH) -> tuple[int, int, int, int]:
+        x, y = self._absolute_origin(window, max_depth=max_depth)
         geometry = window.get_geometry()
         return x, y, x + int(geometry.width), y + int(geometry.height)
 

@@ -92,6 +92,10 @@ These Snapshot v1.0.1 changes do not establish live Ollama behavior, physical co
 Follow-up candidates after the published Snapshot v1.0.1 include synthetic teaching checks that distinguish an unobserved source from a normal input release and an observed neutral 0.0. The mapping fixture uses 15 physical input-method labels for 14 explicit settings, with mouse and touchpad sharing the pointer setting. Other candidate tests cover a bounded first-party Practice dry start separate from training and evaluation starts, selected-frame scene checks for numeric conflicts, masks and source invalidation, and fixed v5/v8 learning-package plus v6/v7/v8 visual-package compatibility fixtures. These are unreleased candidate checks only. No test result or real-device, real-game, live-AI or full human acceptance is claimed.
 <!-- OpenAI-Codex_EvidenceDocs -->
 
+On Linux, the Python suite in [GitHub-hosted run 51948902722](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51948902722) reported 1,855 tests with 3 skipped. The standalone Xvfb capture, input and Practice checks passed. The full app shell failed at Teach canvas capture. The input check reported XI2 as unavailable.
+
+The follow-up candidate allows up to 48 levels of X11 ancestry for registered first-party canvases and retains the 12-level limit for external windows. The hosted shell checks are being updated to scroll the Teach canvas into view and verify its captured pixels with a 1920 × 1080 Xvfb display. The XI2 candidate corrects calls for python-xlib 0.33. Hosted validation of these changes and physical XI2 device testing are pending. <!-- OpenAI-Codex_SourceCode05 -->
+
 #### Game Monitor — keyboard teaching
 
 1. In Game Monitor, select an authorized region and confirm its teaching label. Choose and enable **Keyboard**, grant consent for this teaching session, and choose **Start teaching**. Then choose **Focus preview**. Focusing a clipped preview scrolls it into view. If the image is larger than the viewport, its top-left corner takes priority. Focusing alone does not record or send input.

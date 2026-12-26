@@ -66,7 +66,10 @@ def main(argv=None) -> int:
             InputDeviceSession,
         )
         from shadowplayer_worker.devices.linux_inputs import LinuxCanvasPointerBridge
-        from shadowplayer_worker.devices.linux_xi2 import LinuxXI2CanvasApi
+        from shadowplayer_worker.devices.linux_xi2 import (
+            LinuxXI2CanvasApi, NoSelectedXI2Device, _negotiate_xi2,
+            _register_xi2_events, _selected_xi2_devices,
+        )
         from shadowplayer_worker.devices.linux_windows import LinuxWindows
         from shadowplayer_worker.practice.visual_play import (
             CanvasCaptureWorker,
@@ -152,6 +155,43 @@ def main(argv=None) -> int:
         if session.active or session.last_control_values:
             raise RuntimeError("Focus loss did not clear selected pointer input")
 
+        stage = "xi2_protocol"
+        from Xlib import display
+        from Xlib.ext import xinput
+
+        # Inspect only the hosted Xvfb connection. No device names or IDs are
+        # printed or retained, and no physical input is opened.
+        xi_display = display.Display()
+        xi_errors = []
+        try:
+            xi_display.set_error_handler(lambda _error, _request: xi_errors.append(True))
+            opcode, version = _negotiate_xi2(xi_display, xinput, require_touch=True)
+            if version[0] != 2 or version[1] < 2:
+                raise RuntimeError("The hosted XInput2 version is insufficient")
+            _register_xi2_events(xi_display, xinput, opcode)
+            response = xi_display.xinput_query_device(xinput.AllDevices)
+            devices = getattr(response, "devices", None)
+            if not isinstance(devices, (tuple, list)) or not devices:
+                raise RuntimeError("The hosted XInput2 device list is unavailable")
+            bindings = _selected_xi2_devices(devices, frozenset((SOURCE_TOUCHSCREEN,)), xinput)
+            if bindings:
+                raise RuntimeError("The hosted display is not an isolated virtual input fixture")
+            xi_display.sync()
+            if xi_errors:
+                raise RuntimeError("The hosted XInput2 protocol check failed")
+        finally:
+            xi_display.close()
+
+        stage = "xi2_no_selected_device"
+        xi_api = LinuxXI2CanvasApi(expected_root_xid=root.winfo_id())
+        try:
+            unexpected = xi_api.open_canvas_pointer_stream(canvas.winfo_id(), (SOURCE_TOUCHSCREEN,))
+        except NoSelectedXI2Device:
+            pass
+        else:
+            unexpected.close()
+            raise RuntimeError("The hosted canvas unexpectedly selected a touchscreen")
+
         stage = "xi2_canvas_scope"
         bridge = LinuxCanvasPointerBridge(
             lambda _event: None,
@@ -162,19 +202,14 @@ def main(argv=None) -> int:
         bridge.install(canvas.winfo_id(), (SOURCE_TOUCHSCREEN,))
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
-            if SOURCE_TOUCHSCREEN in bridge.unavailable_sources:
+            if not bridge.attached and SOURCE_TOUCHSCREEN in bridge.unavailable_sources:
                 break
-            if bridge.attached:
-                time.sleep(0.15)
-                if bridge.attached or SOURCE_TOUCHSCREEN in bridge.unavailable_sources:
-                    break
             time.sleep(0.005)
-        if (not bridge.attached
-                and SOURCE_TOUCHSCREEN not in bridge.unavailable_sources):
-            raise RuntimeError("XI2 neither attached to the owned canvas nor failed closed")
+        if bridge.attached or SOURCE_TOUCHSCREEN not in bridge.unavailable_sources:
+            raise RuntimeError("XI2 did not fail closed for the owned canvas without a selected device")
 
-        xi2_status = "attached" if bridge.attached else "unavailable"
-        print(f"SHADOWPLAYER_LINUX_INPUTS_OK canvas=1 keyboard=synthetic mouse=synthetic xi2={xi2_status}")
+        print("SHADOWPLAYER_LINUX_INPUTS_OK canvas=1 keyboard=synthetic mouse=synthetic "
+              "xi2=unavailable xi2_protocol=ok xi2_reason=no_selected_device")
         return 0
     except BaseException:
         print(f"SHADOWPLAYER_LINUX_INPUTS_FAILED stage={stage}")
@@ -216,3 +251,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_LinuxCore
 
 # Signature: OpenAI-Codex_SC01
+# Signature: OpenAI-Codex_DualFix05_SC04XI2

@@ -229,7 +229,7 @@ jobs:
           export XDG_CACHE_HOME="$HOME/.cache"
           export XDG_DATA_HOME="$HOME/.local/share"
           timeout --signal=TERM --kill-after=5s 240s \
-            xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp +extension Composite +extension XTEST' \
+            xvfb-run -a -s '-screen 0 1920x1080x24 -nolisten tcp +extension Composite +extension XTEST' \
             dbus-run-session -- bash -euo pipefail -c '
               openbox >/dev/null 2>&1 &
               wm_pid=$!

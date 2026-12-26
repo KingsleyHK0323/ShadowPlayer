@@ -8,6 +8,7 @@ ShadowPlayer X11 client. External window enumeration and action dispatch are
 guarded so this check cannot inspect or control another window.
 
 OpenAI-Codex_linux_launch_qa
+OpenAI-Codex_SourceCode02
 """
 
 from __future__ import annotations
@@ -183,6 +184,94 @@ def _widgets(root):
         children = parent.winfo_children()
         pending.extend(children)
         yield from children
+
+
+def _owned_canvas_viewport(page, canvas):
+    """Find the page's scroll viewport without inspecting other windows."""
+    widget = canvas.master
+    viewport = None
+    depth = 0
+    while widget is not None and widget is not page and depth < 32:
+        depth += 1
+        if viewport is None and widget.winfo_class() == "Canvas":
+            viewport = widget
+        widget = widget.master
+    return viewport, depth, widget is page
+
+
+def _canvas_evidence(root, canvas, viewport, depth, owned):
+    """Only bounded counts and booleans may be included in diagnostics."""
+    def fits(widget, container):
+        if container is None:
+            return False
+        x, y = widget.winfo_rootx(), widget.winfo_rooty()
+        left, top = container.winfo_rootx(), container.winfo_rooty()
+        return (left <= x and top <= y
+                and x + widget.winfo_width() <= left + container.winfo_width()
+                and y + widget.winfo_height() <= top + container.winfo_height())
+
+    x, y = canvas.winfo_rootx(), canvas.winfo_rooty()
+    in_screen = (0 <= x and 0 <= y
+                 and x + canvas.winfo_width() <= root.winfo_screenwidth()
+                 and y + canvas.winfo_height() <= root.winfo_screenheight())
+    return {
+        "depth": min(depth, 32), "owned": owned, "viewport": viewport is not None,
+        "mapped": canvas.winfo_ismapped() == 1,
+        "viewable": canvas.winfo_viewable() == 1,
+        "viewport_viewable": viewport is not None and viewport.winfo_viewable() == 1,
+        "size": (canvas.winfo_width(), canvas.winfo_height()) == (480, 300),
+        "in_viewport": fits(canvas, viewport), "in_root": fits(canvas, root),
+        "same_root": canvas.winfo_toplevel() is root, "in_screen": in_screen,
+    }
+
+
+def _reveal_owned_canvas(root, page, canvas):
+    """Reveal the real Teach canvas once, then let Tk process exposure events."""
+    viewport, depth, owned = _owned_canvas_viewport(page, canvas)
+    root.update_idletasks()
+    if owned and viewport is not None:
+        bounds = viewport.bbox("all")
+        if bounds is not None:
+            width = max(1, bounds[2] - bounds[0])
+            height = max(1, bounds[3] - bounds[1])
+            left, top = viewport.winfo_rootx(), viewport.winfo_rooty()
+            right = left + viewport.winfo_width()
+            bottom = top + viewport.winfo_height()
+            x, y = canvas.winfo_rootx(), canvas.winfo_rooty()
+            x_end, y_end = x + canvas.winfo_width(), y + canvas.winfo_height()
+            dx = x - left if x < left else max(0, x_end - right)
+            dy = y - top if y < top else max(0, y_end - bottom)
+            viewport.xview_moveto(min(1.0, max(0.0, viewport.xview()[0] + dx / width)))
+            viewport.yview_moveto(min(1.0, max(0.0, viewport.yview()[0] + dy / height)))
+    root.update_idletasks()
+    root.update()
+    canvas.update_idletasks()
+    return _canvas_evidence(root, canvas, viewport, depth, owned)
+
+
+def _canvas_diagnostic(evidence, *, captured=False):
+    fields = ("depth", "owned", "viewport", "mapped", "viewable", "viewport_viewable",
+              "size", "in_viewport", "in_root", "in_screen", "same_root")
+    counts = " ".join(f"{key}={int(evidence[key])}" for key in fields)
+    print(f"LINUX_SHELL_CANVAS_DIAGNOSTIC {counts} captured={int(captured)}",
+          file=sys.stderr)
+
+
+def _require_opening_canvas_pixels(image, marker_bounds):
+    """Check the actual idle scene using the same RGB markers as the app."""
+    _require(image.mode == "RGB", "CANVAS", "OWNED_CANVAS_NOT_RGB")
+    try:
+        signal_box, paddle_box = marker_bounds(image)
+    except ValueError:
+        raise _CheckFailure("CANVAS", "OPENING_MARKERS_NOT_RECOGNIZED",
+                            sys._getframe().f_lineno) from None
+    for box, (expected_x, expected_y), code in (
+        (signal_box, (80, 18), "OPENING_SIGNAL_POSITION_MISMATCH"),
+        (paddle_box, (240, 273), "OPENING_PADDLE_POSITION_MISMATCH"),
+    ):
+        left, top, right, bottom = box  # The observer returns half-open bounds.
+        _require(abs((left + right) / 2 - expected_x) <= 2
+                 and abs((top + bottom) / 2 - expected_y) <= 2, "CANVAS", code)
 
 
 def _buttons(root, label: str):
@@ -586,9 +675,8 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                     teach_canvases = [
                         widget for widget in _widgets(teach_page)
                         if widget.winfo_class() == "Canvas"
-                        and widget.winfo_width() == 480
-                        and widget.winfo_height() == 300
-                        and widget.winfo_ismapped() == 1
+                        and widget.winfo_pixels(str(widget.cget("width"))) == 480
+                        and widget.winfo_pixels(str(widget.cget("height"))) == 300
                         and widget.winfo_toplevel() is root
                     ]
                     _require(len(teach_canvases) == 1,
@@ -606,13 +694,29 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                         "CANVAS", "TEACH_CAPTURE_CALLBACK_NOT_LINUX_API",
                     )
                     canvas = teach_canvases[0]
+                    evidence = _reveal_owned_canvas(root, teach_page, canvas)
+                    visible = all(evidence[key] for key in (
+                        "owned", "viewport", "mapped", "viewable", "viewport_viewable",
+                        "size", "in_viewport", "in_root", "in_screen", "same_root",
+                    ))
+                    if not visible:
+                        _canvas_diagnostic(evidence)
+                    _require(visible, "CANVAS", "OWNED_TEACH_CANVAS_NOT_VISIBLE")
                     canvas_xid = int(canvas.winfo_id())
                     _require(canvas_xid > 0, "CANVAS", "OWNED_CANVAS_XID_INVALID")
                     state["allowed_canvas_xids"].add(canvas_xid)
-                    image = callback(canvas_xid, (480, 300))
                     try:
-                        _require(image is not None and image.size == (480, 300),
-                                 "CANVAS", "OWNED_CANVAS_CAPTURE_FAILED")
+                        image = callback(canvas_xid, (480, 300))
+                    except Exception:
+                        _canvas_diagnostic(evidence)
+                        raise _CheckFailure("CANVAS", "OWNED_CANVAS_CAPTURE_EXCEPTION",
+                                            sys._getframe().f_lineno) from None
+                    try:
+                        valid_image = image is not None and image.size == (480, 300)
+                        if not valid_image:
+                            _canvas_diagnostic(evidence, captured=image is not None)
+                        _require(valid_image, "CANVAS", "OWNED_CANVAS_CAPTURE_FAILED")
+                        _require_opening_canvas_pixels(image, visual_play.marker_bounds)
                     finally:
                         if image is not None:
                             image.close()
