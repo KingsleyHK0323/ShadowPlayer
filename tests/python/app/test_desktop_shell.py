@@ -164,10 +164,12 @@ class NavigationIconTests(unittest.TestCase):
             return Photo(width), Photo(width)
 
         button.configure.side_effect = configure
-        button.winfo_reqwidth.side_effect = lambda: 76 + image_width
+
+        def measure_padding(_image="", image_width=0):
+            return 28 + image_width
 
         def fit(width, scale):
-            return shell._navigation_button_padding(button, "home", width, 48, 12, scale)
+            return shell._navigation_button_padding(button, "home", width, 12, scale, measure_padding)
 
         with patch.object(navigation_icons, "make_navigation_images", side_effect=make_images) as render:
             self.assertEqual(fit(140, 1), 60)
@@ -225,6 +227,40 @@ class DesktopShellGeometryTests(unittest.TestCase):
             shell._nav_toggle.configure.assert_called_with(
                 text=shell_text("Expand navigation", "zh-TW"),
             )
+
+    def test_sidebar_navigation_buttons_use_the_sizing_probes_natural_width(self):
+        labels = {
+            "home": "Home", "monitor": "Game Monitor", "teach": "Teach", "imitate": "Imitate",
+            "ai_assist": "AI assist", "learning_data": "Learning data",
+        }
+        controls = {}
+
+        def make_button(_parent, **options):
+            widget = Mock()
+            controls[options["text"]] = (widget, options)
+            return widget
+
+        with (
+            patch.object(desktop_shell.language, "current", return_value="en-US"),
+            patch.multiple(desktop_shell.ttk, Frame=Mock(), Button=make_button,
+                           Label=Mock(), Scrollbar=Mock()),
+            patch.object(desktop_shell.tk, "Canvas", Mock()),
+        ):
+            shell = desktop_shell.DesktopShell(Mock(), labels, on_page=Mock(),
+                                               on_settings=Mock(), on_profile=Mock())
+
+        probe, probe_options = controls[desktop_shell._BUTTON_METRIC_TEXT]
+        self.assertIs(probe, shell._button_sizing_probe)
+        self.assertEqual(probe_options["width"], 0)
+        for page, caption in labels.items():
+            with self.subTest(page=page):
+                button, options = controls[caption]
+                self.assertIs(button, shell.nav_buttons[page])
+                self.assertEqual(options["width"], probe_options["width"])
+                button.pack.assert_called_once_with(fill="x", pady=2)
+        settings, settings_options = controls["Settings"]
+        self.assertEqual(settings_options["width"], probe_options["width"])
+        settings.pack.assert_called_once_with(fill="x", pady=(8, 2))
 
     def test_sidebar_preserves_manual_visibility_across_resizing_and_scaling(self):
         # OpenAI-Codex_SourceCode03: exercise the same callbacks used by the Tk bindings.
@@ -305,6 +341,10 @@ class DesktopShellGeometryTests(unittest.TestCase):
         shell._nav_content = None
         shell._localized = [(button, "Settings")]
         shell._language = "en-US"
+        shell._button_sizing_probe = Mock()
+        shell._button_sizing_probe.winfo_reqwidth.return_value = (
+            80 + 10 * len(desktop_shell._BUTTON_METRIC_TEXT)
+        )
         frame = ButtonsFrame()
         with patch.multiple(desktop_shell.ttk, Frame=ButtonsFrame, Button=Button, Style=Mock()):
             shell._reflow_children(frame, 110)
@@ -313,9 +353,145 @@ class DesktopShellGeometryTests(unittest.TestCase):
             shell._reflow_children(frame, 220)
         self.assertEqual(button.caption, "Settings")
 
+    # OpenAI-Codex_SourceCode04: simulate ttk minimum requests and Configure feedback.
+    def test_navigation_wrap_and_icons_follow_geometry_instead_of_its_previous_layout(self):
+        source = "Learning data"
+        shell = object.__new__(desktop_shell.DesktopShell)
+        dpi, chrome = [1], {"TButton": 40, "SelectedNav.TButton": 52}
+        glyphs = {"TButton": 10, "SelectedNav.TButton": 12}
+
+        def text_width(style, text):
+            return len(text) * glyphs[style] * dpi[0]
+
+        def padding(style, image):
+            return chrome[style] * dpi[0] + (int(image) + 4 * dpi[0] if image else 0)
+
+        class TestButton:
+            def __init__(self):
+                self.options = {"style": "", "text": source, "image": ""}
+                self.tk = Mock()
+                self.tk.call.side_effect = lambda _cmd, _op, font, text: text_width(font, text)
+                self.configure = Mock(side_effect=lambda **changes: self.options.update(changes))
+                self.focus_set = Mock()
+
+            def cget(self, option):
+                return self.options[option]
+
+            def winfo_reqwidth(self):
+                style = self.options["style"] or "TButton"
+                text = max(text_width(style, line) for line in self.options["text"].split("\n"))
+                image = self.options["image"]
+                return max(72, text + padding(style, image[0] if image else ""))
+
+        class TestFrame:
+            def winfo_children(self):
+                return [button]
+
+            def winfo_width(self):
+                return shell._nav_canvas.winfo_width.return_value
+
+        button = TestButton()
+        shell.root, shell._nav_canvas, shell._nav_toggle = Mock(), Mock(), Mock()
+        shell._nav_content = TestFrame()
+        shell._nav_item = 1
+        shell._nav_viewport_width = shell._nav_scroll_geometry = shell._nav_layout_scale = None
+        shell._nav_icon_size = None
+        shell._nav_images, shell._nav_attached_images = {}, {}
+        shell._nav_icon_pages = {button: "learning_data"}
+        shell.nav_buttons = {"learning_data": button}
+        shell._hosts = {"learning_data": Mock()}
+        shell._active = None
+        shell._nav_visible = True
+        shell._localized = [(button, source)]
+        shell._language = "en-US"
+        shell.root.winfo_fpixels.side_effect = lambda _unit: 96 * dpi[0]
+        shell.root.focus_get.return_value = None
+        shell._resize_navigation = Mock()
+        shell._nav_canvas.winfo_viewable.return_value = 1
+        shell._nav_canvas.bbox.return_value = (0, 0, 110, 200)
+        shell._nav_canvas.winfo_height.return_value = 120
+
+        probe_options = {"image": ""}
+        probe = Mock()
+        probe.configure.side_effect = lambda **changes: probe_options.update(changes)
+        probe.winfo_reqwidth.side_effect = lambda: (
+            text_width(probe_options["style"], desktop_shell._BUTTON_METRIC_TEXT)
+            + padding(probe_options["style"], probe_options["image"])
+        )
+        shell._button_sizing_probe = probe
+        style = Mock()
+        style.lookup.side_effect = lambda name, _option: name
+
+        def resize(width):
+            shell._nav_canvas.winfo_width.return_value = width
+            shell._resize_navigation_viewport(Mock(width=width))
+
+        def check_fit(caption, width, *, with_icon):
+            visible = "".join(button.cget("text").split())
+            self.assertEqual(visible, "".join(caption.split()))
+            self.assertLessEqual(button.winfo_reqwidth(), width)
+            self.assertEqual(bool(button.cget("image")), with_icon)
+
+        def make_images(_root, _page, size):
+            width = str(navigation_icons.image_width(size))
+            return width, width
+
+        with (
+            patch.multiple(desktop_shell.ttk, Frame=TestFrame, Button=TestButton, Style=Mock(return_value=style)),
+            patch.object(navigation_icons, "make_navigation_images", side_effect=make_images) as render,
+        ):
+            resize(110)
+            self.assertIn("\n", button.cget("text"))
+            check_fit(source, 110, with_icon=True)
+            initial_image = shell._nav_attached_images[button]
+            measure_count = button.tk.call.call_count
+            change_count = button.configure.call_count
+            shell._nav_canvas.winfo_height.return_value = 100
+            resize(110)
+            shell._on_configure(Mock(widget=shell._nav_content, width=110, y=-40))
+            shell._on_configure(Mock(widget=shell._nav_content, width=110, y=-60))
+            shell._nav_canvas.itemconfigure.assert_called_once_with(1, width=110)
+            self.assertEqual(button.tk.call.call_count, measure_count)
+            self.assertEqual(button.configure.call_count, change_count)
+
+            resize(260)
+            self.assertEqual(button.cget("text"), source)
+            shell.raise_page("learning_data")
+            button.focus_set.assert_called_once()
+            self.assertEqual(button.cget("style"), "SelectedNav.TButton")
+            resize(110)
+            selected_caption = button.cget("text")
+            resize(84)
+            self.assertIn("\n", button.cget("text"))
+            check_fit(source, 84, with_icon=False)
+            resize(110)
+            self.assertEqual(button.cget("text"), selected_caption)
+            check_fit(source, 110, with_icon=True)
+            self.assertIs(shell._nav_attached_images[button], initial_image)
+            self.assertEqual(render.call_count, 1)
+
+            shell.refresh_text("zh-HK")
+            check_fit(shell_text(source, "zh-HK"), 110, with_icon=True)
+            resize(250)
+            dpi[0] = 2
+            shell._on_configure(Mock(widget=shell.root, width=900))
+            self.assertEqual(shell._nav_icon_size, 40)
+            self.assertEqual(render.call_count, 2)
+            self.assertIsNot(shell._nav_attached_images[button], initial_image)
+            check_fit(shell_text(source, "zh-HK"), 250, with_icon=True)
+
+            previous = button.cget("text")
+            chrome["SelectedNav.TButton"] = 72
+            shell.sidebar = Mock()
+            shell._on_navigation_theme(Mock(widget=shell.sidebar))
+            self.assertNotEqual(button.cget("text"), previous)
+            self.assertEqual(render.call_count, 2)
+            check_fit(shell_text(source, "zh-HK"), 250, with_icon=True)
+
     def test_navigation_reveals_current_keyboard_focus_after_content_resizes(self):
         shell = object.__new__(desktop_shell.DesktopShell)
         shell.root, shell._nav_canvas, shell._nav_content = Mock(), Mock(), Mock()
+        shell._nav_scroll_geometry = None
         canvas = shell._nav_canvas
         canvas.bbox.return_value = (0, 0, 200, 600)
         canvas.canvasx.return_value = canvas.canvasy.return_value = 0
@@ -336,9 +512,21 @@ class DesktopShellGeometryTests(unittest.TestCase):
         canvas.xview_moveto.assert_not_called()
         focused.focus_set.assert_not_called()
 
+        shell._sync_navigation_scroll(None)
+        canvas.configure.assert_called_once()
+        canvas.yview_moveto.assert_called_once()
+
+        # Resizing the viewport can clip focus even when the scrollregion is unchanged.
+        canvas.winfo_height.return_value = 120
+        shell._sync_navigation_scroll(None)
+        canvas.configure.assert_called_once()
+        canvas.yview_moveto.assert_called_with(80 / 600)
+        self.assertEqual(canvas.yview_moveto.call_count, 2)
+        canvas.bbox.return_value = (0, 0, 200, 610)
         shell.root.focus_get.return_value = Mock(master=None)
         shell._sync_navigation_scroll(None)
-        canvas.yview_moveto.assert_called_once()
+        canvas.configure.assert_called_with(scrollregion=(0, 0, 200, 610))
+        self.assertEqual(canvas.yview_moveto.call_count, 2)
 
     def test_home_onboarding_names_the_actual_teach_button_in_each_language(self):
         from shadowplayer_worker.app.training_ui import training_text

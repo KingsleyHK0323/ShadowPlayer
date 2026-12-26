@@ -282,9 +282,30 @@ try {
         Stop-HostedUiCheck -Stage 'marker_count' -Code 'unexpected_count'
     }
 
-    $safeSuccess = "$($spec.SuccessMarker) file=$scriptBase"
-    Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ("- " + $safeSuccess) -Encoding utf8 -ErrorAction Stop
-    Write-Output $safeSuccess
+    $safeSuccessLines = @("$($spec.SuccessMarker) file=$scriptBase")
+    if ($Kind -ceq 'teach') {
+        # OpenAI-Codex_SourceCode01: publish only the bounded synthetic timing fields.
+        $timingLines = @($output | Where-Object {
+            ([string]$_).StartsWith('TEACH_UI_TIMING', [StringComparison]::Ordinal)
+        })
+        if ($timingLines.Count -ne 1) {
+            Stop-HostedUiCheck -Stage 'timing' -Code 'unexpected_count'
+        }
+        $timingPattern = '\ATEACH_UI_TIMING synthetic=1 zip_roundtrip=1 first_imitation_ms=(?<first>[1-9][0-9]{0,5}) roundtrip_ms=(?<total>[1-9][0-9]{0,5})\z'
+        $timingMatch = [regex]::Match([string]$timingLines[0], $timingPattern)
+        if (-not $timingMatch.Success) {
+            Stop-HostedUiCheck -Stage 'timing' -Code 'invalid_format'
+        }
+        $firstImitationMs = [int]$timingMatch.Groups['first'].Value
+        $roundtripMs = [int]$timingMatch.Groups['total'].Value
+        if ($firstImitationMs -gt $roundtripMs -or $roundtripMs -ge 300000) {
+            Stop-HostedUiCheck -Stage 'timing' -Code 'invalid_bounds'
+        }
+        $safeSuccessLines += "WINDOWS_TEACH_TIMING_OK synthetic=1 zip_roundtrip=1 first_imitation_ms=$firstImitationMs roundtrip_ms=$roundtripMs"
+    }
+    $summaryLines = @($safeSuccessLines | ForEach-Object { "- " + $_ })
+    Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summaryLines -Encoding utf8 -ErrorAction Stop
+    Write-Output $safeSuccessLines
 } catch {
     Stop-HostedUiCheck -Stage 'internal' -Code 'unhandled'
 }

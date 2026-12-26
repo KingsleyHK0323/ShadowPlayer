@@ -1,4 +1,5 @@
 """Exercise source imitation through the current app callbacks. OpenAI-Codex."""
+# OpenAI-Codex_SourceCode02
 
 from __future__ import annotations
 
@@ -43,6 +44,7 @@ from shadowplayer_worker.learning.source_imitation import SourceImitationPolicy 
 from shadowplayer_worker.learning.temporal_imitation import TemporalImitation  # noqa: E402
 from shadowplayer_worker.practice.visual_play import (  # noqa: E402
     EmbeddedPlayController,
+    embedded_learning_links,
     imitation_policy_description,
 )
 from shadowplayer_worker.perception.numeric_selection import (  # noqa: E402
@@ -71,6 +73,8 @@ _CALLBACKS = (
     "activate_source_policy",
     "source_policy_category_changed",
     "show_page",
+    "open_learning_workspace_from",
+    "navigate_from_training_guide",
 )
 
 
@@ -214,6 +218,22 @@ class _Text:
         self.value += value
 
 
+# OpenAI-Codex_SourceCode03
+class _NavigationButton:
+    def __init__(self, *, selected):
+        self._style = "SelectedNav.TButton" if selected else "TButton"
+        self.configure = Mock(side_effect=self._configure)
+        self.focus_set = Mock()
+
+    def cget(self, option):
+        if option != "style":
+            raise KeyError(option)
+        return self._style
+
+    def _configure(self, *, style):
+        self._style = style
+
+
 class _Root:
     def __init__(self):
         self.callbacks = []
@@ -286,7 +306,8 @@ def _examples_and_model():
     return tuple(examples), model
 
 
-def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"):
+def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data",
+                  page_names=("home", "imitate", "learning_data")):
     examples, model = _examples_and_model()
     root = _Root()
     results = Queue(maxsize=1)
@@ -306,7 +327,6 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
     )
     clear_scene_history = Mock()
     cancel_visual_mouse_click = Mock()
-    page_names = ("home", "imitate", "learning_data")
     mapped_pages = {current_page}
 
     def make_page_host(page):
@@ -320,7 +340,7 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
     desktop_shell._hosts = {page: make_page_host(page) for page in page_names}
     desktop_shell.page_frames = {page: object() for page in page_names}
     desktop_shell.nav_buttons = {
-        page: Mock(spec_set=["configure", "focus_set"]) for page in page_names
+        page: _NavigationButton(selected=page == current_page) for page in page_names
     }
     desktop_shell._active = current_page
     desktop_shell._nav_visible = True
@@ -838,11 +858,17 @@ class SourceImitationIntegrationTests(unittest.TestCase):
         desktop_shell._hosts["home"].grid.assert_called_once_with(row=0, column=0, sticky="nsew")
         desktop_shell._hosts["imitate"].grid_remove.assert_called_once_with()
         self.assertTrue(desktop_shell._hosts["home"].winfo_ismapped())
-        desktop_shell.nav_buttons["home"].configure.assert_called_with(style="SelectedNav.TButton")
+        desktop_shell.nav_buttons["home"].configure.assert_called_once_with(style="SelectedNav.TButton")
+        self.assertEqual(desktop_shell.nav_buttons["home"].cget("style"), "SelectedNav.TButton")
         desktop_shell.nav_buttons["home"].focus_set.assert_called_once_with()
         for page in ("imitate", "learning_data"):
             self.assertFalse(desktop_shell._hosts[page].winfo_ismapped())
-            desktop_shell.nav_buttons[page].configure.assert_called_with(style="TButton")
+            self.assertEqual(desktop_shell.nav_buttons[page].cget("style"), "TButton")
+        self.assertEqual(
+            desktop_shell.nav_buttons["imitate"].configure.call_args_list,
+            [call(style="SelectedNav.TButton"), call(style="TButton")],
+        )
+        desktop_shell.nav_buttons["learning_data"].configure.assert_called_once_with(style="TButton")
         desktop_shell.nav_buttons["imitate"].focus_set.assert_called_once_with()
         desktop_shell.nav_buttons["learning_data"].focus_set.assert_not_called()
         self.assertEqual(
@@ -1018,6 +1044,119 @@ class SourceImitationIntegrationTests(unittest.TestCase):
         self.assertEqual(host["quality_status"].value, "quality: verified Teach summary")
         self.assertEqual(len(host["refresh_calls"]), 1)
 
+    def test_embedded_training_guides_route_only_from_their_active_page(self):
+        source = PYTHON_ROOT / "shadowplayer_worker" / "app" / "scope_preview.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        cases = (
+            ("teach", "Teach", "teach_scroll_content", "imitate"),
+            ("imitate", "Imitation", "imitate_game_host", "teach"),
+        )
+        for origin, mode, host, other_page in cases:
+            with self.subTest(origin=origin):
+                options_name = f"{origin}_options"
+                options = [
+                    node.value for node in main.body if isinstance(node, ast.Assign)
+                    and any(isinstance(target, ast.Name) and target.id == options_name
+                            for target in node.targets)
+                ]
+                self.assertEqual(len(options), 1)
+                self.assertIsInstance(options[0], ast.Dict)
+                navigation = [
+                    value for key, value in zip(options[0].keys, options[0].values, strict=True)
+                    if isinstance(key, ast.Constant) and key.value == "navigate_to_page"
+                ]
+                self.assertEqual(len(navigation), 1)
+                expected = ast.parse(
+                    f"lambda page: navigate_from_training_guide({origin!r}, page)", mode="eval",
+                ).body
+                self.assertEqual(ast.dump(navigation[0]), ast.dump(expected))
+                hosts = [
+                    node for node in ast.walk(main) if isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name) and node.func.id == "create_embedded_play"
+                    and node.args and isinstance(node.args[0], ast.Name) and node.args[0].id == host
+                ]
+                self.assertEqual(len(hosts), 1)
+                self.assertEqual(
+                    [ast.dump(keyword.value) for keyword in hosts[0].keywords if keyword.arg is None],
+                    [ast.dump(ast.Name(id=options_name, ctx=ast.Load()))],
+                )
+                self.assertEqual(tuple(page for _label, page in embedded_learning_links(mode)),
+                                 (other_page, "learning_data"))
+
+                context = _make_context(
+                    current_page=origin, page_names=("home", "teach", "imitate", "learning_data"),
+                )
+                shell = context.namespace["desktop_shell"]
+                workspace_tab = context.namespace["learning_content"]
+                selected = ["visual-content"]
+
+                def select_tab(*requested):
+                    if requested:
+                        self.assertEqual(requested, (workspace_tab,))
+                        self.assertEqual(context.snapshot()["active_page"], "learning_data")
+                        self.assertTrue(shell._hosts["learning_data"].winfo_ismapped())
+                        selected[0] = requested[0]
+                    return selected[0]
+
+                select = Mock(side_effect=select_tab)
+                confirm = Mock(return_value=False)
+                context.namespace.update(
+                    learning_tabs=SimpleNamespace(select=select),
+                    workspace_panel=SimpleNamespace(confirm_pending_changes=confirm),
+                    close_teach_round_dialog=Mock(),
+                    refresh_learning_summary=Mock(),
+                    update_imitation_strategy_controls=Mock(),
+                    clear_visual_evaluation=Mock(),
+                )
+                navigate = eval(compile(ast.Expression(navigation[0]), str(source), "eval"), {
+                    "navigate_from_training_guide": context.callbacks["navigate_from_training_guide"],
+                })
+                cancel_pointer = context.namespace["cancel_visual_mouse_click"]
+                navigate(other_page)
+                self.assertEqual(context.snapshot()["active_page"], other_page)
+                self.assertTrue(shell._hosts[other_page].winfo_ismapped())
+                cancel_pointer.assert_called_once_with()
+                select.assert_not_called()
+
+                # A retained guide callback cannot navigate after its page has been left.
+                navigate("learning_data")
+                navigate("home")
+                context.callbacks["open_learning_workspace_from"](origin)
+                self.assertEqual(context.snapshot()["active_page"], other_page)
+                cancel_pointer.assert_called_once_with()
+                select.assert_not_called()
+
+                context.callbacks["show_page"](origin)
+                with patch.dict(context.namespace["page_frames"]):
+                    del context.namespace["page_frames"]["learning_data"]
+                    navigate("learning_data")
+                self.assertEqual(context.snapshot()["active_page"], origin)
+                select.assert_not_called()
+                self.assertEqual(selected[0], "visual-content")
+
+                navigate("learning_data")
+                self.assertEqual(select.call_args_list, [call(), call(workspace_tab)])
+                self.assertEqual(selected[0], workspace_tab)
+                context.namespace["refresh_learning_summary"].assert_called_once_with()
+
+                navigate(other_page)
+                confirm.assert_not_called()
+                self.assertEqual(context.snapshot()["active_page"], "learning_data")
+                context.callbacks["show_page"](origin)
+                confirm.assert_called_once_with()
+                self.assertEqual(context.snapshot()["active_page"], "learning_data")
+                self.assertTrue(shell._hosts["learning_data"].winfo_ismapped())
+
+                confirm.return_value = True
+                context.callbacks["show_page"](origin)
+                select.reset_mock()
+                navigate("learning_data")
+                select.assert_called_once_with()
+                self.assertEqual(context.snapshot()["active_page"], "learning_data")
+                self.assertEqual(selected[0], workspace_tab)
+
     def test_imitate_layout_keeps_fixed_game_and_scrollable_policy_controls(self):
         source = PYTHON_ROOT / "shadowplayer_worker" / "app" / "scope_preview.py"
         tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
@@ -1121,8 +1260,7 @@ class SourceImitationIntegrationTests(unittest.TestCase):
                   if isinstance(key, ast.Constant)}
         self.assertIsInstance(values["embedded_mode"], ast.Constant)
         self.assertEqual(values["embedded_mode"].value, "Imitation")
-        self.assertIsInstance(values["navigate_to_page"], ast.Name)
-        self.assertEqual(values["navigate_to_page"].id, "show_page")
+        self.assertIsInstance(values["navigate_to_page"], ast.Lambda)
         game_canvas_call = next(
             node for node in calls
             if isinstance(node.func, ast.Attribute)

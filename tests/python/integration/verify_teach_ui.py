@@ -598,7 +598,7 @@ def _safe_child_path(parent: Path, candidate: Path) -> bool:
         return False
 
 
-def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
+def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     source_python = source_root / "src" / "python"
     entry = source_python / "shadowplayer_worker" / "app" / "scope_preview.py"
@@ -1504,17 +1504,17 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
                         _check(attempts <= 100, "TEACH", "APP_ROOT_NOT_FOCUSED")
                         state["teach_focus_wait_attempts"] = attempts
                     else:
-                        if linux:
-                            from verify_shell_common import check_home_steps
+                        from verify_shell_common import check_home_steps
 
-                            state["onboarding_started"] = time.monotonic()
-                            try:
-                                check_home_steps(root, SHELL_NAV_LABELS)
-                            except AssertionError as error:
-                                raise _CheckFailure(
-                                    "HOME", "HOME_NAVIGATION_STEPS_FAILED",
-                                    _last_traceback_line(error.__traceback__),
-                                ) from None
+                        # OpenAI-Codex_SourceCode01: time the same owned Home flow on both hosts.
+                        state["onboarding_started"] = time.monotonic()
+                        try:
+                            check_home_steps(root, SHELL_NAV_LABELS)
+                        except AssertionError as error:
+                            raise _CheckFailure(
+                                "HOME", "HOME_NAVIGATION_STEPS_FAILED",
+                                _last_traceback_line(error.__traceback__),
+                            ) from None
                         _start_teach(root, stage="TEACH")
                         state["phase"] = "train_right"
                 elif phase in ("train_right", "train_left", "train_tail"):
@@ -1574,10 +1574,9 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
                     current_left = _pad_left(state["imitation_canvas"], visual_play)
                     if current_left > state["imitation_initial_pad_left"] + 0.01:
                         _stop_imitation(root, "IMITATE")
-                        if linux:
-                            state["first_imitation_ms"] = round(
-                                (time.monotonic() - state["onboarding_started"]) * 1000,
-                            )
+                        state["first_imitation_ms"] = round(
+                            (time.monotonic() - state["onboarding_started"]) * 1000,
+                        )
                         _require_active_navigation(root, "Imitate", "CLEAR", "IMITATE_PAGE")
                         open_teach = _page_button(
                             root, "Imitate · Signal Catch", "Open Teach", "CLEAR", "OPEN_TEACH",
@@ -1985,7 +1984,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False) -> int | None:
                            "CAPTURE", "LINUX_OWNED_CANVAS_NOT_VERIFIED")
                     _check(type(state["first_imitation_ms"]) is int and state["first_imitation_ms"] > 0,
                            "IMITATE", "LINUX_SYNTHETIC_TIMING_NOT_RECORDED")
-                    return state["first_imitation_ms"]
+                return state["first_imitation_ms"]
         except _CheckFailure:
             raise
         except Exception as error:
@@ -2024,7 +2023,12 @@ def main() -> int:
             first_imitation_ms, elapsed_ms = _run_hosted_linux()
         else:
             runner_temp, source_root = _validate_host()
-            _run_ui(runner_temp, source_root)
+            # Like the Linux measurement, include both launches and the full ZIP round trip.
+            started = time.monotonic()
+            first_imitation_ms = _run_ui(runner_temp, source_root)
+            elapsed_ms = round((time.monotonic() - started) * 1000)
+            _check(type(first_imitation_ms) is int and 0 < first_imitation_ms <= elapsed_ms < 300_000,
+                   "TIMING", "WINDOWS_SYNTHETIC_TIMING_INVALID")
     except _LinuxWallTimeout:
         return _emit_failure("WALL", "HOSTED_UI_TIMEOUT", 0)
     except _CheckFailure as error:
@@ -2040,6 +2044,10 @@ def main() -> int:
             f"first_imitation_ms={first_imitation_ms} roundtrip_ms={elapsed_ms}",
         )
     else:
+        print(
+            "TEACH_UI_TIMING synthetic=1 zip_roundtrip=1 "
+            f"first_imitation_ms={first_imitation_ms} roundtrip_ms={elapsed_ms}",
+        )
         print("TEACH_UI_OK")
     return 0
 

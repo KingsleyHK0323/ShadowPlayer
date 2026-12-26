@@ -13,6 +13,9 @@ from shadowplayer_worker.app import navigation_icons
 from shadowplayer_worker.privacy import privacy_notice
 
 # Signature: OpenAI-Codex_SourceCode05
+# Signature: OpenAI-Codex_SourceCode04
+
+_BUTTON_METRIC_TEXT = "MMMMMMMMMMMMMMMM"
 
 
 def window_size(requested, screen):
@@ -192,6 +195,9 @@ class DesktopShell:
         self._nav_icon_size = None
         self._nav_images = {}
         self._nav_attached_images = {}
+        self._nav_viewport_width = None
+        self._nav_scroll_geometry = None
+        self._nav_layout_scale = None
         self.shell = ttk.Frame(root, style="App.TFrame")
         self.shell.pack(fill="both", expand=True)
         self.shell.columnconfigure(1, weight=1)
@@ -222,14 +228,9 @@ class DesktopShell:
         nav_bar.grid(row=0, column=1, sticky="ns")
         self._nav_canvas.configure(yscrollcommand=nav_bar.set)
         self._nav_content = ttk.Frame(self._nav_canvas, style="Panel.TFrame")
-        nav_item = self._nav_canvas.create_window(0, 0, anchor="nw", window=self._nav_content)
+        self._nav_item = self._nav_canvas.create_window(0, 0, anchor="nw", window=self._nav_content)
         self._nav_content.bind("<Configure>", self._sync_navigation_scroll, add="+")
-
-        def resize_navigation_viewport(event):
-            self._nav_canvas.itemconfigure(nav_item, width=event.width)
-            self._reflow_children(self._nav_content, event.width)
-
-        self._nav_canvas.bind("<Configure>", resize_navigation_viewport, add="+")
+        self._nav_canvas.bind("<Configure>", self._resize_navigation_viewport, add="+")
         self._nav_canvas.bind(
             "<Map>",
             lambda event: self._reflow_children(self._nav_content, event.widget.winfo_width()),
@@ -238,16 +239,23 @@ class DesktopShell:
         self._nav_content.bind("<Destroy>", self._release_navigation_icons, add="+")
         self.sidebar.bind("<<ThemeChanged>>", self._on_navigation_theme, add="+")
         for page, label in page_labels.items():
-            button = ttk.Button(self._nav_content, text=label, command=lambda key=page: on_page(key))
+            button = ttk.Button(
+                self._nav_content, text=label, width=0, command=lambda key=page: on_page(key),
+            )
             button.pack(fill="x", pady=2)
             self.nav_buttons[page] = button
             if page in navigation_icons.PATHS:
                 self._nav_icon_pages[button] = page
             self.localize(button, label, self._language)
-        settings_button = ttk.Button(self._nav_content, text="Settings", command=on_settings)
+        settings_button = ttk.Button(self._nav_content, text="Settings", width=0, command=on_settings)
         settings_button.pack(fill="x", pady=(8, 2))
         self.localize(settings_button, "Settings", self._language)
         ttk.Button(self._nav_content, text="KingsleyHK0323  ↗", command=on_profile).pack(fill="x", pady=2)
+        # Measure native padding without the live caption or its minimum character width.
+        # The probe is unmanaged, so changing its request cannot resize the sidebar.
+        self._button_sizing_probe = ttk.Button(
+            self.sidebar, text=_BUTTON_METRIC_TEXT, width=0, takefocus=False,
+        )
         self.host = ttk.Frame(self.shell, style="App.TFrame")
         self.host.grid(row=1, column=1, sticky="nsew", padx=(0, 8), pady=8)
         self.host.rowconfigure(0, weight=1)
@@ -291,6 +299,13 @@ class DesktopShell:
             self._sidebar_width = width
             self.shell.columnconfigure(0, minsize=width)
 
+    def _resize_navigation_viewport(self, event):
+        if event.width > 1 and event.width != self._nav_viewport_width:
+            self._nav_canvas.itemconfigure(self._nav_item, width=event.width)
+            self._nav_viewport_width = event.width
+            self._reflow_children(self._nav_content, event.width)
+        self._sync_navigation_scroll(event)
+
     def _on_navigation_theme(self, event):
         if event.widget is self.sidebar:
             self._resize_navigation(self.root.winfo_width())
@@ -302,37 +317,55 @@ class DesktopShell:
             self._nav_attached_images.clear()
             self._nav_images.clear()
 
-    def _navigation_button_padding(self, button, page, width, caption_width, glyph_width, scale):
+    def _measure_button_padding(self, style, measure, cache, image="", image_width=0):
+        key = (style, image_width)
+        if key not in cache:
+            probe = self._button_sizing_probe
+            probe.configure(style=style, image=str(image), compound="left" if image_width else "none")
+            try:
+                cache[key] = max(0, probe.winfo_reqwidth() - measure(_BUTTON_METRIC_TEXT))
+            finally:
+                if image_width:
+                    probe.configure(image="")
+        return cache[key]
+
+    def _navigation_button_padding(self, button, page, width, glyph_width, scale, measure_padding):
         size = navigation_icons.icon_size(scale)
         if size != self._nav_icon_size:
             self._nav_icon_size = size
             self._nav_images.clear()
 
-        attached = self._nav_attached_images.get(button)
-        attached_width = attached[0].width() if attached else 0
-        minimum_padding = round(32 * scale)
-        measured_padding = button.winfo_reqwidth() - caption_width - attached_width
-        # Leave space for native button chrome as well as the padded image.
-        image_padding = max(round(36 * scale), measured_padding) + navigation_icons.image_width(size)
-        if width - image_padding < glyph_width:
-            if attached:
-                button.configure(image="")
-                del self._nav_attached_images[button]
-            return max(minimum_padding, button.winfo_reqwidth() - caption_width)
-
         images = self._nav_images.get(page)
         if images is None:
             images = navigation_icons.make_navigation_images(self.root, page, size)
             self._nav_images[page] = images
+        normal, disabled = images
+        image_width = navigation_icons.image_width(size)
+        # The probe includes the native chrome and compound image spacing at this scale.
+        image_padding = max(round(36 * scale) + image_width, measure_padding(normal, image_width))
+        attached = self._nav_attached_images.get(button)
+        if width - image_padding < glyph_width:
+            if attached:
+                button.configure(image="")
+                del self._nav_attached_images[button]
+            return max(round(32 * scale), measure_padding())
+
         if images is not attached:
-            normal, disabled = images
             button.configure(image=(str(normal), "disabled", str(disabled)), compound="left")
             self._nav_attached_images[button] = images
-        return max(image_padding, button.winfo_reqwidth() - caption_width)
+        return image_padding
 
     def _sync_navigation_scroll(self, _event):
         try:
-            self._nav_canvas.configure(scrollregion=self._nav_canvas.bbox("all"))
+            bounds = self._nav_canvas.bbox("all")
+            viewport = (self._nav_canvas.winfo_width(), self._nav_canvas.winfo_height())
+            geometry = (bounds, viewport)
+            previous = self._nav_scroll_geometry
+            if geometry == previous:
+                return
+            if previous is None or bounds != previous[0]:
+                self._nav_canvas.configure(scrollregion=bounds)
+            self._nav_scroll_geometry = geometry
             focused = self.root.focus_get()
             if focused is not None and _descendant(focused, self._nav_content):
                 _reveal_on_canvas(self._nav_canvas, focused)
@@ -415,7 +448,9 @@ class DesktopShell:
         host.grid(row=0, column=0, sticky="nsew")
         self._active = page
         for key, button in self.nav_buttons.items():
-            button.configure(style="SelectedNav.TButton" if key == page else "TButton")
+            style = "SelectedNav.TButton" if key == page else "TButton"
+            if str(button.cget("style")) != style:
+                button.configure(style=style)
         if self._nav_canvas.winfo_viewable() == 1:
             self._reflow_children(self._nav_content, self._nav_canvas.winfo_width())
         # Keep keyboard activation on navigation, including the initial page.
@@ -435,8 +470,11 @@ class DesktopShell:
         widget = event.widget
         if widget is self.root:
             self._resize_navigation(event.width)
+            if self._nav_canvas.winfo_viewable() == 1 and self._nav_layout_scale != self._scale():
+                self._reflow_children(self._nav_content, self._nav_canvas.winfo_width())
             return
-        if _descendant(widget, self.shell):
+        # A canvas scroll moves its embedded frame and can emit Configure without a resize.
+        if widget is not self._nav_content and _descendant(widget, self.shell):
             self._reflow_children(widget, event.width)
 
     def bind_responsive(self, window):
@@ -447,30 +485,38 @@ class DesktopShell:
         if not isinstance(widget, (tk.Frame, ttk.Frame, tk.Toplevel)) or width <= 1:
             return
         try:
+            navigation = widget is self._nav_content
+            scale = self._scale() if navigation else None
+            if navigation:
+                self._nav_layout_scale = scale
+            padding_cache = {}
             for child in widget.winfo_children():
                 source = next((text for item, text in self._localized if item is child), None)
                 if source is not None and isinstance(child, ttk.Button):
-                    font = ttk.Style(child).lookup(child.cget("style") or "TButton", "font") or "TkDefaultFont"
+                    if scale is None:
+                        scale = self._scale()
+                    style = str(child.cget("style")) or "TButton"
+                    font = ttk.Style(child).lookup(style, "font") or "TkDefaultFont"
 
                     def measure(text):
                         return int(child.tk.call("font", "measure", font, text))
 
-                    current = child.cget("text")
-                    caption_width = max(map(measure, current.split("\n")))
-                    scale = self._scale()
+                    def measure_padding(image="", image_width=0):
+                        return self._measure_button_padding(style, measure, padding_cache, image, image_width)
+
                     caption = shell_text(source, self._language)
-                    page = self._nav_icon_pages.get(child) if widget is self._nav_content else None
+                    page = self._nav_icon_pages.get(child) if navigation else None
                     if page is None:
-                        padding = max(round(32 * scale), child.winfo_reqwidth() - caption_width)
+                        padding = max(round(32 * scale), measure_padding())
                     else:
                         glyph_width = max(
                             (measure(char) for char in set(caption) if not char.isspace()), default=1,
                         )
                         padding = self._navigation_button_padding(
-                            child, page, width, caption_width, glyph_width, scale,
+                            child, page, width, glyph_width, scale, measure_padding,
                         )
                     label = wrap_display_text(caption, max(1, width - padding), measure)
-                    if current != label:
+                    if str(child.cget("text")) != label:
                         child.configure(text=label)
                     continue
                 if not isinstance(child, (tk.Label, ttk.Label)):
@@ -481,7 +527,9 @@ class DesktopShell:
                         continue
                     self._wrap_limits[child] = limit
                 limit = self._wrap_limits[child]
-                label_width = min(limit, max(40, width - round(24 * self._scale())))
+                if scale is None:
+                    scale = self._scale()
+                label_width = min(limit, max(40, width - round(24 * scale)))
                 if child.winfo_pixels(str(child.cget("wraplength"))) != label_width:
                     child.configure(wraplength=label_width)
         except tk.TclError:

@@ -4,11 +4,12 @@ OpenAI-Codex_SourceCode04
 """
 
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from io import StringIO
 import os
 import unittest
 from types import FunctionType, ModuleType, SimpleNamespace, TracebackType
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from tests.python.integration import verify_linux_xwayland as probe
 
@@ -19,6 +20,17 @@ _WRAPPER_ID = 0x200002
 _SCREEN_ID = 0x100
 _VIEWABLE = 2
 _LOGICAL = (1536, 864)
+
+
+def _synthetic_signals():
+    """Replace only the probe's signal binding. OpenAI-Codex_SourceCode05."""
+    signals = ModuleType("synthetic_probe_signal")
+    signals.SIGALRM = 14
+    signals.SIGTERM = 15
+    calls = Mock()
+    signals.signal = calls.signal
+    signals.alarm = calls.alarm
+    return signals, calls
 
 
 class TkWrapperTests(unittest.TestCase):
@@ -478,16 +490,31 @@ class TkCallbackDiagnosticTests(unittest.TestCase):
 
         stderr = StringIO()
         stdout = StringIO()
+        signals, calls = _synthetic_signals()
+        original_signal = probe.signal
+        original_alarm_handler, original_term_handler = object(), object()
+        signals.signal.side_effect = (original_alarm_handler, original_term_handler, None, None)
+        calls.run.side_effect = lambda _socket, _callbacks: recorder.check()
         with (
-            patch.object(probe.sys, "argv", ["verify_linux_xwayland.py"]),
+            patch.object(probe, "sys", SimpleNamespace(argv=["verify_linux_xwayland.py"], stderr=stderr)),
+            patch.object(probe, "print", new=partial(print, file=stdout), create=True),
             patch.object(probe, "_check_host", return_value=None),
-            patch.object(probe, "_run", side_effect=lambda _socket, _callbacks: recorder.check()),
-            patch.object(probe.signal, "signal"),
-            patch.object(probe.signal, "alarm"),
-            redirect_stderr(stderr),
-            redirect_stdout(stdout),
+            patch.object(probe, "_run", new=calls.run),
+            patch.object(probe, "signal", new=signals),
         ):
             self.assertEqual(probe.main(), 1)
+        self.assertIs(probe.signal, original_signal)
+        _, callbacks = calls.run.call_args.args
+        self.assertIsInstance(callbacks, probe._TkCallbackErrors)
+        self.assertEqual(calls.mock_calls, [
+            call.signal(signals.SIGALRM, callbacks.stop),
+            call.signal(signals.SIGTERM, callbacks.stop),
+            call.alarm(probe._TOTAL_SECONDS),
+            call.run(None, callbacks),
+            call.alarm(0),
+            call.signal(signals.SIGTERM, original_term_handler),
+            call.signal(signals.SIGALRM, original_alarm_handler),
+        ])
         self.assertEqual(stdout.getvalue(), "")
         self.assertEqual(stderr.getvalue(), "LINUX_XWAYLAND_UI_FAILED code=TKCB_NAV_OTHER_VALUE_L0\n")
 
@@ -510,6 +537,12 @@ class ProbeDeadlineDiagnosticsTests(unittest.TestCase):
     class SyntheticExit(BaseException):
         pass
 
+    def _disposable_process_io(self, *, on_write=None):
+        return SimpleNamespace(
+            write=Mock(side_effect=on_write),
+            _exit=Mock(side_effect=self.SyntheticExit),
+        )
+
     def test_deadline_uses_the_interrupted_frame_without_unwinding_tk(self):
         recorder = probe._TkCallbackErrors()
         recorder.phase = probe._TkPhase.TAB
@@ -521,42 +554,56 @@ class ProbeDeadlineDiagnosticsTests(unittest.TestCase):
         except ValueError as error:
             frame = error.__traceback__.tb_next.tb_frame
         line = callback.__code__.co_firstlineno + 1
+        signals, calls = _synthetic_signals()
+        original_signal = probe.signal
+        process_io = self._disposable_process_io()
         with (
-            patch.dict(probe.sys.modules, {module_name: module}),
-            patch.object(probe.os, "write") as write,
-            patch.object(probe.os, "_exit", side_effect=self.SyntheticExit) as terminate,
+            patch.object(probe, "sys", SimpleNamespace(modules={module_name: module})),
+            patch.object(probe, "os", new=process_io),
+            patch.object(probe, "signal", new=signals),
         ):
             with self.assertRaises(self.SyntheticExit):
-                recorder.stop(probe.signal.SIGALRM, frame)
-        write.assert_called_once_with(2, f"LINUX_XWAYLAND_UI_FAILED code=PROBE_TIMEOUT_TAB_SHELL_L{line}\n".encode("ascii"))
-        terminate.assert_called_once_with(1)
+                recorder.stop(signals.SIGALRM, frame)
+        self.assertIs(probe.signal, original_signal)
+        self.assertEqual(calls.mock_calls, [])
+        process_io.write.assert_called_once_with(
+            2, f"LINUX_XWAYLAND_UI_FAILED code=PROBE_TIMEOUT_TAB_SHELL_L{line}\n".encode("ascii"),
+        )
+        process_io._exit.assert_called_once_with(1)
 
     def test_deadline_retains_an_earlier_callback_and_suppresses_reentry(self):
         recorder = probe._TkCallbackErrors()
         recorder.phase = probe._TkPhase.NAV
         recorder.record(TypeError, TypeError("synthetic earlier detail"), None)
 
-        def reenter(*_args):
-            recorder.stop(probe.signal.SIGTERM, None)
+        signals, calls = _synthetic_signals()
+        original_signal = probe.signal
 
-        with (
-            patch.object(probe.os, "write", side_effect=reenter) as write,
-            patch.object(probe.os, "_exit", side_effect=self.SyntheticExit) as terminate,
-        ):
+        def reenter(*_args):
+            recorder.stop(signals.SIGTERM, None)
+
+        process_io = self._disposable_process_io(on_write=reenter)
+        with patch.object(probe, "os", new=process_io), patch.object(probe, "signal", new=signals):
             with self.assertRaises(self.SyntheticExit):
-                recorder.stop(probe.signal.SIGALRM, None)
-        write.assert_called_once_with(2, b"LINUX_XWAYLAND_UI_FAILED code=TKCB_NAV_OTHER_TYPE_L0\n")
-        terminate.assert_called_once_with(1)
+                recorder.stop(signals.SIGALRM, None)
+        self.assertIs(probe.signal, original_signal)
+        self.assertEqual(calls.mock_calls, [])
+        process_io.write.assert_called_once_with(2, b"LINUX_XWAYLAND_UI_FAILED code=TKCB_NAV_OTHER_TYPE_L0\n")
+        process_io._exit.assert_called_once_with(1)
 
     def test_fallback_timeout_and_cancellation_keep_their_fixed_codes(self):
-        for signum, code in ((probe.signal.SIGALRM, "PROBE_TIMEOUT"), (probe.signal.SIGTERM, "PROBE_CANCELLED")):
+        for signal_name, code in (("SIGALRM", "PROBE_TIMEOUT"), ("SIGTERM", "PROBE_CANCELLED")):
             with self.subTest(code=code):
                 recorder = probe._TkCallbackErrors()
-                with (
-                    patch.object(probe.os, "write") as write,
-                    patch.object(probe.os, "_exit", side_effect=self.SyntheticExit) as terminate,
-                ):
+                signals, calls = _synthetic_signals()
+                original_signal = probe.signal
+                process_io = self._disposable_process_io()
+                with patch.object(probe, "os", new=process_io), patch.object(probe, "signal", new=signals):
                     with self.assertRaises(self.SyntheticExit):
-                        recorder.stop(signum, None)
-                write.assert_called_once_with(2, f"LINUX_XWAYLAND_UI_FAILED code={code}\n".encode("ascii"))
-                terminate.assert_called_once_with(1)
+                        recorder.stop(getattr(signals, signal_name), None)
+                self.assertIs(probe.signal, original_signal)
+                self.assertEqual(calls.mock_calls, [])
+                process_io.write.assert_called_once_with(
+                    2, f"LINUX_XWAYLAND_UI_FAILED code={code}\n".encode("ascii"),
+                )
+                process_io._exit.assert_called_once_with(1)

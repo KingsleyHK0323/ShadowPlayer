@@ -465,7 +465,9 @@ def _tab_into_page(root, content, page, tab_traversal, pump):
 def _exercise_pages(root, shell, labels, content, events, pump, callbacks):
     from tkinter import ttk
     from shadowplayer_worker.app.desktop_shell import shell_text
-    from verify_shell_common import _tab_traversal, button
+    from verify_shell_common import (
+        ShellCheckFailure, _button_padding, _check_navigation_icon_sizes, _tab_traversal, button,
+    )
 
     code = "en-US"
     nav = shell.nav_buttons
@@ -509,6 +511,24 @@ def _exercise_pages(root, shell, labels, content, events, pump, callbacks):
         callbacks.phase = _TkPhase.VERIFY
         expected_events = list(_PAGE_IDS[:index])
         _check_page_state(root, shell, content, page, widget, events, expected_events)
+        # OpenAI-Codex_SourceCode03: check the newly selected style and the other buttons
+        # after Tk has laid them out. Sway's output scale is separate from Tk's pixel scale.
+        try:
+            dpi_factor = max(0.75, root.winfo_fpixels("1i") / 96.0)
+            padding = _button_padding(root, style)
+            _check_navigation_icon_sizes(root, nav, dpi_factor, style, padding)
+        except ShellCheckFailure as error:
+            safe_codes = (
+                "ICON_COMPOUND_OR_STATE", "ICON_IMAGE_REUSED",
+                "ICON_SCALE_MISMATCH", "ICON_OR_CAPTION_CLIPPED",
+            )
+            failure_code = error.code
+            if type(failure_code) is str and failure_code in safe_codes:
+                raise _Failure(failure_code) from None
+            raise _Failure("PROBE_ERROR") from None
+        except Exception:
+            raise _Failure("PROBE_ERROR") from None
+        _check_button_bounds(root, widget, style)
         _check_page_content_bounds(root, content[page])
         callbacks.phase = _TkPhase.TAB
         entry = _tab_into_page(root, content, page, _tab_traversal, pump)
