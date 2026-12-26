@@ -643,6 +643,14 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
 
     # Retained-frame crop, mask and scope handling
     # OpenAI-Codex_SourceCode03
+    # OpenAI-Codex_SourceCode01: optional mask guidance for the retained frame.
+    "Open mask tools": ("Open mask tools", "開啟遮罩工具", "開啟遮罩工具", "打开遮罩工具"),
+    "No masks applied. Masks are optional.": (
+        "No masks applied. Masks are optional.",
+        "尚未套用遮罩。遮罩是選用功能。",
+        "尚未套用遮罩。遮罩是選用功能。",
+        "尚未应用遮罩。遮罩为可选功能。",
+    ),
     "Mask next drag": ("Mask next drag", "遮罩下次拖曳區域", "遮罩下次拖曳區域", "遮罩下次拖动区域"),
     "Cancel mask selection": ("Cancel mask selection", "取消選取遮罩", "取消選取遮罩", "取消选择遮罩"),
     "Finish or cancel mask selection in Game Monitor before using AI review.": (

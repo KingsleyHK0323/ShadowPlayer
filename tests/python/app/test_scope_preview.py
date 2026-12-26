@@ -8799,6 +8799,7 @@ class ScopeTests(unittest.TestCase):
             default_model_selection, model_selection_display, model_selection_value,
             provider_defaults, provider_supports_vision,
         )
+        from shadowplayer_worker.providers.ollama_local import OllamaLocalError
 
         path = Path(__file__).resolve().parents[3] / "src/python/shadowplayer_worker/app/scope_preview.py"
         module = ast.parse(path.read_text(encoding="utf-8"))
@@ -8807,6 +8808,20 @@ class ScopeTests(unittest.TestCase):
         configure = next(node for node in main.body
                          if isinstance(node, ast.FunctionDef) and node.name == "configure_ai")
         widgets = []
+        # OpenAI-Codex_SourceCode05: expose a read-only snapshot in this synthetic dialog only.
+        lookup_probes = {}
+        lookup_probe = ast.parse(
+            "register_lookup_probe(dialog, lambda: {"
+            "'busy': local_lookup_busy[0], 'after': local_lookup_after[0], "
+            "'queue': local_lookup_queue[0], 'cancel': local_lookup_cancel[0], "
+            "'thread': local_lookup_thread[0]})"
+        ).body[0]
+        lookup_definition = next(
+            index for index, node in enumerate(configure.body)
+            if isinstance(node, ast.FunctionDef) and node.name == "start_local_lookup"
+        )
+        configure.body.insert(lookup_definition + 1, lookup_probe)
+
 
         class FakeVar:
             def __init__(self, value=""):
@@ -8855,6 +8870,11 @@ class ScopeTests(unittest.TestCase):
 
             def configure(self, **kwargs):
                 self.options.update(kwargs)
+
+            def invoke(self):
+                if self.options.get("state") != "disabled":
+                    return self.options["command"]()
+                return None
 
             def title(self, _value):
                 pass
@@ -8950,7 +8970,8 @@ class ScopeTests(unittest.TestCase):
             invalidate_analysis=Mock(), clear_reading_baseline=Mock(), update_ai_buttons=Mock(),
             messagebox=SimpleNamespace(showerror=Mock()),
             OllamaLocalClient=Mock(return_value=fake_client),
-            VerifiedLocalModel=VerifiedLocalModel,
+            OllamaLocalError=OllamaLocalError, VerifiedLocalModel=VerifiedLocalModel,
+            register_lookup_probe=lookup_probes.__setitem__,
             ollama_local_discovery_slots=BoundedSemaphore(1),
             _contains_configured_secret=scope_module._contains_configured_secret,
             current_configured_secrets=lambda: (),
@@ -8982,20 +9003,20 @@ class ScopeTests(unittest.TestCase):
         model_box.options["textvariable"].set(identity.name)
         keep = next(widget for widget in reversed(widgets)
                     if widget.options.get("text") == "Keep in memory")
-        keep.options["command"]()
+        keep.invoke()
         self.assertIsNone(get_config())
         self.assertEqual(events, [])
 
         list_button = next(widget for widget in reversed(widgets)
                            if widget.options.get("text") == "List installed local models")
         self.assertEqual(list_button.options["state"], "normal")
-        lookup = inspect.getclosurevars(list_button.options["command"]).nonlocals["start_local_lookup"]
-        lookup_state = inspect.getclosurevars(lookup).nonlocals
+        lookup_state = lookup_probes[dialog_ref[0]]
 
         def assert_lookup_reset():
-            self.assertIs(lookup_state["local_lookup_busy"][0], False)
-            for name in ("local_lookup_after", "local_lookup_queue", "local_lookup_cancel", "local_lookup_thread"):
-                self.assertIsNone(lookup_state[name][0], name)
+            state = lookup_state()
+            self.assertIs(state["busy"], False)
+            for name in ("after", "queue", "cancel", "thread"):
+                self.assertIsNone(state[name], name)
             self.assertEqual(fake_root.callbacks, {})
             self.assertIsNone(get_config())
             self.assertIsNone(get_proof())
@@ -9008,7 +9029,7 @@ class ScopeTests(unittest.TestCase):
 
         # OpenAI-Codex_SourceCode05: exercise the same UI command without a real worker or endpoint.
         env["Thread"] = Mock(side_effect=RuntimeError("synthetic constructor failure"))
-        list_button.options["command"]()
+        list_button.invoke()
         env["Thread"].assert_called_once()
         env["OllamaLocalClient"].assert_not_called()
         self.assertEqual(events, [])
@@ -9017,7 +9038,7 @@ class ScopeTests(unittest.TestCase):
 
         env["Thread"] = ImmediateThread
         with patch.object(fake_root, "after", side_effect=RuntimeError("synthetic scheduler failure")):
-            list_button.options["command"]()
+            list_button.invoke()
         env["OllamaLocalClient"].assert_not_called()
         self.assertEqual(events, [])
         assert_lookup_reset()
@@ -9033,7 +9054,7 @@ class ScopeTests(unittest.TestCase):
                 raise RuntimeError("synthetic start failure before handoff")
 
         env["Thread"] = DelayedFailThread
-        list_button.options["command"]()
+        list_button.invoke()
         assert_lookup_reset()
         self.assertEqual(len(stale_callbacks), 1)
         self.assertEqual(len(late_workers), 1)
@@ -9047,7 +9068,7 @@ class ScopeTests(unittest.TestCase):
                 raise RuntimeError("synthetic start failure after worker released the lease")
 
         env["Thread"] = FinishedBeforeStartRaised
-        list_button.options["command"]()
+        list_button.invoke()
         self.assertEqual([item[0] for item in events], ["list"])
         self.assertFalse(any(widget.options.get("values") == (identity.name,) for widget in widgets))
         assert_lookup_reset()
@@ -9066,7 +9087,7 @@ class ScopeTests(unittest.TestCase):
                 return self.started
 
         env["Thread"] = DeferredThread
-        list_button.options["command"]()
+        list_button.invoke()
         with patch.object(fake_root, "after", side_effect=RuntimeError("synthetic poll reschedule failure")):
             fake_root.run_next()
         assert_lookup_reset()
@@ -9077,15 +9098,21 @@ class ScopeTests(unittest.TestCase):
         assert_lease_available()
 
         env["Thread"] = ImmediateThread
-        list_button.options["command"]()
-        retry_queue = lookup_state["local_lookup_queue"][0]
-        retry_after = lookup_state["local_lookup_after"][0]
-        self.assertIsNotNone(retry_queue)
-        self.assertIsNotNone(retry_after)
+        list_button.invoke()
+        retry = lookup_state()
+        self.assertIs(retry["busy"], True)
+        for name in ("after", "queue", "cancel", "thread"):
+            self.assertIsNotNone(retry[name], name)
+        retry_callback = fake_root.callbacks[retry["after"]]
+        list_button.invoke()
         stale_callbacks[0]()
-        self.assertIs(lookup_state["local_lookup_busy"][0], True)
-        self.assertIs(lookup_state["local_lookup_queue"][0], retry_queue)
-        self.assertEqual(lookup_state["local_lookup_after"][0], retry_after)
+        self.assertIs(lookup_state()["busy"], True)
+        for name in ("queue", "cancel", "thread"):
+            self.assertIs(lookup_state()[name], retry[name], name)
+        self.assertFalse(retry["cancel"].is_set())
+        self.assertEqual(lookup_state()["after"], retry["after"])
+        self.assertEqual(fake_root.callbacks, {retry["after"]: retry_callback})
+        env["OllamaLocalClient"].assert_called_once_with()
         fake_root.run_next()
         local_box = next(widget for widget in reversed(widgets)
                          if widget.options.get("values") == (identity.name,))
@@ -9095,14 +9122,14 @@ class ScopeTests(unittest.TestCase):
         use_button = next(widget for widget in reversed(widgets)
                           if widget.options.get("text") == "Use selected local model")
         self.assertEqual(use_button.options["state"], "normal")
-        use_button.options["command"]()
+        use_button.invoke()
         fake_root.run_next()
         self.assertEqual([item[0] for item in events], ["list", "verify"])
         self.assertEqual(events[1][2:], (identity.name, "text", identity))
         self.assertIsNone(get_config())
         keep = next(widget for widget in reversed(widgets)
                     if widget.options.get("text") == "Keep in memory")
-        keep.options["command"]()
+        keep.invoke()
         self.assertEqual(get_config().model, identity.name)
         self.assertEqual(get_proof(), verified)
         self.assertEqual(history["ollama_local"], (identity.name,))
@@ -9116,7 +9143,7 @@ class ScopeTests(unittest.TestCase):
         ))
         list_button = next(widget for widget in reversed(widgets)
                            if widget.options.get("text") == "List installed local models")
-        list_button.options["command"]()
+        list_button.invoke()
         provider_box = next(widget for widget in reversed(widgets)
                             if widget.options.get("values") == tuple(PROVIDER_LABELS.values()))
         provider_box.options["textvariable"].set(PROVIDER_LABELS["openrouter"])
@@ -9138,13 +9165,13 @@ class ScopeTests(unittest.TestCase):
         verify_button = next(widget for widget in reversed(widgets)
                              if widget.options.get("text") == "Verify typed model")
         self.assertEqual(verify_button.options["state"], "normal")
-        verify_button.options["command"]()
+        verify_button.invoke()
         fake_root.run_next()
         self.assertEqual(events[-1][2], typed_identity.name)
         self.assertIsNone(events[-1][-1])
         keep = next(widget for widget in reversed(widgets)
                     if widget.options.get("text") == "Keep in memory")
-        keep.options["command"]()
+        keep.invoke()
         self.assertEqual(get_config().model, typed_identity.name)
         self.assertEqual(get_proof(), typed_verified)
 

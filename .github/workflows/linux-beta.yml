@@ -822,6 +822,7 @@ jobs:
             packaging/linux/inventory.py
             tests/python/integration/verify_linux_exchange.py
             tests/python/integration/verify_linux_install.py
+            tests/python/integration/verify_candidate_handoff.py
           )
           for path in "${required[@]}"; do
             [[ -f "$path" && ! -L "$path" ]] || { printf 'Required Linux package input is missing or unsafe: %s\n' "$path" >&2; exit 1; }
@@ -1146,11 +1147,56 @@ jobs:
           printf 'deb_sha256=%s\n' "$(sha256sum -- "$DIST_DIRECTORY/$deb" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
           printf 'tar_sha256=%s\n' "$(sha256sum -- "$DIST_DIRECTORY/$archive" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
 
+      - name: Verify candidate DEB and portable download handoffs with synthetic metadata
+        id: candidate_handoff
+        if: ${{ github.event_name == 'push' }}
+        timeout-minutes: 5
+        shell: bash
+        env:
+          DIST_DIRECTORY: ${{ steps.package.outputs.dist_directory }}
+          CANDIDATE_PRIMARY_SHA256: ${{ steps.package.outputs.deb_sha256 }}
+          CANDIDATE_SECONDARY_SHA256: ${{ steps.package.outputs.tar_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,19}$ &&
+             "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,7}$ ]]
+          [[ "$CANDIDATE_PRIMARY_SHA256" =~ ^[0-9a-f]{64}$ &&
+             "$CANDIDATE_SECONDARY_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          checkout_sha="$(git rev-parse HEAD)"
+          [[ "$checkout_sha" == "$GITHUB_SHA" ]]
+          [[ "$DIST_DIRECTORY" == "$RUNNER_TEMP/shadowplayer-linux-dist-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]
+          python="$RUNNER_TEMP/shadowplayer-linux-venv-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/bin/python"
+          [[ -x "$python" && "$(command -v python)" == "$python" ]]
+          output="$(timeout --signal=TERM --kill-after=5s 180s env -i \
+            RUNNER_TEMP="$RUNNER_TEMP" RUNNER_OS="$RUNNER_OS" RUNNER_ARCH="$RUNNER_ARCH" \
+            RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" \
+            GITHUB_JOB="$GITHUB_JOB" GITHUB_REF="$GITHUB_REF" GITHUB_SHA="$GITHUB_SHA" \
+            GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            CANDIDATE_SOURCE_SHA="$checkout_sha" CANDIDATE_PRIMARY_SHA256="$CANDIDATE_PRIMARY_SHA256" \
+            CANDIDATE_SECONDARY_SHA256="$CANDIDATE_SECONDARY_SHA256" \
+            "$python" -I -B tests/python/integration/verify_candidate_handoff.py)"
+          mapfile -t receipts <<< "$output"
+          [[ "${#receipts[@]}" -eq 2 ]]
+          deb='ShadowPlayer_1.0.2_amd64.deb'
+          archive='ShadowPlayer_1.0.2_linux-x86_64.tar.gz'
+          deb_size="$(stat --format=%s -- "$DIST_DIRECTORY/$deb")"
+          tar_size="$(stat --format=%s -- "$DIST_DIRECTORY/$archive")"
+          [[ "$deb_size" =~ ^[1-9][0-9]{0,9}$ && "$tar_size" =~ ^[1-9][0-9]{0,9}$ ]]
+          prefix="$GITHUB_SHA|$GITHUB_RUN_ID|$GITHUB_RUN_ATTEMPT"
+          deb_receipt="$prefix|$deb|$deb_size|$CANDIDATE_PRIMARY_SHA256"
+          tar_receipt="$prefix|$archive|$tar_size|$CANDIDATE_SECONDARY_SHA256"
+          [[ "${receipts[0]}" == "$deb_receipt" && "${receipts[1]}" == "$tar_receipt" ]]
+          printf 'deb_receipt=%s\ntar_receipt=%s\n' "$deb_receipt" "$tar_receipt" >> "$GITHUB_OUTPUT"
+          printf '%s\n' 'CANDIDATE_LINUX_HANDOFF_VERIFIED synthetic=1 deb=spy tar=download-only'
+
       - name: Install, launch and remove the Debian package under Xvfb
         timeout-minutes: 12
         shell: bash
         env:
           DIST_DIRECTORY: ${{ steps.package.outputs.dist_directory }}
+          CANDIDATE_ARTIFACT_SHA256: ${{ steps.package.outputs.deb_sha256 }}
+          CANDIDATE_HANDOFF_RECEIPT: ${{ steps.candidate_handoff.outputs.deb_receipt }}
         run: |
           set -euo pipefail
           home="$RUNNER_TEMP/shadowplayer-linux-deb-home-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -1193,6 +1239,14 @@ jobs:
           [[ -f "$fixture" && ! -L "$fixture" ]]
           PYTHONPATH="$GITHUB_WORKSPACE/src/python" python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_install.py" --fixture-only
           record_inventory before
+          if [[ "$GITHUB_EVENT_NAME" == 'push' ]]; then
+            [[ -d "$DIST_DIRECTORY" && ! -L "$DIST_DIRECTORY" && -f "$deb" && ! -L "$deb" ]]
+            package_size="$(stat --format=%s -- "$deb")"
+            package_digest="$(sha256sum -- "$deb" | cut -d ' ' -f 1)"
+            [[ "$package_size" =~ ^[1-9][0-9]{0,9}$ && "$package_digest" == "$CANDIDATE_ARTIFACT_SHA256" ]]
+            [[ "$GITHUB_SHA|$GITHUB_RUN_ID|$GITHUB_RUN_ATTEMPT|${deb##*/}|$package_size|$package_digest" == "$CANDIDATE_HANDOFF_RECEIPT" ]]
+            printf '%s\n' 'CANDIDATE_DEB_HANDOFF_MATCHED'
+          fi
           sudo apt-get install --yes "$deb"
           [[ -x /opt/shadowplayer/ShadowPlayer && -x /opt/shadowplayer/ShadowPlayerPractice ]]
           [[ -L /usr/bin/shadowplayer && "$(readlink -f /usr/bin/shadowplayer)" == '/opt/shadowplayer/ShadowPlayer' ]]
@@ -1243,6 +1297,8 @@ jobs:
         shell: bash
         env:
           DIST_DIRECTORY: ${{ steps.package.outputs.dist_directory }}
+          CANDIDATE_ARTIFACT_SHA256: ${{ steps.package.outputs.tar_sha256 }}
+          CANDIDATE_HANDOFF_RECEIPT: ${{ steps.candidate_handoff.outputs.tar_receipt }}
         run: |
           set -euo pipefail
           home="$RUNNER_TEMP/shadowplayer-linux-tar-home-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -1281,6 +1337,14 @@ jobs:
             [[ "$entry" != /* && "$entry" != *'/../'* && "$entry" != *'/..' && "$entry" != *'\'* ]]
           done
           install -d -m 700 "$extract_root"
+          if [[ "$GITHUB_EVENT_NAME" == 'push' ]]; then
+            [[ -d "$DIST_DIRECTORY" && ! -L "$DIST_DIRECTORY" && -f "$archive" && ! -L "$archive" ]]
+            package_size="$(stat --format=%s -- "$archive")"
+            package_digest="$(sha256sum -- "$archive" | cut -d ' ' -f 1)"
+            [[ "$package_size" =~ ^[1-9][0-9]{0,9}$ && "$package_digest" == "$CANDIDATE_ARTIFACT_SHA256" ]]
+            [[ "$GITHUB_SHA|$GITHUB_RUN_ID|$GITHUB_RUN_ATTEMPT|${archive##*/}|$package_size|$package_digest" == "$CANDIDATE_HANDOFF_RECEIPT" ]]
+            printf '%s\n' 'CANDIDATE_TAR_HANDOFF_MATCHED'
+          fi
           tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$extract_root"
           app="$extract_root/ShadowPlayer/ShadowPlayer"
           practice="$extract_root/ShadowPlayer/ShadowPlayerPractice"

@@ -7,7 +7,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.app import update_ui as ui
@@ -1711,17 +1711,51 @@ class UpdateUITests(unittest.TestCase):
 
     def test_package_prompts_repeat_the_same_review_in_each_language_before_dispatch(self):
         # OpenAI-Codex_SourceCode01
-        self.offer.name = "ShadowPlayer_1.0.2_x64-setup.exe"
-        self.verified.path = Path("synthetic-folder") / self.offer.name
-        labels = {
-            "en-US": ("Source: ", "Version: ", "Publisher: KingsleyHK0323 (unsigned)", "File: ", "Size: 10 bytes"),
-            "en-GB": ("Source: ", "Version: ", "Publisher: KingsleyHK0323 (unsigned)", "File: ", "Size: 10 bytes"),
-            "zh-HK": ("來源：", "版本：", "發行者：KingsleyHK0323（未簽署）", "檔案：", "大小：10 位元組"),
-            "zh-TW": ("來源：", "版本：", "發行者：KingsleyHK0323（未簽署）", "檔案：", "大小：10 位元組"),
-            "zh-CN": ("来源：", "版本：", "发布者：KingsleyHK0323（未签名）", "文件：", "大小：10 字节"),
+        # OpenAI-Codex_SourceCode02: keep the visible expectations independent of the translator.
+        package_name = "ShadowPlayer_1.0.2_x64-setup.exe"
+        source_url = "https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.2"
+        digest = "a" * 64
+        self.offer.name = package_name
+        self.verified.path = Path("synthetic-folder") / package_name
+        expected_copy = {
+            "en-US": (
+                f"Source: {source_url}\nVersion: 1.0.2\nPublisher: KingsleyHK0323 (unsigned)\n"
+                f"File: {package_name}\nSize: 10 bytes\nSHA-256: {digest}",
+                "Software updates", "No", "Cancel", "Choose download folder",
+                ("Download", "Download this file to a folder you choose?"),
+                ("Open installer", "Open the verified installer now?"),
+            ),
+            "en-GB": (
+                f"Source: {source_url}\nVersion: 1.0.2\nPublisher: KingsleyHK0323 (unsigned)\n"
+                f"File: {package_name}\nSize: 10 bytes\nSHA-256: {digest}",
+                "Software updates", "No", "Cancel", "Choose download folder",
+                ("Download", "Download this file to a folder you choose?"),
+                ("Open installer", "Open the verified installer now?"),
+            ),
+            "zh-HK": (
+                f"來源：{source_url}\n版本：1.0.2\n發行者：KingsleyHK0323（未簽署）\n"
+                f"檔案：{package_name}\n大小：10 位元組\nSHA-256：{digest}",
+                "軟件更新", "否", "取消", "選擇下載資料夾",
+                ("下載", "將此檔案下載至你選擇的資料夾？"),
+                ("開啟安裝程式", "現在開啟已核實的安裝程式？"),
+            ),
+            "zh-TW": (
+                f"來源：{source_url}\n版本：1.0.2\n發行者：KingsleyHK0323（未簽署）\n"
+                f"檔案：{package_name}\n大小：10 位元組\nSHA-256：{digest}",
+                "軟體更新", "否", "取消", "選擇下載資料夾",
+                ("下載", "將此檔案下載至你選擇的資料夾？"),
+                ("開啟安裝程式", "現在開啟已核實的安裝程式？"),
+            ),
+            "zh-CN": (
+                f"来源：{source_url}\n版本：1.0.2\n发布者：KingsleyHK0323（未签名）\n"
+                f"文件：{package_name}\n大小：10 字节\nSHA-256：{digest}",
+                "软件更新", "否", "取消", "选择下载文件夹",
+                ("下载", "将此文件下载到你选择的文件夹？"),
+                ("打开安装程序", "现在打开已核实的安装程序？"),
+            ),
         }
-        actions = ("Download this file to a folder you choose?", "Open the verified installer now?")
-        for language, (source, version, publisher, filename, size) in labels.items():
+        for language, copy in expected_copy.items():
+            details, title, no_text, cancel_text, folder_title, download_copy, install_copy = copy
             with self.subTest(language=language):
                 self.root.widgets.clear()
                 self.ask.reset_mock()
@@ -1740,8 +1774,8 @@ class UpdateUITests(unittest.TestCase):
                     language=language, service=self.service, kind="setup", _offer=self.offer,
                 )
                 window.run_idle()
-                download = self.button(ui.translate("Download", language))
-                install = self.button(ui.translate("Open installer", language))
+                download = self.button(download_copy[0])
+                install = self.button(install_copy[0])
                 download.invoke()
                 self.folder.assert_not_called()
                 self.service.download.assert_not_called()
@@ -1751,33 +1785,30 @@ class UpdateUITests(unittest.TestCase):
                 self.service.install.assert_not_called()
                 install.invoke()
 
-                expected_details = (
-                    f"{source}https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.2\n"
-                    f"{version}1.0.2\n{publisher}\n{filename}{self.offer.name}\n{size}\n"
-                    f"SHA-256: {'a' * 64}"
-                )
-                calls = self.package_confirmation.call_args_list
+                reviews = [
+                    (action, f"{details}\n\n{question}")
+                    for action, question in (download_copy, download_copy, install_copy, install_copy)
+                ]
                 self.assertEqual(
-                    [call.args[2] for call in calls],
-                    [f"{expected_details}\n\n{ui.translate(action, language)}"
-                     for action in (actions[0], actions[0], actions[1], actions[1])],
+                    self.package_confirmation.call_args_list,
+                    [call(window, title, message, action_text=action, no_text=no_text)
+                     for action, message in reviews],
                 )
+                self.assertTrue(all(prompt.args[0] is window for prompt in self.package_confirmation.call_args_list))
                 self.assertEqual(
-                    [call.kwargs["action_text"] for call in calls],
-                    [ui.translate(action, language)
-                     for action in ("Download", "Download", "Open installer", "Open installer")],
+                    self.ask.call_args_list,
+                    [call(title, message, parent=window, default="no") for _, message in reviews],
                 )
-                self.assertTrue(all(
-                    call.args[0] is window and call.kwargs["no_text"] ==
-                    ("No" if language.startswith("en-") else "否") for call in calls
-                ))
-                self.assertTrue(all(call.kwargs["default"] == "no" for call in self.ask.call_args_list))
-                self.assertEqual([call[0] for call in order.mock_calls],
+                self.folder.assert_called_once_with(parent=window, title=folder_title, mustexist=True)
+                self.assertEqual([entry[0] for entry in order.mock_calls],
                                  ["ask", "ask", "folder", "download", "ask", "ask", "install"])
                 self.assertIs(self.service.download.call_args.args[0], self.offer)
                 self.assertIs(self.service.install.call_args.args[0], self.verified)
-                self.assertTrue(all(str(self.verified.path) not in call.args[2] for call in calls))
-                self.button(ui.translate("Cancel", language)).invoke()
+                self.assertIs(self.service.download.call_args.kwargs["consent"], True)
+                self.assertIs(self.service.install.call_args.kwargs["consent"], True)
+                self.assertTrue(all(str(self.verified.path) not in prompt.args[2]
+                                    for prompt in self.package_confirmation.call_args_list))
+                self.button(cancel_text).invoke()
 
     def test_installer_review_cannot_dispatch_after_revocation_or_closing(self):
         for interruption in ("revoke", "close"):

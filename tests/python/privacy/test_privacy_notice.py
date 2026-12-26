@@ -234,10 +234,12 @@ class FakeCanvas(FakeWidget):
     def bbox(self, item):
         if item != "all":
             raise AssertionError("Unexpected canvas bounds query")
-        return (0, 0, 320, 600)
+        window = self.window_items[1]
+        return (0, 0, window.get("width", 1), window["window"].winfo_height())
 
     def canvasy(self, value):
-        return value + self.scroll_fraction * self.bbox("all")[3]
+        inset = self.options["highlightthickness"] + self.options["borderwidth"]
+        return value - inset + self.scroll_fraction * self.bbox("all")[3]
 
     def yview_moveto(self, fraction):
         self.scroll_fraction = fraction
@@ -953,6 +955,7 @@ class DialogMockTests(unittest.TestCase):
         self.assertEqual(scale[0], 0)
         self.assertEqual(font.options["size"], 11)
 
+    # OpenAI-Codex_SourceCode04
     def test_startup_theme_and_scroll_callbacks_keep_consent_unselected(self):
         def action(root):
             canvas = tk.canvas
@@ -961,17 +964,40 @@ class DialogMockTests(unittest.TestCase):
             self.assertEqual(root.style.theme, "clam")
             self.assertEqual(root.options["background"], theme.COLORS["background"])
             self.assertEqual(reader.options["font"].options["family"], "DejaVu Sans")
-            canvas.bindings["<Configure>"](SimpleNamespace(width=500))
-            self.assertEqual(canvas.window_items[1]["width"], 500)
+            self.assertIs(canvas.options["takefocus"], True)
+            self.assertEqual(canvas.options["highlightthickness"], 2)
+            self.assertEqual(canvas.options["borderwidth"], 0)
+            self.assertEqual(canvas.options["highlightcolor"], theme.COLORS["focus"])
+            self.assertEqual(canvas.options["highlightbackground"], theme.COLORS["background"])
+
+            body.height = 600
+            summary_text = notice_ui._notice_guidance("en-US")[1]
+            summary = next(item for item in ttk.widgets if getattr(item, "text", None) == summary_text)
+            resize = canvas.bindings["<Configure>"]
+            for outer_width, inner_width, wraplength in (
+                (500, 496, 456), (6, 2, 100), (4, 1, 100), (1, 1, 100), (324, 320, 280),
+            ):
+                with self.subTest(outer_width=outer_width):
+                    resize(SimpleNamespace(width=outer_width))
+                    self.assertEqual(canvas.window_items[1]["width"], inner_width)
+                    self.assertEqual(summary.options["wraplength"], wraplength)
             body.bindings["<Configure>"](None)
             self.assertEqual(canvas.options["scrollregion"], (0, 0, 320, 600))
 
             buttons = {getattr(item, "text", ""): item for item in ttk.widgets}
             link = buttons["Privacy"]
-            body.height = 600
+            focus = link.bindings["<FocusIn>"]
+            focus_event = SimpleNamespace(widget=link)
+            # The 200 px canvas has a 196 px interior. Reveal only the clipped pixels.
+            link.root_y = 196 - link.height
+            focus(focus_event)
+            self.assertEqual(canvas.scroll_fraction, 0.0)
+            link.root_y += 1
+            focus(focus_event)
+            self.assertAlmostEqual(canvas.scroll_fraction, 1 / 600)
             link.root_y = 350
-            link.bindings["<FocusIn>"](SimpleNamespace(widget=link))
-            self.assertAlmostEqual(canvas.scroll_fraction, (350 + link.height - canvas.height) / 600)
+            focus(focus_event)
+            self.assertAlmostEqual(canvas.scroll_fraction, (350 + link.height - 196) / 600)
             self.assertEqual(opened, [])
 
             selector = next(item for item in ttk.widgets if isinstance(item, FakeCombobox))

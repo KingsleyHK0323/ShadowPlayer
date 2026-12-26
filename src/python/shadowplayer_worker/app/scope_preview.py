@@ -7044,6 +7044,13 @@ def main(argv=None, *, _dpi_context_active=False):
         ai_content, name="ai_open_game_monitor", text="Open Game Monitor",
         command=lambda: open_monitor_from_ai_scope(), takefocus=True,
     )
+    ai_scope_mask_hint = ttk.Label(
+        ai_content, text="No masks applied. Masks are optional.", wraplength=320, justify="left",
+    )
+    ai_mask_tools_button = ttk.Button(
+        ai_content, name="ai_open_mask_tools", text="Open mask tools",
+        command=lambda: open_mask_tools_from_ai_scope(), takefocus=True,
+    )
     ai_page_toolbar = ttk.Frame(ai_content, style="Panel.TFrame")
     ai_page_toolbar.pack(fill="x", pady=(0, 8))
     ai_page_config_button = ttk.Button(
@@ -12415,6 +12422,13 @@ def main(argv=None, *, _dpi_context_active=False):
             )
         return examples
 
+    def optional_mask_scope_ready():
+        return (frame is not None and photo is not None and source_rect is not None
+                and source_size is not None and source_label is not None
+                and visual_scope_mode in ("selected_window", "one_shot_region")
+                and preview_running is False and crop_mode is False and mask_mode is False and not vision_masks
+                and signal_review_frame_fit(frame) == "exact")
+
     def update_ai_scope_summary():
         needs_scope = frame is None or source_rect is None or source_size is None or source_label is None
         crop_hint = (
@@ -12432,6 +12446,14 @@ def main(argv=None, *, _dpi_context_active=False):
                 ai_scope_crop_hint.pack(before=ai_scope_monitor_button, anchor="w", pady=(0, 8))
         else:
             ai_scope_crop_hint.pack_forget()
+        if active_page == "ai_assist" and optional_mask_scope_ready():
+            if not ai_mask_tools_button.winfo_manager():
+                ai_mask_tools_button.pack(before=ai_page_toolbar, anchor="w", pady=(0, 8))
+            if not ai_scope_mask_hint.winfo_manager():
+                ai_scope_mask_hint.pack(before=ai_mask_tools_button, anchor="w", pady=(0, 4))
+        else:
+            ai_scope_mask_hint.pack_forget()
+            ai_mask_tools_button.pack_forget()
         if mask_mode is not False:
             ai_scope_summary.set("Finish or cancel mask selection in Game Monitor before using AI review.")
             return
@@ -17103,6 +17125,76 @@ def main(argv=None, *, _dpi_context_active=False):
                 pass
 
         root.after_idle(focus_mask_cancel)
+
+    opening_optional_mask_tools = False
+
+    def open_mask_tools_from_ai_scope():
+        # OpenAI-Codex_SourceCode01: this action only navigates and reveals an existing control.
+        nonlocal opening_optional_mask_tools
+        if opening_optional_mask_tools or active_page != "ai_assist" or not optional_mask_scope_ready():
+            return
+
+        def owned_focus():
+            if frame_search_shutdown:
+                return None
+            try:
+                if not root.winfo_viewable() or root.grab_current() is not None:
+                    return None
+                focused = root.focus_displayof()
+                if (focused is not None and focused.winfo_toplevel() is root
+                        and focused.winfo_viewable()):
+                    return focused
+            except (tk.TclError, KeyError):
+                pass
+            return None
+
+        opening_optional_mask_tools = True
+        try:
+            expected = retained_scope_snapshot()
+            page_revision = frame_search_page_revision
+            if (owned_focus() is None or not _current_visual_source_is_current(target, source_label)
+                    or active_page != "ai_assist" or frame_search_page_revision != page_revision
+                    or not optional_mask_scope_ready() or not retained_scope_snapshot_is_current(expected)):
+                return
+            show_page("monitor")
+            monitor_revision = page_revision + 1
+
+            def on_expected_monitor():
+                return active_page == "monitor" and frame_search_page_revision == monitor_revision
+
+            def same_scope():
+                return optional_mask_scope_ready() and retained_scope_snapshot_is_current(expected)
+
+            starting_focus = owned_focus()
+            if not on_expected_monitor() or starting_focus is None:
+                return
+            if frame is None or not retained_scope_source_is_current():
+                if on_expected_monitor() and owned_focus() is starting_focus:
+                    status.set("Foreground or source authorization expired; select the source again.")
+                return
+            if not on_expected_monitor() or owned_focus() is not starting_focus or not same_scope():
+                return
+            if not monitor_tools.open:
+                monitor_tools.toggle.invoke()
+            if not on_expected_monitor() or owned_focus() is not starting_focus:
+                return
+
+            def focus_mask_tool():
+                if (not on_expected_monitor() or owned_focus() is not starting_focus
+                        or not same_scope() or not monitor_tools.open):
+                    return
+                if (not retained_scope_source_is_current() or not same_scope()
+                        or not on_expected_monitor() or owned_focus() is not starting_focus):
+                    return
+                try:
+                    if mask_next_button.winfo_viewable() and mask_next_button.instate(("!disabled",)):
+                        mask_next_button.focus_set()
+                except (tk.TclError, KeyError):
+                    pass
+
+            root.after_idle(focus_mask_tool)
+        finally:
+            opening_optional_mask_tools = False
 
     def open_learning_workspace_from(source_page):
         # OpenAI-Codex_SourceCode03: only explicit guide actions select the workspace.
@@ -22782,9 +22874,13 @@ def main(argv=None, *, _dpi_context_active=False):
             and not ui_test_screen2):
         ttk.Button(toolbar_top, text="Allow one screen region…", command=confirm_monitor_region).pack(side="left", padx=4)
         ttk.Label(toolbar_top, text="A selected region can contain overlapping windows.").pack(side="left", padx=4)
-    monitor_tool_buttons = []
-    for label, command in (("Mask next drag", begin_mask_selection),
-                           ("Cancel mask selection", cancel_mask_selection),
+    mask_next_button = ttk.Button(
+        monitor_tools.body, name="monitor_mask_next_drag", text="Mask next drag",
+        command=begin_mask_selection, takefocus=True,
+    )
+    mask_next_button.pack(fill="x", pady=2)
+    monitor_tool_buttons = [mask_next_button]
+    for label, command in (("Cancel mask selection", cancel_mask_selection),
                            ("Stop and re-select to clear masks", clear_exclusion_masks),
                            ("Select 480x300 crop", select_fixed_crop),
                            ("Analyze Signal Catch", analyze),

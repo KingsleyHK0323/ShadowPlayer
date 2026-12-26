@@ -112,7 +112,8 @@ class PendingMaskTests(unittest.TestCase):
             Image=Image, canvas=Mock(), root=Mock(), status=Mock(),
             ai_scope_summary=Mock(), ai_text=Mock(), analysis_text=Mock(),
             ai_scope_crop_hint=Mock(), ai_scope_crop_hint_text=Mock(),
-            ai_scope_monitor_button=Mock(), ai_page_toolbar=object(),
+            ai_scope_monitor_button=Mock(), ai_scope_mask_hint=Mock(), ai_mask_tools_button=Mock(),
+            ai_page_toolbar=object(),
             MultimodalClient=Mock(return_value=client),
             prepare_masked_png=Mock(wraps=prepare_masked_png),
             REVIEW_ERROR=REVIEW_ERROR, RequestReviewError=RequestReviewError, ProviderError=ProviderError,
@@ -138,6 +139,7 @@ class PendingMaskTests(unittest.TestCase):
         )
         install_callbacks(namespace, (
             "_request_visual_source_is_current", "update_ai_buttons", "update_ai_scope_summary",
+            "optional_mask_scope_ready",
             "invalidate_analysis", "clear_numeric_confirmation", "clear_numeric_reading",
             "begin_mask_selection", "cancel_mask_selection",
             "begin", "finish", "retained_scope_snapshot", "retained_scope_snapshot_is_current",
@@ -459,12 +461,14 @@ class EmptyStateActionTests(unittest.TestCase):
         app = dict(
             vars(scope_preview), active_page="ai_assist", ai_content=object(), ai_page_toolbar=object(),
             ai_scope_summary=Mock(), ai_scope_crop_hint=Mock(), ai_scope_crop_hint_text=Mock(),
-            frame=None, source_rect=None, source_size=None, source_label=None,
+            ai_scope_mask_hint=Mock(), ai_mask_tools_button=Mock(),
+            frame=None, photo=None, source_rect=None, source_size=None, source_label=None,
             mask_mode=False, vision_masks=(), preview_running=False, frame_timestamp=None,
             monitor_tools=Mock(), root=Mock(),
         )
         app["show_page"] = Mock(side_effect=lambda page: app.update(active_page=page))
-        install_callbacks(app, ("update_ai_scope_summary", "open_monitor_from_ai_scope"))
+        install_callbacks(app, ("update_ai_scope_summary", "open_monitor_from_ai_scope",
+                                "optional_mask_scope_ready"))
         button = self.add_button(app, "ai_scope_monitor_button", "ai_open_game_monitor", "Open Game Monitor")
         app["update_ai_scope_summary"]()
         self.assertEqual(button.pack_options["before"], app["ai_page_toolbar"])
@@ -484,7 +488,8 @@ class EmptyStateActionTests(unittest.TestCase):
             vars(scope_preview), active_page="ai_assist", ai_content=object(),
             ai_page_toolbar=object(), ai_scope_summary=Mock(),
             ai_scope_crop_hint=Mock(), ai_scope_crop_hint_text=Mock(),
-            frame=object(), source_rect=(0, 0, 480, 300), source_size=(480, 300),
+            ai_scope_mask_hint=Mock(), ai_mask_tools_button=Mock(),
+            frame=object(), photo=None, source_rect=(0, 0, 480, 300), source_size=(480, 300),
             source_label="Synthetic local source", mask_mode=True, vision_masks=((1, 1, 2, 2),),
             vision_scope_reviewed=Value(False), root=Mock(), mask_cancel_button=Mock(),
             cancel_mask_selection=Mock(),
@@ -495,7 +500,8 @@ class EmptyStateActionTests(unittest.TestCase):
         tools = SimpleNamespace(open=False, toggle=Mock())
         tools.toggle.invoke.side_effect = lambda: setattr(tools, "open", True)
         app["monitor_tools"] = tools
-        install_callbacks(app, ("update_ai_scope_summary", "open_monitor_from_ai_scope"))
+        install_callbacks(app, ("update_ai_scope_summary", "open_monitor_from_ai_scope",
+                                "optional_mask_scope_ready"))
         button = self.add_button(app, "ai_scope_monitor_button", "ai_open_game_monitor", "Open Game Monitor")
         app["update_ai_scope_summary"]()
         self.assertIsNotNone(button.pack_options)
@@ -538,8 +544,155 @@ class EmptyStateActionTests(unittest.TestCase):
         app["root"].after_idle.assert_not_called()
         self.assertIsNone(app["frame"])
 
+    def optional_mask_app(self):
+        # OpenAI-Codex_SourceCode01: exercise the production bindings and the deferred focus check.
+        root = Mock()
+        focused = Mock()
+        focused.winfo_toplevel.return_value = root
+        root.focus_displayof.return_value = focused
+        root.grab_current.return_value = None
+        root.winfo_viewable.return_value = True
+        tools = SimpleNamespace(open=False, toggle=Mock())
+        tools.toggle.invoke.side_effect = lambda: setattr(tools, "open", True)
+        target_button = Mock()
+        target_button.winfo_viewable.return_value = True
+        target_button.instate.return_value = True
+        hint = self.Button(None, name="mask_hint", text="No masks applied. Masks are optional.",
+                           command=Mock(), takefocus=False)
+        app = dict(
+            vars(scope_preview), root=root, active_page="ai_assist", ai_content=object(),
+            ai_page_toolbar=object(), ai_scope_summary=Mock(),
+            ai_scope_crop_hint=Mock(), ai_scope_crop_hint_text=Mock(), ai_scope_mask_hint=hint,
+            frame=SimpleNamespace(width=480, height=300), photo=object(), preview_running=False,
+            source_rect=(0, 0, 480, 300), source_size=(480, 300), source_label="Synthetic local source",
+            target=object(), crop_mode=False, mask_mode=False, vision_masks=(), visual_scope_mode="selected_window",
+            frame_search_shutdown=False, frame_search_page_revision=5, opening_optional_mask_tools=False,
+            visual_scope_display_geometry=None, visual_scope_generation=3, visual_frame_id=7,
+            visual_frame_captured_at_ms=11, frame_timestamp=11, monitor_tools=tools,
+            mask_next_button=target_button, _current_visual_source_is_current=Mock(return_value=True),
+            status=Mock(), begin_mask_selection=Mock(), clear=Mock(), inspect_with_ai=Mock(),
+            start_monitoring=Mock(), confirm_monitor_window=Mock(),
+        )
+
+        def show_page(page):
+            app.update(active_page=page, frame_search_page_revision=app["frame_search_page_revision"] + 1)
+
+        app["show_page"] = Mock(side_effect=show_page)
+        install_callbacks(app, (
+            "optional_mask_scope_ready", "update_ai_scope_summary", "open_mask_tools_from_ai_scope",
+            "retained_scope_snapshot", "retained_scope_snapshot_is_current", "retained_scope_source_is_current",
+        ))
+        self.add_button(app, "ai_scope_monitor_button", "ai_open_game_monitor", "Open Game Monitor")
+        self.add_button(app, "ai_mask_tools_button", "ai_open_mask_tools", "Open mask tools")
+        return app
+
+    def test_optional_mask_link_only_replaces_the_empty_zero_mask_state(self):
+        app = self.optional_mask_app()
+        optional = app["ai_mask_tools_button"]
+        monitor = app["ai_scope_monitor_button"]
+        hint = app["ai_scope_mask_hint"]
+        app["update_ai_scope_summary"]()
+        self.assertEqual(optional.pack_options["before"], app["ai_page_toolbar"])
+        self.assertEqual(hint.pack_options["before"], optional)
+        self.assertIsNone(monitor.pack_options)
+        self.assertIn("0 black exclusion mask(s)", app["ai_scope_summary"].set.call_args.args[0])
+
+        for changed, show_monitor in (
+            ({"vision_masks": ((1, 1, 2, 2),)}, False), ({"mask_mode": True}, True),
+            ({"frame": None}, True), ({"frame": SimpleNamespace(width=640, height=480)}, True),
+            ({"photo": None}, False), ({"preview_running": True}, False), ({"crop_mode": True}, False),
+            ({"visual_scope_mode": None}, False), ({"active_page": "monitor"}, False),
+        ):
+            with self.subTest(fields=tuple(changed)):
+                saved = {name: app[name] for name in changed}
+                app.update(changed)
+                app["update_ai_scope_summary"]()
+                self.assertIsNone(optional.pack_options)
+                self.assertIsNone(hint.pack_options)
+                self.assertEqual(monitor.pack_options is not None, show_monitor)
+                app.update(saved)
+        app["_current_visual_source_is_current"].assert_not_called()
+
+    def test_optional_mask_link_reveals_only_the_real_mask_control(self):
+        app = self.optional_mask_app()
+        show_page = app["show_page"].side_effect
+
+        def try_reentrant_navigation(page):
+            app["ai_mask_tools_button"].invoke()
+            show_page(page)
+
+        app["show_page"].side_effect = try_reentrant_navigation
+        app["ai_mask_tools_button"].invoke()
+        app["ai_mask_tools_button"].invoke()  # The AI page has already been left.
+        app["show_page"].assert_called_once_with("monitor")
+        app["monitor_tools"].toggle.invoke.assert_called_once_with()
+        app["root"].after_idle.assert_called_once()
+        target = app["mask_next_button"]
+        target.focus_set.assert_not_called()
+        app["root"].after_idle.call_args.args[0]()
+        target.focus_set.assert_called_once_with()
+        target.invoke.assert_not_called()
+        for name in ("begin_mask_selection", "clear", "inspect_with_ai",
+                     "start_monitoring", "confirm_monitor_window"):
+            app[name].assert_not_called()
+        self.assertIs(app["mask_mode"], False)
+        self.assertEqual((app["vision_masks"], app["visual_scope_generation"], app["visual_frame_id"]),
+                         ((), 3, 7))
+
+    def test_optional_mask_link_does_not_steal_focus_from_stale_or_inactive_context(self):
+        for reason in ("frame", "scope", "page", "reentry", "foreground",
+                       "focus", "grab", "authorization", "tools", "control", "shutdown"):
+            with self.subTest(reason=reason):
+                app = self.optional_mask_app()
+                app["ai_mask_tools_button"].invoke()
+                idle = app["root"].after_idle.call_args.args[0]
+                if reason == "frame":
+                    app["frame"] = SimpleNamespace(width=480, height=300)
+                elif reason == "scope":
+                    app["visual_scope_generation"] += 1
+                elif reason == "page":
+                    app["active_page"] = "home"
+                elif reason == "reentry":
+                    app["frame_search_page_revision"] += 2
+                elif reason == "foreground":
+                    app["root"].focus_displayof.return_value = None
+                elif reason == "focus":
+                    other = Mock()
+                    other.winfo_toplevel.return_value = app["root"]
+                    app["root"].focus_displayof.return_value = other
+                elif reason == "grab":
+                    app["root"].grab_current.return_value = object()
+                elif reason == "authorization":
+                    app["_current_visual_source_is_current"].return_value = False
+                elif reason == "tools":
+                    app["monitor_tools"].open = False
+                elif reason == "control":
+                    app["mask_next_button"].instate.return_value = False
+                else:
+                    app["frame_search_shutdown"] = True
+                idle()
+                app["mask_next_button"].focus_set.assert_not_called()
+                app["mask_next_button"].invoke.assert_not_called()
+
+    def test_optional_mask_link_does_not_expand_when_navigation_loses_the_frame(self):
+        app = self.optional_mask_app()
+        show_page = app["show_page"].side_effect
+
+        def clear_on_navigation(page):
+            show_page(page)
+            app["frame"] = None
+
+        app["show_page"].side_effect = clear_on_navigation
+        app["ai_mask_tools_button"].invoke()
+        app["monitor_tools"].toggle.invoke.assert_not_called()
+        app["root"].after_idle.assert_not_called()
+        app["status"].set.assert_called_once_with(
+            "Foreground or source authorization expired; select the source again.",
+        )
+
     def test_empty_state_action_captions_have_five_language_values(self):
-        for caption in ("Configure AI…", "Open Teach", "Open Game Monitor"):
+        for caption in ("Configure AI…", "Open Teach", "Open Game Monitor", "Open mask tools",
+                        "No masks applied. Masks are optional."):
             with self.subTest(caption=caption):
                 for code in ("en-US", "en-GB"):
                     self.assertEqual(display_language.text(caption, code), caption)

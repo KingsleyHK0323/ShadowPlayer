@@ -53,6 +53,7 @@ jobs:
       setup_sha256: ${{ steps.package.outputs.setup_sha256 }}
       manifest_sha256: ${{ steps.package.outputs.manifest_sha256 }}
       source_sha: ${{ steps.package.outputs.source_sha }}
+      handoff_setup: ${{ steps.candidate_handoff.outputs.setup_receipt }}
     steps:
       - name: Checkout the triggering Source_Code commit
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -94,6 +95,7 @@ jobs:
             'tests/python/integration/verify_teach_ui.py',
             'tests/python/integration/verify_learning_baseline.py',
             'tests/python/integration/verify_update_baseline.py',
+            'tests/python/integration/verify_candidate_handoff.py',
             'tests/windows/Invoke-HostedUiCheck.ps1'
           )
           foreach ($relativePath in $required) {
@@ -890,6 +892,80 @@ jobs:
           "manifest_sha256=$manifestHash" >> $env:GITHUB_OUTPUT
           "source_sha=$env:SOURCE_SHA" >> $env:GITHUB_OUTPUT
 
+      - name: Verify the candidate Setup handoff with synthetic metadata
+        id: candidate_handoff
+        if: ${{ github.event_name == 'push' }}
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          CANDIDATE_SOURCE_SHA: ${{ steps.package.outputs.source_sha }}
+          CANDIDATE_PRIMARY_SHA256: ${{ steps.package.outputs.msi_sha256 }}
+          CANDIDATE_SECONDARY_SHA256: ${{ steps.package.outputs.setup_sha256 }}
+          CANDIDATE_DIRECTORY: ${{ steps.package.outputs.output_directory }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or
+              $env:GITHUB_RUN_ID -cnotmatch '\A[1-9][0-9]{0,19}\z' -or
+              $env:GITHUB_RUN_ATTEMPT -cnotmatch '\A[1-9][0-9]{0,7}\z' -or
+              $env:CANDIDATE_SOURCE_SHA -cne $env:GITHUB_SHA -or
+              $env:CANDIDATE_SECONDARY_SHA256 -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'The candidate handoff build identity is invalid.'
+          }
+          $expectedDirectory = Join-Path $env:RUNNER_TEMP "shadowplayer-installers-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if ([IO.Path]::GetFullPath($env:CANDIDATE_DIRECTORY) -cne [IO.Path]::GetFullPath($expectedDirectory)) {
+            throw 'The candidate handoff directory is outside the expected build.'
+          }
+          $setupName = 'ShadowPlayer_1.0.2_x64-setup.exe'
+          $setup = Get-Item -LiteralPath (Join-Path $expectedDirectory $setupName) -Force
+          if ($setup.Name -cne $setupName -or $setup.PSIsContainer -or
+              ($setup.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+              $setup.Length -le 0 -or $setup.Length -gt 1073741824) {
+            throw 'The candidate Setup does not match the handoff contract.'
+          }
+          $expectedReceipt = @($env:GITHUB_SHA, $env:GITHUB_RUN_ID, $env:GITHUB_RUN_ATTEMPT, $setupName,
+            $setup.Length.ToString([Globalization.CultureInfo]::InvariantCulture), $env:CANDIDATE_SECONDARY_SHA256) -join '|'
+          $startInfo = [Diagnostics.ProcessStartInfo]::new()
+          $startInfo.FileName = $env:SHADOWPLAYER_PYTHON
+          $startInfo.WorkingDirectory = $env:GITHUB_WORKSPACE
+          $startInfo.UseShellExecute = $false
+          $startInfo.RedirectStandardOutput = $true
+          $startInfo.RedirectStandardError = $true
+          $startInfo.Environment.Clear()
+          foreach ($name in @(
+              'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'RUNNER_TEMP', 'RUNNER_OS', 'RUNNER_ARCH',
+              'RUNNER_ENVIRONMENT', 'GITHUB_ACTIONS', 'GITHUB_REPOSITORY', 'GITHUB_EVENT_NAME',
+              'GITHUB_JOB', 'GITHUB_REF', 'GITHUB_SHA', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT',
+              'CANDIDATE_SOURCE_SHA', 'CANDIDATE_PRIMARY_SHA256', 'CANDIDATE_SECONDARY_SHA256'
+          )) {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($null -ne $value) { $startInfo.Environment[$name] = $value }
+          }
+          foreach ($argument in @('-I', '-B', 'tests/python/integration/verify_candidate_handoff.py')) {
+            $startInfo.ArgumentList.Add($argument)
+          }
+          $probe = [Diagnostics.Process]::Start($startInfo)
+          if ($null -eq $probe) { throw 'The candidate handoff probe did not start.' }
+          try {
+            $stdout = $probe.StandardOutput.ReadToEndAsync()
+            $stderr = $probe.StandardError.ReadToEndAsync()
+            if (-not $probe.WaitForExit(180000)) {
+              $probe.Kill($true)
+              throw 'The candidate handoff probe timed out.'
+            }
+            $line = $stdout.GetAwaiter().GetResult()
+            $errors = $stderr.GetAwaiter().GetResult()
+            $lf = [string][char]10
+            $crlf = [string][char]13 + $lf
+            if ($probe.ExitCode -ne 0 -or $errors -cne '' -or
+                ($line -cne ($expectedReceipt + $lf) -and $line -cne ($expectedReceipt + $crlf))) {
+              throw 'The candidate Setup handoff receipt could not be verified.'
+            }
+          } finally {
+            $probe.Dispose()
+          }
+          "setup_receipt=$expectedReceipt" >> $env:GITHUB_OUTPUT
+          Write-Output 'CANDIDATE_SETUP_HANDOFF_VERIFIED synthetic=1 launcher=spy'
+
       - name: Upload only the validated candidate files
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -1177,6 +1253,42 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if (-not (Test-Path -LiteralPath 'packaging/windows/beta/installer/Test-InstalledCandidate.ps1' -PathType Leaf)) { throw 'The installed-candidate verifier is missing.' }
+
+      - name: Match the updater receipt to the Snapshot Setup upgrade input
+        if: ${{ github.event_name == 'push' && matrix.kind == 'exe' && matrix.scenario == 'snapshot-setup-upgrade' }}
+        shell: pwsh
+        env:
+          ARTIFACT_DIRECTORY: ${{ runner.temp }}/candidate-${{ matrix.kind }}-${{ matrix.scenario }}
+          ARTIFACT_NAME: ${{ needs.build.outputs.artifact_name }}
+          BUILD_SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
+          SETUP_SHA256: ${{ needs.build.outputs.setup_sha256 }}
+          SETUP_RECEIPT: ${{ needs.build.outputs.handoff_setup }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or $env:BUILD_SOURCE_SHA -cne $env:GITHUB_SHA -or
+              $env:GITHUB_RUN_ID -cnotmatch '\A[1-9][0-9]{0,19}\z' -or
+              $env:GITHUB_RUN_ATTEMPT -cnotmatch '\A[1-9][0-9]{0,7}\z' -or
+              $env:SETUP_SHA256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+              $env:ARTIFACT_NAME -cne "shadowplayer-windows-candidate-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT") {
+            throw 'The Snapshot Setup upgrade has an invalid build identity.'
+          }
+          $setupName = 'ShadowPlayer_1.0.2_x64-setup.exe'
+          $setup = Get-Item -LiteralPath (Join-Path $env:ARTIFACT_DIRECTORY $setupName) -Force
+          foreach ($component in @($setup, $setup.Directory)) {
+            if (($component.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+              throw 'The Snapshot Setup receipt refers to a linked path.'
+            }
+          }
+          if ($setup.PSIsContainer -or $setup.Name -cne $setupName -or $setup.Length -le 0 -or $setup.Length -gt 1073741824) {
+            throw 'The Snapshot Setup receipt refers to an invalid file.'
+          }
+          $digest = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $localReceipt = @($env:GITHUB_SHA, $env:GITHUB_RUN_ID, $env:GITHUB_RUN_ATTEMPT, $setupName,
+            $setup.Length.ToString([Globalization.CultureInfo]::InvariantCulture), $digest) -join '|'
+          if ($digest -cne $env:SETUP_SHA256 -or $localReceipt -cne $env:SETUP_RECEIPT) {
+            throw 'The Snapshot Setup upgrade input does not match the updater receipt.'
+          }
+          Write-Output 'CANDIDATE_SETUP_HANDOFF_MATCHED scenario=snapshot-setup-upgrade'
 
       - name: Test the selected installer in this disposable hosted runner
         shell: pwsh
