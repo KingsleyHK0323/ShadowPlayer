@@ -972,7 +972,7 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
             images.append(image)
         return image
 
-    def emit_capture_diagnostics() -> None:
+    def emit_capture_diagnostics(probe_print_paths: bool = False) -> None:
         if not capture_attempts:
             return
         try:
@@ -1001,10 +1001,189 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
                 frame_summary.append(
                     f"{attempt['label']}={width}x{height}:{mode}:all-black={black_text}"
                 )
+            variant_summary = ""
+            baseline = capture_attempts[0]
+            baseline_image = baseline["image"]
+            if (
+                probe_print_paths
+                and len(capture_attempts) == 1
+                and baseline["label"] == "baseline"
+                and baseline["status"] == "returned"
+                and isinstance(baseline_image, type(expected_frame))
+                and baseline_image.mode == "RGB"
+                and baseline_image.getextrema() == ((0, 0), (0, 0), (0, 0))
+            ):
+                import ctypes as ct
+                from ctypes import wintypes as wt
+
+                def identity_is_current() -> bool:
+                    try:
+                        current = api.identify(handle)
+                        return (
+                            current is not None
+                            and current.handle == handle
+                            and current.pid == pid
+                            and current.title == practice_host.PRACTICE_WINDOW_TITLE
+                            and current.kind == practice_host.PRACTICE_WINDOW_CLASS
+                            and current.size == target.size
+                            and scope_preview.target_identity_matches(
+                                api, target, current,
+                            ) is True
+                        )
+                    except Exception:
+                        return False
+
+                def skipped_path(path: str) -> str:
+                    return (
+                        f"{path}=skipped:dispatch=not-called:"
+                        "flush=not-called:calls=none"
+                    )
+
+                def probe_path(path: str) -> tuple[str, bool]:
+                    facts = {
+                        "calls": 0,
+                        "dispatch": "not-called",
+                        "flush_calls": 0,
+                        "flush": "not-called",
+                    }
+                    if not identity_is_current():
+                        return skipped_path(path), True
+                    try:
+                        original_print = api.PrintWindow
+                        original_flush = api.GdiFlush
+                        if path == "wmprintclient":
+                            user32 = ct.WinDLL("user32", use_last_error=True)
+                            send_printclient = user32.SendMessageTimeoutW
+                            send_printclient.restype = ct.c_ssize_t
+                            send_printclient.argtypes = (
+                                wt.HWND, wt.UINT, ct.c_size_t, ct.c_ssize_t,
+                                wt.UINT, wt.UINT, ct.POINTER(ct.c_size_t),
+                            )
+                    except Exception:
+                        return (
+                            f"{path}=error:dispatch=error:"
+                            "flush=not-called:calls=none",
+                            True,
+                        )
+
+                    def native_handle(value):
+                        if type(value) is int:
+                            return value
+                        candidate = getattr(value, "value", None)
+                        return candidate if type(candidate) is int else None
+
+                    def diagnostic_print(hwnd, hdc, flags):
+                        facts["calls"] += 1
+                        if (
+                            facts["calls"] != 1
+                            or native_handle(hwnd) != handle
+                            or native_handle(hdc) is None
+                            or native_handle(hdc) <= 0
+                            or flags != 3
+                        ):
+                            facts["dispatch"] = "error"
+                            return False
+                        try:
+                            if path == "flags1":
+                                result = original_print(hwnd, hdc, 1)
+                            else:
+                                message_result = ct.c_size_t()
+                                result = send_printclient(
+                                    native_handle(hwnd), 0x0318,
+                                    native_handle(hdc), 0x0004,
+                                    0x0002, 500, ct.byref(message_result),
+                                )
+                            facts["dispatch"] = "ok" if bool(result) else "failed"
+                            return bool(result)
+                        except Exception:
+                            facts["dispatch"] = "error"
+                            return False
+
+                    def diagnostic_flush():
+                        facts["flush_calls"] += 1
+                        try:
+                            result = original_flush()
+                        except Exception:
+                            facts["flush"] = "error"
+                            return False
+                        facts["flush"] = "ok" if bool(result) else "failed"
+                        return result
+
+                    frame = None
+                    status = "error"
+                    restored = True
+                    try:
+                        api.PrintWindow = diagnostic_print
+                        api.GdiFlush = diagnostic_flush
+                        frame = scope_preview.capture_masked_monitor_snapshot(
+                            api, target, source_rect, (),
+                        )
+                        if not identity_is_current():
+                            status = "skipped"
+                        elif (
+                            facts["calls"] != 1
+                            or facts["dispatch"] != "ok"
+                            or facts["flush_calls"] != 1
+                            or facts["flush"] != "ok"
+                            or not isinstance(frame, type(expected_frame))
+                            or frame.size != expected.size
+                            or frame.mode != "RGB"
+                        ):
+                            status = "error"
+                        elif frame.getextrema() == ((0, 0), (0, 0), (0, 0)):
+                            status = "black"
+                        elif frame.tobytes() == expected.tobytes():
+                            status = "match"
+                        else:
+                            status = "different"
+                    except Exception:
+                        status = "skipped" if not identity_is_current() else "error"
+                    finally:
+                        try:
+                            api.PrintWindow = original_print
+                        except Exception:
+                            restored = False
+                        try:
+                            api.GdiFlush = original_flush
+                        except Exception:
+                            restored = False
+                        if frame is not None:
+                            try:
+                                close = getattr(frame, "close", None)
+                                if callable(close):
+                                    close()
+                            except Exception:
+                                status = "error"
+                    if not restored:
+                        status = "error"
+                    calls = (
+                        "none" if facts["calls"] == 0
+                        else "one" if facts["calls"] == 1
+                        else "multiple"
+                    )
+                    return (
+                        f"{path}={status}:dispatch={facts['dispatch']}:"
+                        f"flush={facts['flush']}:calls={calls}",
+                        restored,
+                    )
+
+                try:
+                    flags1_result, restored = probe_path("flags1")
+                    wm_result = (
+                        probe_path("wmprintclient")[0]
+                        if restored else skipped_path("wmprintclient")
+                    )
+                    variant_summary = f" variants={flags1_result},{wm_result}"
+                except Exception:
+                    variant_summary = (
+                        " variants=flags1=error:dispatch=error:flush=not-called:calls=none,"
+                        "wmprintclient=error:dispatch=error:flush=not-called:calls=none"
+                    )
             print(
                 "APP_SHELL_UI_CAPTURE_DIAGNOSTIC "
                 f"attempts={attempt_summary} "
-                f"frames={','.join(frame_summary) if frame_summary else 'none'}",
+                f"frames={','.join(frame_summary) if frame_summary else 'none'}"
+                f"{variant_summary}",
                 file=sys.stderr,
             )
         except Exception:
@@ -1246,8 +1425,10 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
             if stale_capture is not None:
                 own(stale_capture)
         _check(stale_rejected is True, stage, "STOPPED_PRACTICE_CAPTURE_ACCEPTED")
-    except _CheckFailure:
-        emit_capture_diagnostics()
+    except _CheckFailure as error:
+        emit_capture_diagnostics(
+            probe_print_paths=error.code == "PRACTICE_CAPTURE_EMPTY",
+        )
         raise
     except Exception as error:
         emit_capture_diagnostics()

@@ -58,6 +58,9 @@ $allowedMarkers = @($spec.CheckMarkers) + @($spec.FailureMarkers)
 $markerAlternation = (@($allowedMarkers | ForEach-Object { [regex]::Escape([string]$_) }) -join '|')
 $diagnosticPattern = '^(?<marker>' + $markerAlternation + ') stage=(?<stage>[A-Za-z0-9_]{1,64}) code=(?<code>[A-Za-z0-9_]{1,64}) line=(?<line>[1-9][0-9]{0,5})$'
 $workspaceDiagnosticPattern = '\AWORKSPACE_UI_FAIL:(?<code>[A-Za-z0-9_]{1,64}):line=(?<line>[1-9][0-9]{0,5})\z'
+$captureFramePattern = '(?:baseline|masked)=[1-9][0-9]{0,4}x[1-9][0-9]{0,4}:(?:RGB:all-black=(?:true|false)|other:all-black=not-applicable)'
+$captureVariantResultPattern = '(?:match|black|different|error|skipped):dispatch=(?:ok|failed|error|not-called):flush=(?:ok|failed|error|not-called):calls=(?:none|one|multiple)'
+$captureDiagnosticPattern = '\AAPP_SHELL_UI_CAPTURE_DIAGNOSTIC attempts=baseline=(?:started|returned|rejected|failed),masked=(?:not-reached|started|returned|rejected|failed) frames=(?:none|' + $captureFramePattern + '(?:,' + $captureFramePattern + ')?)(?: variants=flags1=' + $captureVariantResultPattern + ',wmprintclient=' + $captureVariantResultPattern + ')?\z'
 
 function Stop-HostedUiCheck {
     param(
@@ -148,6 +151,7 @@ try {
 
     $safeFailure = $null
     $safeCheck = $null
+    $safeCaptureDiagnostic = $null
     foreach ($item in $output) {
         if ($Kind -ceq 'workspace') {
             $workspaceMatch = [regex]::Match([string]$item, $workspaceDiagnosticPattern)
@@ -155,6 +159,13 @@ try {
                 if ($null -eq $safeFailure) {
                     $safeFailure = "$($spec.FailureMarkers[0]) stage=workspace code=$($workspaceMatch.Groups['code'].Value) file=$scriptBase line=$([int]$workspaceMatch.Groups['line'].Value)"
                 }
+                continue
+            }
+        }
+        if ($Kind -ceq 'app_shell' -and $null -eq $safeCaptureDiagnostic) {
+            $captureMatch = [regex]::Match([string]$item, $captureDiagnosticPattern)
+            if ($captureMatch.Success) {
+                $safeCaptureDiagnostic = [string]$item
                 continue
             }
         }
@@ -189,6 +200,13 @@ try {
         } catch {
         }
         Write-Output $safeDiagnostic
+        if ($Kind -ceq 'app_shell' -and $null -ne $safeCaptureDiagnostic) {
+            try {
+                Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ("- " + $safeCaptureDiagnostic) -Encoding utf8 -ErrorAction Stop
+            } catch {
+            }
+            Write-Output $safeCaptureDiagnostic
+        }
         exit 1
     }
 
@@ -205,3 +223,4 @@ try {
 }
 
 # OpenAI-Codex
+# OpenAI-Codex_SourceCode01
