@@ -740,6 +740,165 @@ class DebianPythonSymbolWarningTests(unittest.TestCase):
                 linux_build._diversion_elf(payload, "libother.so.6")
 
     # OpenAI-Codex_SourceCode05
+    def test_debian_scan_uses_verified_soname_paths_from_the_real_elf_inventory(self):
+        soname = "libreadline.so.8"
+        other_soname = "libzfixture.so.1"
+        provider = "libreadline8t64"
+        qualified = provider + ":amd64"
+        version = "8.2-4build1"
+        alias = f"/lib/x86_64-linux-gnu/{soname}"
+        original = alias + ".2"
+        canonical = "/usr" + original
+        archive = original + ".usr-is-merged"
+        warnings = self.diversion_lines(provider, original, archive)
+        pair = [warnings[1].strip(), warnings[3].strip()]
+        system_bytes = self.workspace / "system-library-fixture"
+        known_bytes = b"\x7fELF same verified file"
+        system_bytes.write_bytes(known_bytes)
+        bundled = self.app_root / "zzz-lib" / soname
+        other = self.app_root / "aaa-lib" / other_soname
+        for path in (bundled, other):
+            path.parent.mkdir()
+            path.write_bytes(known_bytes)
+        unknown = self.app_root / "PRIVATE-UNSCANNED" / soname
+        unknown.parent.mkdir()
+        unknown.write_bytes(b"This file is outside the ELF inventory")
+
+        # Model the hosted filesystem at its I/O boundary without using host libraries.
+        directories = {"/", "/lib", "/lib/x86_64-linux-gnu", "/usr", "/usr/lib", "/usr/lib/x86_64-linux-gnu"}
+        targets = {
+            "/lib": "/usr/lib",
+            "/lib/x86_64-linux-gnu": "/usr/lib/x86_64-linux-gnu",
+            alias: canonical,
+            "/usr" + alias: canonical,
+            original: canonical,
+        }
+        links = {"/lib", alias, "/usr" + alias}
+
+        class SystemPath(PurePosixPath):
+            def lstat(self):
+                value = str(self)
+                if value in links:
+                    mode = linux_build.stat.S_IFLNK | 0o777
+                elif value in directories:
+                    mode = linux_build.stat.S_IFDIR | 0o755
+                elif value in (original, canonical):
+                    mode = linux_build.stat.S_IFREG | 0o644
+                else:
+                    raise FileNotFoundError
+                return SimpleNamespace(st_uid=0, st_mode=mode, st_size=len(known_bytes))
+
+            def is_symlink(self):
+                return str(self) in links
+
+            def resolve(self, *, strict=False):
+                if strict:
+                    self.lstat()
+                return SystemPath(targets.get(str(self), str(self)))
+
+            def open(self, *args, **kwargs):
+                if str(self) != canonical:
+                    raise FileNotFoundError
+                return system_bytes.open(*args, **kwargs)
+
+        def filesystem_path(value):
+            value = str(value)
+            if value.startswith(("/lib/", "/usr/lib/")):
+                return SystemPath(value)
+            return Path(value)
+
+        names_for_readelf = {str(bundled): soname, str(other): other_soname, canonical: soname}
+        checksum = hashlib.md5(known_bytes, usedforsecurity=False).hexdigest()
+        for mode, failure_reason in (
+            ("matching", None),
+            ("different-bytes", "bundle-content"),
+            ("unknown", "bundle-inventory-file"),
+            ("noncanonical", "bundle-inventory-spelling"),
+            ("unproved-exclusion", "missing-provider-dependency"),
+        ):
+            with self.subTest(mode=mode):
+                workspace = Path(tempfile.mkdtemp(dir=self.workspace))
+                bundled.write_bytes(known_bytes if mode != "different-bytes" else b"\x7fELF different file")
+                trace_path = str(bundled)
+                if mode == "unknown":
+                    trace_path = str(unknown)
+                elif mode == "noncanonical":
+                    trace_path = str(bundled.parent) + os.sep * 2 + bundled.name
+
+                def external_tool(args, **kwargs):
+                    tool = Path(args[0]).name
+                    if tool == "readelf":
+                        target = args[-1]
+                        name = names_for_readelf.get(target)
+                        self.assertIsNotNone(name, target)
+                        header = ("  Class: ELF64\n  Type: DYN (Shared object file)\n"
+                                  "  Machine: Advanced Micro Devices X86-64\n")
+                        dynamic = ("Dynamic section at offset 0x100 contains 1 entries:\n"
+                                   f" 0x000000000000000e (SONAME) Library soname: [{name}]\n")
+                        stdout = (header if "--file-header" in args else "") + (dynamic if "--dynamic" in args else "")
+                    elif tool == "dpkg-shlibdeps":
+                        self.assertEqual(kwargs["cwd"], workspace)
+                        self.assertEqual(set(arg[2:] for arg in args if arg.startswith("-e")),
+                                         {str(bundled), str(other)})
+                        self.assertEqual([arg[2:] for arg in args if arg.startswith("-l")],
+                                         sorted((str(bundled.parent), str(other.parent))))
+                        self.assertEqual((workspace / "debian" / "shlibs.local").read_text(encoding="utf-8"),
+                                         "libreadline 8 shadowplayer\nlibzfixture 1 shadowplayer\n")
+                        stdout = (
+                            f"dpkg-shlibdeps: debug: Library {soname} found in {trace_path}\n"
+                            f"dpkg-shlibdeps: debug: Library {soname} found in {alias}\n"
+                            f"dpkg-shlibdeps: debug: Library {soname} found in /usr{alias}\n"
+                        )
+                        if mode != "unproved-exclusion":
+                            stdout += (
+                                f"dpkg-shlibdeps: debug:  Looking up shlibs dependency of {soname} provided by ''\n"
+                                "dpkg-shlibdeps: debug:  Found shadowplayer in debian/shlibs.local\n"
+                            )
+                        stdout += "shlibs:Depends=libc6 (>= 2.34)\n"
+                        return SimpleNamespace(returncode=0, stdout=stdout, stderr="\n".join(warnings))
+                    elif tool == "dpkg-divert":
+                        self.assertEqual(args[-1], original)
+                        stdout = (provider if "--listpackage" in args else archive) + "\n"
+                    elif tool == "dpkg-query" and "--search" in args:
+                        self.assertIn(args[-1], (original, canonical))
+                        found = pair if args[-1] == original else [f"{qualified}: {canonical}"]
+                        stdout = "\n".join(found) + "\n"
+                    elif tool == "dpkg-query" and "--show" in args:
+                        self.assertIn(args[-1], (provider, qualified))
+                        stdout = f"{qualified}\tamd64\tinstall ok installed\t{version}\n"
+                    elif tool == "dpkg-query" and "--control-show" in args:
+                        self.assertEqual(args[-2:], [qualified, "md5sums"])
+                        stdout = f"{checksum}  {canonical.lstrip('/')}\n"
+                    elif tool == "apt-cache":
+                        self.assertEqual(args[1:], ["policy", "--", qualified])
+                        _, records = self.noble_archive_policy_fixture([
+                            f" *** {version} 500",
+                            "        500 https://archive.ubuntu.com/ubuntu noble/main amd64 Packages",
+                            "        100 /var/lib/dpkg/status",
+                        ], version=version, package=provider)
+                        stdout = "\n".join(records) + "\n"
+                    else:
+                        self.fail(f"Unexpected external tool {tool}")
+                    return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+                with (patch.object(linux_build, "Path", side_effect=filesystem_path),
+                      patch.object(linux_build.shutil, "which", return_value="readelf"),
+                      patch.object(linux_build.subprocess, "run", side_effect=external_tool),
+                      redirect_stderr(io.StringIO()) as diagnostic):
+                    if failure_reason is None:
+                        self.assertEqual(linux_build._debian_dependencies(self.app_root, workspace),
+                                         "libc6 (>= 2.34), libxi6, libreadline8t64")
+                        self.assertIn("libreadline8t64/libreadline.so.8", diagnostic.getvalue())
+                        _files, names = linux_build._elf_inventory(self.app_root)
+                        self.assertEqual(list(names.items()), [(soname, bundled), (other_soname, other)])
+                        self.assertTrue(all(path.is_absolute() for path in names.values()))
+                    else:
+                        with self.assertRaisesRegex(linux_build.LinuxBuildError, failure_reason) as failure:
+                            linux_build._debian_dependencies(self.app_root, workspace)
+                        self.assertNotIn(str(self.workspace), str(failure.exception))
+                        self.assertNotIn("PRIVATE-UNSCANNED", str(failure.exception))
+
+    # OpenAI-Codex_SourceCode05
     def run_readline_diversion(self, *, candidates=None, system_candidate=True, bundle_candidate=True,
                                local_lookup="", keep_dependency=True, contents=b"matching library",
                                in_inventory=True, different_alias=False, bundle_elf_soname=None,
@@ -846,10 +1005,10 @@ class DebianPythonSymbolWarningTests(unittest.TestCase):
         cases = (
             ({"system_candidate": False}, "no-system-candidate"),
             ({"candidates": [bad_path]}, "path-format"),
-            ({"candidates": [traversal]}, "bundle-inventory"),
+            ({"candidates": [traversal]}, "bundle-inventory-spelling"),
             ({"candidates": ["/usr/lib/x86_64-linux-gnu/libother.so.8"]}, "conflicting-system-candidate"),
             ({"different_alias": True}, "soname-alias"),
-            ({"in_inventory": False}, "bundle-inventory"),
+            ({"in_inventory": False}, "bundle-inventory-file"),
             ({"contents": b"matching librarY"}, "bundle-content"),
             ({"bundle_elf_soname": "libunverified.so.8"}, "library-elf"),
         )

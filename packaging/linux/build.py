@@ -696,7 +696,11 @@ def _elf_inventory(app_root: Path):
     if readelf is None:
         raise LinuxBuildError("The Ubuntu runner is missing readelf.")
     environment = dict(os.environ, LC_ALL="C")
-    for _name, path, kind, _size in _tree_entries(app_root):
+    try:
+        canonical_root = app_root.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise LinuxBuildError("The ELF inventory root could not be resolved.") from None
+    for name, path, kind, _size in _tree_entries(app_root):
         if kind != "file":
             continue
         try:
@@ -747,10 +751,11 @@ def _elf_inventory(app_root: Path):
                     raise LinuxBuildError("An ELF SONAME value is malformed or ambiguous.")
                 if soname_matches:
                     soname = soname_matches[0]
+                    canonical_path = canonical_root / name
                     previous = sonames.get(soname)
-                    if previous is not None and previous != path:
+                    if previous is not None and previous != canonical_path:
                         raise LinuxBuildError("Bundled ELF files have a duplicate SONAME.")
-                    sonames[soname] = path
+                    sonames[soname] = canonical_path
                 needed_tags = re.findall(r"\(NEEDED\)", dynamic_text)
                 needed_matches = re.findall(
                     r"\(NEEDED\).*?\[([A-Za-z0-9_+.-]+)\]", dynamic_text,
@@ -761,7 +766,8 @@ def _elf_inventory(app_root: Path):
             files.append(path)
     if not files:
         raise LinuxBuildError("The bundled ELF runtime files are unavailable.")
-    return tuple(files), tuple(sorted(sonames))
+    # OpenAI-Codex_SourceCode05: preserve the verified path for resolver trace checks.
+    return tuple(files), dict(sorted(sonames.items()))
 
 
 def _readelf_dynamic_symbols(path: Path, readelf: str):
@@ -1436,9 +1442,14 @@ def _diversion_identical_files(bundled, provided):
 
 
 def _verify_bundled_diversion_candidate(value, path, soname, provided, app_root, elf_paths, bundled_sonames):
-    if (str(path) != value or ".." in path.parts or path.name != soname or path not in elf_paths
-            or not isinstance(bundled_sonames, dict) or bundled_sonames.get(soname) != path):
-        raise _diversion_failed("resolver-provider", detail="bundle-inventory")
+    if str(path) != value or ".." in path.parts or path.name != soname:
+        raise _diversion_failed("resolver-provider", detail="bundle-inventory-spelling")
+    if path not in elf_paths:
+        raise _diversion_failed("resolver-provider", detail="bundle-inventory-file")
+    if not isinstance(bundled_sonames, dict):
+        raise _diversion_failed("resolver-provider", detail="bundle-inventory-type")
+    if bundled_sonames.get(soname) != path:
+        raise _diversion_failed("resolver-provider", detail="bundle-inventory-soname")
     try:
         if (path.resolve(strict=True) != path
                 or any(_is_reparse(item) for item in (path, *path.parents) if item.is_relative_to(app_root))
