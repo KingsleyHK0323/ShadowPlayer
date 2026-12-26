@@ -472,6 +472,10 @@ Linux window and input support depends on an available X11 or XWayland connectio
 
 Hosted checks must verify the actual packaged binaries, self-checks, installation and removal, synthetic ZIP round trips and authorized first-party Practice capture on each platform. A Windows hosted Practice check has reported PRACTICE_CAPTURE_EMPTY with valid image dimensions but black pixels. That observation alone does not identify the cause. Verify a non-empty capture of the owned Practice canvas on hosted Windows without substituting images, capturing the desktop or relaxing checks. These checks do not establish real-game, hardware or full user acceptance.
 
+At source commit `9da20da`, the Linux hosted suite reported 1,862 tests with 3 skipped. Xvfb checks passed for all six pages, the Teach canvas opening RGB pixels, capture bounds and masking, and first-party Practice. XI2 protocol negotiation passed without a selected physical device. The seven-file synthetic learning and workspace exchange passed across Ubuntu → Windows → Ubuntu. Linux packaging stopped after PyInstaller because the Python standard-library license notice could not be found. [Linux hosted run 51952053468](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51952053468)
+
+At the same commit, Windows reported 1,862 tests with 25 skipped. All five hosted UI checks and the five-seed synthetic baseline passed. Packaging stopped when the official Tcl/Tk license download returned HTTP 503. The follow-up candidate updates the Linux Python license lookup and adds bounded retries for transient Windows downloads. Both paths still require license verification before packaging. <!-- OpenAI-Codex_SourceCode01 --> [Windows hosted run 51952053398](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51952053398)
+
 <!-- OpenAI-Codex_SourceCode03 -->
 ## Quick start
 

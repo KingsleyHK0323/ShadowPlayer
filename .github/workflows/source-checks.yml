@@ -28,6 +28,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          filter: blob:none # OpenAI-Codex_GitHubREPOManager02
 
       - name: Check whitespace and merge conflict markers
         env:

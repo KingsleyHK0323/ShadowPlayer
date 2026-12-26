@@ -598,6 +598,25 @@ jobs:
           package_name="$(dpkg-deb --field "$DIST_DIRECTORY/$deb" Package)"
           package_version="$(dpkg-deb --field "$DIST_DIRECTORY/$deb" Version)"
           [[ "$package_name" == 'shadowplayer' && "$package_version" == '1.0.1' ]]
+          # OpenAI-Codex_GitHubREPOManager02
+          if ! package_depends="$(dpkg-deb --field "$DIST_DIRECTORY/$deb" Depends 2>/dev/null && printf '|')"; then
+            printf '%s\n' 'Could not read the Debian package Depends field.' >&2
+            exit 1
+          fi
+          package_depends="${package_depends%|}"
+          package_depends="${package_depends%$'\n'}"
+          dependency_term='[a-z0-9][a-z0-9+.-]*( \((>=|<=|=|>>|<<) [0-9][A-Za-z0-9.+:~-]*\))?'
+          dependency_list="^${dependency_term}(, ${dependency_term})*$"
+          libxi_dependency='(^|, )libxi6( \(|, |$)'
+          if ! (
+            export LC_ALL=C
+            [[ -n "$package_depends" && ${#package_depends} -le 4096 &&
+               "$package_depends" =~ $dependency_list && "$package_depends" =~ $libxi_dependency ]]
+          ); then
+            printf '%s\n' 'The Debian package Depends field is invalid or does not include libxi6.' >&2
+            exit 1
+          fi
+          printf 'SHADOWPLAYER_DEB_DEPENDS=%s\n' "$package_depends"
           desktop_count="$(dpkg-deb --contents "$DIST_DIRECTORY/$deb" | awk '$NF ~ /\.desktop$/ { count++ } END { print count + 0 }')"
           [[ "$desktop_count" == '1' ]]
           tar_listing="$(tar -tzf "$DIST_DIRECTORY/$archive")"

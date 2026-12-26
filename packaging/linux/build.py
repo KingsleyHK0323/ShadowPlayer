@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import gzip
 import hashlib
 import importlib.metadata
@@ -14,10 +15,11 @@ import stat
 import struct
 import subprocess
 import sys
+import sysconfig
 import tarfile
 import tempfile
 
-from dependencies import PINNED_WHEELS
+from dependencies import PINNED_WHEELS, PYTHON_VERSION
 
 
 VERSION = "1.0.1"
@@ -27,10 +29,13 @@ TAR_FILENAME = "ShadowPlayer_1.0.1_linux-x86_64.tar.gz"
 CHECKSUM_FILENAME = "SHA256SUMS-linux-x86_64.txt"
 MAX_NOTICE_FILE_BYTES = 2 * 1024 * 1024
 MAX_NOTICE_TOTAL_BYTES = 8 * 1024 * 1024
-MAX_NOTICE_FILES = 32
+MAX_NOTICE_FILES = 64
+MAX_DISTRIBUTION_NOTICE_FILES = 8
+MAX_SETUPTOOLS_NOTICE_FILES = 32
 MAX_PAYLOAD_FILES = 100_000
 MAX_PAYLOAD_BYTES = 2 * 1024 * 1024 * 1024
 LICENSE_SUFFIXES = {"", ".txt", ".md", ".rst", ".terms"}
+COMPONENT_LICENSE_NAMES = frozenset(("LICENSE.APACHE", "LICENSE.BSD"))
 EXPLICIT_RUNTIME_DEPENDENCIES = ("libxi6",)
 
 
@@ -91,7 +96,7 @@ def _runner_identity():
             or os.environ.get("RUNNER_ARCH") != "X64"):
         raise LinuxBuildError("A GitHub-hosted Linux x86-64 runner is required.")
     if (sys.platform != "linux" or platform.machine().casefold() not in ("x86_64", "amd64")
-            or struct.calcsize("P") != 8 or tuple(sys.version_info[:3]) != (3, 14, 11)):
+            or struct.calcsize("P") != 8 or tuple(sys.version_info[:3]) != PYTHON_VERSION):
         raise LinuxBuildError("The Linux build requires CPython 3.14.11 x86-64.")
     if sys.prefix == sys.base_prefix:
         raise LinuxBuildError("The Linux build requires an isolated Python environment.")
@@ -163,11 +168,6 @@ def _required_inputs(source_root: Path, spec_dir: Path) -> dict[str, Path]:
     return result
 
 
-def _license_candidates(base: Path):
-    for name in ("LICENSE.txt", "LICENSE", "LICENSE.md"):
-        yield base / name
-
-
 def _copy_notice(source: Path, target_dir: Path, name: str) -> tuple[str, int]:
     if _is_reparse(source) or not source.is_file():
         raise LinuxBuildError("A required third-party license notice is unavailable.")
@@ -187,38 +187,141 @@ def _copy_notice(source: Path, target_dir: Path, name: str) -> tuple[str, int]:
 
 
 def _distribution_license_files(distribution_name: str):
+    expected_version = next((pin[2] for pin in PINNED_WHEELS if pin[1] == distribution_name), None)
+    if expected_version is None:
+        raise LinuxBuildError("A notice lookup did not identify a pinned distribution.")
     try:
         distribution = importlib.metadata.distribution(distribution_name)
         files = distribution.files or ()
         root = Path(distribution.locate_file("")).resolve(strict=True)
     except Exception:
         raise LinuxBuildError("A pinned build distribution license is unavailable.") from None
+    if distribution.version != expected_version:
+        raise LinuxBuildError("A build distribution version differs from its fixed pin.")
+
+    limit = (MAX_SETUPTOOLS_NOTICE_FILES if distribution_name == "setuptools"
+             else MAX_DISTRIBUTION_NOTICE_FILES)
     candidates = []
+    seen_paths = set()
     for item in files:
-        relative = PurePosixPath(str(item))
+        raw = str(item)
+        relative = PurePosixPath(raw)
         basename = relative.name.casefold()
         suffix = Path(relative.name).suffix.casefold()
-        if basename.startswith(("license", "copying", "notice")) and suffix in LICENSE_SUFFIXES:
-            source = Path(distribution.locate_file(item))
-            try:
-                resolved = source.resolve(strict=True)
-                resolved.relative_to(root)
-            except (OSError, RuntimeError, ValueError):
-                raise LinuxBuildError("A package notice points outside its installed distribution.") from None
-            if _is_reparse(source) or not source.is_file():
-                raise LinuxBuildError("A package notice is not an ordinary file.")
-            candidates.append((str(relative).casefold(), relative.name, source))
+        if (relative.name not in COMPONENT_LICENSE_NAMES
+                and not (basename.startswith(("license", "copying", "notice"))
+                         and suffix in LICENSE_SUFFIXES)):
+            continue
+        if (relative.is_absolute() or ".." in relative.parts or "\\" in raw
+                or relative.as_posix() != raw or ":" in raw or "\0" in raw):
+            raise LinuxBuildError("A package notice path is invalid.")
+        candidate_key = raw.casefold()
+        if candidate_key in seen_paths:
+            raise LinuxBuildError("A package notice path is duplicated.")
+        source = Path(distribution.locate_file(item))
+        try:
+            resolved = source.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            raise LinuxBuildError("A package notice could not be resolved.") from None
+        if resolved != root.joinpath(*relative.parts):
+            raise LinuxBuildError("A package notice points outside its recorded distribution path.")
+        if not _regular_file(source, limit=MAX_NOTICE_FILE_BYTES):
+            raise LinuxBuildError("A package notice is not a bounded ordinary file.")
+
+        seen_paths.add(candidate_key)
+        candidates.append((candidate_key, relative.name, resolved))
+        if len(candidates) > limit:
+            raise LinuxBuildError("A pinned build distribution has too many notice files.")
+
+    if not candidates:
+        raise LinuxBuildError("A pinned build distribution notice set is missing.")
+    if distribution_name == "packaging":
+        license_dir = f"packaging-{expected_version}.dist-info/licenses/"
+        required = {license_dir + name for name in ("LICENSE", *COMPONENT_LICENSE_NAMES)}
+        recorded = {source.relative_to(root).as_posix() for _key, _name, source in candidates}
+        if not required.issubset(recorded):
+            raise LinuxBuildError("The packaging distribution is missing a required license component.")
     candidates.sort(key=lambda item: item[0])
-    if not candidates or len(candidates) > 8:
-        raise LinuxBuildError("A pinned build distribution notice set is missing or ambiguous.")
     return distribution, candidates
 
 
+def _read_python_notice_at(directory_fd: int, filename: str) -> bytes | None:
+    """Read an ordinary CPython notice from an already verified directory."""
+    try:
+        entry = os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+    if (not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1
+            or not 0 < entry.st_size <= MAX_NOTICE_FILE_BYTES):
+        raise LinuxBuildError("The setup-python license notice is not a bounded regular file.")
+    fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            opened = os.fstat(fd)
+            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                    or (opened.st_dev, opened.st_ino, opened.st_size)
+                    != (entry.st_dev, entry.st_ino, entry.st_size)):
+                raise LinuxBuildError("The setup-python license notice changed while it was opened.")
+            data = stream.read(MAX_NOTICE_FILE_BYTES + 1)
+            after = os.fstat(fd)
+            if (len(data) != opened.st_size or after.st_nlink != 1
+                    or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                    != (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)):
+                raise LinuxBuildError("The setup-python license notice changed while it was read.")
+            return data
+    finally:
+        os.close(fd)
+
+
 def _python_notice(base_prefix: Path, notices_dir: Path) -> tuple[str, int]:
-    for candidate in _license_candidates(base_prefix):
-        if candidate.is_file() and not _is_reparse(candidate):
-            return _copy_notice(candidate, notices_dir, "Python-LICENSE" + (candidate.suffix or ".txt"))
-    raise LinuxBuildError("The setup-python license notice is unavailable.")
+    """Stage the notice shipped with the hosted CPython interpreter."""
+    major, minor, _patch = PYTHON_VERSION
+    if (sys.implementation.name != "cpython" or tuple(sys.version_info[:3]) != PYTHON_VERSION
+            or base_prefix != Path(sys.base_prefix) or not base_prefix.is_absolute()
+            or ".." in base_prefix.parts):
+        raise LinuxBuildError("The setup-python license runtime identity is invalid.")
+    platlibdir = sys.platlibdir
+    if re.fullmatch(r"[A-Za-z0-9_-]{1,32}", platlibdir) is None:
+        raise LinuxBuildError("The setup-python standard library path is invalid.")
+    thread_suffix = "t" if "t" in sys.abiflags else ""
+    library_parts = (platlibdir, f"python{major}.{minor}{thread_suffix}")
+    stdlib = sysconfig.get_path("stdlib")
+    if not isinstance(stdlib, str) or Path(stdlib) != base_prefix.joinpath(*library_parts):
+        raise LinuxBuildError("The setup-python standard library does not match the runtime prefix.")
+
+    try:
+        with ExitStack() as opened:
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+            def open_dir(path: str, parent_fd: int | None = None) -> int:
+                fd = os.open(path, flags, dir_fd=parent_fd)
+                opened.callback(os.close, fd)
+                return fd
+
+            # Pin every directory before opening the next path component.
+            prefix_fd = open_dir(base_prefix.anchor)
+            for component in base_prefix.parts[1:]:
+                prefix_fd = open_dir(component, prefix_fd)
+            stdlib_fd = prefix_fd
+            for component in library_parts:
+                stdlib_fd = open_dir(component, stdlib_fd)
+
+            # CPython's libinstall target puts the complete LICENSE here.
+            candidates = ((stdlib_fd, "LICENSE.txt"), (prefix_fd, "LICENSE.txt"),
+                          (prefix_fd, "LICENSE"), (prefix_fd, "LICENSE.md"))
+            for directory_fd, filename in candidates:
+                data = _read_python_notice_at(directory_fd, filename)
+                if data is not None:
+                    name = "Python-LICENSE" + (Path(filename).suffix or ".txt")
+                    break
+            else:
+                raise LinuxBuildError("The setup-python license notice is unavailable.")
+    except OSError:
+        raise LinuxBuildError("The setup-python license notice could not be read safely.") from None
+
+    _write_exclusive(notices_dir / name, data)
+    return name, len(data)
 
 
 def _verify_pinned_distributions() -> None:
@@ -448,10 +551,8 @@ def _prepare_notices(notices_dir: Path) -> None:
     staged = [_python_notice(Path(sys.base_prefix), notices_dir)]
     tcl_tk_notices, tcl_tk_sources = _tcl_tk_notices(notices_dir)
     staged.extend(tcl_tk_notices)
-    for project, distribution_name, version, _filename, _digest in PINNED_WHEELS:
-        distribution, candidates = _distribution_license_files(distribution_name)
-        if distribution.version != version:
-            raise LinuxBuildError("A build distribution version differs from its fixed pin.")
+    for project, distribution_name, _version, _filename, _digest in PINNED_WHEELS:
+        _distribution, candidates = _distribution_license_files(distribution_name)
         for index, (_sort_key, source_name, source) in enumerate(candidates, start=1):
             safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", source_name)
             name = f"{project}-Notice-{index:02d}-{safe_name}"
@@ -814,12 +915,25 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
     elf_paths = frozenset(path.resolve(strict=True) for path in elf_files)
     python_exports = None
     accepted_python_api_warnings = 0
+    unversioned_soname_advisories = 0
     redundant_dependency_advisories = 0
     for line in stderr_lines:
         folded = line.casefold()
         if (folded.startswith("dpkg-shlibdeps: warning:")
                 and "package could avoid a useless dependency" in folded):
             redundant_dependency_advisories += 1
+            continue
+        unversioned_warning = re.fullmatch(
+            r"dpkg-shlibdeps: warning: can't extract name and version from library name "
+            r"'(?P<soname>lib[A-Za-z0-9_+.-]+\.so)'",
+            line,
+        )
+        if unversioned_warning is not None:
+            soname = unversioned_warning.group("soname")
+            # dpkg also recognizes <name>-<version>.so as a versioned SONAME.
+            if soname not in sonames or re.search(r"-[0-9].*\.so$", soname):
+                raise LinuxBuildError("The ELF resolver reported an unverified SONAME advisory.")
+            unversioned_soname_advisories += 1
             continue
         if "symbol " in folded and " found in none of the libraries" in folded:
             if python_exports is None:
@@ -853,6 +967,11 @@ def _debian_dependencies(app_root: Path, workspace: Path) -> str:
             raise LinuxBuildError("An explicit Linux runtime dependency is invalid.")
         if package not in included_names:
             explicit.append(package)
+    if unversioned_soname_advisories:
+        sys.stderr.write(
+            f"dpkg-shlibdeps verified unversioned bundled SONAME advisories: "
+            f"{unversioned_soname_advisories}.\n"
+        )
     return ", ".join(parts + explicit)
 
 
@@ -1130,3 +1249,4 @@ if __name__ == "__main__":
 
 # OpenAI-Codex_linux_packaging
 # OpenAI-Codex_LinuxPack
+# Signature: OpenAI-Codex_SourceCode04

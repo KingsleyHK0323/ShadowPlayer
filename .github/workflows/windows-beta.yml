@@ -359,14 +359,71 @@ jobs:
             @{ Name = 'Tcl-license.terms'; Uri = 'https://raw.githubusercontent.com/tcltk/tcl/a7588d4ee47426fd2720fd76f3da38f91114b75f/license.terms'; Sha256 = 'c0a69a2bfd757361ec7e6143973b103c90409316b49e9c88db26ad6388e79f16'; Bytes = 2255 },
             @{ Name = 'Tk-license.terms'; Uri = 'https://raw.githubusercontent.com/tcltk/tk/f786c008833e5594ecdb6c7c6645315acadc84e3/license.terms'; Sha256 = '2cde822b93ca16ae535c954b7dfe658b4ad10df2a193628d1b358f1765e8b198'; Bytes = 2267 }
           )
-          foreach ($source in $sources) {
-            $destination = Join-Path $env:TCLTK_LICENSE_DIRECTORY $source.Name
-            $statusCode = 0
-            $response = Invoke-WebRequest -Uri $source.Uri -Method Get -MaximumRedirection 0 -TimeoutSec 20 -OutFile $destination -PassThru -ErrorAction Stop
-            if ($response.StatusCode -ne 200) { throw "The pinned license source returned HTTP $($response.StatusCode)." }
-            $actualBytes = (Get-Item -LiteralPath $destination).Length
-            $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash.ToLowerInvariant()
-            if ($actualBytes -ne $source.Bytes -or $actualHash -cne $source.Sha256) { throw "Pinned license verification failed for $($source.Name)." }
+          # OpenAI-Codex_GitHubREPOManager02
+          $transientStatusCodes = @(408, 429, 500, 502, 503, 504)
+          $handler = [Net.Http.HttpClientHandler]::new()
+          $handler.AllowAutoRedirect = $false
+          $client = [Net.Http.HttpClient]::new($handler)
+          try {
+            foreach ($source in $sources) {
+              for ($attempt = 1; $attempt -le 3; $attempt++) {
+                $response = $null
+                $timeout = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(20))
+                $retryReason = $null
+                $statusCode = 0
+                # One extra byte detects oversized content without buffering the full response.
+                $buffer = [byte[]]::new($source.Bytes + 1)
+                $actualBytes = 0
+                try {
+                  $response = $client.GetAsync($source.Uri, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $timeout.Token).GetAwaiter().GetResult()
+                  $statusCode = [int]$response.StatusCode
+                  if ($statusCode -eq 200) {
+                    $body = $response.Content.ReadAsStream($timeout.Token)
+                    while ($actualBytes -lt $buffer.Length) {
+                      $read = $body.ReadAsync($buffer, $actualBytes, ($buffer.Length - $actualBytes), $timeout.Token).GetAwaiter().GetResult()
+                      if ($read -eq 0) { break }
+                      $actualBytes += $read
+                    }
+                  }
+                } catch {
+                  $failure = $_.Exception
+                  while ($null -ne $failure -and $failure -isnot [OperationCanceledException]) {
+                    $failure = $failure.InnerException
+                  }
+                  if (-not $timeout.IsCancellationRequested -or $null -eq $failure) {
+                    throw "The pinned license request failed for $($source.Name)."
+                  }
+                  $retryReason = 'request timeout'
+                } finally {
+                  if ($null -ne $response) { $response.Dispose() }
+                  $timeout.Dispose()
+                }
+
+                if ($transientStatusCodes -contains $statusCode) { $retryReason = "HTTP $statusCode" }
+                if ($null -ne $retryReason) {
+                  if ($attempt -eq 3) { throw "The pinned license request failed for $($source.Name) after three attempts ($retryReason)." }
+                  Write-Warning "Retrying $($source.Name) after $retryReason (attempt $attempt of 3)."
+                  Start-Sleep -Seconds $attempt
+                  continue
+                }
+                if ($statusCode -ne 200) { throw "The pinned license source returned HTTP $statusCode." }
+                if ($actualBytes -ne $source.Bytes) { throw "Pinned license size verification failed for $($source.Name)." }
+
+                $licenseBytes = [byte[]]$buffer[0..($actualBytes - 1)]
+                $actualHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($licenseBytes)).ToLowerInvariant()
+                if ($actualHash -cne $source.Sha256) { throw "Pinned license SHA-256 verification failed for $($source.Name)." }
+                $destination = Join-Path $env:TCLTK_LICENSE_DIRECTORY $source.Name
+                $output = [IO.File]::Open($destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                try {
+                  $output.Write($licenseBytes, 0, $licenseBytes.Length)
+                } finally {
+                  $output.Dispose()
+                }
+                break
+              }
+            }
+          } finally {
+            $client.Dispose()
           }
           $actualNames = [string[]]@(Get-ChildItem -LiteralPath $env:TCLTK_LICENSE_DIRECTORY -File | ForEach-Object { $_.Name })
           [Array]::Sort($actualNames, [StringComparer]::Ordinal)

@@ -1,5 +1,11 @@
 # Change Log
 
+## Unreleased — Cross-platform package license verification
+
+- At `9da20da`, Linux reported 1,862 tests with 3 skipped. All six app pages passed under Xvfb, including the Teach canvas opening RGB check. Scoped capture and first-party Practice passed. XI2 protocol negotiation passed without a selected physical device. The seven-file synthetic exchange passed across Ubuntu → Windows → Ubuntu. Package assembly stopped after PyInstaller because the Python standard-library license notice could not be found. [Linux hosted run 51952053468](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51952053468)
+- At the same commit, Windows reported 1,862 tests with 25 skipped. All five hosted UI checks and the five-seed synthetic baseline passed. Packaging stopped when the official Tcl/Tk license download returned HTTP 503. [Windows hosted run 51952053398](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51952053398)
+- Update the Linux Python standard-library license lookup. Add bounded retries for transient Windows license downloads. Keep required license verification as a package gate. <!-- OpenAI-Codex_SourceCode01 -->
+
 ## Unreleased — Linux Teach canvas validation
 
 - [Linux hosted run 51948902722](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/51948902722) reported 1,855 Python tests with 3 skipped. Standalone Xvfb capture, input and Practice checks passed. The full app shell failed at Teach canvas capture, and the input check reported XI2 as unavailable.
