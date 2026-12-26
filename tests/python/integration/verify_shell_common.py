@@ -524,6 +524,7 @@ def _check_narrow_monitor_toolbar(root, preview):
         dialogs = {item for item in root.winfo_children() if item.winfo_toplevel() is item}
         if dialogs != original_dialogs:
             raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TAB_OPENED_DIALOG", root, target=name)
+        _check_provider_keyboard_dialog(root, control, original_dialogs)
     finally:
         _resize(root, *original_size, geometry=original_geometry)
         if original_focus is not None and original_focus.winfo_viewable():
@@ -536,6 +537,110 @@ def _check_narrow_monitor_toolbar(root, preview):
             or abs(viewport.xview()[0] - original_view[0]) > 0.01
             or abs(viewport.yview()[0] - original_view[1]) > 0.01):
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TOOLBAR_STATE_NOT_RESTORED", root, target=name)
+
+
+# OpenAI-Codex_SourceCode03
+def _check_provider_keyboard_dialog(root, opener, original_dialogs):
+    """Exercise only the owned Provider dialog without changing settings or invoking a provider."""
+    from _tkinter import ALL_EVENTS, DONT_WAIT
+    from unittest.mock import patch
+    from shadowplayer_worker.providers.ai_assist import MultimodalClient
+    from shadowplayer_worker.providers.ollama_local import OllamaLocalClient
+
+    deadline = time.monotonic() + 5
+
+    def fail(code):
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", code, root, target="monitor_configure_ai")
+
+    trace = _LAYOUT_TRACE.get()
+    check_budget = trace.check_budget if trace is not None else lambda: None
+
+    def pump(condition, code):
+        while _drain_tk_events(root.tk, ALL_EVENTS | DONT_WAIT, check_budget, deadline=deadline):
+            if condition():
+                return
+            # Let the window manager deliver focus or geometry events. OpenAI-Codex_SourceCode02
+            time.sleep(min(0.005, max(0.0, deadline - time.monotonic())))
+        fail(code)
+
+    def owned_dialogs():
+        return [
+            child for child in root.winfo_children()
+            if child not in original_dialogs and child.winfo_name() == "ai_provider_dialog"
+            and child.winfo_toplevel() is child
+        ]
+
+    def named(dialog, name, kind):
+        matches = [child for child in widgets(dialog)
+                   if child.winfo_name() == name and child.winfo_class() == kind]
+        if len(matches) != 1:
+            fail("PROVIDER_CONTROL_NOT_UNIQUE")
+        return matches[0]
+
+    def space(control):
+        control.event_generate("<KeyPress-space>", when="tail")
+        control.event_generate("<KeyRelease-space>", when="tail")
+
+    def open_from_keyboard():
+        if root.focus_get() is not opener:
+            fail("PROVIDER_OPENER_FOCUS")
+        space(opener)
+        pump(lambda: len(owned_dialogs()) == 1, "PROVIDER_DIALOG_NOT_OPEN")
+        dialog = owned_dialogs()[0]
+        provider = named(dialog, "ai_provider", "TCombobox")
+        pump(lambda: root.focus_get() is provider, "PROVIDER_INITIAL_FOCUS")
+        return dialog
+
+    def require_closed():
+        pump(lambda: not owned_dialogs() and root.focus_get() is opener, "PROVIDER_CANCEL_FOCUS")
+        _require_empty_state_action_focus(root, opener, "monitor_configure_ai")
+
+    def block_provider(*_args, **_kwargs):
+        raise AssertionError("Unexpected provider operation")
+
+    try:
+        with patch.object(MultimodalClient, "__init__", side_effect=block_provider) as inference, \
+             patch.object(OllamaLocalClient, "__init__", side_effect=block_provider) as metadata:
+            dialog = open_from_keyboard()
+            provider = named(dialog, "ai_provider", "TCombobox")
+            viewport = named(dialog, "ai_provider_scroll", "Canvas")
+            cancel = named(dialog, "ai_provider_cancel", "TButton")
+            dialog.geometry("360x320")
+            pump(lambda: (dialog.winfo_width(), dialog.winfo_height()) == (360, 320)
+                 and viewport.xview() != (0.0, 1.0) and viewport.yview()[1] < 1.0,
+                 "PROVIDER_SCROLL_RANGE_MISSING")
+            if _inside(cancel, viewport):
+                fail("PROVIDER_CANCEL_ALREADY_VISIBLE")
+
+            visited = {provider}
+            focused = provider
+            while focused is not cancel:
+                focused.event_generate("<KeyPress-Tab>", when="tail")
+                pump(lambda: root.focus_get() is not focused, "PROVIDER_TAB_NO_PROGRESS")
+                focused = root.focus_get()
+                if (focused is None or focused in visited or focused.winfo_toplevel() is not dialog
+                        or not _inside(focused, viewport)):
+                    fail("PROVIDER_TAB_NOT_REVEALED")
+                visited.add(focused)
+            if viewport.xview()[0] <= 0.0 or viewport.yview()[0] <= 0.0:
+                fail("PROVIDER_CANCEL_NOT_SCROLLED")
+
+            # The public button command must reuse the open window and refocus Provider.
+            opener.invoke()
+            pump(lambda: root.focus_get() is provider, "PROVIDER_REUSE_FOCUS")
+            if owned_dialogs() != [dialog]:
+                fail("PROVIDER_DIALOG_REPLACED")
+            provider.event_generate("<KeyPress-Escape>", when="tail")
+            require_closed()
+
+            dialog = open_from_keyboard()
+            named(dialog, "ai_provider_cancel", "TButton").invoke()
+            require_closed()
+            if inference.called or metadata.called:
+                fail("PROVIDER_UNEXPECTED_REQUEST")
+    finally:
+        for dialog in owned_dialogs():
+            dialog.destroy()
 
 
 def _resize(root, width, height, *, geometry=None):

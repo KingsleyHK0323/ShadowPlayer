@@ -3381,6 +3381,100 @@ class ScopeTests(unittest.TestCase):
         self.assertLess(stop, clear)
         self.assertLess(clear, commit)
 
+    def test_native_zip_review_defaults_to_cancel_and_keeps_current_learning_data(self):
+        # OpenAI-Codex_SourceCode03
+        source = Path(__file__).resolve().parents[3] / "src/python/shadowplayer_worker/app/scope_preview.py"
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        functions = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
+        names = (
+            "guard_learning_change", "prepare_learning_file_dialog", "apply_learning_candidate",
+            "load_model", "load_visual_project",
+        )
+        code = compile(ast.Module(body=[functions[name] for name in names], type_ignores=[]),
+                       str(source), "exec")
+        imported_visual_rows = (SimpleNamespace(confirmed_label="Left"),)
+        legacy_bundle = SimpleNamespace(
+            play_style=object(), temporal_policy=None, visual_examples=imported_visual_rows,
+            provenance=SimpleNamespace(package_version=6),
+        )
+        reviewed_legacy_bundle = SimpleNamespace(**vars(legacy_bundle), review_provenance=object())
+        cases = (
+            ("load_model", object(), "Replace local learning data"),
+            ("load_model", legacy_bundle, "Review validated v6 learning bundle"),
+            ("load_model", reviewed_legacy_bundle, "Review validated v8 learning bundle"),
+            ("load_visual_project", legacy_bundle, "Review visual learning bundle"),
+        )
+        for entry, loaded, prompt in cases:
+            with self.subTest(prompt=prompt):
+                root = object()
+                current_model = object()
+                current_projects = (object(),)
+                teaching_consent = SimpleNamespace(get=Mock(return_value=True))
+                events = []
+                env = dict(
+                    root=root, model=current_model, preview_running=True,
+                    visual_project=SimpleNamespace(
+                        examples=current_projects, recorder=SimpleNamespace(state="recording"),
+                    ),
+                    visual_teach_consent=teaching_consent,
+                    comparison_busy=False, ai_review_busy=False, teach_round_busy=False,
+                    learning_change_busy=[False], stop_active_teach_supplement=Mock(return_value=True),
+                    invalidate_comparison_view=Mock(), learning_io_preflight_actions=learning_io_preflight_actions,
+                    update_ai_buttons=Mock(), status=SimpleNamespace(set=Mock()),
+                    learning_replacement_snapshot=Mock(return_value=(current_model, current_projects)),
+                    imitation_strategy=SimpleNamespace(get=Mock(return_value="PlayStyle")),
+                    format_learning_candidate_preview=Mock(return_value="Review this local ZIP."),
+                    confirmed_learning_candidate=confirmed_learning_candidate,
+                    current_configured_secrets=lambda: (),
+                    _contains_configured_secret=scope_module._contains_configured_secret,
+                    visual_bundle_project_groups=scope_module.visual_bundle_project_groups,
+                    _prepare_visual_import=Mock(return_value=(object(),)),
+                    _install_visual_import=Mock(), replace_learning_model=Mock(),
+                    clear=Mock(), start_monitoring=Mock(),
+                )
+
+                def stop_teaching(_message):
+                    events.append("stop teaching")
+                    teaching_consent.get.return_value = False
+
+                def pause_preview():
+                    events.append("pause preview")
+                    env["preview_running"] = False
+
+                def choose_zip(**_kwargs):
+                    events.append("choose ZIP")
+                    return "synthetic.zip"
+
+                def read_zip(_path):
+                    events.append("read ZIP")
+                    return loaded
+
+                def cancel_dialog(_title, _summary, *, parent, default):
+                    events.append("cancel")
+                    self.assertIs(parent, root)
+                    self.assertEqual(default, "cancel")
+                    return False  # The native dialog returns False for Cancel and Escape.
+
+                env.update(
+                    stop_visual_teaching=stop_teaching, pause_monitoring=pause_preview,
+                    filedialog=SimpleNamespace(askopenfilename=choose_zip),
+                    load_local_learning_package=read_zip,
+                    messagebox=SimpleNamespace(askokcancel=Mock(side_effect=cancel_dialog)),
+                )
+                exec(code, env)
+                result = env[entry]()
+                self.assertIs(result, False if entry == "load_visual_project" else None)
+                self.assertEqual(events, ["stop teaching", "pause preview", "choose ZIP", "read ZIP", "cancel"])
+                env["messagebox"].askokcancel.assert_called_once()
+                self.assertEqual(env["messagebox"].askokcancel.call_args.args[0], prompt)
+                self.assertIs(env["model"], current_model)
+                self.assertIs(env["visual_project"].examples, current_projects)
+                self.assertFalse(env["preview_running"])
+                self.assertFalse(teaching_consent.get())
+                self.assertFalse(env["learning_change_busy"][0])
+                for name in ("replace_learning_model", "_install_visual_import", "clear", "start_monitoring"):
+                    env[name].assert_not_called()
 
     def test_scope_reading_output_panel_is_scrollable_and_has_no_duplicate_label(self):
         source_path = (
@@ -7792,6 +7886,107 @@ class ScopeTests(unittest.TestCase):
         fresh = Frame((40, 50, 60))
         self.assertIs(_ai_reading_baseline_for_request(fresh, scope, scope, 2, 3, 20, 30), fresh)
 
+    def test_provider_focus_reuse_and_cancel_respect_current_window_and_page(self):
+        # OpenAI-Codex_SourceCode03
+        root, dialog, provider, opener = Mock(), Mock(), Mock(), Mock()
+        active = [True]
+        page = ["monitor"]
+        dialog.winfo_viewable.return_value = True
+        opener.winfo_viewable.return_value = True
+        opener.winfo_toplevel.return_value = root
+        provider.winfo_toplevel.return_value = dialog
+        opener.master = root
+        opener.winfo_rootx.return_value = opener.winfo_rooty.return_value = 20
+        opener.winfo_width.return_value = opener.winfo_height.return_value = 30
+        root.winfo_rootx.return_value = root.winfo_rooty.return_value = 0
+        root.winfo_width.return_value = root.winfo_height.return_value = 100
+        root.focus_get.return_value = opener
+        callbacks = []
+        root.after_idle.side_effect = callbacks.append
+
+        def close():
+            active[0] = False
+            root.focus_get.return_value = root
+
+        focus_provider, cancel = scope_module._bind_ai_provider_focus(
+            root, dialog, provider, current=lambda: active[0], closed=lambda: not active[0],
+            page=lambda: page[0], close=close, tcl_error=RuntimeError,
+        )
+        focus_provider(opener)
+        callbacks.pop(0)()
+        provider.focus_set.assert_called_once()
+        root.focus_get.return_value = provider
+        focus_provider(opener)
+        callbacks.pop(0)()
+        self.assertEqual(provider.focus_set.call_count, 2)
+        focus_provider(opener)
+        foreign = Mock()
+        root.focus_get.return_value = foreign
+        callbacks.pop(0)()
+        self.assertEqual(provider.focus_set.call_count, 2)
+        self.assertEqual(dialog.lift.call_count, 2)
+
+        for destination, root_width, closed_again in (
+            ("monitor", 100, True), ("ai_assist", 100, True),
+            ("monitor", 40, True), ("monitor", 100, False),
+        ):
+            with self.subTest(page=destination, width=root_width, closed=closed_again):
+                active[0] = True
+                page[0] = "monitor"
+                root.winfo_width.return_value = root_width
+                root.focus_get.return_value = provider
+                opener.reset_mock()
+                self.assertEqual(cancel(), "break")
+                self.assertFalse(active[0])
+                page[0] = destination
+                active[0] = not closed_again
+                callbacks.pop(0)()
+                if destination == "monitor" and root_width == 100 and closed_again:
+                    opener.focus_set.assert_called_once()
+                else:
+                    opener.focus_set.assert_not_called()
+
+    def test_provider_cancel_and_escape_close_even_when_focus_cannot_be_resolved(self):
+        # OpenAI-Codex_SourceCode02
+        class SyntheticTclError(Exception):
+            pass
+
+        for focus_error in (KeyError, SyntheticTclError):
+            for via_escape in (False, True):
+                for fail_on_cancel in (False, True):
+                    with self.subTest(error=focus_error, escape=via_escape, on_cancel=fail_on_cancel):
+                        root, dialog, provider, opener = Mock(), Mock(), Mock(), Mock()
+                        opener.winfo_toplevel.return_value = root
+                        provider.winfo_toplevel.return_value = dialog
+                        root.focus_get.return_value = opener
+                        close = Mock()
+                        focus_provider, cancel = scope_module._bind_ai_provider_focus(
+                            root, dialog, provider, current=lambda: not close.called,
+                            closed=lambda: close.called, page=lambda: "monitor",
+                            close=close, tcl_error=SyntheticTclError,
+                        )
+                        focus_provider(opener)
+                        queued_focus = root.after_idle.call_args.args[0]
+                        root.after_idle.reset_mock()
+                        root.focus_get.return_value = provider
+                        if fail_on_cancel:
+                            root.focus_get.side_effect = focus_error("synthetic focus query")
+
+                        args = (SimpleNamespace(widget=provider),) if via_escape else ()
+                        self.assertEqual(cancel(*args), "break")
+                        close.assert_called_once_with()
+                        if fail_on_cancel:
+                            root.after_idle.assert_not_called()
+                        else:
+                            root.after_idle.assert_called_once()
+                            root.focus_get.side_effect = focus_error("synthetic late focus query")
+                            root.after_idle.call_args.args[0]()
+
+                        queued_focus()
+                        opener.focus_set.assert_not_called()
+                        provider.focus_set.assert_not_called()
+                        dialog.lift.assert_not_called()
+
     def test_ai_key_manager_model_choices_are_session_scoped_and_explicit(self):
         from shadowplayer_worker.providers.ai_assist import (
             OPENROUTER_FREE_LABEL, PROVIDER_LABELS, ProviderConfig, ProviderError,
@@ -7836,6 +8031,9 @@ class ScopeTests(unittest.TestCase):
                 self.exists = True
                 self.protocols = {}
                 widgets.append(self)
+
+            def winfo_children(self):
+                return ()
 
             def grid(self, **_kwargs):
                 pass
@@ -7890,6 +8088,9 @@ class ScopeTests(unittest.TestCase):
             messagebox=SimpleNamespace(showerror=Mock()),
             VerifiedLocalModel=VerifiedLocalModel,
             applying_local_model=[False],
+            linux_api=None,
+            _create_ai_provider_viewport=lambda *_args: (object(), Widget()),
+            _bind_ai_provider_focus=lambda *_args, close, **_kwargs: (Mock(), close),
         )
         factory = ast.parse(
             "def factory():\n"
@@ -8047,6 +8248,9 @@ class ScopeTests(unittest.TestCase):
                 self.protocols = {}
                 widgets.append(self)
 
+            def winfo_children(self):
+                return ()
+
             def grid(self, **_kwargs):
                 pass
 
@@ -8159,6 +8363,9 @@ class ScopeTests(unittest.TestCase):
             current_configured_secrets=lambda: (),
             Empty=Empty, Queue=Queue, Thread=ImmediateThread, Event=Event,
             BoundedSemaphore=BoundedSemaphore,
+            linux_api=None,
+            _create_ai_provider_viewport=lambda *_args: (object(), Widget()),
+            _bind_ai_provider_focus=lambda *_args, close, **_kwargs: (Mock(), close),
         )
         factory = ast.parse(
             "def factory():\n"
@@ -10912,6 +11119,123 @@ class TeachTimingNavigationTests(unittest.TestCase):
 
 
 class OneDirectionActionCallbackTests(unittest.TestCase):
+    # OpenAI-Codex_SourceCode01
+    def test_scope_check_updates_direction_controls_once_at_frame_expiry(self):
+        from shadowplayer_worker.app.window_action_ui import KeyboardDirectionSuggestion, OneDirectionActionPanel
+        from shadowplayer_worker.devices.window_action import (
+            Direction, MAX_CAPTURE_AGE_SECONDS, OutcomeCode, WindowActionContext,
+            WindowActionGate, WindowIdentitySnapshot,
+        )
+
+        source = inspect.getsource(scope_module.main)
+        main = next(node for node in ast.parse(source).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = {"check", "update_one_direction_controls"}
+        callbacks = [node for node in ast.walk(main)
+                     if isinstance(node, ast.FunctionDef) and node.name in names]
+        self.assertEqual({node.name for node in callbacks}, names)
+        code = compile(ast.Module(body=callbacks, type_ignores=[]), "<direction expiry callbacks>", "exec")
+
+        class Button:
+            def __init__(self):
+                self.disabled = True
+                self.writes = []
+
+            def instate(self, spec):
+                if spec != ("!disabled",):
+                    raise AssertionError("Unexpected ttk state check")
+                return not self.disabled
+
+            def configure(self, *, state):
+                self.disabled = state == "disabled"
+                self.writes.append(state)
+
+        bounds = (0, 0, 800, 600)
+        geometry = make_window_geometry(
+            (480, 300), (100, 100), (580, 400), 96, 1, bounds,
+            (MonitorGeometry(1, bounds, True),),
+        )
+        target = WindowIdentitySnapshot(
+            300, 200, 201, "Synthetic window", "SyntheticWindow", (480, 300), geometry,
+        )
+        self.assertEqual(MAX_CAPTURE_AGE_SECONDS, 10.0)
+        captured_at = 10.0
+        expires_at = captured_at + 10.0
+        suggestion = KeyboardDirectionSuggestion("supported", "keyboard", "supported", 2, -1, object())
+
+        for scenario in ("ready", "pending", "ungranted", "display"):
+            with self.subTest(scenario=scenario):
+                selected_window = scenario in ("ready", "pending")
+                scope_mode = "selected_window" if selected_window else None
+                if scenario == "display":
+                    scope_mode = "one_shot_region"
+                clock = Mock(return_value=expires_at - 0.001)
+                adapter = Mock()
+                panel = OneDirectionActionPanel(
+                    WindowActionGate(clock=clock), adapter,
+                    context_provider=lambda direction: WindowActionContext(
+                        target, 100, (0, 0, 480, 300), (), 4, 12, direction, captured_at,
+                    ) if selected_window else None,
+                    keyboard_suggestion_provider=lambda: suggestion if selected_window else None,
+                    revoke_capabilities=Mock(return_value=True),
+                    clear_observation=Mock(return_value=True),
+                )
+                manual = {direction.value.title(): Button() for direction in Direction}
+                keyboard = Button()
+                buttons = (*manual.values(), keyboard)
+                status = Mock()
+                namespace = {
+                    "active_page": "monitor",
+                    "preview_running": False,
+                    "visual_scope_mode": scope_mode,
+                    "target": target if selected_window else None,
+                    "frame": object() if selected_window or scenario == "display" else None,
+                    "source_label": "Synthetic source",
+                    "visual_frame_captured_at_monotonic": captured_at if scope_mode else None,
+                    "one_direction_action_panel": panel,
+                    "one_direction_buttons": manual,
+                    "one_direction_keyboard_button": keyboard,
+                    "one_direction_status": status,
+                    "MAX_CAPTURE_AGE_SECONDS": MAX_CAPTURE_AGE_SECONDS,
+                    "monotonic": clock,
+                    "_current_visual_source_is_current": Mock(return_value=True),
+                    "check_location_preview": Mock(),
+                    "clear": Mock(),
+                }
+                exec(code, namespace)
+                namespace["update_one_direction_controls"]()
+                self.assertTrue(all(button.disabled != selected_window for button in buttons))
+                if scenario == "pending":
+                    prompt = panel.prepare_keyboard_suggestion()
+                    self.assertIsNotNone(prompt)
+                    self.assertEqual(prompt.default_button, "Cancel")
+
+                status.reset_mock()
+                for button in buttons:
+                    button.writes.clear()
+                namespace["check"]()
+                status.set.assert_not_called()
+                self.assertTrue(all(button.writes == [] for button in buttons))
+
+                clock.return_value = expires_at
+                namespace["check"]()
+                self.assertTrue(all(button.disabled for button in buttons))
+                expected_writes = ["disabled"] if selected_window else []
+                self.assertTrue(all(button.writes == expected_writes for button in buttons))
+                if scenario == "ready":
+                    status.set.assert_called_once_with("Pause a current authorized frame before choosing a direction.")
+                else:
+                    status.set.assert_not_called()
+
+                clock.return_value = expires_at + 0.25
+                namespace["check"]()
+                self.assertTrue(all(button.writes == expected_writes for button in buttons))
+                self.assertEqual(status.set.call_count, 1 if scenario == "ready" else 0)
+                if scenario == "pending":
+                    self.assertEqual(panel.confirm(prompt, True).code, OutcomeCode.EXPIRED)
+                adapter._request_target_foreground.assert_not_called()
+                adapter._post_direction.assert_not_called()
+
     def test_panel_result_messages_survive_button_refresh(self):
         source = inspect.getsource(scope_module.main)
         main = next(node for node in ast.parse(source).body

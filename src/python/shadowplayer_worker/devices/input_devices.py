@@ -16,6 +16,10 @@ SOURCE_SHARED_POINTER = "Mouse / touchpad pointer"
 SOURCE_TOUCHSCREEN = "Touchscreen"
 SOURCE_STYLUS = "Stylus / pen"
 
+# OpenAI-Codex_SourceCode04: these status keys are shared with the Teach renderer.
+TOUCHSCREEN_RECONNECT_STATUS = "Touchscreen disconnected. Waiting for a new touch on the focused canvas."
+PEN_RECONNECT_STATUS = "Pen disconnected. Waiting for a new pen contact on the focused canvas."
+
 JOYSTICK_SOURCES = (
     "Game controller",
     "Steering wheel",
@@ -1250,6 +1254,18 @@ class InputDeviceSession:
         self.pointers.update(PointerInput("mouse", 0, float(x), float(y), True))
         self._refresh_pointer_snapshot(time.monotonic())
 
+    def cancel_shared_pointer(self):
+        """End canvas-local mouse and touchpad input without recording a release."""
+        if not self.active or SOURCE_SHARED_POINTER not in self.enabled_sources:
+            return
+        self.pointers.clear_source("mouse")
+        self.pointers.clear_source("touchpad")
+        release = self._teach_pointer_release
+        if release is not None and release[0] == SOURCE_SHARED_POINTER:
+            self._teach_pointer_release = None
+        # Refresh even after the last contact ended so a prior release snapshot expires.
+        self._refresh_pointer_snapshot(time.monotonic())
+
     def clear_pointer(self):
         self.pointers.clear()
         self._teach_pointer_release = None
@@ -1308,6 +1324,7 @@ class InputDeviceSession:
                     )
                     self._pointer_unavailable_sources = frozenset(pointer_sources)
                     self.unavailable_sources = self._pointer_unavailable_sources
+        waiting_pointer_sources = frozenset()
         if self.pointer_bridge is not None:
             drain = getattr(self.pointer_bridge, "drain", None)
             if callable(drain):
@@ -1323,6 +1340,16 @@ class InputDeviceSession:
                     self.status["pointer"] = (
                         f"unavailable ({type(error).__name__}); no typed pointer input is active"
                     )
+                else:
+                    try:
+                        reported_waiting = getattr(self.pointer_bridge, "waiting_pointer_sources", None)
+                    except Exception:
+                        reported_waiting = None  # Optional presentation data cannot change the input result.
+                    if type(reported_waiting) is frozenset:
+                        waiting_pointer_sources = frozenset(
+                            source for source in reported_waiting
+                            if type(source) is str and source in (SOURCE_TOUCHSCREEN, SOURCE_STYLUS)
+                        )
             bridge_unavailable = getattr(self.pointer_bridge, "unavailable_sources", None)
             if bridge_unavailable is not None:
                 try:
@@ -1380,10 +1407,17 @@ class InputDeviceSession:
         self.last_joystick_conflict = _has_opposing_components(joystick_components)
         if SOURCE_SHARED_POINTER in self.enabled_sources:
             self.status.setdefault("pointer", "Mouse and touchpad share one pointer path on the focused canvas.")
+        waiting_pointer_sources -= self._pointer_unavailable_sources
         if SOURCE_TOUCHSCREEN in self.enabled_sources:
-            self.status.setdefault("touchscreen", "Touchscreen input is limited to the focused canvas.")
+            self.status["touchscreen"] = (
+                TOUCHSCREEN_RECONNECT_STATUS if SOURCE_TOUCHSCREEN in waiting_pointer_sources
+                else "Touchscreen input is limited to the focused canvas."
+            )
         if SOURCE_STYLUS in self.enabled_sources:
-            self.status.setdefault("stylus", "Stylus input is limited to the focused canvas.")
+            self.status["stylus"] = (
+                PEN_RECONNECT_STATUS if SOURCE_STYLUS in waiting_pointer_sources
+                else "Stylus input is limited to the focused canvas."
+            )
         pointer_controls = self.pointers.controls_by_source(paddle_x, canvas_width)
         self.last_pointer_conflict = self.pointers.has_opposing_controls(paddle_x, canvas_width)
         if pointer_controls:
@@ -1480,3 +1514,4 @@ class InputDeviceSession:
 # Signature: OpenAI-Codex_LinuxInputs
 # Signature: OpenAI-Codex_LinuxCore
 # Signature: OpenAI-Codex_SourceCode05
+# Signature: OpenAI-Codex_SourceCode04

@@ -1461,6 +1461,72 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertEqual(tuple(destination.iterdir()), ())
         self.assertFalse(any(path.name.startswith(".shadowplayer-batch-") for path in self.root.iterdir()))
 
+    # OpenAI-Codex_SourceCode05
+    def test_recovery_plan_bounds_only_the_selected_subtree_without_reading_data(self):
+        selected = self.root / "selected"
+        nested = selected / "nested"
+        nested.mkdir(parents=True)
+        (nested / "data.json").write_bytes(b"synthetic original")
+        outside = self.root / "unselected"
+        outside.mkdir()
+        original_scandir = os.scandir
+        observed = []
+
+        def scoped_scandir(path):
+            path = Path(path)
+            self.assertIn(path, (selected, nested))
+            observed.append(path)
+            return original_scandir(path)
+
+        with (
+            patch.object(workspace_api.os, "scandir", side_effect=scoped_scandir),
+            patch.object(workspace_api, "_read_stable", side_effect=AssertionError("Read file content")),
+        ):
+            plan = workspace_api.plan_recovery(self.root, (selected,))
+        self.assertEqual(plan.paths, (selected,))
+        self.assertEqual(observed, [selected, nested])
+        with patch.object(workspace_api, "MAX_SCAN_ENTRIES", 2):
+            with self.assertRaisesRegex(workspace_api.WorkspaceError, "scan limits"):
+                workspace_api.plan_recovery(self.root, (selected,))
+        with patch.object(workspace_api, "_MAX_RECOVERY_DEPTH", 1):
+            with self.assertRaisesRegex(workspace_api.WorkspaceError, "scan limits"):
+                workspace_api.plan_recovery(self.root, (selected,))
+
+    def test_recovery_plan_rejects_nested_mount_before_scanning_it(self):
+        selected = self.root / "selected"
+        nested = selected / "mounted"
+        nested.mkdir(parents=True)
+        seen = []
+        original_scandir = os.scandir
+
+        def scoped_scandir(path):
+            self.assertEqual(Path(path), selected)
+            seen.append(path)
+            return original_scandir(path)
+
+        with (
+            patch.object(workspace_api, "_recovery_nested_mounts",
+                         return_value=frozenset((Path("selected") / "mounted",))),
+            patch.object(workspace_api.os, "scandir", side_effect=scoped_scandir),
+        ):
+            with self.assertRaisesRegex(workspace_api.RecoveryConflict, "nested mount"):
+                workspace_api.plan_recovery(self.root, (selected,))
+        self.assertEqual(seen, [selected])
+
+    def test_recovery_commit_rejects_a_stale_plan_before_creating_a_bucket(self):
+        selected = self.root / "closed"
+        selected.mkdir()
+        unopened = selected / "unopened.json"
+        unopened.write_bytes(b"{}")
+        plan = workspace_api.plan_recovery(self.root, (selected,))
+        unopened.write_bytes(b'{"longer": true}')
+
+        with self.assertRaises(workspace_api.RecoveryConflict):
+            trash_entries(self.root, (selected,), expected=plan)
+
+        self.assertEqual(unopened.read_bytes(), b'{"longer": true}')
+        self.assertFalse((self.root / ".shadowplayer-trash").exists())
+
     def test_batch_recovery_rolls_back_and_restores_only_selected_item(self):
         first = self.root / "first.json"
         second = self.root / "second.json"

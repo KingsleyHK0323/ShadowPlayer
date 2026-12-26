@@ -755,6 +755,19 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "正在等候已選的指標輸入。請在此畫布移動滑鼠，或保持觸控／手寫筆接觸，直到擷取開始。目前沒有擷取畫面。",
         "正在等待已选的指针输入。请在此画布移动鼠标，或保持触控／手写笔接触，直到采集开始。当前没有采集画面。",
     ),
+    # OpenAI-Codex_SourceCode01
+    "Touchscreen disconnected. Waiting for a new touch on the focused canvas.": (
+        "Touchscreen disconnected. Waiting for a new touch on the focused canvas.",
+        "觸控螢幕已中斷連線。等待已取得焦點的畫布接收新的觸控。",
+        "觸控螢幕已中斷連線。等待已取得焦點的畫布接收新的觸控。",
+        "触摸屏已断开连接。正在等待获得焦点的画布接收新的触摸。",
+    ),
+    "Pen disconnected. Waiting for a new pen contact on the focused canvas.": (
+        "Pen disconnected. Waiting for a new pen contact on the focused canvas.",
+        "觸控筆已中斷連線。等待觸控筆再次接觸已取得焦點的畫布。",
+        "觸控筆已中斷連線。等待觸控筆再次接觸已取得焦點的畫布。",
+        "触控笔已断开连接。正在等待触控笔再次接触获得焦点的画布。",
+    ),
     "Select an available input source before starting the supplement.": (
         "Select an available input source before starting the supplement.",
         "開始補充回合前，請選擇可用的輸入來源。",

@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.app.training_ui import training_palette
@@ -1519,6 +1519,99 @@ class TeachLabelEvidenceTests(unittest.TestCase):
             ),
             (0.0, "manual_game_controller"),
         )
+        session.stop()
+
+    # OpenAI-Codex_SourceCode04
+    def test_teach_canvas_leave_clears_shared_evidence_until_new_in_bounds_motion(self):
+        tree = ast.parse(Path(play.__file__).read_text(encoding="utf-8"))
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = {
+            "canvas_has_focus", "current_continuous_values", "current_teach_state", "sync_teach_input",
+            "sync_pointer_change", "shared_pointer_is_inside_canvas", "cancel_canvas_shared_pointer",
+            "receive_supplement_pointer", "record_canvas_motion",
+        }
+        callbacks = [node for node in main.body
+                     if isinstance(node, ast.FunctionDef) and node.name in names]
+        binding = next(
+            node for node in main.body if isinstance(node, ast.If)
+            and any(isinstance(child, ast.Constant) and child.value == "<Motion>" for child in ast.walk(node))
+        )
+        wrapper = ast.parse("def attach_callbacks():\n    latest_device_control = None").body[0]
+        wrapper.body.extend((*callbacks, binding, *ast.parse("return receive_supplement_pointer").body))
+        fixture = compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])),
+                          "<teach-canvas-pointer>", "exec")
+
+        shared = devices.SOURCE_SHARED_POINTER
+        canvas = Mock()
+        canvas.winfo_width.return_value = 470
+        canvas.winfo_height.return_value = 290
+        root = Mock()
+        root.focus_get.return_value = canvas
+        session = devices.InputDeviceSession()
+        session.configure({shared})
+        history = devices.TimedControlHistory()
+        env = dict(vars(play), root=root, canvas=canvas, input_session=session, timed_controls=history,
+                   game=SimpleNamespace(mode="Teach"), keys=set(), embedded_mode="Teach",
+                   PointerInput=devices.PointerInput, SOURCE_KEYBOARD=devices.SOURCE_KEYBOARD,
+                   combine_controls=devices.combine_controls)
+        exec(fixture, env)
+        native_pointer = env["attach_callbacks"]()
+        handlers = {registered.args[0]: registered.args[1] for registered in canvas.bind.call_args_list}
+        self.assertEqual(set(handlers), {"<Motion>", "<Leave>"})
+
+        aligned = SimpleNamespace(action=0, ambiguous_short_press_interval_skipped=False)
+
+        def label_at(timestamp):
+            control, sources, active = history.at_snapshot(timestamp)
+            directions, present, start, overlap = history.teach_evidence_between(timestamp, timestamp)
+            return play._teach_sample_label(aligned, control, sources, active, directions, present, start, overlap)
+
+        with patch.object(devices.time, "monotonic", return_value=10.0) as clock:
+            session.poll(focused=True, paddle_x=240, canvas_width=480)
+            handlers["<Motion>"](SimpleNamespace(x=360, y=150))
+            self.assertEqual(label_at(10.0), (0.5, "manual_pointer"))
+
+            clock.return_value = 10.01
+            handlers["<Leave>"](SimpleNamespace(x=470, y=150))
+            self.assertIs(root.focus_get(), canvas)
+            self.assertTrue(session.active)
+            self.assertEqual(history.at_snapshot(10.01)[1:], (frozenset(), frozenset()))
+            self.assertIsNone(label_at(10.01))
+            self.assertEqual(label_at(10.0), (0.5, "manual_pointer"))
+
+            clock.return_value = 10.02
+            for x, y in ((470, 150), (-1, 150), (360, 290), (360, -1)):
+                with self.subTest(x=x, y=y):
+                    handlers["<Motion>"](SimpleNamespace(x=x, y=y))
+                    self.assertEqual(session.last_control_values, ())
+                    self.assertIsNone(label_at(10.02))
+            native_pointer(devices.PointerInput("touchpad", 9, 470, 150, True, phase="update"))
+            self.assertEqual(session.last_control_values, ())
+            self.assertIsNone(label_at(10.02))
+
+            clock.return_value = 10.03
+            handlers["<Motion>"](SimpleNamespace(x=120, y=150))
+            self.assertEqual(label_at(10.03), (-0.5, "manual_pointer"))
+
+            clock.return_value = 10.04
+            root.focus_get.return_value = None
+            count = history.count
+            handlers["<Motion>"](SimpleNamespace(x=360, y=150))
+            self.assertEqual(session.last_control_values, ())
+            self.assertEqual(history.count, count)
+
+            clock.return_value = 10.05
+            root.focus_get.return_value = canvas
+            session.configure({shared, devices.SOURCE_KEYBOARD})
+            session.poll(focused=True, paddle_x=240, canvas_width=480)
+            env["keys"].add("Right")
+            aligned.action = 1
+            handlers["<Motion>"](SimpleNamespace(x=360, y=150))
+            clock.return_value = 10.06
+            handlers["<Leave>"](SimpleNamespace(x=470, y=150))
+            self.assertEqual(history.at_snapshot(10.06)[1], {devices.SOURCE_KEYBOARD})
+            self.assertEqual(label_at(10.06), (1, "manual_keyboard"))
         session.stop()
 
     def test_pointer_zero_label_requires_observation_or_normal_release(self):

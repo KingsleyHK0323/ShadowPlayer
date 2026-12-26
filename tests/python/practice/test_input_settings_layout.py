@@ -73,7 +73,10 @@ class InputSettingsLayoutTests(unittest.TestCase):
             source,
         )
         self.assertIn("input_status_label = ttk.Label(footer,", source)
-        self.assertIn("bind_training_variable(input_status_label, input_status)", source)
+        self.assertIn(
+            "bind_training_variable(input_status_label, input_status, renderer=_teach_input_status_text)",
+            source,
+        )
         self.assertIn("bind_training_wrap(input_status_label, dialog, inset=48)", source)
         self.assertIn('dialog.geometry(f"{width}x{height}+{left}+{top}")', source)
         self.assertIn("dialog.minsize(min(width, 760), min(height, 480))", source)
@@ -81,3 +84,4 @@ class InputSettingsLayoutTests(unittest.TestCase):
 
 
 # Signature: OpenAI-Codex
+# Signature: OpenAI-Codex_SourceCode03

@@ -5452,6 +5452,129 @@ def format_teach_comparison_headline(comparison):
     return "\n".join((first, difference + " " + refusal, state + " Zero is an explicit pause/release; unknown is not zero."))
 
 
+# OpenAI-Codex_SourceCode03
+def _create_ai_provider_viewport(tk, ttk, root, dialog, linux_api):
+    from shadowplayer_worker.app.desktop_theme import COLORS
+    from shadowplayer_worker.app.window_placement import configure_settings_dialog
+
+    configure_settings_dialog(root, dialog, linux_api=linux_api)
+    dialog.columnconfigure(0, weight=1)
+    dialog.rowconfigure(0, weight=1)
+    viewport = tk.Canvas(
+        dialog, name="ai_provider_scroll", width=1, height=1, bd=0, highlightthickness=0,
+        background=COLORS["background"],
+    )
+    viewport.grid(row=0, column=0, sticky="nsew")
+    horizontal = ttk.Scrollbar(dialog, orient="horizontal", command=viewport.xview)
+    vertical = ttk.Scrollbar(dialog, orient="vertical", command=viewport.yview)
+    horizontal.grid(row=1, column=0, sticky="ew")
+    vertical.grid(row=0, column=1, sticky="ns")
+    viewport.configure(xscrollcommand=horizontal.set, yscrollcommand=vertical.set)
+    panel = ttk.Frame(viewport, padding=12)
+    window = viewport.create_window(0, 0, window=panel, anchor="nw")
+
+    panel_width = 0
+
+    def resize_panel(event):
+        nonlocal panel_width
+        width = max(440, event.width)
+        if width != panel_width:
+            panel_width = width
+            viewport.itemconfigure(window, width=width)
+
+    def update_scroll_region(_event):
+        bounds = viewport.bbox(window)
+        if bounds is not None:
+            viewport.configure(scrollregion=bounds)
+
+    viewport.bind("<Configure>", resize_panel, add="+")
+    panel.bind("<Configure>", update_scroll_region, add="+")
+    return viewport, panel
+
+
+def _bind_ai_provider_focus(root, dialog, provider, *, current, closed, page, close, tcl_error):
+    opener = None
+    opener_page = None
+    previous_focus = None
+    pending = False
+
+    def owned_focus():
+        focused = root.focus_get()
+        return focused is None or focused.winfo_toplevel() in (root, dialog)
+
+    def apply_focus():
+        nonlocal pending
+        try:
+            if not pending or not current() or not dialog.winfo_viewable():
+                return
+            pending = False
+            if page() == opener_page and owned_focus():
+                if root.focus_get() is not None:
+                    dialog.lift()
+                provider.focus_set()
+        except (tcl_error, KeyError):
+            return
+
+    def focus_provider(new_opener):
+        nonlocal opener, opener_page, previous_focus, pending
+        try:
+            if not current() or not owned_focus():
+                return
+            focused = root.focus_get()
+            if new_opener is not None or opener_page is None:
+                opener, opener_page = new_opener, page()
+                if focused is not None and focused.winfo_toplevel() is root:
+                    previous_focus = focused
+            pending = True
+            root.after_idle(apply_focus)
+        except (tcl_error, KeyError):
+            return
+
+    def mapped(event):
+        if event.widget is dialog and pending:
+            root.after_idle(apply_focus)
+
+    def cancel(_event=None):
+        if not current():
+            return "break"
+        try:
+            may_return = opener is not None and owned_focus()
+        except (tcl_error, KeyError):
+            # A stale Tk focus name must not block closing. OpenAI-Codex_SourceCode02
+            may_return = False
+        close()
+        if may_return:
+            try:
+                root.after_idle(restore_focus)
+            except tcl_error:
+                pass
+        return "break"
+
+    def restore_focus():
+        try:
+            if not closed() or page() != opener_page or not opener.winfo_viewable():
+                return
+            if root.focus_get() not in (None, root, opener, previous_focus):
+                return
+            left, top = opener.winfo_rootx(), opener.winfo_rooty()
+            right, bottom = left + opener.winfo_width(), top + opener.winfo_height()
+            ancestor = opener
+            while ancestor is not root:
+                ancestor = ancestor.master
+                if ancestor is None:
+                    return
+                x, y = ancestor.winfo_rootx(), ancestor.winfo_rooty()
+                if not (x <= left < right <= x + ancestor.winfo_width()
+                        and y <= top < bottom <= y + ancestor.winfo_height()):
+                    return
+            opener.focus_set()
+        except (tcl_error, KeyError):
+            return
+
+    dialog.bind("<Map>", mapped, add="+")
+    return focus_provider, cancel
+
+
 @_thread_dpi_scoped_main
 def main(argv=None, *, _dpi_context_active=False):
     startup_options = parse_startup_options(argv)
@@ -5545,7 +5668,7 @@ def main(argv=None, *, _dpi_context_active=False):
     from shadowplayer_worker.teaching.visual_teaching_session import validate_confirmed_label
     from shadowplayer_worker.app import visual_frame_search_ui as frame_search_ui
     from shadowplayer_worker.app.window_action_ui import OneDirectionActionPanel
-    from shadowplayer_worker.devices.window_action import Direction, WindowActionGate
+    from shadowplayer_worker.devices.window_action import Direction, MAX_CAPTURE_AGE_SECONDS, WindowActionGate
     from shadowplayer_worker.practice.visual_play import main as create_embedded_play
     from shadowplayer_worker.privacy.privacy_notice import (
         LEGAL_LINKS, NOTICE_LAST_UPDATED, NOTICE_VERSION, complete_notice_decision,
@@ -6810,10 +6933,11 @@ def main(argv=None, *, _dpi_context_active=False):
     ai_toolbar_top.pack(fill="x")
     ai_toolbar_bottom = ttk.Frame(ai_toolbar, style="Panel.TFrame")
     ai_toolbar_bottom.pack(fill="x")
-    ttk.Button(
+    monitor_configure_ai_button = ttk.Button(
         ai_toolbar_top, name="monitor_configure_ai", text="Configure AI…",
-        command=lambda: configure_ai(), takefocus=True,
-    ).pack(fill="x", pady=2)
+        command=lambda: configure_ai(monitor_configure_ai_button), takefocus=True,
+    )
+    monitor_configure_ai_button.pack(fill="x", pady=2)
     ai_inspect_button = ttk.Button(ai_toolbar_top, text="AI review selected scope…",
                                    command=lambda: inspect_with_ai())
     ai_inspect_button.pack(fill="x", pady=2)
@@ -6859,7 +6983,7 @@ def main(argv=None, *, _dpi_context_active=False):
     ai_page_toolbar = ttk.Frame(ai_content, style="Panel.TFrame")
     ai_page_toolbar.pack(fill="x", pady=(0, 8))
     ai_page_config_button = ttk.Button(
-        ai_page_toolbar, text="Configure AI…", command=lambda: configure_ai(),
+        ai_page_toolbar, text="Configure AI…", command=lambda: configure_ai(ai_page_config_button),
     )
     ai_page_config_button.pack(side="left", padx=(0, 5))
     ai_page_inspect_button = ttk.Button(
@@ -13626,7 +13750,8 @@ def main(argv=None, *, _dpi_context_active=False):
             pass
         return cleared
 
-    def update_one_direction_controls(message=None):
+    # OpenAI-Codex_SourceCode01
+    def update_one_direction_controls(message=None, *, preserve_pending_message=False):
         panel = one_direction_action_panel
         display_only = visual_scope_mode == "one_shot_region"
         if display_only:
@@ -13661,7 +13786,8 @@ def main(argv=None, *, _dpi_context_active=False):
             one_direction_keyboard_button.configure(
                 state="normal" if suggestion_enabled else "disabled",
             )
-        one_direction_status.set(hint if message is None else message)
+        if not (preserve_pending_message and state is not None and state.pending):
+            one_direction_status.set(hint if message is None else message)
 
     def prepare_selected_window_direction(choice):
         panel = one_direction_action_panel
@@ -15361,10 +15487,11 @@ def main(argv=None, *, _dpi_context_active=False):
             )
             return False
         if not confirmed:
+            # OpenAI-Codex_SourceCode03: default to keeping existing projects in the native dialog.
             accepted = (
                 confirm_scrolled_preview(tk, ttk, root, "Review v7 visual projects", preview_text)
                 if is_v7 else messagebox.askokcancel(
-                    "Review visual learning bundle", preview_text, parent=root,
+                    "Review visual learning bundle", preview_text, parent=root, default="cancel",
                 )
             )
         else:
@@ -16778,7 +16905,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def open_historical_ai_configuration():
         if active_page == "learning_data" and learning_tabs.select() == str(learning_content):
-            configure_ai()
+            configure_ai(historical_config_button)
 
     def open_monitor_from_ai_scope():
         if active_page != "ai_assist":
@@ -17358,13 +17485,13 @@ def main(argv=None, *, _dpi_context_active=False):
                 confirmed = messagebox.askokcancel(
                     "Review validated v8 learning bundle"
                     if getattr(candidate, "review_provenance", None) is not None
-                    else "Review validated v6 learning bundle", preview, parent=root,
+                    else "Review validated v6 learning bundle", preview, parent=root, default="cancel",
                 )
         else:
             confirmed = messagebox.askokcancel(
                 "Replace local learning data",
                 format_learning_candidate_preview(candidate, path, imitation_strategy.get()),
-                parent=root,
+                parent=root, default="cancel",
             )
             if confirmed_learning_candidate(model, candidate, confirmed) is model:
                 confirmed = False
@@ -19500,24 +19627,22 @@ def main(argv=None, *, _dpi_context_active=False):
             )
         update_ai_buttons()
 
-    def configure_ai():
+    def configure_ai(opener=None):
         nonlocal ai_config, ai_local_model_proof
         existing = ai_config_dialog[0]
         if existing is not None:
             try:
                 if existing.winfo_exists():
-                    existing.lift()
-                    existing.focus_set()
+                    existing.focus_provider(opener)
                     return
             except tk.TclError:
                 pass
-        dialog = tk.Toplevel(root)
+        dialog = tk.Toplevel(root, name="ai_provider_dialog")
         ai_config_dialog[0] = dialog
         dialog.title("Configure AI provider")
         dialog.transient(root)
-        panel = ttk.Frame(dialog, padding=12)
-        panel.pack(fill="both", expand=True)
-        ttk.Label(
+        viewport, panel = _create_ai_provider_viewport(tk, ttk, root, dialog, linux_api)
+        description = ttk.Label(
             panel,
             text=(
                 "Text is the default and sends numeric observations only. Vision requires an explicit "
@@ -19528,8 +19653,15 @@ def main(argv=None, *, _dpi_context_active=False):
                 "Cancelling edits does not restore the previous configuration. When returning to Custom, "
                 "check the connection mode and endpoint."
             ),
-            wraplength=540,
-        ).grid(row=0, column=0, columnspan=2, sticky="w")
+            wraplength=416,
+        )
+        description.grid(row=0, column=0, columnspan=2, sticky="w")
+        def wrap_provider_description(event):
+            width = max(1, event.width - 24)
+            if description.winfo_pixels(description.cget("wraplength")) != width:
+                description.configure(wraplength=width)
+
+        panel.bind("<Configure>", wrap_provider_description, add="+")
         initial_provider = ai_config.provider if ai_config else ai_provider_selection[0]
         provider = tk.StringVar(value=PROVIDER_LABELS[initial_provider])
         provider_ids = {label: key for key, label in PROVIDER_LABELS.items()}
@@ -19574,8 +19706,8 @@ def main(argv=None, *, _dpi_context_active=False):
             )
         ttk.Label(panel, text="Provider").grid(row=1, column=0, sticky="w", pady=(8, 2))
         provider_box = ttk.Combobox(
-            panel, textvariable=provider, values=tuple(PROVIDER_LABELS.values()),
-            state="readonly", width=48,
+            panel, name="ai_provider", textvariable=provider,
+            values=tuple(PROVIDER_LABELS.values()), state="readonly", width=48,
         )
         provider_box.grid(row=1, column=1, sticky="ew", pady=(8, 2))
         ttk.Label(panel, text="Connection mode").grid(row=2, column=0, sticky="w", pady=2)
@@ -19602,19 +19734,25 @@ def main(argv=None, *, _dpi_context_active=False):
         ttk.Button(model_panel, text="Clear model", command=clear_model).grid(
             row=0, column=1, padx=(6, 0),
         )
-        ttk.Label(model_panel, textvariable=model_help, wraplength=390).grid(
-            row=1, column=0, columnspan=2, sticky="w",
-        )
-        ttk.Label(model_panel, textvariable=local_model_status, wraplength=390).grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=(3, 1),
-        )
+        model_help_label = ttk.Label(model_panel, textvariable=model_help, wraplength=390)
+        model_help_label.grid(row=1, column=0, columnspan=2, sticky="w")
+        local_status_label = ttk.Label(model_panel, textvariable=local_model_status, wraplength=390)
+        local_status_label.grid(row=2, column=0, columnspan=2, sticky="w", pady=(3, 1))
+
+        def wrap_model_copy(event):
+            width = max(1, event.width)
+            for label in (model_help_label, local_status_label):
+                if label.winfo_pixels(label.cget("wraplength")) != width:
+                    label.configure(wraplength=width)
+
+        model_panel.bind("<Configure>", wrap_model_copy, add="+")
         local_model_box = ttk.Combobox(
             model_panel, textvariable=local_model_choice, values=(),
             state="disabled", width=38,
         )
-        local_model_box.grid(row=3, column=0, sticky="ew", pady=2)
+        local_model_box.grid(row=3, column=0, columnspan=2, sticky="ew", pady=2)
         local_model_actions = ttk.Frame(model_panel)
-        local_model_actions.grid(row=3, column=1, sticky="e", padx=(6, 0), pady=2)
+        local_model_actions.grid(row=4, column=0, columnspan=2, sticky="e", pady=2)
         local_list_button = ttk.Button(
             local_model_actions, text="List installed local models",
             command=lambda: list_installed_local_models(),
@@ -20177,9 +20315,26 @@ def main(argv=None, *, _dpi_context_active=False):
         ttk.Button(panel, text="Privacy & data use…",
                    command=lambda: open_about(dialog)).grid(row=7, column=0, sticky="w", pady=(10, 0))
         ttk.Button(panel, text="Keep in memory", command=save_config).grid(row=7, column=1, sticky="e", pady=(10, 0))
-        dialog.protocol("WM_DELETE_WINDOW", close_config)
+        dialog.focus_provider, cancel_config = _bind_ai_provider_focus(
+            root, dialog, provider_box, current=dialog_is_current,
+            closed=lambda: ai_config_dialog[0] is None, page=lambda: active_page,
+            close=close_config, tcl_error=tk.TclError,
+        )
+        ttk.Button(panel, name="ai_provider_cancel", text="Cancel", command=cancel_config).grid(
+            row=8, column=0, columnspan=2, sticky="e", pady=(6, 0),
+        )
+
+        def bind_focus_reveal(parent):
+            for child in parent.winfo_children():
+                if isinstance(child, (ttk.Combobox, ttk.Entry, ttk.Button)):
+                    monitor_ui.bind_reveal(child, viewport)
+                bind_focus_reveal(child)
+
+        bind_focus_reveal(panel)
+        dialog.protocol("WM_DELETE_WINDOW", cancel_config)
         dialog.bind("<Destroy>", dialog_destroyed, add="+")
-        dialog.bind("<Escape>", lambda _event: close_config())
+        dialog.bind("<Escape>", cancel_config)
+        dialog.focus_provider(opener)
 
     def render_ai_result(result, *, visual_verification=None, source_size=None,
                          png_size=None, frame_change_summary=None,
@@ -22094,6 +22249,14 @@ def main(argv=None, *, _dpi_context_active=False):
                 clear("ShadowPlayer lost foreground focus or the selected source changed; scope was cleared.")
                 return
         check_location_preview()
+        if (active_page == "monitor" and visual_scope_mode == "selected_window"
+                and not preview_running and target is not None and frame is not None
+                and visual_frame_captured_at_monotonic is not None
+                and monotonic() >= visual_frame_captured_at_monotonic + MAX_CAPTURE_AGE_SECONDS
+                and any(button.instate(("!disabled",))
+                        for button in (*one_direction_buttons.values(), one_direction_keyboard_button)
+                        if button is not None)):
+            update_one_direction_controls(preserve_pending_message=True)
 
     scope_check_loop = ScopeCheckLoop(
         root.after, root.after_cancel,

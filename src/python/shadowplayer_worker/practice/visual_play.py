@@ -733,12 +733,18 @@ def _teach_input_status_source(statuses):
 def _teach_input_status_text(source, code=None):
     """Translate fixed device warnings while preserving other reported statuses."""
     from shadowplayer_worker.app.training_ui import training_text
+    from shadowplayer_worker.devices.input_devices import PEN_RECONNECT_STATUS, TOUCHSCREEN_RECONNECT_STATUS
 
     if not source.startswith(_TEACH_INPUT_STATUS_PREFIX):
         return training_text(source, code)
     rows = []
     for row in source.removeprefix(_TEACH_INPUT_STATUS_PREFIX).split("\n"):
         name, _, value = row.partition(": ")
+        # OpenAI-Codex_SourceCode04: translate only exact source and message pairs.
+        if ((name == "touchscreen" and value == TOUCHSCREEN_RECONNECT_STATUS)
+                or (name == "stylus" and value == PEN_RECONNECT_STATUS)):
+            rows.append(training_text(value, code))
+            continue
         reason, _, slot = value.partition(" · ")
         if not slot or reason not in _TEACH_AXIS_STATUS_REASONS:
             rows.append(row)
@@ -1157,7 +1163,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
     from shadowplayer_worker.devices.human_input import HumanInputTimeline, format_quality_summary
     from shadowplayer_worker.devices.input_devices import (
         AxisCalibration, InputDeviceSession, JOYSTICK_AXES, JOYSTICK_SOURCES,
-        JoystickBinding, SOURCE_KEYBOARD, SOURCE_SHARED_POINTER,
+        JoystickBinding, PointerInput, SOURCE_KEYBOARD, SOURCE_SHARED_POINTER,
         SOURCE_STYLUS, SOURCE_TOUCHSCREEN, SUPPORTED_SOURCES,
         TimedControlHistory, Win32CanvasPointerBridge, combine_controls,
     )
@@ -1331,31 +1337,46 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             has_control=latest_device_control is not None,
         )
 
-    def receive_supplement_pointer(event):
+    # OpenAI-Codex_SourceCode04: align pointer entry and withdrawal at the event time.
+    def sync_pointer_change(previous_revision):
         nonlocal latest_device_control
-        previous_revision = input_session.pointer_revision
-        input_session.receive_pointer(event)
         if (input_session.pointer_revision != previous_revision
                 and game is not None
                 and game.mode == "Teach"):
             latest_device_control = input_session.last_control_value
+            if not canvas_has_focus():
+                return
             control, sources, active_sources = current_teach_state()
             sync_teach_input(
                 control, input_session.last_control_at, sources, active_sources,
             )
 
+    def shared_pointer_is_inside_canvas(x, y):
+        return (canvas_has_focus()
+                and 0 <= x < min(WIDTH, canvas.winfo_width())
+                and 0 <= y < min(HEIGHT, canvas.winfo_height()))
+
+    def cancel_canvas_shared_pointer(_event=None):
+        previous_revision = input_session.pointer_revision
+        input_session.cancel_shared_pointer()
+        sync_pointer_change(previous_revision)
+
+    def receive_supplement_pointer(event):
+        if (isinstance(event, PointerInput) and event.source in ("mouse", "touchpad")
+                and event.contact and not shared_pointer_is_inside_canvas(event.x, event.y)):
+            cancel_canvas_shared_pointer()
+            return
+        previous_revision = input_session.pointer_revision
+        input_session.receive_pointer(event)
+        sync_pointer_change(previous_revision)
+
     def record_canvas_motion(event):
-        nonlocal latest_device_control
+        if not shared_pointer_is_inside_canvas(event.x, event.y):
+            cancel_canvas_shared_pointer()
+            return
         previous_revision = input_session.pointer_revision
         input_session.record_shared_pointer(event.x, event.y)
-        if (input_session.pointer_revision != previous_revision
-                and game is not None
-                and game.mode == "Teach"):
-            latest_device_control = input_session.last_control_value
-            control, sources, active_sources = current_teach_state()
-            sync_teach_input(
-                control, input_session.last_control_at, sources, active_sources,
-            )
+        sync_pointer_change(previous_revision)
 
     if embedded_mode == "Teach":
         if sys.platform == "win32":
@@ -2076,13 +2097,16 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                 paddle_x=240, canvas_width=WIDTH,
             )
             last_device_poll_at = time.monotonic()
+            detail = _teach_input_status_source(input_session.status)
             if input_session.selected_sources_are_unavailable:
                 stop(
                     "Supplement input sources are unavailable.",
                     supplement_reason="unavailable",
-                    input_status_detail=_teach_input_status_source(input_session.status),
+                    input_status_detail=detail,
                 )
                 return
+            if detail is not None:
+                input_status.set(detail)
             _control, available_sources, _active = current_teach_state()
             if not available_sources:
                 status.set(
@@ -2377,6 +2401,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
     canvas.bind("<KeyRelease>", key_up)
     if embedded_mode == "Teach":
         canvas.bind("<Motion>", record_canvas_motion)
+        canvas.bind("<Leave>", cancel_canvas_shared_pointer)
     canvas.bind("<FocusOut>", lambda _: stop(
         "Focus lost. Start a new round.", supplement_reason="focus",
     ))

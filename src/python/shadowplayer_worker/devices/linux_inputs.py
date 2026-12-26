@@ -326,6 +326,7 @@ class LinuxCanvasPointerBridge:
         self._events = []
         self._active = set()
         self._lost_devices = set()
+        self._waiting_pointer_sources: set[str] = set()
         self._last_read_at = None
         self._selected = frozenset()
         self._failed = False
@@ -344,6 +345,26 @@ class LinuxCanvasPointerBridge:
                 self._selected.intersection((SOURCE_TOUCHSCREEN, SOURCE_STYLUS))
             )
 
+    @property
+    def waiting_pointer_sources(self) -> frozenset[str]:
+        """Read the disconnected source groups still waiting for a canvas contact."""
+        with self._lock:
+            stop_event = self._stop_event
+            if (not self._waiting_pointer_sources or self._failed
+                    or stop_event is None or stop_event.is_set()):
+                return frozenset()
+        # The live focus and source getters run on the canvas thread, outside the reader lock.
+        try:
+            if self.get_focus() is not True:
+                return frozenset()
+            current_sources = validate_sources(self.get_enabled_sources())
+        except Exception:
+            return frozenset()
+        with self._lock:
+            if self._failed or self._stop_event is not stop_event or stop_event.is_set():
+                return frozenset()
+            return frozenset(self._waiting_pointer_sources.intersection(current_sources))
+
     def install(self, canvas_xid: int, enabled_sources=None) -> str:
         if type(canvas_xid) is not int or canvas_xid <= 0:
             raise ValueError("A valid owned canvas XID is required")
@@ -355,10 +376,11 @@ class LinuxCanvasPointerBridge:
         )
         # Shared mouse and touchpad motion already arrives through Tk Canvas bindings.
         pointer_sources = selected.intersection((SOURCE_TOUCHSCREEN, SOURCE_STYLUS))
-        if not pointer_sources:
-            return "Shared mouse and touchpad input uses the focused Tk canvas."
-        stop_event = Event()
         with self._lock:
+            self._waiting_pointer_sources.clear()
+            if not pointer_sources:
+                return "Shared mouse and touchpad input uses the focused Tk canvas."
+            stop_event = Event()
             self._events.clear()
             self._active.clear()
             self._lost_devices.clear()
@@ -410,7 +432,14 @@ class LinuxCanvasPointerBridge:
                                 or type(event.device_id) is not int or not 1 < event.device_id <= 0xFFFF):
                             raise ValueError("Canvas-scoped XI2 device loss is invalid")
                         key = (event.source, event.device_id)
-                        self._lost_devices.add(key)
+                        if key not in self._lost_devices:
+                            self._lost_devices.add(key)
+                            if not any(
+                                source == event.source
+                                and _xi2_device_key(source, pointer_id) not in self._lost_devices
+                                for source, pointer_id in self._active
+                            ):
+                                self._waiting_pointer_sources.add(_POINTER_SOURCE_GROUP[event.source])
                         self._events[:] = [
                             item for item in self._events
                             if _xi2_device_key(item.source, item.pointer_id) != key
@@ -472,6 +501,7 @@ class LinuxCanvasPointerBridge:
             if self._stop_event is not None:
                 self._stop_event.set()
             self._events.clear()
+            self._waiting_pointer_sources.clear()
             active = tuple(self._active)
             self._active.clear()
         self._cancel_contacts(active)
@@ -490,6 +520,7 @@ class LinuxCanvasPointerBridge:
             return 0
         with self._lock:
             stop_event = self._stop_event
+            self._waiting_pointer_sources.intersection_update(current_sources)
             # A blocked X reply must not let Teach continue from the last position.
             if ((self._active or self._events) and self._last_read_at is not None
                     and monotonic() - self._last_read_at >= _POINTER_READER_STALE_SECONDS):
@@ -507,7 +538,8 @@ class LinuxCanvasPointerBridge:
                 if self.get_focus() is not True:
                     self._revoke_focus()
                     break
-                if _POINTER_SOURCE_GROUP.get(event.source) not in current_sources:
+                source_group = _POINTER_SOURCE_GROUP.get(event.source)
+                if source_group not in current_sources:
                     continue
                 key = (event.source, event.pointer_id)
                 with self._lock:
@@ -521,6 +553,7 @@ class LinuxCanvasPointerBridge:
                             self._active.discard(key)
                         else:
                             self._active.add(key)
+                            self._waiting_pointer_sources.discard(source_group)
                 if not self._cancel_contacts(cancelled):
                     break
                 if device_lost:
@@ -541,9 +574,11 @@ class LinuxCanvasPointerBridge:
         return dispatched
 
     def uninstall(self) -> bool:
-        stop_event = self._stop_event
-        if stop_event is not None:
-            stop_event.set()
+        with self._lock:
+            stop_event = self._stop_event
+            if stop_event is not None:
+                stop_event.set()
+            self._waiting_pointer_sources.clear()
         thread = self._thread
         if thread is not None:
             thread.join(0.25)
@@ -564,3 +599,4 @@ class LinuxCanvasPointerBridge:
 # Signature: OpenAI-Codex_LinuxCore
 # Signature: OpenAI-Codex_SourceCode03
 # Signature: OpenAI-Codex_SourceCode05
+# Signature: OpenAI-Codex_SourceCode01

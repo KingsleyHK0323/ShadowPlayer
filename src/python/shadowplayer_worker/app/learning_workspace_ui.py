@@ -6,7 +6,6 @@ from datetime import datetime
 import os
 from pathlib import Path, PurePosixPath
 import re
-import stat
 from collections import deque
 
 # OpenAI-Codex_SourceCode04
@@ -496,7 +495,8 @@ class _DraftConfirmation:
                 return self.changed()
         return True
 
-    def resolve(self, states, panels, message, *, target_current=None, defer_discard=False):
+    def resolve(self, states, panels, message, *, target_current=None, defer_discard=False,
+                save_state=None):
         owner = self.owner
         approved_states = {id(state) for state in states}
         approved_panels = {id(panel) for panel in panels}
@@ -525,7 +525,8 @@ class _DraftConfirmation:
             for key in dirty:
                 state, document, editor, tab, text = self.text_drafts[key]
                 if answer is True:
-                    if not owner._save_state(state, before_commit=current):
+                    save = owner._save_state if save_state is None else save_state
+                    if not save(state, before_commit=current):
                         return False
                     saved = state["document"]
                     if (saved.path != document.path or saved.root != document.root
@@ -2802,34 +2803,41 @@ class LearningWorkspacePanel:
             if not views:
                 raise workspace.WorkspaceError("Select one or more files or folders to move to recovery")
             root = views[0][0]
-            paths = workspace.plan_trash_entries(root, tuple(view[1] for view in views))
             if any(view[0] != root or view[1] == root for view in views):
                 raise workspace.WorkspaceError("Delete selected items from one workspace root; roots cannot be deleted")
+            selection = tuple(view[1] for view in views)
+            self._ensure_database_tabs_closed(root, selection)
+            plan = workspace.plan_recovery(root, selection)
+            paths = plan.paths
             self._ensure_database_tabs_closed(root, paths)
             states = list({
                 id(state): state
                 for path in paths
                 for state in self._affected_states(root, path)
             }.values())
-            open_paths = {state["document"].path for state in states}
-            closed_paths = tuple(path for path in paths if path not in open_paths)
-
-            def recovery_stamp(path):
-                info = path.lstat()
-                identity = info.st_dev, info.st_ino, info.st_mode
-                if stat.S_ISREG(info.st_mode):
-                    return (*identity, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-                return identity
-
-            target_stamps = {path: recovery_stamp(path) for path in (root, *closed_paths)}
+            checked_before_save = False
 
             def target_current():
                 if self.active_root != root or self._selected_views() != views:
                     return confirmation.changed()
                 self._ensure_database_tabs_closed(root, paths)
-                if any(recovery_stamp(path) != stamp for path, stamp in target_stamps.items()):
-                    return confirmation.changed()
+                plan.check_targets()
                 return all(self._current_path_for_state(state) for state in states)
+
+            def save_for_recovery(state, *, before_commit):
+                nonlocal checked_before_save
+                if not checked_before_save:
+                    plan.check_current(root, selection)
+                    checked_before_save = True
+                previous = state["document"]
+                plan.check_save_target(previous)
+                # The authorized save records its own Step even if Recovery is later cancelled.
+                if not self._save_state(state, before_commit=before_commit):
+                    return False
+                saved = state["document"]
+                if saved.snapshot != previous.snapshot:
+                    plan.note_saved_document(saved)
+                return True
 
             if not confirmation.current() or not target_current():
                 return
@@ -2852,16 +2860,15 @@ class LearningWorkspacePanel:
             if not confirmation.resolve(
                 states, (),
                 "Save edited files into recovery first, or discard their unsaved text and recover the last saved versions?",
-                target_current=target_current, defer_discard=True,
+                target_current=target_current, defer_discard=True, save_state=save_for_recovery,
             ):
                 return
-            self._register_current_root(root)
             if not confirmation.current() or not target_current():
                 return
-            if workspace.plan_trash_entries(root, tuple(view[1] for view in views)) != paths:
-                confirmation.changed()
+            self._register_current_root(root)
+            if not confirmation.current():
                 return
-            trashed = workspace.trash_entries(root, paths)
+            trashed = workspace.trash_entries(root, selection, expected=plan)
             changes = tuple((path.relative_to(root).as_posix(), None) for path in paths)
             self._record_paths_step(
                 "move_to_recovery", root, changes, target="recoverable workspace trash",
@@ -2876,6 +2883,8 @@ class LearningWorkspacePanel:
             self._set_status(language.text(
                 "Moved {0} item(s) to recoverable workspace trash; no data was permanently deleted."
             ).format(len(trashed)))
+        except workspace.RecoveryConflict:
+            confirmation.changed()
         except (OSError, ValueError) as error:
             self._set_status(_workspace_error_text(str(error)))
 
@@ -3249,3 +3258,4 @@ class LearningWorkspacePanel:
         self.status_var.set(message)
 # Signature: OpenAI-Codex_SourceCode04
 # Signature: OpenAI-Codex_DesktopFix01_SC04
+# Signature: OpenAI-Codex_SourceCode05

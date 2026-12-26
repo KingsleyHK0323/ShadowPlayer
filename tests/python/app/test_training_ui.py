@@ -302,6 +302,52 @@ class TrainingLayoutTests(unittest.TestCase):
         idle = "Inputs released. Selected sources are idle until a focused Teach round starts."
         self.assertEqual(_teach_input_status_text(idle, "en-US"), idle)
 
+    # OpenAI-Codex_SourceCode04
+    def test_teach_pointer_recovery_messages_refresh_in_five_languages(self):
+        from shadowplayer_worker.app import display_language
+        from shadowplayer_worker.devices.input_devices import PEN_RECONNECT_STATUS, TOUCHSCREEN_RECONNECT_STATUS
+        from shadowplayer_worker.practice.visual_play import _teach_input_status_source, _teach_input_status_text
+
+        english = ("Input status", PEN_RECONNECT_STATUS, TOUCHSCREEN_RECONNECT_STATUS)
+        traditional = (
+            "輸入狀態",
+            "觸控筆已中斷連線。等待觸控筆再次接觸已取得焦點的畫布。",
+            "觸控螢幕已中斷連線。等待已取得焦點的畫布接收新的觸控。",
+        )
+        simplified = (
+            "输入状态",
+            "触控笔已断开连接。正在等待触控笔再次接触获得焦点的画布。",
+            "触摸屏已断开连接。正在等待获得焦点的画布接收新的触摸。",
+        )
+        other = "pointer: unavailable (OSError)"
+        unknown = f"unrelated: {TOUCHSCREEN_RECONNECT_STATUS}"
+        normal = "stylus: Stylus input is limited to the focused canvas."
+
+        def source_for(stylus):
+            return _teach_input_status_source({
+                "pointer": "unavailable (OSError)", "stylus": stylus,
+                "touchscreen": TOUCHSCREEN_RECONNECT_STATUS, "unrelated": TOUCHSCREEN_RECONNECT_STATUS,
+            })
+
+        disconnected = source_for(PEN_RECONNECT_STATUS)
+        recovered = source_for("Stylus input is limited to the focused canvas.")
+        for code, (prefix, pen, touch) in {
+            "en-US": english, "en-GB": english, "zh-HK": traditional,
+            "zh-TW": traditional, "zh-CN": simplified,
+        }.items():
+            with (
+                self.subTest(code=code),
+                patch.object(display_language, "current", return_value=code),
+                patch.object(training_ui, "training_font", return_value=("Test", 11)),
+            ):
+                label, source = Widget(), FakeStringVar(value=disconnected)
+                training_ui.bind_training_variable(label, source, renderer=_teach_input_status_text)
+                displayed = label.options["textvariable"]
+                self.assertEqual(displayed.get(), " · ".join((prefix, other, pen, touch, unknown)))
+                self.assertEqual(source.get(), disconnected)
+                source.set(recovered)
+                self.assertEqual(displayed.get(), " · ".join((prefix, other, normal, touch, unknown)))
+
     # OpenAI-Codex_SourceCode01
     def test_teach_guidance_uses_the_actual_start_and_export_controls(self):
         from shadowplayer_worker.app import display_language

@@ -25,6 +25,7 @@ MAX_DATA_BYTES = 4 * 1024 * 1024
 MAX_DOCUMENT_JSON_DEPTH = 64
 MAX_FOLDER_BYTES = 64 * 1024 * 1024
 MAX_SCAN_ENTRIES = 20_000
+_MAX_RECOVERY_DEPTH = 64
 MAX_STATS_FILES = 500
 MAX_STATS_BYTES = 16 * 1024 * 1024
 MAX_PACKAGE_BYTES = 2 * 1024 * 1024
@@ -149,6 +150,10 @@ def _is_reparse_point(path: Path) -> bool:
         info = path.lstat()
     except FileNotFoundError:
         return False
+    return _stat_is_reparse_point(info)
+
+
+def _stat_is_reparse_point(info: os.stat_result) -> bool:
     attributes = getattr(info, "st_file_attributes", 0)
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     return stat.S_ISLNK(info.st_mode) or bool(attributes & reparse_flag)
@@ -739,7 +744,7 @@ def _assert_tree_has_no_links(path: Path) -> None:
                     _assert_tree_has_no_links(child)
 
 
-def _normalize_entry_paths(root: Path, paths) -> tuple[Path, ...]:
+def _normalize_entry_paths(root: Path, paths, *, check_tree=True) -> tuple[Path, ...]:
     if isinstance(paths, (str, os.PathLike)):
         paths = (paths,)
     candidates = tuple(_safe_entry(root, path) for path in paths)
@@ -748,10 +753,12 @@ def _normalize_entry_paths(root: Path, paths) -> tuple[Path, ...]:
     normalized = [os.path.normcase(str(path)) for path in candidates]
     if len(set(normalized)) != len(normalized):
         raise WorkspaceError("The same workspace item cannot be selected more than once")
+    candidate_paths = set(candidates)
     for path in candidates:
-        if any(parent in candidates for parent in path.parents if parent != root):
+        if any(parent in candidate_paths for parent in path.parents if parent != root):
             raise WorkspaceError("Select a folder or its children, not both")
-        _assert_tree_has_no_links(path)
+        if check_tree:
+            _assert_tree_has_no_links(path)
     return candidates
 
 
@@ -1272,10 +1279,178 @@ def has_recoverable_deletions(root: str | os.PathLike[str]) -> bool:
     return False
 
 
-def trash_entries(root: str | os.PathLike[str], paths) -> tuple[Path, ...]:
-    """Move selected entries into one recoverable bucket as a rollback-safe transaction."""
+# OpenAI-Codex_SourceCode05: Snapshot metadata for the Recovery confirmation and commit.
+class RecoveryConflict(WorkspaceConflict):
+    """The previously reviewed Recovery selection can no longer be verified."""
+
+
+@dataclass(frozen=True)
+class _RecoveryStamp:
+    device: int
+    inode: int
+    mode: int
+    size: int
+    modified_ns: int
+    changed_ns: int
+
+    @property
+    def identity(self):
+        return self.device, self.inode, self.mode
+
+
+def _recovery_stamp(path: Path) -> _RecoveryStamp:
+    try:
+        info = path.lstat()
+    except OSError:
+        raise RecoveryConflict("The selected recovery entries could not be checked") from None
+    if _stat_is_reparse_point(info):
+        raise RecoveryConflict("Folders containing symbolic links or junctions cannot be moved")
+    if not (stat.S_ISDIR(info.st_mode)
+            or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
+        raise RecoveryConflict("Only regular, singly linked files and folders can be moved to recovery")
+    return _RecoveryStamp(
+        info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+def _recovery_nested_mounts(root: Path) -> frozenset[Path]:
+    if not sys.platform.startswith("linux"):
+        return frozenset()
+    from shadowplayer_worker.privacy.linux_storage import _parse_mountinfo, _read_mountinfo
+
+    try:
+        mounts = _parse_mountinfo(_read_mountinfo())
+    except (OSError, ValueError):
+        raise RecoveryConflict("The selected recovery filesystem could not be verified") from None
+    return frozenset(
+        mount.mount_point.relative_to(root)
+        for mount in mounts
+        if mount.mount_point != root and mount.mount_point.is_relative_to(root)
+    )
+
+
+def _capture_recovery_item(root, relative, device, nested_mounts, limit):
+    stamps = {}
+
+    def visit(item, depth):
+        if len(stamps) >= limit or depth > _MAX_RECOVERY_DEPTH:
+            raise WorkspaceError("The selected folder exceeds the recovery scan limits")
+        if item in nested_mounts:
+            raise RecoveryConflict("A nested mount cannot be moved to recovery")
+        _reject_internal(item)
+        _reject_sensitive_name(item.name)
+        path = root / item
+        stamp = _recovery_stamp(path)
+        if stamp.device != device:
+            raise RecoveryConflict("A nested mount cannot be moved to recovery")
+        _assert_not_sqlite_sidecar(path)
+        stamps[item] = stamp
+        if stat.S_ISDIR(stamp.mode):
+            try:
+                with os.scandir(path) as children:
+                    for child in children:
+                        visit(item / child.name, depth + 1)
+            except OSError:
+                raise RecoveryConflict("The selected recovery folders could not be checked") from None
+            if _recovery_stamp(path) != stamp:
+                raise RecoveryConflict("The selected recovery folder changed during its scan")
+
+    if any(parent in nested_mounts for parent in relative.parents):
+        raise RecoveryConflict("A nested mount cannot be moved to recovery")
+    visit(relative, 0)
+    return stamps
+
+
+@dataclass
+class RecoveryPlan:
+    root: Path
+    paths: tuple[Path, ...]
+    root_identity: tuple[int, int, int]
+    _trees: dict[Path, dict[Path, _RecoveryStamp]]
+
+    def check_targets(self):
+        if _recovery_stamp(self.root).identity != self.root_identity:
+            raise RecoveryConflict("The selected recovery root changed identity")
+        for relative, tree in self._trees.items():
+            source = self.root / relative
+            if (_safe_entry(self.root, source) != source
+                    or _recovery_stamp(source) != tree[relative]):
+                raise RecoveryConflict("A selected recovery entry changed after confirmation")
+
+    def check_current(self, root, paths):
+        try:
+            current = plan_recovery(root, paths)
+        except (OSError, ValueError):
+            raise RecoveryConflict("The selected recovery entries could not be rechecked") from None
+        if current != self:
+            raise RecoveryConflict("The selected recovery entries changed after confirmation")
+
+    def _save_tree(self, document):
+        if document.root != self.root:
+            raise RecoveryConflict("The approved save is outside the recovery selection")
+        relative = document.path.relative_to(self.root)
+        tree = next((self._trees[item] for item in (relative, *relative.parents)
+                     if item in self._trees), None)
+        if tree is None or relative not in tree or not stat.S_ISREG(tree[relative].mode):
+            raise RecoveryConflict("The approved save is outside the recovery selection")
+        return relative, tree
+
+    def check_save_target(self, document):
+        relative, tree = self._save_tree(document)
+        for item in (relative, relative.parent):
+            if item in tree and _recovery_stamp(self.root / item) != tree[item]:
+                raise RecoveryConflict("The selected recovery entries changed before saving")
+
+    def note_saved_document(self, document):
+        """Accept just the explicitly saved replacement and its staging directory metadata."""
+        relative, tree = self._save_tree(document)
+        stamp = _recovery_stamp(document.path)
+        snapshot = document.snapshot
+        if (not stat.S_ISREG(stamp.mode)
+                or stamp.device != self.root_identity[0]
+                or (stamp.inode, stamp.size, stamp.modified_ns)
+                != (snapshot.file_id, snapshot.size, snapshot.modified_ns)):
+            raise RecoveryConflict("The saved recovery entry could not be verified")
+        if relative.parent in tree:
+            directory = _recovery_stamp(document.path.parent)
+            if directory.identity != tree[relative.parent].identity:
+                raise RecoveryConflict("The saved recovery directory changed identity")
+            tree[relative.parent] = directory
+        tree[relative] = stamp
+
+
+def plan_recovery(root: str | os.PathLike[str], paths) -> RecoveryPlan:
+    """Capture only the selected subtrees, without opening file contents."""
     canonical_root = normalize_root(root)
-    sources = _normalize_entry_paths(canonical_root, paths)
+    root_stamp = _recovery_stamp(canonical_root)
+    if not stat.S_ISDIR(root_stamp.mode):
+        raise RecoveryConflict("The selected recovery root is no longer a directory")
+    sources = _normalize_entry_paths(canonical_root, paths, check_tree=False)
+    nested_mounts = _recovery_nested_mounts(canonical_root)
+    remaining = MAX_SCAN_ENTRIES
+    trees = {}
+    for source in sources:
+        relative = source.relative_to(canonical_root)
+        stamps = _capture_recovery_item(canonical_root, relative, root_stamp.device,
+                                        nested_mounts, remaining)
+        remaining -= len(stamps)
+        trees[relative] = stamps
+    if _recovery_stamp(canonical_root).identity != root_stamp.identity:
+        raise RecoveryConflict("The selected recovery root changed identity")
+    return RecoveryPlan(canonical_root, sources, root_stamp.identity, trees)
+
+
+def trash_entries(root: str | os.PathLike[str], paths, *, expected=None) -> tuple[Path, ...]:
+    """Move selected entries into one recoverable bucket as a rollback-safe transaction."""
+    if expected is None:
+        plan = plan_recovery(root, paths)
+    else:
+        if type(expected) is not RecoveryPlan:
+            raise ValueError("A reviewed recovery plan is required")
+        expected.check_current(root, paths)
+        plan = expected
+    canonical_root, sources = plan.root, plan.paths
+    nested_mounts = _recovery_nested_mounts(canonical_root)
     trash = _trash_directory(canonical_root)
     bucket = trash / uuid.uuid4().hex
     bucket.mkdir()
@@ -1290,7 +1465,14 @@ def trash_entries(root: str | os.PathLike[str], paths) -> tuple[Path, ...]:
     moved = []
     try:
         for source, entry in zip(sources, entries):
-            _assert_tree_has_no_links(source)
+            relative = source.relative_to(canonical_root)
+            if (_recovery_stamp(canonical_root).identity != plan.root_identity
+                    or _safe_entry(canonical_root, source) != source):
+                raise RecoveryConflict("The selected recovery root or path changed")
+            before_move = plan._trees[relative]
+            if _capture_recovery_item(canonical_root, relative, plan.root_identity[0],
+                                      nested_mounts, len(before_move)) != before_move:
+                raise RecoveryConflict("The selected recovery entry changed before the move")
             stored = bucket / entry["stored_name"]
             os.rename(source, stored)
             moved.append((source, stored, entry))
@@ -1345,8 +1527,7 @@ def trash_entries(root: str | os.PathLike[str], paths) -> tuple[Path, ...]:
 
 def plan_trash_entries(root: str | os.PathLike[str], paths) -> tuple[Path, ...]:
     """Preflight all selected entries before a user confirms recoverable deletion."""
-    canonical_root = normalize_root(root)
-    return _normalize_entry_paths(canonical_root, paths)
+    return plan_recovery(root, paths).paths
 
 
 def trash_entry(root: str | os.PathLike[str], path: str | os.PathLike[str]) -> Path:

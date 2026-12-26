@@ -609,6 +609,90 @@ class InputDeviceTests(unittest.TestCase):
         self.assertTrue(session.selected_sources_are_unavailable)
         self.assertEqual(session.unavailable_sources, frozenset({"Game controller"}))
 
+    # OpenAI-Codex_SourceCode04
+    def test_waiting_pointer_status_follows_drain_and_fresh_contact_without_neutral_evidence(self):
+        from shadowplayer_worker.practice.visual_play import _record_teach_input_evidence, _teach_sample_label
+
+        touch, pen = devices.SOURCE_TOUCHSCREEN, devices.SOURCE_STYLUS
+        bridge = FakeBridge()
+        session = devices.InputDeviceSession(pointer_bridge=bridge)
+        session.configure({touch, pen})
+        bridge.waiting_pointer_sources = frozenset()
+        pending = frozenset((touch, pen))
+        contact = None
+
+        def drain():
+            bridge.waiting_pointer_sources = pending
+            if contact is not None:
+                session.receive_pointer(contact)
+
+        bridge.drain = drain
+        session.poll(focused=True, canvas_handle=123, paddle_x=240, canvas_width=480)
+        self.assertEqual(session.status["touchscreen"], devices.TOUCHSCREEN_RECONNECT_STATUS)
+        self.assertEqual(session.status["stylus"], devices.PEN_RECONNECT_STATUS)
+        self.assertEqual(session.unavailable_sources, frozenset())
+        self.assertFalse(session.selected_sources_are_unavailable)
+        self.assertEqual(session.last_control_values, ())
+        self.assertEqual(session.last_control_sources, frozenset())
+        self.assertEqual(session.consume_teach_pointer_release_values(), ())
+        history = devices.TimedControlHistory()
+        directions, present = _record_teach_input_evidence(
+            history, session, session.last_control_at, session.last_control_value,
+            session.last_control_sources, (), has_control=True,
+        )
+        self.assertEqual((directions, present), (0, False))
+        control, sources, active = history.at_snapshot(session.last_control_at)
+        aligned = Mock(action=0, ambiguous_short_press_interval_skipped=False)
+        self.assertIsNone(_teach_sample_label(aligned, control, sources, active, directions, present, 0))
+
+        pending = frozenset((touch,))
+        contact = devices.PointerInput("pen", 9, 120, 80, True, phase="down")
+        self.assertEqual(session.poll(
+            focused=True, canvas_handle=123, paddle_x=240, canvas_width=480,
+        ), -0.5)
+        self.assertEqual(session.status["touchscreen"], devices.TOUCHSCREEN_RECONNECT_STATUS)
+        self.assertEqual(session.status["stylus"], "Stylus input is limited to the focused canvas.")
+        self.assertEqual(session.last_control_values, ((pen, -0.5),))
+        self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+        self.assertIsNone(session.poll(focused=False))
+        self.assertEqual((session.status["touchscreen"], session.status["stylus"]), ("stopped", "stopped"))
+        self.assertEqual(session.last_control_values, ())
+        self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+    def test_waiting_pointer_status_ignores_unknown_unselected_and_unavailable_sources(self):
+        touch = devices.SOURCE_TOUCHSCREEN
+        bridge = FakeBridge()
+        bridge.drain = Mock()
+        session = devices.InputDeviceSession(pointer_bridge=bridge)
+        session.configure({touch})
+        normal = "Touchscreen input is limited to the focused canvas."
+        session.poll(focused=True, canvas_handle=123)
+        self.assertEqual(session.status["touchscreen"], normal)
+
+        for value in (
+            None, touch, {touch}, frozenset((devices.SOURCE_STYLUS, "unknown", 4, devices.SOURCE_KEYBOARD)),
+        ):
+            with self.subTest(value=value):
+                bridge.waiting_pointer_sources = value
+                session.poll(focused=True, canvas_handle=123)
+                self.assertEqual(session.status["touchscreen"], normal)
+                self.assertNotIn("stylus", session.status)
+                self.assertEqual(session.unavailable_sources, frozenset())
+                self.assertEqual(session.last_control_values, ())
+
+        bridge.waiting_pointer_sources = frozenset((touch, devices.SOURCE_STYLUS, "unknown"))
+        session.poll(focused=True, canvas_handle=123)
+        self.assertEqual(session.status["touchscreen"], devices.TOUCHSCREEN_RECONNECT_STATUS)
+        self.assertNotIn("stylus", session.status)
+        bridge.unavailable_sources = frozenset((touch,))
+        session.poll(focused=True, canvas_handle=123)
+        self.assertEqual(session.status["touchscreen"], normal)
+        self.assertTrue(session.selected_sources_are_unavailable)
+        self.assertEqual(session.last_control_values, ())
+        self.assertEqual(session.consume_teach_pointer_release_values(), ())
+        session.stop()
+
     def test_pointer_initialization_failure_is_structured_but_shared_pointer_falls_back(self):
         class FailingBridge(FakeBridge):
             def install(self, hwnd, enabled_sources):
@@ -1060,6 +1144,58 @@ class InputDeviceTests(unittest.TestCase):
         session.stop()
         self.assertEqual(session.last_control_values, ())
         self.assertIsNone(session.last_control_value)
+
+    # OpenAI-Codex_SourceCode04
+    def test_cancel_shared_pointer_keeps_observed_touch_and_controller_values(self):
+        shared, touch, controller = devices.SOURCE_SHARED_POINTER, devices.SOURCE_TOUCHSCREEN, "Game controller"
+        api = FakeWinMM({0: devices.JoystickReading((32767,) * 6, devices.POV_CENTERED)})
+        session = devices.InputDeviceSession(joystick_backend=devices.WinMMJoystickBackend(api))
+        session.configure(
+            {shared, touch, controller},
+            {controller: devices.JoystickBinding(
+                controller, axis="X", left_button=None, right_button=None, use_pov=False,
+            )},
+        )
+        with patch.object(devices.time, "monotonic", return_value=10.0) as clock:
+            session.poll(focused=True, paddle_x=240, canvas_width=480)
+            session.receive_pointer(devices.PointerInput("touch", 7, 300, 80, True, phase="down"))
+            session.receive_pointer(devices.PointerInput("touchpad", 8, 360, 80, True, phase="down"))
+            clock.return_value = 10.5
+            session.record_shared_pointer(420, 80)
+            self.assertEqual(session.pointers.active_count, 3)
+            self.assertEqual(session.last_control_sources, {shared, touch, controller})
+            previous_revision = session.pointer_revision
+
+            clock.return_value = 10.6
+            session.cancel_shared_pointer()
+            self.assertEqual(session.pointer_revision, previous_revision + 1)
+            self.assertEqual(session.last_control_at, 10.6)
+            self.assertEqual(session.pointers.active_count, 1)
+            self.assertEqual(session.last_control_sources, {touch, controller})
+            self.assertEqual(dict(session.last_control_values), {touch: 0.25, controller: 0.0})
+            self.assertEqual(session.last_control_value, 0.25)
+            self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+            session.receive_pointer(devices.PointerInput("touchpad", 8, 360, 80, False, phase="up"))
+            self.assertEqual(session.consume_teach_pointer_release_values(), ())
+            self.assertEqual(dict(session.last_control_values), {touch: 0.25, controller: 0.0})
+        session.stop()
+
+    def test_cancel_shared_pointer_invalidates_only_its_pending_release(self):
+        shared, pen = devices.SOURCE_SHARED_POINTER, devices.SOURCE_STYLUS
+        for native, source, expected in (("touchpad", shared, ()), ("pen", pen, ((pen, 0.0),))):
+            with self.subTest(native=native), patch.object(devices.time, "monotonic", return_value=8.0):
+                session = devices.InputDeviceSession()
+                session.configure({shared, pen})
+                session.poll(focused=True)
+                session.receive_pointer(devices.PointerInput(native, 7, 100, 80, True, phase="down"))
+                session.receive_pointer(devices.PointerInput(native, 7, 100, 80, False, phase="up"))
+                self.assertEqual(session._teach_pointer_release, (source, 8.0))
+
+                session.cancel_shared_pointer()
+                self.assertEqual(session.consume_teach_pointer_release_values(), expected)
+                self.assertEqual(session.last_control_values, ())
+                session.stop()
 
     def test_neutral_connected_controller_is_a_valid_source_and_disconnect_is_not(self):
         api = FakeWinMM({0: devices.JoystickReading((32767,) * 6, devices.POV_CENTERED)})

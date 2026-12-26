@@ -916,6 +916,178 @@ class LearningWorkspaceDatabaseUITests(unittest.TestCase):
                 self.assertTrue(dialog.destroyed)
                 panel.database_panels[self.owner._key(self.database_path)] = self.panel
 
+    # OpenAI-Codex_SourceCode05
+    def _recovery_folder_with_draft(self, name):
+        panel, _dialog = self._workspace_with_close_drafts(count=0)
+        self.panel._dismiss_row_form()
+        folder = self.root / name
+        nested = folder / "nested"
+        nested.mkdir(parents=True)
+        edited, state = self._add_close_test_draft(panel, self.root, f"{name}/edited.json",
+                                                   '{"value": 1}')
+        closed = nested / "unopened.json"
+        closed.write_text("{}", encoding="utf-8")
+        panel.selected_views_for_test = ((self.root, folder, True),)
+        state["draft_step_before"] = state["document"].text
+        panel._record_draft_step = MethodType(workspace_ui.LearningWorkspacePanel._record_draft_step, panel)
+        panel._record_paths_step = Mock(
+            wraps=MethodType(workspace_ui.LearningWorkspacePanel._record_paths_step, panel),
+        )
+        return panel, folder, edited, state, closed
+
+    def test_recovery_folder_blocks_unreviewed_descendant_changes_without_saving(self):
+        for stage, change in (("preview", "rewrite"), ("final", "add"), ("draft", "remove")):
+            with self.subTest(stage=stage, change=change):
+                panel, folder, edited, state, closed = self._recovery_folder_with_draft(stage)
+                added = closed.parent / "new.json"
+
+                def mutate():
+                    if change == "rewrite":
+                        closed.write_text('{"external": true}', encoding="utf-8")
+                    elif change == "add":
+                        added.write_text('{"new": true}', encoding="utf-8")
+                    else:
+                        closed.unlink()
+
+                confirmations = []
+
+                def confirm_move(*_args, **_kwargs):
+                    current = "preview" if not confirmations else "final"
+                    confirmations.append(current)
+                    if stage == current:
+                        mutate()
+                    return True
+
+                def confirm_save(*_args, **_kwargs):
+                    confirmations.append("draft")
+                    if stage == "draft":
+                        mutate()
+                    return True
+
+                panel.messagebox = SimpleNamespace(askyesno=confirm_move, askyesnocancel=confirm_save)
+                with patch.object(workspace, "save_document", wraps=workspace.save_document) as save:
+                    panel.delete_selected()
+                save.assert_not_called()
+                self.assertEqual(confirmations, ["preview", "final", "draft"])
+                self.assertTrue(folder.is_dir())
+                self.assertEqual(edited.read_bytes(), b"{}")
+                self.assertEqual(state["editor"].get(), '{"value": 1}')
+                self.assertIs(panel.documents[edited], state)
+                if change == "rewrite":
+                    self.assertEqual(closed.read_text(encoding="utf-8"), '{"external": true}')
+                elif change == "add":
+                    self.assertTrue(added.is_file())
+                else:
+                    self.assertFalse(closed.exists())
+                self.assertFalse(workspace.has_recoverable_deletions(self.root))
+                panel._record_paths_step.assert_not_called()
+                self.assertEqual(self.steps, [])
+
+    def test_recovery_folder_allows_an_explicit_save_and_its_backup(self):
+        panel, folder, edited, state, closed = self._recovery_folder_with_draft("save")
+        panel.messagebox = SimpleNamespace(
+            askyesno=lambda *_args, **_kwargs: True,
+            askyesnocancel=lambda *_args, **_kwargs: True,
+        )
+        panel.delete_selected()
+
+        self.assertFalse(folder.exists())
+        self.assertNotIn(edited, panel.documents)
+        panel._record_paths_step.assert_called_once()
+        self.assertEqual([args[0] for args, _ in self.steps],
+                         ["edit_draft", "save_text", "move_to_recovery"])
+        backup = state["document"].backup_path
+        self.assertEqual(backup.read_bytes(), b"{}")
+        self.assertEqual(backup.parent, self.root / ".shadowplayer-backups")
+        workspace.undo_last_delete(self.root)
+        self.assertEqual(edited.read_text(encoding="utf-8"), '{"value": 1}')
+        self.assertEqual(closed.read_bytes(), b"{}")
+
+    def test_recovery_folder_cancel_keeps_the_draft_and_saved_files(self):
+        panel, folder, edited, state, closed = self._recovery_folder_with_draft("cancel")
+        panel.messagebox = SimpleNamespace(
+            askyesno=lambda *_args, **_kwargs: True,
+            askyesnocancel=lambda *_args, **_kwargs: None,
+        )
+        panel.delete_selected()
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(edited.read_bytes(), b"{}")
+        self.assertEqual(closed.read_bytes(), b"{}")
+        self.assertEqual(state["editor"].get(), '{"value": 1}')
+        self.assertIs(panel.documents[edited], state)
+        self.assertFalse(workspace.has_recoverable_deletions(self.root))
+        panel._record_paths_step.assert_not_called()
+        self.assertEqual(self.steps, [])
+
+    def test_recovery_folder_rechecks_unchanged_siblings_after_saving(self):
+        panel, folder, edited, state, closed = self._recovery_folder_with_draft("late")
+        panel.messagebox = SimpleNamespace(
+            askyesno=lambda *_args, **_kwargs: True,
+            askyesnocancel=lambda *_args, **_kwargs: True,
+        )
+        original_save = workspace.save_document
+
+        def save_and_modify_sibling(*args):
+            saved = original_save(*args)
+            closed.write_text('{"external": true}', encoding="utf-8")
+            return saved
+
+        with patch.object(workspace, "save_document", side_effect=save_and_modify_sibling):
+            panel.delete_selected()
+
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(edited.read_text(encoding="utf-8"), '{"value": 1}')
+        self.assertEqual(closed.read_text(encoding="utf-8"), '{"external": true}')
+        self.assertEqual(state["editor"].get(), '{"value": 1}')
+        self.assertIs(panel.documents[edited], state)
+        self.assertFalse(workspace.has_recoverable_deletions(self.root))
+        panel._record_paths_step.assert_not_called()
+        self.assertEqual([args[0] for args, _ in self.steps], ["edit_draft", "save_text"])
+
+    def test_recovery_failed_save_keeps_only_the_edit_step_and_leaves_the_draft_open(self):
+        panel, folder, edited, state, _closed = self._recovery_folder_with_draft("failed-save")
+        panel.messagebox = SimpleNamespace(
+            askyesno=lambda *_args, **_kwargs: True,
+            askyesnocancel=lambda *_args, **_kwargs: True,
+        )
+        with (
+            patch.object(workspace, "save_document", side_effect=OSError("synthetic save failure")),
+            patch.object(workspace, "trash_entries") as move,
+        ):
+            panel.delete_selected()
+
+        move.assert_not_called()
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(edited.read_bytes(), b"{}")
+        self.assertEqual(state["editor"].get(), '{"value": 1}')
+        self.assertIs(panel.documents[edited], state)
+        panel._record_paths_step.assert_not_called()
+        self.assertEqual([args[0] for args, _ in self.steps], ["edit_draft"])
+
+    def test_recovery_without_a_change_records_no_step_when_the_move_fails(self):
+        panel, folder, edited, state, _closed = self._recovery_folder_with_draft("unchanged")
+        state["editor"].delete("1.0", "end")
+        state["editor"].insert("1.0", state["document"].text)
+        confirm_save = Mock()
+        panel.messagebox = SimpleNamespace(
+            askyesno=lambda *_args, **_kwargs: True,
+            askyesnocancel=confirm_save,
+        )
+        with (
+            patch.object(workspace, "save_document") as save,
+            patch.object(workspace, "trash_entries", side_effect=OSError("synthetic move failure")) as move,
+        ):
+            panel.delete_selected()
+
+        confirm_save.assert_not_called()
+        save.assert_not_called()
+        move.assert_called_once()
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(edited.read_bytes(), b"{}")
+        self.assertIs(panel.documents[edited], state)
+        panel._record_paths_step.assert_not_called()
+        self.assertEqual(self.steps, [])
+
     def test_recovery_discards_only_after_a_successful_move(self):
         panel, _dialog = self._workspace_with_close_drafts()
         self.panel._dismiss_row_form()

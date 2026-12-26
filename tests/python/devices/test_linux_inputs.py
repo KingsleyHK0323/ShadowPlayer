@@ -372,12 +372,120 @@ class LinuxCanvasPointerBridgeTests(unittest.TestCase):
             ))
             self.assertIs(received[-1], fresh)
             self.assertEqual(bridge.unavailable_sources, frozenset())
+            self.assertEqual(bridge.waiting_pointer_sources, frozenset())
             with bridge._lock:
                 self.assertEqual(bridge._active, {("touch", healthy_touch.pointer_id), ("pen", 8)})
             self.assertEqual(bridge.drain(), 0)
             self.assertEqual(len(received), 6)
+
+            release = input_devices.PointerInput("touch", healthy_touch.pointer_id, 25, 36, False, phase="up")
+            stream.events.append(release)
+            self.assertTrue(self._wait_for_queue(bridge))
+            self.assertEqual(bridge.drain(), 1)
+            self.assertIs(received[-1], release)
+            self.assertEqual(bridge.waiting_pointer_sources, frozenset())
         finally:
             self.assertTrue(bridge.uninstall())
+
+    def test_waiting_typed_sources_recover_only_on_a_live_contact_of_the_same_type(self):
+        touch = input_devices.PointerInput("touch", (7 << 32) | 1, 20, 30, True, phase="down")
+        pen = input_devices.PointerInput("pen", 8, 40, 50, True, phase="down")
+        stream = FakePointerStream((touch, pen))
+        selected = frozenset((input_devices.SOURCE_TOUCHSCREEN, input_devices.SOURCE_STYLUS))
+        received = []
+        bridge = LinuxCanvasPointerBridge(received.append, lambda: True, lambda: selected,
+                                          api=FakePointerApi(stream=stream))
+        try:
+            bridge.install(825, selected)
+            self.assertTrue(self._wait_for_bridge_state(bridge, lambda: len(bridge._events) == 2))
+            self.assertEqual(bridge.drain(), 2)
+            self.assertEqual(bridge.waiting_pointer_sources, frozenset())
+
+            loss = (XI2DeviceLost("touch", 7), XI2DeviceLost("pen", 8))
+            stream.events.extend(loss)
+            self.assertTrue(self._wait_for_bridge_state(bridge, lambda: len(bridge._lost_devices) == 2))
+            self.assertEqual(bridge.drain(), 0)
+            self.assertEqual(tuple(item.phase for item in received[-1]), ("cancel", "cancel"))
+            self.assertEqual(bridge.waiting_pointer_sources, selected)
+            self.assertEqual(bridge.unavailable_sources, frozenset())
+
+            stale_touch = input_devices.PointerInput("touch", touch.pointer_id, 21, 30, True)
+            hover = input_devices.PointerInput("pen", 10, 41, 50, False)
+            stream.events.extend((stale_touch, hover))
+            self.assertTrue(self._wait_for_queue(bridge))
+            self.assertEqual(bridge.drain(), 1)
+            self.assertIs(received[-1], hover)
+            self.assertEqual(bridge.waiting_pointer_sources, selected)
+
+            replacement_touch = (9 << 32) | 2
+            for contact, phase in ((True, "down"), (False, "up")):
+                stream.events.append(input_devices.PointerInput(
+                    "touch", replacement_touch, 20, 30, contact, phase=phase,
+                ))
+                self.assertTrue(self._wait_for_queue(bridge))
+                self.assertEqual(bridge.drain(), 1)
+                self.assertEqual(bridge.waiting_pointer_sources, frozenset((input_devices.SOURCE_STYLUS,)))
+
+            stream.events.extend((
+                input_devices.PointerInput("pen", 10, 41, 50, True, phase="down"),
+                input_devices.PointerInput("pen", 10, 41, 50, False, phase="up"),
+            ))
+            self.assertTrue(self._wait_for_bridge_state(bridge, lambda: len(bridge._events) == 2))
+            self.assertEqual(bridge.drain(), 2)
+            self.assertEqual(bridge.waiting_pointer_sources, frozenset())
+
+            stream.events.extend((*loss, hover))
+            self.assertTrue(self._wait_for_queue(bridge))
+            self.assertEqual(bridge.drain(), 1)
+            self.assertEqual(bridge.waiting_pointer_sources, frozenset())
+        finally:
+            self.assertTrue(bridge.uninstall())
+
+    def test_waiting_typed_sources_clear_on_revocation_stop_or_new_stream_and_hide_on_failure(self):
+        selected = frozenset((input_devices.SOURCE_STYLUS,))
+        for reason in ("focus", "selection", "stop", "new stream", "failure"):
+            with self.subTest(reason=reason):
+                stream = FakePointerStream((XI2DeviceLost("pen", 8),))
+                api = FakePointerApi(stream=stream)
+                focused = True
+                enabled = selected
+                bridge = LinuxCanvasPointerBridge(
+                    lambda _event: None, lambda: focused, lambda: enabled, api=api,
+                )
+                try:
+                    bridge.install(826, selected)
+                    self.assertTrue(self._wait_for_bridge_state(
+                        bridge, lambda: ("pen", 8) in bridge._lost_devices,
+                    ))
+                    self.assertEqual(bridge.drain(), 0)
+                    self.assertEqual(bridge.waiting_pointer_sources, selected)
+
+                    if reason == "focus":
+                        focused = False
+                        self.assertEqual(bridge.waiting_pointer_sources, frozenset())
+                        self.assertEqual(bridge.drain(), 0)
+                        focused = True
+                    elif reason == "selection":
+                        enabled = frozenset()
+                        self.assertEqual(bridge.waiting_pointer_sources, frozenset())
+                        self.assertEqual(bridge.drain(), 0)
+                        enabled = selected
+                    elif reason == "stop":
+                        self.assertTrue(bridge.uninstall())
+                    elif reason == "new stream":
+                        reused_pen = input_devices.PointerInput("pen", 8, 40, 50, True, phase="down")
+                        api.stream = FakePointerStream((reused_pen,))
+                        bridge.install(826, selected)
+                        self.assertTrue(self._wait_for_queue(bridge))
+                        self.assertEqual(bridge.waiting_pointer_sources, frozenset())
+                        self.assertEqual(bridge.drain(), 1)
+                    else:
+                        stream.events.append(object())
+                        self.assertTrue(self._wait_for_bridge_state(bridge, lambda: bridge._failed))
+                        self.assertEqual(bridge.unavailable_sources, selected)
+                    self.assertEqual(bridge.waiting_pointer_sources, frozenset())
+                finally:
+                    self.assertTrue(bridge.uninstall())
 
     def test_blocked_reader_revokes_last_contact_without_waiting_for_x_reply(self):
         event = input_devices.PointerInput("pen", 8, 14, 18, True, phase="down")
@@ -444,3 +552,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_LinuxCore
 # Signature: OpenAI-Codex_SourceCode03
 # Signature: OpenAI-Codex_SourceCode05
+# Signature: OpenAI-Codex_SourceCode01
