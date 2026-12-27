@@ -9,6 +9,7 @@ OpenAI-Codex_SourceCode03
 from __future__ import annotations
 
 from collections import deque
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -519,6 +520,114 @@ def verify_folder_recovery(root, panel, dialogs, game_root, game_id, history) ->
         == ("move_to_recovery", "undo_recovery_batch"),
         "recovery_undo_did_not_restore_data_or_steps",
     )
+
+
+def verify_workspace_zip_inspection(root, host, fixture_parent: Path) -> None:
+    # OpenAI-Codex_SourceCode05: exercise the real Inspect action on one disposable v4 ZIP.
+    import tkinter as tk
+    from tkinter import ttk
+
+    from shadowplayer_worker.app import learning_workspace_ui
+    from shadowplayer_worker.learning.learning_package import prepare_package_preview, save_package_preview
+    from shadowplayer_worker.learning.play_style import PlayStyle
+
+    game_root = fixture_parent / "zip-inspection-fixture"
+    game_root.mkdir()
+    zip_path = game_root / "synthetic-inspection.zip"
+    actions = tuple(index % 3 - 1 for index in range(PlayStyle.MIN_SAMPLES))
+    archived_model = PlayStyle()
+    active_model = PlayStyle()
+    for index, action in enumerate(actions):
+        archived_model.record(index / 10, action * 12, 80, action)
+        active_model.record(index / 10, action * 16, 100, action)
+    active_model.record(len(actions) / 10, 0, 100, 0)
+    require(archived_model.train() and active_model.train(), "workspace_zip_fixture_training_failed")
+    active_samples = active_model.trained_samples()
+    exported = prepare_package_preview(
+        archived_model, source_category="built_in_practice", consent_scope="this_local_export_only",
+    )
+    save_package_preview(exported, zip_path)
+    with zip_path.open("rb") as stream:
+        archive = stream.read(exported.size_bytes + 1)
+    require(archive == exported.data, "workspace_zip_fixture_export_mismatch")
+    sha256 = hashlib.sha256(archive).hexdigest()
+
+    dialogs = ControlledDialogs()
+    load_attempts = 0
+
+    def reject_package_open(_path):
+        nonlocal load_attempts
+        load_attempts += 1
+        raise VerificationFailure("workspace_zip_inspection_called_open")
+
+    with patch.object(learning_workspace_ui, "NativeFileDropTarget", NoNativeDropTarget):
+        panel = learning_workspace_ui.LearningWorkspacePanel(
+            host, tk, ttk, dialogs, dialogs, dialogs, reject_package_open,
+            get_model=lambda: active_model, get_model_source=lambda: "synthetic-active-session",
+        )
+    pump(root)
+    dialogs.expect_directory("Select a local game or learning-data folder", str(game_root))
+    click(find_button(panel.path_entry.master, "Add game folder…", stage="workspace_zip_add_root"),
+          root, "workspace_zip_add_root_unreachable")
+    rows = [iid for iid, view in panel.path_by_iid.items() if view == (game_root, zip_path, False)]
+    require(len(rows) == 1 and panel.tree.winfo_viewable(), "workspace_zip_row_not_visible")
+    iid = rows[0]
+    panel.tree.see(iid)
+    pump(root)
+    bounds = panel.tree.bbox(iid, "#0")
+    require(bool(bounds), "workspace_zip_row_not_mapped")
+    left, top, width, height = bounds
+    x = left + width // 2
+    y = top + height // 2
+    require(width > 0 and height > 0 and 0 <= x < panel.tree.winfo_width()
+            and 0 <= y < panel.tree.winfo_height(), "workspace_zip_row_clipped")
+    panel.tree.event_generate("<ButtonPress-1>", x=x, y=y)
+    panel.tree.event_generate("<ButtonRelease-1>", x=x, y=y)
+    pump(root)
+    require(panel.tree.selection() == (iid,) and panel.active_root == game_root
+            and panel.tree.item(iid, "text") == zip_path.name, "workspace_zip_fixture_not_selected")
+
+    active_summary = panel.active_model_var.get()
+    require("synthetic-active-session" in active_summary, "workspace_zip_active_model_missing")
+    tabs_before = panel.editor_tabs.tabs()
+    files_before = set(game_root.iterdir())
+    metadata = zip_path.stat()
+    click(find_button(panel.shell, "Show more actions", stage="workspace_zip_more_actions"),
+          root, "workspace_zip_more_actions_unreachable")
+    click(find_button(panel.shell, "Inspect / verify", stage="workspace_zip_inspect"),
+          root, "workspace_zip_inspect_unreachable")
+    if not panel.details_text.winfo_viewable():
+        click(find_button(panel.shell, "Show details", stage="workspace_zip_show_details"),
+              root, "workspace_zip_show_details_unreachable")
+
+    counts = "/".join(str(actions.count(action)) for action in (-1, 0, 1))
+    details = panel.details_text
+    summary = details.get("1.0", "end-1c").splitlines()
+    require(details.winfo_viewable() and str(details.cget("state")) == "disabled",
+            "workspace_zip_details_not_visible_readonly")
+    require(
+        f"ZIP · {len(archive):,} bytes" in summary
+        and f"SHA-256: {sha256}" in summary
+        and "Format/schema check: valid" in summary
+        and (f"Model data: signal-catch-knn-v1 · v4 package · {len(actions)} Signal Catch sample(s) · "
+             f"actions left/neutral/right: {counts}") in summary
+        and "The ZIP was inspected without replacing the active in-memory model." in summary
+        and panel.status_var.get() == "Inspected Learning ZIP without changing it.",
+        "workspace_zip_inspection_summary_mismatch",
+    )
+    after = zip_path.lstat()
+    require(after.st_size == metadata.st_size and after.st_mtime_ns == metadata.st_mtime_ns
+            and after.st_ino == metadata.st_ino and after.st_mode == metadata.st_mode
+            and not zip_path.is_symlink() and set(game_root.iterdir()) == files_before,
+            "workspace_zip_inspection_changed_files")
+    with zip_path.open("rb") as stream:
+        require(stream.read(len(archive) + 1) == archive, "workspace_zip_inspection_changed_bytes")
+    require(load_attempts == 0 and panel.get_model() is active_model
+            and active_model.trained_samples() == active_samples
+            and panel.active_model_var.get() == active_summary and panel.editor_tabs.tabs() == tabs_before
+            and panel.tree.selection() == (iid,) and panel.active_root == game_root
+            and panel.step_history is None, "workspace_zip_inspection_changed_model_or_workspace")
+    dialogs.check_consumed()
 
 
 def run_hosted_ui_acceptance(runner_temp: str) -> None:
@@ -1301,6 +1410,12 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         if callback_errors:
             raise VerificationFailure("tk_callback_exception", callback_errors[0][1])
         dialogs.check_consumed()
+        panel.file_drop_target.detach()
+        panel.shell.destroy()
+        root.update_idletasks()
+        verify_workspace_zip_inspection(root, host, base)
+        if callback_errors:
+            raise VerificationFailure("tk_callback_exception", callback_errors[0][1])
     finally:
         try:
             if root is not None:
@@ -1331,6 +1446,7 @@ def main() -> int:
     print("WORKSPACE_UI_CHECK:json_and_jsonl_draft_and_saved_steps")
     print("WORKSPACE_UI_CHECK:sqlite_crud_cancel_failure_paging_reload")
     print("WORKSPACE_UI_CHECK:unicode_workspace_session_reopen_persistence")
+    print("WORKSPACE_ZIP_INSPECT_OK synthetic=1 readonly=1")
     print("WORKSPACE_UI_OK")
     return 0
 

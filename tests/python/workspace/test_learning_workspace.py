@@ -3,6 +3,7 @@
 OpenAI-Codex_beta_workspace
 OpenAI-Codex
 OpenAI-Codex_SourceCode02
+OpenAI-Codex_SourceCode04
 """
 
 import hashlib
@@ -1754,6 +1755,46 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertIn("relative elapsed seconds", description)
         self.assertNotIn("no timestamp is recorded", description)
 
+    def _inspect_workspace_zip(self, path):
+        from shadowplayer_worker.app import learning_read_ui
+
+        window = object()
+        shell = SimpleNamespace(
+            winfo_exists=lambda: True, winfo_viewable=lambda: True,
+            winfo_toplevel=lambda: window,
+        )
+        panel = object.__new__(LearningWorkspacePanel)
+        panel.shell = shell
+        panel.roots = [self.root]
+        panel.active_root = self.root
+        panel.selection_mode_var = SimpleNamespace(get=lambda: False)
+        panel.tree = SimpleNamespace(selection=lambda: ("archive",))
+        panel.path_by_iid = {"archive": (self.root, path, False)}
+        panel.documents = {}
+        panel.details_var = Mock()
+        panel._set_status = Mock()
+        panel.on_load_package = Mock(side_effect=AssertionError("Inspect must not load a model"))
+
+        def read_without_tk(parent, owner, _slot, reader, args, current):
+            self.assertIs(parent, shell)
+            self.assertIs(owner, window)
+            self.assertIs(reader, check_file_integrity)
+            self.assertEqual(args, (self.root, path))
+            self.assertIs(current(), True)
+            result = reader(*args)
+            self.assertIs(current(), True)
+            return result
+
+        with (
+            patch.object(display_language, "_CURRENT_LANGUAGE", "en-US"),
+            patch.object(learning_read_ui, "_wait_for_read", autospec=True, side_effect=read_without_tk) as wait,
+        ):
+            panel.inspect_selected()
+        wait.assert_called_once()
+        self.assertIs(wait.call_args.args[-1](), False)
+        panel.on_load_package.assert_not_called()
+        return panel
+
     def test_v7_multi_visual_integrity_counts_and_inspection_keep_projects_separate(self):
         preview = self._v7_preview()
         self.assertEqual(preview.manifest["package_schema"], "shadowplayer-learning-bundle/7")
@@ -1797,24 +1838,13 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertEqual(summary["visual_projects"], 2)
         self.assertEqual(summary["visual_labels"], 3)
 
-        class Value:
-            def set(self, value):
-                self.value = value
-
-        panel = object.__new__(LearningWorkspacePanel)
-        panel._selected_view = lambda: (self.root, path, False)
-        panel._key = lambda candidate: str(candidate)
-        panel.documents = {}
-        panel.details_var = Value()
-        statuses = []
-        panel._set_status = statuses.append
-        with patch.object(workspace_api, "check_file_integrity", return_value=report):
-            panel.inspect_selected()
-        details = panel.details_var.value
+        panel = self._inspect_workspace_zip(path)
+        details = panel.details_var.set.call_args.args[0]
         self.assertIn("Visual project 1: 2 example(s), 2 confirmed label(s).", details)
         self.assertIn("Visual project 2: 2 example(s), 1 confirmed label(s).", details)
         self.assertIn("without replacing the active in-memory model", details)
-        self.assertEqual(statuses, [f"Inspected {path.name} without changing it."])
+        panel._set_status.assert_called_once_with("Inspected Learning ZIP without changing it.")
+        self.assertEqual(path.read_bytes(), preview.data)
 
     def test_v6_visual_bundle_is_one_packaged_dataset_not_one_region_project(self):
         examples = (
@@ -1861,23 +1891,14 @@ class LearningWorkspaceTests(unittest.TestCase):
             [{"examples": 2, "labels": 1}],
         )
 
-        class Value:
-            def set(self, value):
-                self.value = value
-
-        panel = object.__new__(LearningWorkspacePanel)
-        panel._selected_view = lambda: (self.root, legacy_path, False)
-        panel._key = lambda candidate: str(candidate)
-        panel.documents = {}
-        panel.details_var = Value()
-        panel._set_status = lambda _value: None
-        with patch.object(workspace_api, "check_file_integrity", return_value=legacy_report):
-            panel.inspect_selected()
-        self.assertIn("Packaged visual dataset 1: 2 example(s), 1 confirmed label(s).",
-                      panel.details_var.value)
-        self.assertIn("Import may separate a v6 dataset into region projects by normalized region.",
-                      panel.details_var.value)
-        self.assertNotIn("1 region project(s)", panel.details_var.value)
+        with patch.object(workspace_api, "_load_learning_package", return_value=legacy_v6) as load_legacy:
+            panel = self._inspect_workspace_zip(legacy_path)
+        load_legacy.assert_called_once_with(legacy_path, b"synthetic legacy v6 bytes")
+        self.assertEqual(legacy_path.read_bytes(), b"synthetic legacy v6 bytes")
+        details = panel.details_var.set.call_args.args[0]
+        self.assertIn("Packaged visual dataset 1: 2 example(s), 1 confirmed label(s).", details)
+        self.assertIn("Import may separate a v6 dataset into region projects by normalized region.", details)
+        self.assertNotIn("1 region project(s)", details)
 
         loader = workspace_api._load_learning_package
         def load_with_legacy_fixture(candidate, data=None):
@@ -1939,14 +1960,7 @@ class LearningWorkspaceTests(unittest.TestCase):
                 self.assertEqual(model["visual_model_status"],
                                  "data_only_not_activated" if expected_projects else "not_included")
 
-                panel = object.__new__(LearningWorkspacePanel)
-                panel._selected_view = Mock(return_value=(self.root, path, False))
-                panel.documents = {}
-                panel.details_var = Mock()
-                panel._set_status = Mock()
-                panel.on_load_package = Mock(side_effect=AssertionError("Inspect must not load a model"))
-                with patch.object(display_language, "_CURRENT_LANGUAGE", "en-US"):
-                    panel.inspect_selected()
+                panel = self._inspect_workspace_zip(path)
                 details = panel.details_var.set.call_args.args[0]
                 self.assertIn(digest, details)
                 self.assertIn("v8 package · 20 Signal Catch sample(s)", details)
