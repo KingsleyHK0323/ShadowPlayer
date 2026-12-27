@@ -749,6 +749,17 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "本次示範教學回合記錄第一個樣本時，會取代目前記憶體中的 {0} 個樣本和模型。若要保留，請先匯出學習 ZIP。",
         "本次示范教学回合记录第一个样本时，将替换当前内存中的 {0} 个样本和模型。如需保留，请先导出学习 ZIP。",
     ),
+    # OpenAI-Codex_SourceCode03: an untrained model cannot be exported before replacement.
+    (
+        "When this Teach round records its first sample, it will replace all {0} in-memory samples. "
+        "You cannot export this untrained model as a learning ZIP. Cancel to keep your samples."
+    ): (
+        "When this Teach round records its first sample, it will replace all {0} in-memory samples. "
+        "You cannot export this untrained model as a learning ZIP. Cancel to keep your samples.",
+        "本次示範教學回合記錄首個樣本時，會取代記憶體中全部 {0} 筆樣本。此未經訓練的模型無法匯出為學習 ZIP。選擇取消可保留樣本。",
+        "本次示範教學回合記錄第一個樣本時，會取代記憶體中的全部 {0} 筆樣本。此未訓練模型無法匯出為學習 ZIP。選擇取消即可保留樣本。",
+        "本次示范教学回合记录第一个样本时，将替换内存中的全部 {0} 条样本。此未训练模型无法导出为学习 ZIP。选择取消以保留样本。",
+    ),
     # OpenAI-Codex_SourceCode02: translate each unsaved-learning prompt line before formatting.
     "Closing ShadowPlayer will discard the following data.": (
         "Closing ShadowPlayer will discard the following data.",
@@ -1458,6 +1469,47 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "回合完成。本回合分數顯示接住的數量。PlayStyle 已就緒。開啟模仿即可試用。",
         "回合完成。本回合分數顯示接住的數量。PlayStyle 已就緒。開啟模仿即可試用。",
         "回合完成。本回合分数显示接住的数量。PlayStyle 已就绪。打开模仿即可试用。",
+    ),
+    # OpenAI-Codex_SourceCode03: translate each embedded untrained Teach status line.
+    "Round complete. The score shows catches for this round. PlayStyle is not ready.": (
+        "Round complete. The score shows catches for this round. PlayStyle is not ready.",
+        "回合完成。本回合分數顯示接住的數量。PlayStyle 尚未就緒。",
+        "回合完成。本回合分數顯示接住的數量。PlayStyle 尚未就緒。",
+        "回合完成。本回合分数显示接住的数量。PlayStyle 尚未就绪。",
+    ),
+    "PlayStyle is untrained. {0} of at least {1} examples are recorded.": (
+        "PlayStyle is untrained. {0} of at least {1} examples are recorded.",
+        "PlayStyle 尚未訓練。已記錄 {0} 筆示例，至少需要 {1} 筆。",
+        "PlayStyle 尚未訓練。已記錄 {0} 筆範例，至少需要 {1} 筆。",
+        "PlayStyle 尚未训练。已记录 {0} 条示例，至少需要 {1} 条。",
+    ),
+    "PlayStyle needs at least two different actions.": (
+        "PlayStyle needs at least two different actions.",
+        "PlayStyle 至少需要兩種不同的動作。",
+        "PlayStyle 至少需要兩種不同的動作。",
+        "PlayStyle 至少需要两种不同的动作。",
+    ),
+    "PlayStyle has no trained model yet.": (
+        "PlayStyle has no trained model yet.",
+        "PlayStyle 仍未有已訓練的模型。",
+        "PlayStyle 目前還沒有已訓練的模型。",
+        "PlayStyle 仍没有已训练的模型。",
+    ),
+    (
+        "Keep your samples. Choose Start supplementary Teach… to add varied actions, "
+        "then review the round."
+    ): (
+        "Keep your samples. Choose Start supplementary Teach… to add varied actions, "
+        "then review the round.",
+        "保留現有樣本。選擇「開始補充示範教學…」記錄不同動作，再覆核該回合。",
+        "保留現有樣本。選擇「開始補充示範教學…」記錄不同動作，再覆核該回合。",
+        "保留现有样本。选择“开始补充示范教学…”记录不同动作，再复核该回合。",
+    ),
+    "The sample limit is reached. Review your samples in Learning data before recording again.": (
+        "The sample limit is reached. Review your samples in Learning data before recording again.",
+        "樣本數量已達上限。再次記錄前，請先在「學習資料」覆核樣本。",
+        "樣本數已達上限。再次記錄前，請先到「學習資料」檢閱樣本。",
+        "样本数量已达上限。再次记录前，请先在“学习数据”复核样本。",
     ),
     "Round complete. The score shows catches for this round. PlayStyle is not ready. {0}": (
         "Round complete. The score shows catches for this round. PlayStyle is not ready. {0}",

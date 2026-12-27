@@ -972,7 +972,7 @@ class DesktopShellGeometryTests(unittest.TestCase):
     # OpenAI-Codex_SourceCode05
     def test_page_scroll_ignores_virtual_and_stale_focus_events(self):
         shell = object.__new__(desktop_shell.DesktopShell)
-        root = shell.root = Mock()
+        root = shell.root = Mock(master=None)
         root.grab_current.return_value = None
         shell._active = "learning_data"
         shell._nav_content = Mock(master=root)

@@ -12,7 +12,9 @@ from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.app import update_ui as ui
-from shadowplayer_worker.app.update_service import RELEASES_API, UpdateError, UpdateService, Verified
+from shadowplayer_worker.app.update_service import (
+    RELEASES_API, UpdateConnectionError, UpdateError, UpdateService, Verified,
+)
 
 
 class Scheduler:
@@ -124,6 +126,9 @@ class Widget:
 
     def pack(self, **options):
         self.pack_options = options
+
+    def pack_forget(self):
+        self.pack_options = {}
 
     def configure(self, **options):
         self.options.update(options)
@@ -464,13 +469,17 @@ class UpdateUITests(unittest.TestCase):
             show.assert_not_called()
 
     def test_startup_check_failure_is_quiet(self):
-        self.service.check.side_effect = ValueError("synthetic failure")
         with patch.object(ui, "open_update_dialog") as show:
-            self.startup(True, Mock(), lambda: True)
-            self.root.run_idle()
-            self.root.tick()
-            show.assert_not_called()
-            self.ask.assert_not_called()
+            for error in (ValueError("synthetic failure"), UpdateConnectionError()):
+                with self.subTest(error=type(error).__name__):
+                    self.service.check.reset_mock()
+                    self.service.check.side_effect = error
+                    self.startup(True, Mock(), lambda: True)
+                    self.root.run_idle()
+                    self.root.tick()
+                    self.service.check.assert_called_once()
+                    show.assert_not_called()
+                    self.ask.assert_not_called()
 
     def test_manual_dialog_separate_confirmations_and_cancel(self):
         ui.open_update_dialog(self.root, current_version="1.0.1", platform="windows",
@@ -901,6 +910,91 @@ class UpdateUITests(unittest.TestCase):
         self.ask.assert_not_called()
         self.service.check.assert_not_called()
 
+    def test_short_dialog_keeps_one_localized_progress_row_and_cancel_outside_the_viewport(self):
+        # OpenAI-Codex_SourceCode02
+        self.root.screen_height = 240
+        pending = []
+        code = ["en-US"]
+
+        def defer(target, daemon):
+            return types.SimpleNamespace(start=lambda: pending.append(target))
+
+        with (patch.object(ui, "Thread", side_effect=defer),
+              patch.object(ui.display_language, "current", side_effect=lambda: code[0])):
+            window = ui.open_update_dialog(
+                self.root, current_version="1.0.1", platform="windows", channel="release", service=self.service,
+            )
+            cancel = self.button("Cancel")
+            footer = cancel.parent
+            progress = next(widget for widget in self.root.widgets
+                            if widget.parent is footer and widget.options.get("takefocus") is False)
+            horizontal = next(widget for widget in self.root.widgets
+                              if widget.options.get("orient") == "horizontal")
+            status, _details = [widget.options["textvariable"] for widget in self.root.widgets
+                                if "textvariable" in widget.options]
+            cancel.requested_height, footer.requested_height = 28, 28
+            progress.requested_height, horizontal.requested_height = 44, 16
+            window.run_idle()
+            footer.bindings["<Configure>"](types.SimpleNamespace(width=152))
+            self.assertEqual(progress.options["wraplength"], 152)
+            self.assertFalse(progress.pack_options)
+            self.assertEqual(window.minsize()[1], 162)
+
+            check = self.button("Check selected package")
+            download = self.button("Download")
+            check.invoke()
+            check.options["command"]()
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(check.options["state"], "disabled")
+            self.assertEqual(download.options["state"], "disabled")
+            self.assertEqual(progress.options["text"], "Checking for updates…")
+            self.assertEqual(status.get(), "")
+            self.assertEqual(window.minsize()[1], 210)
+            self.assertEqual(progress.pack_options["fill"], "x")
+            self.assertEqual(cancel.pack_options["side"], "bottom")
+            self.assertEqual(footer.pack_options["side"], "bottom")
+            self.assertTrue(cancel.focused)
+
+            code[0] = "zh-HK"
+            window._shadowplayer_refresh_choice_labels(code[0])
+            window.run_idle()
+            self.assertEqual(progress.options["text"], ui.translate("Checking for updates…", code[0]))
+            self.assertEqual(status.get(), "")
+            self.service.check.assert_not_called()
+            pending.pop()()
+            window.tick()
+            self.assertFalse(progress.pack_options)
+            self.assertEqual(progress.options["text"], "")
+            self.assertEqual(window.minsize()[1], 162)
+            self.assertEqual(download.options["state"], "normal")
+
+            self.ask.return_value = False
+            download.invoke()
+            self.assertFalse(progress.pack_options)
+            self.assertFalse(pending)
+            self.folder.assert_not_called()
+            self.service.download.assert_not_called()
+
+            self.ask.return_value = True
+            download.invoke()
+            code[0] = "zh-TW"
+            window._shadowplayer_refresh_choice_labels(code[0])
+            window.run_idle()
+            self.assertEqual(progress.options["text"], ui.translate("Downloading and verifying…", code[0]))
+            self.assertEqual(status.get(), "")
+            self.assertEqual(window.minsize()[1], 210)
+            self.assertEqual(cancel.pack_options["fill"], "x")
+            self.assertTrue(cancel.focused)
+            self.assertEqual(len(pending), 1)
+
+            cancel.invoke()
+            pending.pop()()
+            self.assertTrue(window.closed)
+            self.assertFalse(window.idle or window.timers)
+            self.service.check.assert_called_once()
+            self.service.download.assert_not_called()
+            self.service.install.assert_not_called()
+
     def test_minimum_width_tracks_cancel_font_and_stays_within_window_limits(self):
         # OpenAI-Codex_SourceCode01
         self.root.screen_width = 380
@@ -1211,6 +1305,86 @@ class UpdateUITests(unittest.TestCase):
         self.assertEqual(status.get(), "No newer verified release is available.")
         service.check.assert_called_once()
         transport.open.assert_not_called()
+
+    def test_manual_connection_errors_are_distinct_from_verification_failures_in_all_languages(self):
+        operations = (
+            ("check", "Check selected package", ui._CHECK_CONNECTION_FAILED,
+             "Update check failed. Select Check selected package to try again."),
+            ("download", "Download", ui._DOWNLOAD_CONNECTION_FAILED,
+             "Download failed. Check the selected package again before choosing a download folder."),
+        )
+        marker = "synthetic endpoint and path"
+        for operation, action, connection_key, ordinary_key in operations:
+            for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+                self.assertNotEqual(ui.translate(connection_key, code), ui.translate(ordinary_key, code))
+                if code.startswith("zh-"):
+                    self.assertNotEqual(ui.translate(connection_key, code), connection_key)
+                for error, expected in (
+                    (UpdateConnectionError(), connection_key),
+                    (UpdateError(marker), ordinary_key),
+                    (TimeoutError(marker), ordinary_key),
+                ):
+                    with self.subTest(operation=operation, code=code, error=type(error).__name__):
+                        self.root.widgets.clear()
+                        self.service.reset_mock(side_effect=True)
+                        self.ask.reset_mock()
+                        self.folder.reset_mock()
+                        worker = getattr(self.service, operation)
+                        worker.side_effect = error
+                        options = {"kind": "setup", "_offer": self.offer} if operation == "download" else {}
+                        window = ui.open_update_dialog(
+                            self.root, current_version="1.0.1", platform="windows", channel="release",
+                            language=code, service=self.service, **options,
+                        )
+                        window.run_idle()
+                        self.button(ui.translate(action, code)).invoke()
+                        window.tick()
+                        status, details = [widget.options["textvariable"] for widget in self.root.widgets
+                                           if "textvariable" in widget.options]
+                        self.assertEqual(status.get(), ui.translate(expected, code))
+                        self.assertEqual(details.get(), "")
+                        self.assertNotIn(marker, status.get())
+                        self.assertEqual(self.button(ui.translate("Check selected package", code)).options["state"],
+                                         "normal")
+                        for blocked in ("Download", "Open installer"):
+                            self.assertEqual(self.button(ui.translate(blocked, code)).options["state"], "disabled")
+                        window.tick()
+                        worker.assert_called_once()
+                        self.ask.assert_called_once()
+                        self.assertEqual(self.folder.call_count, int(operation == "download"))
+                        self.service.install.assert_not_called()
+                        self.button(ui.translate("Cancel", code)).invoke()
+
+    def test_late_connection_failure_cannot_override_selection_or_reopen_a_closed_dialog(self):
+        for invalidation in ("select", "cancel"):
+            with self.subTest(invalidation=invalidation):
+                self.root.widgets.clear()
+                self.service.reset_mock()
+                self.service.check.side_effect = UpdateConnectionError()
+                window = ui.open_update_dialog(
+                    self.root, current_version="1.0.1", platform="windows", channel="release",
+                    language="en-US", service=self.service,
+                )
+                self.check_manual(window)
+                status = next(widget.options["textvariable"] for widget in self.root.widgets
+                              if "textvariable" in widget.options)
+                if invalidation == "select":
+                    self.radio("msi").options["variable"].set("msi")
+                    window.tick()
+                    self.assertIn("Install the MSI manually", status.get())
+                    self.assertEqual(self.button("Check selected package").options["state"], "normal")
+                    self.button("Cancel").invoke()
+                else:
+                    stale_poll = window.timers[0][2]
+                    self.button("Cancel").invoke()
+                    stale_poll()
+                    self.assertEqual(status.get(), "")
+                self.assertTrue(window.closed)
+                self.assertFalse(window.timers)
+                self.assertNotIn(ui._CHECK_CONNECTION_FAILED, status.get())
+                self.service.check.assert_called_once()
+                self.service.download.assert_not_called()
+                self.service.install.assert_not_called()
 
     def test_manual_failed_check_retries_only_with_new_consent(self):
         self.service.check.side_effect = [ValueError("synthetic verification failure"), self.offer]

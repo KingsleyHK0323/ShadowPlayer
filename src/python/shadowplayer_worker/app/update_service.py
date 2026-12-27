@@ -17,7 +17,10 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from socket import gaierror
+from ssl import SSLError
 from threading import Event, Lock
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
@@ -34,10 +37,18 @@ _LINUX_DEB_OPENER = Path("/usr/bin/xdg-open")
 VERSION = re.compile(r"(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,3})")
 SHA = re.compile(r"[0-9a-f]{64}")
 _REQUEST_CANCELLATION = ContextVar("shadowplayer_update_request_cancellation", default=None)
+_CONNECTION_ERRORS = (TimeoutError, gaierror, ConnectionError)
 
 
 class UpdateError(ValueError):
     """A fixed, non-sensitive update failure."""
+
+
+class UpdateConnectionError(UpdateError):
+    """A confirmed connection failure at an update transport boundary."""
+
+    def __init__(self):
+        super().__init__("The update connection failed or timed out.")
 
 
 class UpdateCancellation:
@@ -180,12 +191,27 @@ class HttpTransport:
         return build_opener(*handlers).open(request, timeout=TIMEOUT)
 
 
+# OpenAI-Codex_SourceCode04: classify actual network calls, leaving local I/O and verification separate.
+def _network_call(cancel, operation, argument):
+    try:
+        return operation(argument)
+    except (TimeoutError, gaierror, ConnectionError, URLError) as error:
+        if isinstance(error, HTTPError):
+            raise
+        reason = error.reason if isinstance(error, URLError) else error
+        if isinstance(reason, (HTTPError, SSLError)) or not isinstance(reason, _CONNECTION_ERRORS):
+            raise
+    # A connection may fail while the user cancels. Preserve the cancellation outcome.
+    _require_active(cancel)
+    raise UpdateConnectionError() from None
+
+
 def _open_request(transport, url, cancel):
     # Keep open(url) for injected transports. The native opener also checks each HTTPS hop.
     open_stream = transport.open
     binding = _REQUEST_CANCELLATION.set(cancel)
     try:
-        return _start_request(cancel, open_stream, url)
+        return _start_request(cancel, lambda request: _network_call(cancel, open_stream, request), url)
     finally:
         _REQUEST_CANCELLATION.reset(binding)
 
@@ -199,7 +225,7 @@ def _read(transport, url, limit, cancel):
         while True:
             if cancel():
                 raise UpdateError("Update cancelled.")
-            chunk = stream.read(min(65536, limit + 1 - total))
+            chunk = _network_call(cancel, stream.read, min(65536, limit + 1 - total))
             if not chunk:
                 break
             total += len(chunk)
@@ -767,7 +793,7 @@ class UpdateService:
                     while True:
                         if cancel():
                             raise UpdateError("Update cancelled.")
-                        chunk = source.read(65536)
+                        chunk = _network_call(cancel, source.read, 65536)
                         if cancel():
                             raise UpdateError("Update cancelled.")
                         if not chunk:

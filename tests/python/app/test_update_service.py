@@ -16,9 +16,12 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from email.message import Message
 from pathlib import Path
+from socket import gaierror
+from ssl import SSLCertVerificationError
 from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 from urllib.response import addinfourl
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
@@ -135,6 +138,81 @@ class UpdateServiceTests(unittest.TestCase):
         with self.assertRaises(updates.UpdateError):
             self.check(service, cancel=lambda: True)
         self.assertEqual(transport.calls, [])
+
+    @contextmanager
+    def fail_request(self, transport, url, *, boundary, error, before_error=lambda: None):
+        open_stream = transport.open
+
+        def fail():
+            before_error()
+            raise error
+
+        class ReadFailure(io.BytesIO):
+            def read(self, size=-1):
+                data = super().read(size)
+                return data if data else fail()
+
+        def open_with_failure(requested_url):
+            if requested_url != url:
+                return open_stream(requested_url)
+            if boundary == "open":
+                transport.calls.append(requested_url)
+                fail()
+            with open_stream(requested_url) as stream:
+                return ReadFailure(stream.read())
+
+        with patch.object(transport, "open", side_effect=open_with_failure):
+            yield
+
+    # OpenAI-Codex_SourceCode04: cover both metadata requests without transmitting anything.
+    def test_connection_errors_are_fixed_at_release_and_checksum_boundaries(self):
+        for asset in ("releases", "checksum"):
+            for boundary in ("open", "read"):
+                for error_type in (TimeoutError, gaierror, ConnectionResetError):
+                    for wrapped in (False, True):
+                        with self.subTest(asset=asset, boundary=boundary, reason=error_type, wrapped=wrapped):
+                            service, transport, launcher, release = self.service()
+                            checksum_url = release["assets"][-1]["browser_download_url"]
+                            url = updates.RELEASES_API if asset == "releases" else checksum_url
+                            error = error_type("private endpoint sample")
+                            if wrapped:
+                                error = URLError(error)
+                            with self.fail_request(transport, url, boundary=boundary, error=error):
+                                with self.assertRaises(updates.UpdateConnectionError) as raised:
+                                    self.check(service)
+                            self.assertEqual(str(raised.exception), "The update connection failed or timed out.")
+                            self.assertIsNone(raised.exception.__cause__)
+                            self.assertIsNone(raised.exception.__context__)
+                            self.assertEqual(
+                                transport.calls, [updates.RELEASES_API]
+                                if asset == "releases" else [updates.RELEASES_API, checksum_url],
+                            )
+                            self.assertIsNone(service._offer)
+                            launcher.assert_not_called()
+
+    def test_http_tls_and_unclassified_url_reasons_keep_the_verification_failure(self):
+        def http_error():
+            return HTTPError("https://invalid.example/private", 503, TimeoutError("private reason"), None, None)
+
+        for error in (
+            http_error(),
+            URLError(http_error()),
+            SSLCertVerificationError("private certificate detail"),
+            URLError(SSLCertVerificationError("private certificate detail")),
+            URLError(URLError(TimeoutError("private nested reason"))),
+            URLError("private reason says timeout"),
+            URLError(PermissionError("private path")),
+            OSError("private reason says connection reset"),
+        ):
+            with self.subTest(reason=type(error)):
+                service, transport, _, _ = self.service()
+                with self.fail_request(transport, updates.RELEASES_API, boundary="open", error=error):
+                    with self.assertRaises(updates.UpdateError) as raised:
+                        self.check(service)
+                self.assertIs(type(raised.exception), updates.UpdateError)
+                self.assertEqual(str(raised.exception), "Update could not be verified.")
+                self.assertEqual(transport.calls, [updates.RELEASES_API])
+                self.assertIsNone(service._offer)
 
     def test_version_channel_and_no_downgrade(self):
         service, transport, _, _ = self.service(snapshot=True)
@@ -527,6 +605,79 @@ class UpdateServiceTests(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), b"existing synthetic file")
             self.assertEqual(len(transport.calls), count)
             launcher.assert_not_called()
+
+    def test_installer_connection_failure_cleans_staging_and_preserves_an_existing_file(self):
+        for platform in ("windows", "linux"):
+            for boundary in ("open", "read"):
+                with self.subTest(platform=platform, boundary=boundary):
+                    service, transport, launcher, _ = self.service(platform=platform)
+                    offer = self.check(service, platform=platform)
+                    with tempfile.TemporaryDirectory() as folder:
+                        directory = Path(folder)
+                        with self.fail_request(transport, offer.url, boundary=boundary,
+                                               error=URLError(TimeoutError("private endpoint sample"))):
+                            with self.assertRaises(updates.UpdateConnectionError) as raised:
+                                service.download(offer, directory, consent=True)
+                            self.assertEqual(str(raised.exception), "The update connection failed or timed out.")
+                            self.assertEqual(transport.calls.count(offer.url), 1)
+                            self.assertIsNone(service._verified)
+                            self.assertEqual(list(directory.iterdir()), [])
+                            destination = directory / offer.name
+                            destination.write_bytes(b"existing synthetic file")
+                            with self.assertRaisesRegex(updates.UpdateError, "destination already exists"):
+                                service.download(offer, directory, consent=True)
+                            self.assertEqual(destination.read_bytes(), b"existing synthetic file")
+                            self.assertEqual(transport.calls.count(offer.url), 1)
+                    launcher.assert_not_called()
+
+    def test_revocation_wins_when_an_admitted_network_call_fails(self):
+        for download in (False, True):
+            for boundary in ("open", "read"):
+                with self.subTest(download=download, boundary=boundary):
+                    service, transport, launcher, _ = self.service()
+                    cancellation = updates.UpdateCancellation()
+                    directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                    if download:
+                        offer = self.check(service)
+                        url = offer.url
+                    else:
+                        url = updates.RELEASES_API
+                    with self.fail_request(transport, url, boundary=boundary,
+                                           error=ConnectionError("private endpoint sample"),
+                                           before_error=cancellation.set):
+                        with self.assertRaises(updates.UpdateError) as raised:
+                            if download:
+                                service.download(offer, directory, consent=True, cancel=cancellation)
+                            else:
+                                self.check(service, cancel=cancellation)
+                    self.assertIs(type(raised.exception), updates.UpdateError)
+                    self.assertEqual(str(raised.exception), "Update cancelled.")
+                    self.assertEqual(transport.calls.count(url), 1)
+                    self.assertIsNone(service._verified)
+                    self.assertEqual(list(directory.iterdir()), [])
+                    launcher.assert_not_called()
+
+    def test_local_write_timeout_keeps_the_download_verification_failure(self):
+        service, transport, launcher, _ = self.service()
+        offer = self.check(service)
+        fdopen = os.fdopen
+
+        @contextmanager
+        def fail_write(fd, mode):
+            with fdopen(fd, mode) as output:
+                yield SimpleNamespace(
+                    fileno=output.fileno, write=Mock(side_effect=TimeoutError("private destination")),
+                )
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(updates.os, "fdopen", side_effect=fail_write):
+            with self.assertRaises(updates.UpdateError) as raised:
+                service.download(offer, folder, consent=True)
+            self.assertIs(type(raised.exception), updates.UpdateError)
+            self.assertEqual(str(raised.exception), "Download could not be verified.")
+            self.assertEqual(transport.calls.count(offer.url), 1)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+            self.assertIsNone(service._verified)
+        launcher.assert_not_called()
 
     def test_failed_part_verification_never_publishes(self):
         service, _, launcher, _ = self.service()

@@ -859,6 +859,30 @@ def imitation_policy_description(policy):
             "or load a learning ZIP.")
 
 
+# OpenAI-Codex_SourceCode01: direct an undertrained Teach round to safe next steps.
+def embedded_untrained_teach_summary(policy):
+    """Describe an embedded Teach round that recorded samples without training a model."""
+    count = policy.sample_count
+    if count < policy.MIN_SAMPLES:
+        reason = "PlayStyle is untrained. {0} of at least {1} examples are recorded.".format(
+            count, policy.MIN_SAMPLES,
+        )
+    elif len({row[3] for row in policy.recorded_samples()}) < 2:
+        reason = "PlayStyle needs at least two different actions."
+    else:
+        reason = "PlayStyle has no trained model yet."
+    follow_up = (
+        "The sample limit is reached. Review your samples in Learning data before recording again."
+        if count >= policy.CAPACITY else
+        "Keep your samples. Choose Start supplementary Teach… to add varied actions, then review the round."
+    )
+    return "\n".join((
+        "Round complete. The score shows catches for this round. PlayStyle is not ready.",
+        reason,
+        follow_up,
+    ))
+
+
 def embedded_learning_guide(mode):
     """Return instructions for the existing in-app learning pages."""
     if mode == "Teach":
@@ -2093,10 +2117,14 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             completion = "Round complete. The score shows catches for this round."
             if game.mode == "Teach":
                 if teach_handoff.sample_sources:
-                    completion += (
-                        " PlayStyle is ready. Open Imitate to try it."
-                        if trained else " PlayStyle is not ready. " + imitation_policy_description(policy)
-                    )
+                    if trained:
+                        completion += " PlayStyle is ready. Open Imitate to try it."
+                    elif embedded_mode == "Teach":
+                        completion = embedded_untrained_teach_summary(policy)
+                        if not callable(supplement_finished) and policy.sample_count < policy.CAPACITY:
+                            completion = completion.rsplit("\n", 1)[0]
+                    else:
+                        completion += " PlayStyle is not ready. " + imitation_policy_description(policy)
                 else:
                     completion += " No validated demonstration was recorded. The current model was kept."
             stop(completion,
@@ -2135,12 +2163,18 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         if mode == "Imitation" and not policy.ready:
             status.set(imitation_policy_description(policy))
             return
-        if mode == "Teach":
-            replacement_prompt = (
-                "When this Teach round records its first sample, it will replace the current "
-                "{0} in-memory samples and model. Export the learning ZIP first if you want to keep them."
-            )
-            if policy.sample_count and not messagebox.askokcancel(
+        if mode == "Teach" and policy.sample_count:
+            if policy.ready:
+                replacement_prompt = (
+                    "When this Teach round records its first sample, it will replace the current "
+                    "{0} in-memory samples and model. Export the learning ZIP first if you want to keep them."
+                )
+            else:
+                replacement_prompt = (
+                    "When this Teach round records its first sample, it will replace all {0} in-memory samples. "
+                    "You cannot export this untrained model as a learning ZIP. Cancel to keep your samples."
+                )
+            if not messagebox.askokcancel(
                 "Replace Signal Catch demonstration" if standalone else training_text("Replace Signal Catch demonstration"),
                 (replacement_prompt if standalone else training_text(replacement_prompt)).format(policy.sample_count),
                 parent=root, default="cancel",

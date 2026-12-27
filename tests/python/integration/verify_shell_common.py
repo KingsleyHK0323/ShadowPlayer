@@ -3379,6 +3379,10 @@ def _check_manual_update_flow(root, language):
     parent_timers = set()
     opening = False
     chosen_folders = []
+    compact_dialog = None
+    regular_size = None
+    busy_checks = []
+    busy_errors = []
     original_dialog = update_ui.open_update_dialog
     original_after = tk.Toplevel.after
     original_parent_after = root.after
@@ -3429,6 +3433,71 @@ def _check_manual_update_flow(root, language):
             raise AssertionError("Hosted update acted before its confirmation")
         return result
 
+    # OpenAI-Codex_SourceCode05: check the fixed footer before the inline worker publishes its result.
+    def check_busy_footer(dialog, key):
+        dialog.update_idletasks()
+        owned = [item for item in widgets(dialog) if item.winfo_toplevel() is dialog]
+        viewports = [item for item in owned if item.winfo_class() == "Canvas" and item.winfo_viewable()]
+        indicators = [
+            item for item in owned if item.winfo_class() == "TLabel" and item.winfo_viewable()
+            and _caption_matches(displayed_text(item), translate(key))
+        ]
+        if len(viewports) != 1 or len(indicators) != 1:
+            raise AssertionError("Busy update indicator or content viewport was not unique")
+        viewport, = viewports
+        indicator, = indicators
+        cancel = button(dialog, translate("Cancel"), allow_wrap=True)
+        if (dialog.winfo_width() >= regular_size[0] or dialog.winfo_height() >= regular_size[1]
+                or not _inside(viewport, dialog)):
+            raise AssertionError("Busy update did not keep a short, narrow dialog")
+
+        def fixed_rect(control):
+            ancestor = control.master
+            while ancestor is not None and ancestor is not dialog:
+                if ancestor.winfo_class() == "Canvas" or not _inside(control, ancestor):
+                    raise AssertionError("Busy update footer was clipped or inside scrolling content")
+                ancestor = ancestor.master
+            if (ancestor is not dialog or not _inside(control, dialog)
+                    or control.winfo_height() < max(2, control.winfo_reqheight())
+                    or control.winfo_width() < max(2, control.winfo_reqwidth())
+                    or control.winfo_rooty() < viewport.winfo_rooty() + viewport.winfo_height()):
+                raise AssertionError("Busy update footer was outside the fixed dialog area")
+            return _relative_bounds(control, dialog)[:4]
+
+        def measure_footer():
+            status_rect, cancel_rect = fixed_rect(indicator), fixed_rect(cancel)
+            x, y, width, height = status_rect
+            cx, cy, cancel_width, cancel_height = cancel_rect
+            if (max(x, cx) < min(x + width, cx + cancel_width)
+                    and max(y, cy) < min(y + height, cy + cancel_height)):
+                raise AssertionError("Busy update indicator overlapped Cancel")
+            if cancel.instate(("disabled",)):
+                raise AssertionError("Cancel was unavailable during the update")
+            return status_rect, cancel_rect
+
+        original_top = viewport.yview()[0]
+        try:
+            viewport.yview_moveto(1.0)
+            dialog.update_idletasks()
+            bottom_view = viewport.yview()
+            bottom_footer = measure_footer()
+            viewport.yview_moveto(0.0)
+            dialog.update_idletasks()
+            top_view = viewport.yview()
+            top_footer = measure_footer()
+            if (not top_view[0] < bottom_view[0] or top_view[0] != 0.0 or bottom_view[1] != 1.0
+                    or top_footer != bottom_footer):
+                raise AssertionError("Scrolling the update content did not leave the footer fixed")
+        finally:
+            viewport.yview_moveto(original_top)
+            dialog.update_idletasks()
+
+    def require_busy_footer(*expected):
+        if busy_errors:
+            raise AssertionError(busy_errors[0])
+        if tuple(busy_checks) != expected:
+            raise AssertionError("The expected busy update states were not checked")
+
     class InlineWorker:
         def __init__(self, *, target, daemon):
             if daemon is not True or not callable(target):
@@ -3441,6 +3510,17 @@ def _check_manual_update_flow(root, language):
             if self.started:
                 raise AssertionError("Hosted update worker started twice")
             self.started = True
+            if dialogs and dialogs[-1] is compact_dialog:
+                operation, key = (("check", "Checking for updates…") if not calls
+                                  else ("download", "Downloading and verifying…"))
+                try:
+                    check_busy_footer(compact_dialog, key)
+                except AssertionError as error:
+                    busy_errors.append(str(error))
+                except tk.TclError:
+                    busy_errors.append("Tk could not read the busy update footer")
+                else:
+                    busy_checks.append(operation)
             self.target()
 
     with tempfile.TemporaryDirectory(prefix="shadowplayer-ui-update-", dir=runner_temp) as temporary:
@@ -3506,7 +3586,8 @@ def _check_manual_update_flow(root, language):
 
         service = SyntheticService()
 
-        def open_from_home():
+        def open_from_home(*, compact=False):
+            nonlocal compact_dialog, regular_size
             # Wrapping can insert a newline without changing the button's label.
             home_label = desktop_shell.update_text("Check for updates…", language)
             matches = [item for item in widgets(root)
@@ -3524,7 +3605,20 @@ def _check_manual_update_flow(root, language):
             if len(dialogs) != opened_before + 1 or dialogs[-1].title() != title:
                 raise AssertionError("Home did not open the real update dialog")
             dialog = dialogs[-1]
-            _wait_for_update_ui(root, lambda: _update_dialog_owns_focus(root, dialog))
+            if compact:
+                compact_dialog = dialog
+                regular_size = dialog.winfo_width(), dialog.winfo_height()
+                min_width, min_height = dialog.minsize()
+                cancel = button(dialog, translate("Cancel"), allow_wrap=True)
+                width = max(280, min_width)
+                height = min_height + cancel.winfo_reqheight()
+                if width >= regular_size[0] or height >= regular_size[1]:
+                    raise AssertionError("The update fixture could not be made short and narrow")
+                dialog.geometry(f"{width}x{height}")
+            _wait_for_update_ui(
+                root, lambda: _update_dialog_owns_focus(root, dialog)
+                and (not compact or (dialog.winfo_width(), dialog.winfo_height()) == (width, height)),
+            )
             radios = [item for item in widgets(dialog) if item.winfo_class() == "TRadiobutton"]
             if (len(radios) != 2 or tuple(displayed_text(item) for item in radios)
                     != tuple(translate(label) for label in format_labels)
@@ -3646,13 +3740,14 @@ def _check_manual_update_flow(root, language):
                     raise AssertionError("Refusing the release check started an operation")
                 check_closed(rejected, rejected_opener)
 
-                dialog, opener = open_from_home()
+                dialog, opener = open_from_home(compact=True)
                 check = button(dialog, translate("Check selected package"))
                 download = button(dialog, translate("Download"))
                 install = button(dialog, translate("Open installer"))
                 if not enabled(check) or enabled(download) or enabled(install) or calls or workers:
                     raise AssertionError("Update actions were enabled before a release check")
                 check.invoke()
+                require_busy_footer("check")
                 _wait_for_update_ui(root, lambda: contains_label(dialog, expected_details))
                 if calls != ["check"] or len(workers) != 1 or not enabled(download) or enabled(install):
                     raise AssertionError("A confirmed release check started a second action")
@@ -3665,6 +3760,7 @@ def _check_manual_update_flow(root, language):
                         or chosen_folders != [""] or not enabled(download) or enabled(install)):
                     raise AssertionError("Cancelling folder selection reached the download worker")
                 review_package(dialog, download, download_prompt)
+                require_busy_footer("check", "download")
                 _wait_for_update_ui(root, lambda: enabled(install))
                 if (calls != ["check", "download"] or len(workers) != 2 or enabled(download)
                         or not contains_label(dialog, str(verified.path)) or tuple(folder.iterdir())):

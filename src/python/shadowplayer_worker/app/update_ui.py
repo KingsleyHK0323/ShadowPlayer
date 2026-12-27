@@ -7,10 +7,18 @@ from subprocess import TimeoutExpired
 from threading import Event, Thread
 
 from . import display_language
-from .update_service import UpdateCancellation, UpdateCheckResult, UpdateService
+from .update_service import UpdateCancellation, UpdateCheckResult, UpdateConnectionError, UpdateService
 
 _NATIVE_CHECK = UpdateService.check
 _NATIVE_CHECK_RESULT = UpdateService.check_result
+
+# Only the service's transport classification selects these messages. OpenAI-Codex_SourceCode02
+_CHECK_CONNECTION_FAILED = (
+    "A connection problem prevented the update check. Check your connection, then select Check selected package again."
+)
+_DOWNLOAD_CONNECTION_FAILED = (
+    "A connection problem interrupted the download. Check your connection, then check the selected package again."
+)
 
 _MSI_MISSING_SOURCE = (
     "If Windows asks for a missing installer from an earlier version, cancel the installation. "
@@ -49,6 +57,12 @@ MESSAGES = {
         "更新檢查失敗。請選擇「檢查所選套件」重試。",
         "更新檢查失敗。請選擇「檢查所選套件」再試一次。",
         "更新检查失败。请选择“检查所选软件包”重试。"),
+    _CHECK_CONNECTION_FAILED: (
+        _CHECK_CONNECTION_FAILED,
+        _CHECK_CONNECTION_FAILED,
+        "連線問題令更新檢查無法完成。請檢查網絡連線，再選擇「檢查所選套件」。",
+        "因連線問題無法完成更新檢查。請檢查網路連線，再選擇「檢查所選套件」。",
+        "连接问题导致无法完成更新检查。请检查网络连接，再选择“检查所选软件包”。"),
     "The installer requested a restart. Restart Windows when you are ready.": (
         "The installer requested a restart. Restart Windows when you are ready.",
         "The installer requested a restart. Restart Windows when you are ready.",
@@ -105,6 +119,12 @@ MESSAGES = {
         "下載失敗。請先重新檢查所選套件，再選擇下載資料夾。",
         "下載失敗。請先重新檢查所選套件，再選擇下載資料夾。",
         "下载失败。请先重新检查所选软件包，再选择下载文件夹。"),
+    _DOWNLOAD_CONNECTION_FAILED: (
+        _DOWNLOAD_CONNECTION_FAILED,
+        _DOWNLOAD_CONNECTION_FAILED,
+        "下載因連線問題中斷。請檢查網絡連線，再重新檢查所選套件。",
+        "下載因連線問題中斷。請檢查網路連線，再重新檢查所選套件。",
+        "下载因连接问题中断。请检查网络连接，再重新检查所选软件包。"),
     "Choose a package type": ("Choose a package type", "Choose a package type", "選擇套件類型", "選擇套件類型", "选择软件包类型"),
     "Windows setup (EXE)": ("Windows setup (EXE)", "Windows setup (EXE)", "Windows 安裝程式 (EXE)", "Windows 安裝程式 (EXE)", "Windows 安装程序 (EXE)"),
     "Windows Installer (MSI)": ("Windows Installer (MSI)", "Windows Installer (MSI)", "Windows Installer (MSI)", "Windows Installer (MSI)", "Windows Installer (MSI)"),
@@ -334,11 +354,16 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
     window.title(tr("Software updates"))
     window.transient(parent_window)
     initial_minimum_width, _ = window.minsize()
-    frame_padding, footer_gap = 12, 8
+    frame_padding, footer_gap, progress_gap = 12, 8, 4
     frame = ttk.Frame(window, padding=frame_padding)
     frame.pack(fill="both", expand=True)
     footer = ttk.Frame(frame)
     footer.pack(side="bottom", fill="x", pady=(footer_gap, 0))
+    progress_label = ttk.Label(
+        footer, text="", takefocus=False, justify="left",
+        wraplength=max(1, initial_minimum_width - 2 * frame_padding),
+    )
+    progress_key = None
 
     scroll_frame = ttk.Frame(frame)
     scroll_frame.pack(fill="both", expand=True)
@@ -374,6 +399,22 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
 
     def render_status(code):
         status.set("\n".join(translate(key, code) for key in status_keys))
+
+    def render_progress(code):
+        progress_label.configure(text="" if progress_key is None else translate(progress_key, code))
+
+    def set_progress(key=None):
+        nonlocal progress_key
+        if key == progress_key:
+            return
+        was_visible = progress_key is not None
+        progress_key = key
+        render_progress(locale_code())
+        if key is None:
+            progress_label.pack_forget()
+        elif not was_visible:
+            progress_label.pack(fill="x", pady=(0, progress_gap))
+        update_minimum_size()
 
     def render_details(code):
         details.set(detail_literal if detail_key is None
@@ -561,11 +602,14 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
             action_text=translate(action, code), no_text=translate("No", code),
         )) is True
 
-    def submit(operation, function):
+    def submit(operation, function, *, progress=None):
         generation = state["generation"]
         if unavailable() or not current(generation):
             return
         state["busy"] = True
+        if progress is not None:
+            set_status()
+            set_progress(progress)
         refresh()
 
         start_failed = Event()
@@ -575,6 +619,9 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
                 return
             try:
                 value = function()
+            except UpdateConnectionError:
+                category = "connection" if operation in ("check", "download") else None
+                result = (operation, generation, False, category)
             except Exception:
                 result = (operation, generation, False, None)
             else:
@@ -603,8 +650,8 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
             parent=window, title=tr("Choose download folder"), mustexist=True))
         if not current(generation) or not folder or state["offer"] is not offer:
             return
-        set_status("Downloading and verifying…")
-        submit("download", lambda: service.download(offer, folder, consent=True, cancel=cancelled))
+        submit("download", lambda: service.download(offer, folder, consent=True, cancel=cancelled),
+               progress="Downloading and verifying…")
 
     def install():
         generation = state["generation"]
@@ -639,6 +686,7 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
         state["offer"] = state["verified"] = None
         state["checked"] = False
         notice, state["notice"] = state["notice"], None
+        set_progress()
         set_status(*package_guidance(chosen))
         set_details()
         # Only the initial selection can reuse the exact offer already verified at startup.
@@ -655,11 +703,17 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
         set_details()
         set_status(message)
 
-    def check_failed():
-        reset_for_recheck("Update check failed. Select Check selected package to try again.")
+    def check_failed(*, connection=False):
+        reset_for_recheck(
+            _CHECK_CONNECTION_FAILED if connection
+            else "Update check failed. Select Check selected package to try again."
+        )
 
-    def download_failed():
-        reset_for_recheck("Download failed. Check the selected package again before choosing a download folder.")
+    def download_failed(*, connection=False):
+        reset_for_recheck(
+            _DOWNLOAD_CONNECTION_FAILED if connection
+            else "Download failed. Check the selected package again before choosing a download folder."
+        )
 
     def monitor_failed():
         reset_for_recheck(
@@ -677,15 +731,16 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
             pass
         else:
             state["busy"] = False
+            set_progress()
             if generation != state["generation"]:
                 refresh()
                 schedule(poll, delay=100)
                 return
             if not ok:
                 if operation == "check":
-                    check_failed()
+                    check_failed(connection=value == "connection")
                 elif operation == "download":
-                    download_failed()
+                    download_failed(connection=value == "connection")
                 elif operation == "install":
                     reset_for_recheck("Opening the installer could not be confirmed. Check the selected package again.")
                 else:
@@ -761,7 +816,7 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
         state["checked"] = True
         state["offer"] = state["verified"] = state["notice"] = None
         set_details()
-        set_status("Checking for updates…")
+
         def check_selected_package():
             options = dict(platform=platform, channel=channel, kind=chosen, consent=True, cancel=cancelled)
             detailed_check = getattr(type(service), "check_result", None)
@@ -775,7 +830,7 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
                 return result
             return UpdateCheckResult(service.check(current_version, **options))
 
-        submit("check", check_selected_package)
+        submit("check", check_selected_package, progress="Checking for updates…")
 
     action_buttons = []
     if choose or kinds:
@@ -788,7 +843,8 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
     status_label.pack(anchor="w", pady=(8, 0))
     detail_label.pack(anchor="w", pady=(4, 0))
     cancel_button = localized_widget(ttk.Button, footer, "Cancel", command=close, default="active")
-    cancel_button.pack(fill="x")
+    # Allocate the Cancel button's space before the optional progress row.
+    cancel_button.pack(side="bottom", fill="x")
     columns = 0
     layout_width = 420
 
@@ -851,7 +907,8 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
             return
         # Leave several current text rows in the viewport below the title bar.
         control_height = cancel_button.winfo_reqheight()
-        footer_height = max(footer.winfo_reqheight(), control_height)
+        progress_height = progress_label.winfo_reqheight() + progress_gap if progress_key is not None else 0
+        footer_height = max(footer.winfo_reqheight(), control_height + progress_height)
         viewport_height = max(72, 3 * control_height)
         required_height = (2 * frame_padding + footer_gap + footer_height
                            + horizontal.winfo_reqheight() + 2 * focus_inset + viewport_height)
@@ -869,6 +926,13 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
         if (minimum_width, minimum_height) != window.minsize():
             window.minsize(minimum_width, minimum_height)
 
+    def layout_footer(event):
+        if state["closed"]:
+            return
+        if event is not None:
+            progress_label.configure(wraplength=max(1, event.width))
+        update_minimum_size()
+
     locale_refresh_pending = False
 
     def refresh_locale(*, reapply=False):
@@ -884,6 +948,7 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
         detail_label.configure(textvariable=details)
         render_status(code)
         render_details(code)
+        render_progress(code)
         layout_actions(layout_width)
         update_minimum_size()
 
@@ -902,7 +967,7 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
 
         schedule(render)
 
-    for widget in (window, status_label, detail_label, *(widget for widget, _key in captions)):
+    for widget in (window, status_label, detail_label, progress_label, *(widget for widget, _key in captions)):
         widget._shadowplayer_refresh_choice_labels = queue_locale_refresh
 
     def focus_cancel():
@@ -919,7 +984,7 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
 
     viewport.bind("<Configure>", lambda event: layout_actions(event.width), add="+")
     content.bind("<Configure>", update_scroll_region, add="+")
-    footer.bind("<Configure>", update_minimum_size, add="+")
+    footer.bind("<Configure>", layout_footer, add="+")
     horizontal.bind("<Configure>", update_minimum_size, add="+")
     cancel_button.bind("<<ThemeChanged>>", lambda _event: schedule(update_minimum_size), add="+")
     window.bind("<FocusIn>", reveal_focus, add="+")

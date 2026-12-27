@@ -612,6 +612,115 @@ class TrainingLayoutTests(unittest.TestCase):
                 self.assertEqual(training_ui.training_text(completion, code), completion_copy)
                 self.assertEqual(language.text(completion, code), completion_copy)
 
+    def test_embedded_untrained_teach_status_uses_localized_reason_and_next_action(self):
+        # OpenAI-Codex_SourceCode03: render the production summary in the real status binding.
+        from shadowplayer_worker.app import display_language
+        from shadowplayer_worker.learning.play_style import PlayStyle
+        from shadowplayer_worker.practice.visual_play import embedded_untrained_teach_summary
+
+        english = {
+            "completion": "Round complete. The score shows catches for this round. PlayStyle is not ready.",
+            "count_reason": "PlayStyle is untrained. {0} of at least {1} examples are recorded.",
+            "action_reason": "PlayStyle needs at least two different actions.",
+            "fallback_reason": "PlayStyle has no trained model yet.",
+            "keep_samples": "Keep your samples. Choose Start supplementary Teach… to add varied actions, then review the round.",
+            "capacity": "The sample limit is reached. Review your samples in Learning data before recording again.",
+        }
+        hong_kong = {
+            "completion": "回合完成。本回合分數顯示接住的數量。PlayStyle 尚未就緒。",
+            "count_reason": "PlayStyle 尚未訓練。已記錄 {0} 筆示例，至少需要 {1} 筆。",
+            "action_reason": "PlayStyle 至少需要兩種不同的動作。",
+            "fallback_reason": "PlayStyle 仍未有已訓練的模型。",
+            "keep_samples": "保留現有樣本。選擇「開始補充示範教學…」記錄不同動作，再覆核該回合。",
+            "capacity": "樣本數量已達上限。再次記錄前，請先在「學習資料」覆核樣本。",
+        }
+        taiwan = {
+            "completion": "回合完成。本回合分數顯示接住的數量。PlayStyle 尚未就緒。",
+            "count_reason": "PlayStyle 尚未訓練。已記錄 {0} 筆範例，至少需要 {1} 筆。",
+            "action_reason": "PlayStyle 至少需要兩種不同的動作。",
+            "fallback_reason": "PlayStyle 目前還沒有已訓練的模型。",
+            "keep_samples": "保留現有樣本。選擇「開始補充示範教學…」記錄不同動作，再覆核該回合。",
+            "capacity": "樣本數已達上限。再次記錄前，請先到「學習資料」檢閱樣本。",
+        }
+        simplified = {
+            "completion": "回合完成。本回合分数显示接住的数量。PlayStyle 尚未就绪。",
+            "count_reason": "PlayStyle 尚未训练。已记录 {0} 条示例，至少需要 {1} 条。",
+            "action_reason": "PlayStyle 至少需要两种不同的动作。",
+            "fallback_reason": "PlayStyle 仍没有已训练的模型。",
+            "keep_samples": "保留现有样本。选择“开始补充示范教学…”记录不同动作，再复核该回合。",
+            "capacity": "样本数量已达上限。再次记录前，请先在“学习数据”复核样本。",
+        }
+        minimum = 12
+        self.assertEqual(PlayStyle.MIN_SAMPLES, minimum)
+        cases = (
+            (1, False, "count_reason", "keep_samples"),
+            (11, False, "count_reason", "keep_samples"),
+            (minimum, False, "action_reason", "keep_samples"),
+            (PlayStyle.CAPACITY, False, "action_reason", "capacity"),
+            (minimum, True, "fallback_reason", "keep_samples"),
+        )
+        summaries = []
+        for count, varied, reason, next_step in cases:
+            policy = PlayStyle()
+            for index in range(count):
+                action = 1 if not varied or index % 2 else -1
+                policy.record(index, 1, 1, action)
+            if not varied:
+                self.assertFalse(policy.train())
+            self.assertFalse(policy.ready)
+            before = policy.recorded_samples()
+            raw = embedded_untrained_teach_summary(policy)
+            self.assertEqual(raw.splitlines(), [
+                english["completion"], english[reason].format(count, minimum), english[next_step],
+            ])
+            self.assertEqual(policy.recorded_samples(), before)
+            self.assertFalse(policy.ready)
+            summaries.append((count, reason, next_step, raw))
+
+        for code, localized in (
+            ("en-US", english), ("en-GB", english), ("zh-HK", hong_kong),
+            ("zh-TW", taiwan), ("zh-CN", simplified),
+        ):
+            with (
+                self.subTest(language=code),
+                patch.object(display_language, "current", return_value=code),
+                patch.object(training_ui, "training_font", return_value=("Test", 11)),
+            ):
+                widget, source = Widget(), FakeStringVar()
+                training_ui.bind_training_variable(widget, source)
+                display = widget.options["textvariable"]
+                self.assertIn(training_ui.training_text("Start supplementary Teach…", code), localized["keep_samples"])
+                self.assertIn(training_ui.training_text("Learning data", code), localized["capacity"])
+                for count, reason, next_step, raw in summaries:
+                    with self.subTest(count=count, reason=reason):
+                        source.set(raw)
+                        expected = "\n".join((
+                            localized["completion"], localized[reason].format(count, minimum), localized[next_step],
+                        ))
+                        self.assertEqual(display.get(), expected)
+                        self.assertEqual(source.get(), raw)
+                        self.assertNotIn("Return to Teach", display.get())
+
+    def test_untrained_replacement_warning_translates_before_inserting_sample_count(self):
+        warning = (
+            "When this Teach round records its first sample, it will replace all {0} in-memory samples. "
+            "You cannot export this untrained model as a learning ZIP. Cancel to keep your samples."
+        )
+        for code, expected in (
+            ("en-US", warning),
+            ("en-GB", warning),
+            ("zh-HK", "本次示範教學回合記錄首個樣本時，會取代記憶體中全部 {0} 筆樣本。此未經訓練的模型無法匯出為學習 ZIP。選擇取消可保留樣本。"),
+            ("zh-TW", "本次示範教學回合記錄第一個樣本時，會取代記憶體中的全部 {0} 筆樣本。此未訓練模型無法匯出為學習 ZIP。選擇取消即可保留樣本。"),
+            ("zh-CN", "本次示范教学回合记录第一个样本时，将替换内存中的全部 {0} 条样本。此未训练模型无法导出为学习 ZIP。选择取消以保留样本。"),
+        ):
+            with self.subTest(language=code):
+                translated = training_ui.training_text(warning, code)
+                self.assertEqual(translated, expected)
+                self.assertEqual(translated.count("{0}"), 1)
+                self.assertIn(training_ui.training_text("Cancel", code), translated)
+                for count in (1, 11, 12, 2048):
+                    self.assertEqual(translated.format(count), expected.replace("{0}", str(count)))
+
     def test_unsaved_learning_close_copy_in_all_five_languages(self):
         # OpenAI-Codex_SourceCode02
         from string import Formatter

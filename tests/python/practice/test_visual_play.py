@@ -46,6 +46,29 @@ class EmbeddedControllerTests(unittest.TestCase):
         self.assertIn("Export selected", play.embedded_learning_guide("Teach"))
         self.assertIn("load or export", play.embedded_learning_guide("Imitation"))
 
+    def test_embedded_untrained_teach_summary_keeps_numeric_and_diversity_reasons(self):
+        # OpenAI-Codex_SourceCode01
+        header = "Round complete. The score shows catches for this round. PlayStyle is not ready."
+        add_examples = (
+            "Keep your samples. Choose Start supplementary Teach… to add varied actions, then review the round."
+        )
+        sample_limit = "The sample limit is reached. Review your samples in Learning data before recording again."
+        for count, varied, reason, next_step in (
+            (1, False, "PlayStyle is untrained. 1 of at least 12 examples are recorded.", add_examples),
+            (11, True, "PlayStyle is untrained. 11 of at least 12 examples are recorded.", add_examples),
+            (12, False, "PlayStyle needs at least two different actions.", add_examples),
+            (13, True, "PlayStyle has no trained model yet.", add_examples),
+            (PlayStyle.CAPACITY, False, "PlayStyle needs at least two different actions.", sample_limit),
+        ):
+            with self.subTest(count=count, varied=varied):
+                policy = PlayStyle()
+                for index in range(count):
+                    policy.record(index, 20, 40, -1 if varied and index % 2 else 1)
+                self.assertFalse(policy.ready)
+                self.assertEqual(play.embedded_untrained_teach_summary(policy), "\n".join((
+                    header, reason, next_step,
+                )))
+
     def test_imitation_refusal_explains_support_without_fallback(self):
         for reason, message in (
                 ("untrained", "not been trained"),
@@ -1141,7 +1164,7 @@ class TeachCommitTests(unittest.TestCase):
         cls.code = compile(ast.fix_missing_locations(ast.Module(body=[factory], type_ignores=[])),
                            "<teach-commit>", "exec")
 
-    def _make_teach(self, sources, *, joystick=None, consent=True):
+    def _make_teach(self, sources, *, joystick=None, consent=True, policy=None, standalone=False):
         from shadowplayer_worker.devices.human_input import HumanInputTimeline, format_quality_summary
 
         clock = SimpleNamespace(now=1.0)
@@ -1163,22 +1186,25 @@ class TeachCommitTests(unittest.TestCase):
         )
         inputs = devices.InputDeviceSession(joystick_backend=backend)
         inputs.configure(sources)
-        policy = PlayStyle()
-        for index in range(policy.MIN_SAMPLES):
-            direction = -1 if index % 2 == 0 else 1
-            policy.record(index / 30, direction * 35, 120, direction)
-        self.assertTrue(policy.train())
+        if policy is None:
+            policy = PlayStyle()
+            for index in range(policy.MIN_SAMPLES):
+                direction = -1 if index % 2 == 0 else 1
+                policy.record(index / 30, direction * 35, 120, direction)
+            self.assertTrue(policy.train())
         timeline = HumanInputTimeline()
         policy.teach_quality = dict(timeline.quality_summary, observations=policy.MIN_SAMPLES,
                                     direction_labels=policy.MIN_SAMPLES)
-        old_data = (policy.recorded_samples(), policy.trained_samples(), policy.teach_quality.copy())
+        old_data = (policy.recorded_samples(), policy.trained_samples() if policy.ready else None,
+                    policy.teach_quality.copy())
         observer = Mock(active=True)
         observer.observe.side_effect = lambda _image, at: SimpleNamespace(captured_at=at, dx=20, dy=120)
         env = dict(
             vars(play), SimpleNamespace=SimpleNamespace, root=root, canvas=canvas,
             sys=SimpleNamespace(platform="linux", stderr=io.StringIO()),
-            time=SimpleNamespace(monotonic=lambda: clock.now), embedded_mode="Teach",
-            standalone=False, controller=None, messagebox=Mock(), policy=policy,
+            time=SimpleNamespace(monotonic=lambda: clock.now),
+            embedded_mode=None if standalone else "Teach",
+            standalone=standalone, controller=None, messagebox=Mock(), policy=policy,
             policy_changed=Mock(), quality_changed=Mock(), demonstration_changed=Mock(),
             supplement_finished=Mock(), round_stopped=None, quality_status=Mock(),
             on_teach_round_started=Mock(), on_activity_changed=Mock(),
@@ -1216,7 +1242,8 @@ class TeachCommitTests(unittest.TestCase):
 
     def _assert_original_demonstration(self, env, old_data):
         policy = env["policy"]
-        self.assertEqual((policy.recorded_samples(), policy.trained_samples(), policy.teach_quality), old_data)
+        trained = policy.trained_samples() if policy.ready else None
+        self.assertEqual((policy.recorded_samples(), trained, policy.teach_quality), old_data)
         env["policy_changed"].assert_not_called()
         env["quality_changed"].assert_not_called()
         env["demonstration_changed"].assert_not_called()
@@ -1346,6 +1373,93 @@ class TeachCommitTests(unittest.TestCase):
         self.assertIsNone(driver.game())
         self._assert_original_demonstration(env, old_data)
 
+    def test_teach_replacement_copy_keeps_cancel_default_and_the_old_ready_text(self):
+        untrained_template = (
+            "When this Teach round records its first sample, it will replace all {0} in-memory samples. "
+            "You cannot export this untrained model as a learning ZIP. Cancel to keep your samples."
+        )
+        ready_prompt = (
+            "When this Teach round records its first sample, it will replace the current "
+            "12 in-memory samples and model. Export the learning ZIP first if you want to keep them."
+        )
+        for standalone, ready, consent in (
+            (False, False, False), (True, False, False), (False, False, True), (False, True, False),
+        ):
+            with self.subTest(standalone=standalone, ready=ready, consent=consent):
+                policy = None
+                if not ready:
+                    policy = PlayStyle()
+                    policy.record(0, -30, 120, -1)
+                driver, env, clock, _backend, old_data = self._make_teach(
+                    (devices.SOURCE_KEYBOARD,), consent=consent, policy=policy, standalone=standalone,
+                )
+                env["training_text"] = Mock(side_effect=lambda message: message)
+                self._start(driver)
+                env["messagebox"].askokcancel.assert_called_once_with(
+                    "Replace Signal Catch demonstration", ready_prompt if ready else untrained_template.format(1),
+                    parent=env["root"], default="cancel",
+                )
+                if standalone:
+                    env["training_text"].assert_not_called()
+                elif not ready:
+                    env["training_text"].assert_called_with(untrained_template)
+                self._assert_original_demonstration(env, old_data)
+                if not consent:
+                    self.assertIsNone(driver.game())
+                    env["root"].after.assert_not_called()
+                    continue
+                right = SimpleNamespace(keysym="Right")
+                clock.now = 1.010
+                driver.key_down(right)
+                clock.now = 1.020
+                driver.key_up(right)
+                self._frame(driver, env, clock, request=1.035, captured=1.045, received=1.050)
+                self.assertEqual([row[3] for row in policy.recorded_samples()], [1])
+                self.assertFalse(policy.ready)
+                env["policy_changed"].assert_called_once_with(policy, "teach_reset")
+
+    def test_empty_teach_starts_without_a_replacement_prompt(self):
+        driver, env, _clock, _backend, old_data = self._make_teach(
+            (devices.SOURCE_KEYBOARD,), consent=False, policy=PlayStyle(),
+        )
+        self._start(driver)
+        self.assertIsNotNone(driver.game())
+        env["messagebox"].askokcancel.assert_not_called()
+        self._assert_original_demonstration(env, old_data)
+
+    def test_completed_single_sample_teach_uses_local_guidance_only_when_installed(self):
+        for has_supplement in (False, True):
+            with self.subTest(has_supplement=has_supplement):
+                policy = PlayStyle()
+                driver, env, clock, _backend, _old_data = self._make_teach(
+                    (devices.SOURCE_KEYBOARD,), policy=policy,
+                )
+                if not has_supplement:
+                    env["supplement_finished"] = None
+                self._start(driver)
+                game = driver.game()
+                game.drops = len(play.COURSE) - 1
+                game.y = play.PAD_Y - play.RADIUS
+                right = SimpleNamespace(keysym="Right")
+                clock.now = 1.010
+                driver.key_down(right)
+                clock.now = 1.020
+                driver.key_up(right)
+                self._frame(driver, env, clock, request=1.035, captured=1.045, received=1.050)
+                self.assertIsNone(driver.game())
+                self.assertEqual(policy.sample_count, 1)
+                self.assertFalse(policy.ready)
+                status = env["status"].set.call_args.args[0]
+                self.assertNotIn("Return to Teach", status)
+                self.assertEqual(status.splitlines()[:2], [
+                    "Round complete. The score shows catches for this round. PlayStyle is not ready.",
+                    "PlayStyle is untrained. 1 of at least 12 examples are recorded.",
+                ])
+                self.assertEqual(len(status.splitlines()), 3 if has_supplement else 2)
+                self.assertEqual("Start supplementary Teach…" in status, has_supplement)
+                env["demonstration_changed"].assert_called_once()
+                self.assertIs(env["demonstration_changed"].call_args.kwargs["completed"], True)
+
     def test_no_available_input_or_no_consent_preserves_the_original_demonstration(self):
         for sources, consent, focused, should_poll in (
             ((), True, True, False),
@@ -1397,6 +1511,10 @@ class TeachCommitTests(unittest.TestCase):
         self._frame(driver, env, clock, request=1.035, captured=1.045, received=1.050)
         self.assertEqual(game.drops, len(play.COURSE))
         self.assertIsNone(driver.game())
+        env["status"].set.assert_called_with(
+            "Round complete. The score shows catches for this round. "
+            "No validated demonstration was recorded. The current model was kept.",
+        )
         backend.poll.assert_not_called()
         self._assert_original_demonstration(env, old_data)
 
