@@ -1,23 +1,35 @@
 """Practice and embedded Teach and Imitate display messages. OpenAI-Codex."""
 
-# OpenAI-Codex_SourceCode01: Share corrected English guidance without changing source keys.
+# OpenAI-Codex_SourceCode01: use the same model ZIP condition on both training pages.
+_MODEL_ZIP_READY = (
+    "To export the Signal Catch model ZIP, PlayStyle must be ready.",
+    "PlayStyle 就緒後，才可匯出 Signal Catch 模型 ZIP。",
+    "PlayStyle 就緒後，才可匯出 Signal Catch 模型 ZIP。",
+    "PlayStyle 就绪后，才可导出 Signal Catch 模型 ZIP。",
+)
+_TEACH_EXPORT_STEPS = (
+    "In Learning data, select Learning data or Model (included in learning ZIP), "
+    "then choose Export selected… before closing the app to keep a local copy.",
+    "關閉 App 前，請在學習資料頁面勾選「學習資料」或「模型（包含於學習 ZIP）」，"
+    "然後選擇「匯出已選取項目…」以保留本機副本。",
+    "關閉 App 前，請在學習資料頁面勾選「學習資料」或「模型（包含於學習 ZIP）」，"
+    "然後選擇「匯出已選取項目…」以保留本機副本。",
+    "关闭 App 前，请在学习数据页面勾选“学习数据”或“模型（包含于学习 ZIP）”，"
+    "然后选择“导出已选择项…”以保留本地副本。",
+)
 _TEACH_GUIDE_SOURCE = (
-    "Start Teach asks before replacing an existing in-memory demonstration. Complete the round to "
-    "train PlayStyle. The score shows catches for the round. Start supplementary Teach… keeps the "
-    "current model until you review and confirm the whole round. Pending examples stay out of the "
-    "model until confirmation. In Learning data, select the learning ZIP and choose Export "
-    "selected… before closing the app to keep a local copy."
+    "Start Teach asks before replacing samples. Scores count catches. "
+    "If PlayStyle is untrained and space remains, choose Start supplementary Teach… for varied actions. "
+    "Pending samples enter the model only after you review and confirm the whole round. "
+    + _MODEL_ZIP_READY[0] + " " + _TEACH_EXPORT_STEPS[0]
+)
+_IMITATE_GUIDE_SOURCE = (
+    "Imitate uses only the selected, ready strategy on the in-app canvas. "
+    "Pending samples do not change the model until confirmed. "
+    "Open Learning data to load or export a ZIP. " + _MODEL_ZIP_READY[0]
 )
 _TEACH_READY_SOURCE = "Ready to choose a Teach round on the in-app canvas."
 TRAINING_ENGLISH_COPY = {
-    _TEACH_GUIDE_SOURCE: (
-        "Start Teach asks before replacing an existing in-memory demonstration. Complete the "
-        "round to train PlayStyle. The score shows catches for the round. Start supplementary "
-        "Teach… keeps the current model until you review and confirm the whole round. Pending "
-        "examples stay out of the model until confirmation. "
-        "In Learning data, select Learning data or Model (included in learning ZIP), then choose "
-        "Export selected… before closing the app to keep a local copy."
-    ),
     _TEACH_READY_SOURCE: "Choose Start Teach to begin a round on the in-app canvas.",
 }
 
@@ -398,17 +410,30 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "回合分數顯示接住的數量。本機模型就緒狀態見上方。",
         "回合分数显示接住的数量。本地模型就绪状态见上方。",
     ),
+    _MODEL_ZIP_READY[0]: _MODEL_ZIP_READY,
     _TEACH_GUIDE_SOURCE: (
-        TRAINING_ENGLISH_COPY[_TEACH_GUIDE_SOURCE],
-        "開始示範教學前，系統會先詢問是否取代現有記憶體示範。完成回合後會訓練 PlayStyle。分數顯示本回合接住的數量。開始補充示範教學… 會保留目前模型，直到你覆核並確認整個回合。待確認示例不會進入模型。關閉 App 前，請在學習資料頁面勾選「學習資料」或「模型（包含於學習 ZIP）」，然後選擇「匯出已選取項目…」以保留本機副本。",
-        "開始示範教學前，系統會先詢問是否取代現有記憶體示範。完成回合後會訓練 PlayStyle。分數顯示本回合接住的數量。開始補充示範教學… 會保留目前模型，直到你覆核並確認整個回合。待確認示例不會進入模型。關閉 App 前，請在學習資料頁面勾選「學習資料」或「模型（包含於學習 ZIP）」，然後選擇「匯出已選取項目…」以保留本機副本。",
-        "开始示范教学前，系统会先询问是否替换现有内存示范。完成回合后会训练 PlayStyle。分数显示本回合接住的数量。开始补充示范教学… 会保留当前模型，直到你复核并确认整个回合。待确认示例不会进入模型。关闭 App 前，请在学习数据页面勾选“学习数据”或“模型（包含于学习 ZIP）”，然后选择“导出已选择项…”以保留本地副本。",
+        _TEACH_GUIDE_SOURCE,
+        "開始示範教學前，系統會先詢問是否取代現有樣本。分數顯示接住的數量。"
+        "PlayStyle 尚未訓練且仍有剩餘容量時，請選擇「開始補充示範教學…」以示範不同動作。"
+        "覆核並確認整個回合後，待處理樣本才會加入模型。"
+        + _MODEL_ZIP_READY[1] + _TEACH_EXPORT_STEPS[1],
+        "開始示範教學前，系統會先詢問是否取代現有樣本。分數顯示接住的數量。"
+        "PlayStyle 尚未訓練且仍有剩餘容量時，請選擇「開始補充示範教學…」以示範不同動作。"
+        "覆核並確認整個回合後，待處理樣本才會加入模型。"
+        + _MODEL_ZIP_READY[2] + _TEACH_EXPORT_STEPS[2],
+        "开始示范教学前，系统会先询问是否替换现有样本。分数显示接住的数量。"
+        "PlayStyle 尚未训练且仍有剩余容量时，请选择“开始补充示范教学…”来示范不同动作。"
+        "复核并确认整个回合后，待处理样本才会加入模型。"
+        + _MODEL_ZIP_READY[3] + _TEACH_EXPORT_STEPS[3],
     ),
-    "Imitate uses the selected strategy on the in-app canvas. Pending supplementary examples do not change the model until confirmed. Return to Teach for more examples or open Learning data to load or export a ZIP.": (
-        "Imitate uses the selected strategy on the in-app canvas. Pending supplementary examples do not change the model until confirmed. Return to Teach for more examples or open Learning data to load or export a ZIP.",
-        "模仿會在 App 內畫布使用已選策略。待確認的補充示例不會改變模型。要新增示例，請返回示範教學；要載入或匯出 ZIP，請開啟學習資料。",
-        "模仿會在 App 內畫布使用已選策略。待確認的補充示例不會改變模型。要新增示例，請返回示範教學；要載入或匯出 ZIP，請開啟學習資料。",
-        "模仿会在 App 内画布使用已选策略。待确认的补充示例不会改变模型。要添加示例，请返回示范教学；要加载或导出 ZIP，请打开学习数据。",
+    _IMITATE_GUIDE_SOURCE: (
+        _IMITATE_GUIDE_SOURCE,
+        "模仿只會在 App 內畫布使用已選且就緒的策略。待確認樣本不會改變模型。"
+        "請開啟學習資料以載入或匯出 ZIP。" + _MODEL_ZIP_READY[1],
+        "模仿只會在 App 內畫布使用已選且就緒的策略。待確認樣本不會改變模型。"
+        "請開啟學習資料以載入或匯出 ZIP。" + _MODEL_ZIP_READY[2],
+        "模仿只会在 App 内画布使用已选且就绪的策略。待确认样本不会改变模型。"
+        "请打开学习数据来加载或导出 ZIP。" + _MODEL_ZIP_READY[3],
     ),
     "Open Imitate": ("Open Imitate", "開啟模仿", "開啟模仿", "打开模仿"),
     "Open Learning data": ("Open Learning data", "開啟學習資料", "開啟學習資料", "打开学习数据"),
@@ -1046,6 +1071,13 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "PlayStyle 已達 2,048 筆示例上限。你可以在學習資料頁面匯出現有示例。",
         "PlayStyle 已达到 2,048 条示例上限。你可以在学习数据页面导出现有示例。",
     ),
+    # OpenAI-Codex_SourceCode01
+    "PlayStyle has reached its 2,048-example limit. Review your samples in Learning data before recording again.": (
+        "PlayStyle has reached its 2,048-example limit. Review your samples in Learning data before recording again.",
+        "PlayStyle 已達 2,048 筆示例上限。再次記錄前，請先到「學習資料」覆核你的示例。",
+        "PlayStyle 已達 2,048 筆示例上限。再次記錄前，請先到「學習資料」覆核你的示例。",
+        "PlayStyle 已达到 2,048 条示例上限。再次记录前，请先到“学习数据”复核你的示例。",
+    ),
     "Open Teach to check supplementary teaching availability. Your existing examples are kept.": (
         "Open Teach to check supplementary teaching availability. Your existing examples are kept.",
         "請前往示範教學查看補充教學是否可用。現有示例會保留。",
@@ -1106,12 +1138,7 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "待確認示例不會加入模型。",
         "待确认示例不会加入模型。",
     ),
-    "In Learning data, select the learning ZIP and choose Export selected… before closing the app to keep a local copy.": (
-        "In Learning data, select the learning ZIP and choose Export selected… before closing the app to keep a local copy.",
-        "關閉 App 前，請在學習資料中選擇學習 ZIP，再選擇「匯出已選取項目…」以保留本機副本。",
-        "關閉 App 前，請在學習資料中選擇學習 ZIP，再選擇「匯出已選取項目…」以保留本機副本。",
-        "关闭 App 前，请在学习数据中选择学习 ZIP，再选择“导出已选择项…”以保留本地副本。",
-    ),
+    _TEACH_EXPORT_STEPS[0]: _TEACH_EXPORT_STEPS,
     "Select current completed human holdout rows and run a new comparison.": (
         "Select current completed human holdout rows and run a new comparison.",
         "請選取目前已完成的人手保留資料列，再執行新的比較。",

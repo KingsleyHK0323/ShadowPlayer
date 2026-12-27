@@ -3130,8 +3130,8 @@ class ScopeTests(unittest.TestCase):
                       if isinstance(key, ast.Constant)}
             self.assertIsInstance(values["embedded_mode"], ast.Constant)
             self.assertEqual(values["embedded_mode"].value, mode)
-            self.assertEqual(ast.unparse(values["navigate_to_page"]),
-                             f"lambda page: navigate_from_training_guide({page!r}, page)")
+            route_name = "follow_training_guide" if page == "teach" else "navigate_from_training_guide"
+            self.assertEqual(ast.unparse(values["navigate_to_page"]), f"lambda page: {route_name}({page!r}, page)")
             matching = [
                 call for call in calls
                 if call.args and isinstance(call.args[0], ast.Name) and call.args[0].id == host
@@ -3257,6 +3257,52 @@ class ScopeTests(unittest.TestCase):
                     self.assertEqual(options["get_active_strategy"](), "Temporal")
                 strategy.set.assert_not_called()
 
+    def test_embedded_learning_data_links_reach_the_review_workspace(self):
+        # OpenAI-Codex_SourceCode01: the destination is the existing examples panel, not an export command.
+        from shadowplayer_worker.practice.visual_play import embedded_learning_links
+
+        source = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(source.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        routes = [node for node in main.body if isinstance(node, ast.FunctionDef)
+                  and node.name in ("open_learning_workspace_from", "navigate_from_training_guide",
+                                    "follow_training_guide")]
+        review_panel = next(node.value for node in main.body if isinstance(node, ast.Assign)
+                            and any(isinstance(target, ast.Name) and target.id == "review_panel"
+                                    for target in node.targets))
+        self.assertEqual(review_panel.args[0].id, "learning_content")
+        self.assertEqual(next(arg.value.value for arg in review_panel.keywords if arg.arg == "text"),
+                         "Review local examples")
+
+        for mode, page in (("Teach", "teach"), ("Imitation", "imitate")):
+            with self.subTest(page=page):
+                workspace = "learning-workspace"
+                tabs = Mock()
+                tabs.select.return_value = "visual-teaching-projects"
+                root = Mock()
+                root.winfo_viewable.return_value = False
+                app = dict(active_page=page, learning_tabs=tabs, learning_content=workspace,
+                           root=root, frame_search_page_revision=0, frame_search_shutdown=False,
+                           game_policy_changed=Mock(), game_quality_changed=Mock(), game_demonstration_changed=Mock(),
+                           source_policy_round_stopped=Mock())
+                app["show_page"] = Mock(side_effect=lambda destination: app.update(active_page=destination))
+                option_name = f"{page}_options"
+                option_nodes = [
+                    node for node in main.body if isinstance(node, ast.Assign)
+                    and any(
+                        isinstance(target, ast.Name) and target.id == option_name
+                        or (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
+                            and target.value.id == option_name
+                            and isinstance(target.slice, ast.Constant) and target.slice.value == "navigate_to_page")
+                        for target in node.targets
+                    )
+                ]
+                exec(compile(ast.Module(body=routes + option_nodes, type_ignores=[]), str(source), "exec"), app)
+                destination = dict(embedded_learning_links(mode))["Open Learning data"]
+                app[option_name]["navigate_to_page"](destination)
+                app["show_page"].assert_called_once_with("learning_data")
+                self.assertEqual([entry.args for entry in tabs.select.call_args_list], [(), (workspace,)])
+
     def test_home_review_zip_button_selects_workspace_only_after_navigation(self):
         # OpenAI-Codex_SourceCode03: exercise the production Home commands and guarded route.
         source = Path(scope_module.__file__)
@@ -3370,6 +3416,20 @@ class ScopeTests(unittest.TestCase):
             (0, False, "ordinary nav ancestor", None), (0, False, "virtual wrong ancestor", None),
             (0, False, "virtual ancestor after focus change", None),
             (0, False, "virtual ancestor with grab", None),
+            *((PlayStyle.CAPACITY, False, f"capacity {origin} {code}", "examples")
+              for origin in ("home", "teach", "imitate")
+              for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")),
+            (PlayStyle.CAPACITY, False, "capacity home visual", "export"),
+            (PlayStyle.CAPACITY, True, "capacity home ready", "export"),
+            (PlayStyle.CAPACITY, False, "capacity imitate temporal ready", None),
+            (PlayStyle.CAPACITY, False, "capacity teach expired", None),
+            (PlayStyle.CAPACITY, False, "capacity teach new grab", None),
+            (PlayStyle.CAPACITY, False, "capacity teach focus elsewhere", None),
+            (PlayStyle.CAPACITY, False, "capacity teach rows replaced", None),
+            (PlayStyle.CAPACITY, False, "capacity teach pending arrives", None),
+            (PlayStyle.CAPACITY, False, "capacity teach pending", None),
+            (PlayStyle.CAPACITY, False, "capacity teach switched away and back", None),
+            (PlayStyle.CAPACITY, False, "capacity teach clipped", None),
         ):
             with self.subTest(case=case):
                 # Keep the Tcl path stable when assigned to a child's master. OpenAI-Codex_SourceCode03
@@ -3455,7 +3515,16 @@ class ScopeTests(unittest.TestCase):
 
                 buttons = {name: widget("Button" if name == "start" else "TButton")
                            for name in ("start", "supplement", "review", "load", "export")}
-                locale = "en-US" if case in ("empty English", "late map") else "zh-HK"
+                buttons["examples"] = widget("Treeview")
+                buttons["examples"].get_children.return_value = ("example-1",)
+                capacity_route = case.startswith("capacity ")
+                capacity_locale = case.split()[-1] if capacity_route else ""
+                review_reveal = Mock(return_value=case != "capacity teach clipped")
+                learning_page_frame = object()
+                locale = (
+                    capacity_locale if capacity_locale in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
+                    else "en-US" if case in ("empty English", "late map") else "zh-HK"
+                )
                 buttons["start"].cget.side_effect = {
                     "text": training_text("Start Teach", locale), "state": "normal",
                 }.__getitem__
@@ -3480,10 +3549,11 @@ class ScopeTests(unittest.TestCase):
                 if wait_for_map:
                     buttons["start"].winfo_viewable.return_value = 0
                 root.focus_displayof.return_value = None if case == "no focus" else widget()
-                home_export = case.startswith("home ")
-                source_page = "home" if home_export else "imitate"
-                temporal = home_export or case in ("temporal", "restored", "wrong tab")
-                page = "learning_data" if temporal else "teach"
+                home_export = case.startswith("home ") or case.startswith("capacity home ")
+                source_page = case.split()[1] if capacity_route else "home" if home_export else "imitate"
+                temporal = home_export or case in ("temporal", "restored", "wrong tab",
+                                                   "capacity imitate temporal ready")
+                page = "learning_data" if temporal or capacity_route else "teach"
                 strategy = Mock(get=Mock(return_value="Temporal" if temporal else "PlayStyle"))
                 model = SimpleNamespace(sample_count=count, ready=ready)
                 env = dict(
@@ -3491,20 +3561,31 @@ class ScopeTests(unittest.TestCase):
                     active_page=source_page, model=model, PlayStyle=PlayStyle, imitation_strategy=strategy,
                     close_confirmation_active=[False], numeric_selection_epoch=[0],
                     _schedule_training_guide_focus=scope_module._schedule_training_guide_focus,
-                    temporal_runtime_policy=object() if case == "restored" else None,
+                    temporal_runtime_policy=object() if case in ("restored", "capacity imitate temporal ready")
+                    else None,
                     desktop_shell=SimpleNamespace(nav_buttons={page: nav}, _nav_toggle=toggle,
-                                                  _nav_visible=not collapsed, _scroll_pages={page: viewport}),
+                                                  _nav_visible=not collapsed, _scroll_pages={page: viewport},
+                                                  page_frames={"learning_data": learning_page_frame},
+                                                  _reveal_content_target=review_reveal),
                     learning_tabs=tabs, learning_content="workspace", learning_load_button=buttons["load"],
-                    learning_export_button=buttons["export"],
+                    learning_export_button=buttons["export"], review_tree=buttons["examples"],
                     home_export_guide_revision=[None], export_review_epoch=[0],
                     temporal_policy=object(), review_examples=(),
                     visual_export_tree=Mock(selection=Mock(return_value=("visual project",)))
                     if case.startswith("home visual") else None,
                     visual_projects={"visual project": SimpleNamespace(examples=self._visual_checkpoint_rows("Marker"))},
                     refresh_home_export_guide=Mock(),
-                    home_export_guide_problem=Mock(return_value="Select PlayStyle" if case == "home log only" else ""),
+                    home_export_guide_problem=Mock(return_value=(
+                        "Select PlayStyle" if case == "home log only" else
+                        scope_module._UNTRAINED_PLAYSTYLE_CAPACITY_GUIDANCE
+                        if case.startswith("capacity home ") and case not in ("capacity home visual", "capacity home ready")
+                        else ""
+                    )),
+                    _untrained_playstyle_at_capacity=scope_module._untrained_playstyle_at_capacity,
+                    _UNTRAINED_PLAYSTYLE_CAPACITY_GUIDANCE=scope_module._UNTRAINED_PLAYSTYLE_CAPACITY_GUIDANCE,
+                    comparison_busy=False, export_operation_active=[False], learning_zip_load_active=[False],
                     teach_round_active=False, teach_round_busy=False, teach_round_revision=1, teach_round_serial=1,
-                    pending_teach_outcome=object() if case == "pending" else None,
+                    pending_teach_outcome=object() if case in ("pending", "capacity teach pending") else None,
                     teach_controller=SimpleNamespace(widget=view, start_supplement=Mock()),
                     teach_supplement_start_button=buttons["supplement"], teach_supplement_review_button=buttons["review"],
                     language=SimpleNamespace(current=lambda: locale), reveal_teach_scroll_widget=reveal,
@@ -3554,6 +3635,18 @@ class ScopeTests(unittest.TestCase):
                     env["model"] = SimpleNamespace(sample_count=count, ready=ready)
                 elif case == "changed round":
                     env["teach_round_serial"] += 1
+                elif case == "capacity teach expired":
+                    timers.pop("expiry")()
+                elif case == "capacity teach new grab":
+                    root.grab_current.return_value = object()
+                elif case == "capacity teach focus elsewhere":
+                    root.focus_displayof.return_value = widget()
+                elif case == "capacity teach rows replaced":
+                    env["review_examples"] = (object(),)
+                elif case == "capacity teach pending arrives":
+                    env["pending_teach_outcome"] = object()
+                elif case == "capacity teach switched away and back":
+                    env["frame_search_page_revision"] += 2
 
                 if case in ("cancel", "no focus", "initial extra window", "home log only"):
                     root.after_idle.assert_not_called()
@@ -3636,6 +3729,14 @@ class ScopeTests(unittest.TestCase):
                     "destroyed while waiting": "TARGET_GONE",
                     "changed model": "STATE_CHANGED",
                     "dialog opened": "STATE_CHANGED",
+                    "capacity teach expired": "EXPIRED",
+                    "capacity teach new grab": "STATE_CHANGED",
+                    "capacity teach focus elsewhere": "STATE_CHANGED",
+                    "capacity teach rows replaced": "STATE_CHANGED",
+                    "capacity teach pending arrives": "STATE_CHANGED",
+                    "capacity teach pending": "TARGET_NOT_FOUND",
+                    "capacity teach switched away and back": "STATE_CHANGED",
+                    "capacity teach clipped": "TARGET_NOT_VISIBLE",
                 }
                 if expected is not None:
                     self.assertEqual(root._shadowplayer_guide_outcome, "FOCUSED")
@@ -3646,9 +3747,16 @@ class ScopeTests(unittest.TestCase):
                 for name, button in buttons.items():
                     self.assertEqual(button.focus_set.call_count, int(name == expected))
                     button.invoke.assert_not_called()
+                buttons["examples"].selection_set.assert_not_called()
+                if expected == "examples" or case == "capacity teach clipped":
+                    review_reveal.assert_called_once()
+                    self.assertEqual(review_reveal.call_args.args[:2], (buttons["examples"], learning_page_frame))
+                    viewport.reveal.assert_not_called()
+                else:
+                    review_reveal.assert_not_called()
                 if expected in ("load", "export"):
                     viewport.reveal.assert_called_once_with(buttons[expected])
-                elif expected is not None:
+                elif expected is not None and expected != "examples":
                     self.assertIs(reveal.call_args.args[0], buttons[expected])
                 elif case != "reveal moves focus":
                     reveal.assert_not_called()
@@ -3757,6 +3865,11 @@ class ScopeTests(unittest.TestCase):
                 self.assertIsNone(get_target("learning_data", source_page="home"))
         tree.selection.return_value = ()
         self.assertIsNone(get_target("learning_data", source_page="home"))
+        env["model"] = SimpleNamespace(ready=False, sample_count=PlayStyle.CAPACITY)
+        self.assertEqual(problem(), scope_module._UNTRAINED_PLAYSTYLE_CAPACITY_GUIDANCE)
+        tree.selection.return_value = ("reviewed",)
+        self.assertEqual(problem(), "")
+        self.assertIs(get_target("learning_data", source_page="home"), export_button)
         self.assertIs(get_target("learning_data", source_page="imitate"), env["learning_load_button"])
         for option in ("export_training", "export_model", "export_log", "export_review_provenance"):
             env[option].set.assert_not_called()
@@ -3931,11 +4044,12 @@ class ScopeTests(unittest.TestCase):
             "refresh_learning_summary", "selected_imitation_policy", "update_imitation_strategy_controls",
             "update_teach_supplement_controls", "discard_teach_supplement",
         )
-        discard = callbacks["discard_teach_supplement"]
-        discard.body = [
-            ast.copy_location(ast.Global(names=node.names), node)
-            if isinstance(node, ast.Nonlocal) else node for node in discard.body
-        ]
+        for callback_name in ("discard_teach_supplement", "start_teach_supplement"):
+            callback = callbacks[callback_name]
+            callback.body = [
+                ast.copy_location(ast.Global(names=node.names), node)
+                if isinstance(node, ast.Nonlocal) else node for node in callback.body
+            ]
         initializer = next(
             node for node in main.body if isinstance(node, ast.Assign)
             and any(isinstance(target, ast.Name) and target.id == "imitation_strategy_status"
@@ -4013,6 +4127,10 @@ class ScopeTests(unittest.TestCase):
         app["update_imitation_strategy_controls"]()
         capacity_hint = guide.set.call_args.args[0]
         self.assertIn("2,048-example limit", capacity_hint)
+        self.assertEqual(capacity_hint, (
+            "PlayStyle has reached its 2,048-example limit. "
+            "Review your samples in Learning data before recording again."
+        ))
         self.assertNotIn("Start supplementary Teach…", capacity_hint)
 
         ready_model = SimpleNamespace(sample_count=12, ready=True)
@@ -4126,6 +4244,77 @@ class ScopeTests(unittest.TestCase):
         )
         controller.start_supplement.assert_not_called()
         strategy.set.assert_not_called()
+
+        # Exercise all four guidance surfaces using real translation and production callbacks.
+        app.update(
+            teach_supplement_summary=Mock(), review_examples=(), active_page="teach",
+            run_teach_round_ui_update=lambda callback: callback(),
+        )
+        capacity_callbacks = [callbacks[name] for name in (
+            "refresh_teach_supplement_summary", "start_teach_supplement",
+        )]
+        exec(compile(ast.Module(body=capacity_callbacks, type_ignores=[]), str(source), "exec"), app)
+        app["messagebox"].askokcancel = Mock()
+        full_model = SimpleNamespace(sample_count=PlayStyle.CAPACITY, ready=False)
+        ready_full_model = SimpleNamespace(sample_count=PlayStyle.CAPACITY, ready=True)
+        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            with self.subTest(capacity_locale=code):
+                app["language"] = SimpleNamespace(
+                    current=lambda: code, text=lambda value: display_language.text(value, code),
+                    lines=lambda value: display_language.lines(value, code),
+                )
+                app.update(model=full_model, pending_teach_outcome=None)
+                localized_capacity = display_language.text(capacity_hint, code)
+                self.assertIn("2,048", localized_capacity)
+                self.assertIn(display_language.text("Learning data", code), localized_capacity)
+                app["refresh_home_onboarding"]()
+                home_hint.set.assert_called_with(localized_capacity)
+                app["refresh_learning_summary"]()
+                expected_source = display_language.text("Model source: {0} ({1} samples).", code).format(
+                    display_language.text("in-memory Teach session", code), PlayStyle.CAPACITY,
+                )
+                self.assertEqual(learning_summary.set.call_args.args[0], expected_source + "\n" + localized_capacity)
+                app["learning_open_teach_button"].pack_forget.assert_called()
+                app["refresh_imitation_guidance"]()
+                guide.set.assert_called_with(capacity_hint)
+                app["refresh_teach_supplement_summary"]()
+                self.assertEqual(app["teach_supplement_summary"].set.call_args.args[0].splitlines()[-1],
+                                 localized_capacity)
+                self.assertFalse(app["start_teach_supplement"]())
+                app["teach_round_status"].set.assert_called_with(capacity_hint)
+                app["messagebox"].askokcancel.assert_not_called()
+                controller.start_supplement.assert_not_called()
+                self.assertIs(app["model"], full_model)
+
+                strategy.get.return_value = "Temporal"
+                app["refresh_imitation_guidance"]()
+                self.assertEqual(guide.set.call_args.args[0].splitlines()[-1], localized_capacity)
+                app["refresh_learning_summary"]()
+                self.assertIn(localized_capacity, learning_summary.set.call_args.args[0].splitlines())
+                app["refresh_home_onboarding"]()
+                self.assertEqual(home_hint.set.call_args.args[0].splitlines()[-1], localized_capacity)
+
+                app["pending_teach_outcome"] = pending
+                self.assertFalse(app["start_teach_supplement"]())
+                app["refresh_home_onboarding"]()
+                self.assertEqual(home_hint.set.call_args.args[0].splitlines()[0],
+                                 display_language.text(pending_hint, code))
+                self.assertNotIn(localized_capacity, home_hint.set.call_args.args[0])
+                app["refresh_teach_supplement_summary"]()
+                self.assertNotIn(localized_capacity, app["teach_supplement_summary"].set.call_args.args[0])
+                self.assertIs(app["pending_teach_outcome"], pending)
+
+                strategy.get.return_value = "PlayStyle"
+                app.update(model=ready_full_model, pending_teach_outcome=None)
+                self.assertFalse(app["start_teach_supplement"]())
+                app["teach_round_status"].set.assert_called_with(
+                    "PlayStyle is at its 2,048-row limit. Export the current data or remove reviewed rows "
+                    "before starting a supplement."
+                )
+                app["refresh_imitation_guidance"]()
+                guide.set.assert_called_with(ready)
+                app["messagebox"].askokcancel.assert_not_called()
+                self.assertIs(app["model"], ready_full_model)
 
     def test_cancelled_package_replacement_preserves_model_and_package_hash(self):
         current = PlayStyle()
@@ -15692,3 +15881,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_AppLinux
 # Signature: OpenAI-Codex_LinuxCore
 # Signature: OpenAI-Codex_SourceCode04
+# Signature: OpenAI-Codex_SourceCode05

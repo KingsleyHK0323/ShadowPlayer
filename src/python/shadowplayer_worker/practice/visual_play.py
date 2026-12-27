@@ -885,18 +885,23 @@ def embedded_untrained_teach_summary(policy):
 
 def embedded_learning_guide(mode):
     """Return instructions for the existing in-app learning pages."""
+    # OpenAI-Codex_SourceCode01: explain readiness before offering the model ZIP.
     if mode == "Teach":
         return (
-            "Start Teach asks before replacing an existing in-memory demonstration. "
-            "Complete the round to train PlayStyle. The score shows catches for the round. "
-            "Start supplementary Teach… keeps the current model until you review and confirm the whole round. "
-            "Pending examples stay out of the model until confirmation. In Learning data, select the "
-            "learning ZIP and choose Export selected… before closing the app to keep a local copy."
+            "Start Teach asks before replacing samples. Scores count catches. "
+            "If PlayStyle is untrained and space remains, choose Start supplementary Teach… for varied actions. "
+            "Pending samples enter the model only after you review and confirm the whole round. "
+            "To export the Signal Catch model ZIP, PlayStyle must be ready. "
+            "In Learning data, select Learning data or Model (included in learning ZIP), "
+            "then choose Export selected… before closing the app to keep a local copy."
         )
     if mode == "Imitation":
-        return ("Imitate uses the selected strategy on the in-app canvas. "
-                "Pending supplementary examples do not change the model until confirmed. "
-                "Return to Teach for more examples or open Learning data to load or export a ZIP.")
+        return (
+            "Imitate uses only the selected, ready strategy on the in-app canvas. "
+            "Pending samples do not change the model until confirmed. "
+            "Open Learning data to load or export a ZIP. "
+            "To export the Signal Catch model ZIP, PlayStyle must be ready."
+        )
     raise ValueError("Unsupported embedded learning page")
 
 

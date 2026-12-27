@@ -4,6 +4,7 @@ OpenAI-Codex
 OpenAI-Codex_SourceCode02
 OpenAI-Codex_SourceCode04
 OpenAI-Codex_SourceCode05
+OpenAI-Codex_SourceCode03
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import re
 import sys
 import sqlite3
 import tempfile
+from threading import Event, Thread
 import unittest
 from types import MethodType
 from types import SimpleNamespace
@@ -245,7 +247,7 @@ class FakeTree(FakeWidget):
 
     def focus(self, item=None):
         if item is not None:
-            assert item in self.rows
+            assert not item or item in self.rows
             self.focused = item
         return self.focused
 
@@ -2655,6 +2657,418 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                 self.assertEqual((root / source.name).read_bytes(), b"{}")
                 self.assertIn("Copies are saved. Review Steps", panel.status_var.get())
                 self.assertEqual(panel.tree.get_children(""), ())
+
+    # OpenAI-Codex_SourceCode02
+    def _manual_refresh_panel(self, root):
+        panel = self._import_panel(root, Mock(return_value=True))
+        panel._confirming_pending_changes = False
+        panel._zip_inspection = None
+        host = FakeDialog()
+        host.master = None
+        host.unbind = Mock()
+        panel.shell = FakeDialog(host)
+        panel.shell.master = host
+        panel.shell.winfo_toplevel = lambda: host
+        panel.shell.winfo_viewable = panel.shell.winfo_exists
+        panel.path_var = FakeVariable(str(root))
+        panel.status_var.set("Previous workspace status")
+        panel._watch_zip_inspection_context()
+        panel.refresh_tree(select_root=root)
+        return panel, host
+
+    def _two_root_switch_panel(self, directory):
+        first = Path(directory).resolve() / "first"
+        second = first.with_name("second")
+        first.mkdir()
+        second.mkdir()
+        source = first / "draft.json"
+        source.write_text("{}", encoding="utf-8")
+        panel, _host = self._manual_refresh_panel(first)
+        panel.roots.append(second)
+        panel.refresh_tree(select_root=first)
+        tree = panel.tree
+        old_iid = next(iid for iid, view in panel.path_by_iid.items() if view[1] == source)
+        target_iid = panel.root_iid_by_path[panel._key(second)]
+        tree.selection_set(old_iid)
+        tree.focus(old_iid)
+        tree.grab_current = Mock(return_value=None)
+        editor = FakeText()
+        editor.insert("1.0", '{"draft": true}')
+        document = workspace.open_document(first, source)
+        panel.documents = {panel._key(source): {"document": document, "editor": editor}}
+        return panel, first, second, old_iid, target_iid, source, editor, document
+
+    def _move_selection_with_key(self, panel, target_iid):
+        tree = panel.tree
+        event = SimpleNamespace(widget=tree, keysym="Down")
+        self.assertIsNone(panel._tree_selection_key(event))
+        tree.selection_set(target_iid)  # The real Tk class binding moves selection next.
+        tree.focus(target_iid)
+        panel._tree_selection_changed(SimpleNamespace(widget=tree))
+
+    def test_manual_current_root_commits_only_after_bounded_background_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            panel, first, second, old_iid, target_iid, source, editor, document = (
+                self._two_root_switch_panel(directory)
+            )
+            tree = panel.tree
+            original_paths, original_roots = panel.path_by_iid, tree.get_children("")
+            pending = []
+            entries = tuple(
+                ("", workspace.WorkspaceEntry(f"{index}.json", second / f"{index}.json", False, 2, 0))
+                for index in range(65)
+            )
+            scan_result = ((second, workspace.WorkspaceListing((), 0, False), entries),)
+
+            def defer(*, target, args, daemon):
+                return SimpleNamespace(start=lambda: pending.append(lambda: target(*args)))
+
+            with (patch.object(workspace_ui, "Thread", side_effect=defer) as threads,
+                  patch.object(workspace_ui, "_scan_workspace_tree", return_value=scan_result) as scan):
+                self._move_selection_with_key(panel, target_iid)
+                self.assertTrue(panel.tree_refresh_in_progress)
+                scan.assert_not_called()
+                self.assertEqual(panel.active_root, first)
+                self.assertEqual(panel.path_var.get(), str(first))
+                self.assertIs(panel.path_by_iid, original_paths)
+                self.assertEqual(tree.selection(), (old_iid,))
+                self.assertEqual(tree.focus(), old_iid)
+                self.assertEqual(panel._target_folder(), first)
+                self.assertEqual(panel._tree_selection_key(SimpleNamespace(widget=tree, keysym="Down")), "break")
+                self.assertFalse(panel.start_tree_refresh())
+                panel.refresh_tree(select_root=second)
+                scan.assert_not_called()
+                threads.assert_called_once()
+
+                pending.pop()()
+                scan.assert_called_once_with((second,), ("", "all", "name"))
+                panel.shell.run_next_timer()
+                self.assertEqual(len(tree.rows) - len(original_paths), 64)
+                self.assertEqual(panel.active_root, first)
+                self.assertIs(panel.path_by_iid, original_paths)
+                self.assertEqual(tree.get_children(""), original_roots)
+                panel.shell.run_next_timer()
+
+            self.assertFalse(panel.tree_refresh_in_progress)
+            self.assertEqual(panel.active_root, second)
+            self.assertEqual(panel.path_var.get(), str(second))
+            self.assertEqual(panel._selected_views(), ((second, second, True),))
+            self.assertEqual(panel.path_by_iid[tree.focus()], (second, second, True))
+            self.assertIn((second, second / "64.json", False), panel.path_by_iid.values())
+            self.assertNotIn((first, source, False), panel.path_by_iid.values())
+            self.assertIs(panel.documents[panel._key(source)]["document"], document)
+            self.assertEqual(editor.get(), '{"draft": true}')
+            self.assertEqual(source.read_text(encoding="utf-8"), "{}")
+
+    def test_root_switch_escape_keeps_old_workspace_until_running_reader_releases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            panel, first, second, old_iid, target_iid, source, editor, document = (
+                self._two_root_switch_panel(directory)
+            )
+            tree = panel.tree
+            original_paths, original_roots = panel.path_by_iid, tree.get_children("")
+            entered, release = Event(), Event()
+            workers = []
+
+            def make_thread(**options):
+                worker = Thread(**options)
+                workers.append(worker)
+                return worker
+
+            def scan(*_args):
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError("The synthetic root scan was not released")
+                return ((second, workspace.WorkspaceListing((), 0, False), ()),)
+
+            with (patch.object(workspace_ui, "Thread", side_effect=make_thread),
+                  patch.object(workspace_ui, "_scan_workspace_tree", side_effect=scan) as scanner):
+                self._move_selection_with_key(panel, target_iid)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    grabbed = SimpleNamespace(widget=SimpleNamespace(grab_current=lambda: object()))
+                    self.assertIsNone(panel._escape_tree_refresh(grabbed))
+                    self.assertFalse(panel._tree_refresh.invalid)
+                    focused = SimpleNamespace(widget=SimpleNamespace(grab_current=lambda: None))
+                    self.assertIsNone(panel._editor_escape(focused, editor))
+                    self.assertTrue(panel._tree_refresh.invalid)
+                    panel.shell.run_next_timer()
+                    self.assertTrue(panel.tree_refresh_in_progress)
+                    self.assertFalse(panel.start_tree_refresh())
+                    self.assertEqual(panel.active_root, first)
+                finally:
+                    release.set()
+                    for worker in workers:
+                        worker.join(5)
+                        self.assertFalse(worker.is_alive())
+                panel.shell.run_next_timer()
+                scanner.assert_called_once()
+
+            self.assertFalse(panel.tree_refresh_in_progress)
+            self.assertIs(panel.path_by_iid, original_paths)
+            self.assertEqual(tree.get_children(""), original_roots)
+            self.assertEqual(tree.selection(), (old_iid,))
+            self.assertEqual(tree.focus(), old_iid)
+            self.assertEqual(panel.path_var.get(), str(first))
+            self.assertIs(panel.documents[panel._key(source)]["document"], document)
+            self.assertEqual(editor.get(), '{"draft": true}')
+            self.assertEqual(source.read_text(encoding="utf-8"), "{}")
+
+    def test_failed_root_switch_publication_restores_the_old_paths_and_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            panel, first, second, old_iid, target_iid, source, editor, document = (
+                self._two_root_switch_panel(directory)
+            )
+            tree = panel.tree
+            original_paths, original_roots = panel.path_by_iid, tree.get_children("")
+            pending = []
+
+            def defer(*, target, args, daemon):
+                return SimpleNamespace(start=lambda: pending.append(lambda: target(*args)))
+
+            with (patch.object(workspace_ui, "Thread", side_effect=defer),
+                  patch.object(workspace_ui, "_scan_workspace_tree", return_value=(
+                      (second, workspace.WorkspaceListing((), 0, False), ()),
+                  )),
+                  patch.object(panel, "_describe_tree_selection",
+                               side_effect=RuntimeError("Synthetic publication failure"))):
+                self._move_selection_with_key(panel, target_iid)
+                pending.pop()()
+                panel.shell.run_next_timer()
+
+            self.assertFalse(panel.tree_refresh_in_progress)
+            self.assertEqual(panel.active_root, first)
+            self.assertEqual(panel.path_var.get(), str(first))
+            self.assertIs(panel.path_by_iid, original_paths)
+            self.assertEqual(tree.get_children(""), original_roots)
+            self.assertEqual(tree.selection(), (old_iid,))
+            self.assertEqual(tree.focus(), old_iid)
+            self.assertIs(panel.documents[panel._key(source)]["document"], document)
+            self.assertEqual(editor.get(), '{"draft": true}')
+
+    def test_programmatic_cross_root_selection_still_publishes_synchronously(self):
+        with tempfile.TemporaryDirectory() as directory:
+            panel, _first, second, _old_iid, target_iid, *_ = self._two_root_switch_panel(directory)
+            panel.tree.selection_set(target_iid)
+            panel.tree.focus(target_iid)
+            with patch.object(workspace_ui, "Thread") as worker:
+                panel._tree_selection_changed(SimpleNamespace(widget=panel.tree))
+                worker.assert_not_called()
+            self.assertFalse(panel.tree_refresh_in_progress)
+            self.assertEqual(panel.active_root, second)
+            self.assertEqual(panel._selected_views(), ((second, second, True),))
+
+    def test_manual_refresh_scans_off_event_loop_and_publishes_no_more_than_64_hidden_rows_per_tick(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "saved.json"
+            source.write_text("{}", encoding="utf-8")
+            panel, _host = self._manual_refresh_panel(root)
+            tree = panel.tree
+            old_roots = tree.get_children("")
+            old_file = next(iid for iid, view in panel.path_by_iid.items() if view[1] == source)
+            tree.selection_set(old_file)
+            tree.focus(old_file)
+            panel.checked_paths.add((panel._key(root), panel._key(source)))
+            panel.query_var.set("saved")
+            panel.filter_var.set("JSON")
+            panel.sort_var.set("Size")
+            pending = []
+
+            def defer(*, target, args, daemon):
+                self.assertTrue(daemon)
+                self.assertIs(target, workspace_ui._run_tree_scan)
+                self.assertEqual(args[1:], ((root,), ("saved", "json", "size")))
+                return SimpleNamespace(start=lambda: pending.append(lambda: target(*args)))
+
+            entries = (("", workspace.WorkspaceEntry("saved.json", source, False, 2, 0)),) + tuple(
+                ("", workspace.WorkspaceEntry(f"saved-{index}.json", root / f"saved-{index}.json", False, 2, 0))
+                for index in range(129)
+            )
+            listing = workspace.WorkspaceListing((), 0, True)
+            heartbeat = Mock()
+            with (patch.object(workspace_ui, "Thread", side_effect=defer) as worker,
+                  patch.object(workspace_ui, "_scan_workspace_tree", return_value=((root, listing, entries),)) as scan):
+                self.assertTrue(panel.start_tree_refresh())
+                self.assertTrue(panel.tree_refresh_in_progress)
+                self.assertFalse(panel.start_tree_refresh())
+                worker.assert_called_once()
+                self.assertEqual(panel.status_var.get(), workspace_ui.language.text("Refreshing workspace…"))
+                panel.shell.after(0, heartbeat)
+                panel.shell.run_next_timer()  # The queued worker has not returned.
+                panel.shell.run_next_timer()
+                heartbeat.assert_called_once()
+                scan.assert_not_called()
+                self.assertEqual(tree.get_children(""), old_roots)
+
+                pending.pop()()
+                scan.assert_called_once_with((root,), ("saved", "json", "size"))
+                for total_new_rows in (64, 128):
+                    panel.shell.run_next_timer()
+                    self.assertTrue(panel.tree_refresh_in_progress)
+                    self.assertEqual(len(tree.rows), 2 + total_new_rows)
+                    self.assertEqual(tree.get_children(""), old_roots)
+                    self.assertEqual(tree.selection(), (old_file,))
+                    self.assertEqual(tree.focus(), old_file)
+                panel.shell.run_next_timer()
+
+            self.assertFalse(panel.tree_refresh_in_progress)
+            self.assertNotEqual(tree.get_children(""), old_roots)
+            new_file = next(iid for iid, view in panel.path_by_iid.items() if view[1] == source)
+            self.assertEqual(tree.selection(), (new_file,))
+            self.assertEqual(tree.focus(), new_file)
+            self.assertEqual(tree.rows[new_file][0], "[x]")
+            self.assertIn(workspace_ui.language.text("Scan limit reached for {0}").format(root.name),
+                          panel.status_var.get())
+            self.assertEqual(source.read_text(encoding="utf-8"), "{}")
+            tree.run_idle_callbacks()
+            self.assertLessEqual(max(tree.deleted_batch_sizes), 64)
+            self.assertFalse(panel.shell.timers)
+            panel._record_paths_step.assert_not_called()
+
+    def test_manual_refresh_failure_preserves_tree_and_can_retry_to_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "saved.json").write_text("{}", encoding="utf-8")
+            panel, _host = self._manual_refresh_panel(root)
+            tree = panel.tree
+            previous_paths = panel.path_by_iid
+            previous_rows = tree.rows.copy()
+            generic_failure = "Workspace refresh failed. Use Refresh to try again."
+            unreadable = "Some workspace folders could not be read. Use Refresh to try again."
+            empty = ((root, workspace.WorkspaceListing((), 0, False), ()),)
+
+            def immediate(*, target, args, daemon):
+                return SimpleNamespace(start=lambda: target(*args))
+
+            with (patch.object(workspace_ui, "Thread", side_effect=immediate),
+                  patch.object(workspace_ui, "_scan_workspace_tree", side_effect=(
+                      RuntimeError("private path"), ((root, None, ()),), empty, empty,
+                  )) as scan):
+                self.assertTrue(panel.start_tree_refresh())
+                panel.shell.run_next_timer()
+                self.assertEqual(tree.rows, previous_rows)
+                self.assertIs(panel.path_by_iid, previous_paths)
+                self.assertEqual(panel.status_var.get(), workspace_ui.language.text(generic_failure))
+
+                self.assertTrue(panel.start_tree_refresh())
+                panel.shell.run_next_timer()
+                self.assertIs(panel.path_by_iid, previous_paths)
+                root_row = panel.root_iid_by_path[panel._key(root)]
+                self.assertEqual(tree.rows[root_row][1], workspace_ui._workspace_label("Unreadable root"))
+                self.assertEqual(panel.status_var.get(), workspace_ui.language.text(unreadable))
+
+                with patch.object(panel, "_update_controls", side_effect=RuntimeError("private state")):
+                    self.assertTrue(panel.start_tree_refresh())
+                    panel.shell.run_next_timer()
+                self.assertIs(panel.path_by_iid, previous_paths)
+                self.assertEqual(tree.get_children(""), (root_row,))
+                self.assertEqual(panel.status_var.get(), workspace_ui.language.text(generic_failure))
+                tree.run_idle_callbacks()
+
+                self.assertTrue(panel.start_tree_refresh())
+                panel.shell.run_next_timer()
+                self.assertFalse(panel.tree_refresh_in_progress)
+                self.assertEqual(tuple(panel.path_by_iid.values()), ((root, root, True),))
+                self.assertEqual(panel._unreadable_root_keys, set())
+                self.assertEqual(panel.status_var.get(), workspace_ui.language.text("No matching files or folders."))
+                self.assertEqual(scan.call_count, 4)
+            panel._record_paths_step.assert_not_called()
+
+    def test_manual_refresh_discards_late_results_and_releases_cancelled_publication(self):
+        for invalidation in ("options", "root", "unmap", "escape", "destroy"):
+            with self.subTest(invalidation=invalidation), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                panel, host = self._manual_refresh_panel(root)
+                tree = panel.tree
+                original = panel.path_by_iid
+                entries = tuple(
+                    ("", workspace.WorkspaceEntry(f"{index}.json", root / f"{index}.json", False, 2, 0))
+                    for index in range(65)
+                )
+                pending = []
+
+                def defer(*, target, args, daemon):
+                    return SimpleNamespace(start=lambda: pending.append(lambda: target(*args)))
+
+                with (patch.object(workspace_ui, "Thread", side_effect=defer),
+                      patch.object(workspace_ui, "_scan_workspace_tree", return_value=(
+                          (root, workspace.WorkspaceListing((), 0, False), entries),
+                      )) as scan):
+                    self.assertTrue(panel.start_tree_refresh())
+                    _delay, poll = next(iter(panel.shell.timers.values()))
+                    if invalidation == "options":
+                        pending.pop()()
+                        panel.shell.run_next_timer()
+                        self.assertEqual(len(tree.rows), 65)
+                        panel.query_var.set("changed")
+                        panel.query_var.set("")
+                    elif invalidation == "root":
+                        panel._set_active_root(root / "other")
+                        panel._set_active_root(root)
+                    elif invalidation == "unmap":
+                        host.bindings["<Unmap>"](SimpleNamespace(widget=host))
+                    elif invalidation == "escape":
+                        panel.cancel_tree_refresh()
+                    else:
+                        panel.shell.destroy()
+                        poll()  # A previously dispatched callback must do nothing.
+                    if invalidation != "destroy":
+                        self.assertTrue(panel.tree_refresh_in_progress)
+                        self.assertFalse(panel.start_tree_refresh())
+                    if pending:
+                        pending.pop()()
+                    if invalidation != "destroy":
+                        panel.shell.run_next_timer()
+                    self.assertEqual(scan.call_count, int(invalidation == "options"))
+                tree.run_idle_callbacks()
+                self.assertFalse(panel.tree_refresh_in_progress)
+                self.assertFalse(panel.shell.timers)
+                self.assertIs(panel.path_by_iid, original)
+                self.assertEqual(tree.get_children(""), ("root:0",))
+                self.assertEqual(tuple(tree.rows), ("root:0",))
+                self.assertEqual(panel.status_var.get(), "Previous workspace status" if invalidation != "destroy"
+                                 else workspace_ui.language.text("Refreshing workspace…"))
+                panel._record_paths_step.assert_not_called()
+
+    def test_cancelled_running_refresh_keeps_its_slot_until_the_reader_returns(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            panel, _host = self._manual_refresh_panel(root)
+            original = panel.path_by_iid
+            entered, release = Event(), Event()
+            workers = []
+
+            def make_thread(**options):
+                worker = Thread(**options)
+                workers.append(worker)
+                return worker
+
+            def scan(*_args):
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError("Test did not release the synthetic scan")
+                return ((root, workspace.WorkspaceListing((), 0, True), ()),)
+
+            with (patch.object(workspace_ui, "Thread", side_effect=make_thread),
+                  patch.object(workspace_ui, "_scan_workspace_tree", side_effect=scan) as scanner):
+                self.assertTrue(panel.start_tree_refresh())
+                try:
+                    self.assertTrue(entered.wait(5))
+                    panel.cancel_tree_refresh()
+                    panel.shell.run_next_timer()
+                    self.assertTrue(panel.tree_refresh_in_progress)
+                    self.assertFalse(panel.start_tree_refresh())
+                finally:
+                    release.set()
+                    workers[0].join(5)
+                self.assertFalse(workers[0].is_alive())
+                panel.shell.run_next_timer()
+                scanner.assert_called_once()
+            self.assertFalse(panel.tree_refresh_in_progress)
+            self.assertIs(panel.path_by_iid, original)
+            self.assertEqual(panel.status_var.get(), "Previous workspace status")
+            panel._record_paths_step.assert_not_called()
 
     def test_import_tree_prepares_bounded_hidden_rows_and_discards_stale_view(self):
         with tempfile.TemporaryDirectory() as directory:

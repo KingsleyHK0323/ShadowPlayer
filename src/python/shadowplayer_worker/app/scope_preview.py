@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 import uuid
 import webbrowser
 
+from shadowplayer_worker.learning.play_style import PlayStyle
 from shadowplayer_worker.providers.ai_assist import (
     LOCAL_SIGNAL_EXTENDED_APP_WAIT_SECONDS, LocalSignalWaitSelection,
 )
@@ -97,6 +98,17 @@ def signal_review_frame_fit(frame):
     if width < ANALYSIS_SIZE[0] or height < ANALYSIS_SIZE[1]:
         return "small"
     return "larger"
+
+
+# OpenAI-Codex_SourceCode01: distinguish full untrained samples from a ready model.
+_UNTRAINED_PLAYSTYLE_CAPACITY_GUIDANCE = (
+    "PlayStyle has reached its 2,048-example limit. Review your samples in Learning data before recording again."
+)
+
+
+def _untrained_playstyle_at_capacity(model):
+    return (getattr(model, "ready", None) is False
+            and getattr(model, "sample_count", 0) >= PlayStyle.CAPACITY)
 
 
 def playstyle_imitation_guidance(model):
@@ -1185,6 +1197,8 @@ def learning_zip_export_guide_problem(model, examples, *, wants_playstyle, has_v
         )
     if not includes_playstyle and not has_visual_projects:
         if not model_ready:
+            if _untrained_playstyle_at_capacity(model):
+                return _UNTRAINED_PLAYSTYLE_CAPACITY_GUIDANCE
             return "Train a PlayStyle model in Teach, or load a compatible learning ZIP."
         return "Select Learning data or Model to include PlayStyle in the ZIP."
     if missing_log:
@@ -5868,9 +5882,11 @@ def _schedule_training_guide_focus(root, target, navigation_controls, *,
             if not current():
                 cancel_stale()
             elif target.winfo_viewable():
-                reveal(target, current=current)
+                revealed = reveal(target, current=current)
                 if not current():
                     cancel_stale()
+                elif revealed is False:
+                    cancel("TARGET_NOT_VISIBLE")
                 elif target.winfo_viewable():
                     cancel("FOCUS_NOT_CONFIRMED")
                     target.focus_set()
@@ -6074,7 +6090,6 @@ def main(argv=None, *, _dpi_context_active=False):
         default_model_selection, model_selection_display, model_selection_value,
         historical_review_failure_message, provider_supports_vision,
     )
-    from shadowplayer_worker.learning.play_style import PlayStyle
     from shadowplayer_worker.perception.numeric_selection import (
         comparison_holdout_for_selection, format_numeric_selection_preview,
         make_comparison_holdout_from_dataset, prepare_numeric_selection,
@@ -6560,6 +6575,8 @@ def main(argv=None, *, _dpi_context_active=False):
         if pending_teach_outcome is not None:
             return ("Open Teach and choose Review pending round… to inspect the pending round. "
                     "Your existing examples are kept.")
+        if _untrained_playstyle_at_capacity(model):
+            return _UNTRAINED_PLAYSTYLE_CAPACITY_GUIDANCE
         if model.sample_count >= PlayStyle.CAPACITY:
             return ("PlayStyle has reached its 2,048-example limit. You can export your current examples "
                     "from Learning data.")
@@ -6583,6 +6600,8 @@ def main(argv=None, *, _dpi_context_active=False):
         )
         if getattr(model, "ready", False) is True:
             guidance += "\nTo use the ready PlayStyle model, open Imitate and select PlayStyle (position model)."
+        elif _untrained_playstyle_at_capacity(model) and pending_teach_outcome is None:
+            guidance += "\n" + _UNTRAINED_PLAYSTYLE_CAPACITY_GUIDANCE
         return guidance
 
     def current_imitation_guidance():
@@ -7284,6 +7303,7 @@ def main(argv=None, *, _dpi_context_active=False):
     scene_category_history_text = tk.StringVar(value="")
     vision_scope_reviewed = tk.BooleanVar(value=False)
     vision_review_rendered_frame = None
+    monitor_vision_return_job = [None]
     vision_review_guidance = tk.StringVar(value="")
     monitor_vision_guidance = ttk.Label(
         center, textvariable=vision_review_guidance, wraplength=320, justify="left", style="Muted.TLabel",
@@ -8213,7 +8233,7 @@ def main(argv=None, *, _dpi_context_active=False):
     review_table.columnconfigure(0, weight=1)
     review_table.rowconfigure(0, weight=1)
     review_tree = ttk.Treeview(
-        review_table,
+        review_table, name="learning_review_examples", takefocus=True,
         columns=("sample", "source", "ai_mode", "strategy", "time", "dx", "dy", "action"),
         show="headings", height=6, selectmode="extended",
     )
@@ -9996,11 +10016,14 @@ def main(argv=None, *, _dpi_context_active=False):
         readiness = "ready" if model.ready else "not trained"
         quality = format_quality_summary(getattr(model, "teach_quality", None))
         temporal_count = sum(item.temporal_order is not None for item in review_examples)
-        teach_supplement_summary.set(
+        summary = (
             f"Current PlayStyle: {count}/{PlayStyle.CAPACITY} rows, {readiness}; "
             f"remaining capacity {PlayStyle.CAPACITY - count}. Current quality: {quality} "
             f"Temporal rows: {temporal_count}. Selected strategy: {imitation_strategy.get()} (unchanged by supplement)."
         )
+        if _untrained_playstyle_at_capacity(model) and pending_teach_outcome is None:
+            summary = language.lines(summary + "\n" + _UNTRAINED_PLAYSTYLE_CAPACITY_GUIDANCE)
+        teach_supplement_summary.set(summary)
 
     def update_teach_supplement_controls():
         try:
@@ -10224,9 +10247,11 @@ def main(argv=None, *, _dpi_context_active=False):
             update_teach_supplement_controls()
             return False
         if model.sample_count >= PlayStyle.CAPACITY:
-            run_teach_round_ui_update(lambda: teach_round_status.set(
+            capacity_notice = (
+                _UNTRAINED_PLAYSTYLE_CAPACITY_GUIDANCE if _untrained_playstyle_at_capacity(model) else
                 "PlayStyle is at its 2,048-row limit. Export the current data or remove reviewed rows before starting a supplement."
-            ))
+            )
+            run_teach_round_ui_update(lambda: teach_round_status.set(capacity_notice))
             update_teach_supplement_controls()
             return False
         teach_round_temporal_selected = False
@@ -11064,7 +11089,8 @@ def main(argv=None, *, _dpi_context_active=False):
         ready = model is not None and model.ready
         unavailable = unavailable_temporal_guidance()
         review_pending = bool(unavailable) and pending_teach_outcome is not None
-        if ready and not review_pending:
+        review_at_capacity = _untrained_playstyle_at_capacity(model)
+        if (ready and not review_pending) or (review_at_capacity and pending_teach_outcome is None):
             learning_open_teach_button.pack_forget()
         elif not learning_open_teach_button.winfo_manager():
             learning_open_teach_button.pack(before=learning_quality_label, anchor="w", pady=(0, 8))
@@ -11086,6 +11112,13 @@ def main(argv=None, *, _dpi_context_active=False):
             if review_pending:
                 summary.insert(0, language.text(supplementary_teach_guidance()))
             learning_summary.set("\n".join(summary))
+        elif review_at_capacity:
+            learning_summary.set("\n".join((
+                language.text("Model source: {0} ({1} samples).").format(
+                    source or language.text("in-memory Teach session"), sample_count,
+                ),
+                language.text(supplementary_teach_guidance()),
+            )))
         elif sample_count == 0:
             learning_summary.set(
                 pending_teach_guidance()
@@ -15811,7 +15844,7 @@ def main(argv=None, *, _dpi_context_active=False):
         status.set(_VISUAL_KEYBOARD_RECORDING_HINT)
         return True
 
-    def reveal_monitor_keyboard_focus(event=None, *, vision_consent=False):
+    def reveal_monitor_keyboard_focus(event=None, *, vision_consent=False, vision_guidance=False):
         nonlocal monitor_focus_scroll_active
         if monitor_focus_scroll_active or active_page != "monitor":
             return
@@ -15858,6 +15891,29 @@ def main(argv=None, *, _dpi_context_active=False):
                 target_height = image_top - target_top + min(target_height, max(1, viewport_height // 4), 64)
                 target_left = image_left
                 target_width = min(target_width, max(1, viewport_width // 4), 64)
+                if vision_guidance:
+                    # Keep the reserved prompt and the leading image in view. Include the
+                    # consent control when it also fits, without changing keyboard focus.
+                    prompt = monitor_vision_consent_slot
+                    prompt_left = monitor_scroll_canvas.canvasx(prompt.winfo_rootx() - viewport_root_x)
+                    prompt_top = monitor_scroll_canvas.canvasy(prompt.winfo_rooty() - viewport_root_y)
+                    prompt_width = min(prompt.winfo_width(), int(monitor_vision_consent_label.cget("wraplength")))
+                    left = min(prompt_left, image_left)
+                    top = min(prompt_top, image_top)
+                    right = max(prompt_left + prompt_width, image_left + target_width)
+                    bottom = max(prompt_top + prompt.winfo_height(),
+                                 image_top + min(photo.height(), max(1, viewport_height // 4), 64))
+                    checkbox = vision_scope_review_check
+                    check_left = monitor_scroll_canvas.canvasx(checkbox.winfo_rootx() - viewport_root_x)
+                    check_top = monitor_scroll_canvas.canvasy(checkbox.winfo_rooty() - viewport_root_y)
+                    combined_left, combined_top = min(left, check_left), min(top, check_top)
+                    combined_right = max(right, check_left + checkbox.winfo_width())
+                    combined_bottom = max(bottom, check_top + checkbox.winfo_height())
+                    if (combined_right - combined_left <= viewport_width
+                            and combined_bottom - combined_top <= viewport_height):
+                        left, top, right, bottom = combined_left, combined_top, combined_right, combined_bottom
+                    target_left, target_top = left, top
+                    target_width, target_height = right - left, bottom - top
             target_right = target_left + target_width
             target_bottom = target_top + target_height
             view_left = monitor_scroll_canvas.canvasx(0)
@@ -18461,6 +18517,68 @@ def main(argv=None, *, _dpi_context_active=False):
         if active_page == "learning_data" and learning_tabs.select() == str(learning_content):
             configure_ai(historical_config_button)
 
+    def monitor_vision_return_ready():
+        return (
+            not frame_search_shutdown and not close_confirmation_active[0]
+            and preview_running is False and crop_mode is False and mask_mode is False
+            and not (ai_worker_busy or ai_review_busy or historical_review_busy)
+            and ai_config is not None and ai_config.modality == "vision"
+            and _ai_model_is_verified(ai_config, ai_local_model_proof)
+            and vision_scope_reviewed.get() is False and photo is not None
+            and not vision_review_image_problem()
+        )
+
+    def cancel_monitor_vision_return(event=None):
+        pending = monitor_vision_return_job[0]
+        if pending is None or (
+            event is not None and event.widget is not monitor_scroll_canvas and event.widget is not pending[2]
+        ):
+            return
+        monitor_vision_return_job[0] = None
+        try:
+            root.after_cancel(pending[1])
+        except tk.TclError:
+            pass
+
+    def schedule_monitor_vision_return(expected, revision, owned_focus):
+        """Reveal the prompt once, using the original navigation focus. OpenAI-Codex_SourceCode02."""
+        scope, config, proof = expected
+        focus = owned_focus()
+        if focus is None or focus not in (desktop_shell.nav_buttons["monitor"], desktop_shell._nav_toggle):
+            return
+        cancel_monitor_vision_return()
+        marker = object()
+
+        def current():
+            return (
+                active_page == "monitor" and frame_search_page_revision == revision
+                and owned_focus() is focus and monitor_vision_return_ready()
+                and ai_config is config and ai_local_model_proof is proof
+                and retained_scope_snapshot_is_current(scope)
+                and vision_scope_review_check.instate(("!disabled",))
+            )
+
+        def reveal():
+            pending = monitor_vision_return_job[0]
+            if pending is None or pending[0] is not marker:
+                return
+            monitor_vision_return_job[0] = None
+            try:
+                if (not current() or not retained_scope_source_is_current() or not current()
+                        or origin != (monitor_scroll_canvas.canvasx(0), monitor_scroll_canvas.canvasy(0))):
+                    return
+                reveal_monitor_keyboard_focus(vision_consent=True, vision_guidance=True)
+                if current() and monitor_vision_consent_is_visible():
+                    update_monitor_vision_consent_hint(True)
+            except (KeyError, tk.TclError):
+                pass
+
+        try:
+            origin = (monitor_scroll_canvas.canvasx(0), monitor_scroll_canvas.canvasy(0))
+            monitor_vision_return_job[0] = (marker, root.after_idle(reveal), focus)
+        except tk.TclError:
+            pass
+
     def open_monitor_from_ai_scope():
         if active_page != "ai_assist":
             return
@@ -18498,6 +18616,10 @@ def main(argv=None, *, _dpi_context_active=False):
             except tk.TclError:
                 pass
         crop_repair = mask_mode is False and signal_review_frame_fit(frame) in _SIGNAL_REVIEW_CROP_GUIDANCE
+        consent_return = None
+        consent_revision = frame_search_page_revision + 1
+        if monitor_vision_return_ready() and owned_focus_without_dialog() is not None:
+            consent_return = (retained_scope_snapshot(), ai_config, ai_local_model_proof)
         show_page("monitor")
         if active_page != "monitor":
             return
@@ -18523,6 +18645,8 @@ def main(argv=None, *, _dpi_context_active=False):
                         picker.focus_set()
                 except (tk.TclError, KeyError):
                     pass
+            elif consent_return is not None and frame_search_page_revision == consent_revision:
+                schedule_monitor_vision_return(consent_return, consent_revision, owned_focus_without_dialog)
             return
         if not monitor_tools.open:
             monitor_tools.toggle.invoke()
@@ -18660,10 +18784,12 @@ def main(argv=None, *, _dpi_context_active=False):
         if not home_export_note.winfo_manager():
             home_export_note.pack(before=learning_summary_label, fill="x", pady=(4, 4))
 
-    def training_guide_focus_target(page, *, source_page):
+    def training_guide_focus_target(page, *, source_page, intent=None):
         if page == "learning_data":
             if learning_tabs.select() != str(learning_content):
                 return None
+            if intent == "review_examples":
+                return review_tree if review_tree.get_children("") else None
             if source_page == "home":
                 return learning_export_button if not home_export_guide_problem() else None
             if source_page == "imitate" and unavailable_temporal_guidance():
@@ -18728,7 +18854,22 @@ def main(argv=None, *, _dpi_context_active=False):
         eligible_page = page in ("teach", "learning_data")
         if eligible_page:
             root._shadowplayer_guide_outcome = "INITIAL_FOCUS_BLOCKED"
+
+        def review_guide_available():
+            return (
+                page == "learning_data" and source_page in ("home", "teach", "imitate")
+                and _untrained_playstyle_at_capacity(model) and pending_teach_outcome is None
+                and not (teach_round_active or teach_round_busy or comparison_busy
+                         or export_operation_active[0] or learning_zip_load_active[0])
+                and not (imitation_strategy.get() == "Temporal" and temporal_runtime_policy is not None)
+                and (source_page != "home" or home_export_guide_problem() == _UNTRAINED_PLAYSTYLE_CAPACITY_GUIDANCE)
+            )
+
         had_owned_focus = eligible_page and owned_focus(initial=True) is not None
+        # OpenAI-Codex_SourceCode01: bind the review intent before navigation can change the model.
+        intent = "review_examples" if had_owned_focus and review_guide_available() else None
+        if intent == "review_examples":
+            review_model, review_rows = model, review_examples
         revision = frame_search_page_revision
         if navigate is None:
             navigate_from_training_guide(source_page, page)
@@ -18776,27 +18917,39 @@ def main(argv=None, *, _dpi_context_active=False):
             )
 
         def target_is_available(target):
-            return (
-                target.winfo_toplevel() is root and target.winfo_exists()
-                and (target.instate(("!disabled",)) if target.winfo_class() == "TButton"
-                     else str(target.cget("state")) == "normal")
-            )
+            if target.winfo_toplevel() is not root or not target.winfo_exists():
+                return False
+            if intent == "review_examples":
+                return target is review_tree and target.instate(("!disabled",)) and bool(target.get_children(""))
+            if target.winfo_class() == "TButton":
+                return target.instate(("!disabled",))
+            return str(target.cget("state")) == "normal"
 
         try:
             expected_state = focus_state()
-            target = training_guide_focus_target(page, source_page=source_page)
+            if intent == "review_examples":
+                target = training_guide_focus_target(page, source_page=source_page, intent=intent)
+            else:
+                target = training_guide_focus_target(page, source_page=source_page)
             if target is None:
                 root._shadowplayer_guide_outcome = "TARGET_NOT_FOUND"
                 return
+
+            def guide_intent_is_current():
+                if intent == "review_examples":
+                    return model is review_model and review_examples is review_rows and review_guide_available()
+                return not home_export_guide or not home_export_guide_problem()
 
             def is_current():
                 return (active_page == page and frame_search_page_revision == revision + 1
                         and owns_navigation(owned_focus()) and model is expected_model
                         and pending_teach_outcome is expected_pending and temporal_runtime_policy is expected_runtime
                         and focus_state() == expected_state and target_is_available(target)
-                        and (not home_export_guide or not home_export_guide_problem()))
+                        and guide_intent_is_current())
 
             def reveal(control, *, current):
+                if intent == "review_examples":
+                    return desktop_shell._reveal_content_target(control, desktop_shell.page_frames[page], current)
                 if page == "teach":
                     reveal_teach_scroll_widget(control, current=current)
                 else:
@@ -19386,6 +19539,8 @@ def main(argv=None, *, _dpi_context_active=False):
                     refresh_imitation_guidance()
                 elif active_page == "learning_data":
                     refresh_learning_summary()
+                elif active_page == "teach":
+                    refresh_teach_supplement_summary()
             dialog.destroy()
 
         footer = ttk.Frame(panel, style="Panel.TFrame")
@@ -24865,7 +25020,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     teach_options = {
         "embedded_mode": "Teach",
-        "navigate_to_page": lambda page: navigate_from_training_guide("teach", page),
+        "navigate_to_page": lambda page: follow_training_guide("teach", page),
         "policy_changed": game_policy_changed,
         "quality_changed": game_quality_changed,
         "demonstration_changed": game_demonstration_changed,
@@ -25138,6 +25293,8 @@ def main(argv=None, *, _dpi_context_active=False):
     canvas.bind("<B1-Motion>", drag)
     canvas.bind("<ButtonRelease-1>", finish)
     canvas.bind("<Motion>", drag)
+    for sequence in ("<Unmap>", "<Destroy>"):
+        monitor_scroll_canvas.bind(sequence, cancel_monitor_vision_return, add="+")
     canvas.bind("<Map>", lambda _event: update_ai_buttons(), add="+")
     canvas.bind("<FocusIn>", visual_canvas_focus_in)
     canvas.bind("<FocusIn>", reveal_monitor_keyboard_focus, add="+")
@@ -25302,6 +25459,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     root.bind("<Escape>", handle_escape)
     root.bind("<FocusOut>", handle_focus_loss)
+    root.bind("<FocusOut>", cancel_monitor_vision_return, add="+")
     # Tkinter's Event omits the native FocusOut detail.
     located_action_focus_binding = root.register(located_action_focus_left)
     root.bind("<FocusOut>", f"+{located_action_focus_binding} %W %d")

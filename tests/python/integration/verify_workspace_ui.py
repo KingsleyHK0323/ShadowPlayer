@@ -282,6 +282,312 @@ def click(button, root, marker: str = "ui_button_unreachable", *, settle=True) -
     if settle:
         pump(root)
 
+# OpenAI-Codex_SourceCode01: keep the manual command's scan and publication under one Tk deadline.
+def click_tree_refresh(root, panel, button, marker, *, on_wait=None):
+    from _tkinter import ALL_EVENTS
+
+    require(panel.tree_refresh_in_progress is False, "workspace_tree_refresh_not_idle")
+    deadline = time.monotonic() + 3.0
+    expired = False
+
+    def expire():
+        nonlocal expired
+        expired = True
+
+    watchdog = root.after(3000, expire)
+    try:
+        click(button, root, marker, settle=False)
+        require(panel.tree_refresh_in_progress is True, "workspace_tree_refresh_not_accepted")
+        while panel.tree_refresh_in_progress is True and not expired and time.monotonic() < deadline:
+            if on_wait is not None:
+                on_wait()
+            root.tk.dooneevent(ALL_EVENTS)
+        require(not expired and time.monotonic() < deadline
+                and panel.tree_refresh_in_progress is False, "workspace_tree_refresh_timeout")
+    finally:
+        if not expired:
+            root.after_cancel(watchdog)
+
+
+def verify_workspace_tree_refresh(root, panel, game_root, matching, excluded):
+    """Drive the real Apply button and prove Tk responds during a blocked scan."""
+    from threading import Event, get_ident
+
+    from shadowplayer_worker.app import learning_workspace_ui
+    from shadowplayer_worker.app.display_language import text as translate
+
+    if not panel.tree.winfo_viewable():
+        click(panel._tree_view_button, root, "workspace_refresh_tree_unreachable", settle=False)
+    tree = panel.tree
+    apply = find_button(panel.search_entry.master.master, "Apply", stage="workspace_scan_apply")
+    before = dict(panel.path_by_iid)
+    expected = (game_root, matching, False)
+    excluded_view = (game_root, excluded, False)
+    matches = [iid for iid, view in before.items() if view == expected]
+    require(len(matches) == 1 and excluded_view in before.values(), "workspace_apply_fixture_missing")
+    before_roots = tree.get_children("")
+    previous_focus = root.focus_get()
+    original_query = panel.query_var.get()
+    tree.selection_set(matches[0])
+    tree.focus(matches[0])
+    tree.see(matches[0])
+    tree.focus_force()
+    root.update()
+    require(root.focus_get() is tree and bool(tree.bbox(matches[0])), "workspace_apply_initial_focus_missing")
+
+    scan_entered, release_scan, heartbeat_seen, scan_finished = Event(), Event(), Event(), Event()
+    tk_thread = get_ident()
+    real_scan = learning_workspace_ui._scan_workspace_tree
+    heartbeat_id = None
+
+    def stalled_scan(*args, **kwargs):
+        require(get_ident() != tk_thread and not scan_entered.is_set(), "workspace_apply_worker_invalid")
+        scan_entered.set()
+        try:
+            require(release_scan.wait(2.0) and heartbeat_seen.is_set(), "workspace_apply_heartbeat_missing")
+            return real_scan(*args, **kwargs)
+        finally:
+            scan_finished.set()
+
+    def heartbeat():
+        nonlocal heartbeat_id
+        heartbeat_id = None
+        if (panel.tree_refresh_in_progress is True and not scan_finished.is_set()
+                and panel.path_by_iid == before and tree.get_children("") == before_roots
+                and tree.selection() == (matches[0],) and tree.focus() == matches[0]
+                and root.focus_get() is tree):
+            heartbeat_seen.set()
+        release_scan.set()
+
+    def schedule_heartbeat():
+        nonlocal heartbeat_id
+        if scan_entered.is_set() and not release_scan.is_set() and heartbeat_id is None:
+            heartbeat_id = root.after(0, heartbeat)
+
+    def require_matching_selection():
+        selected = tuple(panel.path_by_iid.get(iid) for iid in tree.selection())
+        require(panel.active_root == game_root and selected == (expected,)
+                and panel.path_by_iid.get(tree.focus()) == expected and root.focus_get() is tree,
+                "workspace_apply_selection_or_focus_lost")
+
+    panel.query_var.set(matching.name)
+    try:
+        with patch.object(learning_workspace_ui, "_scan_workspace_tree", new=stalled_scan):
+            click_tree_refresh(root, panel, apply, "workspace_scan_apply_unreachable", on_wait=schedule_heartbeat)
+    finally:
+        release_scan.set()
+        if heartbeat_id is not None:
+            root.after_cancel(heartbeat_id)
+    require(heartbeat_seen.is_set() and scan_finished.is_set(), "workspace_apply_heartbeat_missing")
+    require(tuple(view for view in panel.path_by_iid.values() if not view[2]) == (expected,)
+            and panel.status_var.get() == translate("Workspace refreshed."),
+            "workspace_apply_filtered_tree_missing")
+    require_matching_selection()
+
+    # A root-specific read error is exercised separately. A failed scan or publication
+    # must leave the already published, filtered tree and its selection usable.
+    filtered_paths = dict(panel.path_by_iid)
+    filtered_roots = tree.get_children("")
+    panel.query_var.set(original_query)
+    expected_failure = translate("Workspace refresh failed. Use Refresh to try again.")
+    with patch.object(learning_workspace_ui, "_scan_workspace_tree",
+                      side_effect=OSError("synthetic workspace scan failure")) as failed_scan:
+        click_tree_refresh(root, panel, apply, "workspace_scan_failure_apply_unreachable")
+        require(failed_scan.call_count == 1 and panel.status_var.get() == expected_failure,
+                "workspace_full_scan_failure_not_reported")
+    require(panel.path_by_iid == filtered_paths and tree.get_children("") == filtered_roots,
+            "workspace_full_scan_failure_replaced_tree")
+    require_matching_selection()
+
+    real_insert = tree.insert
+    inserts = 0
+
+    def interrupt_publication(*args, **kwargs):
+        nonlocal inserts
+        inserts += 1
+        if inserts == 2:
+            raise OSError("synthetic workspace publication failure")
+        return real_insert(*args, **kwargs)
+
+    with patch.object(tree, "insert", new=interrupt_publication):
+        click_tree_refresh(root, panel, apply, "workspace_publish_failure_apply_unreachable")
+        require(inserts == 2 and panel.status_var.get() == expected_failure,
+                "workspace_publication_failure_not_reported")
+    require(panel.path_by_iid == filtered_paths and tree.get_children("") == filtered_roots,
+            "workspace_publication_failure_replaced_tree")
+    require_matching_selection()
+
+    click_tree_refresh(root, panel, apply, "workspace_scan_clear_apply_unreachable")
+    require(expected in panel.path_by_iid.values() and excluded_view in panel.path_by_iid.values(),
+            "workspace_apply_clear_did_not_restore_files")
+    require_matching_selection()
+    root_iid = panel.root_iid_by_path[panel._key(game_root)]
+    tree.selection_set(root_iid)
+    tree.focus(root_iid)
+    tree.event_generate("<<TreeviewSelect>>")
+    if previous_focus is not None and previous_focus.winfo_viewable():
+        previous_focus.focus_set()
+    root.update()
+
+
+
+# OpenAI-Codex_SourceCode04: exercise pointer-driven root changes and the panel's Escape bindings.
+def verify_workspace_root_switch(root, panel, old_root, new_root, file_path, state, history, game_id):
+    from threading import Event, get_ident
+
+    from shadowplayer_worker.app import learning_workspace_ui
+
+    tree = panel.tree
+    editor = state["editor"]
+    old_view = (old_root, file_path, False)
+    draft = panel._editor_text(state)
+    saved = file_path.read_bytes()
+    steps = tuple(history.for_game(game_id))
+    previous_focus = root.focus_get()
+    previous_pane = panel._visible_pane
+    previous_selection = tuple(panel.path_by_iid[iid] for iid in tree.selection() if iid in panel.path_by_iid)
+    previous_row_focus = panel.path_by_iid.get(tree.focus())
+    tk_thread = get_ident()
+    real_scan = learning_workspace_ui._scan_workspace_tree
+    require(panel.scope_var.get() == "Current root" and panel.active_root == old_root
+            and panel._is_dirty(state), "workspace_root_switch_draft_fixture_missing")
+
+    def reveal_tree():
+        if not tree.winfo_viewable():
+            click(panel._tree_view_button, root, "workspace_root_switch_tree_unreachable")
+
+    def click_other_root():
+        iid = panel.root_iid_by_path[panel._key(new_root)]
+        tree.see(iid)
+        root.update_idletasks()
+        bounds = tree.bbox(iid, "#0")
+        require(bool(bounds), "workspace_root_switch_target_not_visible")
+        x, y, width, height = bounds
+        point = {"x": x + width // 2, "y": y + height // 2}
+        require(tree.identify_row(point["y"]) == iid, "workspace_root_switch_target_mismatch")
+        tree.event_generate("<ButtonPress-1>", when="tail", **point)
+        tree.event_generate("<ButtonRelease-1>", when="tail", **point)
+
+    def require_draft_unchanged():
+        require(panel.documents.get(panel._key(file_path)) is state and panel._is_dirty(state)
+                and panel._editor_text(state) == draft and file_path.read_bytes() == saved
+                and tuple(history.for_game(game_id)) == steps, "workspace_root_switch_changed_draft")
+
+    def attempt(escape_from):
+        reveal_tree()
+        old_rows_by_path = {view: iid for iid, view in panel.path_by_iid.items()}
+        require(old_view in old_rows_by_path, "workspace_root_switch_old_file_missing")
+        old_iid = old_rows_by_path[old_view]
+        tree.focus(old_iid)
+        select_file(panel, old_root, file_path, root, "workspace_root_switch_old_file_missing")
+        selected = tree.selection()
+        tree.focus_force()
+        wait_until(root, lambda: root.focus_get() is tree, "workspace_root_switch_focus_missing")
+        old_paths = dict(panel.path_by_iid)
+        old_rows = tree.get_children("")
+        target_before = panel.root_iid_by_path[panel._key(new_root)]
+        cancel_from_editor_pane = escape_from is editor and not editor.winfo_viewable()
+        if cancel_from_editor_pane:
+            # Narrow mode has separate panes. Start a manual refresh from the visible editor.
+            click(panel._editor_view_button, root, "workspace_root_switch_editor_unreachable")
+            refresh = find_button(panel.path_entry.master, "Refresh", stage="workspace_cancel_editor")
+        expected_root = old_root if cancel_from_editor_pane else new_root
+        previous_status = panel.status_var.get()
+        entered, release, finished, heartbeat = Event(), Event(), Event(), Event()
+        scans = []
+        deadline = time.monotonic() + 3.0
+        pulse = None
+
+        def await_condition(predicate, marker):
+            wait_until(root, predicate, marker, timeout=max(0.0, deadline - time.monotonic()))
+            require(time.monotonic() < deadline, marker)
+
+        def stalled_scan(roots, *args, **kwargs):
+            scans.append(tuple(roots))
+            require(get_ident() != tk_thread and tuple(roots) == (expected_root,),
+                    "workspace_root_switch_worker_invalid")
+            entered.set()
+            try:
+                require(release.wait(2.0), "workspace_root_switch_heartbeat_timeout")
+                return real_scan(roots, *args, **kwargs)
+            finally:
+                finished.set()
+
+        def require_old_tree():
+            require(panel.active_root == old_root and panel.path_by_iid == old_paths
+                    and tree.get_children("") == old_rows, "workspace_root_switch_published_early")
+
+        try:
+            with patch.object(learning_workspace_ui, "_scan_workspace_tree", new=stalled_scan):
+                if cancel_from_editor_pane:
+                    click(refresh, root, "workspace_cancel_editor_refresh_unreachable", settle=False)
+                else:
+                    click_other_root()
+                await_condition(lambda: panel.tree_refresh_in_progress is True and entered.is_set(),
+                                "workspace_root_switch_not_accepted")
+                pulse = root.after(0, heartbeat.set)
+                await_condition(heartbeat.is_set, "workspace_root_switch_heartbeat_missing")
+                require(not finished.is_set(), "workspace_root_switch_worker_not_parked")
+                require_old_tree()
+                pending_status = panel.status_var.get()
+                require(pending_status != previous_status, "workspace_root_switch_status_missing")
+
+                if escape_from is not None:
+                    if escape_from is tree:
+                        click_other_root()
+                        root.update()
+                        require(scans == [(expected_root,)], "workspace_root_switch_started_twice")
+                    learning_workspace_ui._reveal_workspace_control(escape_from)
+                    require(escape_from.winfo_viewable(), "workspace_root_switch_escape_target_hidden")
+                    escape_from.focus_force()
+                    await_condition(lambda: root.focus_get() is escape_from,
+                                    "workspace_root_switch_escape_target_not_focused")
+                    require(not finished.is_set() and root.grab_current() is None
+                            and panel.status_var.get() == pending_status,
+                            "workspace_root_switch_escape_not_ready")
+                    escape_from.event_generate("<KeyPress-Escape>", when="tail")
+                    await_condition(lambda: panel.status_var.get() == previous_status,
+                                    "workspace_root_switch_escape_not_dispatched")
+                    require(panel.tree_refresh_in_progress is True, "workspace_root_switch_released_worker_early")
+                    require_old_tree()
+
+                release.set()
+                await_condition(lambda: panel.tree_refresh_in_progress is False and finished.is_set(),
+                                "workspace_root_switch_worker_not_released")
+                require(scans == [(expected_root,)], "workspace_root_switch_started_twice")
+        finally:
+            release.set()
+            if pulse is not None and not heartbeat.is_set():
+                root.after_cancel(pulse)
+
+        require_draft_unchanged()
+        if escape_from is not None:
+            require(panel.active_root == old_root and panel.path_by_iid == old_paths
+                    and tree.get_children("") == old_rows and tree.selection() == selected
+                    and tree.focus() == old_iid, "workspace_root_switch_escape_published_late")
+        else:
+            target_after = panel.root_iid_by_path[panel._key(new_root)]
+            require(panel.active_root == new_root and target_after != target_before
+                    and panel.path_by_iid.get(target_after) == (new_root, new_root, True)
+                    and old_view not in panel.path_by_iid.values() and tree.selection() == (target_after,)
+                    and tree.focus() == target_after, "workspace_root_switch_target_not_published")
+
+    for widget in (panel.search_entry, tree, panel.filter_box, editor):
+        attempt(widget)
+    attempt(None)
+    reveal_tree()
+    select_root(panel, old_root, root)
+    restored_rows = {view: iid for iid, view in panel.path_by_iid.items()}
+    tree.selection_set(*(restored_rows[view] for view in previous_selection))
+    tree.focus(restored_rows.get(previous_row_focus, ""))
+    root.update()
+    require_draft_unchanged()
+    if panel._narrow_layout and previous_pane == "editor":
+        click(panel._editor_view_button, root, "workspace_root_switch_editor_unreachable")
+    if previous_focus is not None and previous_focus.winfo_viewable():
+        previous_focus.focus_set()
+        root.update_idletasks()
+
 
 def select_root(panel, root_path: Path, root) -> None:
     iid = panel.root_iid_by_path.get(panel._key(root_path))
@@ -315,15 +621,19 @@ def create_editor_file(panel, dialogs, root, name: str) -> Path:
 def verify_workspace_keyboard_navigation(root, panel, first_root: Path, second_root: Path) -> None:
     # OpenAI-Codex_SourceCode05: send Tk key events within the synthetic workspace window.
     tree = panel.tree
-    first_iid = panel.root_iid_by_path[panel._key(first_root)]
     second_iid = panel.root_iid_by_path[panel._key(second_root)]
     require(tree.winfo_viewable() and tree.focus() == second_iid and bool(tree.bbox(second_iid))
             and tree.selection() == (second_iid,), "workspace_new_root_item_focus_missing")
     tree.focus_force()
     wait_until(root, lambda: root.focus_get() is tree, "workspace_tree_keyboard_focus_missing")
     tree.event_generate("<KeyPress-Up>", when="tail")
-    wait_until(root, lambda: tree.focus() == first_iid and tree.selection() == (first_iid,)
-               and panel.active_root == first_root, "workspace_tree_keyboard_up_failed")
+
+    def first_root_selected():
+        first_iid = panel.root_iid_by_path.get(panel._key(first_root))
+        return (not panel.tree_refresh_in_progress and panel.active_root == first_root
+                and first_iid is not None and tree.focus() == first_iid and tree.selection() == (first_iid,))
+
+    wait_until(root, first_root_selected, "workspace_tree_keyboard_up_failed")
 
     # OpenAI-Codex_SourceCode03: let Tab reach the toggle and the report from the real tree focus.
     toggle = panel._details_toggle
@@ -1864,6 +2174,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             "jsonl_draft_step_not_recorded",
         )
         require(file_a.read_bytes() == b"", "draft_edit_reached_disk_before_save")
+        verify_workspace_root_switch(root, panel, root_a, root_b, file_a, state_a, history, game_a)
         original_geometry = root.geometry()
         try:
             canvas = panel.shell._workspace_scroll_canvas
@@ -2038,7 +2349,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
                     )
                 else:
                     require(False, "root_listing_failure_was_treated_as_a_partial_scan")
-                click(scope_refresh, root, "workspace_scan_error_refresh_unreachable")
+                click_tree_refresh(root, panel, scope_refresh, "workspace_scan_error_refresh_unreachable")
                 scanned_files = {
                     (game_root, file_path)
                     for game_root, file_path, is_directory in panel.path_by_iid.values()
@@ -2065,7 +2376,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         finally:
             panel.scope_var.set(original_scope)
 
-        click(scope_refresh, root, "workspace_scan_recovery_refresh_unreachable")
+        click_tree_refresh(root, panel, scope_refresh, "workspace_scan_recovery_refresh_unreachable")
         root_a_row = panel.root_iid_by_path[panel._key(root_a)]
         require(
             panel.active_root == root_a
@@ -2074,6 +2385,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             and (root_a, file_a, False) in panel.path_by_iid.values(),
             "workspace_root_scan_did_not_recover",
         )
+        verify_workspace_tree_refresh(root, panel, root_a, file_json, file_a)
         dialogs.expect_string("Create SQLite database", "training.sqlite3")
         click(
             panel.action_buttons["Create SQLite database…"], root,
@@ -2573,6 +2885,7 @@ def main() -> int:
     print("WORKSPACE_ZIP_INSPECT_OK synthetic=1 readonly=1")
     print("WORKSPACE_UI_CHECK:background_import_cancel_and_commit")
     print("WORKSPACE_EXPORT_UI_OK")
+    print("WORKSPACE_TREE_REFRESH_UI_OK synthetic=1")
     print("WORKSPACE_UI_OK")
     return 0
 

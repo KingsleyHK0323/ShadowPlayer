@@ -1213,6 +1213,52 @@ def _picker_narrow_controls_code(locale, control, reason, geometry):
 
 
 
+# OpenAI-Codex_SourceCode05: each synthetic picker scenario has one bounded window.
+class _SearchPickerBudget:
+    _NEXT_SCENARIO = {
+        "LOCALES": "GUIDE_DRAG",
+        "GUIDE_DRAG": "EXPIRY",
+        "EXPIRY": "CLICK",
+        "CLICK": "TEARDOWN",
+    }
+
+    def __init__(self, root, check_budget, *, clock=time.monotonic):
+        self._root = root
+        self._check_budget = check_budget
+        self._clock = clock
+        now = clock()
+        self._absolute_deadline = now + 2.5
+        self._scenario = "LOCALES"
+        self.deadline = now + 0.75
+
+    def _fail(self, now):
+        reason = "TOTAL_DEADLINE" if now >= self._absolute_deadline else "DEADLINE"
+        raise ShellCheckFailure(
+            "MONITOR", f"SEARCH_PICKER_{reason}_{self._scenario}", self._root,
+            target="SEARCH_PICKER",
+        )
+
+    def check(self):
+        self._check_budget()
+        now = self._clock()
+        if now >= self.deadline:
+            self._fail(now)
+        return now
+
+    def enter(self, scenario):
+        if scenario != self._NEXT_SCENARIO.get(self._scenario) or scenario is None:
+            raise ValueError("Unexpected search picker scenario")
+        now = self.check()
+        self._scenario = scenario
+        self.deadline = min(now + 0.75, self._absolute_deadline)
+
+    def drain(self, flags):
+        if not _drain_tk_events(
+            self._root.tk, flags, self.check, deadline=self.deadline, clock=self._clock,
+        ):
+            self._fail(self._clock())
+
+
 # OpenAI-Codex_SourceCode05
 def check_search_area_picker(root, *, check_budget=lambda: None):
     """Exercise the real picker on one synthetic frame in the verified Monitor root."""
@@ -1225,7 +1271,7 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
     from shadowplayer_worker.app import display_language
     from shadowplayer_worker.app.search_area_picker import SearchAreaPicker
 
-    deadline = time.monotonic() + 0.75
+    budget = _SearchPickerBudget(root, check_budget)
     frame_size = (256, 160)
     masks = ((8, 8, 24, 24),)
     selected_area = (40, 32, 56, 48)
@@ -1239,10 +1285,7 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
             raise ShellCheckFailure("MONITOR", code, root, target="SEARCH_PICKER")
 
     def drain():
-        require(
-            _drain_tk_events(root.tk, ALL_EVENTS | DONT_WAIT, check_budget, deadline=deadline),
-            "SEARCH_PICKER_DEADLINE",
-        )
+        budget.drain(ALL_EVENTS | DONT_WAIT)
 
     def focus_owned():
         focused = root.focus_displayof()
@@ -1347,6 +1390,7 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
         require(not results and display_language.current() == original_language,
                 "SEARCH_PICKER_LOCALE_STATE")
 
+        budget.enter("GUIDE_DRAG")
         host.place_configure(width=300)
         drain()
         picker, view, _ = start("en-US", anchor_size=(16, 16))
@@ -1462,6 +1506,7 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
         assert_released(picker, prior)
         require(original_photo() is None, "SEARCH_PICKER_RESIDUE")
 
+        budget.enter("EXPIRY")
         picker, view, _ = start("en-US", anchor_size=(32, 32))
         require(not any(entry.get() for entry in view.entries) and view.narrow_button.instate(("disabled",)),
                 "SEARCH_PICKER_GUIDE_FRESH_SELECTION")
@@ -1488,12 +1533,12 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
         prior = resources(view)
         ticket_current = False
         # The picker owns its poll. A single watchdog only bounds the blocking event wait.
-        watchdog = root.after(max(1, int((deadline - time.monotonic()) * 1000) + 1), lambda: None)
+        watchdog = root.after(max(1, int((budget.deadline - time.monotonic()) * 1000) + 1), lambda: None)
         try:
             while len(results) == 1:
-                check_budget()
-                require(time.monotonic() < deadline, "SEARCH_PICKER_EXPIRY_DEADLINE")
+                budget.check()
                 root.tk.dooneevent(ALL_EVENTS)
+                budget.check()
         finally:
             root.after_cancel(watchdog)
         drain()
@@ -1501,6 +1546,7 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
                 "SEARCH_PICKER_EXPIRY")
         assert_released(picker, prior)
 
+        budget.enter("CLICK")
         # OpenAI-Codex_SourceCode05: use a fresh synthetic ticket and a scaled native preview.
         ticket_current = True
         original_results = tuple(results)
@@ -1579,6 +1625,7 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
         require(tuple(results) == (*original_results, ("search", adjusted_area, True, True, True)),
                 "SEARCH_AREA_CLICK_CONFIRM")
         assert_released(picker, prior)
+        budget.enter("TEARDOWN")
     except TclError:
         raise ShellCheckFailure("MONITOR", "SEARCH_PICKER_TK_ERROR", root, target="SEARCH_PICKER") from None
     finally:
@@ -1590,6 +1637,7 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
     drain()
     require(not host.winfo_exists() and focus_owned() and root.focus_displayof() is previous_focus,
             "SEARCH_PICKER_TEARDOWN")
+    budget.check()
     print("SEARCH_PICKER_UI_OK", flush=True)
 
 

@@ -190,13 +190,39 @@ class UpdateServiceTests(unittest.TestCase):
                             self.assertIsNone(service._offer)
                             launcher.assert_not_called()
 
+    @contextmanager
+    def http_error_response(self, *, close_error=None):
+        # OpenAI-Codex_SourceCode04: track cleanup before the fixture's own finalizer.
+        body = io.BytesIO(b"unused synthetic HTTP error body")
+        error = HTTPError("https://invalid.example/private", 503, TimeoutError("private reason"), None, body)
+        release = error.close
+        try:
+            with patch.object(error, "close", wraps=release, side_effect=close_error) as close, \
+                    patch.object(body, "read", wraps=body.read) as read:
+                yield error, close, read
+        finally:
+            if not body.closed:
+                release()
+
     def test_http_tls_and_unclassified_url_reasons_keep_the_verification_failure(self):
-        def http_error():
-            return HTTPError("https://invalid.example/private", 503, TimeoutError("private reason"), None, None)
+        def assert_verification_failure(error):
+            service, transport, _, _ = self.service()
+            with self.fail_request(transport, updates.RELEASES_API, boundary="open", error=error):
+                with self.assertRaises(updates.UpdateError) as raised:
+                    self.check(service)
+            self.assertIs(type(raised.exception), updates.UpdateError)
+            self.assertEqual(str(raised.exception), "Update could not be verified.")
+            self.assertEqual(transport.calls, [updates.RELEASES_API])
+            self.assertIsNone(service._offer)
+
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped), self.http_error_response() as (error, close, read):
+                assert_verification_failure(URLError(error) if wrapped else error)
+                close.assert_called_once_with()
+                read.assert_not_called()
+                self.assertTrue(error.fp.closed)
 
         for error in (
-            http_error(),
-            URLError(http_error()),
             SSLCertVerificationError("private certificate detail"),
             URLError(SSLCertVerificationError("private certificate detail")),
             URLError(URLError(TimeoutError("private nested reason"))),
@@ -204,15 +230,52 @@ class UpdateServiceTests(unittest.TestCase):
             URLError(PermissionError("private path")),
             OSError("private reason says connection reset"),
         ):
-            with self.subTest(reason=type(error)):
+            with self.subTest(reason=type(error)), patch.object(error, "close", create=True) as close:
+                assert_verification_failure(error)
+                close.assert_not_called()
+
+    def test_http_error_close_failure_preserves_download_rejection_and_cancellation(self):
+        for wrapped in (False, True):
+            for cancelled in (False, True):
+                with self.subTest(wrapped=wrapped, cancelled=cancelled):
+                    service, transport, launcher, _ = self.service()
+                    offer = self.check(service)
+                    cancellation = updates.UpdateCancellation()
+                    before_error = cancellation.set if cancelled else lambda: None
+                    with tempfile.TemporaryDirectory() as folder, self.http_error_response(
+                            close_error=OSError("private cleanup failure"),
+                    ) as (error, close, read):
+                        failure = URLError(error) if wrapped else error
+                        with self.fail_request(transport, offer.url, boundary="read", error=failure,
+                                               before_error=before_error):
+                            with self.assertRaises(updates.UpdateError) as raised:
+                                service.download(offer, folder, consent=True, cancel=cancellation)
+                        self.assertIs(type(raised.exception), updates.UpdateError)
+                        self.assertEqual(
+                            str(raised.exception),
+                            "Update cancelled." if cancelled else "Download could not be verified.",
+                        )
+                        close.assert_called_once_with()
+                        read.assert_not_called()
+                        self.assertEqual(transport.calls.count(offer.url), 1)
+                        self.assertEqual(list(Path(folder).iterdir()), [])
+                        self.assertIsNone(service._verified)
+                        launcher.assert_not_called()
+
+    def test_http_error_close_propagates_process_control(self):
+        for exception_type in (KeyboardInterrupt, SystemExit):
+            with self.subTest(exception_type=exception_type):
                 service, transport, _, _ = self.service()
-                with self.fail_request(transport, updates.RELEASES_API, boundary="open", error=error):
-                    with self.assertRaises(updates.UpdateError) as raised:
-                        self.check(service)
-                self.assertIs(type(raised.exception), updates.UpdateError)
-                self.assertEqual(str(raised.exception), "Update could not be verified.")
-                self.assertEqual(transport.calls, [updates.RELEASES_API])
-                self.assertIsNone(service._offer)
+                close_error = exception_type()
+                with self.http_error_response(close_error=close_error) as (error, close, read):
+                    with self.fail_request(transport, updates.RELEASES_API, boundary="open", error=error):
+                        with self.assertRaises(exception_type) as raised:
+                            self.check(service)
+                    self.assertIs(raised.exception, close_error)
+                    close.assert_called_once_with()
+                    read.assert_not_called()
+                    self.assertEqual(transport.calls, [updates.RELEASES_API])
+                    self.assertIsNone(service._offer)
 
     def test_version_channel_and_no_downgrade(self):
         service, transport, _, _ = self.service(snapshot=True)

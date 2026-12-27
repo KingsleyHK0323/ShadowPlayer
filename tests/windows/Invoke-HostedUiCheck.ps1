@@ -420,6 +420,8 @@ try {
         'workspace' {
             @{ Prefix = 'WORKSPACE_ZIP_INSPECT_OK'; Expected = 'WORKSPACE_ZIP_INSPECT_OK synthetic=1 readonly=1'; Stage = 'workspace_zip_inspect' }
             @{ Prefix = 'WORKSPACE_EXPORT_UI_OK'; Expected = 'WORKSPACE_EXPORT_UI_OK'; Stage = 'workspace_export' }
+            # OpenAI-Codex_SourceCode04: require the refresh heartbeat from this hosted workspace run.
+            @{ Prefix = 'WORKSPACE_TREE_REFRESH_UI_OK'; Expected = 'WORKSPACE_TREE_REFRESH_UI_OK synthetic=1'; Stage = 'workspace_tree_refresh' }
         }
         'app_shell' {
             @{ Prefix = 'SEARCH_PICKER_UI_OK'; Expected = 'SEARCH_PICKER_UI_OK'; Stage = 'search_picker' }

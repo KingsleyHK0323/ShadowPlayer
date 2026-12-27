@@ -37,6 +37,29 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
     "Create game folder…": ("Create game folder…", "建立遊戲資料夾…", "建立遊戲資料夾…", "创建游戏文件夹…"),
     "Close selected root": ("Close selected root", "關閉所選根目錄", "關閉所選根目錄", "关闭所选根目录"),
     "Refresh": ("Refresh", "重新整理", "重新整理", "刷新"),
+    # OpenAI-Codex_SourceCode02: Status for the manual workspace scan.
+    "Refreshing workspace…": (
+        "Refreshing workspace…", "正在重新整理工作區…", "正在重新整理工作區…", "正在刷新工作区…",
+    ),
+    "Workspace refreshed.": (
+        "Workspace refreshed.", "已重新整理工作區。", "已重新整理工作區。", "工作区已刷新。",
+    ),
+    "No matching files or folders.": (
+        "No matching files or folders.", "沒有符合條件的檔案或資料夾。",
+        "沒有符合條件的檔案或資料夾。", "没有符合条件的文件或文件夹。",
+    ),
+    "Workspace refresh failed. Use Refresh to try again.": (
+        "Workspace refresh failed. Use Refresh to try again.",
+        "未能重新整理工作區。請選擇「重新整理」再試。",
+        "無法重新整理工作區。請選擇「重新整理」再試。",
+        "无法刷新工作区。请选择“刷新”重试。",
+    ),
+    "Some workspace folders could not be read. Use Refresh to try again.": (
+        "Some workspace folders could not be read. Use Refresh to try again.",
+        "部分工作區資料夾無法讀取。請選擇「重新整理」再試。",
+        "部分工作區資料夾無法讀取。請選擇「重新整理」再試。",
+        "部分工作区文件夹无法读取。请选择“刷新”重试。",
+    ),
     "Search name/path": ("Search name/path", "搜尋名稱／路徑", "搜尋名稱／路徑", "搜索名称／路径"),
     "Scope": ("Scope", "範圍", "範圍", "范围"),
     "Current root": ("Current root", "目前根目錄", "目前根目錄", "当前根目录"),

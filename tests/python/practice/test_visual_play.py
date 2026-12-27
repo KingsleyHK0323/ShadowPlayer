@@ -46,6 +46,41 @@ class EmbeddedControllerTests(unittest.TestCase):
         self.assertIn("Export selected", play.embedded_learning_guide("Teach"))
         self.assertIn("load or export", play.embedded_learning_guide("Imitation"))
 
+    def test_embedded_learning_guides_explain_model_readiness_in_all_five_languages(self):
+        # OpenAI-Codex_SourceCode01: keep the existing confirmation, score and export controls in the guide.
+        from shadowplayer_worker.app.training_ui import training_text
+
+        ready_to_export = "To export the Signal Catch model ZIP, PlayStyle must be ready."
+        imitate_ready = "Imitate uses only the selected, ready strategy on the in-app canvas."
+        teach = play.embedded_learning_guide("Teach")
+        imitate = play.embedded_learning_guide("Imitation")
+        self.assertIn("Start Teach asks before replacing samples. Scores count catches.", teach)
+        self.assertIn(
+            "If PlayStyle is untrained and space remains, choose Start supplementary Teach… for varied actions.",
+            teach,
+        )
+        self.assertIn("Pending examples enter the model only after you review and confirm the whole round.", teach)
+        self.assertIn("Pending samples do not change the model until confirmed.", imitate)
+        self.assertLess(teach.index(ready_to_export), teach.index("Export selected…"))
+        traditional_export = "PlayStyle 就緒後，才可匯出 Signal Catch 模型 ZIP。"
+        traditional_imitate = "模仿只會在 App 內畫布使用已選且就緒的策略。"
+        for code, export_gate, imitation_opening in (
+            ("en-US", ready_to_export, imitate_ready),
+            ("en-GB", ready_to_export, imitate_ready),
+            ("zh-HK", traditional_export, traditional_imitate),
+            ("zh-TW", traditional_export, traditional_imitate),
+            ("zh-CN", "PlayStyle 就绪后，才可导出 Signal Catch 模型 ZIP。",
+             "模仿只会在 App 内画布使用已选且就绪的策略。"),
+        ):
+            with self.subTest(language=code):
+                localized_teach = training_text(teach, code)
+                localized_imitate = training_text(imitate, code)
+                self.assertEqual(training_text(ready_to_export, code), export_gate)
+                self.assertLess(localized_teach.index(export_gate),
+                                localized_teach.index(training_text("Export selected…", code)))
+                self.assertTrue(localized_imitate.startswith(imitation_opening))
+                self.assertTrue(localized_imitate.endswith(export_gate))
+
     def test_embedded_untrained_teach_summary_keeps_numeric_and_diversity_reasons(self):
         # OpenAI-Codex_SourceCode01
         header = "Round complete. The score shows catches for this round. PlayStyle is not ready."

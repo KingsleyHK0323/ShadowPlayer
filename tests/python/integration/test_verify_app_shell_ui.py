@@ -164,6 +164,63 @@ class TestShellLayoutTimeout(unittest.TestCase):
         self.assertTrue(failure.exception.code.startswith("UI_PHASE_TIMEOUT_"))
 
 
+# OpenAI-Codex_SourceCode05
+class TestSearchPickerBudget(unittest.TestCase):
+    def setUp(self):
+        self.now = 100.0
+        self.root = Mock()
+        self.root.winfo_width.return_value = 720
+        self.root.winfo_height.return_value = 540
+        self.root.tk.call.return_value = 1.0
+        self.check_driver_budget = Mock()
+        self.budget = common._SearchPickerBudget(
+            self.root, self.check_driver_budget, clock=lambda: self.now,
+        )
+
+    def test_scene_deadline_cannot_be_reset_by_entering_the_next_scene(self):
+        self.now += 0.75
+        with self.assertRaises(common.ShellCheckFailure) as failure:
+            self.budget.enter("GUIDE_DRAG")
+        self.assertEqual(failure.exception.stage, "MONITOR")
+        self.assertEqual(failure.exception.target, "SEARCH_PICKER")
+        self.assertEqual(failure.exception.code, "SEARCH_PICKER_DEADLINE_LOCALES")
+        self.assertEqual(self.budget.deadline, 100.75)
+
+    def test_new_scene_retains_its_full_local_window_until_the_absolute_limit(self):
+        for scenario in ("GUIDE_DRAG", "EXPIRY", "CLICK", "TEARDOWN"):
+            self.now += 0.6
+            self.budget.enter(scenario)
+            self.assertEqual(self.budget.deadline, min(self.now + 0.75, 102.5))
+        self.now = 102.5
+        with self.assertRaises(common.ShellCheckFailure) as failure:
+            self.budget.drain(19)
+        self.assertEqual(failure.exception.code, "SEARCH_PICKER_TOTAL_DEADLINE_TEARDOWN")
+        self.root.tk.dooneevent.assert_not_called()
+
+    def test_event_reporting_idle_after_the_click_deadline_still_fails(self):
+        for scenario in ("GUIDE_DRAG", "EXPIRY", "CLICK"):
+            self.budget.enter(scenario)
+
+        def dispatch(_flags):
+            self.now += 0.75
+            return 0
+
+        self.root.tk.dooneevent.side_effect = dispatch
+        with self.assertRaises(common.ShellCheckFailure) as failure:
+            self.budget.drain(19)
+        self.assertEqual(failure.exception.code, "SEARCH_PICKER_DEADLINE_CLICK")
+        self.root.tk.dooneevent.assert_called_once_with(19)
+        self.assertEqual(self.check_driver_budget.call_count, 5)
+
+    def test_driver_failure_preempts_picker_dispatch(self):
+        expected = common.ShellCheckFailure("MONITOR", "DRIVER_LIMIT", self.root)
+        self.check_driver_budget.side_effect = expected
+        with self.assertRaises(common.ShellCheckFailure) as failure:
+            self.budget.drain(19)
+        self.assertIs(failure.exception, expected)
+        self.root.tk.dooneevent.assert_not_called()
+
+
 # OpenAI-Codex_SourceCode02
 class TestHomeStepsFocusDiagnostics(unittest.TestCase):
     def setUp(self):

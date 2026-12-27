@@ -196,10 +196,20 @@ def _network_call(cancel, operation, argument):
     try:
         return operation(argument)
     except (TimeoutError, gaierror, ConnectionError, URLError) as error:
-        if isinstance(error, HTTPError):
+        reason = error
+        if isinstance(error, URLError) and not isinstance(error, HTTPError):
+            reason = error.reason
+        if isinstance(reason, HTTPError):
+            # OpenAI-Codex_SourceCode04: open may fail before a response context can close it.
+            try:
+                reason.close()
+            except Exception:
+                # A cleanup failure must not replace the HTTP rejection.
+                pass
+            if cancel():
+                raise UpdateError("Update cancelled.") from None
             raise
-        reason = error.reason if isinstance(error, URLError) else error
-        if isinstance(reason, (HTTPError, SSLError)) or not isinstance(reason, _CONNECTION_ERRORS):
+        if isinstance(reason, SSLError) or not isinstance(reason, _CONNECTION_ERRORS):
             raise
     # A connection may fail while the user cancels. Preserve the cancellation outcome.
     _require_active(cancel)

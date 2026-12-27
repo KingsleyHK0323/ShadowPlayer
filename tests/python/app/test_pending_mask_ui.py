@@ -62,6 +62,29 @@ def install_callbacks(namespace, names):
     exec(compile(module, str(_SOURCE), "exec"), namespace)
 
 
+def install_monitor_return_callbacks(namespace, *other_names):
+    # OpenAI-Codex_SourceCode02: retain the real Vision gates in sparse navigation fixtures.
+    defaults = dict(
+        frame_search_shutdown=False, frame_search_page_revision=0, close_confirmation_active=[False],
+        preview_running=False, crop_mode=False, ai_config=None, ai_worker_busy=False,
+        ai_review_busy=False, historical_review_busy=False, monitor_vision_return_job=[None],
+    )
+    for name, value in defaults.items():
+        namespace.setdefault(name, value)
+    install_callbacks(namespace, (
+        *other_names, "open_monitor_from_ai_scope", "monitor_vision_return_ready", "schedule_monitor_vision_return",
+        "cancel_monitor_vision_return", "vision_review_image_problem", "retained_scope_snapshot",
+        "retained_scope_snapshot_is_current", "retained_scope_source_is_current",
+    ))
+
+
+def set_navigation_focus_unavailable(root):
+    # These fixtures have no owned focus. Keep command mocks available for the no-side-effect checks.
+    root.winfo_viewable = lambda: True
+    root.grab_current = lambda: None
+    root.focus_displayof = lambda: None
+
+
 class Value:
     def __init__(self, value):
         self.value = value
@@ -516,8 +539,9 @@ class PendingMaskTests(unittest.TestCase):
                 button = app["ai_scope_monitor_button"]
                 button.winfo_manager.return_value = ""
                 app["canvas"].winfo_viewable.return_value = 0
+                set_navigation_focus_unavailable(app["root"])
                 app["show_page"] = Mock(side_effect=lambda page: app.update(active_page=page))
-                install_callbacks(app, ("open_monitor_from_ai_scope",))
+                install_monitor_return_callbacks(app)
                 retained = {name: app[name] for name in (
                     "frame", "photo", "target", "source_label", "source_rect", "source_size",
                     "visual_frame_id", "visual_scope_generation", "vision_masks",
@@ -653,8 +677,9 @@ class PendingMaskTests(unittest.TestCase):
         app.update(active_page="ai_assist", start_monitoring=Mock(), confirm_monitor_window=Mock())
         app["_current_visual_source_is_current"].return_value = False
         app["ai_scope_monitor_button"].winfo_manager.return_value = ""
+        set_navigation_focus_unavailable(app["root"])
         app["show_page"] = Mock(side_effect=lambda page: app.update(active_page=page))
-        install_callbacks(app, ("open_monitor_from_ai_scope",))
+        install_monitor_return_callbacks(app)
         retained = {name: app[name] for name in (
             "frame", "photo", "target", "source_label", "source_rect", "source_size",
             "visual_frame_id", "visual_scope_generation", "vision_masks",
@@ -684,6 +709,83 @@ class PendingMaskTests(unittest.TestCase):
         ):
             app[name].assert_not_called()
         client.inspect.assert_not_called()
+
+    def test_retained_monitor_return_revalidates_source_and_owned_focus_before_scrolling(self):
+        for outcome in ("current", "revoked", "modal", "focus changed", "closing", "shutdown",
+                        "ordinary AI busy", "AI review busy", "historical review busy"):
+            with self.subTest(outcome=outcome):
+                app, client = self.fixture()
+                root = training_guide_root()
+                link, navigation, toggle = Mock(), Mock(), Mock()
+                for widget in (link, navigation, toggle):
+                    widget.winfo_toplevel.return_value = root
+                    widget.winfo_viewable.return_value = True
+                root.focus_displayof.return_value = link
+                root.after_idle.return_value = "vision-return"
+                root.winfo_rootx.return_value = root.winfo_rooty.return_value = 0
+                root.winfo_width.return_value, root.winfo_height.return_value = 480, 300
+                viewport = app["monitor_scroll_canvas"]
+                viewport.master = root
+                viewport.canvasx.return_value = viewport.canvasy.return_value = 0
+                app.update(
+                    root=root, active_page="ai_assist", frame_search_page_revision=5,
+                    desktop_shell=SimpleNamespace(nav_buttons={"monitor": navigation}, _nav_toggle=toggle),
+                    monitor_tools=Mock(), start_monitoring=Mock(), confirm_monitor_window=Mock(),
+                )
+                app["vision_scope_reviewed"].set(False)
+                app["vision_scope_review_check"].instate.return_value = True
+                install_monitor_return_callbacks(app)
+                original_scope = app["retained_scope_snapshot"]()
+
+                def switch_page(page):
+                    app.update(active_page=page, frame_search_page_revision=6)
+                    root.focus_displayof.return_value = navigation
+
+                app["show_page"] = Mock(side_effect=switch_page)
+                app["open_monitor_from_ai_scope"]()
+                app["show_page"].assert_called_once_with("monitor")
+                deferred = root.after_idle.call_args.args[0]
+                root.after_idle.assert_called_once_with(deferred)
+                app["reveal_monitor_keyboard_focus"].assert_not_called()
+
+                if outcome == "revoked":
+                    app["_current_visual_source_is_current"].return_value = False
+                elif outcome == "modal":
+                    root.grab_current.return_value = object()
+                elif outcome == "focus changed":
+                    root.focus_displayof.return_value = link
+                elif outcome == "closing":
+                    app["close_confirmation_active"][0] = True
+                elif outcome == "shutdown":
+                    app["frame_search_shutdown"] = True
+                elif outcome == "ordinary AI busy":
+                    app["ai_worker_busy"] = True
+                elif outcome == "AI review busy":
+                    app["ai_review_busy"] = True
+                elif outcome == "historical review busy":
+                    app["historical_review_busy"] = True
+                deferred()
+                deferred()  # Already delivered idle callbacks cannot scroll again.
+
+                if outcome == "current":
+                    app["reveal_monitor_keyboard_focus"].assert_called_once_with(
+                        vision_consent=True, vision_guidance=True,
+                    )
+                    self.assertEqual(app["monitor_vision_consent_copy"].get(),
+                                     monitor_ui.text("vision_consent_hint", display_language.current()))
+                else:
+                    app["reveal_monitor_keyboard_focus"].assert_not_called()
+                    self.assertEqual(app["monitor_vision_consent_copy"].get(), "")
+                self.assertIsNone(app["monitor_vision_return_job"][0])
+                self.assertFalse(app["vision_scope_reviewed"].get())
+                self.assertTrue(app["retained_scope_snapshot_is_current"](original_scope))
+                navigation.focus_set.assert_not_called()
+                app["vision_scope_review_check"].invoke.assert_not_called()
+                app["monitor_tools"].toggle.invoke.assert_not_called()
+                for name in ("start_monitoring", "confirm_monitor_window", "prepare_masked_png",
+                             "review_ai_request", "Thread"):
+                    app[name].assert_not_called()
+                client.inspect.assert_not_called()
 
     def test_clipped_monitor_preview_requires_another_explicit_consent_click(self):
         app, client = self.fixture()
@@ -1487,6 +1589,7 @@ class EmptyStateActionTests(unittest.TestCase):
             (11, None, available, "Start supplementary Teach…"),
             (11, object(), available, "Review pending round…"),
             (app["PlayStyle"].CAPACITY, None, available, None),
+            (app["PlayStyle"].CAPACITY, object(), available, "Review pending round…"),
             (11, None, None, None),
         )
         for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
@@ -1502,17 +1605,43 @@ class EmptyStateActionTests(unittest.TestCase):
                     app["refresh_learning_summary"]()
                     hint = app["home_step_hint"].get()
                     self.assertIn(app["supplementary_teach_guidance"](), display_language.MESSAGES)
-                    self.assertEqual(app["learning_summary"].get().splitlines(), [
-                        f"{count} samples · not ready to imitate (needs at least 12 samples and two actions) "
-                        "· Source: keep-examples.zip. Screenshots are not stored.", hint,
-                    ])
+                    at_capacity = count == app["PlayStyle"].CAPACITY
+                    if at_capacity:
+                        # OpenAI-Codex_SourceCode05: verify both full-capacity review paths.
+                        guidance = (
+                            "Open Teach and choose Review pending round… to inspect the pending round. "
+                            "Your existing examples are kept."
+                            if pending is not None else
+                            "PlayStyle has reached its 2,048-example limit. "
+                            "Review your samples in Learning data before recording again."
+                        )
+                        localized = display_language.text(guidance, code)
+                        self.assertEqual(hint, localized)
+                        self.assertEqual(app["learning_summary"].get().splitlines(), [
+                            display_language.text("Model source: {0} ({1} samples).", code).format(
+                                "keep-examples.zip", count,
+                            ),
+                            localized,
+                        ])
+                        self.assertEqual(
+                            app["learning_open_teach_button"].pack_options,
+                            {"before": app["learning_quality_label"], "anchor": "w", "pady": (0, 8)}
+                            if pending is not None else None,
+                        )
+                    else:
+                        self.assertEqual(app["learning_summary"].get().splitlines(), [
+                            f"{count} samples · not ready to imitate (needs at least 12 samples and two actions) "
+                            "· Source: keep-examples.zip. Screenshots are not stored.", hint,
+                        ])
                     self.assertIsNone(app["home_learning_intro"].pack_options)
                     self.assertIsNone(app["home_step_guidance"].pack_options)
                     self.assertNotIn(training_text("Start Teach", code), hint)
                     for control in ("Start supplementary Teach…", "Review pending round…"):
-                        expected = action == control or (action == "Start supplementary Teach…" and pending is None)
+                        expected = action == control or (
+                            not at_capacity and action == "Start supplementary Teach…" and pending is None
+                        )
                         self.assertEqual(training_text(control, code) in hint, expected)
-                    if count == app["PlayStyle"].CAPACITY:
+                    if at_capacity and pending is None:
                         self.assertIn("2,048", hint)
                     if code.startswith("zh-"):
                         self.assertNotEqual(hint, app["supplementary_teach_guidance"]())
@@ -1688,8 +1817,7 @@ class EmptyStateActionTests(unittest.TestCase):
             root.focus_displayof.return_value = nav_toggle if collapsed else monitor_nav
 
         app["show_page"] = Mock(side_effect=switch_page)
-        install_callbacks(app, ("update_ai_scope_summary", "open_monitor_from_ai_scope",
-                                "optional_mask_scope_ready"))
+        install_monitor_return_callbacks(app, "update_ai_scope_summary", "optional_mask_scope_ready")
         button = self.add_button(app, "ai_scope_monitor_button", "ai_open_game_monitor", "Open Game Monitor")
         return app, button
 
@@ -1889,8 +2017,7 @@ class EmptyStateActionTests(unittest.TestCase):
         tools = SimpleNamespace(open=False, toggle=Mock())
         tools.toggle.invoke.side_effect = lambda: setattr(tools, "open", True)
         app["monitor_tools"] = tools
-        install_callbacks(app, ("update_ai_scope_summary", "open_monitor_from_ai_scope",
-                                "optional_mask_scope_ready"))
+        install_monitor_return_callbacks(app, "update_ai_scope_summary", "optional_mask_scope_ready")
         button = self.add_button(app, "ai_scope_monitor_button", "ai_open_game_monitor", "Open Game Monitor")
         app["update_ai_scope_summary"]()
         self.assertIsNotNone(button.pack_options)
@@ -1923,7 +2050,7 @@ class EmptyStateActionTests(unittest.TestCase):
             mask_mode=False, monitor_tools=Mock(), root=Mock(), picker=Mock(),
         )
         app["show_page"] = Mock(side_effect=lambda page: app.update(active_page=page, frame=None))
-        install_callbacks(app, ("open_monitor_from_ai_scope",))
+        install_monitor_return_callbacks(app)
         button = self.add_button(app, "ai_scope_monitor_button", "ai_open_game_monitor", "Open Game Monitor")
         button.invoke()
         app["show_page"].assert_called_once_with("monitor")

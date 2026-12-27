@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -10,6 +11,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 from collections import deque
+from threading import Thread
 
 # OpenAI-Codex_SourceCode04
 # OpenAI-Codex_SourceCode02
@@ -611,6 +613,71 @@ def _scan_workspace_tree(roots, options, *, required_root=None):
     return tuple(scanned)
 
 
+_TREE_REFRESHING = "Refreshing workspace…"
+_TREE_REFRESH_FAILED = "Workspace refresh failed. Use Refresh to try again."
+_TREE_REFRESH_UNREADABLE = "Some workspace folders could not be read. Use Refresh to try again."
+
+
+def _run_tree_scan(result, roots, options):
+    # Only paths, query options and a result channel cross into the worker. OpenAI-Codex_SourceCode02
+    if not result.set_running_or_notify_cancel():
+        return
+    try:
+        scan = _scan_workspace_tree(roots, options)
+    except Exception:
+        scan = None
+    result.set_result(scan)
+
+
+# OpenAI-Codex_SourceCode03: separate the widget's tentative selection from the published workspace.
+class _ManualTreeSelection:
+    def __init__(self, owner):
+        self.tree, self.paths, self.root = owner.tree, owner.path_by_iid, owner.active_root
+        self.iids, self.focus = tuple(self.tree.selection()), self.tree.focus()
+        self.timer = None
+
+
+@dataclass(frozen=True)
+class _WorkspaceRootSwitch:
+    previous: _ManualTreeSelection
+    root: Path
+    views: tuple
+    focus: tuple | None
+    editor_tab: str
+
+
+class _WorkspaceTreeRefresh:
+    def __init__(self, owner, root_switch=None):
+        self.shell, self.tree = owner.shell, owner.tree
+        self.roots, self.root = tuple(owner.roots), owner.active_root
+        self.options = owner._tree_scan_options()
+        self.locale_serial = language.selection_serial()
+        self.previous_status = owner.status_var.get()
+        self.root_switch = root_switch
+        self.result = Future()
+        self.timer = None
+        self.publication = None
+        self.scan_notice = ""
+        self.completion_notice = ""
+        self.invalid = False
+
+    def current(self, owner):
+        return (
+            not self.invalid and owner._tree_refresh is self
+            and owner.shell is self.shell and owner.tree is self.tree
+            and self.shell.winfo_viewable() and self.tree.winfo_exists()
+            and owner.active_root == self.root and tuple(owner.roots) == self.roots
+            and owner._tree_scan_options() == self.options and language.selection_serial() == self.locale_serial
+            and not owner.import_in_progress and not owner._confirming_pending_changes
+            and (self.root_switch is None or (
+                owner.path_by_iid is self.root_switch.previous.paths
+                and tuple(self.tree.selection()) == self.root_switch.previous.iids
+                and self.tree.focus() == self.root_switch.previous.focus
+                and owner.editor_tabs.select() == self.root_switch.editor_tab
+            ))
+        )
+
+
 def _import_text(key, *args):
     from shadowplayer_worker.app.locale_import import text
 
@@ -817,6 +884,8 @@ class LearningWorkspacePanel:
         self._zip_inspection_active = False
         self._zip_inspection_after = None
         self._import_context = None
+        self._tree_refresh = None
+        self._manual_tree_selection = None
         self._build(parent)
         self._watch_zip_inspection_context()
         self.tree._shadowplayer_refresh_choice_labels = self._refresh_workspace_locale
@@ -842,11 +911,12 @@ class LearningWorkspacePanel:
         self.path_entry.grid(row=1, column=0, sticky="ew")
         root_actions = ttk.Frame(header, style="Raised.TFrame")
         root_actions.grid(row=2, column=0, sticky="ew")
+        refresh = ttk.Button(root_actions, text="Refresh", command=self.start_tree_refresh)
         _wrap_controls(root_actions, (
             ttk.Button(root_actions, text="Add game folder…", command=self.add_root_dialog),
             ttk.Button(root_actions, text="Create game folder…", command=self.create_game_root_dialog),
             ttk.Button(root_actions, text="Close selected root", command=self.close_root),
-            ttk.Button(root_actions, text="Refresh", command=self.refresh_tree),
+            refresh,
         ))
         hint = ttk.Label(header, textvariable=self.action_hint_var, style="Muted.TLabel",
                          wraplength=400, justify="left")
@@ -887,9 +957,9 @@ class LearningWorkspacePanel:
         self.toggle_row_button = ttk.Button(
             search, text="Toggle selected row", command=self.toggle_selected_for_batch,
         )
+        apply = ttk.Button(search, text="Apply", command=self.start_tree_refresh)
         _wrap_controls(search, (
-            name_group, scope_group, filter_group, sort_group,
-            ttk.Button(search, text="Apply", command=self.refresh_tree),
+            name_group, scope_group, filter_group, sort_group, apply,
             ttk.Checkbutton(search, text="Select items", variable=self.selection_mode_var,
                             command=self._toggle_selection_mode),
             self.toggle_row_button,
@@ -1005,10 +1075,14 @@ class LearningWorkspacePanel:
         tree_hscroll.grid(row=1, column=0, sticky="ew")
         _bind_workspace_focus(self.tree)
         self.tree.bind("<<TreeviewSelect>>", self._tree_selection_changed)
-        self.tree.bind("<Double-1>", lambda _event: self.open_selected())
+        for control in (refresh, apply, self.search_entry, self.tree,
+                        self.scope_box, self.filter_box, self.sort_box):
+            control.bind("<Escape>", self._escape_tree_refresh, add="+")
+        self.tree.bind("<Double-1>", self._open_tree_row)
         self.tree.bind("<Button-3>", self._show_context_menu)
         self.tree.bind("<Shift-F10>", self._keyboard_context_menu)
-        self.tree.bind("<Button-1>", self._toggle_tree_checkbox, add="+")
+        self.tree.bind("<Button-1>", self._tree_selection_click, add="+")
+        self.tree.bind("<KeyPress>", self._tree_selection_key, add="+")
         ttk.Label(tree_frame, text="ACTIVE MODEL", style="Section.TLabel").grid(
             row=2, column=0, columnspan=2, sticky="w", pady=(7, 1),
         )
@@ -1256,10 +1330,19 @@ class LearningWorkspacePanel:
                 in self.checked_paths
             )
         iids = self.tree.selection()
+        manual = getattr(self, "_manual_tree_selection", None)
+        job = getattr(self, "_tree_refresh", None)
+        if job is not None and job.root_switch is not None:
+            manual = job.root_switch.previous
+        if manual is not None and manual.paths is self.path_by_iid and manual.root == self.active_root:
+            iids = manual.iids
         return tuple(self.path_by_iid[iid] for iid in iids if iid in self.path_by_iid)
 
     def _toggle_selection_mode(self):
         if self._import_blocked():
+            return
+        if self._root_switch_in_progress:
+            self._update_controls()
             return
         if self.selection_mode_var.get():
             self._set_status("Select items mode is on. Use row checkboxes or Toggle selected row; batch actions stay within one root.")
@@ -1358,10 +1441,14 @@ class LearningWorkspacePanel:
             context.invalid = True
             return
         if root != getattr(self, "active_root", None):
+            self.cancel_tree_refresh()
             self._invalidate_zip_inspection()
+        self._publish_active_root(root)
+        self._update_controls()
+
+    def _publish_active_root(self, root):
         self.active_root = root
         self.path_var.set(str(root) if root else "No workspace selected")
-        self._update_controls()
 
     @staticmethod
     def _paths_overlap(left, right):
@@ -1512,7 +1599,101 @@ class LearningWorkspacePanel:
                     "Choose a separate external backup location."
                 )
 
+    def _open_tree_row(self, event):
+        manual = getattr(self, "_manual_tree_selection", None)
+        if manual is not None:
+            self._finish_manual_tree_selection(manual)
+        if self.tree.identify_row(event.y) in self.tree.selection():
+            self.open_selected()
+
+    def _tree_selection_click(self, event):
+        if self._root_switch_in_progress:
+            return "break"
+        result = self._toggle_tree_checkbox(event)
+        if result != "break" and self.tree.identify_row(event.y):
+            self._arm_manual_tree_selection(event)
+        return result
+
+    def _tree_selection_key(self, event):
+        if event.keysym not in ("Up", "Down", "Left", "Right", "Home", "End", "Prior", "Next", "space"):
+            return None
+        if self._root_switch_in_progress:
+            return "break"
+        self._arm_manual_tree_selection(event)
+
+    def _arm_manual_tree_selection(self, event):
+        if (event.widget is not self.tree or self.import_in_progress or self._confirming_pending_changes
+                or self.scope_var.get() != "Current root" or self.selection_mode_var.get()
+                or self.tree.grab_current() is not None
+                or getattr(self, "_manual_tree_selection", None) is not None):
+            return
+        manual = _ManualTreeSelection(self)
+        self._manual_tree_selection = manual
+        def settle():
+            manual.timer = None
+            self._finish_manual_tree_selection(manual)
+
+        try:
+            # Read the actual selection after Tk's class binding handles the input.
+            manual.timer = self.tree.after_idle(settle)
+        except self.tk.TclError:
+            self._manual_tree_selection = None
+
+    def _release_manual_tree_selection(self, manual):
+        if getattr(self, "_manual_tree_selection", None) is not manual:
+            return False
+        self._manual_tree_selection = None
+        if manual.timer is not None:
+            try:
+                manual.tree.after_cancel(manual.timer)
+            except self.tk.TclError:
+                pass
+        return True
+
+    def _restore_manual_tree_selection(self, manual):
+        tree = manual.tree
+        if (self.tree is tree and tree.winfo_exists() and self.path_by_iid is manual.paths
+                and self.active_root == manual.root):
+            if tuple(tree.selection()) != manual.iids:
+                tree.selection_set(*manual.iids)
+            if tree.focus() != manual.focus:
+                tree.focus(manual.focus)
+
+    def _finish_manual_tree_selection(self, manual):
+        if not self._release_manual_tree_selection(manual):
+            return
+        tree = manual.tree
+        if (tree is not self.tree or not tree.winfo_exists() or self.path_by_iid is not manual.paths
+                or manual.root != self.active_root):
+            return
+        views = tuple(manual.paths[iid] for iid in tree.selection() if iid in manual.paths)
+        if not views or views[0][0] == self.active_root:
+            self._tree_selection_changed()
+            return
+        target_root = views[0][0]
+        focus = manual.paths.get(tree.focus())
+        self._restore_manual_tree_selection(manual)
+        if (self.scope_var.get() != "Current root" or self.selection_mode_var.get()
+                or target_root not in self.roots or tree.grab_current() is not None):
+            return
+        if self.tree_refresh_in_progress:
+            self.cancel_tree_refresh()
+            return
+        self._start_tree_refresh(_WorkspaceRootSwitch(
+            manual, target_root, tuple(view for view in views if view[0] == target_root),
+            focus if focus is not None and focus[0] == target_root else None,
+            self.editor_tabs.select(),
+        ))
+
     def _tree_selection_changed(self, _event=None):
+        manual = getattr(self, "_manual_tree_selection", None)
+        if manual is not None:
+            if _event is not None:
+                self._finish_manual_tree_selection(manual)
+                return
+            self._release_manual_tree_selection(manual)
+        if self._root_switch_in_progress:
+            return
         context = getattr(self, "_import_context", None)
         if context is not None:
             context.current(self)
@@ -1528,6 +1709,11 @@ class LearningWorkspacePanel:
         self._set_active_root(selected_root)
         if root_changed and self.scope_var.get() == "Current root":
             self.refresh_tree(select_root=selected_root)
+        self._describe_tree_selection(views)
+
+    def _describe_tree_selection(self, views):
+        selected_root = views[0][0]
+        selected = views[0]
         if len(views) > 1:
             self._set_details(language.text(
                 "{0} selected · batch move, export, and recoverable delete require one root and non-overlapping paths."
@@ -1553,7 +1739,7 @@ class LearningWorkspacePanel:
             ))
 
     def _context_menu_allowed(self):
-        if self._import_blocked():
+        if self._root_switch_in_progress or self._import_blocked():
             return False
         if not self.selection_mode_var.get():
             return True
@@ -1728,6 +1914,11 @@ class LearningWorkspacePanel:
             return
         selected_tab = self.editor_tabs.select()
         previous_tab = self._last_editor_tab
+        if self._root_switch_in_progress:
+            original_tab = self._tree_refresh.root_switch.editor_tab
+            if selected_tab != original_tab and original_tab in self.editor_tabs.tabs():
+                self._restore_editor_tab(original_tab)
+            return
         previous_state = self.states_by_tab.get(previous_tab)
         if (selected_tab != previous_tab and previous_state is not None
                 and self._is_dirty(previous_state)):
@@ -1789,7 +1980,7 @@ class LearningWorkspacePanel:
         return self.states_by_tab.get(selected)
 
     def _update_controls(self):
-        if getattr(self, "_import_context", None) is not None:
+        if self._root_switch_in_progress or getattr(self, "_import_context", None) is not None:
             for button in getattr(self, "buttons", {}):
                 button.configure(state="disabled")
             for name in ("batch_button", "toggle_row_button"):
@@ -2027,9 +2218,138 @@ class LearningWorkspacePanel:
         self._tree_publications = getattr(self, "_tree_publications", 0) + 1
         return f"refresh-{self._tree_publications}:"
 
-    def refresh_tree(self, select_root=None):
-        if self._import_blocked():
+    @property
+    def tree_refresh_in_progress(self):
+        """Keep one slot until the read exits, including after invalidation."""
+        return getattr(self, "_tree_refresh", None) is not None
+
+    @property
+    def _root_switch_in_progress(self):
+        job = getattr(self, "_tree_refresh", None)
+        return job is not None and job.root_switch is not None
+
+    def start_tree_refresh(self):
+        """Accept one manual Refresh or Apply without delaying Tk."""
+        return self._start_tree_refresh()
+
+    def _start_tree_refresh(self, root_switch=None):
+        if (self.tree_refresh_in_progress or self._import_blocked()
+                or self._confirming_pending_changes or not self.shell.winfo_viewable()):
+            return False
+        self._invalidate_zip_inspection()
+        job = _WorkspaceTreeRefresh(self, root_switch)
+        self._tree_refresh = job
+        self.status_var.set(language.text(_TREE_REFRESHING))
+        query, filter_kind, sort_by, scope = job.options
+        selected_root = job.root if root_switch is None else root_switch.root
+        roots = self._roots_to_scan(job.roots, selected_root, scope)
+        try:
+            if root_switch is not None:
+                self._update_controls()
+            worker = Thread(target=_run_tree_scan, args=(job.result, roots, (query, filter_kind, sort_by)), daemon=True)
+            job.timer = job.shell.after(20, lambda: self._poll_tree_refresh(job))
+            worker.start()
+        except (RuntimeError, self.tk.TclError):
+            self._finish_tree_refresh(job, _TREE_REFRESH_FAILED)
+            return False
+        return True
+
+    def _refresh_status_if_owned(self, job, message=None):
+        if self.status_var.get() in (
+            language.text(_TREE_REFRESHING, code) for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
+        ):
+            self.status_var.set(job.previous_status if message is None else language.text(message))
+
+    def cancel_tree_refresh(self, *_args):
+        job = getattr(self, "_tree_refresh", None)
+        if job is None or job.invalid:
             return
+        job.invalid = True
+        job.result.cancel()
+        if job.publication is not None:
+            job.publication.close()
+            job.publication = None
+        self._refresh_status_if_owned(job)
+
+    def _escape_tree_refresh(self, event):
+        if self.tree_refresh_in_progress and event.widget.grab_current() is None:
+            self.cancel_tree_refresh()
+        # Keep native Escape handling and the existing application handler.
+
+    def _finish_tree_refresh(self, job, message=None, *, destroying=False):
+        if self._tree_refresh is not job:
+            return
+        self._tree_refresh = None
+        job.result.cancel()
+        if job.timer is not None:
+            try:
+                job.shell.after_cancel(job.timer)
+            except self.tk.TclError:
+                pass
+        if job.publication is not None:
+            job.publication.close()
+        if not destroying:
+            if job.root_switch is not None:
+                self._restore_manual_tree_selection(job.root_switch.previous)
+                self._update_controls()
+            self._refresh_status_if_owned(job, message)
+
+    def _poll_tree_refresh(self, job):
+        if self._tree_refresh is not job:
+            return
+        job.timer = None
+        try:
+            if not job.current(self):
+                self.cancel_tree_refresh()
+                if job.result.done():
+                    self._finish_tree_refresh(job)
+                    return
+            elif job.result.done():
+                if job.publication is None:
+                    scan = job.result.result()
+                    if scan is None:
+                        self._finish_tree_refresh(job, _TREE_REFRESH_FAILED)
+                        return
+                    unreadable = tuple(self._key(root) for root, listing, _ in scan if listing is None)
+                    if unreadable and len(unreadable) == len(scan):
+                        if job.root_switch is None:
+                            self._unreadable_root_keys.update(unreadable)
+                            self._refresh_root_scan_labels()
+                        self._finish_tree_refresh(job, _TREE_REFRESH_UNREADABLE)
+                        return
+                    if unreadable:
+                        job.completion_notice = _TREE_REFRESH_UNREADABLE
+                    elif not job.roots:
+                        job.completion_notice = "No workspace selected. Add one or more local game-data folders."
+                    elif not any(entries for _root, _listing, entries in scan):
+                        job.completion_notice = "No matching files or folders."
+                    else:
+                        job.completion_notice = "Workspace refreshed."
+                    selected_root = None if job.root_switch is None else job.root_switch.root
+                    job.publication = self._render_workspace_tree(
+                        job.roots, scan, selected_root, prefix=self._next_tree_prefix(), refresh_context=job,
+                    )
+                try:
+                    next(job.publication)
+                except StopIteration:
+                    notice = " ".join(filter(None, (language.text(job.completion_notice), job.scan_notice)))
+                    self._finish_tree_refresh(job, notice)
+                    return
+            delay = 1 if job.publication is not None else 20
+            job.timer = job.shell.after(delay, lambda: self._poll_tree_refresh(job))
+        except workspace.WorkspaceConflict:
+            self._finish_tree_refresh(job)
+        except Exception:
+            try:
+                alive = job.shell.winfo_exists()
+            except self.tk.TclError:
+                alive = False
+            self._finish_tree_refresh(job, _TREE_REFRESH_FAILED, destroying=not alive)
+
+    def refresh_tree(self, select_root=None):
+        if self._root_switch_in_progress or self._import_blocked():
+            return
+        self.cancel_tree_refresh()
         self._invalidate_zip_inspection()
         roots = tuple(self.roots)
         query, filter_kind, sort_by, scope = self._tree_scan_options()
@@ -2097,18 +2417,29 @@ class LearningWorkspacePanel:
         except self.tk.TclError:
             finish()
 
-    def _render_workspace_tree(self, roots, scan, select_root, *, prefix, import_context=None):
+    def _render_workspace_tree(self, roots, scan, select_root, *, prefix, import_context=None, refresh_context=None):
         tree = self.tree
+        selected_iids = tuple(tree.selection())
+        focused_iid = tree.focus()
         selected_before = {
-            view for iid in tree.selection()
+            view for iid in selected_iids
             if (view := self.path_by_iid.get(iid)) is not None
             and (select_root is None or view[0] == select_root)
         }
-        focused_before = self.path_by_iid.get(tree.focus())
+        focused_before = self.path_by_iid.get(focused_iid)
         if focused_before is not None and select_root is not None and focused_before[0] != select_root:
             focused_before = None
-        detached = import_context is not None
+        root_switch = refresh_context.root_switch if refresh_context is not None else None
+        if root_switch is not None:
+            selected_before, focused_before = root_switch.views, root_switch.focus
+        context = import_context if import_context is not None else refresh_context
+        detached = context is not None
         old_rows = iter(reversed(tuple(self.path_by_iid)))
+        if refresh_context is not None:
+            visible_roots = tree.get_children("")
+            saved_checks = frozenset(self.checked_paths)
+            saved_view = (self.path_by_iid, self.kind_by_iid, self._unavailable_tree_dates,
+                          self.root_iid_by_path, self._unreadable_root_keys)
         if not detached:
             tree.delete(*tree.get_children(""))
 
@@ -2160,7 +2491,8 @@ class LearningWorkspacePanel:
                     except (OSError, OverflowError, ValueError):
                         unavailable_dates.add(iid)
                         modified = language.text("Unavailable")
-                    checked = "[x]" if (root_key, self._key(entry.path)) in self.checked_paths else "[ ]"
+                    checks = self.checked_paths if refresh_context is None else saved_checks
+                    checked = "[x]" if (root_key, self._key(entry.path)) in checks else "[ ]"
                     tree.insert(parent_iid, "end", iid=iid, text=entry.path.name,
                                 values=(checked, _workspace_item_kind(kind), size, modified))
                     paths[iid] = (root, entry.path, entry.is_directory)
@@ -2171,7 +2503,12 @@ class LearningWorkspacePanel:
                         yield
 
             if detached:
-                if not import_context.current(self):
+                if refresh_context is not None and (
+                    not refresh_context.current(self) or tuple(tree.selection()) != selected_iids
+                    or tree.focus() != focused_iid or self.checked_paths != saved_checks
+                ):
+                    raise workspace.WorkspaceConflict("The workspace view changed during refresh.")
+                if import_context is not None and not import_context.current(self):
                     raise workspace.WorkspaceConflict("The workspace view changed during import.")
                 # Expose all of the prepared rows together. A stale scan never replaces the live tree.
                 tree.set_children("", *root_iids.values())
@@ -2181,8 +2518,12 @@ class LearningWorkspacePanel:
             self._unavailable_tree_dates = unavailable_dates
             self.root_iid_by_path = root_iids
             self._unreadable_root_keys = unreadable
+            if root_switch is not None:
+                self._publish_active_root(root_switch.root)
             self._restore_tree_selection(selected_before, focused_before, select_root)
-            if detached:
+            if root_switch is not None:
+                self._describe_tree_selection(self._selected_views())
+            if import_context is not None:
                 # Only the publisher's own selection restoration is accepted as part of this import.
                 import_context.views = self._selected_views()
             self._refresh_root_scan_labels(update_rows=False)
@@ -2200,18 +2541,30 @@ class LearningWorkspacePanel:
                     details.append(language.text("Scan limit reached for {0}").format(", ".join(truncated_roots)))
                 scan_notice = "; ".join(details) + "."
                 if detached:
-                    import_context.scan_notice = scan_notice
+                    context.scan_notice = scan_notice
                 else:
                     self._set_status(scan_notice)
-            if not detached and hasattr(self, "toggle_row_button"):
+            if import_context is None and hasattr(self, "toggle_row_button"):
                 state = "normal" if self.selection_mode_var.get() and tree.selection() else "disabled"
                 self.toggle_row_button.configure(state=state)
             self._update_controls()
-            if detached:
+            if import_context is not None:
                 yield
                 while batch := tuple(islice(old_rows, 64)):
                     tree.delete(*batch)
                     yield
+        except Exception:
+            if refresh_context is not None and tree.winfo_exists():
+                tree.set_children("", *visible_roots)
+                if installed:
+                    (self.path_by_iid, self.kind_by_iid, self._unavailable_tree_dates,
+                     self.root_iid_by_path, self._unreadable_root_keys) = saved_view
+                    tree.selection_set(*selected_iids)
+                    tree.focus(focused_iid)
+                    if root_switch is not None:
+                        self._publish_active_root(root_switch.previous.root)
+                    installed = False
+            raise
         finally:
             if detached:
                 remaining = old_rows if installed else iter(reversed(tuple(paths)))
@@ -2246,7 +2599,7 @@ class LearningWorkspacePanel:
         return selected
 
     def open_selected(self):
-        if self._import_blocked():
+        if self._root_switch_in_progress or self._import_blocked():
             return
         try:
             root, path, is_directory = self._selected_path()
@@ -2308,6 +2661,12 @@ class LearningWorkspacePanel:
                 menu.tk.call("::tk::MenuUnpost", str(menu))
         finally:
             menu.destroy()
+
+    def _editor_escape(self, event, editor):
+        result = self._escape_editor_context_menu(editor)
+        if result is not None:
+            return result
+        self._escape_tree_refresh(event)
 
     def _escape_editor_context_menu(self, editor):
         menu = getattr(self, "_editor_context_menu_widget", None)
@@ -2547,7 +2906,7 @@ class LearningWorkspacePanel:
             pass  # Some Tk builds do not recognize the X11 keysym.
         editor.bind("<Button-3>", lambda event: self._show_editor_context_menu(event, state, pointer=True))
         editor.bind("<Shift-F10>", lambda event: self._show_editor_context_menu(event, state))
-        editor.bind("<Escape>", lambda _event: self._escape_editor_context_menu(editor))
+        editor.bind("<Escape>", lambda event: self._editor_escape(event, editor))
         editor.bind("<Unmap>", lambda event: self._dismiss_editor_context_menu(editor)
                     if event.widget is editor else None, add="+")
         update_numbers()
@@ -2734,7 +3093,7 @@ class LearningWorkspacePanel:
         return self.shell.winfo_toplevel()
 
     def _before_file_dialog(self, *, import_context=None):
-        if self._import_blocked(allowed=import_context):
+        if self._root_switch_in_progress or self._import_blocked(allowed=import_context):
             return False
         callback = getattr(self, "before_file_dialog", None)
         if callback is None:
@@ -2756,8 +3115,9 @@ class LearningWorkspacePanel:
             != workspace.normalize_newlines(state["document"].text)
         )
 
-    def _run_draft_action(self, action):
-        if self._import_blocked() or self._confirming_pending_changes:
+    def _run_draft_action(self, action, *, leaving=False):
+        if (self._import_blocked() or self._confirming_pending_changes
+                or (self._root_switch_in_progress and not leaving)):
             return False
         self._confirming_pending_changes = True
         try:
@@ -2771,16 +3131,19 @@ class LearningWorkspacePanel:
         return self._run_draft_action(lambda confirmation: confirmation.resolve(
             self.documents.values(), self.database_panels.values(),
             "Leave the Learning data page or close ShadowPlayer?",
-        ))
+        ), leaving=True)
 
     # OpenAI-Codex_SourceCode04
     def confirm_pending_close(self):
         """Confirm closing, save approved text, and leave other drafts open until destruction."""
-        return self._run_draft_action(lambda confirmation: confirmation.resolve(
+        approved = self._run_draft_action(lambda confirmation: confirmation.resolve(
             self.documents.values(), self.database_panels.values(),
             "Leave the Learning data page or close ShadowPlayer?",
             preserve_open_drafts=True,
-        ))
+        ), leaving=True)
+        if approved:
+            self.cancel_tree_refresh()
+        return approved
 
     def _current_path_for_state(self, state):
         try:
@@ -3065,8 +3428,11 @@ class LearningWorkspacePanel:
             # Hiding a page or notebook tab can unmap an ancestor of the panel.
             widget = self.shell
             context = getattr(self, "_import_context", None)
-            while widget is not None and (self._zip_inspection is not None or context is not None):
+            while widget is not None and (
+                self._zip_inspection is not None or context is not None or self.tree_refresh_in_progress
+            ):
                 if event.widget is widget:
+                    self.cancel_tree_refresh()
                     self._invalidate_zip_inspection()
                     if context is not None:
                         context.invalid = True
@@ -3074,12 +3440,21 @@ class LearningWorkspacePanel:
                 widget = widget.master
 
         unmap_binding = window.bind("<Unmap>", ancestor_unmapped, add="+")
-        options = (self.query_var, self.filter_var, self.sort_var, self.scope_var,
-                   self.selection_mode_var, self.status_var)
-        traces = tuple((option, option.trace_add("write", self._invalidate_zip_inspection))
-                       for option in options)
+        options = (self.query_var, self.filter_var, self.sort_var, self.scope_var, self.selection_mode_var)
+
+        def options_changed(*_args):
+            self.cancel_tree_refresh()
+            self._invalidate_zip_inspection()
+
+        traces = tuple((option, option.trace_add("write", options_changed)) for option in options)
+        traces += ((self.status_var, self.status_var.trace_add("write", self._invalidate_zip_inspection)),)
 
         def stop_watching(_event):
+            manual = getattr(self, "_manual_tree_selection", None)
+            if manual is not None:
+                self._release_manual_tree_selection(manual)
+            if self.tree_refresh_in_progress:
+                self._finish_tree_refresh(self._tree_refresh, destroying=True)
             self._invalidate_zip_inspection()
             pending = getattr(self, "_zip_inspection_after", None)
             self._zip_inspection_after = None
@@ -3968,7 +4343,7 @@ class LearningWorkspacePanel:
             ImportBusy, ImportCommittedWarning, import_in_progress, run_import_dialog,
         )
 
-        if self._zip_inspection_busy():
+        if self._zip_inspection_busy() or self._root_switch_in_progress:
             return False
         if self._import_blocked() or getattr(self, "_confirming_pending_changes", False):
             return False
@@ -3984,6 +4359,7 @@ class LearningWorkspacePanel:
         if context.root not in context.roots or not context.current(self):
             self._import_status("The workspace view changed during import.")
             return False
+        self.cancel_tree_refresh()
         self._import_context = context
         traces = []
         publication = None
@@ -4189,7 +4565,8 @@ class LearningWorkspacePanel:
             ExportCommittedWarning, ImportBusy, import_in_progress, run_export_dialog,
         )
 
-        if self._import_blocked() or getattr(self, "_confirming_pending_changes", False):
+        if (self._root_switch_in_progress or self._import_blocked()
+                or getattr(self, "_confirming_pending_changes", False)):
             return False
         if self._zip_inspection_busy():
             self._export_status("Wait for the current ZIP read before exporting.")
@@ -4216,6 +4593,7 @@ class LearningWorkspacePanel:
         root = context.root
         entries = tuple((source, is_directory) for _, source, is_directory in views)
         single_file = kind == "file"
+        self.cancel_tree_refresh()
         self._import_context = context
         traces = []
         committed_targets = ()
