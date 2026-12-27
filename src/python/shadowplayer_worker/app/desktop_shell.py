@@ -348,7 +348,7 @@ class DesktopShell:
                 self._scroll_pages[page] = viewport
                 self._hosts[page] = viewport.frame
                 self.page_frames[page] = viewport.content
-        root.bind("<FocusIn>", self._on_focus, add="+")
+        root.bind("<FocusIn>", self._on_native_focus, add="+")
         root.bind("<Configure>", self._on_configure, add="+")
 
     def _scale(self):
@@ -789,6 +789,17 @@ class DesktopShell:
         except (KeyError, tk.TclError):
             return None
         return "break"
+
+    # OpenAI-Codex_SourceCode05: Tk reports FocusIn for ancestors and can deliver stale events.
+    def _on_native_focus(self, event):
+        try:
+            focused = self.root.focus_displayof()
+            if (focused is None or focused is not event.widget or focused.winfo_toplevel() is not self.root
+                    or not focused.winfo_viewable() or self.root.grab_current() is not None):
+                return
+        except (KeyError, tk.TclError):
+            return
+        self._on_focus(event)
 
     def _on_focus(self, event):
         widget = event.widget

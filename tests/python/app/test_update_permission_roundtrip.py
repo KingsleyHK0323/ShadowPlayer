@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
-from shadowplayer_worker.app import desktop_shell, scope_preview, update_service, update_ui
+from shadowplayer_worker.app import desktop_shell, display_language, scope_preview, update_service, update_ui
 from shadowplayer_worker.privacy import linux_storage
 
 
@@ -69,7 +69,8 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
         ).body[0]
         factory.body[1:1] = [
             functions["persist_configured_preferences"], functions["persist_update_permission"],
-            functions["save_update_permission"], settings_functions["save_settings"],
+            functions["save_update_permission"], functions["sync_ai_detail"],
+            functions["refresh_ai_entry_guidance"], settings_functions["save_settings"],
             settings_functions["mark_update_choice"],
         ]
         factory.body[-1].value.elts.append(close_command)
@@ -136,6 +137,7 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
         mode = Mock(get=Mock(return_value="quick_links"))
         storage = Mock(get=Mock(return_value=False))
         languages = {"en-US": "English (US)"}
+        ai_detail_text, ai_result_text = Mock(), Mock()
         env = dict(
             sys=sys, Path=Path, preferences_file=path, save_app_preferences=writer,
             linux_require_local_path=linux_storage.require_local_path,
@@ -145,7 +147,10 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
             tk=SimpleNamespace(TclError=DialogClosedError),
             update_text=desktop_shell.update_text, update_failure_text=desktop_shell.update_failure_text,
             home_panel_mode=mode, home_storage_consent=storage, recent_learning_projects=[],
-            language=SimpleNamespace(LANGUAGE_NAMES=languages, current=lambda: "en-US", select=Mock()),
+            language=SimpleNamespace(
+                LANGUAGE_NAMES=languages, current=lambda: "en-US", select=Mock(),
+                text=partial(display_language.text, code="en-US"),
+            ),
             language_names=languages, display_language_choice=Mock(get=Mock(return_value=languages["en-US"])),
             _display_language_code_for_name=scope_preview._display_language_code_for_name,
             _apply_display_language_choice=scope_preview._apply_display_language_choice,
@@ -154,12 +159,21 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
             linux_storage_disabled=False, home_feedback=Mock(), desktop_theme=Mock(),
             desktop_shell=Mock(), imitate_layout=Mock(), reflow_imitate_layout=Mock(),
             refresh_monitor_presentation=Mock(), show_home_panel=Mock(), dialog=dialog,
+            # OpenAI-Codex_SourceCode04: supply the unconfigured AI views refreshed by Settings Save.
+            ai_config=None, ai_local_model_proof=None, ai_model_selection_needed=[False],
+            ai_entry_guidance=scope_preview.ai_entry_guidance,
+            ai_text=Mock(get=Mock(return_value="")), numeric_history_text=Mock(get=Mock(return_value="")),
+            scene_category_history_text=Mock(get=Mock(return_value="")),
+            ai_text_mode_copy=Mock(), ai_text_mode_label=Mock(winfo_manager=Mock(return_value="")),
+            ai_detail_text=ai_detail_text, ai_result_text=ai_result_text,
+            replace_text_contents=scope_preview.replace_text_contents,
         )
         exec(self.callbacks, env)
         permission, save, mark, close = env["bind_callbacks"]()
         return SimpleNamespace(
             permission=permission, save=save, mark=mark, close=close,
             choice=choice, dialog=dialog, writer=writer,
+            ai_result_views=(ai_detail_text, ai_result_text),
         )
 
     def start(self, path):
@@ -223,6 +237,8 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
         draft.close()
         draft.dialog.destroy.assert_called_once_with()
         draft.writer.assert_not_called()
+        for view in draft.ai_result_views:
+            view.insert.assert_not_called()
         self.assertEqual(path.read_bytes(), saved)
         self.assertTrue(state.allowed())
 
@@ -251,6 +267,11 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
         self.service.check.assert_called_once()
         settings.writer.assert_called_once()
         settings.dialog.destroy.assert_called_once_with()
+        for view in settings.ai_result_views:
+            view.insert.assert_called_once_with(
+                "1.0", "No AI result. Configure a provider and explicitly confirm each request.",
+            )
+            view.configure.assert_called_with(state="disabled")
         self.assertEqual(calls_at_write, [(True, False, True)])
         self.assertIs(self.read_permission(path), False)
         queued_poll()

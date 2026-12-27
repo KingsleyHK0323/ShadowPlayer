@@ -37,11 +37,16 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "AI 輔助已關閉。所選畫面會保留，但預覽仍然停止；選擇 Start preview 才會繼續。",
         "AI 辅助已关闭。所选画面会保留，但预览仍然停止；选择 Start preview 才会继续。",
     ),
-    "Signal Catch examples and per-request AI review are available in the local preview. External-game training and AI takeover are unavailable.": (
-        "Signal Catch examples and per-request AI review are available in the local preview. External-game training and AI takeover are unavailable.",
-        "本機預覽可記錄 Signal Catch 示範，並逐次檢視 AI 請求。無法用於外部遊戲訓練或由 AI 接管。",
-        "本機預覽可記錄 Signal Catch 示範，並逐次檢視 AI 請求。無法用於外部遊戲訓練或由 AI 接管。",
-        "本地预览可记录 Signal Catch 示例，并逐次检查 AI 请求。无法用于外部游戏训练或由 AI 接管。",
+    # OpenAI-Codex_SourceCode03: fixed Home guidance uses exact message keys.
+    (
+        "Teach Signal Catch locally, or label examples in an approved view. "
+        "AI reviews need your confirmation. ShadowPlayer does not take over a game."
+    ): (
+        "Teach Signal Catch locally, or label examples in an approved view. "
+        "AI reviews need your confirmation. ShadowPlayer does not take over a game.",
+        "可在本機為 Signal Catch 示範，或在已授權的畫面中標註示例。AI 覆核須由你確認。ShadowPlayer 不會接管遊戲。",
+        "可在本機為 Signal Catch 示範，或在已授權的畫面中標註範例。AI 檢閱須經你確認。ShadowPlayer 不會接管遊戲。",
+        "可在本地为 Signal Catch 进行示范，或在已授权的画面中标注示例。AI 审阅需要你确认。ShadowPlayer 不会接管游戏。",
     ),
     "Open Game Monitor or AI assist to review a request.": (
         "Open Game Monitor or AI assist to review a request.",

@@ -428,6 +428,8 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
         "comparison_inputs": [],
         "desktop_shell": desktop_shell,
         "page_frames": desktop_shell.page_frames,
+        # OpenAI-Codex_SourceCode03: show_page mutates the Monitor's shared recovery slot.
+        "monitor_capture_recovery": [None],
         "clear_frame_search": lambda *_args, **_kwargs: None,
         "export_review_provenance": _Value(False),
         "export_review_epoch": [0],
@@ -851,7 +853,11 @@ class SourceImitationIntegrationTests(unittest.TestCase):
 
         clear_count = context.namespace["clear_scene_history"].call_count
         mouse_click_cancel_count = context.namespace["cancel_visual_mouse_click"].call_count
+        recovery_slot = context.namespace["monitor_capture_recovery"]
+        self.assertEqual(recovery_slot, [None])
+        recovery_slot[0] = (0, object(), 4, context.snapshot()["frame_search_page_revision"])
         context.callbacks["show_page"]("home")
+        self.assertEqual(recovery_slot, [None])
         self.assertGreater(context.namespace["clear_scene_history"].call_count, clear_count)
         self.assertEqual(
             context.namespace["cancel_visual_mouse_click"].call_count,
@@ -1149,13 +1155,18 @@ class SourceImitationIntegrationTests(unittest.TestCase):
                 navigate(other_page)
                 confirm.assert_not_called()
                 self.assertEqual(context.snapshot()["active_page"], "learning_data")
+                recovery_slot = context.namespace["monitor_capture_recovery"]
+                recovery = (0, object(), 4, context.snapshot()["frame_search_page_revision"])
+                recovery_slot[0] = recovery
                 context.callbacks["show_page"](origin)
                 confirm.assert_called_once_with()
+                self.assertIs(recovery_slot[0], recovery)
                 self.assertEqual(context.snapshot()["active_page"], "learning_data")
                 self.assertTrue(shell._hosts["learning_data"].winfo_ismapped())
 
                 confirm.return_value = True
                 context.callbacks["show_page"](origin)
+                self.assertEqual(recovery_slot, [None])
                 select.reset_mock()
                 navigate("learning_data")
                 select.assert_called_once_with()

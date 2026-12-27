@@ -4779,7 +4779,14 @@ class ScopeTests(unittest.TestCase):
         callbacks = [node for node in main.body if isinstance(node, ast.FunctionDef) and node.name in names]
         writer, toolbar_copy = Mock(), Mock()
         detail, monitor_result, heading = object(), object(), object()
+        # OpenAI-Codex_SourceCode02: pack and forget change Tk's geometry manager.
         label = Mock(winfo_manager=Mock(return_value=""))
+
+        def set_manager(name):
+            label.winfo_manager.return_value = name
+
+        label.pack.side_effect = lambda **_options: set_manager("pack")
+        label.pack_forget.side_effect = lambda: set_manager("")
         text = Mock(get=Mock(return_value=""))
         numeric = Mock(get=Mock(return_value="Original numeric history"))
         scene = Mock(get=Mock(return_value="Original scene history"))
@@ -4816,7 +4823,7 @@ class ScopeTests(unittest.TestCase):
             "translated Text mode is configured. Reading an image requires Vision mode.",
         )
         label.pack.assert_called_once_with(before=heading, anchor="w", pady=(0, 4))
-        label.winfo_manager.return_value = "pack"
+        self.assertEqual(label.winfo_manager(), "pack")
         from shadowplayer_worker.app import display_language
 
         empty_key = "No AI result yet. Review the current frame and confirm each request."
@@ -4847,6 +4854,16 @@ class ScopeTests(unittest.TestCase):
         writer.assert_not_called()
         toolbar_copy.set.assert_called_with("")
         label.pack_forget.assert_called_once_with()
+        self.assertEqual(label.winfo_manager(), "")
+
+        env["ai_config"].modality = "text"
+        refresh()
+        refresh()
+        self.assertEqual(label.pack.call_count, 2)
+        label.pack.assert_called_with(before=heading, anchor="w", pady=(0, 4))
+        self.assertEqual(label.winfo_manager(), "pack")
+        label.pack_forget.assert_called_once_with()
+        writer.assert_not_called()
 
     def test_monitor_consent_hint_uses_reserved_space_without_changing_canvas_geometry(self):
         # OpenAI-Codex_SourceCode01
@@ -8725,6 +8742,209 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(len(source_bindings), 2)
         self.assertIsNotNone(source_session.binding)
 
+    def test_saving_verified_model_refreshes_current_historical_review_controls(self):
+        # OpenAI-Codex_SourceCode02
+        import textwrap
+
+        from shadowplayer_worker.app.learning_comparison_ui import build_comparison_dataset
+        from shadowplayer_worker.learning.learning_review import ReviewedExample
+        from shadowplayer_worker.providers.ai_assist import (
+            PROVIDER_LABELS, ProviderError, model_selection_value, provider_defaults,
+        )
+        from shadowplayer_worker.providers.ai_request_preview import ReviewEpoch, build_request_review
+        from shadowplayer_worker.providers.historical_review import (
+            HISTORICAL_REVIEW_PURPOSE, HistoricalRequestPermit, HistoricalRequestSnapshot,
+            HistoricalReviewPlan, HistoricalWaitSelection, prepare_historical_review,
+        )
+
+        path = Path(scope_module.__file__)
+        module = ast.parse(path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        callbacks = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
+        save_node = next(node for node in callbacks["configure_ai"].body
+                         if isinstance(node, ast.FunctionDef) and node.name == "save_config")
+        names = (
+            "historical_binding_is_current", "historical_local_configuration_is_current",
+            "update_historical_controls", "_cancel_historical_work", "clear_historical_candidate",
+            "_selected_historical_row_is_current", "_finish_historical_request", "request_historical_review",
+        )
+        examples = tuple(
+            ReviewedExample(
+                f"sample-{index + 1:04d}",
+                (float(index * 100), float(12 + index * 9), float(20 + index % 4),
+                 -1 if index % 2 == 0 else 1),
+                "manual_keyboard", round_completed=True,
+            )
+            for index in range(16)
+        )
+        dataset = build_comparison_dataset(examples, ("sample-0016",))[0]
+        rows = tuple(example.row for example in examples)
+        model = SimpleNamespace(ready=True, recorded_samples=lambda: rows, trained_samples=lambda: rows)
+        selected_ids = ["sample-0002"]
+        form = SimpleNamespace(provider="ollama_local", model="", key="", live=True)
+        endpoint_address = provider_defaults(form.provider)[1]
+        proof = VerifiedLocalModel(
+            LocalModelIdentity("synthetic-local-model", "a" * 64, 1024),
+            ("completion",), "text", endpoint_address,
+        )
+        local_model_proof = [None]
+        historical_status, request_button, export_button = Mock(), Mock(), Mock()
+        stale_permit, stale_mailbox = Mock(), Mock(request_token=19)
+        root, send_gate, messagebox = Mock(), Mock(), Mock()
+        transport, verifier, thread = Mock(), Mock(), Mock()
+        observations = []
+        expire_during_preview = [False]
+
+        def cancel_preview(_parent, review, *, is_current, make_historical_wait_selection):
+            current_on_open = is_current()
+            if expire_during_preview[0]:
+                selected_ids.clear()
+            observations.append((json.loads(review.context_json), current_on_open, is_current()))
+            return False
+
+        review_request = Mock(side_effect=cancel_preview)
+        make_client = Mock(side_effect=lambda config: MultimodalClient(
+            config, transport=transport, local_verifier=verifier,
+        ))
+        setup = textwrap.dedent("""
+            def build():
+                ai_config = ai_local_model_proof = None
+                ai_request_serial = 19
+                historical_review_generation = 0
+                historical_review_busy = historical_suggestion_adopted = False
+                historical_review_busy_kind = None
+                historical_review_mailbox = stale_mailbox
+                historical_review_after = "old-poll"
+                historical_review_plan = historical_review_suggestion = None
+                historical_comparison_result = object()
+                historical_review_results = Queue(maxsize=1)
+                historical_request_permit = stale_permit
+                historical_review_epoch = ReviewEpoch()
+                comparison_holdout_snapshot = historical_comparison_holdout = object()
+                historical_comparison_dataset = dataset
+                historical_comparison_examples = review_examples = examples
+                historical_comparison_examples_digest = typed_export_state_digest(examples)
+                historical_comparison_model = model
+                historical_comparison_model_digest = typed_export_state_digest(learning_model_row_snapshot(model))
+
+                def invalidate_analysis():
+                    clear_historical_candidate()
+
+                def state():
+                    return ai_config, ai_local_model_proof, historical_comparison_result
+        """).rstrip()
+        functions = [ast.unparse(callbacks[name]) for name in names] + [ast.unparse(save_node)]
+        source = setup + "\n\n" + textwrap.indent("\n\n".join(functions), "    ")
+        source += ("\n    return (save_config, update_historical_controls, request_historical_review,\n"
+                   "            historical_binding_is_current, state)\n")
+        env = vars(scope_module).copy()
+        env.update(
+            Queue=Queue, ReviewEpoch=ReviewEpoch, root=root, model=model, dataset=dataset, examples=examples,
+            stale_permit=stale_permit, stale_mailbox=stale_mailbox, ai_send_gate=send_gate,
+            historical_review_status=historical_status, historical_suggestion_text=Mock(),
+            historical_request_button=request_button, historical_export_button=export_button,
+            historical_adopt_button=Mock(), historical_reject_button=Mock(),
+            active_page="learning_data", learning_content="learning-content",
+            learning_tabs=SimpleNamespace(select=lambda: "learning-content"),
+            review_tree=SimpleNamespace(selection=lambda: tuple(selected_ids)),
+            comparison_busy=False, export_operation_active=[False], learning_change_busy=[False],
+            teach_round_busy=False, teach_round_active=False, ai_worker_busy=False, ai_review_busy=False,
+            ai_review_endpoint_lock=Lock(), ai_review_endpoints=set(),
+            build_request_review=build_request_review, review_ai_request=review_request,
+            HistoricalRequestSnapshot=HistoricalRequestSnapshot, HistoricalRequestPermit=HistoricalRequestPermit,
+            HistoricalReviewPlan=HistoricalReviewPlan, HistoricalWaitSelection=HistoricalWaitSelection,
+            HISTORICAL_REVIEW_PURPOSE=HISTORICAL_REVIEW_PURPOSE, prepare_historical_review=prepare_historical_review,
+            current_configured_secrets=lambda: (), MultimodalClient=make_client, Thread=thread,
+            dialog_is_current=lambda: form.live, selected_provider=lambda: form.provider,
+            close_config=lambda: setattr(form, "live", False),
+            model_name=SimpleNamespace(get=lambda: form.model),
+            mode=SimpleNamespace(get=lambda: provider_defaults(form.provider)[0]),
+            endpoint=SimpleNamespace(get=lambda: provider_defaults(form.provider)[1]),
+            api_key=SimpleNamespace(get=lambda: form.key), modality=SimpleNamespace(get=lambda: "text"),
+            local_model_proof=local_model_proof, cleared_drafts=set(), dialog=object(), messagebox=messagebox,
+            ProviderConfig=ProviderConfig, ProviderError=ProviderError, PROVIDER_LABELS=PROVIDER_LABELS,
+            model_selection_value=model_selection_value, status=Mock(), local_model_status=Mock(),
+            ai_config_label=Mock(), ai_model_selection_needed=[False], ai_model_selections={},
+            ai_model_history={}, ai_provider_selection=["ollama_local"], update_ai_buttons=Mock(),
+        )
+        exec(compile(source, "<synthetic AI configuration and historical review callbacks>", "exec"), env)
+        save, refresh, request, binding_current, state = env["build"]()
+
+        self.assertTrue(binding_current())
+        refresh()
+        request_button.configure.assert_called_with(state="disabled")
+        original = state()
+        save()
+        messagebox.showerror.assert_called_once()
+        request()
+        make_client.assert_not_called()
+        review_request.assert_not_called()
+
+        form.model = proof.identity.name
+        save()
+        self.assertEqual(state(), original)
+        env["local_model_status"].set.assert_called_once_with(
+            "Check the installed local list, choose a model and select Use selected local model first.",
+        )
+        local_model_proof[0] = proof
+        form.live = False
+        save()
+        self.assertEqual(state(), original)
+        stale_permit.revoke.assert_not_called()
+
+        form.live = True
+        save()
+        self.assertEqual(state()[0].model, proof.identity.name)
+        self.assertIs(state()[1], proof)
+        self.assertIsNone(state()[2])
+        self.assertTrue(binding_current())
+        self.assertFalse(form.live)
+        request_button.configure.assert_called_with(state="normal")
+        export_button.configure.assert_called_with(state="disabled")
+        stale_permit.revoke.assert_called_once_with()
+        stale_mailbox.cancel.assert_called_once_with()
+        send_gate.revoke.assert_called_once_with(19)
+        root.after_cancel.assert_called_once_with("old-poll")
+
+        env["comparison_busy"] = True
+        refresh()
+        request_button.configure.assert_called_with(state="disabled")
+        request()
+        make_client.assert_not_called()
+        env["comparison_busy"] = False
+
+        for expired, expected_state in ((False, "normal"), (True, "disabled")):
+            with self.subTest(expired=expired):
+                make_client.reset_mock()
+                review_request.reset_mock()
+                expire_during_preview[0] = expired
+                request()
+                make_client.assert_called_once_with(state()[0])
+                review_request.assert_called_once()
+                self.assertEqual(observations[-1], ({"dx": 21.0, "dy": 21.0}, True, not expired))
+                historical_status.set.assert_called_with(
+                    "The request was cancelled or became outdated. No suggestion was applied.",
+                )
+                request_button.configure.assert_called_with(state=expected_state)
+                self.assertIsNone(state()[2])
+
+        selected_ids[:] = ["sample-0002"]
+        refresh()
+        request_button.configure.assert_called_with(state="normal")
+        form.provider, form.model, form.key, form.live = "openrouter", "vendor/model", "synthetic-key", True
+        save()
+        self.assertEqual(state()[0].provider, "openrouter")
+        self.assertIsNone(state()[1])
+        request_button.configure.assert_called_with(state="disabled")
+        request()
+        self.assertEqual(make_client.call_count, 1)
+        self.assertEqual(review_request.call_count, 1)
+        send_gate.arm.assert_not_called()
+        send_gate.authorize.assert_not_called()
+        thread.assert_not_called()
+        verifier.verify_model.assert_not_called()
+        transport.assert_not_called()
+
     def test_screen_review_capture_time_and_range_revision_are_independent(self):
         stamp = scope_module.make_preview_capture_stamp(100.0, 100.125, "captured")
         self.assertEqual(stamp.wall_time, "captured")
@@ -10718,6 +10938,7 @@ class ScopeTests(unittest.TestCase):
             model_selection_value=model_selection_value, model_selection_display=model_selection_display,
             provider_supports_vision=provider_supports_vision,
             invalidate_analysis=Mock(), clear_reading_baseline=Mock(), update_ai_buttons=Mock(),
+            update_historical_controls=Mock(),
             ai_config_label=FakeVar(), status=FakeVar(), ai_model_selection_needed=[False],
             messagebox=SimpleNamespace(showerror=Mock()),
             VerifiedLocalModel=VerifiedLocalModel,
@@ -11019,6 +11240,7 @@ class ScopeTests(unittest.TestCase):
             provider_supports_vision=provider_supports_vision,
             ai_config_label=FakeVar(), status=FakeVar(), ai_model_selection_needed=[False],
             invalidate_analysis=Mock(), clear_reading_baseline=Mock(), update_ai_buttons=Mock(),
+            update_historical_controls=Mock(),
             messagebox=SimpleNamespace(showerror=Mock()),
             OllamaLocalClient=Mock(return_value=fake_client),
             OllamaLocalError=OllamaLocalError, VerifiedLocalModel=VerifiedLocalModel,

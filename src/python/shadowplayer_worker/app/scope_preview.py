@@ -6521,7 +6521,8 @@ def main(argv=None, *, _dpi_context_active=False):
     home_learning_card.pack(fill="x", pady=4)
     ttk.Label(home_learning_card, text="LEARNING AND AI", style="Section.TLabel").pack(anchor="w")
     ttk.Label(home_learning_card,
-              text="Signal Catch examples and per-request AI review are available in the local preview. External-game training and AI takeover are unavailable.",
+              text=("Teach Signal Catch locally, or label examples in an approved view. "
+                    "AI reviews need your confirmation. ShadowPlayer does not take over a game."),
               wraplength=650, justify="left").pack(anchor="w", pady=(4, 0))
     home_learning_intro = ttk.Label(
         home_learning_card,
@@ -18314,17 +18315,19 @@ def main(argv=None, *, _dpi_context_active=False):
         content = {
             "overview": (
                 "Welcome to ShadowPlayer",
-                "A local-first player workspace for reviewing authorized views, learning examples, and optional AI assistance.",
+                "Teach a local model in Signal Catch and try it without sharing your screen or connecting to AI.",
                 True, True,
             ),
             "learning": (
                 "Learning and AI",
-                "Signal Catch supports local demonstrations and reviewed assistance. It does not provide external-game training or AI takeover. A selected-window direction is attempted only after a separate confirmation and may be ignored by the target.",
+                "For a selected window, you can confirm one direction at a time. The game may ignore it. "
+                "AI suggestions never send input.",
                 False, True,
             ),
             "scope": (
                 "Safety and scope",
-                "The monitor captures only a window you explicitly select. Focus loss, stop, window changes, or closing the app clears the preview. No input is captured from another application.",
+                "Game Monitor uses one window you approve or, where supported, one image of a selected screen area. "
+                "It does not record controls from other apps.",
                 True, False,
             ),
         }.get(section)
@@ -22378,6 +22381,8 @@ def main(argv=None, *, _dpi_context_active=False):
             status.set("AI endpoint configured in memory. No model request has been sent.")
             close_config()
             update_ai_buttons()
+            # OpenAI-Codex_SourceCode01: use the committed configuration and proof for historical review controls.
+            update_historical_controls()
 
         provider.trace_add("write", provider_changed)
         mode.trace_add("write", mode_changed)

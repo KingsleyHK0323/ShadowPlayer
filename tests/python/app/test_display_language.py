@@ -37,6 +37,64 @@ class DisplayLanguageCoreTests(unittest.TestCase):
             ),
         )
 
+    def test_home_guidance_switches_languages_without_translating_user_values(self):
+        # OpenAI-Codex_SourceCode03: only the four fixed Home messages are localized.
+        expected = {
+            (
+                "Teach a local model in Signal Catch and try it without "
+                "sharing your screen or connecting to AI."
+            ): (
+                "在 Signal Catch 用示範訓練本機模型並試用，無需分享畫面或連接 AI。",
+                "在 Signal Catch 透過示範訓練本機模型並試用，無須分享畫面或連線至 AI。",
+                "在 Signal Catch 通过示范训练并试用本地模型，无需共享屏幕或连接 AI。",
+            ),
+            (
+                "Game Monitor uses one window you approve or, where supported, "
+                "one image of a selected screen area. It does not record controls from other apps."
+            ): (
+                "遊戲監察會使用你授權的一個視窗，或在支援的環境下使用所選螢幕範圍的一張影像。它不會記錄其他應用程式的操作。",
+                "遊戲監控會使用你授權的一個視窗，或在支援的環境下使用選取螢幕區域的一張影像。它不會記錄其他應用程式的操作。",
+                "游戏监控会使用你授权的一个窗口，或在支持的环境下使用所选屏幕区域的一张图像。它不会记录其他应用的操作。",
+            ),
+            (
+                "Teach Signal Catch locally, or label examples in an approved view. "
+                "AI reviews need your confirmation. ShadowPlayer does not take over a game."
+            ): (
+                "可在本機為 Signal Catch 示範，或在已授權的畫面中標註示例。AI 覆核須由你確認。ShadowPlayer 不會接管遊戲。",
+                "可在本機為 Signal Catch 示範，或在已授權的畫面中標註範例。AI 檢閱須經你確認。ShadowPlayer 不會接管遊戲。",
+                "可在本地为 Signal Catch 进行示范，或在已授权的画面中标注示例。AI 审阅需要你确认。ShadowPlayer 不会接管游戏。",
+            ),
+            (
+                "For a selected window, you can confirm one direction at a time. "
+                "The game may ignore it. AI suggestions never send input."
+            ): (
+                "對於已選視窗，每次只可確認一個方向。遊戲可能會忽略該方向。AI 建議不會送出任何輸入。",
+                "針對選取的視窗，每次只能確認一個方向。遊戲可能會忽略該方向。AI 建議不會送出任何輸入。",
+                "对于选定的窗口，每次只能确认一个方向。游戏可能会忽略该方向。AI 建议不会发送任何输入。",
+            ),
+        }
+        for english, chinese in expected.items():
+            self.assertEqual(language.MESSAGES[english], (english, *chinese))
+        locales = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN", "en-US")
+        for code in locales:
+            language.select(code)
+            self.assertEqual(language.current(), code)
+            for english, chinese in expected.items():
+                with self.subTest(language=code, source=english):
+                    localized = {
+                        "zh-HK": chinese[0], "zh-TW": chinese[1], "zh-CN": chinese[2],
+                    }.get(code, english)
+                    self.assertEqual(language.text(english), localized)
+                    self.assertEqual(language.text(english, code), localized)
+                    self.assertTrue(localized.strip())
+                    self.assertNotIn("{", localized)
+                    user_value = english + " · visitor colour-cancelled {0}"
+                    self.assertEqual(language.text(user_value), user_value)
+                    self.assertEqual(
+                        language.lines(english + "\r\n" + user_value),
+                        localized + "\r\n" + user_value,
+                    )
+
     def test_required_navigation_and_action_terms(self):
         expected = {
             "Home": ("Home", "首頁", "首頁", "首页"),

@@ -969,6 +969,87 @@ class DesktopShellGeometryTests(unittest.TestCase):
             self.assertEqual(render.call_count, 2)
             check_fit(shell_text(source, "zh-HK"), 250, with_icon=True)
 
+    # OpenAI-Codex_SourceCode05
+    def test_page_scroll_ignores_virtual_and_stale_focus_events(self):
+        shell = object.__new__(desktop_shell.DesktopShell)
+        root = shell.root = Mock()
+        root.grab_current.return_value = None
+        shell._active = "learning_data"
+        shell._nav_content = Mock(master=root)
+        page = object.__new__(desktop_shell._ScrollPage)
+        canvas = page.canvas = Mock(master=root)
+        page.content = Mock(master=canvas)
+        shell._scroll_pages = {"learning_data": page}
+        canvas.bbox.return_value = (0, 0, 1333, 1800)
+        canvas.winfo_width.return_value = 1333
+        canvas.winfo_height.return_value = 835
+        canvas.winfo_rootx.return_value = canvas.winfo_rooty.return_value = 0
+        canvas.canvasx.side_effect = lambda x: x
+        view_top = 0
+        layout_top = 0
+
+        def move(fraction):
+            nonlocal view_top
+            view_top = round(fraction * 1800)
+
+        canvas.canvasy.side_effect = lambda y: y + view_top
+        canvas.yview_moveto.side_effect = move
+
+        def widget(parent, *, x, y, width, height):
+            control = Mock(master=parent)
+            control.winfo_toplevel.return_value = root
+            control.winfo_ismapped.return_value = control.winfo_viewable.return_value = 1
+            control.winfo_rootx.return_value = x
+            control.winfo_rooty.side_effect = lambda: y - layout_top
+            control.winfo_width.return_value = width
+            control.winfo_height.return_value = height
+            return control
+
+        notebook = widget(page.content, x=0, y=200, width=1333, height=1000)
+        workspace = widget(notebook, x=0, y=200, width=1333, height=1000)
+        privacy = widget(workspace, x=40, y=202, width=214, height=41)
+        root.focus_displayof.return_value = privacy
+
+        # An origin change can precede layout of the embedded window. Revealing each tall
+        # ancestor would accumulate an offset of 400 and put Privacy at y = -198.
+        for control in (notebook, workspace, privacy):
+            shell._on_native_focus(SimpleNamespace(widget=control))
+        canvas.yview_moveto.assert_not_called()
+        self.assertEqual(view_top, 0)
+
+        # Leave a manual scroll alone when an ancestor or an old leaf event is delivered.
+        view_top = layout_top = 400
+        for control in (workspace, widget(workspace, x=40, y=1100, width=80, height=41)):
+            shell._on_native_focus(SimpleNamespace(widget=control))
+        for focused, grab, active in (
+            (None, None, "learning_data"),
+            (privacy, Mock(), "learning_data"),
+            (privacy, None, "home"),
+        ):
+            with self.subTest(active=active, has_focus=focused is not None, grabbed=grab is not None):
+                root.focus_displayof.return_value = focused
+                root.grab_current.return_value = grab
+                shell._active = active
+                shell._on_native_focus(SimpleNamespace(widget=privacy))
+                self.assertEqual(view_top, 400)
+        canvas.yview_moveto.assert_not_called()
+
+        foreign_focus = Mock(master=None, winfo_viewable=Mock(return_value=1))
+        foreign_focus.winfo_toplevel.return_value = Mock()
+        root.focus_displayof.return_value = foreign_focus
+        shell._active = "learning_data"
+        shell._on_native_focus(SimpleNamespace(widget=foreign_focus))
+        canvas.yview_moveto.assert_not_called()
+
+        root.focus_displayof.return_value = privacy
+        root.grab_current.return_value = None
+        shell._active = "learning_data"
+        shell._on_native_focus(SimpleNamespace(widget=privacy))
+        canvas.yview_moveto.assert_called_once_with(202 / 1800)
+        canvas.xview_moveto.assert_not_called()
+        self.assertEqual(view_top, 202)
+        privacy.focus_set.assert_not_called()
+
     def test_navigation_reveals_current_keyboard_focus_after_content_resizes(self):
         shell = object.__new__(desktop_shell.DesktopShell)
         shell.root, shell._nav_canvas, shell._nav_content = Mock(), Mock(), Mock()

@@ -32,11 +32,16 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "歡迎使用 ShadowPlayer",
         "欢迎使用 ShadowPlayer",
     ),
-    "A local-first player workspace for reviewing authorized views, learning examples, and optional AI assistance.": (
-        "A local-first player workspace for reviewing authorised views, learning examples, and optional AI assistance.",
-        "以本機處理為先的玩家工作區，可用來檢視已授權畫面、學習範例及選用的 AI 輔助。",
-        "以本機處理為優先的玩家工作區，可用來檢視已授權畫面、學習範例及選用的 AI 輔助。",
-        "以本地处理为优先的玩家工作区，可用于查看已授权画面、学习示例和可选 AI 辅助。",
+    # OpenAI-Codex_SourceCode03: fixed Home guidance uses exact message keys.
+    (
+        "Teach a local model in Signal Catch and try it without "
+        "sharing your screen or connecting to AI."
+    ): (
+        "Teach a local model in Signal Catch and try it without "
+        "sharing your screen or connecting to AI.",
+        "在 Signal Catch 用示範訓練本機模型並試用，無需分享畫面或連接 AI。",
+        "在 Signal Catch 透過示範訓練本機模型並試用，無須分享畫面或連線至 AI。",
+        "在 Signal Catch 通过示范训练并试用本地模型，无需共享屏幕或连接 AI。",
     ),
     "Open Game Monitor": (
         "Open Game Monitor",
@@ -96,17 +101,25 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "目前还没有最近的学习项目。请在“学习数据”加载或导出本地学习 ZIP，以添加项目。",
     ),
     "Terms and policies": ("Terms and policies", "條款與政策", "條款與政策", "条款与政策"),
-    "Signal Catch supports local demonstrations and reviewed assistance. It does not provide external-game training or AI takeover. A selected-window direction is attempted only after a separate confirmation and may be ignored by the target.": (
-        "Signal Catch supports local demonstrations and reviewed assistance. It does not provide external-game training or AI takeover. A selected-window direction is attempted only after a separate confirmation and may be ignored by the target.",
-        "Signal Catch 支援本機示範及經覆核的輔助功能，不提供外部遊戲訓練或 AI 接管。只有另行確認後，才會嘗試向已選視窗送出方向，而目標可能會忽略此方向。",
-        "Signal Catch 支援本機示範及經覆核的輔助功能，不提供外部遊戲訓練或 AI 接管。只有另行確認後，才會嘗試向已選視窗送出方向，而目標可能會忽略此方向。",
-        "Signal Catch 支持本地示范和经复核的辅助功能，不提供外部游戏训练或 AI 接管。只有另行确认后，才会尝试向已选窗口发送方向，目标也可能忽略该方向。",
+    (
+        "For a selected window, you can confirm one direction at a time. "
+        "The game may ignore it. AI suggestions never send input."
+    ): (
+        "For a selected window, you can confirm one direction at a time. "
+        "The game may ignore it. AI suggestions never send input.",
+        "對於已選視窗，每次只可確認一個方向。遊戲可能會忽略該方向。AI 建議不會送出任何輸入。",
+        "針對選取的視窗，每次只能確認一個方向。遊戲可能會忽略該方向。AI 建議不會送出任何輸入。",
+        "对于选定的窗口，每次只能确认一个方向。游戏可能会忽略该方向。AI 建议不会发送任何输入。",
     ),
-    "The monitor captures only a window you explicitly select. Focus loss, stop, window changes, or closing the app clears the preview. No input is captured from another application.": (
-        "The monitor captures only a window you explicitly select. Focus loss, stop, window changes, or closing the app clears the preview. No input is captured from another application.",
-        "監察功能只會擷取你明確選取的視窗。失去焦點、停止、視窗變更或關閉應用程式都會清除預覽。系統不會擷取其他應用程式的輸入。",
-        "監控功能只會擷取你明確選取的視窗。失去焦點、停止、視窗變更或關閉應用程式都會清除預覽。系統不會擷取其他應用程式的輸入。",
-        "监控功能只会捕获你明确选择的窗口。失去焦点、停止、窗口变更或关闭应用都会清除预览。系统不会捕获其他应用的输入。",
+    (
+        "Game Monitor uses one window you approve or, where supported, "
+        "one image of a selected screen area. It does not record controls from other apps."
+    ): (
+        "Game Monitor uses one window you approve or, where supported, "
+        "one image of a selected screen area. It does not record controls from other apps.",
+        "遊戲監察會使用你授權的一個視窗，或在支援的環境下使用所選螢幕範圍的一張影像。它不會記錄其他應用程式的操作。",
+        "遊戲監控會使用你授權的一個視窗，或在支援的環境下使用選取螢幕區域的一張影像。它不會記錄其他應用程式的操作。",
+        "游戏监控会使用你授权的一个窗口，或在支持的环境下使用所选屏幕区域的一张图像。它不会记录其他应用的操作。",
     ),
     "Settings — About, license and privacy": (
         "Settings — About, licence and privacy",
