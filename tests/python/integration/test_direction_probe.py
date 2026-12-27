@@ -218,6 +218,210 @@ class WindowsReceiverTests(unittest.TestCase):
         ):
             windows_probe._receive_left(object(), object())
 
+    @staticmethod
+    def peek_queued_message(queue, window, first, last, mode):
+        for index, message in enumerate(queue):
+            destination_matches = (
+                window is None or (message.hwnd is None if window == -1 else message.hwnd == window)
+            )
+            if destination_matches and (first == last == 0 or first <= message.message <= last):
+                if mode == windows_probe._PM_REMOVE:
+                    del queue[index]
+                return message
+        return None
+
+    def test_receiver_queue_leaves_other_windows_paint_and_preserves_owned_order(self):
+        paint = SimpleNamespace(hwnd=92, message=0x000F)
+        thread_notice = SimpleNamespace(hwnd=None, message=0x007E)
+        down = SimpleNamespace(hwnd=42, message=windows_probe._KEY_DOWN)
+        owned_notice = SimpleNamespace(hwnd=42, message=0x000F)
+        up = SimpleNamespace(hwnd=42, message=windows_probe._KEY_UP)
+        queue = [paint, down, thread_notice, owned_notice, up]
+        read = Mock(side_effect=lambda *args: self.peek_queued_message(queue, *args))
+        dispatch = Mock()
+        check = Mock()
+        windows_probe._drain_receiver_queue(42, read, dispatch, check)
+        self.assertEqual(queue, [paint])
+        self.assertEqual([call.args[0] for call in dispatch.call_args_list], [down, owned_notice, up])
+        self.assertEqual(check.call_count, read.call_count + 3)
+        self.assertIn((42, 0, 0, windows_probe._PM_REMOVE), [call.args for call in read.call_args_list])
+        self.assertIn((-1, 0, 0, windows_probe._PM_REMOVE), [call.args for call in read.call_args_list])
+        self.assertTrue(all(
+            mode == windows_probe._PM_NOREMOVE and first != 0
+            for window, first, _last, mode in (call.args for call in read.call_args_list)
+            if window is None
+        ))
+
+    def test_receiver_audit_restarts_owned_drain_when_new_messages_arrive(self):
+        paint = SimpleNamespace(hwnd=42, message=0x000F)
+        down = SimpleNamespace(hwnd=42, message=windows_probe._KEY_DOWN)
+        up = SimpleNamespace(hwnd=42, message=windows_probe._KEY_UP)
+        queue = []
+        added = False
+
+        def read(window, first, last, mode):
+            nonlocal added
+            if window is None and not added:
+                self.assertEqual(mode, windows_probe._PM_NOREMOVE)
+                queue.extend((paint, down, up))
+                added = True
+            return self.peek_queued_message(queue, window, first, last, mode)
+
+        dispatch = Mock()
+        windows_probe._drain_receiver_queue(42, read, dispatch, Mock())
+        self.assertTrue(added)
+        self.assertEqual(queue, [])
+        self.assertEqual([call.args[0] for call in dispatch.call_args_list], [paint, down, up])
+
+    def test_receiver_queue_reports_fixed_reasons_and_rejects_foreign_input_behind_paint(self):
+        for hwnd, message, phase in (
+            (None, 0x0400, "child_q_thread"),
+            (92, 0xC123, "child_q_reg"),
+            (92, windows_probe._KEY_DOWN, "child_input"),
+            (None, 0x0200, "child_input"),
+            (92, 0x00FF, "child_input"),
+            (92, 0x0245, "child_input"),
+            (92, 0x0119, "child_input"),
+            (92, 0x0319, "child_input"),
+            (92, 0x0002, "child_lifecycle"),
+            (92, windows_probe._WM_CLOSE, "child_lifecycle"),
+            (None, windows_probe._WM_QUIT, "child_lifecycle"),
+        ):
+            with self.subTest(hwnd=hwnd, message=message):
+                paint = SimpleNamespace(hwnd=92, message=0x000F)
+                invalid = SimpleNamespace(hwnd=hwnd, message=message)
+                queue = [paint, invalid]
+                read = Mock(side_effect=lambda *args: self.peek_queued_message(queue, *args))
+                dispatch = Mock()
+                with self.assertRaisesRegex(windows_probe.DirectionProbeFailure, f"^{phase}$"):
+                    windows_probe._drain_receiver_queue(42, read, dispatch, Mock())
+                self.assertEqual(queue, [paint] if hwnd is None else [paint, invalid])
+                dispatch.assert_not_called()
+
+    def test_receiver_queue_rejects_wrong_hwnd_returned_by_the_owned_filter(self):
+        read = Mock(return_value=SimpleNamespace(hwnd=92, message=0x0400))
+        dispatch = Mock()
+        with self.assertRaisesRegex(windows_probe.DirectionProbeFailure, "^child_q_hwnd$"):
+            windows_probe._drain_receiver_queue(42, read, dispatch, Mock())
+        read.assert_called_once_with(42, 0, 0, windows_probe._PM_REMOVE)
+        dispatch.assert_not_called()
+
+    def test_receiver_queue_shares_its_budget_across_owned_and_thread_peeks(self):
+        notice = SimpleNamespace(hwnd=None, message=0x001A)
+        read = Mock(side_effect=lambda window, *_args: notice if window == -1 else None)
+        dispatch = Mock()
+        with self.assertRaisesRegex(windows_probe.DirectionProbeFailure, "^child_q_limit$"):
+            windows_probe._drain_receiver_queue(42, read, dispatch, Mock())
+        self.assertEqual(read.call_count, 128)
+        self.assertEqual([call.args[0] for call in read.call_args_list], [42, -1] * 64)
+        dispatch.assert_not_called()
+
+    def test_receiver_checks_sent_message_violations_without_queued_input(self):
+        for filter_handle in (42, -1, None):
+            with self.subTest(filter_handle=filter_handle):
+                read = Mock(return_value=None)
+                dispatch = Mock()
+
+                def check():
+                    if read.call_args.args[0] == filter_handle:
+                        raise windows_probe.DirectionProbeFailure("child_input")
+
+                with self.assertRaisesRegex(windows_probe.DirectionProbeFailure, "^child_input$"):
+                    windows_probe._drain_receiver_queue(42, read, dispatch, check)
+                self.assertEqual(read.call_args.args[0], filter_handle)
+                dispatch.assert_not_called()
+
+    def test_receiver_counts_one_queued_left_pair_and_rejects_a_matching_sent_key(self):
+        native = windows_probe.ct
+        for sent_during in (None, "peek", "dispatch"):
+            with self.subTest(sent_during=sent_during):
+                queue = []
+                clock = [0.0]
+                foreground = [0]
+                window_proc = []
+                sent = [False]
+                replies = []
+                commands = Mock()
+                commands.poll.side_effect = iter((b"ARM", b"CHECK", b"FINISH", *([None] * 32)))
+                down = SimpleNamespace(hwnd=42, message=windows_probe._KEY_DOWN,
+                                       wParam=windows_probe._LEFT, lParam=windows_probe._DOWN_FLAGS)
+                up = SimpleNamespace(hwnd=42, message=windows_probe._KEY_UP,
+                                     wParam=windows_probe._LEFT, lParam=windows_probe._UP_FLAGS)
+
+                def register(window_class):
+                    window_proc.append(window_class._obj.wndproc)
+                    return 1
+
+                def peek(target, window, first, last, mode):
+                    message = self.peek_queued_message(queue, window, first, last, mode)
+                    if sent_during == "peek" and message is down:
+                        window_proc[0](42, down.message, down.wParam, down.lParam)
+                        return False
+                    if message is None:
+                        return False
+                    native_message = target._obj
+                    native_message.hwnd = message.hwnd
+                    native_message.message = message.message
+                    native_message.wParam = message.wParam
+                    native_message.lParam = message.lParam
+                    return True
+
+                def dispatch(target):
+                    message = target._obj
+                    sent[0] = sent_during == "dispatch"
+                    window_proc[0](message.hwnd, message.message, message.wParam, message.lParam)
+                    return 0
+
+                def send(_output, reply):
+                    replies.append(reply)
+                    if reply == b"ARMED":
+                        foreground[0] = 42
+                        queue.extend((down, up))
+
+                calls = {
+                    "RegisterClassW": register,
+                    "CreateWindowExW": Mock(return_value=42),
+                    "SetWindowPos": Mock(return_value=True),
+                    "DestroyWindow": Mock(return_value=True),
+                    "GetForegroundWindow": lambda: foreground[0],
+                    "DefWindowProcW": Mock(return_value=0),
+                    "PeekMessageW": peek,
+                    "DispatchMessageW": dispatch,
+                    "InSendMessageEx": lambda _: int(sent[0]),
+                    "GetModuleHandleW": Mock(return_value=12),
+                }
+                with (
+                    patch.object(native, "WINFUNCTYPE", native.CFUNCTYPE, create=True),
+                    patch.object(native, "WinDLL", create=True),
+                    patch.object(windows_probe, "_bind", side_effect=lambda _dll, name, *_: calls[name]),
+                    patch.object(windows_probe, "_send", side_effect=send),
+                    patch.object(windows_probe.time, "monotonic", side_effect=lambda: clock[0]),
+                    patch.object(windows_probe.time, "sleep", side_effect=lambda step: clock.__setitem__(0, clock[0] + step)),
+                ):
+                    if sent_during is None:
+                        windows_probe._receive_left_in_dpi_context(object(), commands, object())
+                        self.assertEqual(replies, [b"WINDOW 42", b"ARMED", b"PAIR", b"DONE"])
+                    else:
+                        with self.assertRaisesRegex(windows_probe.DirectionProbeFailure, "^child_input$"):
+                            windows_probe._receive_left_in_dpi_context(object(), commands, object())
+                        self.assertEqual(replies, [b"WINDOW 42", b"ARMED"])
+                calls["DestroyWindow"].assert_called_once_with(42)
+
+    def test_receiver_queue_exit_codes_survive_parent_pipe_closure(self):
+        for exit_code, phase in (
+            (37, "child_queue"), (42, "child_q_hwnd"), (43, "child_q_thread"),
+            (44, "child_q_limit"), (45, "child_q_reg"),
+        ):
+            with self.subTest(phase=phase):
+                child = SimpleNamespace(wait=Mock(return_value=exit_code))
+                with (
+                    patch.object(windows_probe, "_await_line", side_effect=windows_probe._PipeClosed),
+                    patch.object(windows_probe.time, "monotonic", return_value=1.0),
+                    self.assertRaisesRegex(windows_probe.DirectionProbeFailure, f"^{phase}$"),
+                ):
+                    windows_probe._read_receiver(child, object(), 2.0, "receipt")
+                child.wait.assert_called_once_with(timeout=1.0)
+
     def test_dispatch_diagnostics_only_route_fixed_gate_and_probe_reasons(self):
         for code, reason, expected in (
             ("DIRECTION_PROBE_OWNERSHIP", None, "rediscovery"),
@@ -506,3 +710,4 @@ class DirectionProbeTests(unittest.TestCase):
                 )
         self.assertEqual(fixture.observations, [])
         self.assertEqual(fixture.posts, [])
+# Signature: OpenAI-Codex_SourceCode04

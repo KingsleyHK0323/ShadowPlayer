@@ -726,6 +726,34 @@ class InputDeviceTests(unittest.TestCase):
         self.assertEqual(session.consume_teach_pointer_release_values(), ())
         session.stop()
 
+    def test_partial_pointer_unavailability_preserves_only_the_healthy_release(self):
+        touch, pen = devices.SOURCE_TOUCHSCREEN, devices.SOURCE_STYLUS
+        for kind, source, missing_kind, missing in (
+            ("touch", touch, "pen", pen), ("pen", pen, "touch", touch),
+        ):
+            with self.subTest(source=source), patch.object(devices.time, "monotonic", return_value=5.0):
+                bridge = FakeBridge()
+                session = devices.InputDeviceSession(joystick_backend=Mock(), pointer_bridge=bridge)
+                session.configure((touch, pen))
+                self.addCleanup(session.stop)
+                session.poll(focused=True, canvas_handle=123, paddle_x=240, canvas_width=480)
+                session.receive_pointer(devices.PointerInput(kind, 1, 360, 150, True, phase="down"))
+                session.receive_pointer(devices.PointerInput(kind, 1, 360, 150, False, phase="up"))
+
+                bridge.unavailable_sources = frozenset((missing,))
+                session.poll(focused=True, canvas_handle=123, paddle_x=240, canvas_width=480)
+                session.receive_pointer(devices.PointerInput(missing_kind, 2, 120, 150, True, phase="down"))
+                self.assertEqual(session.last_control_values, ())
+                self.assertEqual(session.consume_teach_pointer_release_values(), ((source, 0.0),))
+                self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+                session.receive_pointer(devices.PointerInput(kind, 1, 360, 150, True, phase="down"))
+                session.receive_pointer(devices.PointerInput(kind, 1, 360, 150, False, phase="up"))
+                bridge.unavailable_sources = frozenset((touch, pen))
+                session.poll(focused=True, canvas_handle=123, paddle_x=240, canvas_width=480)
+                self.assertEqual(session.consume_teach_pointer_release_values(), ())
+                self.assertTrue(session.selected_sources_are_unavailable)
+
     def test_pointer_initialization_failure_is_structured_but_shared_pointer_falls_back(self):
         class FailingBridge(FakeBridge):
             def install(self, hwnd, enabled_sources):
@@ -2014,3 +2042,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_Observed41
 # Signature: OpenAI-Codex_LinuxInputs
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode04

@@ -1065,11 +1065,14 @@ class AppWiringTests(unittest.TestCase):
             self.assertEqual(len(matches), 1, name)
             return matches[0]
 
-        def guard(condition, start, end):
-            matches = [n for n in inspect.body if isinstance(n, ast.If)
+        def guard(condition, start, end, *, statements=None):
+            if statements is None:
+                statements = inspect.body
+            matches = [n for n in statements if isinstance(n, ast.If)
                        and start < n.lineno < end and expression(n.test, condition)
                        and any(isinstance(s, ast.Return) for s in n.body)]
             self.assertTrue(matches, condition)
+            return matches[0]
 
         prepare = assignment("prepared_request")
         self.assertIsInstance(prepare.value, ast.Call)
@@ -1090,12 +1093,29 @@ class AppWiringTests(unittest.TestCase):
         self.assertLess(prepare.lineno, review.lineno)
         self.assertLess(review.lineno, confirmed.lineno)
         self.assertLess(confirmed.lineno, arm.lineno)
+
+        # OpenAI-Codex_SourceCode03: start timing before any post-confirmation source check.
+        start = inspect.body[inspect.body.index(confirmed) + 1]
+        self.assertIsInstance(start, ast.If)
+        self.assertTrue(expression(start.test, "confirmed is True"))
+        self.assertEqual(len(start.body), 1)
+        self.assertFalse(start.orelse)
+        self.assertIsInstance(start.body[0], ast.Expr)
+        self.assertTrue(expression(start.body[0].value, "mailbox.start_review_deadline()"))
+        self.assertEqual(len(call_named(inspect, "mailbox.start_review_deadline")), 1)
+
         guard("not _current_visual_source_is_current(target, source_label)", 0, prepare.lineno)
-        guard('ai_config.modality == "vision" and not vision_scope_reviewed.get()', 0, prepare.lineno)
-        guard("confirmed is not True", confirmed.lineno, arm.lineno)
+        # OpenAI-Codex_SourceCode03: require strict vision consent on both sides of confirmation.
+        initial_vision = [n for n in inspect.body if isinstance(n, ast.If)
+                          and n.lineno < prepare.lineno
+                          and expression(n.test, 'ai_config.modality == "vision"')]
+        self.assertEqual(len(initial_vision), 1)
+        guard("vision_scope_reviewed.get() is not True", initial_vision[0].lineno,
+              prepare.lineno, statements=initial_vision[0].body)
+        decline = guard("confirmed is not True", confirmed.lineno, arm.lineno)
         guard("not request_scope_is_current()", confirmed.lineno, arm.lineno)
-        guard('request_config.modality == "vision" and not vision_scope_reviewed.get()',
-              confirmed.lineno, arm.lineno)
+        guard('request_config.modality == "vision" and vision_scope_reviewed.get() is not True',
+              decline.lineno, arm.lineno)
 
         # OpenAI-Codex_SourceCode03: bind both initial and in-flight checks to the authorized source.
         source_check = functions["_current_visual_source_is_current"]
@@ -1184,11 +1204,25 @@ class AppWiringTests(unittest.TestCase):
             return condition.values
 
         scope_checks = returned_checks("request_scope_is_current")
+        deadline_check = "not mailbox.deadline_reached()"
         epoch_check = "ai_review_epoch.current(review_ticket)"
-        self.assertTrue(expression(scope_checks[0], epoch_check))
+        self.assertTrue(expression(scope_checks[0], deadline_check))
+        self.assertTrue(expression(scope_checks[1], epoch_check))
         self.assertTrue(expression(scope_checks[-1], epoch_check))
-        self.assertEqual(sum(expression(n, "request_visual_snapshot_is_current()")
-                             for n in scope_checks[1:-1]), 1)
+        snapshot_indices = [i for i, check in enumerate(scope_checks)
+                            if expression(check, "request_visual_snapshot_is_current()")]
+        self.assertEqual(len(snapshot_indices), 1)
+        snapshot_index = snapshot_indices[0]
+        self.assertGreater(snapshot_index, 1)
+        self.assertLess(snapshot_index + 1, len(scope_checks) - 1)
+        self.assertTrue(expression(scope_checks[snapshot_index + 1], deadline_check))
+        self.assertEqual(sum(expression(check, deadline_check) for check in scope_checks), 2)
+
+        send_scope_checks = returned_checks("send_scope_is_current")
+        self.assertEqual(len(send_scope_checks), 3)
+        self.assertTrue(expression(send_scope_checks[0], deadline_check))
+        self.assertTrue(expression(send_scope_checks[1], "request_scope_is_current()"))
+        self.assertTrue(expression(send_scope_checks[2], deadline_check))
 
         snapshot_checks = returned_checks("request_visual_snapshot_is_current")
         self.assertEqual(len(snapshot_checks), 5)
@@ -1280,7 +1314,7 @@ class AppWiringTests(unittest.TestCase):
         self.assertTrue(any(k.arg == "source_is_current"
                             and expression(k.value, "request_visual_source_is_current")
                             for k in send_authorization_calls[0].keywords))
-        self.assertTrue(call_named(send, "request_scope_is_current"))
+        self.assertTrue(call_named(send, "send_scope_is_current"))
         self.assertTrue(call_named(send, "request_reading_reference_is_current"))
         sends = call_named(send, "request_client.inspect")
         self.assertEqual(len(sends), 1)
@@ -1289,7 +1323,7 @@ class AppWiringTests(unittest.TestCase):
         self.assertTrue(any(k.arg == "prepared_request" and expression(k.value, "prepared_request")
                             for k in sends[0].keywords))
         self.assertTrue(any(k.arg == "preflight_is_current"
-                            and expression(k.value, "request_scope_is_current")
+                            and expression(k.value, "send_scope_is_current")
                             for k in sends[0].keywords))
         self.assertTrue(any(k.arg == "authorize_send" for k in sends[0].keywords))
 
@@ -1352,9 +1386,11 @@ class AppWiringTests(unittest.TestCase):
                 / "shadowplayer_worker" / "app" / "scope_preview.py")
         original = ast.parse(path.read_text(encoding="utf-8"))
         for mutation in (
-                "truthy_confirmation", "always_current", "source_guard_removed",
+                "truthy_confirmation", "truthy_deadline_start", "initial_truthy_vision", "late_truthy_vision",
+                "send_scope_check_bypassed", "always_current", "source_guard_removed",
                 "source_authorization_bypassed", "source_callback_removed",
-                "snapshot_call_bypassed", "snapshot_checks_are_alternatives",
+                "snapshot_call_bypassed", "post_snapshot_deadline_bypassed",
+                "snapshot_checks_are_alternatives",
                 "preflight_callback_removed", "source_callback_authorization_bypassed",
                 "transport_first_check_bypassed", "transport_second_check_bypassed",
                 "transport_revoke_removed", "window_confirmation_bypassed",
@@ -1366,6 +1402,25 @@ class AppWiringTests(unittest.TestCase):
                 guard = next(n for n in inspect.body if isinstance(n, ast.If)
                              and ast.unparse(n.test) == "confirmed is not True")
                 guard.test = ast.parse("confirmed is False", mode="eval").body
+            elif mutation == "truthy_deadline_start":
+                start = next(n for n in inspect.body if isinstance(n, ast.If)
+                             and ast.unparse(n.test) == "confirmed is True")
+                start.test = ast.Name(id="confirmed", ctx=ast.Load())
+            elif mutation == "initial_truthy_vision":
+                vision_branch = next(n for n in inspect.body if isinstance(n, ast.If)
+                                     and ast.unparse(n.test) == "ai_config.modality == 'vision'")
+                guard = next(n for n in vision_branch.body if isinstance(n, ast.If)
+                             and ast.unparse(n.test) == "vision_scope_reviewed.get() is not True")
+                guard.test = ast.parse("not vision_scope_reviewed.get()", mode="eval").body
+            elif mutation == "late_truthy_vision":
+                guard = next(n for n in inspect.body if isinstance(n, ast.If)
+                             and ast.unparse(n.test) ==
+                             "request_config.modality == 'vision' and vision_scope_reviewed.get() is not True")
+                guard.test.values[1] = ast.parse("not vision_scope_reviewed.get()", mode="eval").body
+            elif mutation == "send_scope_check_bypassed":
+                send_scope = next(n for n in inspect.body
+                                  if isinstance(n, ast.FunctionDef) and n.name == "send_scope_is_current")
+                send_scope.body[0].value.values[1] = ast.Constant(value=True)
             elif mutation == "always_current":
                 live = next(n for n in inspect.body
                             if isinstance(n, ast.FunctionDef) and n.name == "review_is_current")
@@ -1384,13 +1439,15 @@ class AppWiringTests(unittest.TestCase):
                                      and ast.unparse(n.test) == "check_target is not None")
                 window_return = next(n for n in window_branch.body if isinstance(n, ast.Return))
                 window_return.value = ast.Constant(value=True)
-            elif mutation == "snapshot_call_bypassed":
+            elif mutation in ("snapshot_call_bypassed", "post_snapshot_deadline_bypassed"):
                 scope_check = next(n for n in inspect.body
                                    if isinstance(n, ast.FunctionDef)
                                    and n.name == "request_scope_is_current")
                 checks = scope_check.body[0].value.values
                 snapshot_index = next(i for i, condition in enumerate(checks)
                                       if ast.unparse(condition) == "request_visual_snapshot_is_current()")
+                if mutation == "post_snapshot_deadline_bypassed":
+                    snapshot_index += 1
                 checks[snapshot_index] = ast.Constant(value=True)
             elif mutation in ("source_callback_removed", "snapshot_checks_are_alternatives"):
                 snapshot_check = next(n for n in inspect.body

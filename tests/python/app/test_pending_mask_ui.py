@@ -85,7 +85,7 @@ class PendingMaskTests(unittest.TestCase):
         frame = Image.new("RGB", (480, 300), (240, 240, 240))
         self.addCleanup(frame.close)
         def close_replacement():
-            if namespace["frame"] is not frame:
+            if namespace["frame"] is not None and namespace["frame"] is not frame:
                 namespace["frame"].close()
 
         self.addCleanup(close_replacement)
@@ -93,8 +93,10 @@ class PendingMaskTests(unittest.TestCase):
         source_authorization.start()
         self.addCleanup(source_authorization.stop)
         client = Mock()
+        clock = Value(100.0)
         config = SimpleNamespace(
-            provider="custom", modality="vision", api_key="", validate=Mock(),
+            provider="custom", modality="vision", endpoint="http://127.0.0.1/v1/chat/completions",
+            api_key="", validate=Mock(),
         )
         namespace.update(
             active_page="monitor", frame=frame, photo=SimpleNamespace(width=lambda: 480, height=lambda: 300),
@@ -109,11 +111,15 @@ class PendingMaskTests(unittest.TestCase):
             fixed_crop_snapshot=None, narrow_gesture_snapshot=None,
             ai_config=config, ai_review_epoch=epoch, ai_send_gate=scope_preview.OneShotSendGate(),
             ai_transport_slots=BoundedSemaphore(1), ai_request_serial=0, session=session,
+            ai_review_endpoints=set(), ai_review_endpoint_lock=scope_preview.Lock(),
+            monotonic=clock.get, review_test_clock=clock,
             ai_local_model_proof=None, ai_review_busy=False, ai_reviewed=False, ai_review_token=None,
             ai_worker_busy=False, ai_worker_token=None, ai_worker_after=None, ai_worker_scope=None,
             ai_active_mailbox=None, ai_inspection=None, ai_observation=None, ai_result_request_token=None,
             ai_location_context=None, ai_signal_binding=None, ai_visual_verification=None,
             historical_review_busy=False, vision_scope_reviewed=consent,
+            vision_review_rendered_frame=(id(frame), 1), vision_review_guidance=Value(""),
+            monitor_vision_guidance=Mock(), ai_page_vision_guidance=Mock(),
             numeric_reading_opt_in=Value(False), numeric_reading_ticket=[None],
             # OpenAI-Codex_SourceCode01: keep the production numeric revocation callbacks.
             numeric_reading_session=Mock(), numeric_reading_revision=[0], numeric_reading_expiry=[None],
@@ -124,7 +130,7 @@ class PendingMaskTests(unittest.TestCase):
             reading_baseline_scope=None, reading_baseline_frame_id=None,
             reading_baseline_captured_at_ms=None, reading_baseline_revision=0,
             local_change_reference=None,
-            Image=Image, canvas=Mock(), root=Mock(), status=Mock(),
+            Image=Image, tk=tk, canvas=Mock(), root=Mock(), status=Mock(),
             ai_scope_summary=Mock(), ai_text=Mock(), analysis_text=Mock(),
             ai_scope_crop_hint=Mock(), ai_scope_crop_hint_text=Mock(),
             ai_scope_monitor_button=Mock(), ai_scope_mask_hint=Mock(), ai_mask_tools_button=Mock(),
@@ -140,7 +146,10 @@ class PendingMaskTests(unittest.TestCase):
             _current_visual_source_is_current=Mock(return_value=True),
             consume_vision_review=lambda: consent.set(False),
             current_reading_scope_key=lambda: ("synthetic",),
-            poll_ai=Mock(), clear=Mock(), show=Mock(), update_export_button=Mock(),
+            render_ai_result=Mock(), discard_numeric_reading_request=Mock(),
+            clear=Mock(), show=Mock(side_effect=lambda: namespace.update(
+                vision_review_rendered_frame=(id(namespace["frame"]), namespace["visual_frame_id"]),
+            )), update_export_button=Mock(),
             clear_historical_candidate=Mock(), invalidate_digit_strip=Mock(),
             update_bar_measurement_controls=Mock(),
             cancel_bar_measurement_gesture=Mock(), cancel_pending_region_selection=Mock(),
@@ -153,20 +162,41 @@ class PendingMaskTests(unittest.TestCase):
                                         "ai_accept_button", "ai_page_accept_button",
                                         "ai_reject_button", "ai_page_reject_button")},
         )
+        canvas, root = namespace["canvas"], namespace["root"]
+        viewport = Mock(master=root)
+        canvas.master = viewport
+        for widget, width, height in ((canvas, 480, 300), (viewport, 320, 180), (root, 480, 300)):
+            widget.winfo_rootx.return_value = 0
+            widget.winfo_rooty.return_value = 0
+            widget.winfo_width.return_value = width
+            widget.winfo_height.return_value = height
+            widget.cget.return_value = "0"
+            widget.winfo_pixels.return_value = 0
+        canvas.canvasx.return_value = 0
+        canvas.canvasy.return_value = 0
+        canvas.winfo_viewable.return_value = 1
+        namespace.update(monitor_scroll_canvas=viewport, reveal_monitor_keyboard_focus=Mock())
         install_callbacks(namespace, (
             "_request_visual_source_is_current", "update_ai_buttons", "update_ai_scope_summary",
-            "optional_mask_scope_ready",
+            "vision_review_image_problem", "update_vision_review_guidance", "optional_mask_scope_ready",
+            "monitor_vision_consent_is_visible", "monitor_vision_consent_changed",
             "invalidate_analysis", "clear_numeric_confirmation", "clear_numeric_reading",
-            "begin_mask_selection", "cancel_mask_selection",
+            "begin_mask_selection", "cancel_mask_selection", "select_fixed_crop",
             "begin", "finish", "retained_scope_snapshot", "retained_scope_snapshot_is_current",
             "retained_scope_source_is_current", "inspect_with_ai", "finish_ai_request",
+            "expire_ai_review", "poll_ai",
         ))
         return namespace, client
 
-    def assert_vision_state(self, app, state):
+    def assert_vision_state(self, app, state, *, consent_state=None):
         for name in _VISION_CONTROLS:
             with self.subTest(widget=name):
-                app[name].configure.assert_called_with(state=state)
+                expected = state
+                if name == "ai_page_vision_check":
+                    expected = "disabled"
+                elif name == "vision_scope_review_check" and consent_state is not None:
+                    expected = consent_state
+                app[name].configure.assert_called_with(state=expected)
 
     def test_pending_and_invalid_drag_block_both_entry_points_until_cancelled(self):
         app, client = self.fixture()
@@ -210,7 +240,7 @@ class PendingMaskTests(unittest.TestCase):
         self.assertIsNone(app["start"])
         self.assertEqual(tuple(app["vision_masks"]), before)
         self.assertFalse(app["vision_scope_reviewed"].get())
-        self.assert_vision_state(app, "normal")
+        self.assert_vision_state(app, "disabled", consent_state="normal")
         self.assertEqual(app["update_bar_measurement_controls"].call_count, 2)
         app["inspect_with_ai"]()
         app["prepare_masked_png"].assert_not_called()
@@ -239,7 +269,7 @@ class PendingMaskTests(unittest.TestCase):
         self.assertEqual(app["frame"].getpixel((6, 8)), (0, 0, 0))
         self.assertEqual(app["frame"].getpixel((12, 12)), (240, 240, 240))
         self.assertFalse(app["vision_scope_reviewed"].get())
-        self.assert_vision_state(app, "normal")
+        self.assert_vision_state(app, "disabled", consent_state="normal")
 
         app["vision_scope_reviewed"].set(True)
         app["begin_mask_selection"]()
@@ -339,7 +369,10 @@ class PendingMaskTests(unittest.TestCase):
             ((480, 300), "normal", "exact"),
         ):
             with self.subTest(size=size), Image.new("RGB", size) as frame:
-                app.update(frame=frame, source_size=size, source_rect=(0, 0, *size))
+                app.update(
+                    frame=frame, source_size=size, source_rect=(0, 0, *size),
+                    vision_review_rendered_frame=(id(frame), app["visual_frame_id"]),
+                )
                 app["ai_scope_monitor_button"].reset_mock()
                 app["ai_scope_crop_hint_text"].reset_mock()
                 app["update_ai_buttons"]()
@@ -366,11 +399,384 @@ class PendingMaskTests(unittest.TestCase):
         app["frame"] = original_frame
         app["ai_config"] = None
         app["update_ai_buttons"]()
-        for name in _VISION_CONTROLS[:4]:
-            app[name].configure.assert_called_with(state="disabled")
+        self.assert_vision_state(app, "disabled")
+        self.assertFalse(app["vision_scope_reviewed"].get())
         app["prepare_masked_png"].assert_not_called()
         app["Thread"].assert_not_called()
         client.inspect.assert_not_called()
+
+    # OpenAI-Codex_SourceCode01: both toolbars gate image consent independently of text review.
+    def test_current_visible_image_and_explicit_consent_gate_both_vision_entry_points(self):
+        app, client = self.fixture()
+        consent = app["vision_scope_reviewed"]
+        consent.set(False)
+        app.update(
+            active_page="ai_assist", source_rect=(12, 20, 492, 320), source_size=(1920, 1080),
+            vision_masks=(),
+        )
+        app["canvas"].winfo_viewable.return_value = 0
+        app["update_ai_buttons"]()
+        self.assert_vision_state(app, "disabled")
+        self.assertEqual(app["vision_review_guidance"].get(), scope_preview._VISION_REVIEW_IN_MONITOR)
+        consent.set(True)  # Simulate a queued Monitor command delivered after leaving it.
+        app["monitor_vision_consent_changed"]()
+        self.assertFalse(consent.get())
+        self.assert_vision_state(app, "disabled")
+
+        app["active_page"] = "monitor"
+        app["update_ai_buttons"]()
+        self.assert_vision_state(app, "disabled")
+        consent.set(True)
+        app["monitor_vision_consent_changed"]()
+        self.assertFalse(consent.get())
+        app["canvas"].winfo_viewable.return_value = 1
+        app["update_ai_buttons"]()
+        self.assert_vision_state(app, "disabled", consent_state="normal")
+        consent.set(True)
+        app["monitor_vision_consent_changed"]()
+        self.assert_vision_state(app, "normal")
+
+        app["active_page"] = "ai_assist"
+        app["canvas"].winfo_viewable.return_value = 0
+        app["update_ai_buttons"]()
+        self.assert_vision_state(app, "normal", consent_state="disabled")
+        self.assertIs(consent.get(), True)
+        self.assertEqual(app["vision_review_guidance"].get(), "")
+
+        for field in ("ai_worker_busy", "ai_review_busy", "historical_review_busy"):
+            with self.subTest(field=field), patch.dict(app, {field: True}):
+                app["update_ai_buttons"]()
+                self.assert_vision_state(app, "disabled")
+                self.assertIs(consent.get(), True)
+        app["update_ai_buttons"]()
+        self.assert_vision_state(app, "normal", consent_state="disabled")
+        self.assertIs(consent.get(), True)
+
+        # Two overlapping exclusions cover the ROI without treating an overlap as extra area.
+        app["vision_masks"] = [(0, 0, 300, 300), (240, 0, 480, 300)]
+        app["update_ai_buttons"]()
+        self.assert_vision_state(app, "disabled")
+        self.assertEqual(app["vision_review_guidance"].get(), scope_preview._VISION_REVIEW_VISIBLE_PIXELS)
+        self.assertFalse(consent.get())
+        for purpose in ("signal_review", "scope_reading"):
+            consent.set(True)
+            app["inspect_with_ai"](purpose)
+            self.assertEqual(app["status"].set.call_args.args[0], scope_preview._VISION_REVIEW_VISIBLE_PIXELS)
+            self.assertFalse(consent.get())
+
+        app["ai_config"] = SimpleNamespace(provider="custom", modality="text")
+        app["update_ai_buttons"]()
+        for name in _VISION_CONTROLS[:2]:
+            app[name].configure.assert_called_with(state="normal")
+        for name in _VISION_CONTROLS[2:]:
+            app[name].configure.assert_called_with(state="disabled")
+        app["inspect_with_ai"]("scope_reading")
+        app["prepare_masked_png"].assert_not_called()
+        app["review_ai_request"].assert_not_called()
+        app["Thread"].assert_not_called()
+        client.inspect.assert_not_called()
+
+    def test_clipped_monitor_preview_requires_another_explicit_consent_click(self):
+        app, client = self.fixture()
+        canvas = app["canvas"]
+        consent = app["vision_scope_reviewed"]
+        consent.set(False)
+        canvas.winfo_rooty.return_value = 180
+        app["update_ai_buttons"]()
+        self.assert_vision_state(app, "disabled", consent_state="normal")
+        self.assertFalse(app["monitor_vision_consent_is_visible"]())
+
+        def reveal(*, vision_consent):
+            self.assertIs(vision_consent, True)
+            self.assertIs(consent.get(), False)
+            canvas.winfo_rooty.return_value = 179
+
+        app["reveal_monitor_keyboard_focus"].side_effect = reveal
+        consent.set(True)
+        app["monitor_vision_consent_changed"]()
+        app["reveal_monitor_keyboard_focus"].assert_called_once_with(vision_consent=True)
+        app["status"].set.assert_called_with(
+            "Review the selected image and blacked-out exclusions, then check the one-request vision consent box."
+        )
+        self.assertTrue(app["monitor_vision_consent_is_visible"]())
+        self.assert_vision_state(app, "disabled", consent_state="normal")
+        self.assertIs(consent.get(), False)
+
+        consent.set(True)
+        app["monitor_vision_consent_changed"]()
+        self.assertIs(consent.get(), True)
+        self.assert_vision_state(app, "normal")
+        canvas.winfo_rooty.return_value = 180
+        app["update_ai_buttons"]()
+        self.assertIs(consent.get(), True)
+        app["Thread"].assert_not_called()
+        client.inspect.assert_not_called()
+
+    def test_entering_crop_mode_immediately_disables_vision_consent_and_send(self):
+        app, client = self.fixture()
+        app["update_ai_buttons"]()
+        self.assert_vision_state(app, "normal")
+        app["select_fixed_crop"]()
+        self.assertTrue(app["crop_mode"])
+        self.assertFalse(app["vision_scope_reviewed"].get())
+        self.assert_vision_state(app, "disabled")
+
+        app["vision_scope_reviewed"].set(True)
+        app["inspect_with_ai"]("scope_reading")
+        self.assertFalse(app["vision_scope_reviewed"].get())
+        app["prepare_masked_png"].assert_not_called()
+        app["review_ai_request"].assert_not_called()
+        app["Thread"].assert_not_called()
+        client.inspect.assert_not_called()
+
+    def test_stale_pixels_authorization_and_unverified_models_cannot_enable_vision(self):
+        app, client = self.fixture()
+        consent = app["vision_scope_reviewed"]
+        for reason, change in (
+            ("missing image", {"frame": None}),
+            ("not displayed", {"vision_review_rendered_frame": None}),
+            ("changed frame", {"visual_frame_id": 2}),
+            ("invalid rectangle", {"source_rect": (0, 0, 481, 300)}),
+            ("unfinished crop", {"crop_mode": True}),
+            ("revoked source", {"_current_visual_source_is_current": Mock(return_value=False)}),
+            ("missing settings", {"ai_config": None}),
+            ("unverified local model", {"ai_config": SimpleNamespace(provider="ollama_local", modality="vision")}),
+        ):
+            with self.subTest(reason=reason), patch.dict(app, change):
+                consent.set(True)
+                app["update_ai_buttons"]()
+                self.assert_vision_state(app, "disabled")
+                self.assertFalse(consent.get())
+        app["update_ai_buttons"]()
+        self.assert_vision_state(app, "disabled", consent_state="normal")
+        self.assertFalse(consent.get())
+        app["prepare_masked_png"].assert_not_called()
+        app["Thread"].assert_not_called()
+        client.inspect.assert_not_called()
+
+    def test_local_proof_must_match_and_cancel_does_not_spend_vision_consent(self):
+        app, client = self.fixture()
+        identity = scope_preview.LocalModelIdentity("fixture", "opaque-test-digest", 20)
+        endpoint = "http://127.0.0.1:11434"
+        app["ai_config"] = SimpleNamespace(
+            provider="ollama_local", modality="vision", model=identity.name, endpoint=endpoint, validate=Mock(),
+        )
+        proof = scope_preview.VerifiedLocalModel(identity, ("vision",), "vision", endpoint)
+        app["ai_local_model_proof"] = scope_preview.VerifiedLocalModel(
+            identity, ("vision",), "vision", endpoint + "/other",
+        )
+        app["update_ai_buttons"]()
+        self.assert_vision_state(app, "disabled")
+        self.assertFalse(app["vision_scope_reviewed"].get())
+        app["ai_local_model_proof"] = proof
+        app["update_ai_buttons"]()
+        self.assert_vision_state(app, "disabled", consent_state="normal")
+
+        def cancel_review(_root, _review, *, is_current):
+            self.assertTrue(is_current())
+            self.assertTrue(app["vision_scope_reviewed"].get())
+            self.assert_vision_state(app, "disabled")
+            return False
+
+        app["vision_scope_reviewed"].set(True)
+        app["review_ai_request"].side_effect = cancel_review
+        app["inspect_with_ai"]("signal_review")
+        app["review_ai_request"].assert_called_once()
+        self.assertTrue(app["vision_scope_reviewed"].get())
+        self.assertFalse(app["ai_worker_busy"])
+        self.assert_vision_state(app, "normal")
+        app["Thread"].assert_not_called()
+        client.inspect.assert_not_called()
+
+    # OpenAI-Codex_SourceCode01: advance the request clock and run queued callbacks without sleeping.
+    def test_confirmation_wait_is_excluded_and_unsent_review_expires_at_the_deadline(self):
+        app, client = self.fixture()
+        clock = app["review_test_clock"]
+
+        def review(_root, _facts, *, is_current):
+            clock.set(200.0)
+            self.assertFalse(app["ai_active_mailbox"].deadline_reached())
+            self.assertTrue(is_current())
+            return True
+
+        app["review_ai_request"].side_effect = review
+        app["inspect_with_ai"]("scope_reading")
+        mailbox = app["ai_active_mailbox"]
+        dispatch = app["Thread"].call_args.kwargs["target"]
+        waiting = app["root"].after.call_args.args[1]
+        clock.set(229.999)
+        waiting()
+        self.assertIs(app["ai_active_mailbox"], mailbox)
+        self.assertTrue(app["ai_worker_busy"])
+        self.assertLessEqual(app["root"].after.call_args.args[0], 2)
+
+        clock.set(230.0)
+        app["root"].after.call_args.args[1]()
+        self.assertIsNone(app["ai_active_mailbox"])
+        self.assertIsNone(app["ai_worker_after"])
+        self.assertFalse(app["ai_worker_busy"])
+        self.assertEqual(app["status"].set.call_args.args[0], scope_preview._AI_REVIEW_TIMEOUT_UNSENT)
+        self.assertFalse(app["ai_send_gate"].authorize(mailbox.request_token))
+        dispatch()
+        client.inspect.assert_not_called()
+        app["render_ai_result"].assert_not_called()
+
+    def test_deadline_starts_before_first_native_recheck_after_confirmation(self):
+        for native_verdict in (True, False):
+            with self.subTest(native_verdict=native_verdict):
+                app, client = self.fixture()
+                clock = app["review_test_clock"]
+
+                def source_check(*_args):
+                    clock.set(230.0)
+                    return native_verdict
+
+                def review(_root, _facts, *, is_current):
+                    clock.set(200.0)
+                    self.assertTrue(is_current())
+                    app["primary_display_scope_is_current"].side_effect = source_check
+                    return True
+
+                app["review_ai_request"].side_effect = review
+                app["inspect_with_ai"]("scope_reading")
+                self.assertEqual(app["status"].set.call_args.args[0], scope_preview._AI_REVIEW_TIMEOUT_UNSENT)
+                self.assertIsNone(app["ai_active_mailbox"])
+                self.assertFalse(app["ai_worker_busy"])
+                app["clear"].assert_not_called()
+                app["Thread"].assert_not_called()
+                client.inspect.assert_not_called()
+
+    def test_expiry_during_native_recheck_wins_before_transport_authorization(self):
+        app, client = self.fixture()
+        app["inspect_with_ai"]()
+        mailbox = app["ai_active_mailbox"]
+        expire = app["root"].after.call_args.args[1]
+        observed = []
+
+        def finish_native_check(*args, **kwargs):
+            unlocked = mailbox._lock.acquire(blocking=False)
+            observed.append(unlocked)
+            if not unlocked:
+                return False
+            mailbox._lock.release()
+            allowed = scope_preview.authorize_ai_transport(*args, **kwargs)
+            observed.append(allowed)
+            app["review_test_clock"].set(130.0)
+            expire()
+            return allowed
+
+        def inspect_provider(*_args, preflight_is_current, authorize_send, **_kwargs):
+            self.assertTrue(preflight_is_current())
+            observed.append(authorize_send())
+            return object()
+
+        client.inspect.side_effect = inspect_provider
+        app["authorize_ai_transport"] = finish_native_check
+        app["Thread"].call_args.kwargs["target"]()
+        self.assertEqual(observed, [True, True, False])
+        self.assertFalse(mailbox.send_authorized)
+        self.assertEqual(app["status"].set.call_args.args[0], scope_preview._AI_REVIEW_TIMEOUT_UNSENT)
+        self.assertFalse(app["ai_worker_busy"])
+        self.assertFalse(app["ai_review_endpoints"])
+        app["render_ai_result"].assert_not_called()
+
+    def test_authorized_timeout_keeps_endpoint_reserved_until_its_worker_finishes(self):
+        app, client = self.fixture()
+        app["monitor_vision_consent_changed"]()
+        app["active_page"] = "ai_assist"
+        app["canvas"].winfo_viewable.return_value = 0
+        clock = app["review_test_clock"]
+        app["inspect_with_ai"]("scope_reading")
+        mailbox = app["ai_active_mailbox"]
+        expired_poll = app["root"].after.call_args.args[1]
+        original_worker = app["Thread"].call_args.kwargs["target"]
+        steps = []
+
+        def inspect_provider(*_args, preflight_is_current, authorize_send, **_kwargs):
+            self.assertTrue(preflight_is_current())
+            self.assertTrue(authorize_send())
+            self.assertFalse(authorize_send())
+            clock.set(130.0)
+            expired_poll()
+            steps.append(app["status"].set.call_args.args[0])
+            self.assertIsNone(app["ai_active_mailbox"])
+            self.assertFalse(app["ai_worker_busy"])
+            app["active_page"] = "monitor"
+            app["canvas"].winfo_viewable.return_value = 1
+            app["vision_scope_reviewed"].set(True)
+            app["monitor_vision_consent_changed"]()
+            app["active_page"] = "ai_assist"
+            app["canvas"].winfo_viewable.return_value = 0
+            app["inspect_with_ai"]("scope_reading")
+            steps.append(app["status"].set.call_args.args[0])
+            app["Thread"].assert_called_once()
+            self.assertFalse(mailbox.publish((mailbox.request_token, object(), None, None)))
+            return object()
+
+        client.inspect.side_effect = inspect_provider
+        original_worker()
+        self.assertEqual(steps, [scope_preview._AI_REVIEW_TIMEOUT_AUTHORIZED, scope_preview._AI_REVIEW_ENDPOINT_BUSY])
+        self.assertFalse(app["ai_review_endpoints"])
+        app["render_ai_result"].assert_not_called()
+        with self.assertRaises(Empty):
+            mailbox.take()
+
+        app["inspect_with_ai"]("scope_reading")
+        fresh = app["ai_active_mailbox"]
+        self.assertIsNotNone(fresh)
+        self.assertIsNot(fresh, mailbox)
+        self.assertEqual(app["Thread"].call_count, 2)
+        expired_poll()
+        self.assertIs(app["ai_active_mailbox"], fresh)
+        self.assertTrue(app["ai_worker_busy"])
+
+    def test_result_waiting_in_mailbox_cannot_be_applied_at_the_deadline(self):
+        app, client = self.fixture()
+        app["inspect_with_ai"]()
+        mailbox = app["ai_active_mailbox"]
+
+        def inspect_provider(*_args, authorize_send, **_kwargs):
+            self.assertTrue(authorize_send())
+            return object()
+
+        client.inspect.side_effect = inspect_provider
+        app["Thread"].call_args.kwargs["target"]()
+        self.assertFalse(mailbox._results.empty())
+        app["review_test_clock"].set(130.0)
+        app["root"].after.call_args.args[1]()
+        self.assertEqual(app["status"].set.call_args.args[0], scope_preview._AI_REVIEW_TIMEOUT_AUTHORIZED)
+        self.assertIsNone(app["ai_inspection"])
+        self.assertIsNone(app["ai_active_mailbox"])
+        app["render_ai_result"].assert_not_called()
+
+    def test_deadline_reached_during_result_scope_check_discards_the_reply(self):
+        for native_verdict in (True, False):
+            with self.subTest(native_verdict=native_verdict):
+                app, client = self.fixture()
+                app["inspect_with_ai"]()
+                mailbox = app["ai_active_mailbox"]
+
+                def inspect_provider(*_args, authorize_send, **_kwargs):
+                    self.assertTrue(authorize_send())
+                    return object()
+
+                client.inspect.side_effect = inspect_provider
+                app["Thread"].call_args.kwargs["target"]()
+                self.assertFalse(mailbox._results.empty())
+                app["review_test_clock"].set(129.0)
+
+                def source_check(*_args):
+                    app["review_test_clock"].set(130.0)
+                    return native_verdict
+
+                app["primary_display_scope_is_current"].side_effect = source_check
+                app["root"].after.call_args.args[1]()
+                self.assertEqual(app["status"].set.call_args.args[0],
+                                 scope_preview._AI_REVIEW_TIMEOUT_AUTHORIZED)
+                self.assertIsNone(app["ai_active_mailbox"])
+                self.assertIsNone(app["ai_inspection"])
+                app["clear"].assert_not_called()
+                app["render_ai_result"].assert_not_called()
 
     def test_mask_labels_have_five_language_entries(self):
         # OpenAI-Codex_SourceCode01: the source key uses British spelling.

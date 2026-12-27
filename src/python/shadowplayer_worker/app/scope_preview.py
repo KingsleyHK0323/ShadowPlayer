@@ -17,7 +17,7 @@ from functools import wraps
 import hashlib
 import inspect
 import json
-from math import isfinite
+from math import ceil, isfinite
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -26,6 +26,7 @@ import sys
 import unicodedata
 from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
+from urllib.parse import urlsplit
 import uuid
 import webbrowser
 
@@ -1458,6 +1459,23 @@ def _pixel_union_area(rectangles):
             covered += end - start
         area += (right - left) * covered
     return area
+
+
+_VISION_REVIEW_IN_MONITOR = (
+    "Open Game Monitor to review the retained image before allowing a vision request."
+)
+_VISION_REVIEW_VISIBLE_PIXELS = (
+    "No usable pixels are visible. Open Game Monitor and select a region with visible pixels."
+)
+
+
+def _ai_model_is_verified(config, proof):
+    return config.provider != "ollama_local" or (
+        isinstance(proof, VerifiedLocalModel)
+        and proof.endpoint == config.endpoint
+        and proof.identity.name == config.model
+        and proof.modality == config.modality
+    )
 
 
 def visible_vision_pixel_count(frame_size, masks):
@@ -3613,10 +3631,34 @@ class OneShotSendGate:
             return True
 
 
+# OpenAI-Codex_SourceCode01: the UI deadline starts only after explicit confirmation.
+_AI_REVIEW_TIMEOUT = 30.0
+_AI_REVIEW_TIMEOUT_UNSENT = "The AI review timed out before sending. No image or observation was sent."
+_AI_REVIEW_TIMEOUT_AUTHORIZED = (
+    "ShadowPlayer stopped waiting for the AI review. The provider may have received this request. "
+    "Late replies will be ignored."
+)
+_AI_REVIEW_ENDPOINT_BUSY = "Previous authorized requests are still completing. No request was sent."
+
+
+def _ai_review_endpoint_key(endpoint):
+    if not isinstance(endpoint, str):
+        return None
+    try:
+        parsed = urlsplit(endpoint)
+        if parsed.scheme in ("http", "https") and parsed.hostname is not None:
+            port = parsed.port
+            return (parsed.scheme, parsed.hostname,
+                    port if port is not None else (443 if parsed.scheme == "https" else 80), parsed.path)
+    except ValueError:
+        pass
+    return None
+
+
 class AIRequestMailbox:
     """Keep one request's send and result slots separate from every later request."""
 
-    def __init__(self, request_token):
+    def __init__(self, request_token, *, clock=monotonic):
         if type(request_token) is not int or request_token < 0:
             raise ValueError("Invalid AI request token")
         self.request_token = request_token
@@ -3626,6 +3668,22 @@ class AIRequestMailbox:
         self._result_published = False
         self._cancelled = False
         self._send_authorized = False
+        self._clock = clock
+        self._deadline = None
+
+    def start_review_deadline(self):
+        # Only the UI owner starts the clock, before it schedules polling or the worker.
+        if self._deadline is not None:
+            raise RuntimeError("The AI review deadline was already started")
+        self._deadline = self._clock() + _AI_REVIEW_TIMEOUT
+
+    def deadline_reached(self):
+        return self._deadline is not None and self._clock() >= self._deadline
+
+    def poll_delay_ms(self):
+        if self._deadline is None:
+            return 100
+        return min(100, max(1, ceil((self._deadline - self._clock()) * 1000)))
 
     def claim_worker(self):
         with self._lock:
@@ -3643,10 +3701,10 @@ class AIRequestMailbox:
         if not callable(authorizer):
             return False
         with self._lock:
-            if (not self._worker_claimed or self._cancelled
-                    or self._send_authorized):
+            if (not self._worker_claimed or self._cancelled or self._send_authorized
+                    or self.deadline_reached()):
                 return False
-            if authorizer() is not True:
+            if authorizer() is not True or self.deadline_reached():
                 return False
             self._send_authorized = True
             return True
@@ -3664,8 +3722,8 @@ class AIRequestMailbox:
                 or (entry[3] is not None and type(entry[3]) is not str)):
             return False
         with self._lock:
-            if (not self._worker_claimed or self._cancelled
-                    or self._result_published):
+            if (not self._worker_claimed or self._cancelled or self._result_published
+                    or self.deadline_reached()):
                 return False
             try:
                 self._results.put_nowait(entry)
@@ -5619,12 +5677,17 @@ def _ollama_local_list_status(verified_count, omitted_count, translate):
     elif omitted_count:
         summary = translate("No installed model could be verified as local. No model was selected.")
     else:
-        return translate("No installed models were reported. No model was selected.")
+        summary = translate("No installed models were reported. No model was selected.")
 
     if omitted_count == 1:
-        return summary + " " + translate("One unverified entry was withheld.")
-    if omitted_count:
-        return summary + " " + translate("{0} unverified entries were withheld.").format(omitted_count)
+        summary += " " + translate("One unverified entry was withheld.")
+    elif omitted_count:
+        summary += " " + translate("{0} unverified entries were withheld.").format(omitted_count)
+    if not verified_count:
+        summary += " " + translate(
+            "Check that a supported local model is installed for this Ollama endpoint, "
+            "then choose List installed local models again."
+        )
     return summary
 
 
@@ -6417,10 +6480,15 @@ def main(argv=None, *, _dpi_context_active=False):
         return ""
 
     def unavailable_temporal_guidance():
-        if imitation_strategy.get() == "Temporal" and temporal_runtime_policy is None:
-            return ("Temporal remains selected but is unavailable. Imitate is disabled until a "
-                    "compatible temporal model is loaded; no PlayStyle fallback is used.")
-        return ""
+        if imitation_strategy.get() != "Temporal" or temporal_runtime_policy is not None:
+            return ""
+        guidance = (
+            "Temporal remains selected but is unavailable. Imitate is disabled until a "
+            "compatible temporal model is loaded; no PlayStyle fallback is used."
+        )
+        if getattr(model, "ready", False) is True:
+            guidance += "\nTo use the ready PlayStyle model, open Imitate and select PlayStyle (position model)."
+        return guidance
 
     def current_imitation_guidance():
         # OpenAI-Codex_SourceCode01: keep the raw source for live language changes.
@@ -7120,10 +7188,15 @@ def main(argv=None, *, _dpi_context_active=False):
     scene_category_history_opt_in = tk.BooleanVar(value=False)
     scene_category_history_text = tk.StringVar(value="")
     vision_scope_reviewed = tk.BooleanVar(value=False)
+    vision_review_rendered_frame = None
+    vision_review_guidance = tk.StringVar(value="")
+    monitor_vision_guidance = ttk.Label(
+        center, textvariable=vision_review_guidance, wraplength=320, justify="left", style="Muted.TLabel",
+    )
     vision_scope_review_check = ttk.Checkbutton(
         toolbar_bottom,
         text="I reviewed this selected image and its blacked-out exclusions; allow one vision request",
-        variable=vision_scope_reviewed,
+        variable=vision_scope_reviewed, command=lambda: monitor_vision_consent_changed(), state="disabled",
     )
     vision_scope_review_check.pack(side="left", anchor="w")
     canvas = tk.Canvas(center, width=720, height=420, takefocus=True,
@@ -7451,10 +7524,13 @@ def main(argv=None, *, _dpi_context_active=False):
         text="Use a paused frame. Complete both confirmed reads on the Game Monitor page without switching pages. Changing pages clears this comparison.",
         wraplength=1180, justify="left", style="Muted.TLabel",
     ).pack(anchor="w", pady=(0, 8), before=ai_page_toolbar)
+    ai_page_vision_guidance = ttk.Label(
+        ai_content, textvariable=vision_review_guidance, wraplength=520, justify="left", style="Muted.TLabel",
+    )
     ai_page_vision_check = ttk.Checkbutton(
         ai_page_toolbar,
         text="Reviewed selected image and blacked-out exclusions; allow one vision request",
-        variable=vision_scope_reviewed,
+        variable=vision_scope_reviewed, state="disabled",
     )
     ai_page_vision_check.pack(side="left", padx=5)
     ai_page_accept_button = ttk.Button(
@@ -8901,6 +8977,8 @@ def main(argv=None, *, _dpi_context_active=False):
     ai_active_mailbox = None
     ai_request_serial = 0
     ai_transport_slots = BoundedSemaphore(3)
+    ai_review_endpoints = set()
+    ai_review_endpoint_lock = Lock()
     ollama_local_discovery_slots = BoundedSemaphore(1)
     preview_results = Queue(maxsize=1)
     preview_lock = Lock()
@@ -10719,7 +10797,7 @@ def main(argv=None, *, _dpi_context_active=False):
         )
         if unavailable:
             summary = [
-                language.text(unavailable),
+                language.lines(unavailable),
                 language.text("Model source: {0} ({1} samples).").format(
                     source or language.text("in-memory Teach session"), sample_count,
                 ),
@@ -12897,25 +12975,118 @@ def main(argv=None, *, _dpi_context_active=False):
             ai_signal_binding, ai_result_request_token, ai_inspection, ai_visual_verification, context,
         )
 
+    # OpenAI-Codex_SourceCode01: enable consent only for the retained, rendered image.
+    def vision_review_image_problem():
+        if (frame is None or vision_review_rendered_frame != (id(frame), visual_frame_id)
+                or visual_scope_mode not in ("selected_window", "one_shot_region")
+                or crop_mode is not False or mask_mode is not False or not source_label
+                or not isinstance(source_rect, (tuple, list)) or len(source_rect) != 4
+                or not isinstance(source_size, (tuple, list)) or len(source_size) != 2
+                or any(type(value) is not int for value in (*source_rect, *source_size))):
+            return _VISION_REVIEW_IN_MONITOR
+        left, top, right, bottom = source_rect
+        if (not (0 <= left < right <= source_size[0] and 0 <= top < bottom <= source_size[1])
+                or (right - left, bottom - top) != tuple(frame.size)):
+            return _VISION_REVIEW_IN_MONITOR
+        try:
+            visible_vision_pixel_count(frame.size, vision_masks)
+        except (TypeError, ValueError, OverflowError):
+            return _VISION_REVIEW_VISIBLE_PIXELS
+        return ""
+
+    def update_vision_review_guidance(message):
+        if vision_review_guidance.get() == message:
+            return
+        vision_review_guidance.set(message)
+        for label, anchor in ((monitor_vision_guidance, canvas), (ai_page_vision_guidance, ai_page_toolbar)):
+            if message:
+                label.pack(before=anchor, anchor="w", pady=(0, 4))
+            else:
+                label.pack_forget()
+
+    # OpenAI-Codex_SourceCode01: new consent requires a visible part of the rendered preview.
+    def monitor_vision_consent_is_visible(*, require_image=True):
+        if active_page != "monitor":
+            return False
+        try:
+            if canvas.winfo_viewable() != 1:
+                return False
+            if not require_image:
+                return True
+            if photo is None:
+                return False
+            left = canvas.winfo_rootx() - canvas.canvasx(0)
+            top = canvas.winfo_rooty() - canvas.canvasy(0)
+            right, bottom = left + photo.width(), top + photo.height()
+            widget = canvas
+            reached_viewport = False
+            for _ in range(24):
+                inset = 0
+                if widget is canvas or widget is monitor_scroll_canvas:
+                    inset = sum(widget.winfo_pixels(widget.cget(option))
+                                for option in ("borderwidth", "highlightthickness"))
+                widget_x, widget_y = widget.winfo_rootx(), widget.winfo_rooty()
+                left, top = max(left, widget_x + inset), max(top, widget_y + inset)
+                right = min(right, widget_x + widget.winfo_width() - inset)
+                bottom = min(bottom, widget_y + widget.winfo_height() - inset)
+                if left >= right or top >= bottom:
+                    return False
+                if widget is monitor_scroll_canvas:
+                    reached_viewport = True
+                if widget is root:
+                    return reached_viewport
+                widget = widget.master
+                if widget is None:
+                    return False
+        except (AttributeError, tk.TclError, TypeError, ValueError):
+            return False
+        return False
+
+    def monitor_vision_consent_changed():
+        if vision_scope_reviewed.get() is True and not monitor_vision_consent_is_visible():
+            vision_scope_reviewed.set(False)
+            if monitor_vision_consent_is_visible(require_image=False):
+                reveal_monitor_keyboard_focus(vision_consent=True)
+                status.set("Review the selected image and blacked-out exclusions, then check the one-request vision consent box.")
+        update_ai_buttons()
+
     def update_ai_buttons():
         busy = ai_worker_busy or ai_review_busy or historical_review_busy
         scope_blocked = busy or mask_mode is not False
         can_inspect = frame is not None and not scope_blocked
+        vision_configured = ai_config is not None and ai_config.modality == "vision"
+        vision_scope_ready = False
+        vision_problem = ""
+        if (vision_configured and not scope_blocked and active_page in ("monitor", "ai_assist")
+                and _ai_model_is_verified(ai_config, ai_local_model_proof)):
+            vision_problem = vision_review_image_problem()
+            if not vision_problem and not _current_visual_source_is_current(target, source_label):
+                vision_problem = _VISION_REVIEW_IN_MONITOR
+            vision_scope_ready = not vision_problem
+        reviewed = vision_scope_reviewed.get() is True
+        if reviewed and not busy and not vision_scope_ready:
+            vision_scope_reviewed.set(False)
+            reviewed = False
+        can_send_vision = vision_scope_ready and reviewed
         can_review_signal = (
             can_inspect and ai_config is not None and signal_review_frame_fit(frame) == "exact"
+            and (not vision_configured or can_send_vision)
         )
         inspect_state = "normal" if can_review_signal else "disabled"
         ai_inspect_button.configure(state=inspect_state)
         ai_page_inspect_button.configure(state=inspect_state)
-        read_state = (
-            "normal" if can_inspect and ai_config is not None
-            and ai_config.modality == "vision" else "disabled"
-        )
+        read_state = "normal" if can_send_vision else "disabled"
         ai_read_button.configure(state=read_state)
         ai_page_read_button.configure(state=read_state)
-        consent_state = "disabled" if scope_blocked else "normal"
+        if vision_scope_ready and not reviewed and active_page == "ai_assist":
+            vision_problem = _VISION_REVIEW_IN_MONITOR
+        update_vision_review_guidance(vision_problem)
+        consent_state = (
+            "normal" if vision_scope_ready and monitor_vision_consent_is_visible(require_image=False)
+            else "disabled"
+        )
         vision_scope_review_check.configure(state=consent_state)
-        ai_page_vision_check.configure(state=consent_state)
+        ai_page_vision_check.configure(state="disabled")
         mask_cancel_button.configure(state="normal" if mask_mode is True else "disabled")
         suggestion = getattr(ai_inspection, "suggestion", None)
         actionable = (
@@ -15311,11 +15482,11 @@ def main(argv=None, *, _dpi_context_active=False):
         status.set(_VISUAL_KEYBOARD_RECORDING_HINT)
         return True
 
-    def reveal_monitor_keyboard_focus(event=None):
+    def reveal_monitor_keyboard_focus(event=None, *, vision_consent=False):
         nonlocal monitor_focus_scroll_active
         if monitor_focus_scroll_active or active_page != "monitor":
             return
-        widget = getattr(event, "widget", None)
+        widget = canvas if vision_consent else getattr(event, "widget", None)
         if widget not in (
                 visual_label_entry, visual_keyboard_focus_button,
                 visual_mouse_strength_scale, visual_mouse_strength_button,
@@ -15348,6 +15519,16 @@ def main(argv=None, *, _dpi_context_active=False):
             else:
                 target_width = max(1, widget.winfo_width())
                 target_height = max(1, widget.winfo_height())
+            if vision_consent:
+                # Keep the checkbox and the leading part of the image reachable together.
+                image_top = target_top - canvas.canvasy(0)
+                image_left = target_left - canvas.canvasx(0)
+                target_top = min(image_top, monitor_scroll_canvas.canvasy(
+                    vision_scope_review_check.winfo_rooty() - viewport_root_y,
+                ))
+                target_height = image_top - target_top + min(target_height, max(1, viewport_height // 4), 64)
+                target_left = image_left
+                target_width = min(target_width, max(1, viewport_width // 4), 64)
             target_right = target_left + target_width
             target_bottom = target_top + target_height
             view_left = monitor_scroll_canvas.canvasx(0)
@@ -17921,10 +18102,11 @@ def main(argv=None, *, _dpi_context_active=False):
             if previous_page == "ai_assist" and frame is not None:
                 status.set("AI assist closed. The selected frame is retained but preview remains stopped; choose Start preview to resume.")
                 update_monitor_buttons()
+                update_ai_buttons()
             else:
                 refresh()
         elif page == "ai_assist":
-            update_ai_scope_summary()
+            update_ai_buttons()
             if frame is None:
                 status.set("No AI scope is active. Return to Game Monitor and explicitly allow a window or display region.")
         elif page == "learning_data":
@@ -20212,28 +20394,46 @@ def main(argv=None, *, _dpi_context_active=False):
             return False
 
     def show():
-        nonlocal photo
-        canvas.update_idletasks()
-        display_size = (max(320, canvas.winfo_width() - 8), max(180, canvas.winfo_height() - 8))
-        canvas.delete("all")
-        with frame.copy() as small:
-            small.thumbnail(display_size, Image.Resampling.LANCZOS)
-            photo = ImageTk.PhotoImage(small)
-        canvas.create_image(0, 0, anchor="nw", image=photo)
-        scale_x = photo.width() / frame.width
-        scale_y = photo.height() / frame.height
-        for left, top, right, bottom in vision_masks:
-            canvas.create_rectangle(
-                left * scale_x, top * scale_y, right * scale_x, bottom * scale_y,
-                fill="#000000", outline="#FF756C", width=2,
-            )
-        selected_region = visual_project.region_selection
-        if selected_region is not None:
-            left, top, right, bottom = selected_region.bounds
-            canvas.create_rectangle(
-                left * scale_x, top * scale_y, right * scale_x, bottom * scale_y,
-                outline="#87F4EF", width=2, dash=(5, 3), tags="visual-region",
-            )
+        nonlocal photo, vision_review_rendered_frame
+        try:
+            # Idle layout may dispatch callbacks while the previous preview is still intact.
+            canvas.update_idletasks()
+            previous_render = vision_review_rendered_frame
+            vision_review_rendered_frame = None
+            display_size = (max(320, canvas.winfo_width() - 8), max(180, canvas.winfo_height() - 8))
+            canvas.delete("all")
+            with frame.copy() as small:
+                small.thumbnail(display_size, Image.Resampling.LANCZOS)
+                photo = ImageTk.PhotoImage(small)
+            canvas.create_image(0, 0, anchor="nw", image=photo)
+            scale_x = photo.width() / frame.width
+            scale_y = photo.height() / frame.height
+            for left, top, right, bottom in vision_masks:
+                canvas.create_rectangle(
+                    left * scale_x, top * scale_y, right * scale_x, bottom * scale_y,
+                    fill="#000000", outline="#FF756C", width=2,
+                )
+            selected_region = visual_project.region_selection
+            if selected_region is not None:
+                left, top, right, bottom = selected_region.bounds
+                canvas.create_rectangle(
+                    left * scale_x, top * scale_y, right * scale_x, bottom * scale_y,
+                    outline="#87F4EF", width=2, dash=(5, 3), tags="visual-region",
+                )
+            rendered_frame = (id(frame), visual_frame_id)
+            if previous_render != rendered_frame and vision_scope_reviewed.get() is True:
+                vision_scope_reviewed.set(False)
+            vision_review_rendered_frame = rendered_frame
+        except Exception:
+            vision_review_rendered_frame = None
+            try:
+                if vision_scope_reviewed.get() is True:
+                    vision_scope_reviewed.set(False)
+                canvas.delete("all")
+                update_ai_buttons()
+            except tk.TclError:
+                pass  # The window may already be gone. Preserve the redraw error.
+            raise
         max_x = max(0, frame.width - ANALYSIS_SIZE[0])
         max_y = max(0, frame.height - ANALYSIS_SIZE[1])
         enabled = frame.width >= ANALYSIS_SIZE[0] and frame.height >= ANALYSIS_SIZE[1]
@@ -20919,6 +21119,7 @@ def main(argv=None, *, _dpi_context_active=False):
         narrow_gesture_snapshot = None
         fixed_crop_snapshot = retained_scope_snapshot()
         crop_mode = True
+        update_ai_buttons()
         canvas.delete("outline")
         status.set(
             "Click the 480x300 box's upper-left corner, or enter exact x/y offsets below. "
@@ -21837,6 +22038,18 @@ def main(argv=None, *, _dpi_context_active=False):
         ai_worker_after = None
         return True
 
+    def expire_ai_review(mailbox):
+        if ai_active_mailbox is not mailbox or not mailbox.deadline_reached():
+            return False
+        sent = mailbox.cancel()
+        ai_send_gate.revoke(mailbox.request_token)
+        if finish_ai_request(mailbox):
+            message = _AI_REVIEW_TIMEOUT_AUTHORIZED if sent else _AI_REVIEW_TIMEOUT_UNSENT
+            ai_text.set(message)
+            status.set(message)
+            update_ai_buttons()
+        return True
+
     def poll_ai(mailbox, scope_generation, review_ticket):
         nonlocal ai_worker_busy, ai_worker_after, ai_inspection, ai_observation, ai_reviewed
         nonlocal ai_worker_scope, ai_active_mailbox, ai_worker_token, ai_result_request_token
@@ -21847,6 +22060,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 or not session.accepts_result(scope_generation)):
             return
         ai_worker_after = None
+        if expire_ai_review(mailbox):
+            return
         if not ai_review_epoch.current(review_ticket):
             mailbox.cancel()
             ai_send_gate.revoke(request_token)
@@ -21857,9 +22072,11 @@ def main(argv=None, *, _dpi_context_active=False):
         try:
             token, result, observation, error_text = mailbox.take()
         except Empty:
+            if expire_ai_review(mailbox):
+                return
             try:
                 ai_worker_after = root.after(
-                    100, lambda current=mailbox, generation=scope_generation:
+                    mailbox.poll_delay_ms(), lambda current=mailbox, generation=scope_generation:
                     poll_ai(current, generation, review_ticket),
                 )
             except Exception:
@@ -21869,15 +22086,13 @@ def main(argv=None, *, _dpi_context_active=False):
                     ai_text.set("AI response delivery failed closed.")
                     update_ai_buttons()
             return
-        if token != request_token or ai_active_mailbox is not mailbox:
+        if token != request_token or ai_active_mailbox is not mailbox or expire_ai_review(mailbox):
             return
         request_scope = ai_worker_scope
-        if not finish_ai_request(mailbox, delivered=True):
-            discard_numeric_reading_request(request_token)
-            return
         if request_scope is None:
-            clear("AI result discarded because its authorized source snapshot expired.")
-            discard_numeric_reading_request(request_token)
+            if finish_ai_request(mailbox):
+                clear("AI result discarded because its authorized source snapshot expired.")
+                discard_numeric_reading_request(request_token)
             return
         (request_target, request_source, request_frame, request_rect,
          request_source_size, request_display_geometry, request_display_dpi_window,
@@ -21892,26 +22107,38 @@ def main(argv=None, *, _dpi_context_active=False):
                 request_target, request_source, request_display_geometry,
                 request_source_size, request_display_dpi_window,
             )
-        if not ai_result_scope_is_current(
-                session, scope_generation, api, request_target, target,
-                request_source, source_label, frame, request_frame,
-                tuple(source_rect) if source_rect is not None else None, request_rect,
-                tuple(source_size) if source_size is not None else None, request_source_size,
-                tuple(vision_masks), request_masks, ai_config, request_config,
-                source_is_current=poll_request_visual_source_is_current,
-        ):
-            clear("AI result discarded because foreground, source, or request scope changed.")
-            discard_numeric_reading_request(request_token)
+        if expire_ai_review(mailbox):
+            return
+        result_scope_current = ai_result_scope_is_current(
+            session, scope_generation, api, request_target, target,
+            request_source, source_label, frame, request_frame,
+            tuple(source_rect) if source_rect is not None else None, request_rect,
+            tuple(source_size) if source_size is not None else None, request_source_size,
+            tuple(vision_masks), request_masks, ai_config, request_config,
+            source_is_current=poll_request_visual_source_is_current,
+        )
+        if ai_active_mailbox is not mailbox or expire_ai_review(mailbox):
+            return
+        if not result_scope_current:
+            if finish_ai_request(mailbox):
+                clear("AI result discarded because foreground, source, or request scope changed.")
+                discard_numeric_reading_request(request_token)
             return
         if (visual_frame_id != request_frame_id
                 or visual_frame_captured_at_ms != request_frame_captured_at_ms):
-            clear("AI result discarded because its captured frame is no longer current.")
-            discard_numeric_reading_request(request_token)
+            if finish_ai_request(mailbox):
+                clear("AI result discarded because its captured frame is no longer current.")
+                discard_numeric_reading_request(request_token)
             return
+        def finish_delivery():
+            return not expire_ai_review(mailbox) and finish_ai_request(mailbox, delivered=True)
+
         if (request_purpose == "scope_reading"
                 and request_baseline_revision != reading_baseline_revision):
             request_change_summary = None
         if error_text:
+            if not finish_delivery():
+                return
             ai_result_request_token = None
             ai_visual_verification = None
             safe_error = _safe_configured_text(error_text, (request_config.api_key,)
@@ -21924,6 +22151,8 @@ def main(argv=None, *, _dpi_context_active=False):
         if result is not None:
             configured_secrets = (request_config.api_key,) if request_config.api_key else ()
             if visual_response_contains_configured_secret(result, configured_secrets):
+                if not finish_delivery():
+                    return
                 ai_inspection = ai_observation = None
                 ai_visual_verification = None
                 ai_reviewed = False
@@ -21968,6 +22197,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 elif result_modality != "text":
                     raise ValueError("The response mode did not match the confirmed request")
             except ScopeMaskIntersectionError:
+                if not finish_delivery():
+                    return
                 ai_inspection = ai_observation = None
                 ai_visual_verification = None
                 ai_reviewed = False
@@ -21981,6 +22212,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 discard_numeric_reading_request(request_token)
                 return
             except Exception:
+                if not finish_delivery():
+                    return
                 ai_inspection = ai_observation = None
                 ai_visual_verification = None
                 ai_reviewed = False
@@ -21994,6 +22227,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 discard_numeric_reading_request(request_token)
                 return
         elif request_config.modality == "vision":
+            if not finish_delivery():
+                return
             ai_inspection = ai_observation = None
             ai_visual_verification = None
             ai_reviewed = False
@@ -22002,6 +22237,8 @@ def main(argv=None, *, _dpi_context_active=False):
             status.set("No result was applied or retried.")
             update_ai_buttons()
             discard_numeric_reading_request(request_token)
+            return
+        if not finish_delivery():
             return
         ai_inspection, ai_observation = result, observation
         ai_visual_verification = verification
@@ -22180,17 +22417,12 @@ def main(argv=None, *, _dpi_context_active=False):
         if ai_config is None:
             status.set("Configure a local or cloud model first. No request was sent.")
             return
-        if ai_config.provider == "ollama_local":
-            proof = ai_local_model_proof
-            if (not isinstance(proof, VerifiedLocalModel)
-                    or proof.endpoint != ai_config.endpoint
-                    or proof.identity.name != ai_config.model
-                    or proof.modality != ai_config.modality):
-                status.set(
-                    "List installed local models, choose Use selected local model, and keep that selection in memory. "
-                    "No model request was sent."
-                )
-                return
+        if not _ai_model_is_verified(ai_config, ai_local_model_proof):
+            status.set(
+                "List installed local models, choose Use selected local model, and keep that selection in memory. "
+                "No model request was sent."
+            )
+            return
         if frame is None or source_rect is None or source_size is None or source_label is None:
             status.set("Retain and select one authorized image region first.")
             return
@@ -22205,21 +22437,28 @@ def main(argv=None, *, _dpi_context_active=False):
                 primary_display_dpi_window[0]):
             status.set("The selected image is not ready for AI review.")
             return
-        if ai_config.modality == "vision" and not vision_scope_reviewed.get():
-            status.set("Review the selected image and blacked-out exclusions, then check the one-request vision consent box.")
+        if ai_config.modality == "vision":
+            vision_problem = vision_review_image_problem()
+            if vision_problem:
+                if vision_scope_reviewed.get() is True:
+                    vision_scope_reviewed.set(False)
+                status.set(vision_problem)
+                update_ai_buttons()
+                return
+            if vision_scope_reviewed.get() is not True:
+                status.set("Review the selected image and blacked-out exclusions, then check the one-request vision consent box.")
+                return
+        endpoint_key = _ai_review_endpoint_key(ai_config.endpoint)
+        if endpoint_key is None:
+            status.set(REVIEW_ERROR)
+            return
+        with ai_review_endpoint_lock:
+            endpoint_busy = endpoint_key in ai_review_endpoints
+        if endpoint_busy:
+            status.set(_AI_REVIEW_ENDPOINT_BUSY)
             return
         request_frame_size = tuple(frame.size)
         request_masks = tuple(vision_masks)
-        if ai_config.modality == "vision":
-            try:
-                visible_vision_pixel_count(request_frame_size, request_masks)
-            except (TypeError, ValueError, OverflowError):
-                try:
-                    vision_scope_reviewed.set(False)
-                except Exception:
-                    pass
-                status.set("No vision request was prepared because the selected crop has no valid unmasked pixels.")
-                return
         # Keep only the previous read-only locator context for a declined scope read.
         # OpenAI-Codex_SourceCode05
         previous_location = None
@@ -22288,7 +22527,7 @@ def main(argv=None, *, _dpi_context_active=False):
             )
         else:
             clear_numeric_reading()
-        mailbox = AIRequestMailbox(request_token)
+        mailbox = AIRequestMailbox(request_token, clock=monotonic)
         ai_active_mailbox = mailbox
         if purpose == "scope_reading" and scene_category_history_opt_in.get() is True:
             scene_history_ticket[0] = (
@@ -22359,9 +22598,10 @@ def main(argv=None, *, _dpi_context_active=False):
 
         def request_scope_is_current():
             return (
-                ai_review_epoch.current(review_ticket)
+                not mailbox.deadline_reached() and ai_review_epoch.current(review_ticket)
                 and ai_active_mailbox is mailbox and ai_worker_token == request_token
                 and ai_worker_busy and request_visual_snapshot_is_current()
+                and not mailbox.deadline_reached()
                 and (request_config.provider != "ollama_local" or (
                     isinstance(request_local_model_proof, VerifiedLocalModel)
                     and ai_local_model_proof is request_local_model_proof
@@ -22485,10 +22725,17 @@ def main(argv=None, *, _dpi_context_active=False):
             )
 
         confirmed = review_ai_request(root, request_review, is_current=review_is_current)
+        if confirmed is True:
+            mailbox.start_review_deadline()
 
         if not request_scope_is_current():
+            if expire_ai_review(mailbox):
+                return
             if ai_active_mailbox is mailbox:
-                if not _current_visual_source_is_current(target, source_label):
+                source_current = _current_visual_source_is_current(target, source_label)
+                if expire_ai_review(mailbox):
+                    return
+                if not source_current:
                     clear("Foreground or selected source authorization changed; scope was cleared.")
                 elif finish_ai_request(mailbox):
                     status.set("Review closed. The selection or settings changed. No request was sent.")
@@ -22517,10 +22764,12 @@ def main(argv=None, *, _dpi_context_active=False):
             return
 
         if not request_scope_is_current():
+            if expire_ai_review(mailbox):
+                return
             if ai_active_mailbox is mailbox:
                 clear("Foreground, source, or request scope changed before sending; scope was cleared.")
             return
-        if request_config.modality == "vision" and not vision_scope_reviewed.get():
+        if request_config.modality == "vision" and vision_scope_reviewed.get() is not True:
             status.set("The selected scope changed during confirmation. No image was sent.")
             if finish_ai_request(mailbox):
                 update_ai_buttons()
@@ -22533,11 +22782,15 @@ def main(argv=None, *, _dpi_context_active=False):
         try:
             ai_text.set("One explicitly confirmed model request is in progress…")
             if not request_scope_is_current():
-                if finish_ai_request(mailbox):
+                if not expire_ai_review(mailbox) and finish_ai_request(mailbox):
                     update_ai_buttons()
+                return
+            if expire_ai_review(mailbox):
                 return
             ai_send_gate.arm(request_token)
             update_ai_buttons()
+            if expire_ai_review(mailbox):
+                return
         except Exception:
             ai_send_gate.revoke(request_token)
             mailbox.cancel()
@@ -22554,46 +22807,60 @@ def main(argv=None, *, _dpi_context_active=False):
                     pass
             return
 
+        def send_scope_is_current():
+            return (not mailbox.deadline_reached() and request_scope_is_current()
+                    and not mailbox.deadline_reached())
+
+        def report_review_transport_busy():
+            ai_send_gate.revoke(request_token)
+            mailbox.publish((request_token, None, None, _AI_REVIEW_ENDPOINT_BUSY))
+
         def request_once():
-            if not mailbox.claim_worker():
+            if not mailbox.claim_worker() or mailbox.deadline_reached():
                 return
             if not ai_transport_slots.acquire(blocking=False):
-                ai_send_gate.revoke(request_token)
-                mailbox.publish((
-                    request_token, None, None,
-                    "Previous authorized requests are still completing. No request was sent.",
-                ))
+                report_review_transport_busy()
                 return
+            with ai_review_endpoint_lock:
+                endpoint_acquired = endpoint_key not in ai_review_endpoints
+                if endpoint_acquired:
+                    ai_review_endpoints.add(endpoint_key)
+            if not endpoint_acquired:
+                ai_transport_slots.release()
+                report_review_transport_busy()
+                return
+            entry = None
             try:
-                if not request_scope_is_current():
+                if not send_scope_is_current():
                     raise PermissionError("Foreground or selected source authorization changed before sending")
                 if not request_reading_reference_is_current():
                     raise PermissionError("The local comparison reference changed before sending")
 
                 def authorize_after_preflight():
-                    def authorize_current_scope():
-                        try:
-                            if (request_scope_is_current() is not True
-                                    or request_reading_reference_is_current() is not True):
-                                return False
-                            authorized = authorize_ai_transport(
-                                ai_send_gate, request_token, api, request_target, request_source,
-                                source_is_current=request_visual_source_is_current,
-                            )
-                            if authorized is not True or not ai_review_epoch.current(review_ticket):
-                                ai_send_gate.revoke(request_token)
-                                return False
-                            return True
-                        except Exception:
-                            ai_send_gate.revoke(request_token)
+                    # Native scope checks can block. Only the final local decision uses the mailbox lock.
+                    sent = False
+                    try:
+                        if not send_scope_is_current() or not request_reading_reference_is_current():
                             return False
-                    return mailbox.authorize_send(authorize_current_scope)
+                        if not authorize_ai_transport(
+                            ai_send_gate, request_token, api, request_target, request_source,
+                            source_is_current=request_visual_source_is_current,
+                        ):
+                            return False
+                        sent = mailbox.authorize_send(lambda: (
+                            ai_review_epoch.current(review_ticket)
+                            and request_reading_reference_is_current()
+                        ))
+                        return sent
+                    finally:
+                        if not sent:
+                            ai_send_gate.revoke(request_token)
 
                 result = request_client.inspect(
                     image_png, context, confirmed=True,
                     purpose=purpose,
                     prepared_request=prepared_request,
-                    preflight_is_current=request_scope_is_current,
+                    preflight_is_current=send_scope_is_current,
                     local_expected_identity=(
                         request_local_model_proof.identity
                         if isinstance(request_local_model_proof, VerifiedLocalModel) else None
@@ -22604,6 +22871,8 @@ def main(argv=None, *, _dpi_context_active=False):
                     ),
                     authorize_send=authorize_after_preflight,
                 )
+                if mailbox.deadline_reached():
+                    return
                 if (not session.accepts_result(scope_generation)
                         or not request_visual_source_is_current()):
                     entry = (
@@ -22627,13 +22896,20 @@ def main(argv=None, *, _dpi_context_active=False):
                 )
                 entry = (request_token, None, None, safe_detail)
             finally:
-                ai_transport_slots.release()
-            mailbox.publish(entry)
+                try:
+                    if entry is not None:
+                        mailbox.publish(entry)
+                finally:
+                    with ai_review_endpoint_lock:
+                        ai_review_endpoints.discard(endpoint_key)
+                    ai_transport_slots.release()
 
+        if ai_active_mailbox is not mailbox or expire_ai_review(mailbox):
+            return
         request_thread = None
         try:
             ai_worker_after = root.after(
-                100, lambda current=mailbox, generation=scope_generation, ticket=review_ticket:
+                mailbox.poll_delay_ms(), lambda current=mailbox, generation=scope_generation, ticket=review_ticket:
                 poll_ai(current, generation, ticket),
             )
             request_thread = Thread(target=request_once, daemon=True)
@@ -24349,6 +24625,7 @@ def main(argv=None, *, _dpi_context_active=False):
     canvas.bind("<B1-Motion>", drag)
     canvas.bind("<ButtonRelease-1>", finish)
     canvas.bind("<Motion>", drag)
+    canvas.bind("<Map>", lambda _event: update_ai_buttons(), add="+")
     canvas.bind("<FocusIn>", visual_canvas_focus_in)
     canvas.bind("<FocusIn>", reveal_monitor_keyboard_focus, add="+")
     visual_label_entry.bind("<FocusIn>", reveal_monitor_keyboard_focus, add="+")

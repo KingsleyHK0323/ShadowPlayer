@@ -386,9 +386,15 @@ class _LinuxXI2CanvasStream:
             self._display.sync()
             if self._errors:
                 raise OSError("XI2 canvas event selection failed")
+            self._subscribed_sources = frozenset(source for source, _allowed in self._bindings.values())
         except Exception:
             self.close()
             raise
+
+    @property
+    def subscribed_sources(self) -> frozenset[str]:
+        """Return source groups verified and subscribed when this stream opened."""
+        return self._subscribed_sources
 
     def _query_bound_device(self, device_id):
         try:

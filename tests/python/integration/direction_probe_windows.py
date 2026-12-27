@@ -36,6 +36,32 @@ _UP_FLAGS = _DOWN_FLAGS | (1 << 30) | (1 << 31)
 _WM_CLOSE = 0x0010
 _WM_QUIT = 0x0012
 _WINDOW_DESTRUCTION = frozenset({0x0002, 0x0082})  # WM_DESTROY, WM_NCDESTROY
+_WINDOW_LIFECYCLE = _WINDOW_DESTRUCTION | {_WM_CLOSE, _WM_QUIT}
+_THREAD_MESSAGES = -1
+_PM_NOREMOVE = 0
+_PM_REMOVE = 1
+_QUEUE_LIMIT = 128
+_KEY_RANGE = (_KEY_DOWN, 0x0109)
+_OTHER_INPUT_RANGES = (
+    (0x00A0, 0x00AD),  # Non-client mouse input.
+    (0x00FE, 0x00FF),  # Raw input and device changes.
+    (0x010D, 0x010F),  # IME composition.
+    (0x0119, 0x011A),  # Gestures.
+    (0x0200, 0x020E),  # Client mouse input.
+    (0x0240, 0x024F),  # Touch and pointer input.
+    (0x0251, 0x0253),  # Pointer routing.
+    (0x0286, 0x0286),  # IME character.
+    (0x0290, 0x0291),  # IME keys.
+    (0x02A0, 0x02A3),  # Mouse hover and leave.
+    (0x0312, 0x0312),  # Hotkey.
+    (0x0319, 0x0319),  # AppCommand.
+)
+_REGISTERED_RANGE = (0xC000, 0xFFFF)
+_QUEUE_AUDIT_RANGES = (
+    _KEY_RANGE, *_OTHER_INPUT_RANGES,
+    *((message, message) for message in sorted(_WINDOW_LIFECYCLE)),
+    _REGISTERED_RANGE,
+)
 _PASSIVE_NOTICES = frozenset({
     0x0000,  # WM_NULL
     0x0015,  # WM_SYSCOLORCHANGE
@@ -60,6 +86,10 @@ _RECEIVER_EXIT_PHASES = {
     39: "child_lifecycle",
     40: "child_protocol",
     41: "child_teardown",
+    42: "child_q_hwnd",
+    43: "child_q_thread",
+    44: "child_q_limit",
+    45: "child_q_reg",
 }
 _RECEIVER_PHASE_EXITS = {phase: code for code, phase in _RECEIVER_EXIT_PHASES.items()}
 
@@ -221,12 +251,63 @@ def _read_receiver(child, lines, deadline, phase, *, closed_phase=None):
 
 
 def _other_receiver_input(message):
-    return (
-        0x00A0 <= message <= 0x00AD  # Non-client mouse input.
-        or 0x0200 <= message <= 0x020E  # Client mouse input.
-        or 0x0240 <= message <= 0x024F  # Touch and pointer input.
-        or message in (0x00FF, 0x0119, 0x011A, 0x0319)  # Raw input, gestures, and AppCommand.
-    )
+    return any(first <= message <= last for first, last in _OTHER_INPUT_RANGES)
+
+
+def _reject_outside_receiver(message):
+    code = message.message
+    if code in _WINDOW_LIFECYCLE:
+        raise DirectionProbeFailure("child_lifecycle")
+    if _KEY_RANGE[0] <= code <= _KEY_RANGE[1] or _other_receiver_input(code):
+        raise DirectionProbeFailure("child_input")
+    if _REGISTERED_RANGE[0] <= code <= _REGISTERED_RANGE[1]:
+        raise DirectionProbeFailure("child_q_reg")
+    raise DirectionProbeFailure("child_q_hwnd" if message.hwnd else "child_q_thread")
+
+
+def _drain_receiver_queue(handle, peek_message, dispatch_message, check_violation):
+    """Drain the receiver in queue order and audit other destinations without removing their messages."""
+    remaining = _QUEUE_LIMIT
+
+    def checked_peek(window, first, last, mode):
+        nonlocal remaining
+        if remaining == 0:
+            raise DirectionProbeFailure("child_q_limit")
+        remaining -= 1
+        result = peek_message(window, first, last, mode)
+        # The OS can deliver sent messages during PeekMessageW, even when no queued message matches.
+        check_violation()
+        if result is not None and result.message == _WM_QUIT:
+            raise DirectionProbeFailure("child_lifecycle")
+        return result
+
+    while True:
+        receiver_message = checked_peek(handle, 0, 0, _PM_REMOVE)
+        if receiver_message is not None:
+            # PeekMessageW may include child HWNDs even when given a specific HWND.
+            if receiver_message.hwnd != handle:
+                _reject_outside_receiver(receiver_message)
+            dispatch_message(receiver_message)
+            check_violation()
+            continue
+
+        thread_message = checked_peek(_THREAD_MESSAGES, 0, 0, _PM_REMOVE)
+        if thread_message is not None:
+            if thread_message.hwnd or thread_message.message not in _PASSIVE_NOTICES:
+                _reject_outside_receiver(thread_message)
+            continue
+
+        for first, last in _QUEUE_AUDIT_RANGES:
+            queued = checked_peek(None, first, last, _PM_NOREMOVE)
+            if queued is None:
+                continue
+            if queued.hwnd != handle or not first <= queued.message <= last:
+                _reject_outside_receiver(queued)
+            # New receiver traffic arrived during the audit. Drain it through the unfiltered
+            # receiver path so that a ranged peek cannot reorder it with other receiver messages.
+            break
+        else:
+            return
 
 
 def _receive_left(commands, output):
@@ -282,18 +363,22 @@ def _receive_left_in_dpi_context(user, commands, output):
     peek = _bind(user, "PeekMessageW", wt.BOOL, ct.POINTER(Message), wt.HWND,
                  wt.UINT, wt.UINT, wt.UINT)
     dispatch = _bind(user, "DispatchMessageW", ct.c_ssize_t, ct.POINTER(Message))
+    in_send_message = _bind(user, "InSendMessageEx", wt.DWORD, wt.LPVOID)
     module = _bind(ct.WinDLL("kernel32", use_last_error=True), "GetModuleHandleW",
                    wt.HMODULE, wt.LPCWSTR)
     events = []
     armed = False
     violation = None
     closing = False
+    queued_key = None
 
     @window_proc_type
     def receive(handle, message, key, flags):
-        nonlocal violation
-        if 0x0100 <= message <= 0x0109:
-            if not armed or key != _LEFT:
+        nonlocal queued_key, violation
+        if _KEY_RANGE[0] <= message <= _KEY_RANGE[1]:
+            current_key, queued_key = queued_key, None
+            if (current_key != (handle, message, key, flags) or in_send_message(None)
+                    or not armed or key != _LEFT):
                 violation = violation or "child_input"
             elif (message == _KEY_DOWN and not events
                   and flags & 0xFFFFFFFF == _DOWN_FLAGS and foreground() == handle):
@@ -324,24 +409,27 @@ def _receive_left_in_dpi_context(user, commands, output):
     if not handle:
         raise DirectionProbeFailure("child_create")
 
+    def peek_message(window, first, last, mode):
+        message = Message()
+        return message if peek(ct.byref(message), window, first, last, mode) else None
+
+    def dispatch_receiver_message(message):
+        nonlocal queued_key
+        if _KEY_RANGE[0] <= message.message <= _KEY_RANGE[1]:
+            queued_key = (message.hwnd, message.message, message.wParam, message.lParam)
+        try:
+            dispatch(ct.byref(message))
+        finally:
+            queued_key = None
+
+    def check_violation():
+        if violation is not None:
+            raise DirectionProbeFailure(violation)
+
     def drain_window_messages():
-        for _ in range(128):
-            message = Message()
-            queued = peek(ct.byref(message), None, 0, 0, 1)  # PM_REMOVE; also dispatches sent messages.
-            if violation is not None:
-                raise DirectionProbeFailure(violation)
-            if not queued:
-                return
-            if message.message == _WM_QUIT:
-                raise DirectionProbeFailure("child_lifecycle")
-            if message.hwnd == handle:
-                dispatch(ct.byref(message))
-                if violation is not None:
-                    raise DirectionProbeFailure(violation)
-            elif message.message not in _PASSIVE_NOTICES:
-                raise DirectionProbeFailure("child_queue")
-            # A passive notification for another HWND or this thread needs no dispatch.
-        raise DirectionProbeFailure("child_queue")
+        _drain_receiver_queue(
+            handle, peek_message, dispatch_receiver_message, check_violation,
+        )
 
     probe_finished = False
     try:

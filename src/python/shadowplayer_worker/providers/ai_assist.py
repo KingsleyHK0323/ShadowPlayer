@@ -6,6 +6,7 @@ import base64
 from dataclasses import dataclass, field
 from enum import Enum
 import hashlib
+from http.client import HTTPException, HTTPMessage
 from ipaddress import ip_address
 from io import BytesIO
 import json
@@ -537,6 +538,82 @@ class _RejectRedirects(HTTPRedirectHandler):
         return None
 
 
+# OpenAI-Codex_SourceCode03: check the default Ollama chat reply before using its JSON.
+class _OllamaLocalReplyError(ProviderError):
+    def __init__(self, code, *, status=None):
+        self.code = code
+        if status is not None:
+            message = f"Model endpoint returned HTTP {status}"
+        elif code is HistoricalReviewFailureCode.RESPONSE_TOO_LARGE:
+            message = "The model response exceeded 256 KiB"
+        else:
+            message = "The endpoint returned an unsupported chat response"
+        super().__init__(message)
+
+
+# OpenAI-Codex_SourceCode03: validate the whole media type, including quoted parameters.
+_OLLAMA_CHAT_HTTP_TOKEN = r"[!#$%&'*+\-.^_\x60|~0-9A-Za-z]+"
+_OLLAMA_CHAT_QUOTED_STRING = r'"(?:[\t !\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*"'
+_OLLAMA_CHAT_JSON_CONTENT_TYPE = re.compile(
+    rf"[ \t]*application/json[ \t]*(?:;[ \t]*(?:{_OLLAMA_CHAT_HTTP_TOKEN}="
+    rf"(?:{_OLLAMA_CHAT_HTTP_TOKEN}|{_OLLAMA_CHAT_QUOTED_STRING})[ \t]*)?)*",
+    re.ASCII | re.IGNORECASE,
+)
+
+
+def _read_ollama_local_chat_reply(response) -> bytes:
+    invalid = HistoricalReviewFailureCode.RESPONSE_UNVERIFIED
+    too_large = HistoricalReviewFailureCode.RESPONSE_TOO_LARGE
+    status = getattr(response, "status", None)
+    if type(status) is not int or not 100 <= status <= 599:
+        raise _OllamaLocalReplyError(invalid)
+    if status != 200:
+        raise _OllamaLocalReplyError(HistoricalReviewFailureCode.CONNECTION_OR_HTTP_FAILURE, status=status)
+
+    headers = getattr(response, "headers", None)
+    if not isinstance(headers, HTTPMessage) or headers.defects:
+        raise _OllamaLocalReplyError(invalid)
+    content_types = headers.get_all("Content-Type", ())
+    if (len(content_types) != 1 or not isinstance(content_types[0], str)
+            or not _OLLAMA_CHAT_JSON_CONTENT_TYPE.fullmatch(content_types[0]):
+        raise _OllamaLocalReplyError(invalid)
+
+    lengths = headers.get_all("Content-Length", ())
+    encodings = headers.get_all("Transfer-Encoding", ())
+    if len(lengths) > 1 or (encodings and (
+        lengths or len(encodings) != 1 or not isinstance(encodings[0], str)
+        or encodings[0].strip(" \t").casefold() != "chunked"
+    )):
+        raise _OllamaLocalReplyError(invalid)
+    declared_length = None
+    if lengths:
+        if not isinstance(lengths[0], str):
+            raise _OllamaLocalReplyError(invalid)
+        digits = lengths[0].strip(" \t")
+        if re.fullmatch(r"[0-9]+", digits) is None:
+            raise _OllamaLocalReplyError(invalid)
+        digits = digits.lstrip("0") or "0"
+        if len(digits) > len(str(MAX_RESPONSE_BYTES)):
+            raise _OllamaLocalReplyError(too_large)
+        declared_length = int(digits)
+        if declared_length > MAX_RESPONSE_BYTES:
+            raise _OllamaLocalReplyError(too_large)
+
+    try:
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+    except HTTPException as error:
+        if isinstance(error, OSError):
+            raise
+        raise _OllamaLocalReplyError(invalid) from None
+    if type(raw) is not bytes:
+        raise _OllamaLocalReplyError(invalid)
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise _OllamaLocalReplyError(too_large)
+    if declared_length is not None and len(raw) != declared_length:
+        raise _OllamaLocalReplyError(invalid)
+    return raw
+
+
 def _unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -872,6 +949,7 @@ class MultimodalClient:
             (OllamaLocalClient() if local_verifier is None else local_verifier)
             if config.provider == "ollama_local" else None
         )
+        self._check_ollama_local_http = transport is None and config.provider == "ollama_local"
         if transport is not None:
             self._transport = transport
         elif config.mode == "local":
@@ -1361,7 +1439,14 @@ class MultimodalClient:
             raise PermissionError("The selected scope was revoked before the request was sent")
         try:
             with self._transport(request, timeout=transport_timeout) as response:
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
+                if self._check_ollama_local_http:
+                    raw = _read_ollama_local_chat_reply(response)
+                else:
+                    raw = response.read(MAX_RESPONSE_BYTES + 1)
+        except _OllamaLocalReplyError as error:
+            if historical_local:
+                raise HistoricalReviewFailure(error.code) from None
+            raise ProviderError(str(error)) from None
         except HTTPError as error:
             # OpenAI-Codex_SourceCode02: urllib can raise before entering the response context.
             try:

@@ -93,8 +93,9 @@ def synthetic_native_joystick(axis_codes):
 
 
 class FakePointerStream:
-    def __init__(self, events=()) -> None:
+    def __init__(self, events=(), *, subscribed_sources=None) -> None:
         self.events = deque(events)
+        self.subscribed_sources = subscribed_sources
         self.first_read = Event()
         self.closed = Event()
 
@@ -119,6 +120,8 @@ class FakePointerApi:
         self.open_calls.append((canvas_xid, selected_sources))
         if self.error is not None:
             raise self.error
+        if self.stream.subscribed_sources is None:
+            self.stream.subscribed_sources = selected_sources
         return self.stream
 
 
@@ -442,6 +445,94 @@ class LinuxCanvasPointerBridgeTests(unittest.TestCase):
         self.assertEqual(poll_label(), (0.5, "manual_pointer"))
         self.assertEqual(api.open_calls, [(825, selected), (825, selected)])
 
+    def test_partial_xi2_subscription_keeps_only_verified_teach_input_until_new_round(self):
+        from shadowplayer_worker.practice.visual_play import (
+            _continuous_input_evidence, _control_contributor_sources, _teach_sample_label,
+        )
+
+        touch = input_devices.SOURCE_TOUCHSCREEN
+        pen = input_devices.SOURCE_STYLUS
+        selected = frozenset((touch, pen))
+        touch_id = (7 << 32) | 1
+        pen_id = 8
+        aligned = SimpleNamespace(action=0, ambiguous_short_press_interval_skipped=False)
+        for kind, pointer_id, source, missing_kind, missing_id, missing, key, notice in (
+            ("touch", touch_id, touch, "pen", pen_id, pen, "stylus", input_devices.PEN_RECONNECT_STATUS),
+            ("pen", pen_id, pen, "touch", touch_id, touch, "touchscreen", input_devices.TOUCHSCREEN_RECONNECT_STATUS),
+        ):
+            with self.subTest(source=source):
+                unbound = input_devices.PointerInput(missing_kind, missing_id, 360, 150, True, phase="down")
+                down = input_devices.PointerInput(kind, pointer_id, 120, 150, True, phase="down")
+                old_stream = FakePointerStream((unbound, down), subscribed_sources=frozenset((source,)))
+                api = FakePointerApi(stream=old_stream)
+                session = input_devices.InputDeviceSession(joystick_backend=Mock())
+                bridge = LinuxCanvasPointerBridge(session.receive_pointer, lambda: True,
+                                                  lambda: session.enabled_sources, api=api)
+                session.pointer_bridge = bridge
+                session.configure(selected)
+                geometry = dict(focused=True, canvas_handle=825, paddle_x=240, canvas_width=480)
+
+                def teach_label():
+                    control = session.poll(**geometry)
+                    sources, active = _control_contributor_sources(session.last_control_values)
+                    directions, present = _continuous_input_evidence(session.last_control_values)
+                    return _teach_sample_label(aligned, control, sources, active, directions, present, directions)
+
+                try:
+                    session.poll(**geometry)
+                    self.assertTrue(self._wait_for_bridge_state(bridge, lambda: down in bridge._events))
+                    for _poll in range(2):
+                        self.assertEqual(teach_label(), (-0.5, "manual_pointer"))
+                        self.assertEqual(session.last_control_values, ((source, -0.5),))
+                        self.assertEqual(session.unavailable_sources, frozenset((missing,)))
+                        self.assertEqual(session.status[key], notice)
+                        self.assertFalse(session.selected_sources_are_unavailable)
+
+                    old_stream.events.append(object())
+                    self.assertTrue(self._wait_for_bridge_state(bridge, lambda: bridge._failed))
+                    self.assertIsNone(teach_label())
+                    self.assertEqual(session.unavailable_sources, selected)
+                    self.assertTrue(session.selected_sources_are_unavailable)
+                    self.assertEqual(session.pointers.active_count, 0)
+                    self.assertEqual(session.consume_teach_pointer_release_values(), ())
+
+                    session.poll(focused=False)
+                    self.assertTrue(old_stream.closed.is_set())
+                    self.assertEqual(bridge.unavailable_sources, frozenset())
+                    new_stream = FakePointerStream(subscribed_sources=selected)
+                    api.stream = new_stream
+                    self.assertIsNone(teach_label())
+                    new_stream.events.append(unbound)
+                    self.assertTrue(self._wait_for_queue(bridge))
+                    self.assertEqual(teach_label(), (0.5, "manual_pointer"))
+                    self.assertEqual(session.last_control_values, ((missing, 0.5),))
+                    self.assertEqual(session.unavailable_sources, frozenset())
+                    self.assertNotEqual(session.status[key], notice)
+                    self.assertEqual(api.open_calls, [(825, selected), (825, selected)])
+                finally:
+                    session.stop()
+
+    def test_invalid_subscription_fails_closed_before_reading(self):
+        touch = input_devices.SOURCE_TOUCHSCREEN
+        selected = frozenset((touch, input_devices.SOURCE_STYLUS))
+        event = input_devices.PointerInput("touch", (7 << 32) | 1, 120, 150, True, phase="down")
+        for invalid in (frozenset(), {touch}, frozenset((touch, "unknown"))):
+            with self.subTest(subscription=invalid):
+                stream = FakePointerStream((event,), subscribed_sources=invalid)
+                received = []
+                bridge = LinuxCanvasPointerBridge(
+                    received.append, lambda: True, lambda: selected, api=FakePointerApi(stream=stream),
+                )
+                try:
+                    bridge.install(827, selected)
+                    self.assertTrue(stream.closed.wait(1))
+                    self.assertFalse(stream.first_read.is_set())
+                    self.assertEqual(bridge.drain(), 0)
+                    self.assertEqual(bridge.unavailable_sources, selected)
+                    self.assertEqual(received, [])
+                finally:
+                    self.assertTrue(bridge.uninstall())
+
     def test_waiting_typed_sources_recover_only_on_a_live_contact_of_the_same_type(self):
         touch = input_devices.PointerInput("touch", (7 << 32) | 1, 20, 30, True, phase="down")
         pen = input_devices.PointerInput("pen", 8, 40, 50, True, phase="down")
@@ -608,3 +699,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_SourceCode03
 # Signature: OpenAI-Codex_SourceCode05
 # Signature: OpenAI-Codex_SourceCode01
+# Signature: OpenAI-Codex_SourceCode04

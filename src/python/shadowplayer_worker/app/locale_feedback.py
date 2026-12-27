@@ -13,6 +13,13 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
     "Not comparable": ("Not comparable", "無法比較", "無法比較", "无法比较"),
     "Input sources  ▾": ("Input sources  ▾", "輸入來源  ▾", "輸入來源  ▾", "输入来源  ▾"),
     "Input sources  ▸": ("Input sources  ▸", "輸入來源  ▸", "輸入來源  ▸", "输入来源  ▸"),
+    # OpenAI-Codex_SourceCode02
+    "To use the ready PlayStyle model, open Imitate and select PlayStyle (position model).": (
+        "To use the ready PlayStyle model, open Imitate and select PlayStyle (position model).",
+        "如要使用已就緒的 PlayStyle 模型，請開啟「模仿」並選擇「PlayStyle（位置模型）」。",
+        "若要使用已就緒的 PlayStyle 模型，請開啟「模仿」並選擇「PlayStyle（位置模型）」。",
+        "要使用已就绪的 PlayStyle 模型，请打开“模仿”并选择“PlayStyle（位置模型）”。",
+    ),
     "This strategy is unavailable. No timing comparison can be made.": (
         "This strategy is unavailable. No timing comparison can be made.",
         "此策略無法使用。無法進行時機比較。",

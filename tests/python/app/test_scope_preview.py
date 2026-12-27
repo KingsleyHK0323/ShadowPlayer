@@ -3773,10 +3773,15 @@ class ScopeTests(unittest.TestCase):
         app.update(model=ready_model, pending_teach_outcome=None)
         app["update_imitation_strategy_controls"]()
         temporal_missing = guide.set.call_args.args[0]
-        self.assertIn("until a compatible temporal model is loaded", temporal_missing)
+        temporal_reason, switch_guidance = temporal_missing.splitlines()
+        self.assertIn("until a compatible temporal model is loaded", temporal_reason)
+        self.assertEqual(
+            switch_guidance, "To use the ready PlayStyle model, open Imitate and select PlayStyle (position model).",
+        )
         self.assertFalse(app["selected_imitation_policy"]().ready)
+        self.assertEqual(strategy.get(), "Temporal")
         app["refresh_home_onboarding"]()
-        home_hint.set.assert_called_with(display_language.text(temporal_missing))
+        home_hint.set.assert_called_with(display_language.lines(temporal_missing))
 
         runtime = SimpleNamespace(ready=True)
         app.update(temporal_policy=object(), temporal_runtime_policy=runtime)
@@ -3797,16 +3802,16 @@ class ScopeTests(unittest.TestCase):
         app["update_imitation_strategy_controls"]()
         guide.set.assert_called_with(temporal_missing)
         app["refresh_home_onboarding"]()
-        home_hint.set.assert_called_with(display_language.text(temporal_missing))
+        home_hint.set.assert_called_with(display_language.lines(temporal_missing))
 
         app.update(model=empty_model, pending_teach_outcome=pending)
-        combined = pending_hint + "\n" + temporal_missing
+        combined = pending_hint + "\n" + temporal_reason
         self.assertEqual(app["current_imitation_guidance"](), combined)
 
         for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
             with self.subTest(language=code):
                 for source_text in (pending_hint, partial_hint, busy_hint, capacity_hint,
-                                    ready, empty, temporal_missing, temporal_ready):
+                                    ready, empty, temporal_reason, switch_guidance, temporal_ready):
                     self.assertIn(source_text, display_language.MESSAGES)
                     if code.startswith("zh-"):
                         self.assertNotEqual(display_language.text(source_text, code), source_text)
@@ -3822,12 +3827,22 @@ class ScopeTests(unittest.TestCase):
                 app["refresh_imitation_guidance"]()
                 app["refresh_learning_summary"]()
                 expected = "\n".join(display_language.text(source_text, code) for source_text in (
-                    pending_hint, temporal_missing,
+                    pending_hint, temporal_reason,
                 ))
                 home_hint.set.assert_called_with(expected)
                 guide.set.assert_called_with(expected)
                 # The first two summary lines retain pending review and explain the selected strategy.
                 self.assertEqual(learning_summary.set.call_args.args[0].splitlines()[:2], expected.splitlines())
+                app.update(model=ready_model, pending_teach_outcome=None)
+                app["refresh_home_onboarding"]()
+                app["refresh_imitation_guidance"]()
+                app["refresh_learning_summary"]()
+                manual_choice = display_language.lines(temporal_missing, code)
+                home_hint.set.assert_called_with(manual_choice)
+                guide.set.assert_called_with(manual_choice)
+                self.assertEqual(learning_summary.set.call_args.args[0].splitlines()[:2], manual_choice.splitlines())
+                self.assertEqual(strategy.get(), "Temporal")
+                app.update(model=empty_model, pending_teach_outcome=pending)
 
         app["language"] = display_language
         strategy.get.return_value = "PlayStyle"
@@ -6852,6 +6867,34 @@ class ScopeTests(unittest.TestCase):
         self.assertFalse(unsent.claim_worker())
         self.assertFalse(unsent.authorize_send(lambda: self.fail("cancelled work was authorized")))
 
+    # OpenAI-Codex_SourceCode01: expiry at the final atomic authorization boundary.
+    def test_ai_request_mailbox_rechecks_deadline_after_authorizer(self):
+        seconds = [500.0]
+        mailbox = AIRequestMailbox(24, clock=lambda: seconds[0])
+        mailbox.start_review_deadline()
+        self.assertTrue(mailbox.claim_worker())
+        seconds[0] = 529.0
+
+        def decision():
+            seconds[0] = 530.0
+            return True
+
+        self.assertFalse(mailbox.authorize_send(decision))
+        self.assertFalse(mailbox.send_authorized)
+        self.assertFalse(mailbox.publish((24, "late", None, None)))
+        self.assertFalse(mailbox.cancel())
+        self.assertTrue(mailbox.deadline_reached())
+        self.assertEqual(mailbox.poll_delay_ms(), 1)
+
+    def test_ai_review_endpoint_keeps_independent_paths_and_normalizes_default_ports(self):
+        key = scope_module._ai_review_endpoint_key
+        self.assertEqual(key("https://example.invalid/v1/chat/completions"),
+                         key("https://EXAMPLE.INVALID:443/v1/chat/completions"))
+        self.assertNotEqual(key("https://example.invalid:444/v1/chat/completions"),
+                            key("https://example.invalid/v1/chat/completions"))
+        self.assertNotEqual(key("https://example.invalid/v1/messages"),
+                            key("https://example.invalid/v1/chat/completions"))
+
     def test_ai_display_and_invalidation_failures_clear_only_the_current_request(self):
         source_path = (
             Path(__file__).resolve().parents[3]
@@ -9318,7 +9361,9 @@ class ScopeTests(unittest.TestCase):
                         ai_inspection=None, ai_observation=None, ai_reviewed=False,
                         ai_location_context=None, visual_scope_revision=4,
                         ai_review_epoch=ReviewEpoch(), ai_send_gate=OneShotSendGate(),
-                        ai_transport_slots=BoundedSemaphore(1), session=SimpleNamespace(
+                        ai_transport_slots=BoundedSemaphore(1),
+                        ai_review_endpoints=set(), ai_review_endpoint_lock=scope_module.Lock(),
+                        session=SimpleNamespace(
                             generation=1, accepts_result=lambda token: token == 1),
                         api=object(), target=None, source_label="Primary display selection",
                         visual_scope_display_geometry=display_geometry,
@@ -9326,6 +9371,8 @@ class ScopeTests(unittest.TestCase):
                         _current_visual_source_is_current=lambda *_args: True,
                         _request_visual_source_is_current=lambda *_args: True,
                         frame=image, source_rect=(0, 0, 480, 300), source_size=(1920, 1080),
+                        vision_review_rendered_frame=(id(image), 1), visual_scope_mode="one_shot_region",
+                        crop_mode=False, mask_mode=False,
                         vision_masks=[], ai_config=cfg, visual_scope_generation=1,
                         visual_frame_id=1, visual_frame_captured_at_ms=10, frame_timestamp=10,
                         vision_scope_reviewed=SimpleNamespace(get=lambda: True),
@@ -9384,7 +9431,8 @@ class ScopeTests(unittest.TestCase):
                             "ai_location_fingerprint", "refresh_ai_location_choices", "current_location_data",
                         )]
                     module = ast.fix_missing_locations(ast.Module(
-                        body=extra + [standalone("finish_ai_request"), standalone("inspect_with_ai")],
+                        body=extra + [standalone("finish_ai_request"), standalone("vision_review_image_problem"),
+                                      standalone("inspect_with_ai")],
                         type_ignores=[],
                     ))
                     exec(compile(module, str(path), "exec"), env)
@@ -9543,7 +9591,8 @@ class ScopeTests(unittest.TestCase):
             discard_numeric_reading_request=Mock(),
         )
         module = ast.fix_missing_locations(ast.Module(
-            body=[standalone(name) for name in ("finish_ai_request", "current_signal_evidence", "poll_ai", "review_ai")],
+            body=[standalone(name) for name in ("finish_ai_request", "expire_ai_review",
+                                                 "current_signal_evidence", "poll_ai", "review_ai")],
             type_ignores=[],
         ))
         exec(compile(module, str(path), "exec"), env)
@@ -10464,10 +10513,14 @@ class ScopeTests(unittest.TestCase):
         env["OllamaLocalClient"].reset_mock()
 
         env["Thread"] = ImmediateThread
+        local_model_guidance = (
+            " Check that a supported local model is installed for this Ollama endpoint, "
+            "then choose List installed local models again."
+        )
         for response, expected in (
-            (LocalModelList((), 0), "No installed models were reported. No model was selected."),
+            (LocalModelList((), 0), "No installed models were reported. No model was selected." + local_model_guidance),
             (LocalModelList((), 2), "No installed model could be verified as local. No model was selected. "
-                                   "2 unverified entries were withheld."),
+                                   "2 unverified entries were withheld." + local_model_guidance),
             (LocalModelList((identity,), 1), "Installed local models verified: 1. Select one and choose "
                                             "Use selected local model. No model was selected automatically. "
                                             "One unverified entry was withheld."),

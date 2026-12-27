@@ -329,6 +329,7 @@ class LinuxCanvasPointerBridge:
         self._waiting_pointer_sources: set[str] = set()
         self._last_read_at = None
         self._selected = frozenset()
+        self._unbound_sources = frozenset()
         self._failed = False
 
     @property
@@ -339,11 +340,7 @@ class LinuxCanvasPointerBridge:
     @property
     def unavailable_sources(self) -> frozenset[str]:
         with self._lock:
-            if not self._failed:
-                return frozenset()
-            return frozenset(
-                self._selected.intersection((SOURCE_TOUCHSCREEN, SOURCE_STYLUS))
-            )
+            return self._selected if self._failed else self._unbound_sources
 
     @property
     def waiting_pointer_sources(self) -> frozenset[str]:
@@ -378,16 +375,17 @@ class LinuxCanvasPointerBridge:
         pointer_sources = selected.intersection((SOURCE_TOUCHSCREEN, SOURCE_STYLUS))
         with self._lock:
             self._waiting_pointer_sources.clear()
-            if not pointer_sources:
-                return "Shared mouse and touchpad input uses the focused Tk canvas."
-            stop_event = Event()
+            stop_event = Event() if pointer_sources else None
             self._events.clear()
             self._active.clear()
             self._lost_devices.clear()
             self._last_read_at = None
             self._selected = frozenset(pointer_sources)
+            self._unbound_sources = frozenset()
             self._failed = False
             self._stop_event = stop_event
+        if stop_event is None:
+            return "Shared mouse and touchpad input uses the focused Tk canvas."
         thread = Thread(
             target=self._read_canvas_stream,
             args=(canvas_xid, frozenset(pointer_sources), stop_event),
@@ -420,6 +418,15 @@ class LinuxCanvasPointerBridge:
             if (stream is None or not callable(getattr(stream, "read", None))
                     or not callable(getattr(stream, "close", None))):
                 raise OSError("Canvas-scoped XI2 stream is invalid")
+            subscribed = getattr(stream, "subscribed_sources", None)
+            if (type(subscribed) is not frozenset or not subscribed
+                    or any(type(source) is not str for source in subscribed)
+                    or not subscribed.issubset(selected)):
+                raise OSError("Canvas-scoped XI2 subscription is invalid")
+            with self._lock:
+                if self._stop_event is not stop_event or stop_event.is_set():
+                    return
+                self._unbound_sources = selected - subscribed
             while not stop_event.is_set():
                 event = stream.read(0.05)
                 with self._lock:
@@ -428,7 +435,7 @@ class LinuxCanvasPointerBridge:
                     self._last_read_at = monotonic()
                     if type(event) is XI2DeviceLost:
                         if (event.source not in ("touch", "pen")
-                                or _POINTER_SOURCE_GROUP[event.source] not in selected
+                                or _POINTER_SOURCE_GROUP[event.source] not in subscribed
                                 or type(event.device_id) is not int or not 1 < event.device_id <= 0xFFFF):
                             raise ValueError("Canvas-scoped XI2 device loss is invalid")
                         key = (event.source, event.device_id)
@@ -447,7 +454,7 @@ class LinuxCanvasPointerBridge:
                     elif event is not None:
                         if type(event) is not PointerInput:
                             raise ValueError("Canvas-scoped XI2 event is invalid")
-                        if (_POINTER_SOURCE_GROUP.get(event.source) not in selected
+                        if (_POINTER_SOURCE_GROUP.get(event.source) not in subscribed
                                 or _xi2_device_key(event.source, event.pointer_id) in self._lost_devices):
                             continue
                         if len(self._events) >= _MAX_POINTER_EVENTS:
@@ -502,6 +509,7 @@ class LinuxCanvasPointerBridge:
                 self._stop_event.set()
             self._events.clear()
             self._waiting_pointer_sources.clear()
+            self._unbound_sources = frozenset()
             active = tuple(self._active)
             self._active.clear()
         self._cancel_contacts(active)
@@ -590,6 +598,7 @@ class LinuxCanvasPointerBridge:
             self._lost_devices.clear()
             self._last_read_at = None
             self._selected = frozenset()
+            self._unbound_sources = frozenset()
             self._stop_event = None
         self._thread = None
         return True
@@ -600,3 +609,4 @@ class LinuxCanvasPointerBridge:
 # Signature: OpenAI-Codex_SourceCode03
 # Signature: OpenAI-Codex_SourceCode05
 # Signature: OpenAI-Codex_SourceCode01
+# Signature: OpenAI-Codex_SourceCode04

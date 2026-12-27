@@ -70,6 +70,7 @@ class _SimulatedCanvasStream:
     def __init__(self, canvas_xid, source):
         self.canvas_xid = canvas_xid
         self.selected = frozenset((source,))
+        self.subscribed_sources = self.selected
         self.events = Queue(maxsize=1)
         self.opened = False
         self.closed = False
@@ -524,3 +525,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_SC01
 # Signature: OpenAI-Codex_DualFix05_SC04XI2
 # Signature: OpenAI-Codex_SC04k
+# Signature: OpenAI-Codex_SourceCode04

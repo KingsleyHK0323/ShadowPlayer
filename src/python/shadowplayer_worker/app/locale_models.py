@@ -187,6 +187,13 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
     "List installed local models": (
         "List installed local models", "列出已安裝的本機模型", "列出已安裝的本機模型", "列出已安装的本地模型",
     ),
+    # OpenAI-Codex_SourceCode02
+    "Check that a supported local model is installed for this Ollama endpoint, then choose List installed local models again.": (
+        "Check that a supported local model is installed for this Ollama endpoint, then choose List installed local models again.",
+        "請確認已為此 Ollama 端點安裝受支援的本機模型，再選擇「列出已安裝的本機模型」。",
+        "請確認此 Ollama 端點已安裝支援的本機模型，再選擇「列出已安裝的本機模型」。",
+        "请确认此 Ollama 端点已安装受支持的本地模型，再选择“列出已安装的本地模型”。",
+    ),
     "Verify typed model": ("Verify typed model", "核實手動輸入的模型", "核實手動輸入的模型", "核实手动输入的模型"),
     "Use selected local model": (
         "Use selected local model", "使用所選本機模型", "使用所選本機模型", "使用所选本地模型",
@@ -543,6 +550,25 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "AI 請求未能安全啟動。沒有傳送請求。",
         "AI 請求未能安全啟動。沒有傳送請求。",
         "AI 请求未能安全启动。没有发送请求。",
+    ),
+    # OpenAI-Codex_SourceCode02
+    "The AI review timed out before sending. No image or observation was sent.": (
+        "The AI review timed out before sending. No image or observation was sent.",
+        "AI 檢視在傳送前已逾時。未傳送影像或觀察資料。",
+        "AI 檢視在送出前已逾時。未送出影像或觀察資料。",
+        "AI 检查在发送前已超时。未发送图像或观察数据。",
+    ),
+    "ShadowPlayer stopped waiting for the AI review. The provider may have received this request. Late replies will be ignored.": (
+        "ShadowPlayer stopped waiting for the AI review. The provider may have received this request. Late replies will be ignored.",
+        "ShadowPlayer 已停止等候 AI 檢視結果。供應商可能已收到這項請求。稍後收到的回應會被忽略。",
+        "ShadowPlayer 已停止等待 AI 檢視結果。供應商可能已收到這項請求。稍後收到的回應會被忽略。",
+        "ShadowPlayer 已停止等待 AI 检查结果。供应商可能已收到此请求。之后收到的回复将被忽略。",
+    ),
+    "Previous authorized requests are still completing. No request was sent.": (
+        "Previous authorised requests are still completing. No request was sent.",
+        "先前已授權的請求仍在處理中。本次請求未傳送。",
+        "先前已授權的請求仍在處理中。本次請求未送出。",
+        "先前已授权的请求仍在处理中。本次请求未发送。",
     ),
     "AI request startup failed after send authorization. Its response was discarded.": (
         "AI request startup failed after send authorisation. Its response was discarded.",

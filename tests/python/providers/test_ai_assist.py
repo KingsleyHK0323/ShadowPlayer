@@ -3,6 +3,7 @@
 import json
 import hashlib
 from dataclasses import replace
+from http.client import HTTPMessage, HTTPResponse, IncompleteRead, RemoteDisconnected
 from pathlib import Path
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from shadowplayer_worker.providers.ai_assist import (
     MultimodalClient as _MultimodalClient,
     HistoricalReviewFailure,
     HistoricalReviewFailureCode,
+    MAX_RESPONSE_BYTES,
     ProviderConfig,
     ProviderError,
     PROVIDER_DEFAULTS,
@@ -2246,6 +2248,200 @@ class OllamaLongModelTests(unittest.TestCase):
         connection.close.assert_called_once()
         authorize.assert_not_called()
         chat.assert_not_called()
+
+
+class OllamaLocalChatHttpTests(unittest.TestCase):
+    # OpenAI-Codex_SourceCode03: use the default adapter path with an offline opener.
+    def setUp(self):
+        self.config = ProviderConfig(
+            "local", PROVIDER_DEFAULTS["ollama_local"][1], "offline:latest", provider="ollama_local",
+        )
+        self.raw = json.dumps({
+            "model": self.config.model, "done": True, "done_reason": "stop",
+            "message": {"role": "assistant", "content": json.dumps({
+                "suggestion": {"action": "stay", "reason": "Synthetic observation.", "confidence": .9},
+            })},
+        }).encode("utf-8")
+
+    def response(self, headers, *, body=None, status=200):
+        response = MagicMock()
+        response.status = status
+        response.headers = HTTPMessage()
+        for name, value in headers:
+            response.headers.add_header(name, value)
+        payload = self.raw if body is None else body
+        response.read.side_effect = lambda limit: payload[:limit]
+        response.__enter__.return_value = response
+        response.__exit__.side_effect = lambda *_args: response.close()
+        return response
+
+    def inspect_default(self, transport, purpose):
+        verifier = FakeLocalModelVerifier()
+        with patch("shadowplayer_worker.providers.ai_assist.build_opener", return_value=Mock(open=transport)):
+            client = MultimodalClient(self.config, local_verifier=verifier)
+        authorize = Mock(return_value=True)
+        try:
+            return client.inspect(
+                None, {"dx": 0, "dy": 1}, confirmed=True, purpose=purpose, authorize_send=authorize,
+            )
+        finally:
+            transport.assert_called_once()
+            authorize.assert_called_once_with()
+            self.assertEqual(len(verifier.calls), 1)
+
+    def check_failure(self, transport, purpose, code, message):
+        with self.assertRaises(ProviderError) as raised:
+            self.inspect_default(transport, purpose)
+        if purpose == "historical_review":
+            self.assertIs(type(raised.exception), HistoricalReviewFailure)
+            self.assertIs(raised.exception.code, code)
+        else:
+            self.assertIs(type(raised.exception), ProviderError)
+            self.assertEqual(str(raised.exception), message)
+        self.assertNotIn("synthetic-private-header", str(raised.exception))
+
+    def test_default_chat_checks_headers_before_reading(self):
+        json_mime = ("Content-Type", "application/json")
+        length = str(len(self.raw))
+        cases = (
+            ("missing MIME", (), 200),
+            ("wrong MIME", (("Content-Type", "text/plain; note=synthetic-private-header"),), 200),
+            ("stream MIME", (("Content-Type", "application/x-ndjson"),), 200),
+            ("duplicate MIME", (json_mime, json_mime), 200),
+            ("combined MIME", (("Content-Type", "application/json, text/plain"),), 200),
+            ("combined MIME after charset", (
+                ("Content-Type", "application/json; charset=utf-8, text/plain"),
+            ), 200),
+            ("combined MIME after quoted comma", (
+                ("Content-Type", 'application/json; note="synthetic-private-header, text", application/json'),
+            ), 200),
+            ("unterminated quoted parameter", (
+                ("Content-Type", 'application/json; note="synthetic-private-header, text'),
+            ), 200),
+            ("escaped quote without closing quote", (
+                ("Content-Type", r'application/json; note="synthetic-private-header\"'),
+            ), 200),
+            ("empty length", (json_mime, ("Content-Length", "")), 200),
+            ("signed length", (json_mime, ("Content-Length", "+12")), 200),
+            ("negative length", (json_mime, ("Content-Length", "-1")), 200),
+            ("fractional length", (json_mime, ("Content-Length", "1.1")), 200),
+            ("combined length", (json_mime, ("Content-Length", f"{length}, {length}")), 200),
+            ("duplicate length", (json_mime, ("Content-Length", length), ("content-length", length)), 200),
+            ("conflicting length", (json_mime, ("Content-Length", length),
+                                    ("content-length", str(len(self.raw) + 1))), 200),
+            ("ambiguous framing", (json_mime, ("Content-Length", length),
+                                    ("Transfer-Encoding", "chunked")), 200),
+            ("missing status", (json_mime,), None),
+            ("non-success HTTP status", (json_mime,), 201),
+        )
+        for purpose in ("signal_review", "historical_review"):
+            for name, headers, status in cases:
+                with self.subTest(purpose=purpose, case=name):
+                    response = self.response(headers, status=status)
+                    code, message = (
+                        (HistoricalReviewFailureCode.CONNECTION_OR_HTTP_FAILURE, "Model endpoint returned HTTP 201")
+                        if status == 201 else
+                        (HistoricalReviewFailureCode.RESPONSE_UNVERIFIED, "The endpoint returned an unsupported chat response")
+                    )
+                    self.check_failure(Mock(return_value=response), purpose, code, message)
+                    response.read.assert_not_called()
+                    response.close.assert_called_once_with()
+
+    def test_default_chat_rejects_body_length_mismatch_and_retains_response_limit(self):
+        json_mime = ("Content-Type", "application/json")
+        cases = (
+            ("truncated valid JSON", str(len(self.raw) + 1), self.raw, True, False),
+            ("extra bytes", str(len(self.raw)), self.raw + b" ", True, False),
+            ("over cap declaration", str(MAX_RESPONSE_BYTES + 1), self.raw, False, True),
+            ("over cap body", None, self.raw.ljust(MAX_RESPONSE_BYTES + 1), True, True),
+        )
+        for purpose in ("signal_review", "historical_review"):
+            for name, length, body, reads, over_limit in cases:
+                with self.subTest(purpose=purpose, case=name):
+                    headers = (json_mime,) if length is None else (json_mime, ("Content-Length", length))
+                    response = self.response(headers, body=body)
+                    code, message = (
+                        (HistoricalReviewFailureCode.RESPONSE_TOO_LARGE, "The model response exceeded 256 KiB")
+                        if over_limit else
+                        (HistoricalReviewFailureCode.RESPONSE_UNVERIFIED, "The endpoint returned an unsupported chat response")
+                    )
+                    self.check_failure(Mock(return_value=response), purpose, code, message)
+                    if reads:
+                        response.read.assert_called_once_with(MAX_RESPONSE_BYTES + 1)
+                    else:
+                        response.read.assert_not_called()
+                    response.close.assert_called_once_with()
+
+    def test_default_chat_accepts_json_charset_and_optional_length(self):
+        for purpose in ("signal_review", "historical_review"):
+            for has_length in (False, True):
+                with self.subTest(purpose=purpose, has_length=has_length):
+                    headers = (("Content-Type", "Application/JSON; charset=utf-8"),)
+                    if has_length:
+                        headers += (("Content-Length", f"00{len(self.raw)}"),)
+                    response = self.response(headers)
+                    result = self.inspect_default(Mock(return_value=response), purpose)
+                    self.assertEqual(result.suggestion.action, "stay")
+                    response.read.assert_called_once_with(MAX_RESPONSE_BYTES + 1)
+                    response.close.assert_called_once_with()
+
+    def test_default_chat_accepts_quoted_mime_parameters(self):
+        content_types = (
+            'Application/JSON ; charset="utf-8"; note="one,two;three"',
+            r'application/json; note="comma: , quote: \" slash: \\"; charset=utf-8',
+        )
+        for purpose in ("signal_review", "historical_review"):
+            for content_type in content_types:
+                with self.subTest(purpose=purpose, content_type=content_type):
+                    response = self.response((("Content-Type", content_type),))
+                    result = self.inspect_default(Mock(return_value=response), purpose)
+                    self.assertEqual(result.suggestion.action, "stay")
+                    response.read.assert_called_once_with(MAX_RESPONSE_BYTES + 1)
+                    response.close.assert_called_once_with()
+
+    def test_default_chat_accepts_decoded_chunked_json(self):
+        from io import BytesIO
+
+        for purpose in ("signal_review", "historical_review"):
+            with self.subTest(purpose=purpose):
+                raw_http = (
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    + f"{len(self.raw):x}\r\n".encode("ascii") + self.raw + b"\r\n0\r\n\r\n"
+                )
+                stream = BytesIO(raw_http)
+                response = HTTPResponse(Mock(makefile=Mock(return_value=stream)))
+                response.begin()
+                result = self.inspect_default(Mock(return_value=response), purpose)
+                self.assertEqual(result.suggestion.action, "stay")
+                self.assertTrue(stream.closed)
+
+    def test_default_chat_closes_http_errors_and_sanitizes_incomplete_reads(self):
+        for purpose in ("signal_review", "historical_review"):
+            with self.subTest(purpose=purpose):
+                error_body = Mock(spec_set=("close", "read"))
+                http_error = HTTPError(self.config.endpoint, 503, "synthetic-private-header", None, error_body)
+                self.check_failure(
+                    Mock(side_effect=http_error), purpose, HistoricalReviewFailureCode.CONNECTION_OR_HTTP_FAILURE,
+                    "Model endpoint returned HTTP 503",
+                )
+                error_body.close.assert_called_once_with()
+                error_body.read.assert_not_called()
+
+                response = self.response((("Content-Type", "application/json"),))
+                response.read.side_effect = IncompleteRead(b"synthetic-private-header", 10)
+                self.check_failure(
+                    Mock(return_value=response), purpose, HistoricalReviewFailureCode.RESPONSE_UNVERIFIED,
+                    "The endpoint returned an unsupported chat response",
+                )
+                response.close.assert_called_once_with()
+
+                disconnected = self.response((("Content-Type", "application/json"),))
+                disconnected.read.side_effect = RemoteDisconnected("synthetic-private-header")
+                self.check_failure(
+                    Mock(return_value=disconnected), purpose, HistoricalReviewFailureCode.CONNECTION_OR_HTTP_FAILURE,
+                    "Model endpoint unavailable (RemoteDisconnected)",
+                )
+                disconnected.close.assert_called_once_with()
 
 
 class OllamaEndpointValidationTests(unittest.TestCase):

@@ -1503,6 +1503,19 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "請檢視所選影像及已遮黑的排除區域，再勾選單次 Vision 請求同意方塊。",
         "请检查所选图像及已遮黑的排除区域，再勾选单次 Vision 请求同意框。",
     ),
+    # OpenAI-Codex_SourceCode02
+    "Open Game Monitor to review the retained image before allowing a vision request.": (
+        "Open Game Monitor to review the retained image before allowing a vision request.",
+        "請開啟「遊戲監察」，檢視保留的影像，再允許 Vision 請求。",
+        "請開啟「遊戲監控」，檢視保留的影像後，再允許 Vision 請求。",
+        "请打开“游戏监控”，查看保留的图像后，再允许 Vision 请求。",
+    ),
+    "No usable pixels are visible. Open Game Monitor and select a region with visible pixels.": (
+        "No usable pixels are visible. Open Game Monitor and select a region with visible pixels.",
+        "目前畫面沒有可用像素。請開啟「遊戲監察」並選取有可見像素的範圍。",
+        "目前畫面沒有可用像素。請開啟「遊戲監控」並選取有可見像素的區域。",
+        "当前画面没有可用像素。请打开“游戏监控”并选择有可见像素的区域。",
+    ),
     "No vision request was prepared because the selected crop has no valid unmasked pixels.": (
         "No vision request was prepared because the selected crop has no valid unmasked pixels.",
         "所選裁切區沒有有效且未遮罩的像素，因此沒有準備 Vision 請求。",

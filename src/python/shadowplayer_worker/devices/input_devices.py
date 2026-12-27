@@ -1225,6 +1225,8 @@ class InputDeviceSession:
         if event.phase == "cancel":
             self._cancel_pointer_contacts(((event.source, event.pointer_id),))
             return
+        if source_name in self._pointer_unavailable_sources:
+            return
 
         previous_pointer = self.pointers._pointers.get((event.source, event.pointer_id))
         had_matching_contact = bool(previous_pointer is not None and previous_pointer.contact)
@@ -1305,6 +1307,7 @@ class InputDeviceSession:
         self._last_paddle_x = paddle_x
         self._last_canvas_width = canvas_width
         self.unavailable_sources = self._pointer_unavailable_sources
+        typed_pointer_sources = self.enabled_sources.intersection((SOURCE_TOUCHSCREEN, SOURCE_STYLUS))
         if not self.active:
             self.active = True
             self.status = {}
@@ -1319,11 +1322,7 @@ class InputDeviceSession:
                     self.status["pointer"] = (
                         f"unavailable ({type(error).__name__}). The native pointer bridge is inactive."
                     )
-                    pointer_sources = selected_pointer.intersection(
-                        (SOURCE_TOUCHSCREEN, SOURCE_STYLUS),
-                    )
-                    self._pointer_unavailable_sources = frozenset(pointer_sources)
-                    self.unavailable_sources = self._pointer_unavailable_sources
+                    self._pointer_unavailable_sources = typed_pointer_sources
         waiting_pointer_sources = frozenset()
         if self.pointer_bridge is not None:
             drain = getattr(self.pointer_bridge, "drain", None)
@@ -1331,12 +1330,7 @@ class InputDeviceSession:
                 try:
                     drain()
                 except (OSError, RuntimeError, AttributeError, TypeError, ValueError) as error:
-                    pointer_sources = self.enabled_sources.intersection(
-                        (SOURCE_TOUCHSCREEN, SOURCE_STYLUS),
-                    )
-                    self._pointer_unavailable_sources = frozenset(
-                        set(self._pointer_unavailable_sources) | set(pointer_sources)
-                    )
+                    self._pointer_unavailable_sources = typed_pointer_sources
                     self.status["pointer"] = (
                         f"unavailable ({type(error).__name__}); no typed pointer input is active"
                     )
@@ -1353,23 +1347,20 @@ class InputDeviceSession:
             bridge_unavailable = getattr(self.pointer_bridge, "unavailable_sources", None)
             if bridge_unavailable is not None:
                 try:
-                    pointer_sources = validate_sources(bridge_unavailable).intersection(
-                        (SOURCE_TOUCHSCREEN, SOURCE_STYLUS),
-                    )
+                    pointer_sources = validate_sources(bridge_unavailable) & typed_pointer_sources
                 except (TypeError, ValueError):
-                    pointer_sources = self.enabled_sources.intersection(
-                        (SOURCE_TOUCHSCREEN, SOURCE_STYLUS),
-                    )
-                if pointer_sources:
-                    self._pointer_unavailable_sources = frozenset(
-                        set(self._pointer_unavailable_sources) | set(pointer_sources)
-                    )
-                    self.unavailable_sources = frozenset(
-                        set(self.unavailable_sources) | set(pointer_sources)
-                    )
-                    self.pointers.clear_source("touch")
-                    self.pointers.clear_source("pen")
-                    self._teach_pointer_release = None
+                    pointer_sources = typed_pointer_sources
+                self._pointer_unavailable_sources |= pointer_sources
+        self.unavailable_sources = self._pointer_unavailable_sources
+        if self._pointer_unavailable_sources:
+            if SOURCE_TOUCHSCREEN in self._pointer_unavailable_sources:
+                self.pointers.clear_source("touch")
+            if SOURCE_STYLUS in self._pointer_unavailable_sources:
+                self.pointers.clear_source("pen")
+            release = self._teach_pointer_release
+            if (self._pointer_unavailable_sources == typed_pointer_sources
+                    or (release is not None and release[0] in self._pointer_unavailable_sources)):
+                self._teach_pointer_release = None
         joystick_sources = self.enabled_sources.intersection(JOYSTICK_SOURCES)
         controls = []
         if joystick_sources:
@@ -1410,6 +1401,9 @@ class InputDeviceSession:
         if SOURCE_SHARED_POINTER in self.enabled_sources:
             self.status.setdefault("pointer", "Mouse and touchpad share one pointer path on the focused canvas.")
         waiting_pointer_sources -= self._pointer_unavailable_sources
+        # A partial XI2 subscription needs the same per-source new-round notice.
+        if self._pointer_unavailable_sources != typed_pointer_sources:
+            waiting_pointer_sources |= self._pointer_unavailable_sources
         if SOURCE_TOUCHSCREEN in self.enabled_sources:
             self.status["touchscreen"] = (
                 TOUCHSCREEN_RECONNECT_STATUS if SOURCE_TOUCHSCREEN in waiting_pointer_sources

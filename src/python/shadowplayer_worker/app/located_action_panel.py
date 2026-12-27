@@ -102,11 +102,13 @@ class LocatedActionPanel:
         self._on_cancel = on_cancel
         self._available = False
         self._expanded = False
-        self._frame_hidden = False
         self._request = None
         self._cancelling = False
 
         self.frame = ttk.Frame(parent, name="located_action_panel", style="Panel.TFrame")
+        # OpenAI-Codex_SourceCode05: keep the caller's grid slot while hiding all controls.
+        # A permanent one-pixel child lets Tk shrink the frame even when both rows are hidden.
+        ttk.Frame(self.frame, width=1, height=1, style="Panel.TFrame").grid(row=2, column=0)
         self.frame.columnconfigure(0, weight=1)
         self._toolbar = ttk.Frame(self.frame, style="Panel.TFrame")
         self.toggle = ttk.Button(
@@ -171,14 +173,8 @@ class LocatedActionPanel:
         if not self._available:
             self.reset()
             self._toolbar.grid_remove()
-            if self.frame.winfo_manager() == "grid":
-                self.frame.grid_remove()
-                self._frame_hidden = True
             return
         self._toolbar.grid(row=0, column=0, sticky="ew")
-        if self._frame_hidden:
-            self.frame.grid()
-            self._frame_hidden = False
 
     def reset(self) -> None:
         """Clear and collapse without moving focus or invoking owner callbacks."""

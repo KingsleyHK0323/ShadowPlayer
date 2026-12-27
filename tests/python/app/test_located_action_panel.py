@@ -25,6 +25,7 @@ class _Widget:
         self.bindings = {}
         self.managed = False
         self.grid_options = {}
+        self.grid_calls = 0
         self.focus_calls = 0
         if parent is None:
             self.focused = None
@@ -54,6 +55,7 @@ class _Widget:
         pass
 
     def grid(self, **options):
+        self.grid_calls += 1
         self.grid_options.update(options)
         self.managed = True
 
@@ -62,6 +64,9 @@ class _Widget:
 
     def winfo_manager(self):
         return "grid" if self.managed else ""
+
+    def winfo_viewable(self):
+        return self.master is None or self.managed and self.master.winfo_viewable()
 
     def winfo_class(self):
         return "TButton"
@@ -179,16 +184,27 @@ class LocatedActionPanelTests(unittest.TestCase):
         self.root.focused = button
         button.invoke()
         self.assertIs(self.root.focused, self.panel._cancel_button)
+        # OpenAI-Codex_SourceCode05: neither revocation nor re-availability owns the outer grid.
         self.panel.set_available(False)
-        self.panel.finish(LocatedActionResult("supported", "keyboard", 2, 0.5))
+        late_result = LocatedActionResult("supported", "keyboard", 2, 0.5)
+        self.panel.finish(late_result)
         self.assertEqual(self.panel.detail.cget("text"), "")
-        self.assertFalse(self.panel.frame.managed)
+        self.assertTrue(self.panel.frame.managed)
+        self.assertFalse(self.panel.toggle.winfo_viewable())
+        self.assertFalse(self.panel.detail.winfo_viewable())
         self.assertEqual(button.focus_calls + self.panel.toggle.focus_calls, 0)
         self.cancel.assert_not_called()
 
         self.panel.set_available(True)
+        self.panel.finish(late_result)
+        self.assertTrue(self.panel.toggle.winfo_viewable())
+        self.assertFalse(self.panel.detail.winfo_viewable())
+        self.assertEqual(self.panel.detail.cget("text"), "")
         self.assertEqual(self.panel.frame.grid_options, {"row": 6, "column": 0, "sticky": "ew"})
+        self.assertEqual(self.panel.frame.grid_calls, 1)
         self.assertFalse(self.panel._body.managed)
+        self.review.assert_called_once_with("keyboard")
+        self.cancel.assert_not_called()
         self.panel.toggle.invoke()
         button.invoke()
         self.panel.reset()

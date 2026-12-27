@@ -93,6 +93,67 @@ class DisplayLanguageCoreTests(unittest.TestCase):
             with self.subTest(code=code):
                 self.assertEqual(language.text(english, code), translated)
 
+    # OpenAI-Codex_SourceCode02
+    def test_vision_and_provider_guidance_is_registered_in_all_five_languages(self):
+        codes = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
+        expected = {
+            "Open Game Monitor to review the retained image before allowing a vision request.": (
+                "Open Game Monitor to review the retained image before allowing a vision request.",
+                "Open Game Monitor to review the retained image before allowing a vision request.",
+                "請開啟「遊戲監察」，檢視保留的影像，再允許 Vision 請求。",
+                "請開啟「遊戲監控」，檢視保留的影像後，再允許 Vision 請求。",
+                "请打开“游戏监控”，查看保留的图像后，再允许 Vision 请求。",
+            ),
+            "No usable pixels are visible. Open Game Monitor and select a region with visible pixels.": (
+                "No usable pixels are visible. Open Game Monitor and select a region with visible pixels.",
+                "No usable pixels are visible. Open Game Monitor and select a region with visible pixels.",
+                "目前畫面沒有可用像素。請開啟「遊戲監察」並選取有可見像素的範圍。",
+                "目前畫面沒有可用像素。請開啟「遊戲監控」並選取有可見像素的區域。",
+                "当前画面没有可用像素。请打开“游戏监控”并选择有可见像素的区域。",
+            ),
+            "To use the ready PlayStyle model, open Imitate and select PlayStyle (position model).": (
+                "To use the ready PlayStyle model, open Imitate and select PlayStyle (position model).",
+                "To use the ready PlayStyle model, open Imitate and select PlayStyle (position model).",
+                "如要使用已就緒的 PlayStyle 模型，請開啟「模仿」並選擇「PlayStyle（位置模型）」。",
+                "若要使用已就緒的 PlayStyle 模型，請開啟「模仿」並選擇「PlayStyle（位置模型）」。",
+                "要使用已就绪的 PlayStyle 模型，请打开“模仿”并选择“PlayStyle（位置模型）”。",
+            ),
+            "Check that a supported local model is installed for this Ollama endpoint, then choose List installed local models again.": (
+                "Check that a supported local model is installed for this Ollama endpoint, then choose List installed local models again.",
+                "Check that a supported local model is installed for this Ollama endpoint, then choose List installed local models again.",
+                "請確認已為此 Ollama 端點安裝受支援的本機模型，再選擇「列出已安裝的本機模型」。",
+                "請確認此 Ollama 端點已安裝支援的本機模型，再選擇「列出已安裝的本機模型」。",
+                "请确认此 Ollama 端点已安装受支持的本地模型，再选择“列出已安装的本地模型”。",
+            ),
+            "The AI review timed out before sending. No image or observation was sent.": (
+                "The AI review timed out before sending. No image or observation was sent.",
+                "The AI review timed out before sending. No image or observation was sent.",
+                "AI 檢視在傳送前已逾時。未傳送影像或觀察資料。",
+                "AI 檢視在送出前已逾時。未送出影像或觀察資料。",
+                "AI 检查在发送前已超时。未发送图像或观察数据。",
+            ),
+            "ShadowPlayer stopped waiting for the AI review. The provider may have received this request. Late replies will be ignored.": (
+                "ShadowPlayer stopped waiting for the AI review. The provider may have received this request. Late replies will be ignored.",
+                "ShadowPlayer stopped waiting for the AI review. The provider may have received this request. Late replies will be ignored.",
+                "ShadowPlayer 已停止等候 AI 檢視結果。供應商可能已收到這項請求。稍後收到的回應會被忽略。",
+                "ShadowPlayer 已停止等待 AI 檢視結果。供應商可能已收到這項請求。稍後收到的回應會被忽略。",
+                "ShadowPlayer 已停止等待 AI 检查结果。供应商可能已收到此请求。之后收到的回复将被忽略。",
+            ),
+            "Previous authorized requests are still completing. No request was sent.": (
+                "Previous authorized requests are still completing. No request was sent.",
+                "Previous authorised requests are still completing. No request was sent.",
+                "先前已授權的請求仍在處理中。本次請求未傳送。",
+                "先前已授權的請求仍在處理中。本次請求未送出。",
+                "先前已授权的请求仍在处理中。本次请求未发送。",
+            ),
+        }
+        for english, translations in expected.items():
+            self.assertIn(english, language.MESSAGES)
+            for code, translated in zip(codes, translations, strict=True):
+                with self.subTest(message=english, language=code):
+                    self.assertEqual(language.text(english, code), translated)
+
+
     def test_local_model_diagnostics_are_registered_and_fixed_for_all_languages(self):
         from shadowplayer_worker.app.locale_models import MESSAGES as model_messages
         from shadowplayer_worker.providers.ollama_local import (
@@ -197,6 +258,8 @@ class DisplayLanguageCoreTests(unittest.TestCase):
             "No installed model could be verified as local. No model was selected.",
             "One unverified entry was withheld.",
             "3 unverified entries were withheld.",
+            "Check that a supported local model is installed for this Ollama endpoint, "
+            "then choose List installed local models again.",
         )
         expected = {
             "en-US": english,
@@ -207,6 +270,7 @@ class DisplayLanguageCoreTests(unittest.TestCase):
                 "沒有任何已安裝模型可核實為本機模型。沒有選取任何模型。",
                 "有 1 個未能核實的項目未列出。",
                 "有 3 個未能核實的項目未列出。",
+                "請確認已為此 Ollama 端點安裝受支援的本機模型，再選擇「列出已安裝的本機模型」。",
             ),
             "zh-TW": (
                 "已驗證 2 個已安裝的本機模型。請選取一個，再選擇「使用所選本機模型」。系統沒有自動選取模型。",
@@ -214,6 +278,7 @@ class DisplayLanguageCoreTests(unittest.TestCase):
                 "沒有任何已安裝模型可核實為本機模型。沒有選取任何模型。",
                 "有 1 個未通過驗證的項目未列出。",
                 "有 3 個未通過驗證的項目未列出。",
+                "請確認此 Ollama 端點已安裝支援的本機模型，再選擇「列出已安裝的本機模型」。",
             ),
             "zh-CN": (
                 "已核验 2 个已安装的本地模型。请选择一个，再选择“使用所选本地模型”。系统没有自动选择模型。",
@@ -221,13 +286,17 @@ class DisplayLanguageCoreTests(unittest.TestCase):
                 "没有任何已安装模型可核实为本地模型。没有选择任何模型。",
                 "有 1 个未能核验的条目未列出。",
                 "有 3 个未能核验的条目未列出。",
+                "请确认此 Ollama 端点已安装受支持的本地模型，再选择“列出已安装的本地模型”。",
             ),
         }
         self.assertEqual(set(expected), set(language.LANGUAGE_NAMES))
-        for code, (listed, empty, unverified, single, multiple) in expected.items():
+        # OpenAI-Codex_SourceCode02: keep guidance on all zero-result paths only.
+        for code, (listed, empty, unverified, single, multiple, guidance) in expected.items():
             cases = (
                 (2, 0, listed), (2, 1, f"{listed} {single}"), (2, 3, f"{listed} {multiple}"),
-                (0, 0, empty), (0, 1, f"{unverified} {single}"), (0, 3, f"{unverified} {multiple}"),
+                (0, 0, f"{empty} {guidance}"),
+                (0, 1, f"{unverified} {single} {guidance}"),
+                (0, 3, f"{unverified} {multiple} {guidance}"),
             )
             for verified_count, withheld_count, message in cases:
                 with self.subTest(language=code, verified=verified_count, withheld=withheld_count):

@@ -401,12 +401,23 @@ def _check_cleanup(probe, model):
     probe.panel.finish(previous)
     probe.settle()
     _require(probe.cancel_count == cancel_count, "LOCATED_REVOKE_CALLBACK")
-    _require(not probe.panel.toggle.winfo_viewable() and not probe.panel.detail.winfo_viewable()
+    _require(str(probe.panel.frame.winfo_manager()) == "grid"
+             and not probe.panel.toggle.winfo_viewable() and not probe.panel.detail.winfo_viewable()
              and not str(probe.panel.detail.cget("text")).strip(), "LOCATED_REVOKED_DETAIL")
     probe.panel.set_available(True)
     probe.settle()
-    _require(probe.panel.toggle.winfo_viewable() and not probe.panel.detail.winfo_viewable()
+    # OpenAI-Codex_SourceCode05: allow the existing Tk deadline to deliver the map event.
+    # The retained result must stay hidden both before and after the toggle reappears.
+    _require(not probe.panel.detail.winfo_viewable()
              and not str(probe.panel.detail.cget("text")).strip(), "LOCATED_REOPENED_DETAIL")
+    probe.wait(lambda: probe.panel.toggle.winfo_viewable() == 1, "LOCATED_REOPENED_DETAIL")
+    probe.panel.finish(previous)
+    probe.settle()
+    _require(str(probe.panel.frame.winfo_manager()) == "grid"
+             and probe.panel.toggle.winfo_viewable() and not probe.panel.detail.winfo_viewable()
+             and not str(probe.panel.detail.cget("text")).strip(), "LOCATED_REOPENED_DETAIL")
+    _require(probe.cancel_count == cancel_count and len(probe.started) == previous_starts,
+             "LOCATED_REVOKE_CALLBACK")
 
 
 def verify_located_review(parent) -> None:

@@ -314,12 +314,28 @@ class RegisteredCanvasTests(unittest.TestCase):
               patch(module + "._validated_canvas_window", return_value=canvas)):
             display.xinput_query_device.return_value = SimpleNamespace(devices=[master, touch, pen])
             stream = _LinuxXI2CanvasStream(101, 300, selected)
-            stream.close()
+            try:
+                self.assertEqual(stream.subscribed_sources, selected)
+            finally:
+                stream.close()
             canvas.xinput_select_events.assert_called_once_with([
                 (7, (1 << 18) | (1 << 19) | (1 << 20)),
                 (8, (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8)),
             ])
             display.xinput_query_device.assert_called_once_with(xinput.AllDevices)
+            for physical_device, source, mask in (
+                (touch, SOURCE_TOUCHSCREEN, (1 << 18) | (1 << 19) | (1 << 20)),
+                (pen, SOURCE_STYLUS, (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8)),
+            ):
+                with self.subTest(source=source):
+                    canvas.xinput_select_events.reset_mock()
+                    display.xinput_query_device.return_value = SimpleNamespace(devices=[master, physical_device])
+                    stream = _LinuxXI2CanvasStream(101, 300, selected)
+                    try:
+                        self.assertEqual(stream.subscribed_sources, frozenset((source,)))
+                        canvas.xinput_select_events.assert_called_once_with([(physical_device.deviceid, mask)])
+                    finally:
+                        stream.close()
             display.xinput_query_device.return_value = SimpleNamespace(devices=[master])
             with self.assertRaises(NoSelectedXI2Device):
                 _LinuxXI2CanvasStream(101, 300, selected)
