@@ -49,8 +49,39 @@ def _run_worker(result, work, arguments):
 
 def _start_work(work, *arguments, durable=False):
     result = Future()
-    Thread(target=_run_worker, args=(result, work, arguments), daemon=not durable).start()
+    worker = Thread(target=_run_worker, args=(result, work, arguments), daemon=not durable)
+    try:
+        worker.start()
+    except RuntimeError:
+        raise WorkspaceError(text("The import worker could not start.")) from None
     return result
+
+
+def _pump_pending_commit(owner, pending):
+    """Keep a live Tk interpreter responsive after the import dialog stops waiting."""
+    # OpenAI-Codex_SourceCode02: The owner's root outlives a destroyed child dialog.
+    root = owner._root()
+    timer = None
+
+    def wake():
+        nonlocal timer
+        timer = None
+
+    try:
+        while not pending.done() and root.winfo_exists():
+            if timer is None:
+                timer = root.after(_POLL_MS, wake)
+            # Process one event. The timer bounds the wait even when Tk is idle.
+            root.tk.dooneevent(0)
+    except tk.TclError:
+        # Tcl may shut down while dispatching an event. The worker still owns the write.
+        pass
+    finally:
+        if timer is not None:
+            try:
+                root.after_cancel(timer)
+            except tk.TclError:
+                pass
 
 
 def _require_context(current):
@@ -275,10 +306,12 @@ def run_import_dialog(
 
         pending = _start_work(commit, plan, durable=True)
         try:
-            wait_completed = dialog.wait(pending.done)
+            wait_completed = dialog.wait(pending.done) and pending.done()
         except BaseException:
             wait_completed = False
-        # A destroyed dialog or failed Tcl wait must still deliver the write outcome.
+        if not pending.done():
+            _pump_pending_commit(dialog.owner, pending)
+        # With Tk gone, wait for the durable write's actual outcome without dispatching UI events.
         targets = pending.result()
         if (type(targets) is not tuple or not targets
                 or any(not isinstance(path, Path) for path in targets) or targets != expected_targets):

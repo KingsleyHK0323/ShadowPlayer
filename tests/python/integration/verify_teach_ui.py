@@ -1892,6 +1892,31 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
             previous = current
         _check(False, "TEACH_REVIEW", "TAB_TARGET_TIMEOUT")
 
+    # OpenAI-Codex_SourceCode01: exercise the real review viewport within the existing focus flow.
+    def _start_review_viewport_probe(review, table, close, colors):
+        viewports = [item for item in _widgets(review) if isinstance(item, tk.Canvas)
+                     and item.winfo_toplevel() is review and table in _widgets(item)]
+        _check(len(viewports) == 1, "TEACH_REVIEW", "REVIEW_VIEWPORT_NOT_UNIQUE")
+        viewport = viewports[0]
+        original_y = viewport.yview()[0]
+        _tab_in_review(review, viewport)
+        _check(review.focus_get() is viewport and _reachable_in_root(review, viewport)
+               and viewport.tk.getboolean(viewport.cget("takefocus")),
+               "TEACH_REVIEW", "REVIEW_VIEWPORT_NOT_FOCUSABLE")
+        _check(viewport.winfo_pixels(viewport.cget("highlightthickness")) == 2
+               and viewport.winfo_rgb(viewport.cget("highlightcolor")) == viewport.winfo_rgb(colors["focus"])
+               and viewport.winfo_rgb(viewport.cget("highlightbackground")) == viewport.winfo_rgb(colors["border"]),
+               "TEACH_REVIEW", "REVIEW_VIEWPORT_FOCUS_RING_MISMATCH")
+
+        viewport.yview_moveto(0)
+        top, bottom = viewport.yview()
+        _check(top < 1e-6 and bottom < 1.0 - 1e-6,
+               "TEACH_REVIEW", "REVIEW_VIEWPORT_NOT_SCROLLABLE")
+        deadline = min(state["deadline"], state["overall_deadline"], time.monotonic() + 3)
+        state["review_viewport_probe"] = (viewport, close, original_y, top, deadline)
+        state["phase"] = "review_viewport_down"
+        viewport.event_generate("<KeyPress-Next>", when="tail")
+
     def _review_scroll(tree, axis):
         bars = [item for item in tree.master.winfo_children() if item.winfo_class() == "TScrollbar"
                 and str(item.cget("orient")) == ("horizontal" if axis == "x" else "vertical")]
@@ -2075,6 +2100,30 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                 _check_review_model()
                 state["phase"] = "review_main_close"
                 return False
+            _start_review_viewport_probe(review, table, close, desktop_theme.COLORS)
+        elif phase in ("review_viewport_down", "review_viewport_up"):
+            review = state["review_dialog"]
+            viewport, close, original_y, top, deadline = state["review_viewport_probe"]
+            _check(review.winfo_exists() == 1 and viewport.winfo_exists() == 1
+                   and review.focus_get() is viewport and _reachable_in_root(review, viewport),
+                   stage, "REVIEW_VIEWPORT_LOST_KEYBOARD_FOCUS")
+            first = viewport.yview()[0]
+            if phase == "review_viewport_down":
+                _check(time.monotonic() < deadline, stage, "REVIEW_PAGE_DOWN_DID_NOT_SCROLL")
+                if first <= top + 1e-6:
+                    return False
+                state["phase"] = "review_viewport_up"
+                viewport.event_generate("<KeyPress-Prior>", when="tail")
+                return False
+            _check(time.monotonic() < deadline, stage, "REVIEW_PAGE_UP_DID_NOT_SCROLL")
+            if abs(first - top) > 1e-6:
+                return False
+            viewport.yview_moveto(original_y)
+            _tab_in_review(review, close)
+            _check(review.focus_get() is close and _reachable_in_root(review, close),
+                   stage, "PENDING_CLOSE_FOCUS_NOT_RESTORED")
+            state.pop("review_viewport_probe")
+
             compare_button = _button(review, "Compare with existing model…", stage, "OPEN_COMPARISON")
             _tab_in_review(review, compare_button)
             _check(_reachable_in_root(review, compare_button), stage, "COMPARISON_BUTTON_NOT_REACHED_BY_TAB")

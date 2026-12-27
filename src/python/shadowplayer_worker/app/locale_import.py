@@ -72,6 +72,13 @@ _MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "工作區已有匯入作業正在進行。",
         "工作区已有导入操作正在进行。",
     ),
+    # OpenAI-Codex_SourceCode02
+    "The import worker could not start.": (
+        "The import worker could not start.",
+        "未能啟動匯入背景工作。",
+        "無法啟動匯入背景作業。",
+        "无法启动导入后台任务。",
+    ),
     "Workspace imports must start on the main thread.": (
         "Workspace imports must start on the main thread.",
         "工作區匯入須由主執行緒啟動。",

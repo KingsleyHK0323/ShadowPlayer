@@ -499,6 +499,20 @@ class _ReviewedWorkspaceImport(workspace.WorkspaceTransferPlan):
     destination_identity: tuple[int, ...]
 
 
+def _assert_import_sources_outside_other_games(sources, other_roots):
+    if isinstance(sources, (str, os.PathLike)):
+        sources = (sources,)
+    for raw_source in sources:
+        source = workspace._external_source(raw_source)
+        for other in other_roots:
+            if (workspace._inside(other, source)
+                    or (source.is_dir() and workspace._inside(source, other))):
+                raise workspace.WorkspaceError(
+                    "Transfers from or containing another open game folder are blocked. "
+                    "Choose a file outside all other open games or close that game first."
+                )
+
+
 def _plan_workspace_import(root, destination, sources, roots):
     from shadowplayer_worker.workspace import learning_workspace_store as store
 
@@ -511,15 +525,7 @@ def _plan_workspace_import(root, destination, sources, roots):
         raise workspace.WorkspaceConflict("The selected import destination changed.")
     root_identity = workspace._transaction_directory(root)
     destination_identity = workspace._transaction_directory(destination)
-    for raw_source in sources:
-        source = workspace._external_source(raw_source)
-        for other in other_roots:
-            if (workspace._inside(other, source)
-                    or (source.is_dir() and workspace._inside(source, other))):
-                raise workspace.WorkspaceError(
-                    "Transfers from or containing another open game folder are blocked. "
-                    "Choose a file outside all other open games or close that game first."
-                )
+    _assert_import_sources_outside_other_games(sources, other_roots)
 
     plan = workspace.plan_import_entries(root, sources, destination)
     if (plan.root != root or plan.destination != destination
@@ -1416,6 +1422,12 @@ class LearningWorkspacePanel:
                     "Close the overlapping workspace first."
                 )
 
+    def _assert_import_sources_are_not_other_games(self, root, sources):
+        """Check SQLite import sources against the currently connected game folders."""
+        canonical = workspace.normalize_root(root)
+        other_roots = tuple(other for other in self.roots if other != canonical)
+        _assert_import_sources_outside_other_games(sources, other_roots)
+
     def _assert_transfer_context(self, root, folder, selected=None):
         canonical = workspace.normalize_root(root)
         if canonical not in self.roots or self.active_root != canonical:
@@ -1540,6 +1552,7 @@ class LearningWorkspacePanel:
         return self._post_context_menu(event.x_root, event.y_root)
 
     # OpenAI-Codex_SourceCode02: Both deferred menu paths keep the selection until a command is chosen.
+    # OpenAI-Codex_SourceCode04: Dispose each native menu after dismissal and command dispatch.
     def _post_context_menu(self, x_root, y_root, *, target_iid=None):
         target = None
         if target_iid is not None:
@@ -1550,43 +1563,95 @@ class LearningWorkspacePanel:
         focus = self.tree.focus() if target is not None else None
         active_root = self.active_root if target is not None else None
         has_doc = target is not None and self._current_state() is not None
-        menu = self.tk.Menu(self.tree, tearoff=0)
-        self.context_menu = menu
-        if target is not None:
-            def expire_after_unmap(_event):
-                def expire():
-                    if self.context_menu is menu:
-                        self.context_menu = None
+        tree = self.tree
+        previous = getattr(self, "_context_menu_widget", None)
+        if previous is not None:
+            previous.destroy()
+        menu = self.tk.Menu(tree, tearoff=0)
+        self.context_menu = self._context_menu_widget = menu
+        posting = True
+        disposal_requested = destroyed = False
+        pending = None
 
-                # Tk can unpost a menu immediately before calling its selected command.
-                self.tree.after_idle(expire)
+        def dispose_when_idle():
+            nonlocal pending
+            pending = None
+            if not destroyed:
+                menu.destroy()
 
-            menu.bind("<Unmap>", expire_after_unmap, add="+")
-        groups = (
-            ("Open selected",),
-            ("New JSON/JSONL…", "New folder…"),
-            ("Rename…", "Move…"),
-            ("Import file…", "Import folder…", "Export file…", "Export folder…"),
-            ("Delete to recovery…", "Undo delete"),
-        )
-        for group_index, labels in enumerate(groups):
-            if group_index:
-                menu.add_separator()
-            for label in labels:
-                button = self.action_buttons[label]
-                if target is None:
-                    command = button.invoke
-                    state = button.cget("state")
-                else:
-                    state = "normal" if self.buttons[button](target[0], has_doc, target) else "disabled"
-                    command = lambda button=button: self._invoke_deferred_context_action(
-                        menu, button, target_iid, target, selection, focus, active_root,
-                    )
-                menu.add_command(label=label, command=command, state=state)
+        def request_disposal():
+            nonlocal disposal_requested, pending
+            disposal_requested = True
+            # Native Windows popup can still be dispatching its selected command.
+            if not posting and not destroyed and pending is None:
+                pending = tree.after_idle(dispose_when_idle)
+
+        def on_unmap(event):
+            if event.widget is menu:
+                request_disposal()
+
+        def on_destroy(event):
+            nonlocal destroyed, pending
+            if event.widget is not menu:
+                return
+            destroyed = True
+            if self.context_menu is menu:
+                self.context_menu = None
+            if self._context_menu_widget is menu:
+                self._context_menu_widget = None
+            token, pending = pending, None
+            if token is not None:
+                try:
+                    tree.after_cancel(token)
+                except self.tk.TclError:
+                    pass
+
+        def invoke(button):
+            if destroyed or self.context_menu is not menu:
+                return
+            request_disposal()
+            if target is None:
+                self.context_menu = None
+                return button.invoke()
+            return self._invoke_deferred_context_action(
+                menu, button, target_iid, target, selection, focus, active_root,
+            )
+
         try:
-            menu.tk_popup(x_root, y_root)
-        finally:
-            menu.grab_release()
+            menu.bind("<Destroy>", on_destroy, add="+")
+            menu.bind("<Unmap>", on_unmap, add="+")
+            groups = (
+                ("Open selected",),
+                ("New JSON/JSONL…", "New folder…"),
+                ("Rename…", "Move…"),
+                ("Import file…", "Import folder…", "Export file…", "Export folder…"),
+                ("Delete to recovery…", "Undo delete"),
+            )
+            for group_index, labels in enumerate(groups):
+                if group_index:
+                    menu.add_separator()
+                for label in labels:
+                    button = self.action_buttons[label]
+                    if target is None:
+                        state = button.cget("state")
+                    else:
+                        state = "normal" if self.buttons[button](target[0], has_doc, target) else "disabled"
+                    menu.add_command(label=label, command=lambda button=button: invoke(button), state=state)
+            try:
+                menu.tk_popup(x_root, y_root)
+            finally:
+                posting = False
+                if not destroyed:
+                    menu.grab_release()
+            if not destroyed and (disposal_requested or not menu.winfo_ismapped()):
+                request_disposal()
+        except Exception:
+            if not destroyed:
+                try:
+                    menu.destroy()
+                except self.tk.TclError:
+                    pass
+            raise
         return "break"
 
     def _invoke_deferred_context_action(self, menu, button, iid, target, selection, focus, active_root):

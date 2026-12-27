@@ -5581,6 +5581,25 @@ def format_teach_comparison_headline(comparison):
 
 
 # OpenAI-Codex_SourceCode03
+def _ollama_local_list_status(verified_count, omitted_count, translate):
+    if verified_count:
+        summary = translate(
+            "Installed local models verified: {0}. Select one and choose Use selected local model. "
+            "No model was selected automatically."
+        ).format(verified_count)
+    elif omitted_count:
+        summary = translate("No installed model could be verified as local. No model was selected.")
+    else:
+        return translate("No installed models were reported. No model was selected.")
+
+    if omitted_count == 1:
+        return summary + " " + translate("One unverified entry was withheld.")
+    if omitted_count:
+        return summary + " " + translate("{0} unverified entries were withheld.").format(omitted_count)
+    return summary
+
+
+# OpenAI-Codex_SourceCode03
 def _create_ai_provider_viewport(tk, ttk, root, dialog, linux_api):
     from shadowplayer_worker.app.desktop_theme import COLORS
     from shadowplayer_worker.app.window_placement import configure_settings_dialog
@@ -5999,18 +6018,24 @@ def main(argv=None, *, _dpi_context_active=False):
     icon_dir = Path(__file__).resolve().parents[1] / "assets"
     icon_png = icon_dir / "shadowplayer-app-icon.png"
     icon_ico = icon_dir / "shadowplayer-app-icon.ico"
-    try:
-        root.iconbitmap(str(icon_ico))
-    except tk.TclError:
-        pass
     home_icon_photo = None
     try:
         with Image.open(icon_png) as icon_image:
             icon_image = icon_image.convert("RGBA")
             icon_image.thumbnail((46, 46), Image.Resampling.LANCZOS)
-            home_icon_photo = ImageTk.PhotoImage(icon_image)
-    except (OSError, ValueError):
+            home_icon_photo = ImageTk.PhotoImage(icon_image, master=root)
+    except (OSError, ValueError, tk.TclError):
         pass
+    try:
+        root.iconbitmap(str(icon_ico))
+    except tk.TclError:
+        # OpenAI-Codex_SourceCode03: reuse the bundled brand image on window systems without ICO support.
+        if home_icon_photo is not None:
+            try:
+                root.iconphoto(False, home_icon_photo)
+                root._shadowplayer_window_icon = home_icon_photo
+            except tk.TclError:
+                pass
 
     saved_preferences = load_app_preferences(preferences_file)
     home_panel_mode = tk.StringVar(value=saved_preferences["sidebar_mode"])
@@ -9806,7 +9831,8 @@ def main(argv=None, *, _dpi_context_active=False):
         shell.pack(fill="both", expand=True)
         shell.columnconfigure(0, weight=1)
         shell.rowconfigure(0, weight=1)
-        viewport = tk.Canvas(shell, width=1, height=1, highlightthickness=0, takefocus=True)
+        # OpenAI-Codex_SourceCode03: reserve space for the keyboard focus ring inside the review viewport.
+        viewport = tk.Canvas(shell, width=1, height=1, bd=0, takefocus=True, **scroll_focus_options)
         viewport.grid(row=0, column=0, sticky="nsew")
         scroll_y = ttk.Scrollbar(shell, orient="vertical", command=viewport.yview)
         scroll_x = ttk.Scrollbar(shell, orient="horizontal", command=viewport.xview)
@@ -9827,13 +9853,13 @@ def main(argv=None, *, _dpi_context_active=False):
                 return
             top = widget.winfo_rooty() - body.winfo_rooty()
             bottom = top + widget.winfo_height()
-            visible_top = viewport.canvasy(0)
-            visible_bottom = viewport.canvasy(viewport.winfo_height())
+            visible_top = viewport.canvasy(scroll_focus_inset)
+            visible_height = scroll_viewport_extent(viewport.winfo_height())
             height = max(1, body.winfo_height())
             if top < visible_top:
                 viewport.yview_moveto(max(0, top) / height)
-            elif bottom > visible_bottom:
-                viewport.yview_moveto(max(0, bottom - viewport.winfo_height()) / height)
+            elif bottom > visible_top + visible_height:
+                viewport.yview_moveto(max(0, bottom - visible_height) / height)
 
         dialog.bind("<FocusIn>", reveal_review_focus, add="+")
         body.columnconfigure(0, weight=1)
@@ -9865,8 +9891,9 @@ def main(argv=None, *, _dpi_context_active=False):
         review_row_height = max(1, int(ttk.Style(dialog).lookup("Treeview", "rowheight") or 24))
 
         def fit_review_body(event):
-            viewport.itemconfigure(body_window, width=max(1, event.width))
-            visible_rows = max(1, min(8, event.height // review_row_height - 2))
+            viewport.itemconfigure(body_window, width=scroll_viewport_extent(event.width))
+            visible_height = scroll_viewport_extent(event.height)
+            visible_rows = max(1, min(8, visible_height // review_row_height - 2))
             if str(tree.cget("height")) != str(visible_rows):
                 tree.configure(height=visible_rows)
 
@@ -9965,7 +9992,7 @@ def main(argv=None, *, _dpi_context_active=False):
         review_state_copy.grid(row=9, column=0, sticky="ew", pady=(2, 5))
         review_copy = [status_copy, preview_copy, count_label, detail_label,
                        quality_copy, direction_copy, review_state_copy]
-        review_layout.bind_review_wrap(viewport, review_copy, inset=16)
+        review_layout.bind_review_wrap(viewport, review_copy, inset=16 + 2 * scroll_focus_inset)
         temporal_choice_displayed = run_teach_round_ui_update(
             lambda: teach_round_temporal_choice.set(teach_round_temporal_selected),
         )
@@ -20531,9 +20558,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
         def invalidate_local_lookup(*, clear_candidates=True, clear_choice=True):
             local_lookup_serial[0] += 1
-            cancel_event = local_lookup_cancel[0]
-            if cancel_event is not None:
-                cancel_event.set()
+            cancel_local_lookup_worker()
             local_model_proof[0] = None
             if clear_candidates:
                 local_model_candidates[0] = ()
@@ -20581,21 +20606,43 @@ def main(argv=None, *, _dpi_context_active=False):
             local_lookup_thread[0] = None
             local_lookup_after[0] = None
 
-        def finish_local_lookup(token, operation, snapshot, cancel_event, result_queue, thread):
-            nonlocal ai_config
+        def cancel_local_lookup_worker():
+            # OpenAI-Codex_SourceCode03: detach the UI without releasing the worker's slot.
+            cancel_event = local_lookup_cancel[0]
+            if cancel_event is None:
+                return
+            cancel_event.set()
+            scheduled = local_lookup_after[0]
+            clear_local_lookup_worker()
+            if scheduled is not None:
+                try:
+                    root.after_cancel(scheduled)
+                except tk.TclError:
+                    pass
+
+        def finish_local_lookup(token, operation, snapshot, cancel_event, result_queue, thread, deadline):
             if (local_lookup_thread[0] is not thread or local_lookup_queue[0] is not result_queue
                     or local_lookup_cancel[0] is not cancel_event):
+                return
+            local_lookup_after[0] = None
+            if not dialog_is_current() or token != local_lookup_serial[0] or cancel_event.is_set():
+                cancel_local_lookup_worker()
+                return
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                cancel_local_lookup_worker()
+                local_model_status.set("The local metadata check timed out. No chat request was sent.")
+                update_fields()
                 return
             if thread.is_alive():
                 try:
                     local_lookup_after[0] = root.after(
-                        40, lambda: finish_local_lookup(
-                            token, operation, snapshot, cancel_event, result_queue, thread,
+                        max(1, min(40, int(remaining * 1000))), lambda: finish_local_lookup(
+                            token, operation, snapshot, cancel_event, result_queue, thread, deadline,
                         ),
                     )
                 except Exception:
-                    cancel_event.set()
-                    clear_local_lookup_worker()
+                    cancel_local_lookup_worker()
                     if dialog_is_current():
                         local_model_status.set("The local model check could not be completed.")
                 return
@@ -20604,11 +20651,6 @@ def main(argv=None, *, _dpi_context_active=False):
                 outcome, value = result_queue.get_nowait()
             except Empty:
                 outcome, value = "error", "The local model check could not be completed."
-            if (not dialog_is_current() or token != local_lookup_serial[0]
-                    or cancel_event.is_set()):
-                if dialog_is_current():
-                    update_fields()
-                return
             try:
                 current_snapshot = local_lookup_snapshot()
             except Exception:
@@ -20640,19 +20682,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     )
                 finally:
                     suppress_local_choice_trace[0] = False
-                if names:
-                    withheld = (
-                        f" {value.omitted_count} unverified entr{'y was' if value.omitted_count == 1 else 'ies were'} withheld."
-                        if value.omitted_count else ""
-                    )
-                    local_model_status.set(
-                        f"Found {len(names)} installed local model(s). Select one and choose Use selected local model. "
-                        f"No model was selected automatically.{withheld}"
-                    )
-                else:
-                    local_model_status.set(
-                        "No installed model could be verified as local. No model was selected."
-                    )
+                local_model_status.set(_ollama_local_list_status(len(names), value.omitted_count, language.text))
                 update_fields()
                 return
             verified = value
@@ -20715,6 +20745,7 @@ def main(argv=None, *, _dpi_context_active=False):
             # OpenAI-Codex_SourceCode05: only the side that claims the lease can release it.
             handoff_pending = True
             try:
+                deadline = monotonic() + 8.0
                 if operation != "use":
                     invalidate_local_lookup()
                 local_lookup_serial[0] += 1
@@ -20738,7 +20769,8 @@ def main(argv=None, *, _dpi_context_active=False):
                         handoff_pending = False
                     try:
                         def current():
-                            return not cancel_event.is_set() and local_lookup_serial[0] == token
+                            return (not cancel_event.is_set() and local_lookup_serial[0] == token
+                                    and monotonic() < deadline)
 
                         if not current():
                             return
@@ -20761,10 +20793,11 @@ def main(argv=None, *, _dpi_context_active=False):
                             result = ("error", str(error))
                         except Exception:
                             result = ("error", "The local model check could not be completed.")
-                        try:
-                            result_queue.put_nowait(result)
-                        except Exception:
-                            pass
+                        if current():
+                            try:
+                                result_queue.put_nowait(result)
+                            except Exception:
+                                pass
                     finally:
                         ollama_local_discovery_slots.release()
 
@@ -20772,7 +20805,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 local_lookup_thread[0] = thread
                 local_lookup_after[0] = root.after(
                     40, lambda: finish_local_lookup(
-                        token, operation, snapshot, cancel_event, result_queue, thread,
+                        token, operation, snapshot, cancel_event, result_queue, thread, deadline,
                     ),
                 )
                 thread.start()
@@ -20817,7 +20850,10 @@ def main(argv=None, *, _dpi_context_active=False):
             dialog.destroy()
 
         def dialog_destroyed(event):
-            if event.widget is dialog and ai_config_dialog[0] is dialog:
+            if event.widget is not dialog:
+                return
+            cancel_local_lookup_worker()
+            if ai_config_dialog[0] is dialog:
                 invalidate_local_lookup()
                 trace_id = local_model_choice_trace[0]
                 if trace_id is not None:

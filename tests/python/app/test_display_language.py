@@ -161,6 +161,56 @@ class DisplayLanguageCoreTests(unittest.TestCase):
             with self.subTest(language=code, unknown=True):
                 self.assertEqual(language.text(user_text, code), user_text)
 
+    def test_ollama_local_list_distinguishes_empty_and_withheld_entries_in_all_languages(self):
+        # OpenAI-Codex_SourceCode03: verify complete output from the Configure AI formatter.
+        from shadowplayer_worker.app.scope_preview import _ollama_local_list_status
+
+        english = (
+            "Installed local models verified: 2. Select one and choose Use selected local model. "
+            "No model was selected automatically.",
+            "No installed models were reported. No model was selected.",
+            "No installed model could be verified as local. No model was selected.",
+            "One unverified entry was withheld.",
+            "3 unverified entries were withheld.",
+        )
+        expected = {
+            "en-US": english,
+            "en-GB": english,
+            "zh-HK": (
+                "已核實 2 個已安裝的本機模型。請選取一個，再選擇「使用所選本機模型」。系統沒有自動選取模型。",
+                "未收到任何已安裝模型的資料。沒有選取任何模型。",
+                "沒有任何已安裝模型可核實為本機模型。沒有選取任何模型。",
+                "有 1 個未能核實的項目未列出。",
+                "有 3 個未能核實的項目未列出。",
+            ),
+            "zh-TW": (
+                "已驗證 2 個已安裝的本機模型。請選取一個，再選擇「使用所選本機模型」。系統沒有自動選取模型。",
+                "未回報任何已安裝的模型。沒有選取任何模型。",
+                "沒有任何已安裝模型可核實為本機模型。沒有選取任何模型。",
+                "有 1 個未通過驗證的項目未列出。",
+                "有 3 個未通過驗證的項目未列出。",
+            ),
+            "zh-CN": (
+                "已核验 2 个已安装的本地模型。请选择一个，再选择“使用所选本地模型”。系统没有自动选择模型。",
+                "未报告任何已安装的模型。没有选择任何模型。",
+                "没有任何已安装模型可核实为本地模型。没有选择任何模型。",
+                "有 1 个未能核验的条目未列出。",
+                "有 3 个未能核验的条目未列出。",
+            ),
+        }
+        self.assertEqual(set(expected), set(language.LANGUAGE_NAMES))
+        for code, (listed, empty, unverified, single, multiple) in expected.items():
+            cases = (
+                (2, 0, listed), (2, 1, f"{listed} {single}"), (2, 3, f"{listed} {multiple}"),
+                (0, 0, empty), (0, 1, f"{unverified} {single}"), (0, 3, f"{unverified} {multiple}"),
+            )
+            for verified_count, withheld_count, message in cases:
+                with self.subTest(language=code, verified=verified_count, withheld=withheld_count):
+                    actual = _ollama_local_list_status(
+                        verified_count, withheld_count, lambda key: language.text(key, code),
+                    )
+                    self.assertEqual(actual, message)
+
     def test_selection_rejects_invalid_codes_without_changing_current(self):
         language.select("zh-HK")
         for invalid in ("en", "EN-US", "", None, True, 1):

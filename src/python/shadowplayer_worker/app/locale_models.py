@@ -276,11 +276,30 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "無法安全顯示本機模型清單。沒有選取任何模型。",
         "无法安全显示本地模型列表。没有选择任何模型。",
     ),
-    "Found {0} installed local model(s). Select one and choose Use selected local model. No model was selected automatically.{1}": (
-        "Found {0} installed local model(s). Select one and choose Use selected local model. No model was selected automatically.{1}",
-        "找到 {0} 個已安裝的本機模型。請選取一個，再選擇「使用所選本機模型」。系統沒有自動選取模型。{1}",
-        "找到 {0} 個已安裝的本機模型。請選取一個，再選擇「使用所選本機模型」。系統沒有自動選取模型。{1}",
-        "找到 {0} 个已安装的本地模型。请选择一个，再选择“使用所选本地模型”。系统没有自动选择模型。{1}",
+    # OpenAI-Codex_SourceCode03: translate the list status and the withheld count separately.
+    "Installed local models verified: {0}. Select one and choose Use selected local model. No model was selected automatically.": (
+        "Installed local models verified: {0}. Select one and choose Use selected local model. No model was selected automatically.",
+        "已核實 {0} 個已安裝的本機模型。請選取一個，再選擇「使用所選本機模型」。系統沒有自動選取模型。",
+        "已驗證 {0} 個已安裝的本機模型。請選取一個，再選擇「使用所選本機模型」。系統沒有自動選取模型。",
+        "已核验 {0} 个已安装的本地模型。请选择一个，再选择“使用所选本地模型”。系统没有自动选择模型。",
+    ),
+    "No installed models were reported. No model was selected.": (
+        "No installed models were reported. No model was selected.",
+        "未收到任何已安裝模型的資料。沒有選取任何模型。",
+        "未回報任何已安裝的模型。沒有選取任何模型。",
+        "未报告任何已安装的模型。没有选择任何模型。",
+    ),
+    "One unverified entry was withheld.": (
+        "One unverified entry was withheld.",
+        "有 1 個未能核實的項目未列出。",
+        "有 1 個未通過驗證的項目未列出。",
+        "有 1 个未能核验的条目未列出。",
+    ),
+    "{0} unverified entries were withheld.": (
+        "{0} unverified entries were withheld.",
+        "有 {0} 個未能核實的項目未列出。",
+        "有 {0} 個未通過驗證的項目未列出。",
+        "有 {0} 个未能核验的条目未列出。",
     ),
     "No installed model could be verified as local. No model was selected.": (
         "No installed model could be verified as local. No model was selected.",

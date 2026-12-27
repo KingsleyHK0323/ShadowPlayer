@@ -25,7 +25,7 @@ from shadowplayer_worker.providers.ollama_local import (
     LocalModelIdentity, OllamaLocalClient, OllamaLocalError,
     OllamaLocalDiagnosticReason, OllamaLocalErrorCode,
     has_cloud_model_marker, is_local_model_reference,
-    validate_local_endpoint,
+    ollama_local_diagnostic_message, validate_local_endpoint,
 )
 from shadowplayer_worker.privacy.secret_redaction import redact_configured_secrets
 from shadowplayer_worker.privacy.verified_storage import write_verified_exclusive
@@ -90,6 +90,11 @@ class HistoricalReviewFailureCode(str, Enum):
     PRE_SEND_METADATA_HTTP_REJECTED = "pre_send_metadata_http_rejected"
     PRE_SEND_METADATA_INVALID = "pre_send_metadata_invalid"
     PRE_SEND_MODEL_REJECTED = "pre_send_model_rejected"
+    PRE_SEND_MODEL_METADATA_INVALID = "pre_send_model_metadata_invalid"
+    PRE_SEND_MODEL_NOT_UNIQUELY_VERIFIED = "pre_send_model_not_uniquely_verified"
+    PRE_SEND_MODEL_IDENTITY_CHANGED = "pre_send_model_identity_changed"
+    PRE_SEND_MODEL_LOCALITY_UNVERIFIED = "pre_send_model_locality_unverified"
+    PRE_SEND_MODEL_REQUIRED_CAPABILITY_MISSING = "pre_send_model_required_capability_missing"
     PRE_SEND_CHECK_UNKNOWN = "pre_send_check_unknown"
     PRE_SEND_WAIT_LIMIT = "pre_send_wait_limit"
     CANCELLED_OR_BUSY = "cancelled_or_busy"
@@ -99,6 +104,21 @@ class HistoricalReviewFailureCode(str, Enum):
     RESPONSE_UNVERIFIED = "response_unverified"
     WAIT_LIMIT = "wait_limit"
     UNKNOWN = "unknown"
+
+
+# OpenAI-Codex_SourceCode05: preserve trusted model-rejection reasons across the review boundary.
+_OLLAMA_MODEL_REJECTION_FAILURE_CODES = {
+    OllamaLocalDiagnosticReason.RESPONSE_INVALID:
+        HistoricalReviewFailureCode.PRE_SEND_MODEL_METADATA_INVALID,
+    OllamaLocalDiagnosticReason.MODEL_NOT_UNIQUELY_VERIFIED:
+        HistoricalReviewFailureCode.PRE_SEND_MODEL_NOT_UNIQUELY_VERIFIED,
+    OllamaLocalDiagnosticReason.MODEL_IDENTITY_CHANGED:
+        HistoricalReviewFailureCode.PRE_SEND_MODEL_IDENTITY_CHANGED,
+    OllamaLocalDiagnosticReason.LOCALITY_UNVERIFIED:
+        HistoricalReviewFailureCode.PRE_SEND_MODEL_LOCALITY_UNVERIFIED,
+    OllamaLocalDiagnosticReason.REQUIRED_CAPABILITY_MISSING:
+        HistoricalReviewFailureCode.PRE_SEND_MODEL_REQUIRED_CAPABILITY_MISSING,
+}
 
 
 _HISTORICAL_REVIEW_FAILURE_MESSAGES = {
@@ -119,6 +139,8 @@ _HISTORICAL_REVIEW_FAILURE_MESSAGES = {
         "Local model metadata was received but could not be verified. No chat request was sent.",
     HistoricalReviewFailureCode.PRE_SEND_MODEL_REJECTED:
         "The selected local model identity or required capabilities were not verified. No chat request was sent.",
+    **{code: ollama_local_diagnostic_message(reason)
+       for reason, code in _OLLAMA_MODEL_REJECTION_FAILURE_CODES.items()},
     HistoricalReviewFailureCode.PRE_SEND_CHECK_UNKNOWN:
         "The local model check failed without a verifiable outcome. No chat request was sent.",
     HistoricalReviewFailureCode.PRE_SEND_WAIT_LIMIT:
@@ -152,9 +174,13 @@ _OLLAMA_PRE_SEND_FAILURE_CODES = {
 }
 
 
-_OLLAMA_METADATA_UNAVAILABLE_REASONS = {
-    OllamaLocalDiagnosticReason.CONNECTION_FAILED: HistoricalReviewFailureCode.PRE_SEND_METADATA_CONNECTION_FAILED,
-    OllamaLocalDiagnosticReason.HTTP_REJECTED: HistoricalReviewFailureCode.PRE_SEND_METADATA_HTTP_REJECTED,
+_OLLAMA_PRE_SEND_REASON_CODES = {
+    (OllamaLocalErrorCode.METADATA_UNAVAILABLE, OllamaLocalDiagnosticReason.CONNECTION_FAILED):
+        HistoricalReviewFailureCode.PRE_SEND_METADATA_CONNECTION_FAILED,
+    (OllamaLocalErrorCode.METADATA_UNAVAILABLE, OllamaLocalDiagnosticReason.HTTP_REJECTED):
+        HistoricalReviewFailureCode.PRE_SEND_METADATA_HTTP_REJECTED,
+    **{(OllamaLocalErrorCode.MODEL_REJECTED, reason): code
+       for reason, code in _OLLAMA_MODEL_REJECTION_FAILURE_CODES.items()},
 }
 
 
@@ -1286,14 +1312,12 @@ class MultimodalClient:
                 raise
             except OllamaLocalError as error:
                 if historical_local:
-                    code = (
-                        _OLLAMA_PRE_SEND_FAILURE_CODES.get(error.code)
-                        if type(error.code) is OllamaLocalErrorCode else None
-                    )
+                    local_code = getattr(error, "code", None)
+                    code = (_OLLAMA_PRE_SEND_FAILURE_CODES.get(local_code)
+                            if type(local_code) is OllamaLocalErrorCode else None)
                     reason = getattr(error, "diagnostic_reason", None)
-                    if (error.code is OllamaLocalErrorCode.METADATA_UNAVAILABLE
-                            and type(reason) is OllamaLocalDiagnosticReason):
-                        code = _OLLAMA_METADATA_UNAVAILABLE_REASONS.get(reason, code)
+                    if type(local_code) is OllamaLocalErrorCode and type(reason) is OllamaLocalDiagnosticReason:
+                        code = _OLLAMA_PRE_SEND_REASON_CODES.get((local_code, reason), code)
                     raise HistoricalReviewFailure(
                         code or HistoricalReviewFailureCode.PRE_SEND_CHECK_UNKNOWN,
                     ) from None

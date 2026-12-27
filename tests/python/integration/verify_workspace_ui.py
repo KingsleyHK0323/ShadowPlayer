@@ -598,9 +598,10 @@ def verify_narrow_draft_compare(root, panel, state, path, draft, history, game_i
 
 
 def verify_multiselect_context_dismissal(root, panel, game_root, paths, history, game_id) -> None:
-    # OpenAI-Codex_SourceCode05: use Tk's nonblocking X11 menu path on the hosted display.
-    if sys.platform != "linux" or root.tk.call("tk", "windowingsystem") != "x11":
-        return
+    # OpenAI-Codex_SourceCode05: exercise real Tk menus without entering a Win32 native menu loop.
+    window_system = root.tk.call("tk", "windowingsystem")
+    require((sys.platform, window_system) in (("linux", "x11"), ("win32", "win32")),
+            "workspace_context_window_system_unexpected")
     tree = panel.tree
     if not tree.winfo_viewable():
         click(panel._tree_view_button, root, "workspace_context_tree_unreachable")
@@ -626,7 +627,29 @@ def verify_multiselect_context_dismissal(root, panel, game_root, paths, history,
         return (tree.selection() == selected and tree.focus() == focused_row
                 and panel.active_root == game_root)
 
-    before = (panel.editor_tabs.tabs(), panel.editor_tabs.select(), tuple(history.for_game(game_id)))
+    def workspace_state():
+        return panel.editor_tabs.tabs(), panel.editor_tabs.select(), tuple(history.for_game(game_id))
+
+    def menu_gone(menu):
+        return not menu.winfo_exists() and not menu.tk.call("info", "commands", str(menu))
+
+    def menus_under_tree():
+        children = tree.tk.splitlist(tree.tk.call("winfo", "children", str(tree)))
+        return {str(child) for child in children if tree.tk.call("winfo", "class", child) == "Menu"}
+
+    def current_menu_is(menu):
+        return (getattr(panel, "context_menu", None) is menu
+                and getattr(panel, "_context_menu_widget", None) is menu)
+
+    def require_dismissed(menu):
+        wait_until(
+            root, lambda: menu_gone(menu) and current_menu_is(None)
+            and root.focus_get() is tree, "workspace_context_escape_did_not_restore_focus",
+        )
+        require(menus_under_tree() == initial_menus, "workspace_context_menu_leaked")
+
+    before = workspace_state()
+    initial_menus = menus_under_tree()
     hashes = tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in paths)
     bounds = tree.bbox(pointer_row, "#0")
     require(bool(bounds), "workspace_context_pointer_row_not_visible")
@@ -640,38 +663,123 @@ def verify_multiselect_context_dismissal(root, panel, game_root, paths, history,
         ("<Button-3>", {"x": x, "y": y, "rootx": tree.winfo_rootx() + x, "rooty": tree.winfo_rooty() + y}),
         ("<Shift-KeyPress-F10>", {}),
     )
-    with patch.object(
-        panel, "_invoke_deferred_context_action",
-        side_effect=VerificationFailure("workspace_context_action_dispatched"),
-    ) as dispatch:
-        for sequence, options in invocations:
-            menu = None
+    from types import SimpleNamespace
 
-            def is_posted():
-                candidate = getattr(panel, "context_menu", None)
-                return candidate is not None and candidate.winfo_ismapped()
+    menu_type = panel.tk.Menu
+    actual_bind = menu_type.bind
+    actual_dispatch = panel._invoke_deferred_context_action
+    bindings = {}
+    posted = []
+    select_command = False
 
-            try:
-                tree.event_generate(sequence, when="tail", **options)
-                wait_until(root, is_posted, "workspace_context_menu_not_posted")
-                menu = panel.context_menu
-                require(unchanged() and menu.winfo_parent() == str(tree),
-                        "workspace_context_menu_changed_selection")
-                wait_until(root, lambda: root.focus_get() is menu, "workspace_context_menu_focus_missing")
-                menu.event_generate("<KeyPress-Escape>", when="tail")
-                wait_until(
-                    root, lambda: not menu.winfo_ismapped() and panel.context_menu is None
-                    and root.focus_get() is tree, "workspace_context_escape_did_not_restore_focus",
-                )
-                require(unchanged() and dispatch.call_count == 0
-                        and (panel.editor_tabs.tabs(), panel.editor_tabs.select(), tuple(history.for_game(game_id)))
-                        == before, "workspace_context_dismissal_changed_workspace")
-            finally:
-                cleanup = menu if menu is not None else getattr(panel, "context_menu", None)
-                if cleanup is not None and cleanup.winfo_exists():
-                    if cleanup.winfo_ismapped():
-                        cleanup.tk.call("tk::MenuUnpost", str(cleanup))
-                    cleanup.destroy()
+    def remember_binding(menu, sequence=None, func=None, add=None):
+        if menu.master is tree and sequence in ("<Unmap>", "<Destroy>") and callable(func):
+            bindings.setdefault(menu, {})[sequence] = func
+        return actual_bind(menu, sequence, func, add)
+
+    def replay_old_bindings(old, current):
+        require(menu_gone(old) and current_menu_is(current) and unchanged(),
+                "workspace_context_reopened_menu_invalid")
+        require(set(bindings.get(old, ())) == {"<Unmap>", "<Destroy>"},
+                "workspace_context_lifecycle_bindings_missing")
+        event = SimpleNamespace(widget=old)
+        for callback in bindings[old].values():
+            tree.after_idle(callback, event)
+        root.update_idletasks()
+        require(menu_gone(old) and current.winfo_exists() and current_menu_is(current) and unchanged(),
+                "workspace_context_late_callback_changed_workspace")
+
+    def dispatch_selected(menu, *args):
+        require(select_command and menu is posted[-1] and current_menu_is(menu),
+                "workspace_context_action_dispatched")
+        return actual_dispatch(menu, *args)
+
+    def simulate_native_return(menu, _x, _y):
+        previous = posted[-1] if posted else None
+        posted.append(menu)
+        require(menu.master is tree and current_menu_is(menu) and unchanged()
+                and menu.winfo_exists() and not menu.winfo_ismapped(),
+                "workspace_context_native_menu_invalid")
+        if previous is not None:
+            replay_old_bindings(previous, menu)
+        unmap = bindings.get(menu, {}).get("<Unmap>")
+        require(callable(unmap), "workspace_context_lifecycle_bindings_missing")
+        unmap(SimpleNamespace(widget=menu))
+        root.update_idletasks()
+        require(menu.winfo_exists() and current_menu_is(menu) and unchanged(),
+                "workspace_context_native_menu_retired_during_dispatch")
+        if select_command:
+            require(menu.entrycget(0, "label") == "Open selected",
+                    "workspace_context_native_open_command_missing")
+            menu.invoke(0)
+
+    with (
+        patch.object(menu_type, "bind", new=remember_binding),
+        patch.object(panel, "_invoke_deferred_context_action", side_effect=dispatch_selected) as dispatch,
+    ):
+        if window_system == "x11":
+            for sequence, options in invocations:
+                menu = None
+
+                def is_posted():
+                    candidate = getattr(panel, "context_menu", None)
+                    return (candidate is not None and candidate.winfo_exists()
+                            and candidate.winfo_ismapped())
+
+                try:
+                    tree.event_generate(sequence, when="tail", **options)
+                    wait_until(root, is_posted, "workspace_context_menu_not_posted")
+                    menu = panel.context_menu
+                    require(unchanged() and current_menu_is(menu) and menu.winfo_parent() == str(tree),
+                            "workspace_context_menu_changed_selection")
+                    wait_until(root, lambda: root.focus_get() is menu, "workspace_context_menu_focus_missing")
+                    if posted:
+                        replay_old_bindings(posted[-1], menu)
+                        require(menu.winfo_ismapped() and root.focus_get() is menu,
+                                "workspace_context_late_callback_unposted_menu")
+                    posted.append(menu)
+                    menu.event_generate("<KeyPress-Escape>", when="tail")
+                    require_dismissed(menu)
+                    require(unchanged() and dispatch.call_count == 0 and workspace_state() == before,
+                            "workspace_context_dismissal_changed_workspace")
+                finally:
+                    cleanup = menu if menu is not None else getattr(panel, "context_menu", None)
+                    if cleanup is not None and cleanup.winfo_exists():
+                        if cleanup.winfo_ismapped():
+                            cleanup.tk.call("tk::MenuUnpost", str(cleanup))
+                        cleanup.destroy()
+        else:
+            # Model return and command delivery while using actual Tk widgets and bindings.
+            with patch.object(menu_type, "tk_popup", new=simulate_native_return):
+                for count, (sequence, options) in enumerate(invocations, start=1):
+                    tree.event_generate(sequence, when="now", **options)
+                    require(len(posted) == count and current_menu_is(posted[-1])
+                            and posted[-1].winfo_exists() and unchanged(),
+                            "workspace_context_native_disposal_not_deferred")
+                require_dismissed(posted[-1])
+                require(all(menu_gone(menu) for menu in posted) and unchanged()
+                        and dispatch.call_count == 0 and workspace_state() == before,
+                        "workspace_context_dismissal_changed_workspace")
+
+                select_command = True
+                button = panel.action_buttons["Open selected"]
+
+                def observe_open():
+                    require(tree.selection() == (pointer_row,) and tree.focus() == pointer_row
+                            and panel.active_root == game_root and posted[-1].winfo_exists(),
+                            "workspace_context_native_selected_target_mismatch")
+
+                with patch.object(button, "invoke", side_effect=observe_open) as open_selected:
+                    sequence, options = invocations[0]
+                    tree.event_generate(sequence, when="now", **options)
+                    require(len(posted) == 3 and open_selected.call_count == 1 and dispatch.call_count == 1,
+                            "workspace_context_native_command_not_dispatched_once")
+                require_dismissed(posted[-1])
+                tree.selection_set(*selected)
+                tree.focus(focused_row)
+                pump(root)
+                require(unchanged() and workspace_state() == before, "workspace_context_native_open_changed_data")
+
     require(tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in paths) == hashes,
             "workspace_context_dismissal_changed_file_bytes")
 
@@ -749,7 +857,7 @@ def verify_folder_recovery(root, panel, dialogs, game_root, game_id, history) ->
         inspect_content=inspect_recovery,
     )
     require(not folder.exists() and tuple(history.for_game(game_id)) == steps_before + new_steps
-            and workspace.list_recoverable_deletions(game_root) == recovery_after,
+            and learning_workspace.list_recoverable_deletions(game_root) == recovery_after,
             "workspace_narrow_recycle_close_changed_data")
 
     click(panel.action_buttons["Undo delete"], root, "recovery_undo_button_unreachable")
@@ -1664,6 +1772,9 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             find_button(database_panel.frame, "Import JSON/JSONL…", stage="sqlite_import_refusal"), root,
             "sqlite_import_button_unreachable",
         )
+        # OpenAI-Codex_SourceCode05: confirm the refusal came from both expected dialogs.
+        require(not (dialogs.open_files or dialogs.confirmations or dialogs.unexpected),
+                "sqlite_import_refusal_prompts_not_consumed")
         require(
             not database_panel.document.rows
             and bulk_path.read_bytes() == bulk_bytes
@@ -1676,6 +1787,8 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             find_button(database_panel.frame, "Import JSON/JSONL…", stage="sqlite_import_acceptance"), root,
             "sqlite_import_button_unreachable",
         )
+        require(not (dialogs.open_files or dialogs.confirmations or dialogs.unexpected),
+                "sqlite_import_acceptance_prompts_not_consumed")
         require(
             len(database_panel.document.rows) == 101
             and bulk_path.read_bytes() == bulk_bytes

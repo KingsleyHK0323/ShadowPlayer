@@ -73,6 +73,14 @@ _OLLAMA_LOCAL_DIAGNOSTIC_MESSAGES = {
 }
 
 
+def ollama_local_diagnostic_message(reason: OllamaLocalDiagnosticReason) -> str:
+    """Return the fixed message for a trusted local metadata reason."""
+    if type(reason) is not OllamaLocalDiagnosticReason:
+        reason = OllamaLocalDiagnosticReason.CHECK_UNKNOWN
+    return _OLLAMA_LOCAL_DIAGNOSTIC_MESSAGES[reason]
+
+
+
 class OllamaLocalError(ValueError):
     """A fixed, safe message for a local model check failure."""
 
@@ -88,7 +96,7 @@ class OllamaLocalError(ValueError):
         self.code = code
         self.diagnostic_reason = diagnostic_reason
         safe_message = (
-            _OLLAMA_LOCAL_DIAGNOSTIC_MESSAGES[diagnostic_reason]
+            ollama_local_diagnostic_message(diagnostic_reason)
             if diagnostic_reason is not None else message
         )
         super().__init__(safe_message)
@@ -236,6 +244,31 @@ def _decode_json(raw: bytes, limit: int):
         ) from None
 
 
+def _metadata_transport_error(error: OSError | http.client.HTTPException) -> OllamaLocalError:
+    # OpenAI-Codex_SourceCode05: RemoteDisconnected is also a BadStatusLine.
+    if isinstance(error, TimeoutError):
+        return OllamaLocalError(
+            "The local model check timed out.",
+            code=OllamaLocalErrorCode.METADATA_TIMEOUT,
+            diagnostic_reason=OllamaLocalDiagnosticReason.TIMED_OUT,
+        )
+    if not isinstance(error, http.client.RemoteDisconnected) and isinstance(
+        error, (http.client.BadStatusLine, http.client.IncompleteRead,
+                http.client.LineTooLong, http.client.UnknownProtocol),
+    ):
+        return OllamaLocalError(
+            "The local model check returned an unusable response.",
+            code=OllamaLocalErrorCode.METADATA_INVALID,
+            diagnostic_reason=OllamaLocalDiagnosticReason.RESPONSE_INVALID,
+        )
+    return OllamaLocalError(
+        "The local model check could not be completed.",
+        code=OllamaLocalErrorCode.METADATA_UNAVAILABLE,
+        diagnostic_reason=OllamaLocalDiagnosticReason.CONNECTION_FAILED,
+    )
+
+
+
 def _http_json_transport(url: str, body: bytes | None, timeout: float, response_limit: int) -> bytes:
     try:
         parsed = urlsplit(url)
@@ -269,8 +302,11 @@ def _http_json_transport(url: str, body: bytes | None, timeout: float, response_
             )
         content_type = response.getheader("Content-Type", "").split(";", 1)[0].strip().casefold()
         if content_type == "application/json":
+            # A sized read can return early at EOF without raising IncompleteRead.
+            expected_length = getattr(response, "length", None)
             raw = response.read(response_limit + 1)
-            if len(raw) <= response_limit:
+            if (len(raw) <= response_limit
+                    and (type(expected_length) is not int or len(raw) == expected_length)):
                 return raw
         raise OllamaLocalError(
             "The local model check returned an unusable response.",
@@ -279,18 +315,8 @@ def _http_json_transport(url: str, body: bytes | None, timeout: float, response_
         )
     except OllamaLocalError:
         raise
-    except TimeoutError:
-        raise OllamaLocalError(
-            "The local model check timed out.",
-            code=OllamaLocalErrorCode.METADATA_TIMEOUT,
-            diagnostic_reason=OllamaLocalDiagnosticReason.TIMED_OUT,
-        ) from None
-    except (OSError, http.client.HTTPException):
-        raise OllamaLocalError(
-            "The local model check could not be completed.",
-            code=OllamaLocalErrorCode.METADATA_UNAVAILABLE,
-            diagnostic_reason=OllamaLocalDiagnosticReason.CONNECTION_FAILED,
-        ) from None
+    except (OSError, http.client.HTTPException) as error:
+        raise _metadata_transport_error(error) from None
     finally:
         connection.close()
 
@@ -300,18 +326,8 @@ def _exchange(transport, url: str, body: bytes | None, response_limit: int) -> b
         raw = transport(url, body, MAX_TIMEOUT_SECONDS, response_limit)
     except OllamaLocalError:
         raise
-    except TimeoutError:
-        raise OllamaLocalError(
-            "The local model check timed out.",
-            code=OllamaLocalErrorCode.METADATA_TIMEOUT,
-            diagnostic_reason=OllamaLocalDiagnosticReason.TIMED_OUT,
-        ) from None
-    except (OSError, http.client.HTTPException):
-        raise OllamaLocalError(
-            "The local model check could not be completed.",
-            code=OllamaLocalErrorCode.METADATA_UNAVAILABLE,
-            diagnostic_reason=OllamaLocalDiagnosticReason.CONNECTION_FAILED,
-        ) from None
+    except (OSError, http.client.HTTPException) as error:
+        raise _metadata_transport_error(error) from None
     except Exception:
         raise OllamaLocalError(
             "The local model check could not be completed.",
@@ -564,7 +580,7 @@ __all__ = (
     "LocalModelIdentity", "LocalModelList", "OllamaLocalClient",
     "OllamaLocalDiagnosticReason", "OllamaLocalError", "OllamaLocalErrorCode",
     "VerifiedLocalModel", "has_cloud_model_marker", "is_local_model_reference",
-    "validate_local_endpoint",
+    "ollama_local_diagnostic_message", "validate_local_endpoint",
 )
 
 # OpenAI-Codex_Source_Code_04

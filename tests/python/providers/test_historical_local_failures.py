@@ -344,6 +344,66 @@ class HistoricalLocalFailureTests(unittest.TestCase):
                         self.assertNotIn(private, dialog)
         rejected.read.assert_not_called()
 
+    def test_verified_model_rejections_keep_their_reason_without_sending_chat(self):
+        # OpenAI-Codex_SourceCode05: run the real model verifier with synthetic metadata.
+        private = "synthetic-private-metadata-value"
+        valid_tags = {"models": [{
+            "name": self.model, "model": self.model,
+            "digest": self.identity.digest, "size": self.identity.size,
+        }]}
+        cases = (
+            (
+                (valid_tags, {"capabilities": private}),
+                HistoricalReviewFailureCode.PRE_SEND_MODEL_METADATA_INVALID,
+                "The local endpoint returned invalid or unsupported model metadata, or exceeded a response limit. "
+                "No chat request was sent.",
+            ),
+            (
+                ({"models": [*valid_tags["models"], {
+                    **valid_tags["models"][0], "digest": "b" * 64,
+                }]},),
+                HistoricalReviewFailureCode.PRE_SEND_MODEL_NOT_UNIQUELY_VERIFIED,
+                "No unique verified matching model was found in the installed model list. No chat request was sent.",
+            ),
+            (
+                (valid_tags, {"model": private, "capabilities": ["completion"]}),
+                HistoricalReviewFailureCode.PRE_SEND_MODEL_IDENTITY_CHANGED,
+                "The selected model identity changed after verification. Select it again before sending. "
+                "No chat request was sent.",
+            ),
+            (
+                (valid_tags, {"capabilities": ["completion"], "details": {"remote_host": private}}),
+                HistoricalReviewFailureCode.PRE_SEND_MODEL_LOCALITY_UNVERIFIED,
+                "The selected model could not be verified as local. No chat request was sent.",
+            ),
+            (
+                (valid_tags, {"capabilities": ["vision"], "ignored_info": private}),
+                HistoricalReviewFailureCode.PRE_SEND_MODEL_REQUIRED_CAPABILITY_MISSING,
+                "The selected local model does not support a required capability for this request. "
+                "No chat request was sent.",
+            ),
+        )
+        for payloads, code, expected in cases:
+            with self.subTest(code=code):
+                metadata = Mock(side_effect=[json.dumps(payload).encode("utf-8") for payload in payloads])
+                chat = Mock()
+                authorize = Mock(return_value=True)
+                message = self._assert_code(code, chat, verifier=OllamaLocalClient(metadata), authorize=authorize)
+                self.assertEqual(message, expected)
+                self.assertEqual(historical_review_failure_message(code.value), expected)
+                self.assertEqual(
+                    [call.args[0].rsplit("/", 1)[-1] for call in metadata.call_args_list],
+                    ["tags", "show"][:len(payloads)],
+                )
+                authorize.assert_not_called()
+                chat.assert_not_called()
+                for locale in display_language.LANGUAGE_NAMES:
+                    rendered = display_language.text(expected + " No data was changed.", locale)
+                    for value in (private, self.endpoint, self.model, self.identity.digest, str(self.context["dx"])):
+                        self.assertNotIn(value, message)
+                        self.assertNotIn(value, rendered)
+
+
     def test_full_historical_failure_status_has_an_exact_key_for_every_code(self):
         for code in HistoricalReviewFailureCode:
             message = historical_review_failure_message(code.value) + " No data was changed."
@@ -374,6 +434,16 @@ class HistoricalLocalFailureTests(unittest.TestCase):
              HistoricalReviewFailureCode.PRE_SEND_METADATA_TIMEOUT),
             (OllamaLocalErrorCode.METADATA_UNAVAILABLE, OllamaLocalDiagnosticReason.TIMED_OUT,
              HistoricalReviewFailureCode.PRE_SEND_METADATA_UNAVAILABLE),
+            (OllamaLocalErrorCode.MODEL_REJECTED, "required_capability_missing",
+             HistoricalReviewFailureCode.PRE_SEND_MODEL_REJECTED),
+            ("model_rejected", OllamaLocalDiagnosticReason.LOCALITY_UNVERIFIED,
+             HistoricalReviewFailureCode.PRE_SEND_CHECK_UNKNOWN),
+            (OllamaLocalErrorCode.MODEL_REJECTED, OllamaLocalDiagnosticReason.HTTP_REJECTED,
+             HistoricalReviewFailureCode.PRE_SEND_MODEL_REJECTED),
+            (OllamaLocalErrorCode.MODEL_REJECTED, OllamaLocalDiagnosticReason.CHECK_UNKNOWN,
+             HistoricalReviewFailureCode.PRE_SEND_MODEL_REJECTED),
+            (OllamaLocalErrorCode.METADATA_INVALID, OllamaLocalDiagnosticReason.MODEL_IDENTITY_CHANGED,
+             HistoricalReviewFailureCode.PRE_SEND_METADATA_INVALID),
         )
         for local_code, reason, expected in cases:
             with self.subTest(code=local_code, reason=reason):

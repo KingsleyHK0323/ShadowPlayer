@@ -71,6 +71,50 @@ class BlockingBoundary:
         self.release.wait()
 
 
+class LinuxDebOpenerTests(unittest.TestCase):
+    """Check fixed opener eligibility with synthetic metadata. OpenAI-Codex_SourceCode02."""
+
+    def test_fixed_opener_requires_a_trusted_executable_regular_file(self):
+        for case in (
+            "available", "missing", "directory", "link", "hardlink", "not_executable",
+            "untrusted_file", "writable_file", "setuid_file", "untrusted_parent",
+            "nonlocal", "access_denied", "access_error",
+        ):
+            with self.subTest(case=case):
+                opener = Mock(spec=Path)
+                opener.parents = (Mock(spec=Path),)
+                opener.parents[0].lstat.return_value = SimpleNamespace(
+                    st_mode=stat.S_IFDIR | 0o755, st_uid=int(case == "untrusted_parent"),
+                )
+                mode = {
+                    "directory": stat.S_IFDIR | 0o755,
+                    "link": stat.S_IFLNK | 0o777,
+                    "not_executable": stat.S_IFREG | 0o644,
+                    "writable_file": stat.S_IFREG | 0o775,
+                    "setuid_file": stat.S_IFREG | stat.S_ISUID | 0o755,
+                }.get(case, stat.S_IFREG | 0o755)
+                opener.lstat.return_value = SimpleNamespace(
+                    st_mode=mode, st_uid=int(case == "untrusted_file"),
+                    st_nlink=2 if case == "hardlink" else 1,
+                )
+                if case == "missing":
+                    opener.lstat.side_effect = FileNotFoundError
+                with patch.object(updates, "_LINUX_DEB_OPENER", opener), \
+                        patch.object(updates, "require_local_path") as local, \
+                        patch.object(updates.os, "access") as access:
+                    if case == "nonlocal":
+                        local.side_effect = ValueError
+                    access.return_value = case != "access_denied"
+                    if case == "access_error":
+                        access.side_effect = OSError
+                    self.assertIs(updates._linux_deb_opener_available(), case == "available")
+                    local.assert_called_once_with(opener)
+                    if case in ("available", "access_denied", "access_error"):
+                        access.assert_called_once_with(opener, os.X_OK, effective_ids=True)
+                    else:
+                        access.assert_not_called()
+
+
 class UpdateServiceTests(unittest.TestCase):
     def service(self, platform="windows", snapshot=False):
         release, files = fixture(platform=platform, snapshot=snapshot)
@@ -945,7 +989,8 @@ class UpdateServiceTests(unittest.TestCase):
             self.assertEqual(verified.path.read_bytes(), files[offer.url])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX ownership is native.")
-    def test_linux_deb_handoff_accepts_only_a_private_verified_regular_file(self):
+    @patch.object(updates, "_linux_deb_opener_available", return_value=True)
+    def test_linux_deb_handoff_accepts_only_a_private_verified_regular_file(self, _opener):
         for change in (None, "ordinary", "directory", "file", "hardlink", "redirect", "bytes"):
             with self.subTest(change=change):
                 # A shared /tmp ancestor intentionally fails the product protection check.
@@ -987,6 +1032,66 @@ class UpdateServiceTests(unittest.TestCase):
                             self.assertTrue(verified.path.exists())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX ownership is native.")
+    def test_linux_deb_missing_opener_keeps_the_verified_download_for_manual_install(self):
+        release, files = fixture(platform="linux")
+        service = updates.UpdateService(Transport([release], files))
+        offer = self.check(service, platform="linux", kind="deb")
+        with tempfile.TemporaryDirectory(dir=Path.home().resolve(strict=True)) as folder, \
+                patch.object(updates, "_linux_deb_opener_available", return_value=False) as opener, \
+                patch.object(updates.subprocess, "Popen") as launch:
+            destination = Path(folder)
+            verified = service.download(offer, destination, consent=True)
+            self.assertTrue(verified.manual_install_only)
+            self.assertIsNotNone(service._linux_download_identity)
+            self.assertEqual(verified.path, destination / offer.name)
+            self.assertEqual(sha(verified.path.read_bytes()), offer.sha256)
+            with self.assertRaises(updates.UpdateError):
+                service.install(verified, consent=True)
+            opener.assert_called_once_with()
+            launch.assert_not_called()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux dispatch selects the DEB handoff.")
+    def test_linux_deb_opener_is_checked_again_before_the_native_handoff(self):
+        release, files = fixture(platform="linux")
+        service = updates.UpdateService(Transport([release], files))
+        offer = self.check(service, platform="linux", kind="deb")
+        with tempfile.TemporaryDirectory(dir=Path.home().resolve(strict=True)) as folder, \
+                patch.object(updates, "_linux_deb_opener_available", side_effect=(True, False)) as opener, \
+                patch.object(updates.subprocess, "Popen") as launch:
+            verified = service.download(offer, Path(folder), consent=True)
+            self.assertFalse(verified.manual_install_only)
+            with self.assertRaises(updates.UpdateError):
+                service.install(verified, consent=False)
+            opener.assert_called_once_with()
+            with self.assertRaises(updates.UpdateError):
+                service.install(verified, consent=True)
+            self.assertEqual(opener.call_count, 2)
+            self.assertIs(service._verified, verified)
+            self.assertEqual(verified.path.read_bytes(), files[offer.url])
+            launch.assert_not_called()
+
+    def test_linux_tar_and_injected_deb_launcher_do_not_check_the_native_opener(self):
+        release, files = fixture(platform="linux")
+        launcher = Mock()
+        for kind, selected_launcher in (("tar", updates.launch_installer), ("deb", launcher)):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(updates, "_linux_deb_opener_available") as opener, \
+                    patch.object(updates.subprocess, "Popen") as native_launch:
+                service = updates.UpdateService(Transport([release], files), selected_launcher)
+                offer = self.check(service, platform="linux", kind=kind)
+                verified = service.download(offer, Path(folder).resolve(strict=True), consent=True)
+                self.assertFalse(verified.manual_install_only)
+                result = service.install(verified, consent=True)
+                if kind == "tar":
+                    self.assertIsNone(result)
+                    launcher.assert_not_called()
+                else:
+                    self.assertIs(result, launcher.return_value)
+                    launcher.assert_called_once_with(verified.path, offer)
+                opener.assert_not_called()
+                native_launch.assert_not_called()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX ownership is native.")
     def test_linux_deb_cancel_cleans_the_private_subdirectory_and_shared_paths_stay_manual(self):
         release, files = fixture(platform="linux")
         service = updates.UpdateService(Transport([release], files))
@@ -1022,7 +1127,8 @@ class UpdateServiceTests(unittest.TestCase):
             self.assertEqual(nested.path.read_bytes(), files[offer.url])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX ownership is native.")
-    def test_linux_deb_refuses_replacement_with_identical_verified_bytes(self):
+    @patch.object(updates, "_linux_deb_opener_available", return_value=True)
+    def test_linux_deb_refuses_replacement_with_identical_verified_bytes(self, _opener):
         # OpenAI-Codex_SourceCode02
         for replace_directory in (False, True):
             with self.subTest(directory=replace_directory):
@@ -1050,7 +1156,8 @@ class UpdateServiceTests(unittest.TestCase):
                     self.assertEqual(verified.path.read_bytes(), files[offer.url])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux dispatch selects the DEB handoff.")
-    def test_revocation_or_path_replacement_after_verification_blocks_native_handoff(self):
+    @patch.object(updates, "_linux_deb_opener_available", return_value=True)
+    def test_revocation_or_path_replacement_after_verification_blocks_native_handoff(self, _opener):
         for reason in ("revoked", "replacement"):
             with self.subTest(reason=reason):
                 release, files = fixture(platform="linux")

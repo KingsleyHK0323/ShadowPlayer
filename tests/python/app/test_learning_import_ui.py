@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from shadowplayer_worker.app import learning_import_ui as imports
+from shadowplayer_worker.app import learning_import_ui as imports, locale_import
 from shadowplayer_worker.workspace.learning_workspace import (
     TransferItemPlan,
     WorkspaceConflict,
@@ -43,6 +43,7 @@ def _reviewed(plan: WorkspaceTransferPlan) -> _ReviewedPlan:
 class _DialogDouble:
     def __init__(self, exercise):
         self.exercise = exercise
+        self.owner = exercise.owner
         self.closed = self.cancelled = self.approved = False
         self.phase = None
 
@@ -57,7 +58,9 @@ class _DialogDouble:
     def wait(self, ready, *, current=None, interval=imports._POLL_MS):
         action = self.exercise.wait_actions.get(self.phase)
         if action is not None:
-            action(self)
+            outcome = action(self)
+            if type(outcome) is bool:
+                return outcome
         if self.closed or self.cancelled:
             return False
         if self.phase == "review":
@@ -87,6 +90,7 @@ class _Exercise:
         self.current_value = True
         self.events = []
         self.wait_actions = {}
+        self.owner = _Owner()
         self.parent = object()
 
     def run(self, **overrides):
@@ -250,6 +254,7 @@ class ImportDialogTests(unittest.TestCase):
     def test_worker_errors_preserve_the_original_diagnostic_and_unlock_the_slot(self):
         for phase, error in (
             ("preflight", WorkspaceConflict("Source changed")),
+            ("preflight", RuntimeError("Synthetic worker failure")),
             ("commit", WorkspaceConflict("Check the destination because rollback was incomplete")),
             ("commit", FileExistsError("Destination already exists")),
         ):
@@ -267,41 +272,66 @@ class ImportDialogTests(unittest.TestCase):
         retry = _Exercise(self)
         self.assertEqual(retry.run(), retry.targets)
 
-    def test_closed_or_failed_tk_wait_delivers_the_commit_and_attempts_the_step_once(self):
-        for closed in (True, False):
-            with self.subTest(closed=closed):
+    def test_interrupted_dialog_pumps_owner_until_pending_commit_finishes(self):
+        # OpenAI-Codex_SourceCode02: Only a dispatched owner event releases the worker.
+        for interruption in ("destroy", "wait error", "early return", "root shutdown"):
+            with self.subTest(interruption=interruption):
                 exercise = _Exercise(self)
-                release = Event()
+                started, release = Event(), Event()
+                heartbeat_events = []
 
                 def delayed_commit(plan):
+                    started.set()
                     if not release.wait(3):
-                        raise AssertionError("Synthetic commit was not released")
+                        raise AssertionError("Synthetic commit was not released by the owner")
                     return exercise.commit(plan)
 
+                def heartbeat():
+                    self.assertIs(current_thread(), main_thread())
+                    self.assertIs(imports.import_in_progress(), True)
+                    self.assertNotIn("commit", exercise.events)
+                    self.assertNotIn("step", exercise.events)
+                    with self.assertRaises(imports.ImportBusy):
+                        _Exercise(self).run()
+                    heartbeat_events.append(True)
+                    if interruption == "root shutdown":
+                        exercise.owner.live = False
+                    release.set()
+
                 def interrupt_wait(dialog):
-                    try:
-                        with self.assertRaises(imports.ImportBusy):
-                            _Exercise(self).run()
-                        if closed:
-                            dialog.closed = True
-                        else:
-                            raise imports.tk.TclError("Synthetic Tk wait failure")
-                    finally:
-                        release.set()
+                    self.assertTrue(started.wait(3))
+                    exercise.owner.after(0, heartbeat)
+                    if interruption == "destroy":
+                        dialog.closed = True
+                    if interruption == "wait error":
+                        raise imports.tk.TclError("Synthetic Tk wait failure")
+                    return interruption == "early return"
 
                 exercise.wait_actions["Copying reviewed items…"] = interrupt_wait
-                with self.assertRaises(imports.ImportCommittedWarning) as caught:
-                    exercise.run(commit=delayed_commit)
+                try:
+                    with self.assertRaises(imports.ImportCommittedWarning) as caught:
+                        exercise.run(commit=delayed_commit)
+                finally:
+                    release.set()
+                self.assertEqual(heartbeat_events, [True])
                 self.assertEqual(caught.exception.targets, exercise.targets)
                 self.assertIn("copies are saved", str(caught.exception))
                 self.assertEqual(exercise.events.count("commit"), 1)
                 self.assertEqual(exercise.events.count("step"), 1)
                 self.assertNotIn("scan", exercise.events)
+                self.assertNotIn("publish", exercise.events)
+                self.assertFalse(exercise.owner.timers)
+                self.assertIs(imports.import_in_progress(), False)
+                self.assertEqual(_Exercise(self).run(), exercise.targets)
 
     def test_failed_commit_after_tk_closes_preserves_the_worker_error(self):
         exercise = _Exercise(self)
         failure = WorkspaceConflict("Synthetic rollback incomplete")
-        exercise.wait_actions["Copying reviewed items…"] = lambda dialog: setattr(dialog, "closed", True)
+        def close_root(dialog):
+            dialog.closed = True
+            exercise.owner.live = False
+
+        exercise.wait_actions["Copying reviewed items…"] = close_root
 
         def commit(_plan):
             raise failure
@@ -311,15 +341,42 @@ class ImportDialogTests(unittest.TestCase):
         self.assertIs(caught.exception, failure)
         self.assertNotIn("step", exercise.events)
         self.assertNotIn("scan", exercise.events)
+        self.assertFalse(exercise.owner.delays)
+        self.assertIs(imports.import_in_progress(), False)
 
-    def test_thread_start_failure_leaves_the_slot_available(self):
-        exercise = _Exercise(self)
-        with patch.object(imports.Thread, "start", side_effect=RuntimeError("Cannot start worker")):
-            with self.assertRaisesRegex(RuntimeError, "Cannot start worker"):
-                exercise.run()
-        self.assertNotIn("commit", exercise.events)
-        retry = _Exercise(self)
-        self.assertEqual(retry.run(), retry.targets)
+    def test_thread_start_failure_is_safe_and_leaves_the_slot_available(self):
+        original_start = imports.Thread.start
+        for phase, failing_start in (("preflight", 1), ("commit", 2), ("scan", 3)):
+            with self.subTest(phase=phase):
+                exercise = _Exercise(self)
+                starts = []
+
+                def start(worker):
+                    starts.append(worker)
+                    if len(starts) == failing_start:
+                        raise RuntimeError("Synthetic private worker detail")
+                    return original_start(worker)
+
+                with patch.object(imports.Thread, "start", new=start):
+                    if phase == "scan":
+                        with self.assertRaises(imports.ImportCommittedWarning) as caught:
+                            exercise.run()
+                        self.assertEqual(caught.exception.targets, exercise.targets)
+                        self.assertEqual(exercise.events.count("commit"), 1)
+                        self.assertEqual(exercise.events.count("step"), 1)
+                    else:
+                        with self.assertRaises(WorkspaceError) as caught:
+                            exercise.run()
+                        self.assertIs(type(caught.exception), WorkspaceError)
+                        self.assertEqual(str(caught.exception), "The import worker could not start.")
+                        self.assertNotIn("commit", exercise.events)
+                        self.assertNotIn("step", exercise.events)
+                self.assertEqual(len(starts), failing_start)
+                self.assertNotIn("Synthetic private worker detail", str(caught.exception))
+                self.assertNotIn("scan", exercise.events)
+                self.assertNotIn("publish", exercise.events)
+                self.assertIs(imports.import_in_progress(), False)
+                self.assertEqual(_Exercise(self).run(), exercise.targets)
 
     def test_context_changes_and_post_commit_errors_preserve_saved_targets(self):
         for phase in ("step", "scan", "publish", "batch", "stale"):
@@ -379,6 +436,20 @@ class ImportDialogTests(unittest.TestCase):
             self.assertIn(f"Source: {item.source}\nCopy to: {plan.destination / item.name}", preview)
 
 
+class ImportLocalizationTests(unittest.TestCase):
+    def test_worker_start_failure_has_a_fixed_message_in_all_five_languages(self):
+        key = "The import worker could not start."
+        for code, expected in (
+            ("en-US", key),
+            ("en-GB", key),
+            ("zh-HK", "未能啟動匯入背景工作。"),
+            ("zh-TW", "無法啟動匯入背景作業。"),
+            ("zh-CN", "无法启动导入后台任务。"),
+        ):
+            with self.subTest(code=code), patch.object(locale_import.display_language, "_CURRENT_LANGUAGE", code):
+                self.assertEqual(locale_import.text(key), expected)
+
+
 class _Signal:
     def __init__(self, *, master, value):
         self.value = value
@@ -393,6 +464,21 @@ class _Owner:
         self.sequence = 0
         self.delays = []
         self.before_poll = None
+        self.live = True
+        self.tk = SimpleNamespace(dooneevent=self.run_one_event)
+
+    def _root(self):
+        return self
+
+    def winfo_exists(self):
+        return self.live
+
+    def run_one_event(self, _flags):
+        if not self.live:
+            raise imports.tk.TclError("Synthetic Tk shutdown")
+        callback = self.timers.pop(next(iter(self.timers)))
+        callback()
+        return 1
 
     def after(self, delay, callback):
         self.delays.append(delay)

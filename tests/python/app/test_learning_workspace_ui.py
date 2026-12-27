@@ -323,6 +323,45 @@ class FakeImportTree(FakeTree):
             self.run_next_idle()
 
 
+class FakeMenuTree(FakeImportTree):
+    def destroy(self):
+        for menu in tuple(self.children.values()):
+            menu.destroy()
+        super().destroy()
+
+
+class FakeContextMenu(FakeWidget):
+    def __init__(self, parent, **kwargs):
+        super().__init__(parent, **kwargs)
+        parent.children[self.name] = self
+        self.mapped = False
+        self.add_command = Mock()
+        self.add_separator = Mock()
+        self.grab_release = Mock()
+        self.tk_popup = Mock(side_effect=self._post)
+
+    def _post(self, _x, _y):
+        self.mapped = True
+
+    def unmap(self):
+        self.mapped = False
+        self.bindings["<Unmap>"](SimpleNamespace(widget=self))
+
+    def winfo_ismapped(self):
+        if self.destroyed:
+            raise FakeToolkit.TclError("Menu was destroyed")
+        return self.mapped
+
+    def destroy(self):
+        if self.destroyed:
+            raise FakeToolkit.TclError("Menu was already destroyed")
+        super().destroy()
+        self.mapped = False
+        del self.parent.children[self.name]
+        self.bindings["<Destroy>"](SimpleNamespace(widget=self))
+        self.bindings.clear()
+
+
 class FakeNotebook(FakeWidget):
     def __init__(self):
         super().__init__()
@@ -2167,6 +2206,29 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
             panel._record_paths_step.assert_not_called()
             self.assertEqual(tuple(root.iterdir()), ())
 
+    def test_database_import_owner_checks_its_game_other_games_and_ancestor_folders(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = base / "current-game"
+            other_parent = base / "other-games"
+            other = other_parent / "other-game"
+            root.mkdir()
+            other.mkdir(parents=True)
+            allowed = root / "own.json"
+            unexpected = other / "other.json"
+            for source in (allowed, unexpected):
+                source.write_text("{}", encoding="utf-8")
+            panel = self._root_tree_panel(root)
+            panel.roots.append(other)
+
+            self.assertIsNone(panel._assert_import_sources_are_not_other_games(str(root), allowed))
+            self.assertIsNone(panel._assert_import_sources_are_not_other_games(root, str(allowed)))
+            for blocked in (unexpected, other, other_parent):
+                with self.subTest(source=blocked.name), self.assertRaisesRegex(
+                    workspace.WorkspaceError, "Transfers from or containing another open game folder are blocked",
+                ):
+                    panel._assert_import_sources_are_not_other_games(root, (allowed, blocked))
+
     def test_workspace_import_cancel_source_change_and_other_root_do_not_write(self):
         from shadowplayer_worker.app import learning_import_ui, locale_import
 
@@ -2446,9 +2508,29 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                 see.assert_called_with("0|a.json")
                 self.assertEqual(panel.checked_paths, checked_before)
 
+    def _prepare_context_menu_controls(self, panel):
+        panel.tree = FakeMenuTree()
+        menus = []
+
+        def create_menu(tree, **kwargs):
+            menu = FakeContextMenu(tree, **kwargs)
+            menus.append(menu)
+            return menu
+
+        panel.tk = SimpleNamespace(Menu=Mock(side_effect=create_menu), TclError=FakeToolkit.TclError)
+        labels = (
+            "Open selected", "New JSON/JSONL…", "New folder…", "Rename…", "Move…",
+            "Import file…", "Import folder…", "Export file…", "Export folder…",
+            "Delete to recovery…", "Undo delete",
+        )
+        panel.action_buttons = {label: Mock() for label in labels}
+        panel.buttons = {button: Mock(return_value=True) for button in panel.action_buttons.values()}
+        return menus
+
     def test_context_menu_uses_keyboard_focus_and_keeps_right_click_and_batch_rules(self):
         root = Path("synthetic-game")
         panel = self._root_tree_panel(root)
+        menus = self._prepare_context_menu_controls(panel)
         panel._current_state = lambda: None
         panel._tree_selection_changed = Mock()
         panel._set_status = Mock()
@@ -2463,20 +2545,12 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         panel.tree.winfo_rooty = lambda: 30
         panel.tree.identify_row = Mock(return_value=first)
         panel.tree.see = Mock()
-        menu = Mock()
-        panel.tk = SimpleNamespace(Menu=Mock(return_value=menu))
-        labels = (
-            "Open selected", "New JSON/JSONL…", "New folder…", "Rename…", "Move…",
-            "Import file…", "Import folder…", "Export file…", "Export folder…",
-            "Delete to recovery…", "Undo delete",
-        )
-        panel.action_buttons = {label: Mock() for label in labels}
-        panel.buttons = {button: Mock(return_value=True) for button in panel.action_buttons.values()}
         open_button = panel.action_buttons["Open selected"]
         observed = []
         open_button.invoke.side_effect = lambda: observed.append(panel._selected_view())
 
         self.assertEqual(panel._keyboard_context_menu(), "break")
+        menu, = menus
         panel.tree.bbox.assert_called_once_with(focused)
         panel.tree.see.assert_called_once_with(focused)
         panel.tree.identify_row.assert_not_called()
@@ -2497,12 +2571,27 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         self.assertEqual(panel.tree.selection(), (focused,))
         panel._tree_selection_changed.assert_called_once_with()
 
+        token, = panel.tree.idle_callbacks
+        late_disposal = panel.tree.idle_callbacks[token]
         panel._show_context_menu(SimpleNamespace(y=7, x_root=11, y_root=13))
+        ordinary = menus[1]
         panel.tree.identify_row.assert_called_once_with(7)
         self.assertEqual(panel.tree.selection(), (first,))
         self.assertEqual(panel.tree.focus(), first)
-        self.assertEqual(menu.add_command.call_args_list[len(labels)].kwargs["command"], open_button.invoke)
-        menu.tk_popup.assert_called_with(11, 13)
+        ordinary.tk_popup.assert_called_once_with(11, 13)
+        self.assertFalse(menu.winfo_exists())
+        self.assertEqual(panel.tree.cancelled_idle, [token])
+        late_disposal()
+        open_action()
+        self.assertIs(panel.context_menu, ordinary)
+        self.assertEqual(tuple(panel.tree.children.values()), (ordinary,))
+        self.assertEqual(observed, [(root, root / "b.json", False)])
+
+        ordinary.add_command.call_args_list[0].kwargs["command"]()
+        self.assertEqual(observed, [(root, root / "b.json", False), (root, root / "a.json", False)])
+        panel.tree.run_idle_callbacks()
+        self.assertFalse(ordinary.winfo_exists())
+        self.assertFalse(panel.tree.children)
 
         panel.checked_paths.add((panel._key(root), panel._key(root / "b.json")))
         panel.selection_mode_var.set(True)
@@ -2519,6 +2608,7 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
     def test_right_click_on_selected_range_preserves_it_until_a_current_command(self):
         root = Path("synthetic-game")
         panel = self._root_tree_panel(root)
+        menus = self._prepare_context_menu_controls(panel)
         panel._current_state = Mock(return_value=None)
         panel._tree_selection_changed = Mock()
         selected = ("one", "two")
@@ -2528,17 +2618,6 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         panel.tree.selection_set(*selected)
         panel.tree.focus("two")
         panel.tree.identify_row = Mock(return_value="one")
-        idle = []
-        panel.tree.after_idle = idle.append
-        menus = [Mock(), Mock(), Mock()]
-        panel.tk = SimpleNamespace(Menu=Mock(side_effect=menus))
-        labels = (
-            "Open selected", "New JSON/JSONL…", "New folder…", "Rename…", "Move…",
-            "Import file…", "Import folder…", "Export file…", "Export folder…",
-            "Delete to recovery…", "Undo delete",
-        )
-        panel.action_buttons = {label: Mock() for label in labels}
-        panel.buttons = {button: Mock(return_value=True) for button in panel.action_buttons.values()}
         open_button = panel.action_buttons["Open selected"]
         clicked = SimpleNamespace(y=9, x_root=25, y_root=32)
 
@@ -2546,9 +2625,12 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         self.assertEqual(panel.tree.selection(), selected)
         self.assertEqual(panel.tree.focus(), "two")
         panel._tree_selection_changed.assert_not_called()
-        self.assertEqual(menus[0].bind.call_args.args[0], "<Unmap>")
-        menus[0].bind.call_args.args[1](SimpleNamespace(widget=menus[0]))
-        idle.pop(0)()
+        menus[0].unmap()
+        menus[0].unmap()
+        self.assertEqual(len(panel.tree.idle_callbacks), 1)
+        panel.tree.run_next_idle()
+        self.assertFalse(menus[0].winfo_exists())
+        self.assertFalse(panel.tree.children)
         dismissed_command = menus[0].add_command.call_args_list[0].kwargs["command"]
         dismissed_command()
         open_button.invoke.assert_not_called()
@@ -2564,9 +2646,10 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         command()
         open_button.invoke.assert_not_called()
         panel.tree.selection_set(*selected)
-        menus[1].bind.call_args.args[1](SimpleNamespace(widget=menus[1]))
-        command()  # Native menus can unpost immediately before invoking the chosen command.
-        idle.pop(0)()
+        menus[1].unmap()
+        command()  # A selected command can follow Unmap before idle runs.
+        panel.tree.run_next_idle()
+        self.assertFalse(menus[1].winfo_exists())
         open_button.invoke.assert_called_once()
         panel._tree_selection_changed.assert_called_once_with()
         self.assertEqual(panel.tree.selection(), ("one",))
@@ -2581,13 +2664,60 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         self.assertEqual(panel._show_context_menu(clicked), "break")
         self.assertEqual(panel.tree.selection(), ("outside",))
         self.assertEqual(panel.tree.focus(), "outside")
-        self.assertEqual(menus[2].add_command.call_args_list[0].kwargs["command"], open_button.invoke)
+        menus[2].unmap()
+        panel.tree.run_next_idle()
+        menus[2].add_command.call_args_list[0].kwargs["command"]()
+        open_button.invoke.assert_called_once()
+        self.assertFalse(panel.tree.children)
 
         panel.tree.selection_set(*selected)
         panel.tree.identify_row.return_value = ""
         self.assertEqual(panel._show_context_menu(clicked), "break")
         self.assertEqual(panel.tree.selection(), ())
         self.assertEqual(panel.tk.Menu.call_count, 3)
+
+    # OpenAI-Codex_SourceCode04
+    def test_native_popup_keeps_its_command_and_destroy_cancels_pending_disposal(self):
+        panel = self._root_tree_panel(Path("synthetic-game"))
+        menus = self._prepare_context_menu_controls(panel)
+        button = panel.action_buttons["Open selected"]
+        default_factory = panel.tk.Menu.side_effect
+
+        def create_native_menu(tree, **kwargs):
+            menu = default_factory(tree, **kwargs)
+
+            def native_popup(x, y):
+                menu._post(x, y)
+                menu.unmap()
+                tree.run_idle_callbacks()
+                self.assertTrue(menu.winfo_exists())
+                menu.add_command.call_args_list[0].kwargs["command"]()
+
+            menu.tk_popup.side_effect = native_popup
+            return menu
+
+        panel.tk.Menu.side_effect = create_native_menu
+        self.assertEqual(panel._post_context_menu(11, 13), "break")
+        button.invoke.assert_called_once()
+        self.assertTrue(menus[0].winfo_exists())
+        self.assertEqual(len(panel.tree.idle_callbacks), 1)
+        panel.tree.run_next_idle()
+        self.assertFalse(menus[0].winfo_exists())
+
+        panel.tk.Menu.side_effect = default_factory
+        self.assertEqual(panel._post_context_menu(11, 13), "break")
+        menu = menus[1]
+        menu.unmap()
+        token, = panel.tree.idle_callbacks
+        late_disposal = panel.tree.idle_callbacks[token]
+        panel.tree.destroy()
+        self.assertEqual(panel.tree.cancelled_idle, [token])
+        self.assertFalse(panel.tree.idle_callbacks)
+        self.assertFalse(menu.winfo_exists())
+        self.assertIsNone(panel.context_menu)
+        self.assertFalse(panel.tree.children)
+        late_disposal()
+        button.invoke.assert_called_once()
 
     # OpenAI-Codex_SourceCode03
     def test_details_wrapper_is_explicitly_excluded_from_native_focus_order(self):
@@ -3113,6 +3243,7 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         panel = self._root_tree_panel(Path("Folder"))
         panel.status_var = FakeVariable()
         panel.get_model = None
+        panel.get_active_strategy = None
         summary = {
             "files_scanned": 6, "bytes_scanned": 512, "valid_json_files": 1, "invalid_json_files": 0,
             "jsonl_records": 3, "jsonl_invalid_lines": 1, "valid_models": 0, "invalid_models": 1,

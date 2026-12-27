@@ -980,7 +980,7 @@ jobs:
           verify_ubuntu_indexes
           # Fixed application/runtime inputs: C/C++, GLib, compression, OpenSSL and PNG.
           sudo /usr/bin/apt-get install --no-remove --no-install-recommends --yes \
-            xvfb xauth x11-utils openbox dbus-x11 \
+            xvfb xauth x11-utils openbox dbus-x11 xdg-utils \
             libtk8.6 libtcl8.6 \
             libxcomposite1 libxfixes3 libxrender1 libxext6 libx11-6 \
             libxft2 libfontconfig1 libfreetype6 libxi6 libxinerama1 \
@@ -989,6 +989,7 @@ jobs:
             libc6:amd64 libc-bin:amd64 libgcc-s1:amd64 libstdc++6:amd64 \
             libglib2.0-0t64:amd64 zlib1g:amd64 libssl3t64:amd64 libpng16-16t64:amd64
           verify_ubuntu_indexes
+          [[ -f /usr/bin/xdg-open && ! -L /usr/bin/xdg-open && -x /usr/bin/xdg-open ]]
           printf '%s\n' 'Verified fresh Ubuntu Noble main/universe indexes for the packaging job.'
 
       - name: Create and verify the isolated Linux build environment
@@ -1170,6 +1171,10 @@ jobs:
           [[ "$DIST_DIRECTORY" == "$RUNNER_TEMP/shadowplayer-linux-dist-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]
           python="$RUNNER_TEMP/shadowplayer-linux-venv-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/bin/python"
           [[ -x "$python" && "$(command -v python)" == "$python" ]]
+          # Modified by: OpenAI-Codex_GitHubREPOManager01
+          [[ "$RUNNER_TEMP" == /* && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]]
+          download_directory="$RUNNER_TEMP/shadowplayer-linux-update-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          [[ ! -e "$download_directory" && ! -L "$download_directory" ]]
           output="$(timeout --signal=TERM --kill-after=5s 180s env -i \
             RUNNER_TEMP="$RUNNER_TEMP" RUNNER_OS="$RUNNER_OS" RUNNER_ARCH="$RUNNER_ARCH" \
             RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
@@ -1190,7 +1195,19 @@ jobs:
           deb_receipt="$prefix|$deb|$deb_size|$CANDIDATE_PRIMARY_SHA256"
           tar_receipt="$prefix|$archive|$tar_size|$CANDIDATE_SECONDARY_SHA256"
           [[ "${receipts[0]}" == "$deb_receipt" && "${receipts[1]}" == "$tar_receipt" ]]
-          printf 'deb_receipt=%s\ntar_receipt=%s\n' "$deb_receipt" "$tar_receipt" >> "$GITHUB_OUTPUT"
+          downloaded_deb="$download_directory/$deb"
+          [[ -d "$download_directory" && ! -L "$download_directory" ]]
+          [[ "$(stat --format='%u:%a' -- "$download_directory")" == "$EUID:700" ]]
+          [[ -f "$downloaded_deb" && ! -L "$downloaded_deb" ]]
+          download_identity="$(stat --format='%d:%i' -- "$downloaded_deb")"
+          [[ "$download_identity" =~ ^[0-9]{1,20}:[1-9][0-9]{0,19}$ ]]
+          download_stat="$download_identity:$EUID:1:$deb_size"
+          [[ "$(stat --format='%d:%i:%u:%h:%s' -- "$downloaded_deb")" == "$download_stat" ]]
+          download_digest="$(sha256sum -- "$downloaded_deb" | cut -d ' ' -f 1)"
+          [[ "$download_digest" == "$CANDIDATE_PRIMARY_SHA256" ]]
+          [[ "$(stat --format='%d:%i:%u:%h:%s' -- "$downloaded_deb")" == "$download_stat" ]]
+          printf 'deb_receipt=%s\ntar_receipt=%s\ndeb_download_identity=%s\n' \
+            "$deb_receipt" "$tar_receipt" "$download_identity" >> "$GITHUB_OUTPUT"
           printf '%s\n' 'CANDIDATE_LINUX_HANDOFF_VERIFIED synthetic=1 deb=spy tar=download-only'
 
       - name: Install, launch and remove the Debian package under Xvfb
@@ -1200,6 +1217,7 @@ jobs:
           DIST_DIRECTORY: ${{ steps.package.outputs.dist_directory }}
           CANDIDATE_ARTIFACT_SHA256: ${{ steps.package.outputs.deb_sha256 }}
           CANDIDATE_HANDOFF_RECEIPT: ${{ steps.candidate_handoff.outputs.deb_receipt }}
+          CANDIDATE_DEB_DOWNLOAD_IDENTITY: ${{ steps.candidate_handoff.outputs.deb_download_identity }}
         run: |
           set -euo pipefail
           home="$RUNNER_TEMP/shadowplayer-linux-deb-home-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -1242,19 +1260,36 @@ jobs:
           [[ -f "$fixture" && ! -L "$fixture" ]]
           PYTHONPATH="$GITHUB_WORKSPACE/src/python" python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_install.py" --fixture-only
           record_inventory before
+          install_deb="$deb"
           if [[ "$GITHUB_EVENT_NAME" == 'push' ]]; then
             [[ -d "$DIST_DIRECTORY" && ! -L "$DIST_DIRECTORY" && -f "$deb" && ! -L "$deb" ]]
             package_size="$(stat --format=%s -- "$deb")"
             package_digest="$(sha256sum -- "$deb" | cut -d ' ' -f 1)"
             [[ "$package_size" =~ ^[1-9][0-9]{0,9}$ && "$package_digest" == "$CANDIDATE_ARTIFACT_SHA256" ]]
             [[ "$GITHUB_SHA|$GITHUB_RUN_ID|$GITHUB_RUN_ATTEMPT|${deb##*/}|$package_size|$package_digest" == "$CANDIDATE_HANDOFF_RECEIPT" ]]
+            [[ "$RUNNER_TEMP" == /* && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]]
+            download_directory="$RUNNER_TEMP/shadowplayer-linux-update-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            downloaded_deb="$download_directory/ShadowPlayer_1.0.2_amd64.deb"
+            [[ -d "$download_directory" && ! -L "$download_directory" ]]
+            [[ "$(stat --format='%u:%a' -- "$download_directory")" == "$EUID:700" ]]
+            [[ -f "$downloaded_deb" && ! -L "$downloaded_deb" ]]
+            [[ "$CANDIDATE_DEB_DOWNLOAD_IDENTITY" =~ ^[0-9]{1,20}:[1-9][0-9]{0,19}$ ]]
+            download_stat="$CANDIDATE_DEB_DOWNLOAD_IDENTITY:$EUID:1:$package_size"
+            [[ "$(stat --format='%d:%i:%u:%h:%s' -- "$downloaded_deb")" == "$download_stat" ]]
+            download_digest="$(sha256sum -- "$downloaded_deb" | cut -d ' ' -f 1)"
+            [[ "$download_digest" == "$package_digest" ]]
+            [[ "$(stat --format='%d:%i:%u:%h:%s' -- "$downloaded_deb")" == "$download_stat" ]]
+            install_deb="$downloaded_deb"
             printf '%s\n' 'CANDIDATE_DEB_HANDOFF_MATCHED'
           fi
-          sudo apt-get install --yes "$deb"
+          sudo apt-get install --yes "$install_deb"
           [[ -x /opt/shadowplayer/ShadowPlayer && -x /opt/shadowplayer/ShadowPlayerPractice ]]
           [[ -L /usr/bin/shadowplayer && "$(readlink -f /usr/bin/shadowplayer)" == '/opt/shadowplayer/ShadowPlayer' ]]
           [[ "$(sha256sum -- /opt/shadowplayer/ShadowPlayer | cut -d ' ' -f 1)" == "$payload_app_sha" ]]
           [[ "$(sha256sum -- /opt/shadowplayer/ShadowPlayerPractice | cut -d ' ' -f 1)" == "$payload_practice_sha" ]]
+          if [[ "$GITHUB_EVENT_NAME" == 'push' ]]; then
+            printf '%s\n' 'CANDIDATE_DEB_DOWNLOAD_USED'
+          fi
           run_installed_check() {
             local executable="$1"
             timeout --signal=TERM --kill-after=5s 300s \

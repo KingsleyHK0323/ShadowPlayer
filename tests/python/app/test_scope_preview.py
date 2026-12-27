@@ -3133,6 +3133,64 @@ class ScopeTests(unittest.TestCase):
             self.assertNotIn("navigate_to_page", options)
             self.assertIn(ast.unparse(options[None]), expected)
 
+    def test_window_icon_reuses_bundled_brand_photo_only_when_ico_fails(self):
+        # OpenAI-Codex_SourceCode03
+        from contextlib import nullcontext
+
+        path = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(path.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        assignments = {
+            target.id: index for index, node in enumerate(main.body) if isinstance(node, ast.Assign)
+            for target in node.targets if isinstance(target, ast.Name)
+        }
+        icon_setup = main.body[assignments["icon_dir"]:assignments["saved_preferences"]]
+        code = compile(ast.Module(body=icon_setup, type_ignores=[]), str(path), "exec")
+
+        class TclError(Exception):
+            pass
+
+        for ico_ok, png_ok, native_photo_ok in (
+            (True, True, True), (False, True, True),
+            (False, False, True), (False, True, False),
+        ):
+            with self.subTest(ico=ico_ok, png=png_ok, native_photo=native_photo_ok):
+                root = SimpleNamespace(iconbitmap=Mock(), iconphoto=Mock())
+                if not ico_ok:
+                    root.iconbitmap.side_effect = TclError
+                if not native_photo_ok:
+                    root.iconphoto.side_effect = TclError
+                photo = object()
+                source = Mock()
+                open_image = Mock(return_value=nullcontext(source))
+                if not png_ok:
+                    open_image.side_effect = OSError
+                convert_to_tk = Mock(return_value=photo)
+                env = dict(
+                    Path=Path, __file__=str(path), root=root, tk=SimpleNamespace(TclError=TclError),
+                    Image=SimpleNamespace(open=open_image, Resampling=SimpleNamespace(LANCZOS=object())),
+                    ImageTk=SimpleNamespace(PhotoImage=convert_to_tk),
+                )
+                exec(code, env)
+
+                assets = path.resolve().parents[1] / "assets"
+                root.iconbitmap.assert_called_once_with(str(assets / "shadowplayer-app-icon.ico"))
+                open_image.assert_called_once_with(assets / "shadowplayer-app-icon.png")
+                if png_ok:
+                    convert_to_tk.assert_called_once_with(source.convert.return_value, master=root)
+                    self.assertIs(env["home_icon_photo"], photo)
+                else:
+                    convert_to_tk.assert_not_called()
+                    self.assertIsNone(env["home_icon_photo"])
+                if not ico_ok and png_ok:
+                    root.iconphoto.assert_called_once_with(False, photo)
+                else:
+                    root.iconphoto.assert_not_called()
+                self.assertIs(
+                    getattr(root, "_shadowplayer_window_icon", None),
+                    photo if not ico_ok and png_ok and native_photo_ok else None,
+                )
+
     def test_learning_workspace_receives_live_temporal_and_platform_dependencies(self):
         # OpenAI-Codex_SourceCode03
         source = Path(scope_module.__file__)
@@ -8447,6 +8505,80 @@ class ScopeTests(unittest.TestCase):
             self.assertIn("xscrollcommand=horizontal.set", source)
             self.assertIn("yscrollcommand=vertical.set", source)
 
+    def test_teach_review_canvas_reserves_space_for_its_focus_ring(self):
+        # OpenAI-Codex_SourceCode03: use the actual Review callbacks and theme options.
+        from shadowplayer_worker.app import desktop_theme
+
+        source = ast.parse(inspect.getsource(scope_module.main))
+        main = source.body[0]
+        callbacks = {node.name: node for node in ast.walk(source) if isinstance(node, ast.FunctionDef)}
+        review = callbacks["show_teach_supplement_review"]
+
+        def assignment(statements, name):
+            return next(node for node in statements if isinstance(node, ast.Assign)
+                        and any(isinstance(target, ast.Name) and target.id == name
+                                for target in node.targets))
+
+        def viewport_binding(statement):
+            return (
+                isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+                and ast.unparse(statement.value.func) == "viewport.bind"
+            )
+
+        canvas, body, tree, shell = Mock(), Mock(), Mock(), object()
+        constructor = Mock(return_value=canvas)
+        env = dict(
+            tk=SimpleNamespace(Canvas=constructor), desktop_theme=desktop_theme,
+            shell=shell, body=body, body_window="review", tree=tree, review_row_height=24,
+        )
+        nodes = [
+            assignment(main.body, "scroll_focus_inset"),
+            assignment(main.body, "scroll_focus_options"),
+            callbacks["scroll_viewport_extent"],
+            assignment(review.body, "viewport"),
+            callbacks["reveal_review_focus"],
+            callbacks["fit_review_body"],
+            *(statement for statement in review.body if viewport_binding(statement)),
+        ]
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "<Teach review viewport>", "exec"), env)
+
+        constructor.assert_called_once_with(
+            shell, width=1, height=1, bd=0, takefocus=True,
+            background=desktop_theme.COLORS["background"], highlightthickness=2,
+            highlightbackground=desktop_theme.COLORS["border"], highlightcolor=desktop_theme.COLORS["focus"],
+        )
+        bindings = {call.args[0]: call.args[1] for call in canvas.bind.call_args_list}
+        self.assertEqual(set(bindings), {"<Prior>", "<Next>", "<Configure>"})
+        self.assertEqual(bindings["<Prior>"](None), "break")
+        self.assertEqual(bindings["<Next>"](None), "break")
+        self.assertEqual([call.args for call in canvas.yview_scroll.call_args_list],
+                         [(-1, "pages"), (1, "pages")])
+
+        for width, height, body_width, rows in ((320, 240, 316, 7), (3, 3, 1, 1)):
+            with self.subTest(viewport=(width, height)):
+                bindings["<Configure>"](SimpleNamespace(width=width, height=height))
+                canvas.itemconfigure.assert_called_with("review", width=body_width)
+                tree.configure.assert_called_with(height=rows)
+
+        body.winfo_rooty.return_value = 100
+        body.winfo_height.return_value = 600
+        canvas.winfo_height.return_value = 240
+        canvas.canvasy.side_effect = lambda position: 98 + position
+        control = Mock(master=body)
+        control.winfo_ismapped.return_value = True
+        control.winfo_height.return_value = 18
+        reveal = env["reveal_review_focus"]
+        for control_root_y, offset in ((420, 102 / 600), (199, 99 / 600), (418, None), (200, None)):
+            with self.subTest(control_root_y=control_root_y):
+                canvas.yview_moveto.reset_mock()
+                control.winfo_rooty.return_value = control_root_y
+                reveal(SimpleNamespace(widget=control))
+                if offset is None:
+                    canvas.yview_moveto.assert_not_called()
+                else:
+                    canvas.yview_moveto.assert_called_once_with(offset)
+        control.focus_set.assert_not_called()
+
     def _bind_app_close(self, namespace, *, real_close=False):
         # OpenAI-Codex_SourceCode01: bind the real callbacks without starting Tk.
         from shadowplayer_worker.app.visual_close import VisualSaveHistory
@@ -9789,8 +9921,11 @@ class ScopeTests(unittest.TestCase):
             def __init__(self):
                 self.callbacks = {}
                 self.next_id = 0
+                self.now = 100.0
+                self.last_delay = None
 
-            def after(self, _delay, callback):
+            def after(self, delay, callback):
+                self.last_delay = delay
                 self.next_id += 1
                 self.callbacks[self.next_id] = callback
                 return self.next_id
@@ -9857,6 +9992,9 @@ class ScopeTests(unittest.TestCase):
             OllamaLocalClient=Mock(return_value=fake_client),
             OllamaLocalError=OllamaLocalError, VerifiedLocalModel=VerifiedLocalModel,
             register_lookup_probe=lookup_probes.__setitem__,
+            monotonic=lambda: fake_root.now,
+            language=SimpleNamespace(text=lambda english: english),
+            _ollama_local_list_status=scope_module._ollama_local_list_status,
             ollama_local_discovery_slots=BoundedSemaphore(1),
             _contains_configured_secret=scope_module._contains_configured_secret,
             current_configured_secrets=lambda: (),
@@ -9911,6 +10049,11 @@ class ScopeTests(unittest.TestCase):
             self.assertTrue(slots.acquire(blocking=False))
             self.assertFalse(slots.acquire(blocking=False))
             slots.release()
+
+        def local_status():
+            return next(widget.options["textvariable"] for widget in reversed(widgets)
+                        if widget.options.get("wraplength") == 390
+                        and "textvariable" in widget.options)
 
         # OpenAI-Codex_SourceCode05: exercise the same UI command without a real worker or endpoint.
         env["Thread"] = Mock(side_effect=RuntimeError("synthetic constructor failure"))
@@ -9982,7 +10125,52 @@ class ScopeTests(unittest.TestCase):
         env["OllamaLocalClient"].assert_not_called()
         assert_lease_available()
 
+        # OpenAI-Codex_SourceCode03: drive the UI clock while the worker owns the slot.
+        fake_root.now = 200.0
+        list_button.invoke()
+        slow = lookup_state()
+
+        def return_after_deadline(_endpoint, *, is_current):
+            self.assertTrue(is_current())
+            fake_root.now = 207.995
+            fake_root.run_next()
+            self.assertTrue(lookup_state()["busy"])
+            self.assertGreaterEqual(fake_root.last_delay, 1)
+            self.assertLessEqual(fake_root.last_delay, 5)
+            fake_root.now = 208.0
+            fake_root.run_next()
+            assert_lookup_reset()
+            self.assertTrue(slow["cancel"].is_set())
+            self.assertFalse(is_current())
+            self.assertFalse(env["ollama_local_discovery_slots"].acquire(blocking=False))
+            self.assertEqual(local_status().get(), "The local metadata check timed out. No chat request was sent.")
+            return LocalModelList((identity,), 0)
+
+        with patch.object(fake_client, "list_models", side_effect=return_after_deadline):
+            deferred[-1]()
+        self.assertTrue(slow["queue"].empty())
+        self.assertIn("timed out", local_status().get())
+        assert_lease_available()
+        env["OllamaLocalClient"].reset_mock()
+
         env["Thread"] = ImmediateThread
+        for response, expected in (
+            (LocalModelList((), 0), "No installed models were reported. No model was selected."),
+            (LocalModelList((), 2), "No installed model could be verified as local. No model was selected. "
+                                   "2 unverified entries were withheld."),
+            (LocalModelList((identity,), 1), "Installed local models verified: 1. Select one and choose "
+                                            "Use selected local model. No model was selected automatically. "
+                                            "One unverified entry was withheld."),
+        ):
+            with self.subTest(verified=len(response.models), withheld=response.omitted_count):
+                with patch.object(fake_client, "list_models", return_value=response):
+                    list_button.invoke()
+                    fake_root.run_next()
+                self.assertEqual(local_status().get(), expected)
+                self.assertIsNone(get_config())
+                self.assertIsNone(get_proof())
+        env["OllamaLocalClient"].reset_mock()
+
         list_button.invoke()
         retry = lookup_state()
         self.assertIs(retry["busy"], True)
@@ -9998,6 +10186,7 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(lookup_state()["after"], retry["after"])
         self.assertEqual(fake_root.callbacks, {retry["after"]: retry_callback})
         env["OllamaLocalClient"].assert_called_once_with()
+        fake_root.now += 7.99
         fake_root.run_next()
         local_box = next(widget for widget in reversed(widgets)
                          if widget.options.get("values") == (identity.name,))
@@ -10029,10 +10218,16 @@ class ScopeTests(unittest.TestCase):
         list_button = next(widget for widget in reversed(widgets)
                            if widget.options.get("text") == "List installed local models")
         list_button.invoke()
+        changing_lookup = lookup_probes[dialog_ref[0]]()
+        stale_poll = fake_root.callbacks[changing_lookup["after"]]
         provider_box = next(widget for widget in reversed(widgets)
                             if widget.options.get("values") == tuple(PROVIDER_LABELS.values()))
         provider_box.options["textvariable"].set(PROVIDER_LABELS["openrouter"])
-        fake_root.run_next()
+        self.assertTrue(changing_lookup["cancel"].is_set())
+        self.assertEqual(fake_root.callbacks, {})
+        changed_status = local_status().get()
+        stale_poll()
+        self.assertEqual(local_status().get(), changed_status)
         self.assertIsNone(get_config())
         self.assertIsNone(get_proof())
         self.assertFalse(any(widget.options.get("values") == (identity.name,)
@@ -10051,6 +10246,19 @@ class ScopeTests(unittest.TestCase):
                              if widget.options.get("text") == "Verify typed model")
         self.assertEqual(verify_button.options["state"], "normal")
         verify_button.invoke()
+        queued_verification = lookup_probes[dialog_ref[0]]()
+        self.assertFalse(queued_verification["queue"].empty())
+        fake_root.now += 8.0
+        fake_root.run_next()
+        self.assertTrue(queued_verification["cancel"].is_set())
+        self.assertIn("timed out", local_status().get())
+        keep = next(widget for widget in reversed(widgets)
+                    if widget.options.get("text") == "Keep in memory")
+        keep.invoke()
+        self.assertIsNone(get_config())
+        self.assertIsNone(get_proof())
+
+        verify_button.invoke()
         fake_root.run_next()
         self.assertEqual(events[-1][2], typed_identity.name)
         self.assertIsNone(events[-1][-1])
@@ -10059,6 +10267,39 @@ class ScopeTests(unittest.TestCase):
         keep.invoke()
         self.assertEqual(get_config().model, typed_identity.name)
         self.assertEqual(get_proof(), typed_verified)
+
+        env["Thread"] = DeferredThread
+        for explicitly_close in (True, False):
+            with self.subTest(explicitly_close=explicitly_close):
+                open_dialog()
+                old_dialog = dialog_ref[0]
+                list_button = next(widget for widget in reversed(widgets)
+                                   if widget.options.get("text") == "List installed local models")
+                list_button.invoke()
+                abandoned = lookup_probes[old_dialog]()
+                old_poll = fake_root.callbacks[abandoned["after"]]
+                late_worker = deferred[-1]
+                if explicitly_close:
+                    old_dialog.protocols["WM_DELETE_WINDOW"]()
+                    self.assertEqual(fake_root.callbacks, {})
+                else:
+                    old_dialog.destroy()
+                open_dialog()
+                self.assertIsNot(dialog_ref[0], old_dialog)
+                status_after_reopen = local_status().get()
+                if explicitly_close:
+                    old_poll()
+                else:
+                    fake_root.run_next()
+                self.assertTrue(abandoned["cancel"].is_set())
+                self.assertEqual(fake_root.callbacks, {})
+                self.assertFalse(env["ollama_local_discovery_slots"].acquire(blocking=False))
+                env["OllamaLocalClient"].reset_mock()
+                late_worker()
+                env["OllamaLocalClient"].assert_not_called()
+                self.assertEqual(local_status().get(), status_after_reopen)
+                self.assertIs(get_proof(), typed_verified)
+                assert_lease_available()
 
     def test_ai_configuration_edits_revoke_prior_consent_and_bind_exact_preview(self):
         source_path = (

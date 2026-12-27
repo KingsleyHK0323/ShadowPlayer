@@ -2,9 +2,11 @@
 
 OpenAI-Codex_GitHubREPOManager02
 OpenAI-Codex_SourceCode03
+OpenAI-Codex_SourceCode02
 """
 
 import hashlib
+import os
 from pathlib import Path
 import stat
 import sys
@@ -66,6 +68,104 @@ class CandidateHandoffTests(unittest.TestCase):
                 self.assertEqual(asset, proof._measure(root / expected_names[0]))
                 self.assertEqual({file.name: file.read_bytes() for file in root.iterdir()}, original)
                 self.assertEqual(list(runner.iterdir()), [root])
+
+    def test_only_hosted_deb_retention_passes_the_run_and_attempt_to_native_proof(self):
+        for config in (proof.WINDOWS, proof.LINUX):
+            with (self.subTest(platform=config.platform), tempfile.TemporaryDirectory() as temp,
+                  patch.object(update_service.HttpTransport, "open", side_effect=AssertionError("Network used")),
+                  patch.object(proof, "_prove_native", autospec=True) as prove_native):
+                runner = Path(temp).resolve()
+                root, hashes = self.fixture(runner, config)
+                original = {file.name: file.read_bytes() for file in root.iterdir()}
+                receipts = proof._verify(update_service, config, runner, self.run_identity, hashes,
+                                         retain_linux_deb=config is proof.LINUX)
+                prove_native.assert_called_once()
+                self.assertEqual(len(prove_native.call_args.args), 6)
+                if config is proof.LINUX:
+                    self.assertEqual(prove_native.call_args.kwargs, {"linux_run": self.run_identity[1:]})
+                    expected_names = (config.primary, config.secondary)
+                else:
+                    self.assertEqual(prove_native.call_args.kwargs, {})
+                    expected_names = (config.secondary,)
+                self.assertEqual(receipts, [
+                    "|".join((*self.run_identity, name, str(len(original[name])),
+                              hashlib.sha256(original[name]).hexdigest()))
+                    for name in expected_names
+                ])
+                self.assertEqual({file.name: file.read_bytes() for file in root.iterdir()}, original)
+                self.assertEqual(list(runner.iterdir()), [root])
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires an unprivileged Linux user.")
+    def test_native_deb_retains_the_original_update_download_and_rejects_reuse(self):
+        config = proof.LINUX
+        with tempfile.TemporaryDirectory(dir=Path.home().resolve(strict=True)) as temp:
+            runner = Path(temp)
+            root, hashes = self.fixture(runner, config)
+            packages, checksum, sums = proof._read_artifacts(root, config, hashes)
+            expected = packages[config.primary]
+            original = root / expected.name
+            destination = runner / "shadowplayer-linux-update-123456789-2"
+            retained = destination / expected.name
+            download = update_service.UpdateService.download
+            downloads = []
+
+            def capture_download(service, offer, directory, *, consent):
+                verified = download(service, offer, directory, consent=consent)
+                info = verified.path.stat()
+                downloads.append((verified.path, info.st_dev, info.st_ino))
+                return verified
+
+            def new_transport():
+                return proof.LocalTransport(root, packages, checksum, sums, expected)
+
+            with (patch.object(update_service.HttpTransport, "open", side_effect=AssertionError("Network used")),
+                  patch.object(update_service, "_linux_deb_opener_available", return_value=True) as opener,
+                  patch.object(update_service.UpdateService, "download", capture_download)):
+                transport = new_transport()
+                proof._prove_native(update_service, runner, config, "deb", transport, expected,
+                                    linux_run=self.run_identity[1:])
+                info = retained.lstat()
+                self.assertEqual(downloads, [(retained, info.st_dev, info.st_ino)])
+                self.assertEqual(opener.call_count, 2)
+                self.assertEqual(transport.requests, 3)
+                self.assertEqual(list(destination.iterdir()), [retained])
+                self.assertEqual(stat.S_IMODE(destination.lstat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+                self.assertEqual(info.st_nlink, 1)
+                self.assertEqual(info.st_uid, os.geteuid())
+                self.assertFalse(os.path.samefile(retained, original))
+                self.assertEqual(proof._measure(retained), expected)
+
+                replay = new_transport()
+                with self.assertRaisesRegex(proof.ProofError, "download directory already exists"):
+                    proof._prove_native(update_service, runner, config, "deb", replay, expected,
+                                        linux_run=self.run_identity[1:])
+                self.assertEqual(replay.requests, 0)
+                self.assertEqual(downloads, [(retained, info.st_dev, info.st_ino)])
+                self.assertEqual(proof._identity(retained.lstat()), proof._identity(info))
+                self.assertEqual(proof._measure(retained), expected)
+                self.assertEqual(proof._measure(original), expected)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "Requires an unprivileged Linux user.")
+    def test_native_deb_rejects_a_preexisting_link_or_unvalidated_run_before_download(self):
+        config = proof.LINUX
+        with tempfile.TemporaryDirectory(dir=Path.home().resolve(strict=True)) as temp:
+            runner = Path(temp)
+            root, hashes = self.fixture(runner, config)
+            packages, checksum, sums = proof._read_artifacts(root, config, hashes)
+            expected = packages[config.primary]
+            link = runner / "shadowplayer-linux-update-123456789-2"
+            link.symlink_to(root, target_is_directory=True)
+            transport = proof.LocalTransport(root, packages, checksum, sums, expected)
+            with patch.object(update_service.UpdateService, "download") as download:
+                for identity in (self.run_identity[1:], ("../../outside", "2"), ("123456789", "02")):
+                    with self.subTest(identity=identity), self.assertRaises(proof.ProofError):
+                        proof._prove_native(update_service, runner, config, "deb", transport, expected,
+                                            linux_run=identity)
+                download.assert_not_called()
+            self.assertEqual(transport.requests, 0)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(proof._measure(root / expected.name), expected)
 
     def test_native_failure_prevents_a_receipt(self):
         for config in (proof.WINDOWS, proof.LINUX):

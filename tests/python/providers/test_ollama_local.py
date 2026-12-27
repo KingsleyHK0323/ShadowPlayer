@@ -1,6 +1,7 @@
 """Synthetic checks for Ollama local metadata gating. OpenAI-Codex."""
 
 import ast
+import http.client
 import json
 from pathlib import Path
 import sys
@@ -521,6 +522,72 @@ class OllamaLocalMetadataTests(unittest.TestCase):
         response.read.assert_not_called()
         response.getheader.assert_not_called()
         self.assertTrue(connection.closed)
+
+    def test_http_framing_failure_classification_matches_at_both_metadata_layers(self):
+        # OpenAI-Codex_SourceCode05: exercise both concrete HTTP and injected transports.
+        private = "synthetic-private-http-frame"
+        invalid = (OllamaLocalErrorCode.METADATA_INVALID, OllamaLocalDiagnosticReason.RESPONSE_INVALID)
+        cases = (
+            (http.client.BadStatusLine(private), invalid),
+            (http.client.IncompleteRead(private.encode(), 9), invalid),
+            (http.client.LineTooLong(private), invalid),
+            (http.client.UnknownProtocol(private), invalid),
+            (http.client.RemoteDisconnected(private), (
+                OllamaLocalErrorCode.METADATA_UNAVAILABLE, OllamaLocalDiagnosticReason.CONNECTION_FAILED,
+            )),
+        )
+        for failure, (code, reason) in cases:
+            with self.subTest(failure=type(failure).__name__):
+                response = FakeHTTPResponse(b"")
+                connection = FakeHTTPConnection("unused", 0, 0)
+                connection.response = response
+                if isinstance(failure, http.client.IncompleteRead):
+                    response.read = Mock(side_effect=failure)
+                else:
+                    connection.getresponse = Mock(side_effect=failure)
+                transport = FakeMetadataTransport([failure])
+                with patch(
+                    "shadowplayer_worker.providers.ollama_local.http.client.HTTPConnection",
+                    return_value=connection,
+                ):
+                    for client in (OllamaLocalClient(), OllamaLocalClient(transport)):
+                        with self.assertRaises(OllamaLocalError) as raised:
+                            client.verify_model(ENDPOINT, MODEL, "text")
+                        self.assertIs(raised.exception.code, code)
+                        self.assertIs(raised.exception.diagnostic_reason, reason)
+                        for value in (private, ENDPOINT, MODEL):
+                            self.assertNotIn(value, str(raised.exception))
+                self.assertTrue(connection.closed)
+                self.assertEqual([request[:3] for request in connection.requests], [("GET", "/api/tags", None)])
+                self.assertEqual([call[0] for call in transport.calls], [ENDPOINT.replace("/chat", "/tags")])
+                if isinstance(failure, http.client.IncompleteRead):
+                    response.read.assert_called_once_with(MAX_METADATA_BYTES + 1)
+
+    def test_http_short_fixed_length_body_is_rejected_even_if_it_parses_as_json(self):
+        raw = tags_payload(tag())
+        for expected_length in (len(raw), len(raw) + 7):
+            with self.subTest(expected_length=expected_length):
+                response = FakeHTTPResponse(raw)
+                response.length = expected_length
+                connection = FakeHTTPConnection("unused", 0, 0)
+                connection.response = response
+                with patch(
+                    "shadowplayer_worker.providers.ollama_local.http.client.HTTPConnection",
+                    return_value=connection,
+                ):
+                    if expected_length == len(raw):
+                        listing = OllamaLocalClient().list_models(ENDPOINT)
+                        self.assertEqual(tuple(item.name for item in listing.models), (MODEL,))
+                    else:
+                        with self.assertRaises(OllamaLocalError) as raised:
+                            OllamaLocalClient().verify_model(ENDPOINT, MODEL, "text")
+                        self.assertIs(raised.exception.code, OllamaLocalErrorCode.METADATA_INVALID)
+                        self.assertIs(raised.exception.diagnostic_reason, OllamaLocalDiagnosticReason.RESPONSE_INVALID)
+                        self.assertNotIn(MODEL, str(raised.exception))
+                self.assertTrue(connection.closed)
+                self.assertEqual(response.read_limits, [MAX_METADATA_BYTES + 1])
+                self.assertEqual([request[:3] for request in connection.requests], [("GET", "/api/tags", None)])
+
 
     def test_diagnostic_reasons_distinguish_model_identity_locality_and_capability(self):
         ambiguous_lists = (

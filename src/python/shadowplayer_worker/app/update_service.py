@@ -21,6 +21,8 @@ from threading import Event, Lock
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
+from ..privacy.linux_storage import require_local_path
+
 REPOSITORY = "KingsleyHK0323/ShadowPlayer"
 RELEASES_API = f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=100"
 DOWNLOAD_ROOT = f"https://github.com/{REPOSITORY}/releases/download"
@@ -28,6 +30,7 @@ METADATA_LIMIT = 4 * 1024 * 1024
 SUMS_LIMIT = 64 * 1024
 INSTALLER_LIMIT = 1024 * 1024 * 1024
 TIMEOUT = 15
+_LINUX_DEB_OPENER = Path("/usr/bin/xdg-open")
 VERSION = re.compile(r"(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,3})")
 SHA = re.compile(r"[0-9a-f]{64}")
 _REQUEST_CANCELLATION = ContextVar("shadowplayer_update_request_cancellation", default=None)
@@ -378,6 +381,26 @@ def _trusted_linux_directory(info, uid):
             and not info.st_mode & 0o022)
 
 
+def _linux_deb_opener_available() -> bool:
+    """Check the fixed system opener without launching it. OpenAI-Codex_SourceCode02."""
+    path = _LINUX_DEB_OPENER
+    try:
+        require_local_path(path)
+        if not all(_trusted_linux_directory(parent.lstat(), 0) for parent in path.parents):
+            return False
+        info = path.lstat()
+        return (
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1
+            and info.st_uid == 0
+            and bool(info.st_mode & 0o111)
+            and not info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID)
+            and os.access(path, os.X_OK, effective_ids=True)
+        )
+    except (NotImplementedError, OSError, ValueError):
+        return False
+
+
 def _linux_download_identity(path):
     """Classify a verified DEB for display and remember its identity without opening it."""
     # OpenAI-Codex_SourceCode02
@@ -560,10 +583,10 @@ def _launch_verified_installer(path, offer, cancel, consume, *, private_director
         _fail()
     if offer.platform == "windows" and os.name == "nt" and offer.kind == "setup":
         protected = _private_windows_installer(path, offer, cancel, private_directory)
-        command = ()
+        opener = None
     elif offer.platform == "linux" and system_platform.system() == "Linux" and offer.kind == "deb":
         protected = _private_linux_installer(path, offer, cancel)
-        command = ("/usr/bin/xdg-open",)
+        opener = _LINUX_DEB_OPENER
     else:
         _verify_file(path, offer, cancel)
         if offer.platform == "linux" and offer.kind == "tar":
@@ -572,10 +595,12 @@ def _launch_verified_installer(path, offer, cancel, consume, *, private_director
         # use a passed file handle. Waiting for it could block the app from closing.
         _unsafe_handoff()
     with protected as (safe_path, recheck):
-        argv = [*command, str(safe_path)]
+        argv = [str(safe_path)] if opener is None else [str(opener), str(safe_path)]
         start = subprocess.Popen
 
         def handoff():
+            if opener is not None and not _linux_deb_opener_available():
+                _unsafe_handoff()
             recheck()
             consume()
             # Keep the file leases through the admitted native call.
@@ -760,6 +785,7 @@ class UpdateService:
             native_deb = (self.launcher is launch_installer
                           and (offer.platform, offer.kind) == ("linux", "deb"))
             linux_identity = _linux_download_identity(Path(temporary)) if native_deb else None
+            manual_only = native_deb and (linux_identity is None or not _linux_deb_opener_available())
 
             def publish_file():
                 nonlocal published, temporary
@@ -780,7 +806,7 @@ class UpdateService:
                 self._private_directory = (private, output_identity) if private is not None else None
                 self._linux_download_identity = linux_identity
                 self._verified = Verified(
-                    offer, destination, manual_install_only=native_deb and linux_identity is None,
+                    offer, destination, manual_install_only=manual_only,
                 )
                 return self._verified
             return _while_active(cancel, publish_file)

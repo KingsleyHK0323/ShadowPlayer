@@ -225,6 +225,37 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "無法驗證所選本機模型的身分或必要功能。未送出聊天請求。資料沒有變更。",
         "无法核验所选本地模型的身份或所需功能。未发送聊天请求。数据未更改。",
     ),
+    # OpenAI-Codex_SourceCode05: historical model diagnostics retain the no-change suffix.
+    "The local endpoint returned invalid or unsupported model metadata, or exceeded a response limit. No chat request was sent. No data was changed.": (
+        "The local endpoint returned invalid or unsupported model metadata, or exceeded a response limit. No chat request was sent. No data was changed.",
+        "本機端點回傳無效或不支援的模型中繼資料，或回應超出限制。未發出聊天請求。資料沒有變更。",
+        "本機端點回傳無效或不支援的模型中繼資料，或回應超出限制。未送出聊天請求。資料沒有變更。",
+        "本地端点返回无效或不支持的模型元数据，或响应超出限制。未发送聊天请求。数据未更改。",
+    ),
+    "No unique verified matching model was found in the installed model list. No chat request was sent. No data was changed.": (
+        "No unique verified matching model was found in the installed model list. No chat request was sent. No data was changed.",
+        "在已安裝模型清單中找不到唯一可核實的相符模型。未發出聊天請求。資料沒有變更。",
+        "在已安裝模型清單中找不到唯一可驗證的相符模型。未送出聊天請求。資料沒有變更。",
+        "在已安装模型列表中找不到唯一可验证的匹配模型。未发送聊天请求。数据未更改。",
+    ),
+    "The selected model identity changed after verification. Select it again before sending. No chat request was sent. No data was changed.": (
+        "The selected model identity changed after verification. Select it again before sending. No chat request was sent. No data was changed.",
+        "核實後所選模型的身分已變更。請在傳送前重新選取。未發出聊天請求。資料沒有變更。",
+        "驗證後所選模型的身分已變更。請在送出前重新選取。未送出聊天請求。資料沒有變更。",
+        "核验后所选模型的身份已更改。请在发送前重新选择。未发送聊天请求。数据未更改。",
+    ),
+    "The selected model could not be verified as local. No chat request was sent. No data was changed.": (
+        "The selected model could not be verified as local. No chat request was sent. No data was changed.",
+        "無法核實所選模型為本機模型。未發出聊天請求。資料沒有變更。",
+        "無法驗證所選模型為本機模型。未送出聊天請求。資料沒有變更。",
+        "无法核实所选模型为本地模型。未发送聊天请求。数据未更改。",
+    ),
+    "The selected local model does not support a required capability for this request. No chat request was sent. No data was changed.": (
+        "The selected local model does not support a required capability for this request. No chat request was sent. No data was changed.",
+        "所選本機模型不支援此請求所需的能力。未發出聊天請求。資料沒有變更。",
+        "所選本機模型不支援此請求所需的能力。未送出聊天請求。資料沒有變更。",
+        "所选本地模型缺少此请求所需的能力。未发送聊天请求。数据未更改。",
+    ),
     "The local model check failed without a verifiable outcome. No chat request was sent. No data was changed.": (
         "The local model check failed without a verifiable outcome. No chat request was sent. No data was changed.",
         "本機模型核實失敗，未有可核實的結果。未發出聊天請求。資料沒有變更。",

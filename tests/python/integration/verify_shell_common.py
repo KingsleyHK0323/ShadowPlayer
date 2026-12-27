@@ -1223,6 +1223,25 @@ def _home_feedback_source(root):
     return binding.source_name if binding is not None else str(label.cget("textvariable"))
 
 
+# OpenAI-Codex_SourceCode01: check the real ttk font against the installed families.
+def _check_hong_kong_font(root, style):
+    from tkinter import font as tkfont
+    from shadowplayer_worker.app import desktop_theme
+
+    installed = {family.casefold() for family in tkfont.families(root)}
+    preferred = (
+        ("Noto Sans CJK HK", "Noto Sans HK")
+        + desktop_theme.FONT_FAMILIES["zh-Hant"]
+        + desktop_theme.FONT_FAMILIES["default"]
+    )
+    expected = next((family.casefold() for family in preferred if family.casefold() in installed), None)
+    if expected is None:
+        expected = tkfont.nametofont("TkDefaultFont", root=root).actual("family").casefold()
+    font_spec = root.tk.splitlist(style.lookup("TButton", "font"))
+    if not font_spec or str(font_spec[0]).casefold() != expected:
+        raise ShellCheckFailure("SHELL_NAVIGATION", "HK_FONT_PREFERENCE_MISMATCH", root)
+
+
 def _check_narrow_locales(root, labels, initial, settings_label, style, padding):
     """Check each locale at the existing 720 by 540, 200 percent fixture."""
     from unittest.mock import patch
@@ -1259,6 +1278,8 @@ def _check_narrow_locales(root, labels, initial, settings_label, style, padding)
                         or float(root.tk.call("tk", "scaling")) != scale
                         or _button_padding(root, style) != padding):
                     raise ShellCheckFailure("SHELL_NAVIGATION", "LOCALE_SCALE_CHANGED", root)
+                if code == "zh-HK":
+                    _check_hong_kong_font(root, style)
 
                 _set_navigation_visibility(root, nav[initial], False)
                 _set_navigation_visibility(root, nav[initial], True)
@@ -1458,6 +1479,26 @@ def _check_native_shell_contract(root):
         raise AssertionError("The native shell is not normally visible")
 
 
+def _check_brand_icon_fallback(root):
+    """Check the live photo retained after Tk accepts the app's PNG window icon."""
+    from tkinter import TclError
+
+    icon = getattr(root, "_shadowplayer_window_icon", None)
+    if icon is None:
+        # X11 cannot use the application's ICO file as a Tk bitmap.
+        if str(root.tk.call("tk", "windowingsystem")) == "x11":
+            raise ShellCheckFailure("SHELL_NATIVE", "BRAND_ICON_FALLBACK_MISSING", root)
+        return
+    try:
+        name = str(icon)
+        kind = str(root.tk.call("image", "type", name))
+        size = tuple(int(root.tk.call("image", axis, name)) for axis in ("width", "height"))
+    except (TclError, TypeError, ValueError):
+        raise ShellCheckFailure("SHELL_NATIVE", "BRAND_ICON_PHOTO_UNAVAILABLE", root) from None
+    if kind != "photo" or not all(0 < extent <= 46 for extent in size):
+        raise ShellCheckFailure("SHELL_NATIVE", "BRAND_ICON_PHOTO_INVALID", root)
+
+
 # OpenAI-Codex_SourceCode02: isolate the time spent in the single narrow locale exercise.
 def check_shell_layout(root, labels, settings_label, *, layout_trace=None, locales_phase=None):
     """Exercise layout and optionally track the Windows driver's bounded Tk event processing."""
@@ -1497,6 +1538,7 @@ def _check_shell_layout(root, labels, settings_label, *, locales_phase=None):
     from shadowplayer_worker.app import desktop_theme, display_language
 
     _check_native_shell_contract(root)
+    _check_brand_icon_fallback(root)
 
     geometry, maxsize = root.geometry(), root.maxsize()
     original_size = (root.winfo_width(), root.winfo_height())

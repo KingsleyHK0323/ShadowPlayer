@@ -2,10 +2,12 @@
 
 OpenAI-Codex_GitHubREPOManager02
 OpenAI-Codex_SourceCode03
+OpenAI-Codex_SourceCode02
 """
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 import io
@@ -258,7 +260,14 @@ def _windows_write_open_error(path):
     return None
 
 
-def _prove_native(updates, runner_temp, config, kind, transport, expected):
+def _private_directory_identity(path, uid):
+    info = path.lstat()
+    _require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700
+             and info.st_uid == uid)
+    return info.st_dev, info.st_ino
+
+
+def _prove_native(updates, runner_temp, config, kind, transport, expected, *, linux_run=None):
     windows = (config.platform, kind, sys.platform, os.name) == ("windows", "setup", "win32", "nt")
     linux = (config.platform, kind, sys.platform, os.name) == ("linux", "deb", "linux", "posix")
     _require(windows or linux)
@@ -266,8 +275,23 @@ def _prove_native(updates, runner_temp, config, kind, transport, expected):
         uid = os.geteuid()
         _require_linux_temp(runner_temp, uid)
 
-    with TemporaryDirectory(prefix="shadowplayer-native-handoff-", dir=runner_temp) as scratch:
+    if linux_run is None:
+        scratch_directory = TemporaryDirectory(prefix="shadowplayer-native-handoff-", dir=runner_temp)
+    else:
+        _require(linux)
+        run_id, attempt = linux_run
+        _require(re.fullmatch(r"[1-9][0-9]{0,19}", run_id)
+                 and re.fullmatch(r"[1-9][0-9]{0,7}", attempt))
+        destination = runner_temp / f"shadowplayer-linux-update-{run_id}-{attempt}"
+        try:
+            destination.mkdir(mode=0o700)
+        except FileExistsError:
+            raise ProofError("The candidate download directory already exists.") from None
+        scratch_directory = nullcontext(destination)
+
+    with scratch_directory as scratch:
         destination = Path(scratch)
+        directory_identity = _private_directory_identity(destination, uid) if linux_run is not None else None
         handoff = object()
         handoff_allowed = False
         popen_calls = 0
@@ -330,6 +354,9 @@ def _prove_native(updates, runner_temp, config, kind, transport, expected):
                      and _identity(path.lstat()) == file_identity and list(path.parent.iterdir()) == [path])
             if windows:
                 _require(_windows_write_open_error(path) is None)
+            if linux_run is not None:
+                _plain_directory(destination)
+                _require(_private_directory_identity(destination, uid) == directory_identity)
 
 
 def _host_inputs(environment, platform, isolated, no_bytecode, argv):
@@ -354,7 +381,7 @@ def _host_inputs(environment, platform, isolated, no_bytecode, argv):
     return config, runner_temp, (source_sha, run_id, attempt), hashes
 
 
-def _verify(updates, config, runner_temp, run, hashes):
+def _verify(updates, config, runner_temp, run, hashes, *, retain_linux_deb=False):
     _require(updates.RELEASES_API == RELEASES_API and updates.DOWNLOAD_ROOT == DOWNLOAD_ROOT)
     source_sha, run_id, attempt = run
     root = runner_temp / f"{config.directory_prefix}-{run_id}-{attempt}"
@@ -366,7 +393,11 @@ def _verify(updates, config, runner_temp, run, hashes):
         selected = _prove(updates, runner_temp, config, kind, transport, asset)
         if kind in ("setup", "deb"):
             native_transport = LocalTransport(root, packages, checksum, sums, asset)
-            _prove_native(updates, runner_temp, config, kind, native_transport, asset)
+            if kind == "deb" and retain_linux_deb:
+                _prove_native(updates, runner_temp, config, kind, native_transport, asset,
+                              linux_run=(run_id, attempt))
+            else:
+                _prove_native(updates, runner_temp, config, kind, native_transport, asset)
         receipts.append("|".join((source_sha, run_id, attempt, selected.name, str(selected.size), selected.sha256)))
     return receipts
 
@@ -379,7 +410,7 @@ def main():
         sys.path.insert(0, str(source))
         from shadowplayer_worker.app import update_service
 
-        receipts = _verify(update_service, *inputs)
+        receipts = _verify(update_service, *inputs, retain_linux_deb=inputs[0] is LINUX)
     except UnprotectedRunnerTemp:
         print("CANDIDATE_HANDOFF_FAILED_LINUX_TEMP_UNPROTECTED", file=sys.stderr)
         return 1
