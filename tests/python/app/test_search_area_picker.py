@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 import weakref
 
 from PIL import Image, ImageDraw
@@ -18,10 +18,11 @@ from shadowplayer_worker.app import search_area_picker as picker_ui
 class _Widget:
     """Minimal widget tree, focus-neutral bindings and a controllable after queue."""
 
-    def __init__(self, parent=None, **options):
+    def __init__(self, parent=None, *, widget_class="TFrame", **options):
         self.master = parent
         self.root = self if parent is None else parent.root
         self.children = []
+        self.widget_class = widget_class
         self.callbacks = {}
         self.options = options
         self.items = {}
@@ -29,7 +30,10 @@ class _Widget:
         self.value = ""
         self.destroyed = False
         self.width = 220
+        self.requested_width = 48
+        self.grid_options = {}
         if parent is None:
+            self.focused = None
             self.timers = {}
             self.next_timer = 0
         else:
@@ -47,7 +51,8 @@ class _Widget:
     def configure(self, **options):
         self.options.update(options)
 
-    def grid(self, **_options):
+    def grid(self, **options):
+        self.grid_options.update(options)
         self.visible = True
 
     def grid_remove(self):
@@ -58,6 +63,19 @@ class _Widget:
 
     def winfo_width(self):
         return self.width
+
+    def winfo_reqwidth(self):
+        return self.requested_width
+
+    def winfo_class(self):
+        return self.widget_class
+
+    def focus_displayof(self):
+        return self.root.focused
+
+    def focus_set(self):
+        self.root.focused = self
+
 
     def register(self, callback):
         return callback
@@ -273,6 +291,77 @@ class SearchAreaPickerTests(unittest.TestCase):
         self._set_coordinates(view, ("0", "0", "16", "20"))
         _find_button(view.panel, "Search here")()
         self.searched.assert_called_once_with((0, 0, 16, 20))
+
+    # OpenAI-Codex_SourceCode05
+    def test_narrow_rows_reflow_using_measured_widths_without_replacing_controls(self):
+        view = self._open()
+        search, cancel = view.action_buttons
+        search.requested_width, cancel.requested_width = 129, 116
+        for label, width in zip(view.coordinate_labels, (62, 44, 53, 51), strict=True):
+            label.requested_width = width
+        for entry, width in zip(view.entries, (68, 74, 70, 66), strict=True):
+            entry.requested_width = width
+
+        _find_button(view.panel, "Coordinates")()
+        self._set_coordinates(view, ("16", "12", "42", "38"))
+        focused = view.entries[2]
+        focused.focus_set()
+
+        def positions(controls):
+            return tuple((control.grid_options["row"], control.grid_options["column"]) for control in controls)
+
+        view.canvas.emit("<Configure>", width=232)
+        self.assertEqual(positions((search, cancel)), ((0, 0), (1, 0)))
+        self.assertEqual(positions(view.entries), ((0, 1), (1, 1), (2, 1), (3, 1)))
+        self.assertEqual(view.edges_label.grid_options["row"], 4)
+        self.assertIs(self.root.focused, focused)
+        self.assertEqual(view._entry_bounds(), (16, 12, 42, 38))
+
+        view.canvas.emit("<Configure>", width=248)
+        self.assertEqual(positions((search, cancel)), ((0, 0), (1, 0)))
+        view.canvas.emit("<Configure>", width=249)
+        self.assertEqual(positions((search, cancel)), ((0, 0), (0, 1)))
+        self.assertEqual(positions(view.entries), ((0, 1), (1, 1), (2, 1), (3, 1)))
+        view.canvas.emit("<Configure>", width=268)
+        self.assertEqual(positions(view.entries), ((0, 1), (1, 1), (2, 1), (3, 1)))
+        view.canvas.emit("<Configure>", width=269)
+        self.assertEqual(positions(view.entries), ((0, 1), (0, 3), (1, 1), (1, 3)))
+        self.assertEqual(view.edges_label.grid_options["row"], 2)
+
+        view.canvas.emit("<Configure>", width=139)
+        self.assertEqual(positions(view.entries), ((1, 0), (3, 0), (5, 0), (7, 0)))
+        self.assertEqual(view.edges_label.grid_options["row"], 8)
+        self.assertIs(self.root.focused, focused)
+        _find_button(view.panel, "Coordinates")()
+        self.assertIs(self.root.focused, view.coordinates_button)
+        self.assertFalse(view.details.visible)
+        self.assertEqual(view._entry_bounds(), (16, 12, 42, 38))
+        _find_button(view.panel, "Coordinates")()
+        search.focus_set()
+        _find_button(view.panel, "Coordinates")()
+        self.assertIs(self.root.focused, search)
+        self.cancelled.assert_not_called()
+        self.searched.assert_not_called()
+        self.current.return_value = False
+        view.canvas.emit("<Configure>", width=300)
+        self.cancelled.assert_called_once_with()
+        self._resources_were_released()
+
+    def test_picker_controls_reveal_in_the_nearest_scrolling_canvas(self):
+        viewport = _Widget(self.root, widget_class="Canvas")
+        self.parent = _Widget(_Widget(viewport))
+        self.picker = picker_ui.SearchAreaPicker(
+            self.parent, translate=self._translate, is_current=self.current,
+            on_search=self.searched, on_cancel=self.cancelled,
+        )
+        self.addCleanup(self.picker.close)
+        with patch.object(picker_ui, "bind_reveal") as bind_reveal:
+            view = self._open()
+            controls = (view.coordinates_button, *view.entries, *view.action_buttons)
+            self.assertEqual(bind_reveal.call_args_list, [call(control, viewport) for control in controls])
+            view.canvas.emit("<Configure>", width=232)
+            self.assertEqual(bind_reveal.call_count, len(controls))
+
 
     def test_poll_and_immediate_submit_both_discard_a_stale_session(self):
         view = self._open()

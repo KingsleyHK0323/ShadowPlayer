@@ -1717,15 +1717,102 @@ class LearningWorkspaceTests(unittest.TestCase):
                     )
                 self.assertIn(choosers[0], tuple(ast.walk(callback)))
 
-        for name in (
-            "add_root_dialog", "move_selected", "export_selected",
-            "export_file_dialog", "export_folder_dialog",
-        ):
+        for name in ("add_root_dialog", "move_selected"):
             with self.subTest(method=name):
                 method = methods[name]
                 preflight = min(call.lineno for call in method_calls(method, ("_before_file_dialog",)))
                 chooser = min(call.lineno for call in method_calls(method, chooser_names))
                 self.assertLess(preflight, chooser)
+
+        # OpenAI-Codex_SourceCode02: all export entry points share the guarded chooser.
+        for name, kind in (
+            ("export_selected", "batch"),
+            ("export_file_dialog", "file"),
+            ("export_folder_dialog", "folder"),
+        ):
+            with self.subTest(method=name):
+                method = methods[name]
+                self.assertEqual(method_calls(method, chooser_names), [])
+                delegation, = method_calls(method, ("_run_workspace_export",))
+                expected = ast.parse(f"self._run_workspace_export({kind!r})", mode="eval").body
+                self.assertEqual(ast.dump(delegation), ast.dump(expected))
+                statement, = method.body
+                self.assertIsInstance(statement, ast.Return)
+                self.assertIs(statement.value, delegation)
+
+        shared = methods["_run_workspace_export"]
+        preflight, = method_calls(shared, ("_before_file_dialog",))
+        expected = ast.parse("self._before_file_dialog(import_context=context)", mode="eval").body
+        self.assertEqual(ast.dump(preflight), ast.dump(expected))
+        (suite, guard), = (
+            (block.body, statement)
+            for block in shared.body if isinstance(block, ast.Try)
+            for statement in block.body
+            if isinstance(statement, ast.If) and isinstance(statement.test, ast.UnaryOp)
+            and isinstance(statement.test.op, ast.Not) and statement.test.operand is preflight
+        )
+        blocked, = guard.body
+        self.assertIsInstance(blocked, ast.Return)
+        self.assertIsInstance(blocked.value, ast.Constant)
+        self.assertIs(blocked.value.value, False)
+        self.assertEqual(guard.orelse, [])
+
+        choosers = method_calls(shared, chooser_names)
+        self.assertCountEqual([call.func.attr for call in choosers], ["asksaveasfilename", "askdirectory"])
+        filedialog = ast.parse("self.filedialog", mode="eval").body
+        for chooser in choosers:
+            self.assertEqual(ast.dump(chooser.func.value), ast.dump(filedialog))
+        after_guard = ast.Module(body=suite[suite.index(guard) + 1:], type_ignores=[])
+        self.assertCountEqual(method_calls(after_guard, chooser_names), choosers)
+
+    def test_each_export_entry_stops_before_chooser_when_capture_preflight_is_denied(self):
+        folder = self.root / "examples"
+        folder.mkdir()
+        source = folder / "saved.json"
+        other = self.root / "other.json"
+        sources = {source: b'{"saved":1}', other: b'{"saved":2}'}
+        for path, payload in sources.items():
+            path.write_bytes(payload)
+
+        for action, selection in (
+            ("export_selected", ((self.root, source, False), (self.root, other, False))),
+            ("export_file_dialog", ((self.root, source, False),)),
+            ("export_folder_dialog", ((self.root, folder, True),)),
+        ):
+            with self.subTest(method=action):
+                panel = self._headless_import_panel([])
+                panel.path_by_iid = {str(index): view for index, view in enumerate(selection)}
+                panel.tree.selection = lambda: tuple(panel.path_by_iid)
+                seen_contexts = []
+
+                def refuse_capture_pause():
+                    seen_contexts.append(panel._import_context)
+                    return False
+
+                panel.before_file_dialog = Mock(side_effect=refuse_capture_pause)
+                panel.filedialog = SimpleNamespace(
+                    askdirectory=Mock(side_effect=AssertionError("Export opened a folder chooser after denial")),
+                    asksaveasfilename=Mock(side_effect=AssertionError("Export opened a save chooser after denial")),
+                )
+                with patch(
+                    "shadowplayer_worker.app.learning_import_ui.run_export_dialog",
+                    side_effect=AssertionError("Export reached transfer review after denial"),
+                ) as dialog:
+                    self.assertIs(getattr(panel, action)(), False)
+
+                panel.before_file_dialog.assert_called_once_with()
+                context, = seen_contexts
+                self.assertIs(context.exporting, True)
+                self.assertEqual(context.views, selection)
+                self.assertFalse(panel.import_in_progress)
+                panel.filedialog.askdirectory.assert_not_called()
+                panel.filedialog.asksaveasfilename.assert_not_called()
+                dialog.assert_not_called()
+                panel._record_paths_step.assert_not_called()
+                self.assertEqual(set(self.base.iterdir()), {self.root})
+                self.assertEqual(set(self.root.iterdir()), {folder, other})
+                self.assertEqual(tuple(folder.iterdir()), (source,))
+                self.assertEqual({path: path.read_bytes() for path in sources}, sources)
 
     def test_drop_cancel_preserves_all_source_hashes_and_workspace(self):
         sources = []
