@@ -2,6 +2,7 @@
 # Signature: OpenAI-Codex_SourceCode02
 
 import hashlib
+from http.client import HTTPMessage
 import json
 from pathlib import Path
 import sys
@@ -12,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
 from shadowplayer_worker.providers.ai_assist import (
     HISTORICAL_REVIEW_PURPOSE, HistoricalReviewFailure,
-    HistoricalReviewFailureCode, MAX_TIMEOUT_SECONDS, MultimodalClient,
+    HistoricalReviewFailureCode, MAX_RESPONSE_BYTES, MAX_TIMEOUT_SECONDS, MultimodalClient,
     ProviderConfig, provider_defaults,
 )
 from shadowplayer_worker.providers.ai_request_preview import (
@@ -38,16 +39,26 @@ from shadowplayer_worker.app.scope_preview import (
 
 
 class _Response:
-    def __init__(self, data):
+    def __init__(self, data, *, include_content_type=True):
+        # OpenAI-Codex_SourceCode03: model the default Ollama HTTP response.
         self.data = data
+        self.status = 200
+        self.headers = HTTPMessage()
+        if include_content_type:
+            self.headers.add_header("Content-Type", "application/json; charset=utf-8")
+        self.headers.add_header("Content-Length", str(len(data)))
+        self.closed = False
+        self.read_limits = []
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_args):
+        self.closed = True
         return False
 
     def read(self, limit):
+        self.read_limits.append(limit)
         return self.data[:limit]
 
 
@@ -428,6 +439,11 @@ class HistoricalLocalWaitTests(unittest.TestCase):
         cases = (
             (("completion", "tools"), None, None),
             (
+                ("completion", "tools"),
+                HistoricalReviewFailureCode.RESPONSE_UNVERIFIED,
+                "A local reply arrived, but its identity or format could not be verified.",
+            ),
+            (
                 ("tools",),
                 HistoricalReviewFailureCode.PRE_SEND_MODEL_REQUIRED_CAPABILITY_MISSING,
                 "The selected local model does not support a required capability for this request. "
@@ -442,10 +458,13 @@ class HistoricalLocalWaitTests(unittest.TestCase):
         )
         private_detail = "synthetic-private-show-detail"
         for capabilities, expected_error, expected_message in cases:
-            proof_capabilities = capabilities if expected_error is None else ("completion",)
+            missing_content_type = expected_error is HistoricalReviewFailureCode.RESPONSE_UNVERIFIED
+            send_expected = expected_error is None or missing_content_type
+            proof_capabilities = capabilities if send_expected else ("completion",)
             state = _state(proof_capabilities=proof_capabilities)
             metadata_calls = []
             sent = []
+            responses = []
             identity = state["proof"].identity
 
             def metadata_transport(url, body, timeout, response_limit):
@@ -492,7 +511,11 @@ class HistoricalLocalWaitTests(unittest.TestCase):
                     "message": {"role": "assistant", "content": content},
                     "done": True,
                 }
-                return _Response(json.dumps(envelope).encode("utf-8"))
+                response = _Response(
+                    json.dumps(envelope).encode("utf-8"), include_content_type=not missing_content_type,
+                )
+                responses.append(response)
+                return response
 
             state["client"]._transport = chat_transport
             _pending, active = _selection(state, extended=True, started_at=200.0)
@@ -548,10 +571,21 @@ class HistoricalLocalWaitTests(unittest.TestCase):
                     historical_wait_selection=active,
                 )
 
-            with self.subTest(capabilities=capabilities):
+            with self.subTest(capabilities=capabilities, missing_content_type=missing_content_type):
                 if expected_error is None:
                     result = inspect_once()
                     self.assertEqual(result.suggestion.action, "left")
+                else:
+                    with self.assertRaises(HistoricalReviewFailure) as raised:
+                        inspect_once()
+                    self.assertIs(raised.exception.code, expected_error)
+                    message = str(raised.exception)
+                    self.assertEqual(message, expected_message)
+                    self.assertTrue(raised.exception.__suppress_context__)
+                    for private in (private_detail, identity.name, identity.digest, state["proof"].endpoint):
+                        self.assertNotIn(private, message)
+
+                if send_expected:
                     authorizer.assert_called_once_with()
                     self.assertTrue(mailbox.send_authorized)
                     self.assertFalse(state["permit"].authorize_once(
@@ -564,15 +598,11 @@ class HistoricalLocalWaitTests(unittest.TestCase):
                         hashlib.sha256(sent[0][0]).hexdigest(),
                         state["prepared"].body_sha256,
                     )
+                    self.assertEqual(len(responses), 1)
+                    self.assertTrue(responses[0].closed)
+                    expected_reads = [] if missing_content_type else [MAX_RESPONSE_BYTES + 1]
+                    self.assertEqual(responses[0].read_limits, expected_reads)
                 else:
-                    with self.assertRaises(HistoricalReviewFailure) as raised:
-                        inspect_once()
-                    self.assertIs(raised.exception.code, expected_error)
-                    message = str(raised.exception)
-                    self.assertEqual(message, expected_message)
-                    self.assertTrue(raised.exception.__suppress_context__)
-                    for private in (private_detail, identity.name, identity.digest, state["proof"].endpoint):
-                        self.assertNotIn(private, message)
                     authorizer.assert_not_called()
                     self.assertFalse(mailbox.send_authorized)
                     self.assertEqual(sent, [])

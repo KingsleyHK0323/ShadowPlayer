@@ -119,20 +119,23 @@ class _MemorySession:
         self.clear_calls += 1
 
 
-class _Mailbox:
-    def __init__(self, token, result):
-        self.request_token = token
-        self.result = result
+class _Mailbox(scope_preview_module.AIRequestMailbox):
+    """Count reads while keeping the production deadline, queue, and cancellation."""
+
+    def __init__(self, token, result, *, clock, send_gate=None):
+        super().__init__(token, clock=clock)
         self.take_calls = 0
-        self.cancel_calls = 0
+        self.start_review_deadline()
+        if not self.claim_worker():
+            raise AssertionError("The synthetic request did not acquire its mailbox")
+        if send_gate is not None and not self.authorize_send(lambda: send_gate.authorize(token)):
+            raise AssertionError("The synthetic request did not acquire its send permit")
+        if result is not None and not self.publish((token, result, None, None)):
+            raise AssertionError("The synthetic reply did not enter its mailbox")
 
     def take(self):
         self.take_calls += 1
-        return self.request_token, self.result, None, None
-
-    def cancel(self):
-        self.cancel_calls += 1
-        return False
+        return super().take()
 
 
 class _TrackedSceneHistorySession(scene_history.SceneHistorySession):
@@ -202,11 +205,9 @@ def _compile_main_callbacks(callback_names, source_path, globals_map):
 
     bindings = _MainBindings(main)
     bindings.visit(main)
+    nodes = [node for name in callback_names for node in ast.walk(functions[name])]
     referenced = {
-        node.id
-        for name in callback_names
-        for node in ast.walk(functions[name])
-        if isinstance(node, ast.Name)
+        node.id for node in nodes if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
     }
     captured = (bindings.names & referenced) - set(callback_names)
     for name in callback_names:
@@ -215,6 +216,20 @@ def _compile_main_callbacks(callback_names, source_path, globals_map):
                 captured.update(statement.names)
     captured.difference_update({"initial", "updates"})
     captured_names = tuple(sorted(captured))
+
+    # OpenAI-Codex_SourceCode01: optional state may be None, but a captured callback must be callable.
+    initial = dict(globals_map)
+    initial.update(globals_map.get("_callback_state", {}))
+    called_names = {
+        node.func.id for node in nodes
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    missing_callables = {
+        name for name in captured & (functions.keys() | called_names)
+        if not callable(initial.get(name))
+    }
+    if missing_callables:
+        raise AssertionError(f"Unbound production callbacks: {sorted(missing_callables)}")
 
     initial_names = []
     for name in captured_names:
@@ -292,8 +307,6 @@ def _compile_main_callbacks(callback_names, source_path, globals_map):
     module = ast.fix_missing_locations(ast.Module(body=[factory], type_ignores=[]))
     namespace = dict(globals_map)
     exec(compile(module, str(source_path), "exec"), namespace)
-    initial = {name: globals_map.get(name) for name in captured_names}
-    initial.update(globals_map.get("_callback_state", {}))
     return namespace["_make_callbacks"](initial)
 
 
@@ -303,6 +316,8 @@ class _UIHarness:
         "refresh_numeric_confirmation_button",
         "clear_numeric_confirmation",
         "clear_numeric_reading",
+        "numeric_confirmation_is_current",
+        "stage_numeric_confirmation",
         "clear_scene_history",
         "scene_history_module",
         "schedule_scene_history_expiry",
@@ -314,6 +329,7 @@ class _UIHarness:
         "poll_preview",
         "pause_monitoring",
         "finish_ai_request",
+        "expire_ai_review",
         "poll_ai",
     )
 
@@ -330,6 +346,8 @@ class _UIHarness:
         self.numeric_session = _MemorySession()
         self.review_session = _ReviewSession()
         self.review_epoch = _Epoch()
+        self.send_gate = unittest.mock.Mock(wraps=scope_preview_module.OneShotSendGate())
+        self.now = 10.0
         self.config = SimpleNamespace(modality="vision", api_key="", provider="test")
         self.clear_reasons = []
         self.scope_current = True
@@ -371,11 +389,20 @@ class _UIHarness:
             "PreviewCaptureStamp": scope_preview_module.PreviewCaptureStamp,
             "ScopeMaskIntersectionError": scope_reading.ScopeMaskIntersectionError,
             "review_scope_reading_scene": scope_reading.review_scope_reading_scene,
+            "verify_scope_reading": scope_reading.verify_scope_reading,
+            "verify_signal_review_evidence": scope_reading.verify_signal_review_evidence,
+            "monotonic": self.clock,
+            "_AI_REVIEW_TIMEOUT_UNSENT": scope_preview_module._AI_REVIEW_TIMEOUT_UNSENT,
+            "_AI_REVIEW_TIMEOUT_AUTHORIZED": scope_preview_module._AI_REVIEW_TIMEOUT_AUTHORIZED,
             "visual_response_contains_configured_secret": lambda *_args: False,
             "_contains_configured_secret": lambda *_args: False,
             "_safe_configured_text": lambda value, *_args: value,
             "ai_result_scope_is_current": result_scope_is_current,
             "_request_visual_source_is_current": request_source_is_current,
+            "_current_visual_source_is_current": lambda check_target, check_source: (
+                self.scope_current and check_target is self.state["target"]
+                and check_source == self.state["source_label"]
+            ),
             "foreground_scope_is_current": lambda *_args: True,
             "preview_delivery_is_current": lambda *_args: True,
             "discard_dimension_mismatch": lambda *_args: False,
@@ -402,7 +429,10 @@ class _UIHarness:
             "digit_strip_panel": self.digit_strip_panel,
             "active_page": "monitor",
             "visual_scope_generation": 7,
+            "visual_scope_revision": 0,
             "visual_scope_mode": "selected_window",
+            "mask_mode": False,
+            "canvas": SimpleNamespace(winfo_viewable=lambda: 1),
             "ai_config": self.config,
             "api": object(),
             "target": target,
@@ -415,7 +445,9 @@ class _UIHarness:
             "numeric_confirmation_button": self.numeric_confirmation_button,
             "session": self.review_session,
             "ai_review_epoch": self.review_epoch,
-            "ai_send_gate": SimpleNamespace(revoke=lambda *_args: None),
+            "ai_send_gate": self.send_gate,
+            "ai_review_busy": False,
+            "historical_review_busy": False,
             "status": self.status,
             "ai_text": self.ai_text,
             "analysis_text": self.analysis_text,
@@ -493,6 +525,9 @@ class _UIHarness:
     def set_state(self, **values):
         self.callbacks["_set_state"](values)
 
+    def clock(self):
+        return self.now
+
     def pend_numeric_confirmation(self):
         """Set up a pending confirmation for invalidation tests. OpenAI-Codex_SourceCode05."""
         timer = self.root.after(30_000, lambda: None)
@@ -515,7 +550,7 @@ class _UIHarness:
             0, None, None, False, None, None,
         )
 
-    def deliver_scene_result(self, category, token):
+    def queue_scene_result(self, category, token, *, sent=True):
         state = self.state
         frame_id = state["visual_frame_id"]
         captured_at = state["visual_frame_captured_at_ms"]
@@ -535,7 +570,11 @@ class _UIHarness:
             scene_kind=category,
         )
         result = SimpleNamespace(modality="scope_reading", text=(), events=(event,))
-        mailbox = _Mailbox(token, result)
+        self.send_gate.arm(token)
+        mailbox = _Mailbox(
+            token, result if sent else None, clock=self.clock,
+            send_gate=self.send_gate if sent else None,
+        )
         request_scope = self.request_scope()
         self.set_state(
             ai_active_mailbox=mailbox,
@@ -551,6 +590,10 @@ class _UIHarness:
             ai_signal_binding=None,
         )
         review_ticket = self.review_epoch.begin()
+        return mailbox, result, ticket, review_ticket
+
+    def deliver_scene_result(self, category, token):
+        mailbox, result, ticket, review_ticket = self.queue_scene_result(category, token)
         self.callbacks["poll_ai"](
             mailbox, self.review_session.generation, review_ticket,
         )
@@ -692,12 +735,12 @@ class SceneHistoryCallbackTests(unittest.TestCase):
                 object(),
             )
             harness.state["scene_history_ticket"][0] = pending_ticket
-            current_mailbox = _Mailbox(73, SimpleNamespace())
+            current_mailbox = _Mailbox(73, SimpleNamespace(), clock=harness.clock)
             harness.set_state(
                 ai_active_mailbox=current_mailbox, ai_worker_token=73,
                 ai_worker_scope=harness.request_scope(),
             )
-            stale_mailbox = _Mailbox(72, SimpleNamespace())
+            stale_mailbox = _Mailbox(72, SimpleNamespace(), clock=harness.clock)
             review_ticket = harness.review_epoch.begin()
             review_calls = session.review_calls
 
@@ -713,7 +756,7 @@ class SceneHistoryCallbackTests(unittest.TestCase):
             result = SimpleNamespace(
                 modality="scope_reading", text=(), events=(),
             )
-            expired_mailbox = _Mailbox(73, result)
+            expired_mailbox = _Mailbox(73, result, clock=harness.clock)
             harness.scope_current = False
             expired_scope = harness.request_scope()
             self.assertIsNotNone(expired_scope)
@@ -734,6 +777,50 @@ class SceneHistoryCallbackTests(unittest.TestCase):
             self.assertEqual(
                 harness.clear_reasons[-1],
                 "AI result discarded because foreground, source, or request scope changed.",
+            )
+
+    def test_request_revocation_and_deadline_discard_pending_scene_results(self):
+        for outcome in ("revoked", "unsent_timeout", "authorized_timeout"):
+            with self.subTest(outcome=outcome):
+                harness = _UIHarness()
+                harness.deliver_scene_result("icon", 81)
+                rendered = list(harness.rendered)
+                mailbox, _, ticket, review_ticket = harness.queue_scene_result(
+                    "object", 82, sent=outcome != "unsent_timeout",
+                )
+                self.assertIs(harness.state["scene_history_ticket"][0], ticket)
+                if outcome == "revoked":
+                    harness.review_epoch.invalidate()
+                    expected = "The request permission changed. Any late response was discarded."
+                else:
+                    harness.now += scope_preview_module._AI_REVIEW_TIMEOUT
+                    expected = (scope_preview_module._AI_REVIEW_TIMEOUT_AUTHORIZED
+                                if outcome == "authorized_timeout"
+                                else scope_preview_module._AI_REVIEW_TIMEOUT_UNSENT)
+
+                for _ in range(2):
+                    harness.callbacks["poll_ai"](
+                        mailbox, harness.review_session.generation, review_ticket,
+                    )
+                harness.send_gate.revoke.assert_called_once_with(82)
+                self.assertFalse(harness.send_gate.authorize(82))
+                self.assertEqual(mailbox.take_calls, 0)
+                self.assertEqual(harness.ai_text.get(), expected)
+                if outcome != "revoked":
+                    self.assertEqual(harness.status.get(), expected)
+                self.assertEqual(harness.rendered, rendered)
+                self.assertIsNone(harness.state["scene_history_ticket"][0])
+                self.assertIsNone(harness.state["scene_history_session"][0])
+                self.assertIsNone(harness.state["ai_active_mailbox"])
+                self.assertIsNone(harness.state["ai_worker_after"])
+                self.assertFalse(harness.state["ai_worker_busy"])
+
+    def test_callback_compiler_rejects_an_omitted_production_callback(self):
+        harness = _UIHarness()
+        without_expiry = tuple(name for name in harness.CALLBACKS if name != "expire_ai_review")
+        with self.assertRaisesRegex(AssertionError, "Unbound production callbacks.*expire_ai_review"):
+            _compile_main_callbacks(
+                without_expiry, Path(scope_preview_module.__file__).resolve(), harness.base_globals,
             )
 
     def test_old_expiry_timer_cannot_clear_a_new_scene_session(self):
@@ -786,6 +873,9 @@ class SceneHistoryCallbackTests(unittest.TestCase):
             "poll_preview",
             "pause_monitoring",
             "finish_ai_request",
+            "expire_ai_review",
+            "stage_numeric_confirmation",
+            "numeric_confirmation_is_current",
             "poll_ai",
         )
         forbidden_direct_calls = {

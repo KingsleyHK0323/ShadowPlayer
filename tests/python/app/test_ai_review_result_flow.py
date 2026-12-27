@@ -5,11 +5,13 @@ import base64
 import inspect
 from io import BytesIO
 import json
+from os import getpid
 from pathlib import Path
 from random import Random
 import sys
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, call
 
 from PIL import Image
 
@@ -44,8 +46,10 @@ class AIReviewResultFlowTests(unittest.TestCase):
         main = ast.parse(inspect.getsource(scope.main)).body[0]
         callbacks = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
         nodes = []
-        for name in ("finish_ai_request", "poll_ai", "render_ai_result",
-                     "current_signal_evidence", "sync_ai_detail"):
+        # Keep the deadline, provenance and invalidation checks in the real callbacks.
+        for name in ("finish_ai_request", "expire_ai_review", "poll_ai", "render_ai_result",
+                     "current_signal_evidence", "sync_ai_detail", "_request_visual_source_is_current",
+                     "invalidate_analysis"):
             node = callbacks[name]
             node.body = [
                 ast.copy_location(ast.Global(names=statement.names), statement)
@@ -64,9 +68,8 @@ class AIReviewResultFlowTests(unittest.TestCase):
         with scope.apply_exclusion_masks(self.frame, MASKS) as masked:
             self.prepared = prepare_masked_png(masked, mask_applied=True, masks=MASKS, max_bytes=2048)
         self.assertTrue(self.prepared.resized)
-        self.enterContext(patch.object(scope, "authorized_source_is_current", return_value=True))
 
-    def _pending_reading(self, events, text=()):
+    def _pending_reading(self, events, text=(), *, clock=None):
         config = ProviderConfig(
             "local", "http://127.0.0.1:11434/v1/chat/completions", "synthetic-vision",
             provider="custom", modality="vision",
@@ -80,12 +83,26 @@ class AIReviewResultFlowTests(unittest.TestCase):
         session = scope.AnalysisSession()
         epoch = ReviewEpoch()
         ticket = epoch.begin()
-        mailbox = scope.AIRequestMailbox(7)
+        if clock is None:
+            clock = Mock(return_value=500.0)
+        mailbox = scope.AIRequestMailbox(7, clock=clock)
+        mailbox.start_review_deadline()
         self.assertTrue(mailbox.claim_worker())
         gate = scope.OneShotSendGate()
         gate.arm(mailbox.request_token)
-        api = object()
-        source_current = Mock(return_value=True)
+
+        screen_size, dpi_window = (1024, 768), 11
+        geometry = SimpleNamespace(primary_size=screen_size)
+        api = SimpleNamespace(
+            foreground_pid=getpid, primary_size=lambda: screen_size,
+            display_geometry=Mock(return_value=geometry),
+            same_display_geometry=lambda expected, current: expected is current,
+        )
+
+        def source_current():
+            return scope.authorized_visual_source_is_current(
+                api, None, SOURCE_LABEL, geometry, screen_size, dpi_window,
+            )
 
         def authorize():
             return mailbox.authorize_send(lambda: scope.authorize_ai_transport(
@@ -99,6 +116,7 @@ class AIReviewResultFlowTests(unittest.TestCase):
         )
         transport.assert_called_once()
         self.assertTrue(mailbox.send_authorized)
+        self.assertFalse(gate.authorize(mailbox.request_token))
         sent_body = transport.call_args.args[0].data
         self.assertEqual(sent_body, prepared.body)
         user_parts = json.loads(sent_body)["messages"][1]["content"]
@@ -109,7 +127,6 @@ class AIReviewResultFlowTests(unittest.TestCase):
         self.assertTrue(mailbox.publish((mailbox.request_token, result, None, None)))
 
         sent_size = self.prepared.width, self.prepared.height
-        screen_size, geometry, dpi_window = (1024, 768), object(), 11
         request_scope = (
             None, SOURCE_LABEL, self.frame, SOURCE_RECT, screen_size, geometry, dpi_window,
             SOURCE_SIZE, MASKS, config, "scope_reading", sent_size, CAPTURED_TIME, None,
@@ -120,6 +137,8 @@ class AIReviewResultFlowTests(unittest.TestCase):
             session=session, api=api, target=None, source_label=SOURCE_LABEL,
             source_rect=SOURCE_RECT, source_size=screen_size, frame=self.frame,
             frame_timestamp="different current caption", vision_masks=MASKS,
+            mask_mode=False, visual_scope_display_geometry=geometry,
+            primary_display_dpi_window=[dpi_window],
             ai_config=config, active_page="ai_assist", visual_scope_generation=1,
             visual_frame_id=9, visual_frame_captured_at_ms=900, reading_baseline_revision=0,
             ai_active_mailbox=mailbox, ai_worker_token=mailbox.request_token,
@@ -135,7 +154,6 @@ class AIReviewResultFlowTests(unittest.TestCase):
             discard_scene_history_request=Mock(), discard_numeric_reading_request=Mock(),
             stage_numeric_confirmation=Mock(), ai_location_fingerprint=Mock(return_value=()),
             refresh_ai_location_choices=Mock(),
-            _request_visual_source_is_current=Mock(return_value=True),
             ScopeMaskIntersectionError=ScopeMaskIntersectionError,
             review_scope_reading_scene=review_scope_reading_scene,
         )
@@ -218,10 +236,11 @@ class AIReviewResultFlowTests(unittest.TestCase):
         state["refresh_ai_location_choices"].assert_not_called()
         state["root"].after.assert_not_called()
 
-    def test_late_reply_for_changed_frame_or_mask_set_never_reaches_the_view(self):
+    def test_late_reply_for_changed_frame_or_scope_never_reaches_the_view(self):
         for field, changed, reason in (
             ("visual_frame_id", 10, "AI result discarded because its captured frame is no longer current."),
             ("vision_masks", (), "AI result discarded because foreground, source, or request scope changed."),
+            ("mask_mode", True, "AI result discarded because foreground, source, or request scope changed."),
         ):
             with self.subTest(field=field):
                 state, mailbox, generation, ticket, _ = self._pending_reading((
@@ -237,3 +256,66 @@ class AIReviewResultFlowTests(unittest.TestCase):
                 self.assertIsNone(state["ai_visual_verification"])
                 self.assertIsNone(state["ai_result_request_token"])
                 self.assertIsNone(state["ai_active_mailbox"])
+
+    # OpenAI-Codex_SourceCode02: cover expiry after a real result leaves the mailbox.
+    def test_source_recheck_respects_the_exact_deadline_for_an_already_queued_reply(self):
+        timeout = (
+            "ShadowPlayer stopped waiting for the AI review. The provider may have received this request. "
+            "Late replies will be ignored."
+        )
+        for recheck_finished in (529.999, 530.0):
+            with self.subTest(recheck_finished=recheck_finished):
+                clock = Mock(return_value=500.0)
+                state, mailbox, generation, ticket, result = self._pending_reading((
+                    _event("Deadline marker", "objective", 0.95, (0, 0, 0.25, 0.25), 0),
+                ), clock=clock)
+                geometry_query = state["api"].display_geometry
+                geometry_query.reset_mock()
+
+                def finish_source_query(_window):
+                    clock.return_value = recheck_finished
+                    return state["visual_scope_display_geometry"]
+
+                clock.return_value = 529.0
+                geometry_query.side_effect = finish_source_query
+                state["poll_ai"](mailbox, generation, ticket)
+                self.assertIsNone(state["ai_active_mailbox"])
+                state["root"].after.assert_not_called()
+                if recheck_finished < 530.0:
+                    self.assertIs(state["ai_inspection"], result)
+                    self.assertIn("Deadline marker", self._visible_review(state))
+                else:
+                    geometry_query.assert_called_once_with(11)
+                    self.assertIsNone(state["ai_inspection"])
+                    self.assertIsNone(state["ai_result_request_token"])
+                    state["discard_scene_history_request"].assert_called_once_with(mailbox.request_token)
+                    state["poll_ai"](mailbox, generation, ticket)
+                    state["ai_text"].set.assert_called_once_with(timeout)
+                    state["status"].set.assert_called_once_with(timeout)
+                    self.assertEqual(self._visible_review(state), timeout)
+
+    def test_scope_revocation_stops_review_and_keeps_the_post_send_notice(self):
+        state, mailbox, generation, ticket, _ = self._pending_reading((
+            _event("Stopped marker", "objective", 0.95, (0, 0, 0.25, 0.25), 0),
+        ))
+        state.update(
+            ai_worker_after="pending-poll", ai_review_token=None,
+            clear_scene_history=Mock(), clear_historical_candidate=Mock(),
+            clear_numeric_confirmation=Mock(), clear_location_preview=Mock(),
+            vision_scope_reviewed=Mock(), analysis_text=Mock(),
+        )
+        state["invalidate_analysis"]()
+        state["poll_ai"](mailbox, generation, ticket)
+        notice = (
+            "Scope or model configuration changed. A request was authorized for sending and may have reached "
+            "the provider; any late response will be discarded."
+        )
+        state["root"].after_cancel.assert_called_once_with("pending-poll")
+        state["root"].after.assert_not_called()
+        state["ai_text"].set.assert_called_once_with(notice)
+        self.assertEqual(self._visible_review(state), notice)
+        self.assertIsNone(state["ai_active_mailbox"])
+        self.assertIsNone(state["ai_inspection"])
+        self.assertIsNone(state["ai_result_request_token"])
+        self.assertFalse(state["session"].accepts_result(generation))
+        self.assertFalse(state["ai_review_epoch"].current(ticket))

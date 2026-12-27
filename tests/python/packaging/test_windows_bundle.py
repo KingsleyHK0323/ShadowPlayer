@@ -51,6 +51,8 @@ class FakeImage:
 
 
 def fake_gui_bundle(root: Path, *, commit=PUBLIC_COMMIT, notices=True):
+    from shadowplayer_worker.learning import visual_package_check
+
     bundle_root = root / "bundle"
     internal = bundle_root / "_internal"
     assets = internal / "shadowplayer_worker" / "assets"
@@ -171,6 +173,7 @@ def fake_gui_bundle(root: Path, *, commit=PUBLIC_COMMIT, notices=True):
         "shadowplayer_worker.app.learning_workspace_ui": types.SimpleNamespace(),
         "shadowplayer_worker.learning.learning_comparison": types.SimpleNamespace(),
         "shadowplayer_worker.learning.learning_package": types.SimpleNamespace(),
+        "shadowplayer_worker.learning.visual_package_check": visual_package_check,
         "shadowplayer_worker.workspace.learning_workspace_store": types.SimpleNamespace(),
         "shadowplayer_worker.providers.historical_review": types.SimpleNamespace(),
         "shadowplayer_worker.providers.ai_assist": types.SimpleNamespace(),
@@ -379,11 +382,19 @@ class EntryPointTests(unittest.TestCase):
     def test_gui_runtime_check_covers_frozen_modules_assets_sqlite_and_tcl_without_tk(self):
         with tempfile.TemporaryDirectory() as temporary:
             bundle, internal, modules, opened, interpreter = fake_gui_bundle(Path(temporary))
-            with patch.object(
+            visual_package_check = modules["shadowplayer_worker.learning.visual_package_check"]
+            with (
+                patch.object(
                     entry_gui,
                     "_learning_project_roundtrip_self_check",
                     wraps=entry_gui._learning_project_roundtrip_self_check,
-            ) as learning_roundtrip:
+                ) as learning_roundtrip,
+                patch.object(
+                    visual_package_check,
+                    "visual_bundle_ready",
+                    wraps=visual_package_check.visual_bundle_ready,
+                ) as visual_roundtrip,
+            ):
                 actual = entry_gui._runtime_self_check(
                     import_module=modules.__getitem__,
                     platform_name="win32",
@@ -394,6 +405,7 @@ class EntryPointTests(unittest.TestCase):
                     version_info=(3, 14, 11),
                 )
                 learning_roundtrip.assert_called_once_with()
+                visual_roundtrip.assert_called_once_with()
             self.assertTrue(actual)
             self.assertEqual(opened, ["shadowplayer-app-icon.png", "shadowplayer-app-icon.ico"])
             self.assertEqual(interpreter.calls, [
@@ -401,6 +413,58 @@ class EntryPointTests(unittest.TestCase):
                 ("file", "exists", "//zipfs:/lib/tcl/tcl_library/init.tcl"),
                 ("file", "size", "//zipfs:/lib/tcl/tcl_library/init.tcl"),
             ])
+
+    # OpenAI-Codex_SourceCode04: keep numeric and visual checks independently fail-closed.
+    def test_gui_runtime_check_requires_visual_readiness_after_the_numeric_roundtrip(self):
+        module_name = "shadowplayer_worker.learning.visual_package_check"
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
+            for reason, numeric_ready, visual_result in (
+                ("numeric failure", False, True),
+                ("missing visual module", True, True),
+                ("missing visual function", True, True),
+                ("visual failure", True, False),
+                ("truthy non-bool", True, 1),
+                ("visual exception", True, RuntimeError("synthetic visual check failure")),
+                ("both pass", True, True),
+            ):
+                with self.subTest(reason=reason):
+                    calls = []
+
+                    def numeric_roundtrip():
+                        calls.append("numeric")
+                        return numeric_ready
+
+                    def visual_bundle_ready():
+                        calls.append("visual")
+                        if isinstance(visual_result, Exception):
+                            raise visual_result
+                        return visual_result
+
+                    def import_module(name):
+                        if name != module_name:
+                            return modules[name]
+                        calls.append("import visual")
+                        if reason == "missing visual module":
+                            raise ModuleNotFoundError(name)
+                        if reason == "missing visual function":
+                            return types.SimpleNamespace()
+                        return types.SimpleNamespace(visual_bundle_ready=visual_bundle_ready)
+
+                    with patch.object(entry_gui, "_learning_project_roundtrip_self_check",
+                                      side_effect=numeric_roundtrip):
+                        actual = entry_gui._runtime_self_check(
+                            import_module=import_module, platform_name="win32", pointer_bytes=8,
+                            frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                            internal_root=str(internal), version_info=(3, 14, 11),
+                        )
+                    expected_calls = ["numeric"]
+                    if numeric_ready:
+                        expected_calls.append("import visual")
+                        if reason not in ("missing visual module", "missing visual function"):
+                            expected_calls.append("visual")
+                    self.assertEqual(calls, expected_calls)
+                    self.assertIs(actual, reason == "both pass")
 
     def test_gui_runtime_check_rejects_bad_commit_or_missing_tk_resource(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1001,3 +1065,4 @@ if __name__ == "__main__":
 
 
 # OpenAI-Codex_SourceCode01
+# Signature: OpenAI-Codex_SourceCode04

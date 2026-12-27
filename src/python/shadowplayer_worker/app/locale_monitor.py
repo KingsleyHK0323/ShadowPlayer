@@ -1098,6 +1098,37 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "右邊界和下邊界不計入區域。影格大小為 {0} × {1}。",
         "右边界和下边界不计入区域。帧大小为 {0} × {1}。",
     ),
+    # OpenAI-Codex_SourceCode02: area coverage guidance for the search picker.
+    "{0} × {1} px · Fits {2} of {3} target scales.": (
+        "{0} × {1} px · Fits {2} of {3} target scales.",
+        "{0} × {1} 像素 · 目標的 {3} 種縮放比例中，有 {2} 種放得下。",
+        "{0} × {1} 像素 · 目標在 {3} 種縮放比例中有 {2} 種可放入。",
+        "{0} × {1} 像素 · 目标的 {3} 种缩放比例中，有 {2} 种放得下。",
+    ),
+    "The selected area is too small for the taught target. Draw a larger area.": (
+        "The selected area is too small for the taught target. Draw a larger area.",
+        "所選範圍太小，放不下已教目標。請框選較大的範圍。",
+        "選取區域太小，無法容納已教學的目標。請框選較大的區域。",
+        "选区太小，放不下已教学的目标。请框选更大的区域。",
+    ),
+    "Narrow around center": (
+        "Narrow around centre",
+        "向中心縮小",
+        "向中心縮小",
+        "向中心缩小",
+    ),
+    "Restore selection": (
+        "Restore selection",
+        "還原選取範圍",
+        "還原選取區域",
+        "恢复选区",
+    ),
+    "Keep the target and any lookalikes in view. A smaller area can help when a search hits its limit.": (
+        "Keep the target and any lookalikes in view. A smaller area can help when a search hits its limit.",
+        "請讓目標和相似物件留在範圍內。搜尋達到上限時，可嘗試縮小範圍。",
+        "請將目標和外觀相似的物件保留在選區內。搜尋達到上限時，可試著縮小選區。",
+        "请将目标和外观相似的物体保留在选区内。搜索达到上限时，可尝试缩小选区。",
+    ),
     "Searching for {0} in the selected area. No action will be sent.": (
         "Searching for {0} in the selected area. No action will be sent.",
         "正在所選範圍搜尋 {0}。不會送出任何動作。",

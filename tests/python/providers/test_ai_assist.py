@@ -2272,7 +2272,12 @@ class OllamaLocalChatHttpTests(unittest.TestCase):
         payload = self.raw if body is None else body
         response.read.side_effect = lambda limit: payload[:limit]
         response.__enter__.return_value = response
-        response.__exit__.side_effect = lambda *_args: response.close()
+
+        def close_response(*_args):
+            response.close()
+            return False
+
+        response.__exit__.side_effect = close_response
         return response
 
     def inspect_default(self, transport, purpose):
@@ -2442,6 +2447,38 @@ class OllamaLocalChatHttpTests(unittest.TestCase):
                     "Model endpoint unavailable (RemoteDisconnected)",
                 )
                 disconnected.close.assert_called_once_with()
+
+    def test_injected_context_suppressing_read_failure_rejects_response(self):
+        # OpenAI-Codex_SourceCode03: a truthy exit cannot turn a failed read into a reply.
+        for purpose in ("signal_review", "historical_review"):
+            with self.subTest(purpose=purpose):
+                response = self.response((("Content-Type", "application/json"),))
+                response.read.side_effect = OSError("synthetic-private-header")
+
+                def suppress_read_failure(*_args):
+                    response.close()
+                    return True
+
+                response.__exit__.side_effect = suppress_read_failure
+                transport = Mock(return_value=response)
+                authorize = Mock(return_value=True)
+                client = MultimodalClient(self.config, transport)
+                with self.assertRaises(ProviderError) as caught:
+                    client.inspect(
+                        None, {"dx": 0, "dy": 1}, confirmed=True, purpose=purpose,
+                        authorize_send=authorize,
+                    )
+                if purpose == "historical_review":
+                    self.assertIs(type(caught.exception), HistoricalReviewFailure)
+                    self.assertIs(caught.exception.code, HistoricalReviewFailureCode.RESPONSE_UNVERIFIED)
+                else:
+                    self.assertIs(type(caught.exception), ProviderError)
+                    self.assertEqual(str(caught.exception), "The endpoint returned an unsupported chat response")
+                self.assertNotIn("synthetic-private-header", str(caught.exception))
+                response.read.assert_called_once_with(MAX_RESPONSE_BYTES + 1)
+                response.close.assert_called_once_with()
+                authorize.assert_called_once_with()
+                transport.assert_called_once()
 
 
 class OllamaEndpointValidationTests(unittest.TestCase):

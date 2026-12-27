@@ -16,7 +16,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
 from shadowplayer_worker.app import display_language, scope_preview
 from shadowplayer_worker.app.desktop_shell import shell_text
-from shadowplayer_worker.perception.scope_reading import prepare_masked_png
+from shadowplayer_worker.perception.scope_reading import (
+    ScopeMaskIntersectionError, prepare_masked_png, review_scope_reading_scene,
+    summarize_frame_changes, verify_scope_reading, verify_signal_review_evidence,
+)
 from shadowplayer_worker.providers.ai_assist import ProviderError
 from shadowplayer_worker.providers.ai_request_preview import REVIEW_ERROR, RequestReviewError, ReviewEpoch
 
@@ -124,19 +127,23 @@ class PendingMaskTests(unittest.TestCase):
             # OpenAI-Codex_SourceCode01: keep the production numeric revocation callbacks.
             numeric_reading_session=Mock(), numeric_reading_revision=[0], numeric_reading_expiry=[None],
             numeric_confirmation_pending=[None], numeric_confirmation_expiry=[None],
-            refresh_numeric_confirmation_button=Mock(),
+            numeric_confirmation_busy=[False], numeric_confirmation_button=Mock(),
             numeric_history_text=Mock(), scene_history_ticket=[None],
             scene_category_history_opt_in=Value(False), reading_baseline=None,
             reading_baseline_scope=None, reading_baseline_frame_id=None,
             reading_baseline_captured_at_ms=None, reading_baseline_revision=0,
-            local_change_reference=None,
+            local_change_reference=None, visual_scope_revision=0,
             Image=Image, tk=tk, canvas=Mock(), root=Mock(), status=Mock(),
             ai_scope_summary=Mock(), ai_text=Mock(), analysis_text=Mock(),
             ai_scope_crop_hint=Mock(), ai_scope_crop_hint_text=Mock(),
             ai_scope_monitor_button=Mock(), ai_scope_mask_hint=Mock(), ai_mask_tools_button=Mock(),
             ai_page_toolbar=object(),
             MultimodalClient=Mock(return_value=client),
+            # OpenAI-Codex_SourceCode01: extracted callbacks need the imports local to production main().
             prepare_masked_png=Mock(wraps=prepare_masked_png),
+            summarize_frame_changes=summarize_frame_changes, review_scope_reading_scene=review_scope_reading_scene,
+            verify_scope_reading=verify_scope_reading, verify_signal_review_evidence=verify_signal_review_evidence,
+            ScopeMaskIntersectionError=ScopeMaskIntersectionError,
             REVIEW_ERROR=REVIEW_ERROR, RequestReviewError=RequestReviewError, ProviderError=ProviderError,
             analyze_retained_scope=Mock(return_value=SimpleNamespace(dx=1, dy=2)),
             build_request_review=Mock(return_value=object()),
@@ -180,11 +187,12 @@ class PendingMaskTests(unittest.TestCase):
             "_request_visual_source_is_current", "update_ai_buttons", "update_ai_scope_summary",
             "vision_review_image_problem", "update_vision_review_guidance", "optional_mask_scope_ready",
             "monitor_vision_consent_is_visible", "monitor_vision_consent_changed",
-            "invalidate_analysis", "clear_numeric_confirmation", "clear_numeric_reading",
+            "invalidate_analysis", "refresh_numeric_confirmation_button", "clear_numeric_confirmation",
+            "clear_numeric_reading", "numeric_confirmation_is_current", "stage_numeric_confirmation",
             "begin_mask_selection", "cancel_mask_selection", "select_fixed_crop",
             "begin", "finish", "retained_scope_snapshot", "retained_scope_snapshot_is_current",
-            "retained_scope_source_is_current", "inspect_with_ai", "finish_ai_request",
-            "expire_ai_review", "poll_ai",
+            "retained_scope_source_is_current", "ai_location_fingerprint", "inspect_with_ai",
+            "finish_ai_request", "expire_ai_review", "poll_ai",
         ))
         return namespace, client
 
@@ -204,6 +212,14 @@ class PendingMaskTests(unittest.TestCase):
         before = tuple(app["vision_masks"])
         app["numeric_confirmation_pending"][0] = object()
         app["numeric_confirmation_expiry"][0] = "numeric-confirmation-timer"
+        confirmation_button = app["numeric_confirmation_button"]
+        app["refresh_numeric_confirmation_button"]()
+        confirmation_button.configure.assert_called_once_with(state="normal")
+        confirmation_button.configure.reset_mock()
+        # OpenAI-Codex_SourceCode01: count only the real refresh triggered by starting the mask.
+        app["refresh_numeric_confirmation_button"] = Mock(
+            wraps=app["refresh_numeric_confirmation_button"],
+        )
         self.assertIsNone(app["numeric_reading_ticket"][0])
         app["begin_mask_selection"]()
         app["update_bar_measurement_controls"].assert_called_once_with()
@@ -211,6 +227,7 @@ class PendingMaskTests(unittest.TestCase):
         self.assertIsNone(app["numeric_confirmation_expiry"][0])
         app["root"].after_cancel.assert_called_once_with("numeric-confirmation-timer")
         app["refresh_numeric_confirmation_button"].assert_called_once_with()
+        confirmation_button.configure.assert_called_once_with(state="disabled")
         app["numeric_reading_session"].clear.assert_not_called()
         self.assertFalse(app["ai_review_epoch"].current(ticket))
         self.assertIs(app["mask_mode"], True)
@@ -476,6 +493,94 @@ class PendingMaskTests(unittest.TestCase):
         app["Thread"].assert_not_called()
         client.inspect.assert_not_called()
 
+    # OpenAI-Codex_SourceCode05: the retained-image link only navigates to Game Monitor.
+    def test_vision_review_link_navigates_with_visible_or_fully_masked_retained_pixels(self):
+        for masks, expected_problem, source_checks in (
+            ([], scope_preview._VISION_REVIEW_IN_MONITOR, 1),
+            ([(20, 20, 24, 24)], scope_preview._VISION_REVIEW_IN_MONITOR, 1),
+            ([(0, 0, 300, 300), (240, 0, 480, 300)], scope_preview._VISION_REVIEW_VISIBLE_PIXELS, 0),
+        ):
+            with self.subTest(masks=masks):
+                app, client = self.fixture()
+                app["begin_mask_selection"] = Mock(wraps=app["begin_mask_selection"])
+                app.update(active_page="ai_assist", vision_masks=masks)
+                consent = app["vision_scope_reviewed"]
+                consent.set(False)
+                button = app["ai_scope_monitor_button"]
+                button.winfo_manager.return_value = ""
+                app["canvas"].winfo_viewable.return_value = 0
+                app["show_page"] = Mock(side_effect=lambda page: app.update(active_page=page))
+                install_callbacks(app, ("open_monitor_from_ai_scope",))
+                retained = {name: app[name] for name in (
+                    "frame", "photo", "target", "source_label", "source_rect", "source_size",
+                    "visual_frame_id", "visual_scope_generation", "vision_masks",
+                )}
+
+                app["update_ai_buttons"]()
+                self.assertEqual(app["vision_review_guidance"].get(), expected_problem)
+                self.assert_vision_state(app, "disabled")
+                button.pack.assert_called_once_with(before=app["ai_page_toolbar"], anchor="w", pady=(0, 8))
+                button.pack_forget.assert_not_called()
+                app["show_page"].assert_not_called()
+                app["open_monitor_from_ai_scope"]()
+                app["show_page"].assert_called_once_with("monitor")
+                self.assertEqual(app["active_page"], "monitor")
+                for name, value in retained.items():
+                    self.assertIs(app[name], value)
+                self.assertIs(consent.get(), False)
+                self.assertEqual(app["_current_visual_source_is_current"].call_count, source_checks)
+                self.assertEqual(app["root"].mock_calls, [])
+                for name in (
+                    "pause_monitoring", "clear", "show", "begin_mask_selection",
+                    "prepare_masked_png", "review_ai_request", "Thread",
+                ):
+                    app[name].assert_not_called()
+                client.inspect.assert_not_called()
+
+    def test_vision_review_link_hides_when_consent_or_scope_is_inapplicable(self):
+        app, _ = self.fixture()
+        app["active_page"] = "ai_assist"
+        consent = app["vision_scope_reviewed"]
+        button = app["ai_scope_monitor_button"]
+        button.winfo_manager.return_value = ""
+        source_check = app["_current_visual_source_is_current"]
+        consent.set(False)
+        app["update_ai_buttons"]()
+        button.pack.assert_called_once()
+
+        consent.set(True)
+        app["update_ai_buttons"]()
+        self.assertEqual(app["vision_review_guidance"].get(), "")
+        self.assert_vision_state(app, "normal", consent_state="disabled")
+        button.pack_forget.assert_called_once()
+
+        source_check.return_value = False
+        source_check.reset_mock()
+        button.reset_mock()
+        app["update_ai_buttons"]()
+        self.assertEqual(app["vision_review_guidance"].get(), scope_preview._VISION_REVIEW_IN_MONITOR)
+        self.assert_vision_state(app, "disabled")
+        self.assertIs(consent.get(), False)
+        source_check.assert_called_once_with(app["target"], app["source_label"])
+        button.pack.assert_not_called()
+        button.pack_forget.assert_called_once()
+
+        source_check.return_value = True
+        for changed, guidance in (
+            ({"vision_review_rendered_frame": None}, scope_preview._VISION_REVIEW_IN_MONITOR),
+            ({"crop_mode": True}, scope_preview._VISION_REVIEW_IN_MONITOR),
+            ({"ai_config": SimpleNamespace(provider="ollama_local", modality="vision")}, ""),
+            ({"ai_config": SimpleNamespace(provider="custom", modality="text")}, ""),
+        ):
+            with self.subTest(changed=changed), patch.dict(app, changed):
+                source_check.reset_mock()
+                button.reset_mock()
+                app["update_ai_buttons"]()
+                self.assertEqual(app["vision_review_guidance"].get(), guidance)
+                source_check.assert_not_called()
+                button.pack.assert_not_called()
+                button.pack_forget.assert_called_once()
+
     def test_clipped_monitor_preview_requires_another_explicit_consent_click(self):
         app, client = self.fixture()
         canvas = app["canvas"]
@@ -601,7 +706,11 @@ class PendingMaskTests(unittest.TestCase):
 
         app["review_ai_request"].side_effect = review
         app["inspect_with_ai"]("scope_reading")
+        app["review_ai_request"].assert_called_once()
+        app["Thread"].assert_called_once()
+        app["root"].after.assert_called_once()
         mailbox = app["ai_active_mailbox"]
+        self.assertIsInstance(mailbox, scope_preview.AIRequestMailbox)
         dispatch = app["Thread"].call_args.kwargs["target"]
         waiting = app["root"].after.call_args.args[1]
         clock.set(229.999)
@@ -639,6 +748,8 @@ class PendingMaskTests(unittest.TestCase):
 
                 app["review_ai_request"].side_effect = review
                 app["inspect_with_ai"]("scope_reading")
+                app["review_ai_request"].assert_called_once()
+                app["root"].after.assert_not_called()
                 self.assertEqual(app["status"].set.call_args.args[0], scope_preview._AI_REVIEW_TIMEOUT_UNSENT)
                 self.assertIsNone(app["ai_active_mailbox"])
                 self.assertFalse(app["ai_worker_busy"])
@@ -687,7 +798,11 @@ class PendingMaskTests(unittest.TestCase):
         app["canvas"].winfo_viewable.return_value = 0
         clock = app["review_test_clock"]
         app["inspect_with_ai"]("scope_reading")
+        app["review_ai_request"].assert_called_once()
+        app["Thread"].assert_called_once()
+        app["root"].after.assert_called_once()
         mailbox = app["ai_active_mailbox"]
+        self.assertIsInstance(mailbox, scope_preview.AIRequestMailbox)
         expired_poll = app["root"].after.call_args.args[1]
         original_worker = app["Thread"].call_args.kwargs["target"]
         steps = []
@@ -1144,6 +1259,16 @@ class EmptyStateActionTests(unittest.TestCase):
                         "Your existing examples are kept.")
         unavailable_text = ("Temporal remains selected but is unavailable. Imitate is disabled until a "
                             "compatible temporal model is loaded; no PlayStyle fallback is used.")
+        manual_playstyle_text = (
+            "To use the ready PlayStyle model, open Imitate and select PlayStyle (position model)."
+        )
+        manual_playstyle_by_locale = {
+            "en-US": manual_playstyle_text,
+            "en-GB": manual_playstyle_text,
+            "zh-HK": "如要使用已就緒的 PlayStyle 模型，請開啟「模仿」並選擇「PlayStyle（位置模型）」。",
+            "zh-TW": "若要使用已就緒的 PlayStyle 模型，請開啟「模仿」並選擇「PlayStyle（位置模型）」。",
+            "zh-CN": "要使用已就绪的 PlayStyle 模型，请打开“模仿”并选择“PlayStyle（位置模型）”。",
+        }
         empty = SimpleNamespace(sample_count=0, ready=False)
         partial = SimpleNamespace(sample_count=11, ready=False)
         ready = SimpleNamespace(sample_count=12, ready=True)
@@ -1159,10 +1284,11 @@ class EmptyStateActionTests(unittest.TestCase):
             ("Temporal", empty, pending, (pending_text, unavailable_text)),
             ("Temporal", partial, None, (unavailable_text,)),
             ("Temporal", partial, pending, (pending_text, unavailable_text)),
-            ("Temporal", ready, None, (unavailable_text,)),
-            ("Temporal", ready, pending, (unavailable_text,)),
+            ("Temporal", ready, None, (unavailable_text, manual_playstyle_text)),
+            ("Temporal", ready, pending, (unavailable_text, manual_playstyle_text)),
         )
         for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            self.assertEqual(display_language.text(manual_playstyle_text, code), manual_playstyle_by_locale[code])
             app["language"] = SimpleNamespace(
                 current=lambda: code, text=lambda text: display_language.text(text, code),
                 lines=lambda text: display_language.lines(text, code),
@@ -1191,11 +1317,15 @@ class EmptyStateActionTests(unittest.TestCase):
                     self.assertEqual(app["imitation_strategy"].get(), strategy)
                     learning = app["learning_summary"].get()
                     if strategy == "Temporal":
-                        expected = [display_language.text(unavailable_text, code),
-                                    display_language.text(source_template, code).format(
-                                        "keep-examples.zip", model.sample_count,
-                                    ),
-                                    display_language.text(privacy_text, code)]
+                        expected = [display_language.text(unavailable_text, code)]
+                        if model.ready:
+                            expected.append(manual_playstyle_by_locale[code])
+                        expected.extend((
+                            display_language.text(source_template, code).format(
+                                "keep-examples.zip", model.sample_count,
+                            ),
+                            display_language.text(privacy_text, code),
+                        ))
                         if outcome is not None:
                             expected.insert(0, display_language.text(pending_text, code))
                         self.assertEqual(learning.splitlines(), expected)

@@ -6,6 +6,7 @@ from tkinter import BaseWidget, Canvas, TclError, ttk
 
 from PIL import Image, ImageDraw, ImageTk
 
+from shadowplayer_worker.app.desktop_shell import wrap_display_text
 from shadowplayer_worker.app.desktop_theme import COLORS
 from shadowplayer_worker.app.monitor_ui import bind_reveal
 from shadowplayer_worker.app.visual_frame_search_ui import fit_image_rect, project_half_open_rect
@@ -18,6 +19,11 @@ _CURRENT_POLL_MS = 100
 _INVALID_AREA = "Choose an area at least 16 pixels wide and high, outside the masks."
 _CONTROL_GAP = 4
 _MAX_VIEWPORT_ANCESTORS = 12
+_AREA_FITS = "{0} × {1} px · Fits {2} of {3} target scales."
+_AREA_TOO_SMALL = "The selected area is too small for the taught target. Draw a larger area."
+_NARROW_AREA = "Narrow around center"
+_RESTORE_AREA = "Restore selection"
+_AREA_HINT = "Keep the target and any lookalikes in view. A smaller area can help when a search hits its limit."
 
 
 def _valid_rect(bounds, size, minimum=1):
@@ -100,12 +106,21 @@ class SearchAreaPicker:
     Each open session can call on_search once, or on_cancel once if cancelled or stale.
     """
 
-    def __init__(self, parent, *, translate, is_current, on_search, on_cancel):
+    def __init__(self, parent, *, translate, is_current, on_search, on_cancel, anchor_size=None):
         self._parent = parent
         self._translate = translate
         self._is_current = is_current
         self._on_search = on_search
         self._on_cancel = on_cancel
+        self._anchor_size = None
+        self._area_planner = None
+        if anchor_size is not None:
+            from shadowplayer_worker.app.search_area_guide import plan_search_area
+
+            # A minimal valid selection lets the shared planner validate the anchor without an image.
+            plan_search_area((0, 0, _MIN_AREA_EDGE, _MIN_AREA_EDGE), anchor_size)
+            self._anchor_size = tuple(anchor_size)
+            self._area_planner = plan_search_area
         self._view = None
 
     def _current(self):
@@ -177,6 +192,11 @@ class _PickerView:
         self.wrap_width = None
         self.actions_inline = None
         self.coordinate_columns = None
+        self.narrow_button = None
+        self.area_fit_label = None
+        self.area_hint_label = None
+        self.restore_area = None
+        self.updating_entries = False
 
     def show(self):
         parent = self.picker._parent
@@ -207,9 +227,15 @@ class _PickerView:
         self.coordinates_button = ttk.Button(panel, text=translate("Coordinates"), command=self._toggle_coordinates)
         self.coordinates_button.grid(row=2, column=0, sticky="w")
         self.details = details = ttk.Frame(panel, style="Panel.TFrame")
-        validation = (details.register(_coordinate_text), "%P")
         labels, entries = [], []
-        for name in ("Left", "Top", "Right", "Bottom"):
+        for index, name in enumerate(("Left", "Top", "Right", "Bottom")):
+            if self.picker._area_planner is None:
+                validation = (details.register(_coordinate_text), "%P")
+            else:
+                def validate(proposed, previous, position=index):
+                    return self._validate_area_coordinate(position, proposed, previous)
+
+                validation = (details.register(validate), "%P", "%s")
             labels.append(ttk.Label(details, style="Muted.TLabel", text=translate(name)))
             entry = ttk.Entry(details, width=5, validate="key", validatecommand=validation)
             entry.bind("<KeyRelease>", self._show_coordinates)
@@ -224,8 +250,27 @@ class _PickerView:
         self.details.grid(row=3, column=0, sticky="ew")
         self.details.grid_remove()
 
+        if self.picker._area_planner is not None:
+            guide = ttk.Frame(panel, style="Panel.TFrame")
+            guide.grid(row=4, column=0, sticky="ew")
+            guide.columnconfigure(0, weight=1)
+            self.area_fit_label = ttk.Label(
+                guide, name="area_fit", style="Status.TLabel", justify="left", wraplength=_PREVIEW_WIDTH,
+            )
+            self.area_fit_label.grid(row=0, column=0, sticky="w")
+            self.area_hint_label = ttk.Label(
+                guide, name="area_hint", text=translate(_AREA_HINT),
+                style="Muted.TLabel", justify="left", wraplength=_PREVIEW_WIDTH,
+            )
+            self.area_hint_label.grid(row=1, column=0, sticky="w")
+            self.narrow_button = ttk.Button(
+                guide, name="narrow_selection", text=translate(_NARROW_AREA), command=self._adjust_area,
+            )
+            self.narrow_button.grid(row=2, column=0, sticky="w")
+            self.area_style = ttk.Style(guide)
+
         actions = ttk.Frame(panel, style="Panel.TFrame")
-        actions.grid(row=4, column=0, sticky="ew")
+        actions.grid(row=5, column=0, sticky="ew")
         self.action_buttons = (
             ttk.Button(actions, text=translate("Search here"), style="Accent.TButton", command=self._submit),
             ttk.Button(actions, text=translate("Cancel"), command=lambda: self.picker._finish(self)),
@@ -234,19 +279,22 @@ class _PickerView:
             panel, style="Warning.TLabel", justify="left", wraplength=_PREVIEW_WIDTH,
             text=translate(_INVALID_AREA),
         )
-        self.warning.grid(row=5, column=0, sticky="w")
+        self.warning.grid(row=6, column=0, sticky="w")
         self.warning.grid_remove()
 
         viewport = _find_scroll_canvas(parent)
         if viewport is not None:
             for control in (self.coordinates_button, *self.entries, *self.action_buttons):
                 bind_reveal(control, viewport)
+            if self.narrow_button is not None:
+                bind_reveal(self.narrow_button, viewport)
 
         # The owner may not have mapped its empty frame yet. Configure will refine the width.
         width = parent.winfo_width()
         if width <= 1:
             width = parent.master.winfo_width()
         self._render(width)
+        self._update_area_guide(None)
         self.timer = panel.after(_CURRENT_POLL_MS, self._poll)
         panel.grid(row=0, column=0, sticky="ew")
 
@@ -268,7 +316,7 @@ class _PickerView:
             return
         try:
             self._render(event.width)
-            self._show_outline(self._entry_bounds())
+            self._display_selection(self._entry_bounds())
         except (TclError, OSError, ValueError):
             self.picker._finish(self)
 
@@ -316,6 +364,9 @@ class _PickerView:
         if width != self.wrap_width:
             for label in (self.help_label, self.edges_label, self.warning):
                 label.configure(wraplength=width)
+            if self.narrow_button is not None:
+                self.area_fit_label.configure(wraplength=width)
+                self.area_hint_label.configure(wraplength=width)
             self.wrap_width = width
         size = _preview_size(self.size, width)
         if size == self.display_size:
@@ -333,6 +384,116 @@ class _PickerView:
         if all(value and _coordinate_text(value) for value in values):
             return tuple(int(value) for value in values)
         return None
+
+    # OpenAI-Codex_SourceCode05: edits are validated before Tk applies the proposed value.
+    def _validate_area_coordinate(self, index, proposed, previous):
+        if not _coordinate_text(proposed):
+            return False
+        if self.updating_entries or proposed == previous:
+            return True
+        if self.picker._view is not self:
+            return False
+        self.restore_area = None
+        values = [entry.get() for entry in self.entries]
+        values[index] = proposed
+        bounds = tuple(map(int, values)) if all(value and _coordinate_text(value) for value in values) else None
+        self.warning.grid_remove()
+        self._display_selection(bounds)
+        return True
+
+    def _replace_coordinates(self, bounds):
+        self.updating_entries = True
+        try:
+            for entry in self.entries:
+                entry.delete(0, "end")
+            if bounds is not None:
+                for entry, edge in zip(self.entries, bounds, strict=True):
+                    entry.insert(0, str(edge))
+        finally:
+            self.updating_entries = False
+
+    def _plan_area(self, bounds):
+        if not _searchable(bounds, self.size, self.masks):
+            return None
+        try:
+            return self.picker._area_planner(bounds, self.picker._anchor_size, masks=self.masks)
+        except ValueError:
+            return None
+
+    def _update_area_guide(self, bounds):
+        if self.narrow_button is None:
+            return
+        plan = self._plan_area(bounds)
+        translate = self.picker._translate
+        if self.restore_area is not None and bounds != self.restore_area[1]:
+            self.restore_area = None
+        if plan is None:
+            message = ""
+        elif plan.fitting_scales == 0:
+            message = translate(_AREA_TOO_SMALL)
+        else:
+            message = translate(_AREA_FITS).format(
+                plan.width, plan.height, plan.fitting_scales, plan.total_scales,
+            )
+        self.area_fit_label.configure(text=message)
+        if message:
+            self.area_fit_label.grid()
+        else:
+            self.area_fit_label.grid_remove()
+        fits = plan is not None and plan.fitting_scales > 0
+        self.action_buttons[0].configure(state="disabled" if plan is not None and not fits else "normal")
+        can_adjust = fits and (self.restore_area is not None or plan.narrowed is not None)
+        self.narrow_button.configure(state="normal" if can_adjust else "disabled")
+        self._wrap_area_button()
+
+    def _wrap_area_button(self):
+        button = self.narrow_button
+        key = _RESTORE_AREA if self.restore_area is not None else _NARROW_AREA
+        caption = self.picker._translate(key)
+        font = self.area_style.lookup("TButton", "font") or "TkDefaultFont"
+
+        def measure(text):
+            return int(button.tk.call("font", "measure", font, text))
+
+        current = str(button.cget("text"))
+        padding = max(12, button.winfo_reqwidth() - max(map(measure, current.split("\n"))))
+        wrapped = wrap_display_text(caption, max(1, self.wrap_width - padding), measure)
+        if wrapped != current:
+            button.configure(text=wrapped)
+
+    def _adjust_area(self):
+        if not self._check_current():
+            return
+        bounds = self._entry_bounds()
+        plan = self._plan_area(bounds)
+        if plan is None or plan.fitting_scales == 0:
+            return
+        if self.restore_area is None:
+            candidate = plan.narrowed
+            if (not _searchable(candidate, self.size, self.masks) or candidate == bounds
+                    or not (bounds[0] <= candidate[0] < candidate[2] <= bounds[2]
+                            and bounds[1] <= candidate[1] < candidate[3] <= bounds[3])):
+                return
+            restoring = False
+        else:
+            candidate, narrowed = self.restore_area
+            if bounds != narrowed:
+                self.restore_area = None
+                self._update_area_guide(bounds)
+                return
+            restoring = True
+        candidate_plan = self._plan_area(candidate)
+        if candidate_plan is None or candidate_plan.fitting_scales != plan.fitting_scales:
+            return
+        self.restore_area = None if restoring else (bounds, candidate)
+        self._replace_coordinates(candidate)
+        self.warning.grid_remove()
+        self._display_selection(candidate)
+
+    def _display_selection(self, bounds):
+        self._show_outline(bounds)
+        self._update_area_guide(bounds)
+
 
     def _show_outline(self, bounds):
         if not _valid_rect(bounds, self.size):
@@ -355,17 +516,17 @@ class _PickerView:
     def _show_coordinates(self, _event):
         if self._check_current():
             self.warning.grid_remove()
-            self._show_outline(self._entry_bounds())
+            self._display_selection(self._entry_bounds())
 
     def _press(self, event):
         if not self._check_current():
             return
         width, height = self.display_size
         self.anchor = (event.x, event.y) if 0 <= event.x < width and 0 <= event.y < height else None
-        for entry in self.entries:
-            entry.delete(0, "end")
+        self.restore_area = None
+        self._replace_coordinates(None)
         self.warning.grid_remove()
-        self._show_outline(None)
+        self._display_selection(None)
 
     def _move(self, event):
         if self.anchor is not None and self._check_current():
@@ -377,9 +538,8 @@ class _PickerView:
         bounds = _drag_bounds(self.anchor, (event.x, event.y), self.display_size, self.size)
         self.anchor = None
         if bounds is not None:
-            for entry, edge in zip(self.entries, bounds, strict=True):
-                entry.insert(0, str(edge))
-        self._show_outline(bounds)
+            self._replace_coordinates(bounds)
+        self._display_selection(bounds)
 
     def _submit(self):
         if not self._check_current():
@@ -388,6 +548,13 @@ class _PickerView:
         if not _searchable(bounds, self.size, self.masks):
             self.warning.grid()
             return
+        if self.picker._area_planner is not None:
+            plan = self._plan_area(bounds)
+            if plan is None or plan.fitting_scales == 0:
+                self._update_area_guide(bounds)
+                if plan is None:
+                    self.warning.grid()
+                return
         self.picker._finish(self, bounds)
 
     def _destroyed(self, event):
@@ -405,6 +572,7 @@ class _PickerView:
             except TclError:
                 pass  # Tk can already have removed its timer during destruction.
         self.photo = None
+        self.restore_area = None
         self.anchor = None
         self.thumbnail.close()
         return panel

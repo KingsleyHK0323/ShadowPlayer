@@ -370,9 +370,14 @@ def _runtime_self_check(
                 if image.width <= 0 or image.height <= 0:
                     return False
                 image.load()
+
+        if _learning_project_roundtrip_self_check() is not True:
+            return False
+        # OpenAI-Codex_SourceCode04: run the shared in-memory probe only after the existing checks.
+        visual_package_check = importer("shadowplayer_worker.learning.visual_package_check")
+        return visual_package_check.visual_bundle_ready() is True
     except Exception:
         return False
-    return _learning_project_roundtrip_self_check()
 
 
 def main(argv=None) -> int:
@@ -396,3 +401,4 @@ if __name__ == "__main__":
 
 
 # OpenAI-Codex_SourceCode01
+# Signature: OpenAI-Codex_SourceCode04

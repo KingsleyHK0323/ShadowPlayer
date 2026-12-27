@@ -575,7 +575,7 @@ def _read_ollama_local_chat_reply(response) -> bytes:
         raise _OllamaLocalReplyError(invalid)
     content_types = headers.get_all("Content-Type", ())
     if (len(content_types) != 1 or not isinstance(content_types[0], str)
-            or not _OLLAMA_CHAT_JSON_CONTENT_TYPE.fullmatch(content_types[0]):
+            or not _OLLAMA_CHAT_JSON_CONTENT_TYPE.fullmatch(content_types[0])):
         raise _OllamaLocalReplyError(invalid)
 
     lengths = headers.get_all("Content-Length", ())
@@ -1437,6 +1437,8 @@ class MultimodalClient:
                     HistoricalReviewFailureCode.CANCELLED_OR_BUSY,
                 ) from None
             raise PermissionError("The selected scope was revoked before the request was sent")
+        # OpenAI-Codex_SourceCode03: a transport context may suppress a failed read.
+        raw = None
         try:
             with self._transport(request, timeout=transport_timeout) as response:
                 if self._check_ollama_local_http:
@@ -1476,6 +1478,8 @@ class MultimodalClient:
                 raise HistoricalReviewFailure(HistoricalReviewFailureCode.UNKNOWN) from None
             raise
         try:
+            if raw is None:
+                raise ProviderError("The endpoint returned an unsupported chat response")
             if len(raw) > MAX_RESPONSE_BYTES:
                 if historical_local:
                     raise HistoricalReviewFailure(

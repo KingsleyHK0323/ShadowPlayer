@@ -463,7 +463,22 @@ class LinuxCanvasPointerBridgeTests(unittest.TestCase):
             with self.subTest(source=source):
                 unbound = input_devices.PointerInput(missing_kind, missing_id, 360, 150, True, phase="down")
                 down = input_devices.PointerInput(kind, pointer_id, 120, 150, True, phase="down")
-                old_stream = FakePointerStream((unbound, down), subscribed_sources=frozenset((source,)))
+                old_stream = FakePointerStream(subscribed_sources=frozenset((source,)))
+                read_started = Event()
+                down_processed = Event()
+                read = old_stream.read
+                previous_event = None
+
+                def observe_read(timeout):
+                    nonlocal previous_event
+                    # Each read starts after the bridge has handled the previous event.
+                    if previous_event is down:
+                        down_processed.set()
+                    read_started.set()
+                    previous_event = read(timeout)
+                    return previous_event
+
+                old_stream.read = observe_read
                 api = FakePointerApi(stream=old_stream)
                 session = input_devices.InputDeviceSession(joystick_backend=Mock())
                 bridge = LinuxCanvasPointerBridge(session.receive_pointer, lambda: True,
@@ -479,8 +494,15 @@ class LinuxCanvasPointerBridgeTests(unittest.TestCase):
                     return _teach_sample_label(aligned, control, sources, active, directions, present, directions)
 
                 try:
-                    session.poll(**geometry)
-                    self.assertTrue(self._wait_for_bridge_state(bridge, lambda: down in bridge._events))
+                    # Keep the initial poll from draining the synthetic inputs before the assertions.
+                    deadline = time.monotonic() + 1
+                    self.assertIsNone(teach_label())
+                    self.assertTrue(read_started.wait(max(0.0, deadline - time.monotonic())))
+                    self.assertEqual(bridge.unavailable_sources, frozenset((missing,)))
+                    old_stream.events.extend((unbound, down))
+                    self.assertTrue(down_processed.wait(max(0.0, deadline - time.monotonic())))
+                    with bridge._lock:
+                        self.assertEqual(bridge._events, [down])
                     for _poll in range(2):
                         self.assertEqual(teach_label(), (-0.5, "manual_pointer"))
                         self.assertEqual(session.last_control_values, ((source, -0.5),))

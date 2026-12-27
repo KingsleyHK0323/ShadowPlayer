@@ -36,8 +36,10 @@ class _Widget:
             self.focused = None
             self.timers = {}
             self.next_timer = 0
+            self.tk = SimpleNamespace(call=lambda _cmd, _operation, _font, text: len(text) * 8)
         else:
             parent.children.append(self)
+            self.tk = parent.tk
 
     def bind(self, sequence, callback):
         self.callbacks[sequence] = callback
@@ -50,6 +52,10 @@ class _Widget:
 
     def configure(self, **options):
         self.options.update(options)
+
+    def cget(self, option):
+        return self.options.get(option, "")
+
 
     def grid(self, **options):
         self.grid_options.update(options)
@@ -112,11 +118,20 @@ class _Widget:
     def get(self):
         return self.value
 
+    def _set_value(self, proposed):
+        validation = self.options.get("validatecommand")
+        if validation is not None:
+            validate, *substitutions = validation
+            values = {"%P": proposed, "%s": self.value}
+            if not validate(*(values[key] for key in substitutions)):
+                return
+        self.value = proposed
+
     def insert(self, _index, text):
-        self.value += text
+        self._set_value(self.value + text)
 
     def delete(self, *_bounds):
-        self.value = ""
+        self._set_value("")
 
     def destroy(self):
         for child in tuple(self.children):
@@ -252,7 +267,10 @@ class SearchAreaPickerTests(unittest.TestCase):
             on_search=self.searched, on_cancel=self.cancelled,
         )
         self.addCleanup(self.picker.close)
-        ttk = SimpleNamespace(Frame=_Widget, Label=_Widget, Button=_Widget, Entry=_Widget)
+        ttk = SimpleNamespace(
+            Frame=_Widget, Label=_Widget, Button=_Widget, Entry=_Widget,
+            Style=lambda _parent: SimpleNamespace(lookup=lambda _style, _option: "TkDefaultFont"),
+        )
         self.enterContext(patch.object(picker_ui, "ttk", ttk))
         self.enterContext(patch.object(picker_ui, "Canvas", _CanvasWidget))
         self.enterContext(patch.object(picker_ui, "ImageTk", SimpleNamespace(PhotoImage=self._photo)))
@@ -279,6 +297,15 @@ class SearchAreaPickerTests(unittest.TestCase):
         del source
         self.assertIsNone(original())
         return self.picker._view
+
+    def _open_guided(self, anchor_size, masks=()):
+        self.picker = picker_ui.SearchAreaPicker(
+            self.parent, translate=self._translate, is_current=self.current,
+            on_search=self.searched, on_cancel=self.cancelled, anchor_size=anchor_size,
+        )
+        self.addCleanup(self.picker.close)
+        return self._open(masks)
+
 
     def _set_coordinates(self, view, values):
         for entry, value in zip(view.entries, values, strict=True):
@@ -413,6 +440,141 @@ class SearchAreaPickerTests(unittest.TestCase):
             self.assertEqual(bind_reveal.call_args_list, [call(control, viewport) for control in controls])
             view.canvas.emit("<Configure>", width=232)
             self.assertEqual(bind_reveal.call_count, len(controls))
+
+
+    # OpenAI-Codex_SourceCode05: the guide is opt-in and never dispatches a search.
+    def test_area_guide_narrows_and_restores_only_the_current_selection(self):
+        # Touching the exclusion edge is allowed. Both odd spare pixels stay on the far edge.
+        view = self._open_guided((40, 40), masks=((0, 0, 16, 16),))
+        self.assertEqual(view.narrow_button.options["state"], "disabled")
+        self.assertEqual(view.area_hint_label.options["text"], picker_ui._AREA_HINT)
+        original = (16, 16, 301, 171)
+        self._set_coordinates(view, tuple(map(str, original)))
+        self.assertEqual(view.area_fit_label.options["text"], "285 × 155 px · Fits 7 of 7 target scales.")
+        self.assertEqual(view.narrow_button.options["state"], "normal")
+        before_images = tuple(self.uploads)
+        adjust = view.narrow_button.options["command"]
+
+        adjust()
+        shortened = (108, 43, 208, 143)
+        self.assertEqual(view._entry_bounds(), shortened)
+        self.assertEqual(view.area_fit_label.options["text"], "100 × 100 px · Fits 7 of 7 target scales.")
+        self.assertEqual(" ".join(view.narrow_button.options["text"].split()), "Restore selection")
+        self.searched.assert_not_called()
+        adjust()
+        self.assertEqual(view._entry_bounds(), original)
+        self.assertEqual(view.area_fit_label.options["text"], "285 × 155 px · Fits 7 of 7 target scales.")
+        self.assertEqual(tuple(self.uploads), before_images)
+        self.searched.assert_not_called()
+
+        adjust()
+        _find_button(view.panel, "Search here")()
+        self.searched.assert_called_once_with(shortened)
+        self.cancelled.assert_not_called()
+
+    def test_guide_rejects_unfitting_or_masked_areas_without_a_fallback_search(self):
+        view = self._open_guided((100, 80), masks=((120, 20, 160, 70),))
+        self._set_coordinates(view, ("16", "16", "36", "36"))
+        self.assertEqual(view.area_fit_label.options["text"], picker_ui._AREA_TOO_SMALL)
+        self.assertEqual(view.action_buttons[0].options["state"], "disabled")
+        self.assertEqual(view.narrow_button.options["state"], "disabled")
+        view.narrow_button.options["command"]()
+        _find_button(view.panel, "Search here")()
+        self.assertEqual(view._entry_bounds(), (16, 16, 36, 36))
+        self.assertFalse(view.warning.visible)
+        self.searched.assert_not_called()
+
+        self._set_coordinates(view, ("15", "12", "200", "140"))
+        self.assertEqual(view.area_fit_label.options["text"], "")
+        view.narrow_button.options["command"]()
+        _find_button(view.panel, "Search here")()
+        self.assertTrue(view.warning.visible)
+        self.assertEqual(view._entry_bounds(), (15, 12, 200, 140))
+        self.searched.assert_not_called()
+
+    def test_a_plan_cannot_expand_the_selection_even_inside_the_frame(self):
+        view = self._open_guided((40, 40))
+        original = (32, 32, 300, 170)
+        self._set_coordinates(view, tuple(map(str, original)))
+        plan = view._plan_area(original)
+        bad_plan = SimpleNamespace(
+            width=plan.width, height=plan.height, fitting_scales=plan.fitting_scales,
+            total_scales=plan.total_scales, narrowed=(30, 30, 130, 130),
+        )
+        with patch.object(self.picker, "_area_planner", return_value=bad_plan):
+            view.narrow_button.options["command"]()
+        self.assertEqual(view._entry_bounds(), original)
+        self.assertIsNone(view.restore_area)
+        self.searched.assert_not_called()
+        self.cancelled.assert_not_called()
+
+
+    def test_manual_entry_and_drag_forget_the_restore_bounds(self):
+        view = self._open_guided((40, 40))
+        adjust = view.narrow_button.options["command"]
+        self._set_coordinates(view, ("16", "16", "301", "171"))
+        adjust()
+        view.entries[2].emit("<FocusOut>")
+        self.assertEqual(" ".join(view.narrow_button.options["text"].split()), "Restore selection")
+        view.entries[2].delete(0, "end")
+        view.entries[2].insert(0, "207")
+        self.assertEqual(view.area_fit_label.options["text"], "99 × 100 px · Fits 7 of 7 target scales.")
+        self.assertEqual(" ".join(view.narrow_button.options["text"].split()), "Narrow around center")
+        self.assertEqual(view.narrow_button.options["state"], "disabled")
+        adjust()
+        self.assertEqual(view._entry_bounds(), (108, 43, 207, 143))
+
+        self._set_coordinates(view, ("16", "16", "301", "171"))
+        adjust()
+        view.canvas.emit("<ButtonPress-1>", x=45, y=35)
+        view.canvas.emit("<ButtonRelease-1>", x=4, y=5)
+        dragged = view._entry_bounds()
+        self.assertNotIn(dragged, (None, (16, 16, 301, 171)))
+        self.assertIsNone(view.restore_area)
+        self.assertEqual(" ".join(view.narrow_button.options["text"].split()), "Narrow around center")
+        self.searched.assert_not_called()
+
+    def test_area_button_wraps_both_captions_and_rejects_expired_selection(self):
+        view = self._open_guided((40, 40))
+        self._set_coordinates(view, ("16", "16", "301", "171"))
+        view.canvas.emit("<Configure>", width=88)
+        button = view.narrow_button
+        button.focus_set()
+        self.assertIn("\n", button.options["text"])
+        self.assertEqual(" ".join(button.options["text"].split()), "Narrow around center")
+        button.options["command"]()
+        self.assertIn("\n", button.options["text"])
+        self.assertEqual(" ".join(button.options["text"].split()), "Restore selection")
+        self.assertIs(self.root.focused, button)
+
+        action = button.options["command"]
+        search = _find_button(view.panel, "Search here")
+        self.current.return_value = False
+        action()
+        search()
+        self.cancelled.assert_called_once_with()
+        self.searched.assert_not_called()
+        self._resources_were_released()
+
+    def test_optional_anchor_is_validated_and_reset_between_openings(self):
+        for anchor in ((True, 40), (0, 40), (40.0, 40), (40,), [40, 40]):
+            with self.subTest(anchor=anchor), self.assertRaises(ValueError):
+                picker_ui.SearchAreaPicker(
+                    self.parent, translate=self._translate, is_current=self.current,
+                    on_search=self.searched, on_cancel=self.cancelled, anchor_size=anchor,
+                )
+        self.assertIsNone(self._open().narrow_button)
+        self.picker.close()
+        view = self._open_guided((40, 40))
+        self._set_coordinates(view, ("16", "16", "301", "171"))
+        view.narrow_button.options["command"]()
+        self.picker.close()
+        reopened = self._open()
+        self.assertIsNone(reopened._entry_bounds())
+        self.assertIsNone(reopened.restore_area)
+        self.assertEqual(reopened.narrow_button.options["state"], "disabled")
+        self.cancelled.assert_not_called()
+        self.searched.assert_not_called()
 
 
     def test_poll_and_immediate_submit_both_discard_a_stale_session(self):

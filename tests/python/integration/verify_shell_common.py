@@ -877,13 +877,14 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
         require(len(matches) == 1, "SEARCH_PICKER_CONTROLS")
         return matches[0]
 
-    def start(code):
+    def start(code, *, anchor_size=None):
         def translate(key):
             return display_language.text(key, code)
 
         picker = SearchAreaPicker(
             host, translate=translate, is_current=current,
             on_search=lambda bounds: record("search", bounds), on_cancel=lambda: record("cancel"),
+            anchor_size=anchor_size,
         )
         pickers.append(picker)
         require(focus_owned(), "SEARCH_PICKER_INITIAL_FOCUS")
@@ -895,6 +896,11 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
         require(view is not None and view.panel.winfo_viewable() and focus_owned(),
                 "SEARCH_PICKER_OPEN_STATE")
         return picker, view, translate
+
+    def write_edges(view, bounds):
+        for entry, edge in zip(view.entries, bounds, strict=True):
+            entry.delete(0, "end")
+            entry.insert(0, str(edge))
 
     def resources(view):
         timer, photo = view.timer, str(view.photo)
@@ -953,8 +959,9 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
 
         host.place_configure(width=300)
         drain()
-        picker, view, _ = start("en-US")
+        picker, view, _ = start("en-US", anchor_size=(16, 16))
         canvas = view.canvas
+        original_photo = view.photo
         require(canvas.bbox(view.image_item) == (0, 0, *frame_size),
                 "SEARCH_PICKER_DRAG_GEOMETRY")
         control(view.panel, "Coordinates").invoke()
@@ -967,9 +974,7 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
             editor.focus_set()
             drain()
             require(root.focus_displayof() is editor and current(), "SEARCH_PICKER_COORDINATE_FOCUS")
-            for entry, edge in zip(view.entries, bounds, strict=True):
-                entry.delete(0, "end")
-                entry.insert(0, str(edge))
+            write_edges(view, bounds)
             search_button.focus_set()
             drain()
             require(root.focus_displayof() is search_button and current(), "SEARCH_PICKER_CONFIRM_FOCUS")
@@ -984,7 +989,61 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
             drain()
             require(not results and picker._view is view and view.warning.winfo_viewable()
                     and displayed_text(view.warning) == invalid_text and current(), code)
+            require(view.narrow_button.instate(("disabled",)) and not view.area_fit_label.winfo_viewable(), code)
 
+        # OpenAI-Codex_SourceCode04: exercise the guide in the existing en-US lifecycle.
+        wide_area = (40, 32, 121, 97)
+        smaller_area = (60, 44, 100, 84)
+        guide = view.narrow_button
+        editor = view.entries[-1]
+        require(guide is not None and guide.winfo_name() == "narrow_selection",
+                "SEARCH_PICKER_GUIDE_CONTROL")
+        editor.focus_set()
+        drain()
+        require(root.focus_displayof() is editor and current(), "SEARCH_PICKER_GUIDE_ENTRY_FOCUS")
+        write_edges(view, wide_area)
+        editor.event_generate("<KeyPress-Tab>", when="tail")
+        drain()
+        require(root.focus_displayof() is guide and _inside(guide, view.panel)
+                and current() and not results, "SEARCH_PICKER_GUIDE_TAB")
+        require(guide.instate(("!disabled",)) and _caption_matches(displayed_text(guide), "Narrow around center")
+                and view.area_fit_label.winfo_viewable()
+                and displayed_text(view.area_fit_label) == "81 × 65 px · Fits 7 of 7 target scales."
+                and view.area_hint_label.winfo_viewable()
+                and displayed_text(view.area_hint_label) ==
+                "Keep the target and any lookalikes in view. A smaller area can help when a search hits its limit.",
+                "SEARCH_PICKER_GUIDE_COPY")
+        guide.invoke()
+        drain()
+        require(tuple(entry.get() for entry in view.entries) == tuple(map(str, smaller_area))
+                and displayed_text(view.area_fit_label) == "40 × 40 px · Fits 7 of 7 target scales."
+                and _caption_matches(displayed_text(guide), "Restore selection")
+                and guide.instate(("!disabled",)) and root.focus_displayof() is guide
+                and view.photo is original_photo and not results and current(), "SEARCH_PICKER_GUIDE_NARROW")
+
+        guide.event_generate("<KeyPress-space>", when="tail")
+        drain()
+        require(_caption_matches(displayed_text(guide), "Narrow around center")
+                and tuple(entry.get() for entry in view.entries) == tuple(map(str, wide_area))
+                and view.photo is original_photo and not results and current(), "SEARCH_PICKER_GUIDE_RESTORE")
+
+        guide.invoke()
+        require(_caption_matches(displayed_text(guide), "Restore selection")
+                and not results, "SEARCH_PICKER_GUIDE_RESTORE_READY")
+        # Even editing and then restoring the same typed value invalidates the old restore action.
+        editor.delete(0, "end")
+        editor.insert(0, str(smaller_area[-1] + 1))
+        editor.delete(0, "end")
+        editor.insert(0, str(smaller_area[-1]))
+        guide.invoke()
+        require(guide.instate(("disabled",)) and _caption_matches(displayed_text(guide), "Narrow around center")
+                and tuple(entry.get() for entry in view.entries) == tuple(map(str, smaller_area))
+                and not results, "SEARCH_PICKER_GUIDE_RESTORE_EDIT")
+
+        write_edges(view, wide_area)
+        guide.invoke()
+        require(_caption_matches(displayed_text(guide), "Restore selection")
+                and not results, "SEARCH_PICKER_GUIDE_RESTORE_READY")
         for start_point, end_point in (((40, 32), (55, 47)), ((55, 47), (40, 32))):
             canvas.event_generate("<ButtonPress-1>", x=start_point[0], y=start_point[1], when="tail")
             canvas.event_generate("<Motion>", state=0x100, x=end_point[0], y=end_point[1], when="tail")
@@ -993,6 +1052,11 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
             require(tuple(entry.get() for entry in view.entries) == tuple(map(str, selected_area))
                     and canvas.itemcget(view.outline, "state") == "normal" and not results and current(),
                     "SEARCH_PICKER_DRAG_RESULT")
+        require(guide.instate(("disabled",)) and _caption_matches(displayed_text(guide), "Narrow around center"),
+                "SEARCH_PICKER_GUIDE_RESTORE_STALE")
+        guide.invoke()
+        require(tuple(entry.get() for entry in view.entries) == tuple(map(str, selected_area))
+                and not results, "SEARCH_PICKER_GUIDE_RESTORE_STALE")
 
         search_button.focus_set()
         drain()
@@ -1003,9 +1067,28 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
         require(results == [("search", selected_area, True, True, True)], "SEARCH_PICKER_CONFIRM")
         assert_released(picker, prior)
 
-        picker, view, _ = start("en-US")
+        picker, view, _ = start("en-US", anchor_size=(32, 32))
+        require(not any(entry.get() for entry in view.entries) and view.narrow_button.instate(("disabled",)),
+                "SEARCH_PICKER_GUIDE_FRESH_SELECTION")
+        control(view.panel, "Coordinates").invoke()
+        drain()
+        editor = view.entries[-1]
+        editor.focus_set()
+        drain()
+        require(root.focus_displayof() is editor and current(), "SEARCH_PICKER_GUIDE_ENTRY_FOCUS")
+        write_edges(view, selected_area)  # Valid geometry with no fitting 32 px target scale.
         host.focus_set()
         drain()
+        require(view.area_fit_label.winfo_viewable() and displayed_text(view.area_fit_label) ==
+                "The selected area is too small for the taught target. Draw a larger area.",
+                "SEARCH_PICKER_GUIDE_SMALL_COPY")
+        blocked_search = control(view.panel, "Search here")
+        require(blocked_search.instate(("disabled",)) and view.narrow_button.instate(("disabled",)),
+                "SEARCH_PICKER_GUIDE_SMALL_REJECTED")
+        blocked_search.invoke()
+        drain()
+        require(picker._view is view and results == [("search", selected_area, True, True, True)]
+                and current(), "SEARCH_PICKER_GUIDE_SMALL_REJECTED")
         require(root.focus_displayof() is host and current(), "SEARCH_PICKER_EXPIRY_FOCUS")
         prior = resources(view)
         ticket_current = False

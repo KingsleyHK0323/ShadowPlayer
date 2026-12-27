@@ -190,8 +190,15 @@ def _poll_result(harness, result, token, png_size, *, error_text=None):
     )
     request_scope = list(harness.request_scope())
     request_scope[11] = tuple(png_size)
-    mailbox = AIRequestMailbox(token)
-    if not mailbox.claim_worker() or not mailbox.publish((token, result, None, error_text)):
+    # OpenAI-Codex_SourceCode05: replay the post-confirmation lifecycle for the synthetic reply.
+    mailbox = AIRequestMailbox(token, clock=harness.clock)
+    mailbox.start_review_deadline()
+    harness.send_gate.arm(token)
+    if not mailbox.claim_worker():
+        raise AssertionError("The synthetic worker could not claim its reply slot")
+    if not mailbox.authorize_send(lambda: harness.send_gate.authorize(token)):
+        raise AssertionError("The synthetic request could not consume its send permit")
+    if not mailbox.publish((token, result, None, error_text)):
         raise AssertionError("The synthetic worker could not publish its reply")
     harness.set_state(
         ai_active_mailbox=mailbox,

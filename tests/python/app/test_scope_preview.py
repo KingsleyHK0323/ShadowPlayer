@@ -418,6 +418,8 @@ class ScopeTests(unittest.TestCase):
     cleared = []
     def pause_monitoring():
         events.append("paused")
+    def update_ai_buttons():
+        events.append("AI controls refreshed")
     def invalidate_analysis():
         events.append("analysis cleared")
     def invalidate_local_change_comparison(_message):
@@ -611,6 +613,7 @@ class ScopeTests(unittest.TestCase):
         (begin, finish, _select_crop, _snapshot, select_fixed_crop, select_crop_offsets,
          _commit, _replace, inspect, _events, shown, cleared, status) = build(fixed_original)
         select_fixed_crop()
+        self.assertIn("AI controls refreshed", _events)
         select_crop_offsets()
         fixed_child = inspect()[0]
         self.assertEqual(fixed_child.size, (4, 4))
@@ -9323,6 +9326,9 @@ class ScopeTests(unittest.TestCase):
             if modality == "vision" and Image is None:
                 continue
             decisions = ("cancel", "stale", "reenter", "late", "send")
+            expired_decisions = ("expires_before_worker", "expires_before_delivery")
+            if modality == "text":
+                decisions += expired_decisions
             if purpose == "scope_reading":
                 decisions += tuple(cancellation_changes)
             for decision in decisions:
@@ -9331,6 +9337,8 @@ class ScopeTests(unittest.TestCase):
                                          endpoint="http://127.0.0.1:9000/v1/chat/completions",
                                          model="sample-model")
                     sent, tasks = [], []
+                    seconds = [500.0]
+                    root = SimpleNamespace(after=Mock(return_value="timer"), after_cancel=Mock())
 
                     def transport(request, **_kwargs):
                         sent.append(request.data)
@@ -9390,7 +9398,7 @@ class ScopeTests(unittest.TestCase):
                         clear_numeric_reading=Mock(), clear_numeric_confirmation=Mock(),
                         discard_numeric_reading_request=Mock(), consume_vision_review=Mock(),
                         clear_location_preview=Mock(), refresh_ai_location_choices=Mock(),
-                        root=SimpleNamespace(after=lambda *_a: "timer", after_cancel=lambda *_a: None),
+                        root=root, monotonic=lambda: seconds[0], render_ai_result=Mock(),
                         authorized_source_is_current=lambda *_a: True, clear=Mock(),
                         Thread=Scheduled, MultimodalClient=lambda config: MultimodalClient(config, transport),
                         analyze_retained_scope=lambda *_a: SimpleNamespace(dx=2, dy=8),
@@ -9431,8 +9439,10 @@ class ScopeTests(unittest.TestCase):
                             "ai_location_fingerprint", "refresh_ai_location_choices", "current_location_data",
                         )]
                     module = ast.fix_missing_locations(ast.Module(
-                        body=extra + [standalone("finish_ai_request"), standalone("vision_review_image_problem"),
-                                      standalone("inspect_with_ai")],
+                        body=extra + [standalone(name) for name in (
+                            "finish_ai_request", "expire_ai_review", "poll_ai",
+                            "vision_review_image_problem", "inspect_with_ai",
+                        )],
                         type_ignores=[],
                     ))
                     exec(compile(module, str(path), "exec"), env)
@@ -9474,10 +9484,30 @@ class ScopeTests(unittest.TestCase):
                         env["inspect_with_ai"](purpose)
                         if decision == "late":
                             env["ai_review_epoch"].invalidate()
+                        mailbox = env["ai_active_mailbox"]
+                        if decision == "expires_before_worker":
+                            self.assertEqual(len(tasks), 1)
+                            seconds[0] += scope_module._AI_REVIEW_TIMEOUT
                         if tasks:
                             tasks[0]()
                             tasks[0]()
-                    self.assertEqual(len(sent), int(decision in ("send", "reenter")))
+                        if decision in expired_decisions:
+                            if decision == "expires_before_delivery":
+                                self.assertTrue(mailbox.send_authorized)
+                                seconds[0] += scope_module._AI_REVIEW_TIMEOUT
+                            root.after.assert_called_once()
+                            root.after.call_args.args[1]()
+                            self.assertIsNone(env["ai_active_mailbox"])
+                            self.assertFalse(env["ai_worker_busy"])
+                            self.assertIsNone(env["ai_result_request_token"])
+                            env["render_ai_result"].assert_not_called()
+                            expected_message = (
+                                scope_module._AI_REVIEW_TIMEOUT_AUTHORIZED
+                                if decision == "expires_before_delivery" else scope_module._AI_REVIEW_TIMEOUT_UNSENT
+                            )
+                            env["ai_text"].set.assert_called_with(expected_message)
+                            env["status"].set.assert_called_with(expected_message)
+                    self.assertEqual(len(sent), int(decision in ("send", "reenter", "expires_before_delivery")))
                     if sent:
                         self.assertEqual(hashlib.sha256(sent[0]).hexdigest(), env["reviewed_digest"])
                     if had_location:
@@ -10726,11 +10756,39 @@ class ScopeTests(unittest.TestCase):
                             for keyword in send.keywords))
         self.assertIn("is_current=review_is_current", inspect_text)
         self.assertIn("ai_review_epoch.current(review_ticket)", inspect_text)
+        inspect_functions = {node.name: node for node in ast.walk(inspect)
+                             if isinstance(node, ast.FunctionDef)}
+        send_scope = inspect_functions["send_scope_is_current"]
+        guard = send_scope.body[0].value
+        self.assertIsInstance(guard.op, ast.And)
+        self.assertEqual([ast.unparse(part) for part in guard.values], [
+            "not mailbox.deadline_reached()", "request_scope_is_current()", "not mailbox.deadline_reached()",
+        ])
+        scope_check = ast.unparse(inspect_functions["request_scope_is_current"])
+        for check in ("ai_review_epoch.current(review_ticket)", "ai_active_mailbox is mailbox",
+                      "ai_worker_token == request_token", "request_visual_snapshot_is_current()"):
+            self.assertIn(check, scope_check)
+
         authorize_scope = next(
             node for node in ast.walk(request_once)
-            if isinstance(node, ast.FunctionDef) and node.name == "authorize_current_scope"
+            if isinstance(node, ast.FunctionDef) and node.name == "authorize_after_preflight"
         )
-        self.assertIn("request_scope_is_current() is not True", ast.unparse(authorize_scope))
+        send_arguments = {keyword.arg: ast.unparse(keyword.value) for keyword in send.keywords}
+        self.assertEqual(send_arguments["preflight_is_current"], send_scope.name)
+        self.assertEqual(send_arguments["authorize_send"], authorize_scope.name)
+        authorization = next(node for node in authorize_scope.body if isinstance(node, ast.Try))
+        scope_guard, transport_guard, commit = authorization.body[:3]
+        self.assertEqual(ast.unparse(scope_guard.test),
+                         "not send_scope_is_current() or not request_reading_reference_is_current()")
+        self.assertEqual(ast.unparse(scope_guard.body[0]), "return False")
+        self.assertEqual(ast.unparse(transport_guard.test),
+                         "not authorize_ai_transport(ai_send_gate, request_token, api, request_target, "
+                         "request_source, source_is_current=request_visual_source_is_current)")
+        self.assertEqual(ast.unparse(transport_guard.body[0]), "return False")
+        self.assertEqual(ast.unparse(commit),
+                         "sent = mailbox.authorize_send(lambda: ai_review_epoch.current(review_ticket) "
+                         "and request_reading_reference_is_current())")
+        self.assertIn("ai_send_gate.revoke(request_token)", ast.unparse(authorization.finalbody[0]))
         self.assertNotIn("askokcancel", inspect_text)
         self.assertNotIn("payload_preview", inspect_text)
         self.assertNotIn(":.1f", inspect_text)
@@ -14768,3 +14826,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_SourceCode01
 # Signature: OpenAI-Codex_AppLinux
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode04

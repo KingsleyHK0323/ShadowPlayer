@@ -12928,13 +12928,19 @@ def main(argv=None, *, _dpi_context_active=False):
                 and preview_running is False and crop_mode is False and mask_mode is False and not vision_masks
                 and signal_review_frame_fit(frame) == "exact")
 
-    def update_ai_scope_summary():
+    def update_ai_scope_summary(*, vision_review_needed=False):
         needs_scope = frame is None or source_rect is None or source_size is None or source_label is None
         crop_hint = (
             _SIGNAL_REVIEW_CROP_GUIDANCE.get(signal_review_frame_fit(frame))
             if not needs_scope and mask_mode is False else None
         )
-        if mask_mode is not False or needs_scope or crop_hint:
+        # OpenAI-Codex_SourceCode05: give retained-image guidance the existing navigation action.
+        vision_review_link = (
+            vision_review_needed and active_page == "ai_assist" and not needs_scope
+            and photo is not None and preview_running is False
+            and signal_review_frame_fit(frame) == "exact"
+        )
+        if mask_mode is not False or needs_scope or crop_hint or vision_review_link:
             if not ai_scope_monitor_button.winfo_manager():
                 ai_scope_monitor_button.pack(before=ai_page_toolbar, anchor="w", pady=(0, 8))
         else:
@@ -13103,7 +13109,10 @@ def main(argv=None, *, _dpi_context_active=False):
         ai_page_accept_button.configure(state=accept_state)
         ai_reject_button.configure(state=reject_state)
         ai_page_reject_button.configure(state=reject_state)
-        update_ai_scope_summary()
+        update_ai_scope_summary(vision_review_needed=(
+            vision_problem == _VISION_REVIEW_VISIBLE_PIXELS
+            or (vision_scope_ready and vision_problem == _VISION_REVIEW_IN_MONITOR)
+        ))
         update_export_button()
 
     def invalidate_analysis(*, preserve_scene_history=False):
@@ -13511,6 +13520,9 @@ def main(argv=None, *, _dpi_context_active=False):
         host = None
         try:
             baseline, project, model, _label, _display = _frame_search_live_binding()
+            # OpenAI-Codex_SourceCode01: use the taught anchor projected into this authorized frame.
+            left, top, right, bottom = baseline.anchor_region
+            anchor_size = (right - left, bottom - top)
             clear_frame_search("")
             generation = frame_search_generation
 
@@ -13539,7 +13551,7 @@ def main(argv=None, *, _dpi_context_active=False):
             picker_view = SearchAreaPicker(
                 host, translate=language.text, is_current=current,
                 on_search=lambda bounds: start_frame_search(picker_submission=(ticket, bounds)),
-                on_cancel=cancelled,
+                on_cancel=cancelled, anchor_size=anchor_size,
             )
             frame_search_picker = (ticket, current, picker_view, host, (baseline, project, model))
             host.grid(row=5, column=0, sticky="ew", padx=3, pady=(3, 0))

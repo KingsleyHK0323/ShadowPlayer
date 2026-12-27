@@ -1,0 +1,162 @@
+"""Offline tests for the Linux GUI self-check. OpenAI-Codex_SourceCode05."""
+
+from contextlib import redirect_stderr, redirect_stdout
+import importlib
+import importlib.util
+from io import StringIO
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, call, patch
+from uuid import uuid4
+
+
+_ROOT = Path(__file__).resolve().parents[3]
+_VISUAL_CHECK = "shadowplayer_worker.learning.visual_package_check"
+_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+_FAILURE = "ShadowPlayer Linux self-check failed.\n"
+
+
+def _load_linux_entry():
+    path = _ROOT / "packaging" / "linux" / "entry_gui.py"
+    spec = importlib.util.spec_from_file_location(f"_shadowplayer_linux_entry_gui_{uuid4().hex}", path)
+    if spec is None or spec.loader is None:
+        raise ImportError("Could not locate the Linux GUI entry")
+    module = importlib.util.module_from_spec(spec)
+    # Keep the private name out of sys.modules and do not write bytecode to the checkout.
+    with patch.object(spec.loader, "set_data"):
+        spec.loader.exec_module(module)
+    return module
+
+
+class LinuxEntryGuiTests(unittest.TestCase):
+    def setUp(self):
+        old_entry = sys.modules.get("entry_gui")
+        self.entry = _load_linux_entry()
+        self.assertNotIn(self.entry.__name__, sys.modules)
+        self.assertIs(sys.modules.get("entry_gui"), old_entry)
+        self.runtime_check = self.entry._runtime_self_check
+
+        # Model the installed identity without a display, temporary files, or native imports.
+        self.internal = _ROOT / "src" / "python"
+        library = self.internal / "shadowplayer_worker"
+        tcl = SimpleNamespace(eval=Mock(side_effect={
+            "info patchlevel": "8.6.13",
+            "info library": str(library),
+        }.__getitem__))
+        self.modules = {
+            "shadowplayer_worker.app.scope_preview": SimpleNamespace(main=Mock()),
+            "shadowplayer_worker.practice.practice_host": SimpleNamespace(PracticeHost=Mock()),
+            "shadowplayer_worker.practice.practice_target": SimpleNamespace(_main=Mock()),
+            "PIL._imaging": object(),
+            "tkinter": SimpleNamespace(Tcl=Mock(return_value=tcl), TclVersion=8.6, TkVersion=8.6),
+            "_tkinter": SimpleNamespace(TCL_VERSION="8.6", TK_VERSION="8.6"),
+        }
+        self.importer = Mock(side_effect=self._import_fixture)
+
+        host = _ROOT / "ShadowPlayer"
+        self.enterContext(patch.object(self.entry, "platform", SimpleNamespace(machine=lambda: "AMD64")))
+        self.enterContext(patch.object(self.entry, "os", SimpleNamespace(environ={"TK_LIBRARY": str(library)})))
+        self.enterContext(patch.object(self.entry, "_bundle_paths", return_value=(host, _ROOT, self.internal)))
+        self.enterContext(patch.object(self.entry, "_read_commit_marker", return_value=_COMMIT))
+        for name in ("_regular_file", "_path_is_bundle_only", "_xlib_is_bundled", "_notice_is_ready",
+                     "_icon_is_ready", "_language_api_is_ready", "_workspace_api_is_ready"):
+            self.enterContext(patch.object(self.entry, name, return_value=True))
+
+    def _import_fixture(self, name):
+        if name not in self.modules:
+            raise ModuleNotFoundError(name)
+        return self.modules[name]
+
+    def _check(self):
+        return self.runtime_check(
+            importer=self.importer, platform_name="linux", pointer_bytes=8,
+            frozen=True, version_info=(3, 14, 11),
+        )
+
+    def _run_cli(self, flag):
+        stdout, stderr = StringIO(), StringIO()
+        with (
+            patch.object(self.entry, "_runtime_self_check", side_effect=self._check),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            exit_code = self.entry.main([flag])
+        return exit_code, stdout.getvalue(), stderr.getvalue()
+
+    def test_installed_checks_run_the_real_visual_bundle_probe_and_keep_the_output(self):
+        with patch.object(sys, "path", [str(self.internal), *sys.path]):
+            self.modules[_VISUAL_CHECK] = importlib.import_module(_VISUAL_CHECK)
+            expected = (
+                '{"schema":1,"app":"ShadowPlayer","commit":"' + _COMMIT
+                + '","languages":5,"notice":true,"workspace":true}\n'
+            )
+            for flag in ("--check", "--self-check"):
+                with self.subTest(flag=flag):
+                    self.importer.reset_mock()
+                    self.assertEqual(self._run_cli(flag), (0, expected, ""))
+                    self.assertEqual(self.importer.call_args_list[-1], call(_VISUAL_CHECK))
+
+    def test_missing_broken_and_non_true_visual_probes_keep_the_generic_failure(self):
+        probes = (
+            ("missing module", None),
+            ("missing function", SimpleNamespace()),
+            ("non-callable", SimpleNamespace(visual_bundle_ready=True)),
+            ("raised", SimpleNamespace(visual_bundle_ready=Mock(side_effect=RuntimeError("private details")))),
+            ("false", SimpleNamespace(visual_bundle_ready=Mock(return_value=False))),
+            ("none", SimpleNamespace(visual_bundle_ready=Mock(return_value=None))),
+            ("truthy integer", SimpleNamespace(visual_bundle_ready=Mock(return_value=1))),
+            ("truthy object", SimpleNamespace(visual_bundle_ready=Mock(return_value=object()))),
+        )
+        for name, module in probes:
+            with self.subTest(name=name):
+                self.importer.reset_mock()
+                if module is None:
+                    self.modules.pop(_VISUAL_CHECK, None)
+                else:
+                    self.modules[_VISUAL_CHECK] = module
+                self.assertEqual(self._run_cli("--self-check"), (2, "", _FAILURE))
+                self.assertEqual(self.importer.call_args_list[-1], call(_VISUAL_CHECK))
+                probe = getattr(module, "visual_bundle_ready", None)
+                if callable(probe):
+                    probe.assert_called_once_with()
+
+    def test_the_visual_probe_runs_only_after_existing_bundle_and_runtime_checks(self):
+        visual = Mock(return_value=True)
+
+        def import_with_order_check(name):
+            if name == _VISUAL_CHECK:
+                self.entry._read_commit_marker.assert_called_once_with(self.internal)
+                self.entry._xlib_is_bundled.assert_called_once_with(self.importer, self.internal)
+                self.entry._notice_is_ready.assert_called_once_with(_ROOT)
+                self.entry._icon_is_ready.assert_called_once_with(self.importer, self.internal)
+                self.modules["tkinter"].Tcl.assert_called_once_with()
+                self.entry._language_api_is_ready.assert_called_once_with(self.importer)
+                self.entry._workspace_api_is_ready.assert_called_once_with(self.importer)
+                return SimpleNamespace(visual_bundle_ready=visual)
+            return self._import_fixture(name)
+
+        self.importer.side_effect = import_with_order_check
+        self.assertEqual(self._check(), _COMMIT)
+        visual.assert_called_once_with()
+
+    def test_existing_failures_do_not_load_the_visual_probe(self):
+        for original_guard, rejected in (
+            ("_read_commit_marker", None),
+            ("_path_is_bundle_only", False),
+            ("_xlib_is_bundled", False),
+            ("_notice_is_ready", False),
+            ("_icon_is_ready", False),
+            ("_language_api_is_ready", False),
+            ("_workspace_api_is_ready", False),
+        ):
+            with self.subTest(guard=original_guard), patch.object(self.entry, original_guard, return_value=rejected):
+                self.importer.reset_mock()
+                self.assertIsNone(self._check())
+                self.assertNotIn(call(_VISUAL_CHECK), self.importer.call_args_list)
+
+        self.modules["_tkinter"].TCL_VERSION = "9.0"
+        self.importer.reset_mock()
+        self.assertIsNone(self._check())
+        self.assertNotIn(call(_VISUAL_CHECK), self.importer.call_args_list)

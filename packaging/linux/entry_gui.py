@@ -288,6 +288,10 @@ def _runtime_self_check(*, importer=None, platform_name=None, pointer_bytes=None
             return None
         if not _language_api_is_ready(importer) or not _workspace_api_is_ready(importer):
             return None
+        # OpenAI-Codex_SourceCode05: verify the shared in-memory visual bundle after the runtime gates.
+        visual_check = importer("shadowplayer_worker.learning.visual_package_check")
+        if visual_check.visual_bundle_ready() is not True:
+            return None
         return commit
     except Exception:
         return None

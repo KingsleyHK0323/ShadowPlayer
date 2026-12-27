@@ -209,8 +209,9 @@ class _PickerHost:
 class _PickerView:
     """Replace the Tk thumbnail widget while keeping the production owner callbacks."""
 
-    def __init__(self, parent, *, translate, is_current, on_search, on_cancel):
+    def __init__(self, parent, *, translate, is_current, on_search, on_cancel, anchor_size=None):
         self.parent = parent
+        self.anchor_size = anchor_size
         self.is_current = is_current
         self.on_search = on_search
         self.on_cancel = on_cancel
@@ -819,6 +820,8 @@ class VisualFrameSearchIntegrationTests(unittest.TestCase):
                 )
                 try:
                     self.assertFalse(callbacks.start())
+                    self.assertFalse(callbacks.open_picker())
+                    self.assertIsNone(callbacks.inspect().picker)
                     self.assertEqual(masked, [])
                     self.assertEqual(calls, [])
                     self.assertEqual(callbacks.inspect().rectangles, ())
@@ -1036,6 +1039,7 @@ class VisualFrameSearchIntegrationTests(unittest.TestCase):
             picker = live.picker
             self.assertEqual(live.picker_state, "disabled")
             self.assertTrue(picker.opened)
+            self.assertEqual(picker.anchor_size, (64, 64))
             self.assertEqual(picker.masked_pixel, (0, 0, 0))
             self.assertEqual(frame.getpixel((2, 2)), (255, 0, 255))
             self.assertIs(picker.image, copies[0][2])
@@ -1066,6 +1070,33 @@ class VisualFrameSearchIntegrationTests(unittest.TestCase):
             self.assertEqual([coordinates for coordinates, _ in rendered.rectangles], [expected_box])
             self.assertIs(rendered.teaching_selection, original)
             self.assertEqual(len(copies), 2)
+        finally:
+            callbacks.clear("Test complete.")
+            frame.close()
+
+    # OpenAI-Codex_SourceCode01: use the current half-open projection even with a separate teaching selection.
+    def test_picker_uses_the_projected_anchor_size_without_starting_a_search(self):
+        frame = Image.new("RGB", (320, 192), (24, 24, 24))
+        search = Mock()
+        coordinator = frame_search_ui.FrameSearchCoordinator(search=search)
+        callbacks, copies = _build_callbacks(frame, self._project(), self.model, coordinator)
+        try:
+            teaching_area = callbacks.select_area((32, 20, 96, 84))
+            self.assertEqual(teaching_area.bounds, (32, 20, 96, 84))
+            self.assertTrue(callbacks.open_picker())
+            states = callbacks.inspect()
+            picker = states.picker
+            # The normalized anchor projects to (40, 24, 120, 101) on this frame.
+            self.assertEqual(picker.anchor_size, (80, 77))
+            self.assertIs(states.teaching_selection, teaching_area)
+            self.assertEqual(len(copies), 1)
+            self.assertFalse(coordinator.busy)
+            search.assert_not_called()
+            picker.cancel()
+            self.assertIsNone(callbacks.inspect().picker)
+            self.assertIs(callbacks.inspect().teaching_selection, teaching_area)
+            self.assertEqual(len(copies), 1)
+            search.assert_not_called()
         finally:
             callbacks.clear("Test complete.")
             frame.close()

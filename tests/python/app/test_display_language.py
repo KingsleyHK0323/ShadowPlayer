@@ -861,6 +861,67 @@ class DisplayLanguageCoreTests(unittest.TestCase):
                 self.assertEqual(language.text(dimensions, code).format(1280, 720), expected_text)
 
 
+    def test_search_area_guide_localizes_controls_and_fitting_scale_counts(self):
+        # OpenAI-Codex_SourceCode02: use the picker’s translate-then-format order.
+        fit = "{0} × {1} px · Fits {2} of {3} target scales."
+        codes = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
+        expected = {
+            fit: (
+                fit, fit,
+                "{0} × {1} 像素 · 目標的 {3} 種縮放比例中，有 {2} 種放得下。",
+                "{0} × {1} 像素 · 目標在 {3} 種縮放比例中有 {2} 種可放入。",
+                "{0} × {1} 像素 · 目标的 {3} 种缩放比例中，有 {2} 种放得下。",
+            ),
+            "The selected area is too small for the taught target. Draw a larger area.": (
+                "The selected area is too small for the taught target. Draw a larger area.",
+                "The selected area is too small for the taught target. Draw a larger area.",
+                "所選範圍太小，放不下已教目標。請框選較大的範圍。",
+                "選取區域太小，無法容納已教學的目標。請框選較大的區域。",
+                "选区太小，放不下已教学的目标。请框选更大的区域。",
+            ),
+            "Narrow around center": (
+                "Narrow around center",
+                "Narrow around centre",
+                "向中心縮小",
+                "向中心縮小",
+                "向中心缩小",
+            ),
+            "Restore selection": (
+                "Restore selection",
+                "Restore selection",
+                "還原選取範圍",
+                "還原選取區域",
+                "恢复选区",
+            ),
+            "Keep the target and any lookalikes in view. A smaller area can help when a search hits its limit.": (
+                "Keep the target and any lookalikes in view. A smaller area can help when a search hits its limit.",
+                "Keep the target and any lookalikes in view. A smaller area can help when a search hits its limit.",
+                "請讓目標和相似物件留在範圍內。搜尋達到上限時，可嘗試縮小範圍。",
+                "請將目標和外觀相似的物件保留在選區內。搜尋達到上限時，可試著縮小選區。",
+                "请将目标和外观相似的物体保留在选区内。搜索达到上限时，可尝试缩小选区。",
+            ),
+        }
+        for key, translations in expected.items():
+            self.assertIn(key, language.MESSAGES)
+            placeholders = Counter("0123") if key == fit else Counter()
+            for code, expected_text in zip(codes, translations, strict=True):
+                with self.subTest(code=code, key=key):
+                    translated = language.text(key, code)
+                    self.assertEqual(translated, expected_text)
+                    self.assertEqual(language._placeholder_signature(translated), placeholders)
+
+        rendered = (
+            "176 × 152 px · Fits 5 of 7 target scales.",
+            "176 × 152 px · Fits 5 of 7 target scales.",
+            "176 × 152 像素 · 目標的 7 種縮放比例中，有 5 種放得下。",
+            "176 × 152 像素 · 目標在 7 種縮放比例中有 5 種可放入。",
+            "176 × 152 像素 · 目标的 7 种缩放比例中，有 5 种放得下。",
+        )
+        for code, expected_text in zip(codes, rendered, strict=True):
+            with self.subTest(code=code):
+                self.assertEqual(language.text(fit, code).format(176, 152, 5, 7), expected_text)
+
+
     def test_keyboard_teaching_strings_are_registered_and_interpolate_all_languages(self):
         from shadowplayer_worker.app.locale_teaching import MESSAGES as teaching_messages
 
