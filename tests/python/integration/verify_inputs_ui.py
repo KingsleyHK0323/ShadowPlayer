@@ -881,6 +881,9 @@ def _check_hosted_direction():
             "setup", "child_startup", "child_stdio", "child_win32", "child_register", "child_create",
             "child_show", "child_queue", "child_input", "child_lifecycle", "child_protocol", "child_teardown",
             "handshake", "pid_hwnd", "identity", "rediscovery", "focus", "visibility", "dispatch", "receipt",
+            "dispatch_app_focus", "dispatch_focus_denied", "dispatch_target_focus",
+            "dispatch_expired", "dispatch_context", "dispatch_replay", "dispatch_busy",
+            "dispatch_api", "dispatch_partial", "dispatch_unverified",
             "shutdown",
         ):
             phase = "setup"

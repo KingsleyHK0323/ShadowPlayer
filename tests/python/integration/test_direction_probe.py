@@ -18,6 +18,7 @@ import direction_probe_windows as windows_probe
 from shadowplayer_worker.devices.window_action import (
     MAX_CAPTURE_AGE_SECONDS,
     Direction,
+    OutcomeCode,
     WindowIdentitySnapshot,
 )
 from shadowplayer_worker.devices.window_geometry import MonitorGeometry, make_window_geometry
@@ -172,6 +173,115 @@ class WindowsReceiverTests(unittest.TestCase):
         ):
             windows_probe._start_receiver()
         launch.assert_not_called()
+
+    def test_receiver_uses_the_parent_dpi_context_through_window_teardown(self):
+        for transitions, expected_failure in (((42, 73), None), ((None,), "child_win32"),
+                                              ((42, None), "child_teardown")):
+            with self.subTest(transitions=transitions):
+                setter = Mock(side_effect=transitions)
+                commands, output, user = object(), object(), object()
+
+                def receive(bound_user, bound_commands, bound_output):
+                    self.assertEqual(setter.call_count, 1)
+                    self.assertIs(bound_user, user)
+                    self.assertIs(bound_commands, commands)
+                    self.assertIs(bound_output, output)
+
+                with (
+                    patch.object(windows_probe.ct, "WinDLL", return_value=user, create=True),
+                    patch.object(windows_probe, "_bind", return_value=setter) as bind,
+                    patch.object(windows_probe, "_receive_left_in_dpi_context", side_effect=receive) as body,
+                ):
+                    if expected_failure is None:
+                        windows_probe._receive_left(commands, output)
+                    else:
+                        with self.assertRaisesRegex(windows_probe.DirectionProbeFailure, f"^{expected_failure}$"):
+                            windows_probe._receive_left(commands, output)
+                bind.assert_called_once_with(
+                    user, "SetThreadDpiAwarenessContext", windows_probe.ct.c_void_p, windows_probe.ct.c_void_p,
+                )
+                self.assertEqual(setter.call_args_list[0].args[0].value, windows_probe.ct.c_void_p(-4).value)
+                if transitions[0] is None:
+                    body.assert_not_called()
+                    self.assertEqual(setter.call_count, 1)
+                else:
+                    body.assert_called_once()
+                    self.assertEqual(setter.call_args_list[1].args, (42,))
+
+    def test_existing_receiver_failure_keeps_its_phase_if_dpi_restoration_fails(self):
+        with (
+            patch.object(windows_probe.ct, "WinDLL", create=True),
+            patch.object(windows_probe, "_bind", return_value=Mock(side_effect=(42, None))),
+            patch.object(windows_probe, "_receive_left_in_dpi_context",
+                         side_effect=windows_probe.DirectionProbeFailure("child_input")),
+            self.assertRaisesRegex(windows_probe.DirectionProbeFailure, "^child_input$"),
+        ):
+            windows_probe._receive_left(object(), object())
+
+    def test_dispatch_diagnostics_only_route_fixed_gate_and_probe_reasons(self):
+        for code, reason, expected in (
+            ("DIRECTION_PROBE_OWNERSHIP", None, "rediscovery"),
+            ("DIRECTION_PROBE_FOCUS", None, "focus"),
+            ("DIRECTION_PROBE_VISIBILITY", None, "visibility"),
+            ("DIRECTION_PROBE_EVENTS", None, "receipt"),
+            ("DIRECTION_PROBE_GATE", OutcomeCode.APP_NOT_FOREGROUND, "dispatch_app_focus"),
+            ("DIRECTION_PROBE_GATE", OutcomeCode.FOCUS_DENIED, "dispatch_focus_denied"),
+            ("DIRECTION_PROBE_GATE", OutcomeCode.TARGET_NOT_FOREGROUND, "dispatch_target_focus"),
+            ("DIRECTION_PROBE_GATE", OutcomeCode.TARGET_CHANGED, "rediscovery"),
+            ("DIRECTION_PROBE_GATE", OutcomeCode.REGION_OBSCURED, "visibility"),
+            ("DIRECTION_PROBE_GATE", OutcomeCode.EXPIRED, "dispatch_expired"),
+            ("DIRECTION_PROBE_GATE", OutcomeCode.CONTEXT_CHANGED, "dispatch_context"),
+            ("DIRECTION_PROBE_GATE", OutcomeCode.API_FAILED, "dispatch_api"),
+            ("DIRECTION_PROBE_GATE", OutcomeCode.PARTIAL_ACTION, "dispatch_partial"),
+            ("DIRECTION_PROBE_GATE", OutcomeCode.QUEUED_UNVERIFIED, "dispatch_unverified"),
+            ("DIRECTION_PROBE_REPLAY", None, "dispatch_replay"),
+            ("DIRECTION_PROBE_GATE", "focus_denied", "dispatch"),
+            ("private detail", None, "dispatch"),
+        ):
+            with self.subTest(code=code, reason=reason):
+                failure = probe.DirectionProbeError(code, outcome_code=reason)
+                self.assertEqual(windows_probe._dispatch_failure_phase(failure), expected)
+
+    def test_dispatch_preserves_fixed_child_diagnostic_when_receipt_pipe_closes(self):
+        from shadowplayer_worker.devices import window_action_win32
+
+        fixture = _Fixture()
+        target = fixture.target
+        own_target = SimpleNamespace(
+            handle=target.handle, pid=target.pid, thread=target.thread, size=target.client_size,
+            title=windows_probe._WINDOW_TITLE, kind=windows_probe._WINDOW_CLASS, geometry=target.geometry,
+        )
+        parent_handle = 100
+        api = SimpleNamespace(
+            identify=lambda _: own_target, GetForegroundWindow=lambda: parent_handle,
+            IsWindowVisible=lambda _: True, IsIconic=lambda _: False,
+        )
+        windows = (
+            lambda handle, _: handle,
+            lambda handle: target.pid if handle == target.handle else 78,
+            lambda handle: (600, 350, 840, 530) if handle == target.handle else (0, 0, 200, 200),
+            lambda *_: True,
+        )
+        child = SimpleNamespace(pid=target.pid, stdin=object(), stdout=object(), poll=lambda: None)
+
+        def exercise(**kwargs):
+            probe._require_events(kwargs["read_events"], ("down", "up"))
+
+        with (
+            patch.object(windows_probe.os, "getpid", return_value=78),
+            patch.object(windows_probe, "_PipeLines"),
+            patch.object(windows_probe, "_send") as send,
+            patch.object(windows_probe, "_read_receiver", side_effect=(
+                b"WINDOW 500", b"ARMED", b"EMPTY", windows_probe.DirectionProbeFailure("child_input"),
+            )) as receive,
+            patch.object(window_action_win32, "Win32WindowActionAdapter"),
+            self.assertRaisesRegex(windows_probe.DirectionProbeFailure, "^child_input$"),
+        ):
+            windows_probe._probe_process(
+                SimpleNamespace(winfo_viewable=lambda: True), api, windows, parent_handle, child, exercise,
+            )
+        self.assertEqual([call.args[1] for call in send.call_args_list], [b"ARM", b"CHECK", b"CHECK"])
+        self.assertEqual(receive.call_args.args[3], "receipt")
 
     def test_receipt_requires_a_root_hwnd_with_exact_child_pid(self):
         for line, root, pid, failure in (
@@ -356,6 +466,21 @@ class DirectionProbeTests(unittest.TestCase):
                 fixture = _Fixture()
                 fixture.on_focus = lambda: setattr(fixture, field, value)
                 self.assert_probe_error(fixture, "DIRECTION_PROBE_GATE")
+                self.assertEqual(fixture.focus_requests, [fixture.target])
+                self.assertEqual(fixture.posts, [])
+
+    def test_gate_refusal_retains_the_typed_reason_and_never_posts_a_key(self):
+        for field, value, code, phase in (
+            ("foreground", 999, OutcomeCode.TARGET_NOT_FOREGROUND, "dispatch_target_focus"),
+            ("uncovered", False, OutcomeCode.REGION_OBSCURED, "visibility"),
+        ):
+            with self.subTest(field=field):
+                fixture = _Fixture()
+                fixture.on_focus = lambda: setattr(fixture, field, value)
+                with self.assertRaisesRegex(probe.DirectionProbeError, "^DIRECTION_PROBE_GATE$") as caught:
+                    fixture.run()
+                self.assertIs(caught.exception.outcome_code, code)
+                self.assertEqual(windows_probe._dispatch_failure_phase(caught.exception), phase)
                 self.assertEqual(fixture.focus_requests, [fixture.target])
                 self.assertEqual(fixture.posts, [])
 

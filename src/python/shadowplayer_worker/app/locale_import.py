@@ -1,4 +1,4 @@
-"""Display text for workspace imports. OpenAI-Codex_SourceCode04."""
+"""Display text for workspace imports and exports. OpenAI-Codex_SourceCode04."""
 
 from . import display_language
 
@@ -6,6 +6,79 @@ from . import display_language
 _LANGUAGE_INDEX = {"en-GB": 0, "zh-HK": 1, "zh-TW": 2, "zh-CN": 3}
 
 _MESSAGES: dict[str, tuple[str, str, str, str]] = {
+    # OpenAI-Codex_SourceCode04: fixed text for reviewing and committing workspace exports.
+    "Export learning data": (
+        "Export learning data",
+        "匯出學習資料",
+        "匯出學習資料",
+        "导出学习数据",
+    ),
+    "Checking items to export…": (
+        "Checking items to export…",
+        "正在核對要匯出的項目…",
+        "正在檢查要匯出的項目…",
+        "正在检查要导出的项目…",
+    ),
+    "Review the copies before exporting.": (
+        "Review the copies before exporting.",
+        "請在匯出前覆核要複製的項目。",
+        "請在匯出前確認要複製的項目。",
+        "请在导出前确认要复制的项目。",
+    ),
+    "Only saved versions on disk are exported.": (
+        "Only saved versions on disk are exported.",
+        "只會匯出已儲存到磁碟的版本。",
+        "只會匯出磁碟上已儲存的版本。",
+        "只会导出磁盘上已保存的版本。",
+    ),
+    "This selection contains unsaved changes. Your drafts will stay open and will not be exported.": (
+        "This selection contains unsaved changes. Your drafts will stay open and will not be exported.",
+        "所選項目有未儲存的變更。草稿會保持開啟，不會匯出。",
+        "所選項目含有未儲存的變更。草稿會保持開啟，不會匯出。",
+        "所选项目包含未保存的更改。草稿将保持打开，不会导出。",
+    ),
+    "A workspace transfer is already in progress.": (
+        "A workspace transfer is already in progress.",
+        "工作區已有檔案傳輸正在進行。",
+        "工作區已有檔案傳輸作業正在進行。",
+        "工作区已有文件传输操作正在进行。",
+    ),
+    "Workspace exports must start on the main thread.": (
+        "Workspace exports must start on the main thread.",
+        "工作區匯出須由主執行緒啟動。",
+        "工作區匯出必須從主執行緒啟動。",
+        "工作区导出必须从主线程启动。",
+    ),
+    "The export worker could not start.": (
+        "The export worker could not start.",
+        "未能啟動匯出背景工作。",
+        "無法啟動匯出背景作業。",
+        "无法启动导出后台任务。",
+    ),
+    "The export destination or view changed. Start the export again.": (
+        "The export destination or view changed. Start the export again.",
+        "匯出目的地或檢視畫面已變更。請重新開始匯出。",
+        "匯出目的地或檢視已變更。請重新匯出。",
+        "导出目标位置或视图已更改。请重新导出。",
+    ),
+    "No valid items are available to export.": (
+        "No valid items are available to export.",
+        "沒有可匯出的有效項目。",
+        "沒有可匯出的有效項目。",
+        "没有可导出的有效项目。",
+    ),
+    "The export result could not be verified. Check the destination before exporting again.": (
+        "The export result could not be verified. Check the destination before exporting again.",
+        "無法核實匯出結果。再次匯出前，請先檢查目的地。",
+        "無法驗證匯出結果。再次匯出前，請先檢查目的地。",
+        "无法验证导出结果。再次导出前，请先检查目标位置。",
+    ),
+    "Export copies are saved. Review history and check the destination.": (
+        "Export copies are saved. Review history and check the destination.",
+        "匯出副本已儲存。請查看記錄並檢查目的地。",
+        "匯出副本已儲存。請檢查紀錄與目的地。",
+        "导出副本已保存。请检查记录和目标位置。",
+    ),
     "Import learning data": (
         "Import learning data",
         "匯入學習資料",

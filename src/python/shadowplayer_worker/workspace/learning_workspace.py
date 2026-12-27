@@ -52,6 +52,18 @@ class WorkspaceConflict(WorkspaceError):
     """A file changed after it was opened and must not be overwritten."""
 
 
+# OpenAI-Codex_SourceCode02
+class ExportRollbackIncomplete(WorkspaceConflict):
+    """An export stopped with staging or published copies that must be reviewed."""
+
+    def __init__(self, staging_directory: Path):
+        self.staging_directory = staging_directory
+        super().__init__(
+            f"Export stopped; check the destination and staging directory at {staging_directory} "
+            "because rollback was incomplete"
+        )
+
+
 @dataclass(frozen=True)
 class WorkspaceEntry:
     relative: str
@@ -120,12 +132,26 @@ class WorkspaceTransferPlan:
 
 
 @dataclass(frozen=True)
+class _ExportSourceSnapshot:
+    parent_identity: tuple[int, ...]
+    stamp: tuple[int, ...]
+    entries: tuple[tuple[Path, tuple[int, ...]], ...]
+
+
+@dataclass(frozen=True)
 class WorkspaceExportPlan:
     root: Path
     destination: Path
     items: tuple[TransferItemPlan, ...]
     total_files: int
     total_bytes: int
+    root_identity: tuple[int, ...]
+    destination_identity: tuple[int, ...]
+    source_snapshots: tuple[_ExportSourceSnapshot, ...]
+
+    @property
+    def targets(self) -> tuple[Path, ...]:
+        return tuple(self.destination / item.name for item in self.items)
 
 
 def normalize_root(path: str | os.PathLike[str]) -> Path:
@@ -1292,100 +1318,184 @@ def import_file(
     return import_entries(root, (source,), folder)[0]
 
 
-def _capture_workspace_entry(root: Path, source: Path):
-    _assert_tree_has_no_links(source)
-    if source.is_dir():
-        files, file_count, byte_count = _capture_transfer_tree(source)
-        return TransferItemPlan(source, source.name, True, files), file_count, byte_count
-    payload, snapshot = _validate_transfer_file(source)
-    return TransferItemPlan(source, source.name, False, (TransferFileSnapshot("", snapshot),)), 1, len(payload)
+# OpenAI-Codex_SourceCode02: Bind the approved identities to the staged export.
+def _export_source_snapshot(root: Path, source: Path) -> _ExportSourceSnapshot:
+    if _safe_entry(root, source) != source:
+        raise WorkspaceConflict("The reviewed export source path changed")
+    parent_identity = _transaction_directory(source.parent)
+    stamp = _transaction_stamp(source)
+    # The ordinary transfer scan checks file contents. This binds empty
+    # directories and source identities without reading another payload.
+    tree = _rollback_tree(source, verify_contents=False)
+    if _transaction_stamp(source) != stamp or _transaction_directory(source.parent) != parent_identity:
+        raise WorkspaceConflict("The reviewed export source changed")
+    entries = tuple((relative, tree[relative][0]) for relative in sorted(tree, key=Path.as_posix))
+    return _ExportSourceSnapshot(parent_identity, stamp, entries)
+
+
+def _verify_export_source(root: Path, item: TransferItemPlan, expected: _ExportSourceSnapshot) -> None:
+    if (_export_source_snapshot(root, item.source) != expected
+            or item.is_directory != stat.S_ISDIR(expected.stamp[2])):
+        raise WorkspaceConflict("The reviewed export source changed")
+
+
+def _verify_export_directories(plan: WorkspaceExportPlan) -> None:
+    for path, expected, message in (
+        (plan.root, plan.root_identity, "The export workspace root changed after preflight"),
+        (plan.destination, plan.destination_identity, "The export destination changed after preflight"),
+    ):
+        try:
+            current = _external_directory(path)
+            matches = current == path and _transaction_directory(path) == expected
+        except (OSError, WorkspaceError) as error:
+            raise WorkspaceConflict(message) from error
+        if not matches:
+            raise WorkspaceConflict(message)
+    if _inside(plan.root, plan.destination):
+        raise WorkspaceError("Choose an export folder outside the selected workspace")
+
+
+def _check_export_target(root: Path, destination: Path, source: Path, name: str, *, directory: bool) -> None:
+    _validate_name(name)
+    target = destination / name
+    if directory:
+        if name != source.name:
+            raise WorkspaceError("Export must keep the selected folder name")
+    elif target.suffix.casefold() != source.suffix.casefold():
+        raise WorkspaceError("Export must keep the source learning-data file extension")
+    _assert_not_sqlite_sidecar(target)
+    try:
+        target_info = target.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if _stat_is_reparse_point(target_info):
+            raise WorkspaceError("Symbolic links and directory junctions are not allowed")
+        raise FileExistsError(target)
+    if not directory and _store_api().validate_transfer_path(target, (root,)) != target:
+        raise WorkspaceConflict("The reviewed export target changed")
+
+
+def _plan_export(root, paths, destination_parent, *, filename=None) -> WorkspaceExportPlan:
+    canonical_root = normalize_root(root)
+    root_identity = _transaction_directory(canonical_root)
+    destination = _external_directory(destination_parent)
+    destination_identity = _transaction_directory(destination)
+    if _inside(canonical_root, destination):
+        raise WorkspaceError("Choose an export folder outside the selected workspace")
+    sources = _normalize_entry_paths(canonical_root, paths, check_tree=False)
+    items = []
+    names = set()
+    source_snapshots = []
+    files_total = 0
+    bytes_total = 0
+    for source in sources:
+        source_snapshot = _export_source_snapshot(canonical_root, source)
+        directory = stat.S_ISDIR(source_snapshot.stamp[2])
+        if filename is not None and directory:
+            raise WorkspaceError("Choose a learning-data file to export")
+        name = source.name if filename is None else filename
+        key = os.path.normcase(name)
+        if key in names:
+            raise WorkspaceConflict("Two selected items have the same export name")
+        names.add(key)
+        _check_export_target(canonical_root, destination, source, name, directory=directory)
+        files, count, size = _capture_transfer_tree(source)
+        item = TransferItemPlan(source, name, directory, files)
+        _verify_export_source(canonical_root, item, source_snapshot)
+        files_total += count
+        bytes_total += size
+        if files_total > MAX_SCAN_ENTRIES or bytes_total > MAX_FOLDER_BYTES:
+            raise WorkspaceError("The combined export exceeds the learning-data transfer limits")
+        items.append(item)
+        source_snapshots.append(source_snapshot)
+
+    plan = WorkspaceExportPlan(
+        canonical_root, destination, tuple(items), files_total, bytes_total,
+        root_identity, destination_identity, tuple(source_snapshots),
+    )
+    _verify_export_directories(plan)
+    return plan
 
 
 def plan_export_entries(
     root: str | os.PathLike[str], paths, destination_parent: str | os.PathLike[str],
 ) -> WorkspaceExportPlan:
     """Validate selected workspace entries and export names without writing files."""
-    canonical_root = normalize_root(root)
-    sources = _normalize_entry_paths(canonical_root, paths)
-    destination = _external_directory(destination_parent)
-    try:
-        destination.relative_to(canonical_root)
-    except ValueError:
-        pass
-    else:
-        raise WorkspaceError("Choose an export folder outside the selected workspace")
-    items = []
-    names = set()
-    files_total = 0
-    bytes_total = 0
-    for source in sources:
-        if source.is_dir() and (source == destination or source in destination.parents):
-            raise WorkspaceError("A folder cannot be exported into itself or one of its children")
-        item, count, size = _capture_workspace_entry(canonical_root, source)
-        key = os.path.normcase(item.name)
-        if key in names:
-            raise WorkspaceConflict("Two selected items have the same export name")
-        names.add(key)
-        files_total += count
-        bytes_total += size
-        if files_total > MAX_SCAN_ENTRIES or bytes_total > MAX_FOLDER_BYTES:
-            raise WorkspaceError("The combined export exceeds the learning-data transfer limits")
-        target = destination / item.name
-        _assert_not_sqlite_sidecar(target)
-        if target.exists():
-            raise FileExistsError(target)
-        items.append(item)
+    return _plan_export(root, paths, destination_parent)
 
-    return WorkspaceExportPlan(canonical_root, destination, tuple(items), files_total, bytes_total)
+
+def plan_export_file(
+    root: str | os.PathLike[str], source: str | os.PathLike[str], destination: str | os.PathLike[str],
+) -> WorkspaceExportPlan:
+    """Preflight one file copy under its exact, explicitly chosen output name."""
+    target = _external_file(destination)
+    return _plan_export(root, (source,), target.parent, filename=target.name)
 
 
 def execute_export_plan(plan: WorkspaceExportPlan) -> tuple[Path, ...]:
-    """Copy a preflighted export as one staged transaction without overwriting."""
-    canonical_root = normalize_root(plan.root)
-    destination = _external_directory(plan.destination)
-    if destination != plan.destination:
-        raise WorkspaceConflict("The export destination changed after preflight")
-    for item in plan.items:
-        _assert_not_sqlite_sidecar(destination / item.name)
-        if (destination / item.name).exists():
-            raise FileExistsError(destination / item.name)
+    """Recheck a reviewed export and publish the verified copies without replacing anything."""
+    if (type(plan) is not WorkspaceExportPlan or not plan.items
+            or len(plan.items) != len(plan.source_snapshots)):
+        raise WorkspaceError("A reviewed export plan is required")
+    _verify_export_directories(plan)
+    root = plan.root
+    destination = plan.destination
+    targets = plan.targets
+    if len({os.path.normcase(str(target)) for target in targets}) != len(targets):
+        raise WorkspaceConflict("Two selected items have the same export name")
+    reviewed = tuple(zip(plan.items, plan.source_snapshots, targets, strict=True))
+    for item, expected, _target in reviewed:
+        _verify_export_source(root, item, expected)
+        _check_export_target(root, destination, item.source, item.name, directory=item.is_directory)
 
     stage = destination / f".shadowplayer-transfer-{uuid.uuid4().hex}"
-    destination_identity = _transaction_directory(destination)
+    _verify_export_directories(plan)
     stage.mkdir(mode=0o700)
-    stage_identity = _transaction_directory(stage)
+    try:
+        _verify_export_directories(plan)
+        stage_identity = _transaction_directory(stage)
+    except (OSError, WorkspaceError) as error:
+        raise ExportRollbackIncomplete(stage) from error
     staged = []
     committed = []
     try:
-        for index, item in enumerate(plan.items):
+        for index, (item, expected, target) in enumerate(reviewed):
+            _verify_export_source(root, item, expected)
+            _check_export_target(root, destination, item.source, item.name, directory=item.is_directory)
+            _verify_export_directories(plan)
             if _transaction_directory(stage) != stage_identity:
                 raise WorkspaceConflict("The transfer staging directory changed")
             slot = stage / f"item-{index:05d}"
             created = {}
-            staged.append((slot, destination / item.name, created))
+            staged.append((slot, target, created))
             _write_transfer_item(item, slot, created)
-        for item in plan.items:
+        for item, expected, _target in reviewed:
+            _verify_export_source(root, item, expected)
             if not _same_transfer_tree(item.source, item.files):
                 raise WorkspaceConflict(f"The workspace source changed before export commit: {item.source}")
-        for slot, target, created in staged:
-            _assert_not_sqlite_sidecar(target)
+        for (slot, target, created), (item, expected, _target) in zip(staged, reviewed, strict=True):
             tree = _rollback_tree(slot, created, verify_contents=True, staged_copy=True)
-            if (_transaction_directory(stage) != stage_identity
-                    or _transaction_directory(destination) != destination_identity):
+            _verify_export_source(root, item, expected)
+            _check_export_target(root, destination, item.source, item.name, directory=item.is_directory)
+            _verify_export_directories(plan)
+            if _transaction_directory(stage) != stage_identity:
                 raise WorkspaceConflict("A transfer directory changed before publication")
             rename_no_replace(slot, target)
             committed.append((slot, target, tree))
+            if _transaction_stamp(target)[:-1] != tree[Path()][0]:
+                raise WorkspaceConflict("A published export entry changed; its data was retained")
+        _verify_export_directories(plan)
         _remove_empty_transaction_directory(stage, stage_identity)
     except Exception as error:
         try:
-            _rollback_transfer(stage, stage_identity, destination_identity, staged, committed)
+            if _transaction_directory(destination) != plan.destination_identity:
+                raise WorkspaceConflict("The export destination changed during rollback")
+            _rollback_transfer(stage, stage_identity, plan.destination_identity, staged, committed)
         except (OSError, WorkspaceError):
-            raise WorkspaceConflict(
-                f"Export stopped; check the destination and staging directory at {stage} "
-                "because rollback was incomplete"
-            ) from error
+            raise ExportRollbackIncomplete(stage) from error
         raise
-    return tuple(destination / item.name for item in plan.items)
+    return targets
 
 
 def export_entries(
@@ -1398,24 +1508,7 @@ def export_entries(
 def export_file(
     root: str | os.PathLike[str], source: str | os.PathLike[str], destination: str | os.PathLike[str],
 ) -> Path:
-    canonical_root = normalize_root(root)
-    source_path = _safe_entry(canonical_root, source)
-    if source_path.is_dir():
-        raise WorkspaceError("Choose a learning-data file to export")
-    payload, _snapshot = _validate_transfer_file(source_path)
-    target = _external_file(destination)
-    _reject_sensitive_name(target.name)
-    _assert_not_sqlite_sidecar(target)
-    if target.suffix.casefold() != source_path.suffix.casefold():
-        raise WorkspaceError("Export must keep the source learning-data file extension")
-    if target.exists():
-        raise FileExistsError(target)
-    parent = _external_directory(target.parent)
-    target = parent / target.name
-    target = _store_api().validate_transfer_path(target, (canonical_root,))
-    _assert_not_sqlite_sidecar(target)
-    _write_exclusive(target, payload)
-    return target
+    return execute_export_plan(plan_export_file(root, source, destination))[0]
 
 
 def import_folder(

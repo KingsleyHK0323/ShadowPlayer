@@ -2079,6 +2079,237 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         panel._record_paths_step = Mock(return_value=object())
         return panel
 
+    # OpenAI-Codex_SourceCode01: exercise workspace export with the real file plan and a Tk-free dialog.
+    def _export_panel(self, root, views, destination):
+        code = workspace_ui.language.current()
+        workspace_ui.language.select("en-US")
+        self.addCleanup(workspace_ui.language.select, code)
+        panel = self._import_panel(root, Mock(return_value=True))
+        panel._selected_views = Mock(return_value=views)
+        panel.documents = {}
+        panel.database_panels = {}
+        panel.filedialog = SimpleNamespace(
+            askdirectory=Mock(return_value=str(destination)),
+            asksaveasfilename=Mock(return_value=str(destination)),
+        )
+        panel._save_state = Mock(side_effect=AssertionError("Export attempted to save a draft"))
+        panel._ask_unsaved = Mock(side_effect=AssertionError("Export attempted to resolve a draft"))
+        return panel
+
+    def test_workspace_export_entries_copy_saved_bytes_and_preserve_drafts(self):
+        from shadowplayer_worker.app import learning_import_ui
+
+        for kind in ("batch", "file", "folder"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                root, destination = base / "game", base / "export"
+                folder = root / "teaching"
+                folder.mkdir(parents=True)
+                destination.mkdir()
+                source = folder / "data.jsonl"
+                saved, draft = b'{"saved":1}\r\n', '{"private_draft":2}\n'
+                source.write_bytes(saved)
+                if kind == "file":
+                    output = destination / "explicit-name.jsonl"
+                    views = ((root, source, False),)
+                    expected = (output,)
+                elif kind == "folder":
+                    output = destination
+                    views = ((root, folder, True),)
+                    expected = (destination / folder.name,)
+                else:
+                    output = destination
+                    second = root / "model.json"
+                    second.write_bytes(b"{}")
+                    views = ((root, folder, True), (root, second, False))
+                    expected = (destination / folder.name, destination / second.name)
+                panel = self._export_panel(root, views, output)
+                editor = FakeText()
+                editor.insert("1.0", draft)
+                panel.documents[source] = {"document": workspace.open_document(root, source), "editor": editor}
+                unrelated = Mock(side_effect=AssertionError("Unselected SQLite draft was read"))
+                panel.database_panels[root / "unselected.sqlite3"] = SimpleNamespace(
+                    root=root, path=root / "unselected.sqlite3", has_unsaved_row_draft=unrelated,
+                )
+
+                def drive(_parent, **operation):
+                    self.assertIs(operation["has_drafts"], True)
+                    self.assertIs(operation["preflight"].func, workspace_ui._plan_workspace_export)
+                    self.assertIs(operation["commit"].func, workspace_ui._commit_workspace_export)
+                    self.assertNotIn(editor, operation["preflight"].args)
+                    self.assertNotIn(panel, operation["commit"].args)
+                    plan = operation["preflight"]()
+                    self.assertEqual(tuple(destination.iterdir()), ())
+                    self.assertTrue(operation["confirm_context"](plan))
+                    targets = operation["commit"](plan)
+                    self.assertEqual(targets, expected)
+                    operation["on_committed"](plan, targets)
+                    return targets
+
+                actions = {"batch": panel.export_selected, "file": panel.export_file_dialog,
+                           "folder": panel.export_folder_dialog}
+                with patch.object(learning_import_ui, "run_export_dialog", side_effect=drive):
+                    self.assertIs(actions[kind](), True)
+                copied = expected[0] if kind == "file" else expected[0] / source.name
+                self.assertEqual(copied.read_bytes(), saved)
+                self.assertEqual(source.read_bytes(), saved)
+                self.assertEqual(editor.get(), draft)
+                panel._record_paths_step.assert_called_once()
+                args, kwargs = panel._record_paths_step.call_args
+                self.assertEqual(args[:2], ("export_items", root))
+                self.assertEqual(args[2][0], (views[0][1].relative_to(root).as_posix(), str(expected[0])))
+                self.assertEqual(kwargs["count"], len(expected))
+                panel._save_state.assert_not_called()
+                panel._ask_unsaved.assert_not_called()
+                unrelated.assert_not_called()
+                self.assertFalse(panel.import_in_progress)
+                self.assertFalse(panel.query_var.traces)
+
+    def test_workspace_export_draft_warning_uses_only_selected_sqlite_subtrees(self):
+        from shadowplayer_worker.app import learning_import_ui
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root, output = base / "game", base / "export"
+            folder = root / "samples"
+            folder.mkdir(parents=True)
+            output.mkdir()
+            (folder / "saved.json").write_bytes(b"{}")
+            row_status = Mock(return_value=True)
+            unselected = Mock(side_effect=AssertionError("Unselected row form was queried"))
+            panel = self._export_panel(root, ((root, folder, True),), output)
+            panel.database_panels = {
+                folder / "in.sqlite3": SimpleNamespace(
+                    root=root, path=folder / "in.sqlite3", has_unsaved_row_draft=row_status,
+                ),
+                root / "out.sqlite3": SimpleNamespace(
+                    root=root, path=root / "out.sqlite3", has_unsaved_row_draft=unselected,
+                ),
+            }
+            with patch.object(learning_import_ui, "run_export_dialog", return_value=None) as run:
+                self.assertIs(panel.export_folder_dialog(), False)
+            self.assertIs(run.call_args.kwargs["has_drafts"], True)
+            row_status.assert_called_once_with()
+            unselected.assert_not_called()
+
+            def change_draft(_parent, **operation):
+                plan = operation["preflight"]()
+                self.assertIs(operation["has_drafts"], True)
+                row_status.return_value = False
+                operation["confirm_context"](plan)
+
+            with patch.object(learning_import_ui, "run_export_dialog", side_effect=change_draft):
+                self.assertFalse(panel.export_folder_dialog())
+            self.assertIn("Export draft status changed.", panel.status_var.get())
+            unselected.assert_not_called()
+            panel._ask_unsaved.assert_not_called()
+            panel._record_paths_step.assert_not_called()
+            self.assertEqual(tuple(output.iterdir()), ())
+
+    def test_workspace_export_refuses_reentry_stale_scope_and_other_game_targets(self):
+        from shadowplayer_worker.app import learning_import_ui
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root, other, output = base / "game", base / "other-game", base / "export"
+            for path in (root, other, output):
+                path.mkdir()
+            source = root / "data.json"
+            source.write_bytes(b"{}")
+            panel = self._export_panel(root, ((root, source, False),), output)
+
+            def change_context(_parent, **operation):
+                self.assertTrue(panel.import_in_progress)
+                self.assertFalse(panel.export_selected())
+                self.assertFalse(panel.handle_drop((source,)))
+                self.assertFalse(panel.confirm_pending_close())
+                self.assertTrue(panel._inspection_blocked())
+                reviewed = operation["preflight"]()
+                panel.active_root = other
+                self.assertFalse(operation["current"]())
+                with self.assertRaises(workspace.WorkspaceConflict):
+                    operation["confirm_context"](reviewed)
+                return None
+
+            with patch.object(learning_import_ui, "run_export_dialog", side_effect=change_context) as run:
+                self.assertFalse(panel.export_selected())
+            run.assert_called_once()
+            panel.filedialog.askdirectory.assert_called_once()
+            panel._record_paths_step.assert_not_called()
+            self.assertEqual(tuple(output.iterdir()), ())
+            self.assertFalse(panel.import_in_progress)
+
+            panel.active_root = root
+            panel.roots.append(other)
+            panel.filedialog.askdirectory.return_value = str(other)
+            with patch.object(learning_import_ui, "run_export_dialog",
+                              side_effect=lambda _parent, **job: job["preflight"]()):
+                self.assertFalse(panel.export_selected())
+            self.assertIn("outside all connected game folders", panel.status_var.get())
+            self.assertEqual(tuple(other.iterdir()), ())
+            self.assertEqual(source.read_bytes(), b"{}")
+            panel._record_paths_step.assert_not_called()
+
+            panel.filedialog.askdirectory.reset_mock()
+            panel._zip_inspection_busy = Mock(return_value=True)
+            self.assertFalse(panel.export_selected())
+            panel.filedialog.askdirectory.assert_not_called()
+            panel._zip_inspection_busy.return_value = False
+            with patch.object(learning_import_ui, "import_in_progress", return_value=True):
+                self.assertFalse(panel.export_selected())
+            panel.filedialog.askdirectory.assert_not_called()
+
+    def test_workspace_export_keeps_committed_outcome_and_never_repeats_its_step(self):
+        from shadowplayer_worker.app import learning_import_ui
+
+        for case in ("Step failed", "lost view", "late warning", "status failed", "rollback incomplete"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                root, output = base / "game", base / "export"
+                root.mkdir()
+                output.mkdir()
+                source = root / "data.json"
+                source.write_bytes(b"{}")
+                panel = self._export_panel(root, ((root, source, False),), output)
+                if case == "Step failed":
+                    panel._record_paths_step.return_value = None
+                if case == "status failed":
+                    set_status = panel._set_status
+
+                    def fail_success_only(message):
+                        if "Workspace originals were unchanged." in message:
+                            raise RuntimeError("synthetic status failure")
+                        set_status(message)
+
+                    panel._set_status = fail_success_only
+
+                def drive(_parent, **operation):
+                    plan = operation["preflight"]()
+                    self.assertTrue(operation["confirm_context"](plan))
+                    if case == "rollback incomplete":
+                        # Downstream reports residual copies but does not claim a committed export.
+                        raise workspace.ExportRollbackIncomplete(output / ".shadowplayer-transfer-synthetic")
+                    targets = operation["commit"](plan)
+                    if case == "lost view":
+                        panel.scope_var.set("All open roots")
+                    operation["on_committed"](plan, targets)
+                    if case == "late warning":
+                        operation["on_committed"](plan, targets)
+                    return targets
+
+                with patch.object(learning_import_ui, "run_export_dialog", side_effect=drive):
+                    self.assertIs(panel.export_selected(), case != "rollback incomplete")
+                self.assertEqual(source.read_bytes(), b"{}")
+                if case == "rollback incomplete":
+                    panel._record_paths_step.assert_not_called()
+                    self.assertIn("rollback was incomplete", panel.status_var.get())
+                    self.assertNotIn("copies are saved", panel.status_var.get())
+                else:
+                    self.assertEqual((output / source.name).read_bytes(), b"{}")
+                    self.assertEqual(panel._record_paths_step.call_count, int(case != "lost view"))
+                    self.assertIn("The copies are saved.", panel.status_var.get())
+                self.assertFalse(panel.import_in_progress)
+
     @staticmethod
     def _complete_workspace_import(_parent, **operation):
         plan = operation["preflight"]()

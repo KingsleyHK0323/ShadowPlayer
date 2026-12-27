@@ -395,6 +395,30 @@ try {
         }
         $safeSuccessLines += $reviewMarker
     }
+    # OpenAI-Codex_SourceCode04: require the fixed workspace and picker success records.
+    $requiredSuccessRecords = switch -CaseSensitive ($Kind) {
+        'workspace' {
+            @{ Prefix = 'WORKSPACE_ZIP_INSPECT_OK'; Expected = 'WORKSPACE_ZIP_INSPECT_OK synthetic=1 readonly=1'; Stage = 'workspace_zip_inspect' }
+            @{ Prefix = 'WORKSPACE_EXPORT_UI_OK'; Expected = 'WORKSPACE_EXPORT_UI_OK'; Stage = 'workspace_export' }
+        }
+        'app_shell' {
+            @{ Prefix = 'SEARCH_PICKER_UI_OK'; Expected = 'SEARCH_PICKER_UI_OK'; Stage = 'search_picker' }
+        }
+    }
+    foreach ($requiredRecord in $requiredSuccessRecords) {
+        # Count case variants and malformed suffixes too, even beside an exact record.
+        $matchingRecords = @($output | Where-Object {
+            ([string]$_).TrimStart().StartsWith($requiredRecord.Prefix, [StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($matchingRecords.Count -ne 1) {
+            Stop-HostedUiCheck -Stage $requiredRecord.Stage -Code 'unexpected_count'
+        }
+        if ($matchingRecords[0] -isnot [string] -or
+            -not [string]::Equals($matchingRecords[0], $requiredRecord.Expected, [StringComparison]::Ordinal)) {
+            Stop-HostedUiCheck -Stage $requiredRecord.Stage -Code 'invalid_format'
+        }
+        $safeSuccessLines += $requiredRecord.Expected
+    }
     $summaryLines = @($safeSuccessLines | ForEach-Object { "- " + $_ })
     Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summaryLines -Encoding utf8 -ErrorAction Stop
     Write-Output $safeSuccessLines

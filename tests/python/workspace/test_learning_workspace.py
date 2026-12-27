@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.workspace.learning_workspace import (
+    ExportRollbackIncomplete,
     WorkspaceConflict,
     WorkspaceError,
     check_file_integrity,
@@ -32,6 +33,7 @@ from shadowplayer_worker.workspace.learning_workspace import (
     export_entries,
     export_folder,
     export_file,
+    execute_export_plan,
     execute_import_plan,
     format_document_text,
     has_recoverable_deletions,
@@ -43,6 +45,8 @@ from shadowplayer_worker.workspace.learning_workspace import (
     move_entry,
     normalize_root,
     open_document,
+    plan_export_entries,
+    plan_export_file,
     plan_import_entries,
     rename_entry,
     restore_recoverable_item,
@@ -678,6 +682,186 @@ class LearningWorkspaceTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             export_file(self.root, imported, exported)
         self.assertEqual(hashlib.sha256(exported.read_bytes()).hexdigest(), before_hash)
+
+    # OpenAI-Codex_SourceCode02: Exercise reviewed identities and the existing transaction boundary.
+    def test_single_export_plan_keeps_the_exact_custom_name_and_source(self):
+        source = self.root / "source.jsonl"
+        payload = b'{"saved":1}\r\n'
+        source.write_bytes(payload)
+        destination = self.base / "saved copy.JSONL"
+        plan = plan_export_file(self.root, source, destination)
+
+        self.assertEqual(plan.root, self.root)
+        self.assertEqual(plan.destination, self.base)
+        self.assertEqual(plan.items[0].source, source)
+        self.assertEqual(plan.items[0].name, destination.name)
+        self.assertEqual(plan.targets, (destination,))
+        self.assertEqual((plan.total_files, plan.total_bytes), (1, len(payload)))
+        self.assertFalse(destination.exists())
+        self.assertEqual(execute_export_plan(plan), (destination,))
+        self.assertEqual(destination.read_bytes(), payload)
+        self.assertEqual(source.read_bytes(), payload)
+        self.assertEqual(set(self.base.iterdir()), {self.root, destination})
+        with self.assertRaises(FileExistsError):
+            execute_export_plan(plan)
+        self.assertEqual(destination.read_bytes(), payload)
+
+    def test_export_rejects_a_replacement_root_or_destination_before_staging(self):
+        for replace_root in (True, False):
+            with self.subTest(replace_root=replace_root), tempfile.TemporaryDirectory(dir=self.base) as directory:
+                base = Path(directory).resolve()
+                root, destination = base / "game", base / "backup"
+                root.mkdir()
+                destination.mkdir()
+                source = root / "saved.json"
+                source.write_bytes(b'{"saved":1}')
+                plan = plan_export_entries(root, (source,), destination)
+                replaced = root if replace_root else destination
+                parked = base / "original"
+                replaced.rename(parked)
+                replaced.mkdir()
+                if replace_root:
+                    source.write_bytes(b'{"saved":1}')
+
+                with patch.object(workspace_api, "_write_transfer_item") as stage_copy:
+                    with self.assertRaisesRegex(WorkspaceConflict, "root changed|destination changed"):
+                        execute_export_plan(plan)
+                    stage_copy.assert_not_called()
+                self.assertEqual(tuple(destination.iterdir()), ())
+                if replace_root:
+                    self.assertEqual((parked / source.name).read_bytes(), b'{"saved":1}')
+                    self.assertEqual(source.read_bytes(), b'{"saved":1}')
+                else:
+                    self.assertEqual(tuple(parked.iterdir()), ())
+
+    def test_export_rejects_replaced_identical_source_file_and_empty_child(self):
+        destination = self.base / "backup"
+        destination.mkdir()
+        source = self.root / "saved.json"
+        source.write_bytes(b'{"saved":1}')
+        file_plan = plan_export_file(self.root, source, destination / "copied.json")
+        source.rename(self.base / "original.json")
+        source.write_bytes(b'{"saved":1}')
+        with self.assertRaisesRegex(WorkspaceConflict, "reviewed export source changed"):
+            execute_export_plan(file_plan)
+
+        folder = self.root / "folder"
+        empty = folder / "nested" / "empty"
+        empty.mkdir(parents=True)
+        nested_file = folder / "saved.json"
+        nested_file.write_bytes(b'{"saved":2}')
+        folder_plan = plan_export_entries(self.root, (folder,), destination)
+        parked_empty = self.base / "parked-empty"
+        empty.rename(parked_empty)
+        empty.mkdir()
+        with self.assertRaisesRegex(WorkspaceConflict, "reviewed export source changed"):
+            execute_export_plan(folder_plan)
+        self.assertEqual(tuple(destination.iterdir()), ())
+        self.assertEqual(tuple(parked_empty.iterdir()), ())
+        self.assertEqual(tuple(empty.iterdir()), ())
+        self.assertEqual(nested_file.read_bytes(), b'{"saved":2}')
+
+    def test_single_export_rejects_changed_format_and_late_existing_target(self):
+        source = self.root / "saved.json"
+        source.write_bytes(b'{"saved":1}')
+        destination = self.base / "outside"
+        destination.mkdir()
+        with self.assertRaisesRegex(WorkspaceError, "keep the source"):
+            plan_export_file(self.root, source, destination / "saved.jsonl")
+        target = destination / "other.json"
+        plan = plan_export_file(self.root, source, target)
+        for name in ("../other.json", "other.jsonl"):
+            with self.subTest(name=name), self.assertRaises(WorkspaceError):
+                execute_export_plan(replace(plan, items=(replace(plan.items[0], name=name),)))
+        self.assertEqual(tuple(destination.iterdir()), ())
+        marker = b'{"external":true}'
+        target.write_bytes(marker)
+        with self.assertRaises(FileExistsError):
+            execute_export_plan(plan)
+        self.assertEqual(target.read_bytes(), marker)
+
+    def test_export_rejects_a_symbolic_link_created_after_review(self):
+        source = self.root / "saved.json"
+        source.write_bytes(b'{"saved":1}')
+        destination = self.base / "outside"
+        destination.mkdir()
+        target = destination / "other.json"
+        plan = plan_export_file(self.root, source, target)
+        missing = self.base / "missing.json"
+        try:
+            target.symlink_to(missing)
+        except (OSError, NotImplementedError):
+            self.skipTest("File symlinks are unavailable")
+        with self.assertRaisesRegex(WorkspaceError, "Symbolic links"):
+            execute_export_plan(plan)
+        self.assertTrue(target.is_symlink())
+        self.assertFalse(missing.exists())
+        self.assertEqual(tuple(destination.iterdir()), (target,))
+        self.assertEqual(source.read_bytes(), b'{"saved":1}')
+
+    def test_export_detects_source_changes_during_staging_and_rolls_back(self):
+        source = self.root / "saved.json"
+        source.write_bytes(b'{"saved":1}')
+        target = self.base / "other.json"
+        plan = plan_export_file(self.root, source, target)
+        stage_copy = workspace_api._write_transfer_item
+
+        def edit_after_copy(item, slot, created):
+            stage_copy(item, slot, created)
+            source.write_bytes(b'{"updated":true}')
+
+        with patch.object(workspace_api, "_write_transfer_item", side_effect=edit_after_copy):
+            with self.assertRaisesRegex(WorkspaceConflict, "reviewed export source changed"):
+                execute_export_plan(plan)
+        self.assertEqual(set(self.base.iterdir()), {self.root})
+        self.assertEqual(source.read_bytes(), b'{"updated":true}')
+
+    def test_export_rechecks_each_source_before_publication(self):
+        first = self.root / "first.json"
+        second = self.root / "second.json"
+        destination = self.base / "backup"
+        destination.mkdir()
+        first.write_bytes(b'{"saved":1}')
+        second.write_bytes(b'{"saved":2}')
+        plan = plan_export_entries(self.root, (first, second), destination)
+        rename = workspace_api.rename_no_replace
+
+        def edit_after_first_publication(slot, target):
+            rename(slot, target)
+            if target == destination / first.name:
+                second.write_bytes(b'{"changed":true}')
+
+        with patch.object(workspace_api, "rename_no_replace", side_effect=edit_after_first_publication) as move:
+            with self.assertRaisesRegex(WorkspaceConflict, "reviewed export source changed"):
+                execute_export_plan(plan)
+        self.assertEqual(move.call_count, 2)  # The first copy was published and then moved back.
+        self.assertEqual(tuple(destination.iterdir()), ())
+        self.assertEqual(first.read_bytes(), b'{"saved":1}')
+        self.assertEqual(second.read_bytes(), b'{"changed":true}')
+
+    def test_export_abandons_staging_when_destination_changes_before_publication(self):
+        source = self.root / "saved.json"
+        payload = b'{"saved":1}'
+        source.write_bytes(payload)
+        destination = self.base / "backup"
+        destination.mkdir()
+        parked = self.base / "original-backup"
+        plan = plan_export_entries(self.root, (source,), destination)
+        stage_copy = workspace_api._write_transfer_item
+
+        def move_after_copy(item, slot, created):
+            stage_copy(item, slot, created)
+            destination.rename(parked)
+            destination.mkdir()
+
+        with patch.object(workspace_api, "_write_transfer_item", side_effect=move_after_copy):
+            with self.assertRaisesRegex(ExportRollbackIncomplete, "rollback was incomplete") as failure:
+                execute_export_plan(plan)
+        stage, = parked.iterdir()
+        self.assertEqual(failure.exception.staging_directory, destination / stage.name)
+        self.assertEqual((stage / "item-00000").read_bytes(), payload)
+        self.assertEqual(tuple(destination.iterdir()), ())
+        self.assertEqual(source.read_bytes(), payload)
 
     def test_move_refuses_existing_destination_and_paths_outside_root(self):
         source_folder = self.root / "source"
@@ -1862,7 +2046,7 @@ class LearningWorkspaceTests(unittest.TestCase):
             return rename(source, target)
 
         with patch.object(workspace_api, "rename_no_replace", side_effect=compete) as move:
-            with self.assertRaisesRegex(WorkspaceConflict, "rollback was incomplete"):
+            with self.assertRaisesRegex(ExportRollbackIncomplete, "rollback was incomplete") as failure:
                 export_entries(self.root, (first, second), destination)
 
         self.assertEqual(move.call_count, 2)
@@ -1872,6 +2056,7 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertEqual((published / "child.json").read_bytes(), b'{"original":1}')
         self.assertEqual(tuple(first.iterdir()), (first / "child.json",))
         stage, = destination.glob(".shadowplayer-transfer-*")
+        self.assertEqual(failure.exception.staging_directory, stage)
         self.assertTrue((stage / "item-00001").is_dir())
 
     def test_import_rollback_preserves_new_file_in_private_stage(self):

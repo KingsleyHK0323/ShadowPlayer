@@ -231,6 +231,22 @@ def _other_receiver_input(message):
 
 def _receive_left(commands, output):
     user = ct.WinDLL("user32", use_last_error=True)
+    # OpenAI-Codex_SourceCode04: match the parent thread's per-monitor V2 coordinates
+    # before creating the owned receiver, and keep that context through teardown.
+    set_dpi = _bind(user, "SetThreadDpiAwarenessContext", ct.c_void_p, ct.c_void_p)
+    previous_dpi = set_dpi(ct.c_void_p(-4))
+    if not previous_dpi:
+        raise DirectionProbeFailure("child_win32")
+    finished = False
+    try:
+        _receive_left_in_dpi_context(user, commands, output)
+        finished = True
+    finally:
+        if not set_dpi(previous_dpi) and finished:
+            raise DirectionProbeFailure("child_teardown")
+
+
+def _receive_left_in_dpi_context(user, commands, output):
     window_proc_type = ct.WINFUNCTYPE(ct.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 
     class WindowClass(ct.Structure):
@@ -471,12 +487,43 @@ def _receiver_handle(hello, child_pid, get_ancestor, owner):
     return handle
 
 
+def _dispatch_failure_phase(failure):
+    from shadowplayer_worker.devices.window_action import OutcomeCode
+
+    code = failure.args[0] if len(failure.args) == 1 and type(failure.args[0]) is str else None
+    if code == "DIRECTION_PROBE_GATE" and type(failure.outcome_code) is OutcomeCode:
+        return {
+            OutcomeCode.APP_NOT_FOREGROUND: "dispatch_app_focus",
+            OutcomeCode.FOCUS_DENIED: "dispatch_focus_denied",
+            OutcomeCode.TARGET_NOT_FOREGROUND: "dispatch_target_focus",
+            OutcomeCode.REGION_OBSCURED: "visibility",
+            OutcomeCode.TARGET_CHANGED: "rediscovery",
+            OutcomeCode.EXPIRED: "dispatch_expired",
+            OutcomeCode.CONTEXT_CHANGED: "dispatch_context",
+            OutcomeCode.INVALID_CONTEXT: "dispatch_context",
+            OutcomeCode.REPLAYED: "dispatch_replay",
+            OutcomeCode.BUSY: "dispatch_busy",
+            OutcomeCode.API_FAILED: "dispatch_api",
+            OutcomeCode.PARTIAL_ACTION: "dispatch_partial",
+            OutcomeCode.QUEUED_UNVERIFIED: "dispatch_unverified",
+        }.get(failure.outcome_code, "dispatch")
+    return {
+        "DIRECTION_PROBE_OWNERSHIP": "rediscovery",
+        "DIRECTION_PROBE_FOCUS": "focus",
+        "DIRECTION_PROBE_VISIBILITY": "visibility",
+        "DIRECTION_PROBE_EVENTS": "receipt",
+        "DIRECTION_PROBE_REPLAY": "dispatch_replay",
+    }.get(code, "dispatch")
+
+
 def _probe_process(root, api, windows, parent, child, run_direction_probe):
+    from direction_probe import DirectionProbeError
     from shadowplayer_worker.devices.window_action import WindowIdentitySnapshot
     from shadowplayer_worker.devices.window_action_win32 import Win32WindowActionAdapter
 
     get_ancestor, owner, rect, uncovered = windows
     phase = "child_startup"
+    receipt_failure = None
     try:
         if child.stdin is None or child.stdout is None:
             raise DirectionProbeFailure(phase)
@@ -503,14 +550,21 @@ def _probe_process(root, api, windows, parent, child, run_direction_probe):
                     and WindowIdentitySnapshot.from_selected_target(current) == target
                     and child.poll() is None and owner(handle) == child.pid)
 
-        def exchange(command):
+        def exchange(command, *, receipt_phase=None):
             if time.monotonic() >= deadline:
                 raise TimeoutError("Direction probe deadline expired")
             _send(child.stdin, command)
-            return _read_receiver(child, incoming, min(deadline, time.monotonic() + 1.0), phase)
+            return _read_receiver(
+                child, incoming, min(deadline, time.monotonic() + 1.0), receipt_phase or phase,
+            )
 
         def read_events():
-            result = exchange(b"CHECK")
+            nonlocal receipt_failure
+            try:
+                result = exchange(b"CHECK", receipt_phase="receipt")
+            except DirectionProbeFailure as failure:
+                receipt_failure = failure.args[0]
+                raise
             if result == b"EMPTY":
                 return ()
             if result == b"PAIR":
@@ -562,6 +616,11 @@ def _probe_process(root, api, windows, parent, child, run_direction_probe):
             raise DirectionProbeFailure(_RECEIVER_EXIT_PHASES.get(code, phase))
     except DirectionProbeFailure:
         raise
+    except DirectionProbeError as failure:
+        diagnostic = _dispatch_failure_phase(failure)
+        if diagnostic == "receipt" and receipt_failure is not None:
+            diagnostic = receipt_failure
+        raise DirectionProbeFailure(_RECEIVER_EXIT_PHASES.get(child.poll(), diagnostic)) from None
     except Exception:
         raise DirectionProbeFailure(_RECEIVER_EXIT_PHASES.get(child.poll(), phase)) from None
 

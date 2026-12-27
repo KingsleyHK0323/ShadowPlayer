@@ -544,6 +544,44 @@ def _commit_workspace_import(root, destination, sources, roots, reviewed):
     return workspace.execute_import_plan(reviewed)
 
 
+# OpenAI-Codex_SourceCode01: the export workers receive paths and the reviewed plan only.
+def _assert_workspace_export_intent(plan, root, entries, destination, *, single_file):
+    parent = destination.parent if single_file else destination
+    names = (destination.name,) if single_file else tuple(path.name for path, _ in entries)
+    if (plan.root != root or plan.destination != parent
+            or tuple((item.source, item.is_directory) for item in plan.items) != entries
+            or tuple(item.name for item in plan.items) != names):
+        raise workspace.WorkspaceConflict("The export selection or destination changed. Review it again.")
+
+
+def _assert_workspace_export_roots(plan, roots):
+    targets = tuple(plan.destination / item.name for item in plan.items)
+    for root in roots:
+        if workspace.normalize_root(root) != root:
+            raise workspace.WorkspaceConflict("The connected game folders changed. Review the export again.")
+        if (workspace._inside(root, plan.destination)
+                or any(workspace._inside(target, root) or workspace._inside(root, target)
+                       for target in targets)):
+            raise workspace.WorkspaceError("Choose an export destination outside all connected game folders.")
+
+
+def _plan_workspace_export(root, entries, destination, roots, *, single_file):
+    paths = tuple(path for path, _ in entries)
+    if single_file:
+        plan = workspace.plan_export_file(root, paths[0], destination)
+    else:
+        plan = workspace.plan_export_entries(root, paths, destination)
+    _assert_workspace_export_intent(plan, root, entries, destination, single_file=single_file)
+    _assert_workspace_export_roots(plan, roots)
+    return plan
+
+
+def _commit_workspace_export(root, entries, destination, roots, plan, *, single_file):
+    _assert_workspace_export_intent(plan, root, entries, destination, single_file=single_file)
+    _assert_workspace_export_roots(plan, roots)
+    return workspace.execute_export_plan(plan)
+
+
 def _scan_workspace_tree(roots, options, *, required_root=None):
     query, filter_kind, sort_by = options
     scanned = []
@@ -580,7 +618,8 @@ def _import_text(key, *args):
 
 
 class _WorkspaceImportContext:
-    def __init__(self, owner):
+    def __init__(self, owner, *, exporting=False):
+        self.exporting = exporting
         self.shell = owner.shell
         self.tree = owner.tree
         self.notebook = owner.editor_tabs
@@ -1446,15 +1485,6 @@ class LearningWorkspacePanel:
             raise workspace.WorkspaceConflict("The selected items changed during transfer confirmation")
         self._register_current_root(canonical)
         return canonical, target
-
-    def _assert_source_selection_context(self, root, selected):
-        canonical = workspace.normalize_root(root)
-        if canonical not in self.roots or self.active_root != canonical:
-            raise workspace.WorkspaceConflict("The selected game folder changed during confirmation")
-        if self._selected_views() != selected:
-            raise workspace.WorkspaceConflict("The selected export items changed during confirmation")
-        self._register_current_root(canonical)
-        return canonical
 
     @staticmethod
     def _step_path(root, path):
@@ -3909,51 +3939,7 @@ class LearningWorkspacePanel:
         refresh_locale(language.current())
 
     def export_selected(self):
-        try:
-            views = self._selected_views()
-            if not views:
-                raise workspace.WorkspaceError("Select one or more files or folders to export")
-            root = views[0][0]
-            if any(view[0] != root or view[1] == root for view in views):
-                raise workspace.WorkspaceError("Export selected items from one workspace root")
-            paths = tuple(view[1] for view in views)
-            if not self._before_file_dialog():
-                return
-            destination = self.filedialog.askdirectory(
-                parent=self._parent(), title="Choose an empty local folder for exported copies",
-                mustexist=True,
-            )
-            if not destination:
-                return
-            plan = workspace.plan_export_entries(root, paths, destination)
-            preview = "\n".join(str(plan.destination / item.name) for item in plan.items[:8])
-            if len(plan.items) > 8:
-                preview += f"\n…and {len(plan.items) - 8} more item(s)"
-            if not self.messagebox.askyesno(
-                "Confirm batch export",
-                language.text("Copy {0} item(s) to this local folder?\n\n{1}\n\nExisting items are never overwritten; a failed batch is rolled back.").format(len(plan.items), preview),
-                parent=self._parent(),
-            ):
-                return
-            self._assert_source_selection_context(root, views)
-            self._assert_export_destination_is_not_other_game(
-                root, plan.destination, directory=True,
-            )
-            if workspace.plan_export_entries(root, paths, plan.destination) != plan:
-                raise workspace.WorkspaceConflict("The export preview changed; review the current items again")
-            exported = workspace.execute_export_plan(plan)
-            changes = tuple(
-                (source.relative_to(root).as_posix(), str(result))
-                for source, result in zip(paths, exported)
-            )
-            self._record_paths_step(
-                "export_items", root, changes, target="external backup copy", count=len(exported),
-            )
-            self._set_status(language.text(
-                "Exported {0} item(s) as copies. Workspace originals were unchanged."
-            ).format(len(exported)))
-        except (OSError, ValueError) as error:
-            self._set_status(str(error))
+        return self._run_workspace_export("batch")
 
     @property
     def import_in_progress(self):
@@ -3964,7 +3950,10 @@ class LearningWorkspacePanel:
         active = getattr(self, "_import_context", None)
         if active is None or active is allowed:
             return False
-        self._import_status("Another learning import is in progress. Wait for it to finish.")
+        if getattr(active, "exporting", False):
+            self._export_status("A workspace export is in progress. Wait for it to finish.")
+        else:
+            self._import_status("Another learning import is in progress. Wait for it to finish.")
         return True
 
     def _import_status(self, key, *args, scan_notice=""):
@@ -4170,67 +4159,217 @@ class LearningWorkspacePanel:
 
 
     def export_file_dialog(self):
-        try:
-            root, source, is_directory = self._selected_path()
-            if is_directory:
-                raise workspace.WorkspaceError("Select a file to export")
-            if not self._before_file_dialog():
-                return
-            destination = self.filedialog.asksaveasfilename(
-                parent=self._parent(), title="Export a copy outside this workspace",
-                initialfile=source.name, confirmoverwrite=False,
-            )
-            if not destination:
-                return
-            if not self.messagebox.askyesno(
-                "Confirm export", f"Copy from:\n{source}\n\nTo:\n{destination}\n\nThe destination will not be overwritten.",
-                parent=self._parent(),
-            ):
-                return
-            if self.active_root != root or self._selected_path()[:2] != (root, source):
-                raise workspace.WorkspaceConflict("The selected game or file changed during export confirmation")
-            self._register_current_root(root)
-            self._assert_export_destination_is_not_other_game(root, destination, directory=False)
-            result = workspace.export_file(root, source, destination)
-            self._record_paths_step(
-                "export_items", root,
-                ((source.relative_to(root).as_posix(), str(result)),),
-                target=source.relative_to(root).as_posix(), count=1,
-            )
-            self._set_status(language.text("Exported a copy to {0}.").format(result))
-        except (OSError, ValueError) as error:
-            self._set_status(str(error))
+        return self._run_workspace_export("file")
 
     def export_folder_dialog(self):
+        return self._run_workspace_export("folder")
+
+    def _export_has_drafts(self, root, entries):
+        paths = tuple(path for path, _ in entries)
+
+        def included(path):
+            return path in paths or any(parent in paths for parent in path.parents)
+
+        return (
+            any(state["document"].root == root and included(state["document"].path)
+                and self._is_dirty(state) for state in self.documents.values())
+            or any(panel.root == root and included(panel.path)
+                   and panel.has_unsaved_row_draft() is not False
+                   for panel in self.database_panels.values())
+        )
+
+    def _export_status(self, key, *args):
         try:
-            root, source, is_directory = self._selected_path()
-            if not is_directory or source == root:
-                raise workspace.WorkspaceError("Select a folder inside the workspace to export")
-            if not self._before_file_dialog():
-                return
-            destination = self.filedialog.askdirectory(parent=self._parent(), title="Choose an export parent folder",
-                                                       mustexist=True)
-            if not destination:
-                return
-            target_preview = Path(destination) / source.name
-            if not self.messagebox.askyesno(
-                "Confirm folder export", f"Copy folder from:\n{source}\n\nTo:\n{target_preview}\n\nExisting items are never overwritten.",
-                parent=self._parent(),
-            ):
-                return
-            if self.active_root != root or self._selected_path()[:2] != (root, source):
-                raise workspace.WorkspaceConflict("The selected game or folder changed during export confirmation")
-            self._register_current_root(root)
-            self._assert_export_destination_is_not_other_game(root, destination, directory=True)
-            result = workspace.export_folder(root, source, destination)
-            self._record_paths_step(
-                "export_items", root,
-                ((source.relative_to(root).as_posix(), str(result)),),
-                target=source.relative_to(root).as_posix(), count=1,
+            self._set_status(language.text(key).format(*args))
+        except self.tk.TclError:
+            pass  # Report only through a live owner; copies already committed stay saved.
+
+    def _run_workspace_export(self, kind):
+        from shadowplayer_worker.app.learning_import_ui import (
+            ExportCommittedWarning, ImportBusy, import_in_progress, run_export_dialog,
+        )
+
+        if self._import_blocked() or getattr(self, "_confirming_pending_changes", False):
+            return False
+        if self._zip_inspection_busy():
+            self._export_status("Wait for the current ZIP read before exporting.")
+            return False
+        if import_in_progress():
+            self._export_status("A workspace transfer is in progress. Wait for it to finish.")
+            return False
+        context = _WorkspaceImportContext(self, exporting=True)
+        views = context.views if kind == "batch" else context.views[:1]
+        if (not views or context.root not in context.roots
+                or any(root != context.root or source == root for root, source, _ in views)):
+            self._export_status("Select files or folders from one open game folder to export.")
+            return False
+        if kind == "file" and views[0][2]:
+            self._export_status("Select a file to export.")
+            return False
+        if kind == "folder" and not views[0][2]:
+            self._export_status("Select a folder to export.")
+            return False
+        if not context.current(self):
+            self._export_status("The export selection or destination changed. Review it again.")
+            return False
+
+        root = context.root
+        entries = tuple((source, is_directory) for _, source, is_directory in views)
+        single_file = kind == "file"
+        self._import_context = context
+        traces = []
+        committed_targets = ()
+
+        def invalidate(*_args):
+            context.invalid = True
+
+        def current():
+            return (self._import_context is context and context.current(self)
+                    and not self._zip_inspection_busy())
+
+        def check_current():
+            if not current():
+                raise workspace.WorkspaceConflict("The export selection or destination changed. Review it again.")
+
+        def report_saved(targets):
+            self._pending_step_warning = None
+            self._export_status(
+                "Exported {0} item(s). The copies are saved. Check the destination and Steps.",
+                len(targets),
             )
-            self._set_status(language.text("Exported a folder copy to {0}.").format(result))
-        except (OSError, ValueError) as error:
-            self._set_status(str(error))
+
+        try:
+            for option in (self.query_var, self.filter_var, self.sort_var,
+                           self.scope_var, self.selection_mode_var):
+                traces.append((option, option.trace_add("write", invalidate)))
+            self._invalidate_zip_inspection()
+            self._update_controls()
+            if not self._before_file_dialog(import_context=context):
+                return False
+            check_current()
+            if import_in_progress():
+                raise ImportBusy
+            if single_file:
+                chosen = self.filedialog.asksaveasfilename(
+                    parent=self._parent(), title=language.text("Export a copy outside this workspace"),
+                    initialfile=entries[0][0].name, confirmoverwrite=False,
+                )
+            else:
+                title = ("Choose an export parent folder" if kind == "folder"
+                         else "Choose an empty local folder for exported copies")
+                chosen = self.filedialog.askdirectory(
+                    parent=self._parent(), title=language.text(title), mustexist=True,
+                )
+            check_current()
+            if not chosen:
+                self._export_status("Export cancelled; no file or Step was created.")
+                return False
+
+            destination = Path(chosen)
+            has_drafts = self._export_has_drafts(root, entries)
+
+            def confirm_context(plan):
+                check_current()
+                _assert_workspace_export_intent(plan, root, entries, destination, single_file=single_file)
+                if self._export_has_drafts(root, entries) is not has_drafts:
+                    raise workspace.WorkspaceConflict("Export draft status changed. Review the export again.")
+                return True
+
+            def on_committed(plan, targets):
+                nonlocal committed_targets
+                if committed_targets:
+                    raise ExportCommittedWarning(committed_targets)
+                committed_targets = targets
+                if not current():
+                    raise ExportCommittedWarning(targets)
+                try:
+                    changes = tuple(
+                        (item.source.relative_to(root).as_posix(), str(target))
+                        for item, target in zip(plan.items, targets, strict=True)
+                    )
+                    subject = ("external backup copy" if kind == "batch"
+                               else plan.items[0].source.relative_to(root).as_posix())
+                    if self._record_paths_step(
+                        "export_items", root, changes, target=subject, count=len(targets),
+                    ) is None:
+                        raise ExportCommittedWarning(targets)
+                except ExportCommittedWarning:
+                    raise
+                except Exception:
+                    raise ExportCommittedWarning(targets) from None
+
+            arguments = (root, entries, destination, context.roots)
+            targets = run_export_dialog(
+                self._parent(), preflight=partial(_plan_workspace_export, *arguments, single_file=single_file),
+                confirm_context=confirm_context,
+                commit=partial(_commit_workspace_export, *arguments, single_file=single_file),
+                on_committed=on_committed, current=current, has_drafts=has_drafts,
+            )
+            if targets is None:
+                if committed_targets:
+                    raise ExportCommittedWarning(committed_targets)
+                check_current()
+                self._export_status("Export cancelled; no file or Step was created.")
+                return False
+            if not committed_targets or targets != committed_targets or not current():
+                raise ExportCommittedWarning(committed_targets or targets)
+            self._set_status(language.text(
+                "Exported {0} item(s) as copies. Workspace originals were unchanged."
+            ).format(len(targets)))
+            return True
+        except ExportCommittedWarning as warning:
+            committed_targets = warning.targets
+            report_saved(committed_targets)
+            return True
+        except ImportBusy:
+            self._export_status("A workspace transfer is in progress. Wait for it to finish.")
+            return False
+        except workspace.ExportRollbackIncomplete:
+            self._export_status("Export rollback was incomplete. Check the destination before trying again.")
+            return False
+        except Exception as error:
+            if committed_targets:
+                report_saved(committed_targets)
+                return True
+            if isinstance(error, self.tk.TclError):
+                return False
+            if not isinstance(error, (OSError, TypeError, ValueError)):
+                raise
+            detail = str(error)
+            if not current():
+                detail = "The export selection or destination changed. Review it again."
+            elif detail not in (
+                "The export selection or destination changed. Review it again.",
+                "The connected game folders changed. Review the export again.",
+                "Choose an export destination outside all connected game folders.",
+                "Export draft status changed. Review the export again.",
+            ):
+                detail = "Export could not be completed. Check the destination before trying again."
+            self._export_status(detail)
+            return False
+        finally:
+            try:
+                for option, trace in traces:
+                    try:
+                        option.trace_remove("write", trace)
+                    except self.tk.TclError:
+                        pass
+            except Exception:
+                if not committed_targets:
+                    raise
+                report_saved(committed_targets)
+            finally:
+                if self._import_context is context:
+                    self._import_context = None
+                try:
+                    if context.shell.winfo_exists():
+                        self._update_controls()
+                except self.tk.TclError:
+                    pass
+                except Exception:
+                    if not committed_targets:
+                        raise
+                    report_saved(committed_targets)
 
     def _set_status(self, message):
         self._validation_status_state = None

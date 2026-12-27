@@ -36,6 +36,7 @@ class LearningDatabaseEditor:
         self._row_dialog = None
         self._row_close_guard = None
         self._row_draft_fields = None
+        self._row_draft_baseline = None
         self.frame = owner.ttk.Frame(owner.editor_tabs, style="Panel.TFrame", padding=6)
         self.frame.rowconfigure(6, weight=3)
         self.frame.rowconfigure(8, weight=2)
@@ -298,11 +299,34 @@ class LearningDatabaseEditor:
         dialog = self._row_dialog
         return dialog, self._row_draft_fields() if dialog is not None else None
 
+    # OpenAI-Codex_SourceCode03
+    def has_unsaved_row_draft(self) -> bool:
+        """Check this editor's active row form on the Tk thread."""
+        dialog = self._row_dialog
+        if dialog is None:
+            return False
+        baseline = self._row_draft_baseline
+        reader = self._row_draft_fields
+        if baseline is None or baseline[0] is not dialog or baseline[1] is not reader:
+            return True
+        try:
+            if not dialog.winfo_exists():
+                return True
+            current = reader()
+            return (
+                self._row_dialog is not dialog or self._row_draft_fields is not reader
+                or self._row_draft_baseline is not baseline or current != baseline[2]
+            )
+        except Exception:
+            # Unreadable values cannot establish that it is safe to discard the form.
+            return True
+
     def _dismiss_row_form(self):
         dialog = self._row_dialog
         self._row_dialog = None
         self._row_close_guard = None
         self._row_draft_fields = None
+        self._row_draft_baseline = None
         if dialog is not None:
             dialog.destroy()
 
@@ -558,6 +582,7 @@ class LearningDatabaseEditor:
                 self._row_dialog = None
                 self._row_close_guard = None
                 self._row_draft_fields = None
+                self._row_draft_baseline = None
 
         def on_map(event):
             if event.widget is dialog:
@@ -567,6 +592,7 @@ class LearningDatabaseEditor:
         self._row_dialog = dialog
         self._row_close_guard = confirm_close
         self._row_draft_fields = fields
+        self._row_draft_baseline = (dialog, fields, initial)
         label_trace = label_text.trace_add("write", schedule_dirty_check)
         kind_trace = kind_text.trace_add("write", schedule_dirty_check)
         payload.bind("<<Modified>>", on_payload_modified, add="+")

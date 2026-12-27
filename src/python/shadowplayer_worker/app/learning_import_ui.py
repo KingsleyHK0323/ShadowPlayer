@@ -1,4 +1,4 @@
-"""Copy reviewed workspace imports while Tk stays responsive. OpenAI-Codex_SourceCode04."""
+"""Copy reviewed workspace data while Tk stays responsive. OpenAI-Codex_SourceCode04."""
 
 from concurrent.futures import Future
 from pathlib import Path
@@ -28,13 +28,23 @@ class ImportCommittedWarning(ValueError):
         super().__init__(text("Import copies are saved. Review history and refresh the workspace."))
 
 
+class ExportCommittedWarning(ValueError):
+    """The export copies were saved, but the history or view needs attention."""
+
+    def __init__(self, targets: tuple[Path, ...]) -> None:
+        self.targets = targets
+        super().__init__(text("Export copies are saved. Review history and check the destination."))
+
+
 _IMPORT_SLOT = Lock()
 _POLL_MS = 25
 _BATCH_MS = 1
+_IMPORT_CONTEXT_CHANGED = "The import destination or view changed. Start the import again."
+_EXPORT_CONTEXT_CHANGED = "The export destination or view changed. Start the export again."
 
 
 def import_in_progress() -> bool:
-    """Check whether the import slot is busy without reserving it."""
+    """Check whether a workspace import or export owns the shared slot."""
     return _IMPORT_SLOT.locked()
 
 
@@ -47,13 +57,13 @@ def _run_worker(result, work, arguments):
         result.set_result(value)
 
 
-def _start_work(work, *arguments, durable=False):
+def _start_work(work, *arguments, durable=False, start_error="The import worker could not start."):
     result = Future()
     worker = Thread(target=_run_worker, args=(result, work, arguments), daemon=not durable)
     try:
         worker.start()
     except RuntimeError:
-        raise WorkspaceError(text("The import worker could not start.")) from None
+        raise WorkspaceError(text(start_error)) from None
     return result
 
 
@@ -84,9 +94,34 @@ def _pump_pending_commit(owner, pending):
                 pass
 
 
-def _require_context(current):
+def _wait_for_commit(dialog, pending):
+    try:
+        wait_completed = dialog.wait(pending.done) and pending.done()
+    except BaseException:
+        wait_completed = False
+    if not pending.done():
+        _pump_pending_commit(dialog.owner, pending)
+    # Once the write starts, its result owns the outcome even after Tk shuts down.
+    return pending.result(), wait_completed
+
+
+def _finish_transfer(dialog, pending):
+    try:
+        if dialog is not None:
+            try:
+                dialog.close()
+            except Exception:
+                pass
+    finally:
+        if pending is None or pending.done():
+            _IMPORT_SLOT.release()
+        else:
+            pending.add_done_callback(lambda _result: _IMPORT_SLOT.release())
+
+
+def _require_context(current, error_key=_IMPORT_CONTEXT_CHANGED):
     if current() is not True:
-        raise WorkspaceConflict(text("The import destination or view changed. Start the import again."))
+        raise WorkspaceConflict(text(error_key))
 
 
 def _preview(plan):
@@ -103,9 +138,14 @@ def _preview(plan):
 
 
 class _ImportDialog:
+    _window_name = "learning_import_dialog"
+    _title_key = "Import learning data"
+    _review_key = "Review the copies before importing."
+    _context_error = _IMPORT_CONTEXT_CHANGED
+
     def __init__(self, parent):
         self.owner = parent.winfo_toplevel()
-        self.window = tk.Toplevel(self.owner, name="learning_import_dialog")
+        self.window = tk.Toplevel(self.owner, name=self._window_name)
         self.closed = False
         self.cancelled = False
         self.approved = False
@@ -120,7 +160,7 @@ class _ImportDialog:
 
     def _build(self):
         window = self.window
-        window.title(text("Import learning data"))
+        window.title(text(self._title_key))
         window.transient(self.owner)
         width = max(1, window.winfo_screenwidth() - 40)
         height = max(1, window.winfo_screenheight() - 80)
@@ -132,7 +172,7 @@ class _ImportDialog:
         body.grid(row=0, column=0, sticky="nsew")
         body.columnconfigure(0, weight=1)
         body.rowconfigure(2, weight=1)
-        self.status = ttk.Label(body, name="status", anchor="w")
+        self.status = ttk.Label(body, name="status", text=self._status_text(""), anchor="w")
         self.status.grid(row=0, column=0, columnspan=2, sticky="ew")
         body.bind("<Configure>", self._wrap_status, add="+")
         self.progress = ttk.Progressbar(body, name="progress", mode="indeterminate")
@@ -196,18 +236,21 @@ class _ImportDialog:
         # OpenAI-Codex_SourceCode02: Let the poll recheck context and complete the review wait.
         self.approved = True
 
+    def _status_text(self, key):
+        return text(key) if key else ""
+
     def progress_phase(self, status, *, cancellable=False):
         self.can_cancel = cancellable
         self.confirm.configure(state="disabled")
         self.cancel.configure(state="normal" if cancellable else "disabled")
-        self.status.configure(text=text(status))
+        self.status.configure(text=self._status_text(status))
         self.progress.grid()
         self.progress.start(80)
 
     def review(self, plan):
         self.progress.stop()
         self.progress.grid_remove()
-        self.status.configure(text=text("Review the copies before importing."))
+        self.status.configure(text=self._status_text(self._review_key))
         self.summary.insert("1.0", _preview(plan))
         self.summary.configure(state="disabled")
         self.summary.grid()
@@ -231,7 +274,7 @@ class _ImportDialog:
                     self._wake()
                     return
                 if current is not None:
-                    _require_context(current)
+                    _require_context(current, self._context_error)
                 complete = ready() is True
                 if not complete:
                     timer = self.owner.after(interval, poll)
@@ -261,6 +304,24 @@ class _ImportDialog:
                 self.window.destroy()
         except tk.TclError:
             pass
+
+
+class _ExportDialog(_ImportDialog):
+    _window_name = "learning_export_dialog"
+    _title_key = "Export learning data"
+    _review_key = "Review the copies before exporting."
+    _context_error = _EXPORT_CONTEXT_CHANGED
+
+    def __init__(self, parent, *, has_drafts):
+        self._has_drafts = has_drafts
+        super().__init__(parent)
+
+    def _status_text(self, key):
+        lines = [text(key)] if key else []
+        lines.append(text("Only saved versions on disk are exported."))
+        if self._has_drafts:
+            lines.append(text("This selection contains unsaved changes. Your drafts will stay open and will not be exported."))
+        return "\n".join(lines)
 
 
 def run_import_dialog(
@@ -297,7 +358,7 @@ def run_import_dialog(
             return None
         _require_context(current)
         if confirm_context(plan) is not True:
-            raise WorkspaceConflict(text("The import destination or view changed. Start the import again."))
+            raise WorkspaceConflict(text(_IMPORT_CONTEXT_CHANGED))
         if dialog.closed or dialog.cancelled:
             return None
         dialog.progress_phase("Copying reviewed items…")
@@ -305,14 +366,7 @@ def run_import_dialog(
         expected_targets = tuple(plan.destination / item.name for item in plan.items)
 
         pending = _start_work(commit, plan, durable=True)
-        try:
-            wait_completed = dialog.wait(pending.done) and pending.done()
-        except BaseException:
-            wait_completed = False
-        if not pending.done():
-            _pump_pending_commit(dialog.owner, pending)
-        # With Tk gone, wait for the durable write's actual outcome without dispatching UI events.
-        targets = pending.result()
+        targets, wait_completed = _wait_for_commit(dialog, pending)
         if (type(targets) is not tuple or not targets
                 or any(not isinstance(path, Path) for path in targets) or targets != expected_targets):
             raise WorkspaceError(text(
@@ -350,14 +404,71 @@ def run_import_dialog(
             raise ImportCommittedWarning(targets) from None
         return targets
     finally:
+        _finish_transfer(dialog, pending)
+
+
+# OpenAI-Codex_SourceCode04: keep export in the same slot as import through the actual worker outcome.
+def run_export_dialog(
+    parent, *, preflight, confirm_context, commit, on_committed, current, has_drafts=False,
+) -> tuple[Path, ...] | None:
+    """Review copies of on-disk files, then commit and record one verified outcome.
+
+    Preflight and commit run without Tk. The main thread owns context checks,
+    approval, and the history callback. A cancelled preflight keeps the slot
+    until the worker exits. Closing after commit starts cannot cancel the write.
+    """
+    if type(has_drafts) is not bool:
+        raise TypeError("has_drafts must be a bool")
+    if current_thread() is not main_thread():
+        raise WorkspaceError(text("Workspace exports must start on the main thread."))
+    if not _IMPORT_SLOT.acquire(blocking=False):
+        raise ImportBusy(text("A workspace transfer is already in progress."))
+
+    dialog = pending = None
+    try:
+        from shadowplayer_worker.workspace.learning_workspace import WorkspaceExportPlan
+
+        _require_context(current, _EXPORT_CONTEXT_CHANGED)
+        dialog = _ExportDialog(parent, has_drafts=has_drafts)
+        if dialog.closed or dialog.cancelled:
+            return None
+        _require_context(current, _EXPORT_CONTEXT_CHANGED)
+        dialog.progress_phase("Checking items to export…", cancellable=True)
+        pending = _start_work(preflight, start_error="The export worker could not start.")
+        if not dialog.wait(pending.done, current=current):
+            return None
+        plan = pending.result()
+        if type(plan) is not WorkspaceExportPlan or not plan.items:
+            raise WorkspaceError(text("No valid items are available to export."))
+        _require_context(current, _EXPORT_CONTEXT_CHANGED)
+        dialog.review(plan)
+        if not dialog.wait(lambda: dialog.approved, current=current):
+            return None
+        _require_context(current, _EXPORT_CONTEXT_CHANGED)
+        if confirm_context(plan) is not True:
+            raise WorkspaceConflict(text(_EXPORT_CONTEXT_CHANGED))
+        if dialog.closed or dialog.cancelled:
+            return None
+        dialog.progress_phase("Copying reviewed items…")
+        _require_context(current, _EXPORT_CONTEXT_CHANGED)
+        expected_targets = tuple(plan.destination / item.name for item in plan.items)
+
+        pending = _start_work(commit, plan, durable=True, start_error="The export worker could not start.")
+        targets, wait_completed = _wait_for_commit(dialog, pending)
+        if (type(targets) is not tuple or not targets
+                or any(not isinstance(path, Path) for path in targets) or targets != expected_targets):
+            raise WorkspaceError(text(
+                "The export result could not be verified. Check the destination before exporting again."
+            ))
+
         try:
-            if dialog is not None:
-                try:
-                    dialog.close()
-                except Exception:
-                    pass
-        finally:
-            if pending is None or pending.done():
-                _IMPORT_SLOT.release()
-            else:
-                pending.add_done_callback(lambda _result: _IMPORT_SLOT.release())
+            on_committed(plan, targets)
+            if wait_completed and current() is True:
+                dialog.close()
+                dialog = None
+                return targets
+        except BaseException:
+            raise ExportCommittedWarning(targets) from None
+        raise ExportCommittedWarning(targets)
+    finally:
+        _finish_transfer(dialog, pending)

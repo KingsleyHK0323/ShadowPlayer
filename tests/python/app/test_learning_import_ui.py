@@ -1,12 +1,13 @@
-"""Exercise import scheduling and committed outcomes without a display. OpenAI-Codex_SourceCode04."""
+"""Exercise workspace transfers and committed outcomes without a display. OpenAI-Codex_SourceCode04."""
 
 from concurrent.futures import Future, wait
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, current_thread, main_thread
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from shadowplayer_worker.app import learning_import_ui as imports, locale_import
 from shadowplayer_worker.workspace.learning_workspace import (
@@ -41,8 +42,9 @@ def _reviewed(plan: WorkspaceTransferPlan) -> _ReviewedPlan:
 
 
 class _DialogDouble:
-    def __init__(self, exercise):
+    def __init__(self, exercise, *, context_error=imports._IMPORT_CONTEXT_CHANGED):
         self.exercise = exercise
+        self.context_error = context_error
         self.owner = exercise.owner
         self.closed = self.cancelled = self.approved = False
         self.phase = None
@@ -71,7 +73,7 @@ class _DialogDouble:
                 raise AssertionError("Synthetic worker did not finish")
         for _ in range(10):
             if current is not None:
-                imports._require_context(current)
+                imports._require_context(current, self.context_error)
             if ready():
                 return True
             self.exercise.events.append(("yield", interval))
@@ -434,6 +436,237 @@ class ImportDialogTests(unittest.TestCase):
         self.assertIn("Sources stay in place. Existing items will not be overwritten.", preview)
         for item in plan.items:
             self.assertIn(f"Source: {item.source}\nCopy to: {plan.destination / item.name}", preview)
+
+
+# OpenAI-Codex_SourceCode04: the export runner shares Tk/worker mechanics and the import slot.
+class _ExportExercise(_Exercise):
+    def __init__(self, case):
+        from shadowplayer_worker.workspace.learning_workspace import plan_export_entries
+
+        super().__init__(case)
+        temporary = Path(case.enterContext(TemporaryDirectory())).resolve()
+        root = temporary / "game"
+        root.mkdir()
+        destination = temporary / "copies"
+        destination.mkdir()
+        source = root / "example.json"
+        source.write_text('{"example":1}', encoding="utf-8")
+        self.plan = plan_export_entries(root, (source,), destination)
+        self.targets = self.plan.targets
+        self.drafts = []
+
+    def run(self, **overrides):
+        options = dict(preflight=self.preflight, confirm_context=self.confirm, commit=self.commit,
+                       on_committed=self.committed, current=self.current)
+        options.update(overrides)
+
+        def dialog(_parent, *, has_drafts):
+            self.drafts.append(has_drafts)
+            return _DialogDouble(self, context_error=imports._EXPORT_CONTEXT_CHANGED)
+
+        with patch.object(imports, "_ExportDialog", side_effect=dialog):
+            return imports.run_export_dialog(self.parent, **options)
+
+
+class ExportDialogTests(unittest.TestCase):
+    def setUp(self):
+        localization = patch.object(locale_import.display_language, "_CURRENT_LANGUAGE", "en-US")
+        localization.start()
+        self.addCleanup(localization.stop)
+
+    def test_approved_export_commits_once_without_import_refresh_and_requires_bool_drafts(self):
+        exercise = _ExportExercise(self)
+        self.assertEqual(exercise.run(has_drafts=True), exercise.targets)
+        self.assertEqual(exercise.drafts, [True])
+        self.assertEqual(exercise.events, [
+            ("Checking items to export…", True), "preflight", ("review", exercise.plan), "confirm",
+            ("Copying reviewed items…", False), "commit", "step", "closed",
+        ])
+        for invalid in (1, "true", None):
+            with self.subTest(invalid=invalid):
+                exercise = _ExportExercise(self)
+                with self.assertRaises(TypeError):
+                    exercise.run(has_drafts=invalid)
+                self.assertEqual(exercise.events, [])
+                self.assertIs(imports.import_in_progress(), False)
+
+    def test_cancel_and_changed_context_stop_before_any_commit(self):
+        for outcome in ("cancel", "refused", "stale"):
+            with self.subTest(outcome=outcome):
+                exercise = _ExportExercise(self)
+
+                def confirm(plan):
+                    exercise.confirm(plan)
+                    if outcome == "refused":
+                        return 1
+                    exercise.current_value = False
+                    return True
+
+                if outcome == "cancel":
+                    exercise.wait_actions["review"] = lambda dialog: setattr(dialog, "cancelled", True)
+                    self.assertIsNone(exercise.run(confirm_context=confirm))
+                    self.assertNotIn("confirm", exercise.events)
+                else:
+                    with self.assertRaisesRegex(WorkspaceConflict, "export destination or view changed"):
+                        exercise.run(confirm_context=confirm)
+                self.assertNotIn("commit", exercise.events)
+                self.assertNotIn("step", exercise.events)
+                self.assertIs(imports.import_in_progress(), False)
+
+    def test_cancelled_export_preflight_retains_the_slot_against_both_operations(self):
+        exercise = _ExportExercise(self)
+        unused_import = _Exercise(self)
+        started, finish = Event(), Event()
+        workers = []
+
+        def preflight():
+            workers.append(current_thread())
+            started.set()
+            if not finish.wait(3):
+                raise AssertionError("Synthetic export preflight was not released")
+            return exercise.preflight()
+
+        def cancel(dialog):
+            self.assertTrue(started.wait(3))
+            dialog.cancelled = True
+
+        exercise.wait_actions["Checking items to export…"] = cancel
+        try:
+            self.assertIsNone(exercise.run(preflight=preflight))
+            self.assertIs(imports.import_in_progress(), True)
+            for operation in (unused_import.run, exercise.run):
+                with self.assertRaises(imports.ImportBusy):
+                    operation()
+            self.assertEqual(unused_import.events, [])
+            self.assertNotIn("commit", exercise.events)
+            self.assertNotIn("step", exercise.events)
+        finally:
+            finish.set()
+            if workers:
+                workers[0].join(3)
+        self.assertEqual(len(workers), 1)
+        self.assertFalse(workers[0].is_alive())
+        self.assertIs(imports.import_in_progress(), False)
+
+    def test_export_cannot_start_during_an_import(self):
+        export = _ExportExercise(self)
+        importer = _Exercise(self)
+
+        def check_lock(_dialog):
+            self.assertIs(imports.import_in_progress(), True)
+            with self.assertRaises(imports.ImportBusy):
+                export.run()
+
+        importer.wait_actions["review"] = check_lock
+        self.assertEqual(importer.run(), importer.targets)
+        self.assertEqual(export.events, [])
+        self.assertIs(imports.import_in_progress(), False)
+
+    def test_failed_writes_and_unverified_targets_never_record_a_step(self):
+        from shadowplayer_worker.workspace.learning_workspace import ExportRollbackIncomplete
+
+        for failure in (FileExistsError("Destination was occupied"),
+                        ExportRollbackIncomplete(Path("private-staging"))):
+            with self.subTest(failure=type(failure).__name__):
+                exercise = _ExportExercise(self)
+
+                def fail(_plan):
+                    raise failure
+
+                with self.assertRaises(type(failure)) as caught:
+                    exercise.run(commit=fail)
+                self.assertIs(caught.exception, failure)
+                self.assertNotIn("step", exercise.events)
+                self.assertIs(imports.import_in_progress(), False)
+
+        exercise = _ExportExercise(self)
+        with self.assertRaisesRegex(WorkspaceError, "export result could not be verified"):
+            exercise.run(commit=lambda _plan: (exercise.plan.destination,))
+        self.assertNotIn("step", exercise.events)
+        self.assertIs(imports.import_in_progress(), False)
+
+    def test_verified_commit_reports_exact_targets_on_step_failure_or_stale_context(self):
+        for case in ("step error", "stale"):
+            with self.subTest(case=case):
+                exercise = _ExportExercise(self)
+
+                def on_committed(plan, targets):
+                    exercise.committed(plan, targets)
+                    if case == "step error":
+                        raise imports.ExportCommittedWarning((Path("incorrect-target"),))
+                    exercise.current_value = False
+
+                with self.assertRaises(imports.ExportCommittedWarning) as caught:
+                    exercise.run(on_committed=on_committed)
+                self.assertEqual(caught.exception.targets, exercise.targets)
+                self.assertIn("Export copies are saved.", str(caught.exception))
+                self.assertEqual(exercise.events.count("commit"), 1)
+                self.assertEqual(exercise.events.count("step"), 1)
+                self.assertIs(imports.import_in_progress(), False)
+
+    def test_destroy_during_export_waits_for_the_write_and_keeps_the_only_step(self):
+        exercise = _ExportExercise(self)
+        started, release = Event(), Event()
+        heartbeat = []
+
+        def commit(plan):
+            started.set()
+            if not release.wait(3):
+                raise AssertionError("Synthetic export was not released")
+            return exercise.commit(plan)
+
+        def resume():
+            self.assertTrue(imports.import_in_progress())
+            self.assertNotIn("step", exercise.events)
+            heartbeat.append("pumped")
+            release.set()
+
+        def destroy(dialog):
+            self.assertTrue(started.wait(3))
+            dialog.closed = True
+            exercise.owner.after(0, resume)
+
+        exercise.wait_actions["Copying reviewed items…"] = destroy
+        try:
+            with self.assertRaises(imports.ExportCommittedWarning) as caught:
+                exercise.run(commit=commit)
+        finally:
+            release.set()
+        self.assertEqual(heartbeat, ["pumped"])
+        self.assertEqual(caught.exception.targets, exercise.targets)
+        self.assertEqual(exercise.events.count("commit"), 1)
+        self.assertEqual(exercise.events.count("step"), 1)
+        self.assertFalse(exercise.owner.timers)
+        self.assertFalse(imports.import_in_progress())
+
+    def test_export_review_and_commit_show_localized_disk_scope_and_keep_drafts(self):
+        dialog = object.__new__(imports._ExportDialog)
+        dialog._has_drafts = True
+        self.assertEqual(dialog._window_name, "learning_export_dialog")
+        self.assertEqual(dialog._review_key, "Review the copies before exporting.")
+        cases = (
+            ("en-US", "Only saved versions on disk are exported.", "This selection contains unsaved changes."),
+            ("en-GB", "Only saved versions on disk are exported.", "This selection contains unsaved changes."),
+            ("zh-HK", "只會匯出已儲存到磁碟的版本。", "所選項目有未儲存的變更。"),
+            ("zh-TW", "只會匯出磁碟上已儲存的版本。", "所選項目含有未儲存的變更。"),
+            ("zh-CN", "只会导出磁盘上已保存的版本。", "所选项目包含未保存的更改。"),
+        )
+        for code, disk_scope, draft_warning in cases:
+            with self.subTest(code=code), patch.object(locale_import.display_language, "_CURRENT_LANGUAGE", code):
+                self.assertIn(disk_scope, dialog._status_text(dialog._review_key))
+                self.assertIn(draft_warning, dialog._status_text(dialog._review_key))
+                self.assertIn(disk_scope, dialog._status_text("Checking items to export…"))
+        dialog._has_drafts = False
+        self.assertNotIn("unsaved changes", dialog._status_text(dialog._review_key))
+        dialog.confirm, dialog.cancel, dialog.status, dialog.progress = Mock(), Mock(), Mock(), Mock()
+        dialog.cancelled = False
+        dialog.progress_phase("Copying reviewed items…")
+        dialog.cancel.configure.assert_called_once_with(state="disabled")
+        dialog.status.configure.assert_called_once_with(
+            text="Copying reviewed items…\nOnly saved versions on disk are exported.",
+        )
+        self.assertEqual(dialog._cancel(), "break")
+        self.assertFalse(dialog.cancelled)
 
 
 class ImportLocalizationTests(unittest.TestCase):

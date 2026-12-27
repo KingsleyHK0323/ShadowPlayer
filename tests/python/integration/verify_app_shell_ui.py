@@ -1819,6 +1819,7 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
     from verify_shell_common import (
         SELECTED_STYLE, ShellCheckFailure, ShellLayoutTrace, check_ai_request_review, check_home_steps,
         check_shell_layout, check_update_refusal, declined_update_checks,
+        check_search_area_picker,
         navigation as shell_navigation, open_navigation, reveal,
     )
 
@@ -2133,6 +2134,17 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
                     _check_monitor_mouse_strength_controls(root, selected_pages)
                     _check_monitor_mouse_click_button(root, selected_pages)
                     _check_monitor_keyboard_focus(root, selected_pages, state)
+                    # OpenAI-Codex_SourceCode05
+                    def check_picker_callbacks():
+                        budget.check()
+                        _check(state["failure"] is None, "MONITOR", "SEARCH_PICKER_CALLBACK")
+
+                    try:
+                        check_search_area_picker(root, check_budget=check_picker_callbacks)
+                    except ShellCheckFailure as error:
+                        raise _CheckFailure(
+                            error.stage, error.code, _last_traceback_line(error.__traceback__),
+                        ) from None
 
                 if label == "AI assist":
                     ai_page = _page_from_title(root, "AI assist")

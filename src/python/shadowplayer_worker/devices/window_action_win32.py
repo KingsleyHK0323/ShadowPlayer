@@ -14,6 +14,12 @@ from typing import Callable
 from .window_action import Direction, WindowIdentitySnapshot
 
 
+_WM_NULL = 0x0000
+_HWND_BROADCAST = 0xFFFF
+_SMTO_BLOCK = 0x0001
+_SMTO_ABORTIFHUNG = 0x0002
+_SMTO_ERRORONEXIT = 0x0020
+_FOREGROUND_BARRIER_MS = 200
 _WM_KEYDOWN = 0x0100
 _WM_KEYUP = 0x0101
 _VK_AND_SCAN = {
@@ -35,11 +41,23 @@ class _NativeWin32Calls:
         from ctypes import wintypes
 
         self._user32 = user32
+        self._pid_type = wintypes.DWORD
         self._rect_type = wintypes.RECT
         self._enum_type = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(
             wintypes.BOOL, wintypes.HWND, wintypes.LPARAM,
         )
         self._bind("SetForegroundWindow", wintypes.BOOL, wintypes.HWND)
+        self._bind("GetForegroundWindow", wintypes.HWND)
+        self._bind(
+            "GetWindowThreadProcessId", wintypes.DWORD, wintypes.HWND, ctypes.POINTER(wintypes.DWORD),
+        )
+        self._send_message_timeout = getattr(user32, "SendMessageTimeoutW", None)
+        if callable(self._send_message_timeout):
+            self._bind(
+                "SendMessageTimeoutW", ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+                wintypes.WPARAM, wintypes.LPARAM, wintypes.UINT, wintypes.UINT,
+                ctypes.POINTER(ctypes.c_size_t),
+            )
         self._bind("GetWindowRect", wintypes.BOOL, wintypes.HWND, ctypes.POINTER(wintypes.RECT))
         self._bind(
             "EnumWindows", wintypes.BOOL, self._enum_type, wintypes.LPARAM,
@@ -55,7 +73,26 @@ class _NativeWin32Calls:
         function.argtypes = arguments
 
     def set_foreground_window(self, target: WindowIdentitySnapshot) -> bool:
-        return _win32_bool(self._user32.SetForegroundWindow(target.handle))
+        handle = target.handle
+        if (not callable(self._send_message_timeout) or target.pid == os.getpid()
+                or handle == _HWND_BROADCAST or not 0 < handle < 1 << (8 * ctypes.sizeof(ctypes.c_void_p))):
+            return False
+        if not _win32_bool(self._user32.SetForegroundWindow(handle)):
+            return False
+        if self._user32.GetForegroundWindow() == handle:
+            return True  # The gate still rechecks the exact window, focus and scope.
+
+        # OpenAI-Codex_SourceCode02: Cross-queue activation can finish after
+        # SetForegroundWindow returns. Send only a no-op to the verified HWND.
+        process_id = self._pid_type()
+        thread_id = self._user32.GetWindowThreadProcessId(handle, ctypes.byref(process_id))
+        if thread_id != target.thread or process_id.value != target.pid:
+            return False
+        message_result = ctypes.c_size_t()
+        return _win32_bool(self._send_message_timeout(
+            handle, _WM_NULL, 0, 0, _SMTO_BLOCK | _SMTO_ABORTIFHUNG | _SMTO_ERRORONEXIT,
+            _FOREGROUND_BARRIER_MS, ctypes.byref(message_result),
+        ))
 
     def window_rect(self, handle: int) -> tuple[int, int, int, int] | None:
         rect = self._rect_type()

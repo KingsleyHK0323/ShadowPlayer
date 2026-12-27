@@ -30,6 +30,11 @@ from shadowplayer_worker.devices.window_action import (
 class DirectionProbeError(RuntimeError):
     """A fixed diagnostic code suitable for the hosted failure summary."""
 
+    # OpenAI-Codex_SourceCode04: retain the typed gate reason without changing the public error text.
+    def __init__(self, code: str, *, outcome_code: OutcomeCode | None = None):
+        super().__init__(code)
+        self.outcome_code = outcome_code
+
 
 _entry_lock = threading.Lock()
 _started = False
@@ -175,8 +180,9 @@ def _exercise_direction_probe(*, adapter, target, child_pid, application_pid,
         outcome = panel.confirm(prompt, True)
     finally:
         armed = False
-    _require(outcome == DispatchOutcome(OutcomeStatus.QUEUED, OutcomeCode.QUEUED_TO_TARGET),
-             "DIRECTION_PROBE_GATE")
+    if outcome != DispatchOutcome(OutcomeStatus.QUEUED, OutcomeCode.QUEUED_TO_TARGET):
+        outcome_code = outcome.code if type(outcome) is DispatchOutcome else None
+        raise DirectionProbeError("DIRECTION_PROBE_GATE", outcome_code=outcome_code)
     require_receipt()
 
     reject(panel.confirm(prompt, True), OutcomeCode.CONTEXT_CHANGED, "DIRECTION_PROBE_REPLAY")

@@ -536,6 +536,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
     from verify_shell_common import (
         SELECTED_STYLE, ShellCheckFailure, check_ai_request_review, check_home_steps,
         check_shell_layout, check_update_refusal, declined_update_checks, displayed_text,
+        check_search_area_picker,
         navigation as shell_navigation, open_navigation, reveal,
     )
 
@@ -874,6 +875,16 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                              "MONITOR", "ALLOW_ENABLED_WITHOUT_SELECTED_WINDOW")
                     _require(state["window_list_requests"] >= 1,
                              "ISOLATION", "EMPTY_WINDOW_LIST_NOT_GUARDED")
+                    # OpenAI-Codex_SourceCode05
+                    def check_picker_callbacks():
+                        _require(state["failure"] is None, "MONITOR", "SEARCH_PICKER_CALLBACK")
+
+                    try:
+                        check_search_area_picker(root, check_budget=check_picker_callbacks)
+                    except ShellCheckFailure as error:
+                        raise _CheckFailure(
+                            error.stage, error.code, _last_traceback_line(error.__traceback__),
+                        ) from None
 
                 if label == "Imitate":
                     imitate_page = _page_from_title(root, "Imitate")

@@ -806,6 +806,206 @@ def _check_narrow_monitor_toolbar(root, preview):
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TOOLBAR_STATE_NOT_RESTORED", root, target=name)
 
 
+# OpenAI-Codex_SourceCode05
+def check_search_area_picker(root, *, check_budget=lambda: None):
+    """Exercise the real picker on one synthetic frame in the verified Monitor root."""
+    from _tkinter import ALL_EVENTS, DONT_WAIT
+    from contextlib import closing
+    from tkinter import TclError, ttk
+
+    from PIL import Image
+    from shadowplayer_worker.app import display_language
+    from shadowplayer_worker.app.search_area_picker import SearchAreaPicker
+
+    deadline = time.monotonic() + 0.75
+    frame_size = (256, 160)
+    masks = ((8, 8, 24, 24),)
+    selected_area = (40, 32, 56, 48)
+    help_text = "Drag over the preview to look here once. Your teaching area stays the same."
+    invalid_text = "Choose an area at least 16 pixels wide and high, outside the masks."
+    results = []
+    ticket_current = True
+
+    def require(condition, code):
+        if not condition:
+            raise ShellCheckFailure("MONITOR", code, root, target="SEARCH_PICKER")
+
+    def drain():
+        require(
+            _drain_tk_events(root.tk, ALL_EVENTS | DONT_WAIT, check_budget, deadline=deadline),
+            "SEARCH_PICKER_DEADLINE",
+        )
+
+    def focus_owned():
+        focused = root.focus_displayof()
+        return (focused is not None and focused.winfo_toplevel() is root
+                and root.grab_current() is None)
+
+    def current():
+        return ticket_current and focus_owned()
+
+    def record(kind, bounds=None):
+        # Observe the real owner inside the callback, after the picker has destroyed its view.
+        results.append((kind, bounds, focus_owned(), current(), not host.winfo_children()))
+
+    def tcl_names(*args):
+        return {str(name) for name in root.tk.splitlist(root.tk.call(*args))}
+
+    def control(panel, caption):
+        matches = [
+            widget for widget in widgets(panel)
+            if widget.winfo_class() == "TButton" and displayed_text(widget) == caption
+        ]
+        require(len(matches) == 1, "SEARCH_PICKER_CONTROLS")
+        return matches[0]
+
+    def start(code):
+        def translate(key):
+            return display_language.text(key, code)
+
+        picker = SearchAreaPicker(
+            host, translate=translate, is_current=current,
+            on_search=lambda bounds: record("search", bounds), on_cancel=lambda: record("cancel"),
+        )
+        pickers.append(picker)
+        require(focus_owned(), "SEARCH_PICKER_INITIAL_FOCUS")
+        with closing(Image.new("RGB", frame_size, (32, 48, 64))) as masked_frame:
+            masked_frame.paste((0, 0, 0), masks[0])
+            require(picker.open(masked_frame, masks) is True, "SEARCH_PICKER_OPEN")
+        drain()
+        view = picker._view
+        require(view is not None and view.panel.winfo_viewable() and focus_owned(),
+                "SEARCH_PICKER_OPEN_STATE")
+        return picker, view, translate
+
+    def resources(view):
+        timer, photo = view.timer, str(view.photo)
+        require(timer in tcl_names("after", "info") and photo in tcl_names("image", "names"),
+                "SEARCH_PICKER_RESOURCES")
+        return view.panel, timer, photo
+
+    def assert_released(picker, prior):
+        panel, timer, photo = prior
+        require(picker._view is None and not panel.winfo_exists() and not host.winfo_children()
+                and timer not in tcl_names("after", "info") and photo not in tcl_names("image", "names")
+                and focus_owned(), "SEARCH_PICKER_RESIDUE")
+
+    require(focus_owned(), "SEARCH_PICKER_INITIAL_FOCUS")
+    previous_focus = root.focus_displayof()
+    host = ttk.Frame(root, name="hosted_search_area_picker", takefocus=True)
+    pickers = []
+    original_language = display_language.current()
+    try:
+        host.place(x=8, y=8, width=232)
+        drain()
+        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            picker, view, translate = start(code)
+            caption = translate(help_text)
+            require(displayed_text(view.help_label) == caption
+                    and (not code.startswith("zh-") or caption != help_text)
+                    and int(view.help_label.cget("wraplength")) == host.winfo_width(),
+                    "SEARCH_PICKER_NARROW_CAPTION")
+            for key in ("Coordinates", "Search here", "Cancel"):
+                label = translate(key)
+                target = control(view.panel, label)
+                require(target.winfo_viewable() and _inside(target, host) and _inside(target, root)
+                        and (not code.startswith("zh-") or label != key),
+                        "SEARCH_PICKER_NARROW_CONTROLS")
+            preview = view.canvas.bbox(view.image_item)
+            require(preview is not None and 0 < preview[2] - preview[0] < frame_size[0]
+                    and _inside(view.help_label, host) and _inside(view.canvas, host),
+                    "SEARCH_PICKER_NARROW_LAYOUT")
+            prior = resources(view)
+            picker.close()
+            assert_released(picker, prior)
+        require(not results and display_language.current() == original_language,
+                "SEARCH_PICKER_LOCALE_STATE")
+
+        host.place_configure(width=300)
+        drain()
+        picker, view, _ = start("en-US")
+        canvas = view.canvas
+        require(canvas.bbox(view.image_item) == (0, 0, *frame_size),
+                "SEARCH_PICKER_DRAG_GEOMETRY")
+        control(view.panel, "Coordinates").invoke()
+        drain()
+        require(all(entry.winfo_viewable() for entry in view.entries), "SEARCH_PICKER_COORDINATES")
+        search_button = control(view.panel, "Search here")
+
+        def enter_area(bounds):
+            editor = view.entries[0]
+            editor.focus_set()
+            drain()
+            require(root.focus_displayof() is editor and current(), "SEARCH_PICKER_COORDINATE_FOCUS")
+            for entry, edge in zip(view.entries, bounds, strict=True):
+                entry.delete(0, "end")
+                entry.insert(0, str(edge))
+            search_button.focus_set()
+            drain()
+            require(root.focus_displayof() is search_button and current(), "SEARCH_PICKER_CONFIRM_FOCUS")
+            require(not view.warning.winfo_viewable(), "SEARCH_PICKER_WARNING_STATE")
+
+        for rejected, code in (
+            ((40, 32, 55, 48), "SEARCH_PICKER_MINIMUM"),
+            ((8, 8, 24, 24), "SEARCH_PICKER_MASK"),
+        ):
+            enter_area(rejected)
+            search_button.invoke()
+            drain()
+            require(not results and picker._view is view and view.warning.winfo_viewable()
+                    and displayed_text(view.warning) == invalid_text and current(), code)
+
+        for start_point, end_point in (((40, 32), (55, 47)), ((55, 47), (40, 32))):
+            canvas.event_generate("<ButtonPress-1>", x=start_point[0], y=start_point[1], when="tail")
+            canvas.event_generate("<Motion>", state=0x100, x=end_point[0], y=end_point[1], when="tail")
+            canvas.event_generate("<ButtonRelease-1>", x=end_point[0], y=end_point[1], when="tail")
+            drain()
+            require(tuple(entry.get() for entry in view.entries) == tuple(map(str, selected_area))
+                    and canvas.itemcget(view.outline, "state") == "normal" and not results and current(),
+                    "SEARCH_PICKER_DRAG_RESULT")
+
+        search_button.focus_set()
+        drain()
+        require(root.focus_displayof() is search_button and current(), "SEARCH_PICKER_CONFIRM_FOCUS")
+        prior = resources(view)
+        search_button.event_generate("<KeyPress-space>", when="tail")
+        drain()
+        require(results == [("search", selected_area, True, True, True)], "SEARCH_PICKER_CONFIRM")
+        assert_released(picker, prior)
+
+        picker, view, _ = start("en-US")
+        host.focus_set()
+        drain()
+        require(root.focus_displayof() is host and current(), "SEARCH_PICKER_EXPIRY_FOCUS")
+        prior = resources(view)
+        ticket_current = False
+        # The picker owns its poll. A single watchdog only bounds the blocking event wait.
+        watchdog = root.after(max(1, int((deadline - time.monotonic()) * 1000) + 1), lambda: None)
+        try:
+            while len(results) == 1:
+                check_budget()
+                require(time.monotonic() < deadline, "SEARCH_PICKER_EXPIRY_DEADLINE")
+                root.tk.dooneevent(ALL_EVENTS)
+        finally:
+            root.after_cancel(watchdog)
+        drain()
+        require(results == [("search", selected_area, True, True, True), ("cancel", None, True, False, True)],
+                "SEARCH_PICKER_EXPIRY")
+        assert_released(picker, prior)
+    except TclError:
+        raise ShellCheckFailure("MONITOR", "SEARCH_PICKER_TK_ERROR", root, target="SEARCH_PICKER") from None
+    finally:
+        for picker in pickers:
+            picker.close()
+        if focus_owned() and previous_focus.winfo_exists() and previous_focus.winfo_viewable():
+            previous_focus.focus_set()
+        host.destroy()
+    drain()
+    require(not host.winfo_exists() and focus_owned() and root.focus_displayof() is previous_focus,
+            "SEARCH_PICKER_TEARDOWN")
+    print("SEARCH_PICKER_UI_OK", flush=True)
+
+
 # OpenAI-Codex_SourceCode03
 def _check_provider_keyboard_dialog(root, opener, original_dialogs):
     """Exercise only the owned Provider dialog without changing settings or invoking a provider."""

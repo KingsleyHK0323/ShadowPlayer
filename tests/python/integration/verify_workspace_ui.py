@@ -242,7 +242,7 @@ def find_button(parent, text: str, *, stage: str):
 
 
 # OpenAI-Codex_SourceCode04: reveal controls through the workspace viewport.
-def click(button, root, marker: str = "ui_button_unreachable") -> None:
+def click(button, root, marker: str = "ui_button_unreachable", *, settle=True) -> None:
     from shadowplayer_worker.app.learning_workspace_ui import _reveal_workspace_control
     _reveal_workspace_control(button)
     root.update_idletasks()
@@ -279,7 +279,8 @@ def click(button, root, marker: str = "ui_button_unreachable") -> None:
     require(str(ancestor) == str(toplevel), marker)
     require(button.cget("state") != "disabled", marker)
     button.invoke()
-    pump(root)
+    if settle:
+        pump(root)
 
 
 def select_root(panel, root_path: Path, root) -> None:
@@ -1450,10 +1451,297 @@ def verify_workspace_responsive_import(root, fixture_parent: Path) -> None:
                     "Imported {0} item(s) into {1}; sources remain in place.", len(sources), approved_folder,
                 ), "workspace_import_tree_publication_mismatch")
         dialogs.check_consumed()
+        verify_workspace_responsive_export(
+            root, owner, panel, dialogs, game_root, approved_folder / "sample.json", fixture,
+        )
     finally:
         if panel is not None:
             panel.file_drop_target.detach()
         owner.destroy()
+
+
+# OpenAI-Codex_SourceCode02
+def verify_workspace_responsive_export(root, owner, panel, dialogs, game_root, source, fixture) -> None:
+    """Check a single-file export through the real workspace and transfer dialog."""
+    from _tkinter import ALL_EVENTS
+    from threading import Event, get_ident
+    import tkinter as tk
+
+    from shadowplayer_worker.app import display_language, learning_import_ui
+    from shadowplayer_worker.app.locale_import import text as transfer_text
+    from shadowplayer_worker.workspace import learning_workspace as workspace
+    from shadowplayer_worker.workspace.learning_workspace_store import game_identity
+
+    saved = source.read_bytes()
+    source_stat = source.stat()
+    source_identity = (source_stat.st_dev, source_stat.st_ino, source_stat.st_mtime_ns)
+    draft = '{"sample":"unsaved"}\n'
+    exports = fixture / "exports"
+    exports.mkdir()
+    chosen = exports / "reviewed-copy.json"
+    occupied = exports / "existing-copy.json"
+    other_bytes = b'{"existing":"keep"}\n'
+    game_id = game_identity(game_root)
+    ui_thread = get_ident()
+    real_plan = workspace.plan_export_file
+    real_commit = workspace.execute_export_plan
+
+    def steps():
+        return tuple(panel.step_history.for_game(game_id))
+
+    def dialog_window():
+        window = owner.children.get("learning_export_dialog")
+        return window if window is not None and window.winfo_exists() else None
+
+    matches = [iid for iid, view in panel.path_by_iid.items() if view == (game_root, source, False)]
+    require(len(matches) == 1, "workspace_export_source_row_missing")
+    iid, = matches
+    panel.tree.see(iid)
+    panel.tree.selection_set(iid)
+    panel.tree.event_generate("<<TreeviewSelect>>")
+    root.update()
+    require(panel.active_root == game_root and panel._selected_views() == ((game_root, source, False),),
+            "workspace_export_source_not_selected")
+    click(panel.action_buttons["Open selected"], root, "workspace_export_open_unreachable", settle=False)
+    root.update_idletasks()
+    state = panel.documents[panel._key(source)]
+    editor = state["editor"]
+    require(editor.winfo_viewable() and panel._current_state() is state, "workspace_export_editor_not_visible")
+    history_before_edit = steps()
+    editor.delete("1.0", "end")
+    editor.insert("1.0", draft)
+
+    # Wait for the real debounced draft Step before measuring export Steps.
+    draft_deadline = time.monotonic() + 3.0
+    expired = False
+
+    def expire():
+        nonlocal expired
+        expired = True
+
+    timer = owner.after(3000, expire)
+    try:
+        while not expired and time.monotonic() < draft_deadline:
+            if any(step.action == "edit_draft" and step.scope == "draft"
+                   for step in steps()[len(history_before_edit):]):
+                break
+            root.tk.dooneevent(ALL_EVENTS)
+        else:
+            raise VerificationFailure("workspace_export_draft_step_not_recorded")
+    finally:
+        if not expired:
+            owner.after_cancel(timer)
+
+    if not panel.tree.winfo_viewable():
+        click(panel._tree_view_button, root, "workspace_export_tree_unreachable", settle=False)
+    if not panel._extra_actions.winfo_viewable():
+        click(panel._more_actions_button, root, "workspace_export_actions_unreachable", settle=False)
+    export_button = panel.action_buttons["Export file…"]
+
+    def require_preserved_draft():
+        current_stat = source.stat()
+        require((current_stat.st_dev, current_stat.st_ino, current_stat.st_mtime_ns) == source_identity,
+                "workspace_export_saved_source_replaced_or_modified")
+        require(panel.documents[panel._key(source)] is state and panel._is_dirty(state)
+                and panel._editor_text(state) == draft
+                and source.read_bytes() == saved, "workspace_export_source_or_draft_changed")
+
+    def run_attempt(mode, target):
+        before = steps()
+        require_preserved_draft()
+        planned, release_plan = Event(), Event()
+        copying, release_copy = Event(), Event()
+        refused_existing = Event()
+        phase = "preflight"
+        pending = None
+        watchdog = None
+        callback_failure = None
+        chooser_count = 0
+        deadline = time.monotonic() + 3.0
+        waiting_for = "workspace_export_dialog_not_visible"
+        notice = [
+            transfer_text("Only saved versions on disk are exported."),
+            transfer_text("This selection contains unsaved changes. Your drafts will stay open and will not be exported."),
+        ]
+        review_text = "\n\n".join((
+            transfer_text("Destination: {0}", target.parent),
+            transfer_text("Items: {0} · Files: {1} · Bytes: {2}", 1, 1, len(saved)),
+            transfer_text("Sources stay in place. Existing items will not be overwritten."),
+            transfer_text("Source: {0}\nCopy to: {1}", source, target),
+        ))
+
+        def preflight(game, item, output):
+            require(get_ident() != ui_thread, "workspace_export_preflight_on_tk_thread")
+            require(not planned.is_set() and (Path(game), Path(item), Path(output)) == (game_root, source, target),
+                    "workspace_export_preflight_path_or_count")
+            planned.set()
+            require(release_plan.wait(2.0), "workspace_export_preflight_heartbeat_missing")
+            require(phase in ("review", "refused"), "workspace_export_preflight_released_early")
+            try:
+                plan = real_plan(game, item, output)
+            except FileExistsError:
+                refused_existing.set()
+                raise
+            require(plan.targets == (target,) and len(plan.items) == 1 and plan.items[0].source == source,
+                    "workspace_export_plan_target_mismatch")
+            return plan
+
+        def commit(plan):
+            require(get_ident() != ui_thread, "workspace_export_commit_on_tk_thread")
+            require(mode == "approve" and phase == "copy" and not copying.is_set() and plan.targets == (target,),
+                    "workspace_export_unapproved_or_duplicate_commit")
+            copying.set()
+            require(release_copy.wait(2.0), "workspace_export_copy_heartbeat_missing")
+            require(phase == "copied", "workspace_export_copy_released_early")
+            return real_commit(plan)
+
+        def fail(error):
+            nonlocal callback_failure
+            if callback_failure is None:
+                callback_failure = error
+            release_plan.set()
+            release_copy.set()
+            try:
+                dialog = dialog_window()
+                if dialog is not None:
+                    dialog.destroy()
+            except tk.TclError:
+                pass
+
+        def drive():
+            nonlocal pending, phase, waiting_for
+            pending = None
+            try:
+                require(time.monotonic() < deadline, waiting_for)
+                dialog = dialog_window()
+                if dialog is not None and dialog.winfo_viewable():
+                    body = dialog.children["body"]
+                    actions = body.children["actions"]
+                    confirm, cancel = actions.children["confirm"], actions.children["cancel"]
+                    status, progress = body.children["status"], body.children["progress"]
+                    if phase == "preflight":
+                        waiting_for = "workspace_export_preflight_not_visible"
+                        if (planned.is_set() and progress.winfo_viewable() and cancel.winfo_viewable()
+                                and dialog.focus_get() is cancel and dialog.grab_current() is dialog):
+                            require(confirm.instate(("disabled",)) and cancel.instate(("!disabled",))
+                                    and str(cancel.cget("default")) == "active",
+                                    "workspace_export_preflight_controls_invalid")
+                            require(str(status.cget("text")).splitlines()
+                                    == [transfer_text("Checking items to export…"), *notice],
+                                    "workspace_export_preflight_notice_mismatch")
+                            phase = "refused" if mode == "occupied" else "review"
+                            waiting_for = "workspace_export_review_not_visible"
+                            release_plan.set()
+                            if mode == "occupied":
+                                waiting_for = "workspace_export_refusal_not_completed"
+                                return
+                    elif phase == "review":
+                        summary = body.children["summary"]
+                        scrollbar = body.children["summary_scroll"]
+                        require(not copying.is_set() and not target.exists() and steps() == before,
+                                "workspace_export_mutated_before_approval")
+                        if (confirm.winfo_viewable() and confirm.instate(("!disabled",))
+                                and summary.winfo_viewable() and scrollbar.winfo_viewable()
+                                and cancel.winfo_viewable() and dialog.focus_get() is cancel):
+                            require(dialog.grab_current() is dialog and cancel.instate(("!disabled",))
+                                    and str(cancel.cget("default")) == "active",
+                                    "workspace_export_review_cancel_not_default")
+                            require(str(summary.cget("state")) == "disabled" and bool(summary.cget("yscrollcommand"))
+                                    and summary.get("1.0", "end-1c") == review_text,
+                                    "workspace_export_review_summary_mismatch")
+                            require(str(status.cget("text")).splitlines()
+                                    == [transfer_text("Review the copies before exporting."), *notice],
+                                    "workspace_export_review_notice_mismatch")
+                            if mode == "cancel":
+                                phase = "cancelled"
+                                waiting_for = "workspace_export_cancel_not_completed"
+                                cancel.event_generate("<KeyPress-Escape>", when="tail")
+                                return
+                            phase = "copy"
+                            waiting_for = "workspace_export_copy_not_visible"
+                            confirm.invoke()
+                    elif phase == "copy" and copying.is_set() and progress.winfo_viewable():
+                        require(confirm.instate(("disabled",)) and cancel.instate(("disabled",))
+                                and dialog.grab_current() is dialog, "workspace_export_copy_controls_invalid")
+                        require(str(status.cget("text")).splitlines()
+                                == [transfer_text("Copying reviewed items…"), *notice],
+                                "workspace_export_copy_notice_mismatch")
+                        require(not target.exists() and steps() == before and not release_copy.is_set(),
+                                "workspace_export_copy_released_or_recorded_early")
+                        phase = "copied"
+                        waiting_for = "workspace_export_copy_not_completed"
+                        release_copy.set()
+                        return
+                pending = owner.after(10, drive)
+            except Exception as error:
+                fail(error)
+
+        def choose_destination(**options):
+            nonlocal chooser_count, pending, watchdog
+            chooser_count += 1
+            require(chooser_count == 1 and options.get("parent") is owner
+                    and options.get("title") == display_language.text("Export a copy outside this workspace")
+                    and options.get("initialfile") == source.name and options.get("confirmoverwrite") is False,
+                    "workspace_export_file_chooser_mismatch")
+            pending = owner.after(0, drive)
+            milliseconds = max(1, int((deadline - time.monotonic()) * 1000))
+            watchdog = owner.after(milliseconds, lambda: fail(VerificationFailure(waiting_for)))
+            return str(target)
+
+        try:
+            with (
+                patch.object(dialogs, "asksaveasfilename", new=choose_destination, create=True),
+                patch.object(workspace, "plan_export_file", new=preflight),
+                patch.object(workspace, "execute_export_plan", new=commit),
+            ):
+                click(export_button, root, "workspace_export_button_unreachable", settle=False)
+        finally:
+            release_plan.set()
+            release_copy.set()
+            for timer_token in (pending, watchdog):
+                if timer_token is not None:
+                    owner.after_cancel(timer_token)
+            if callback_failure is not None:
+                raise callback_failure
+
+        require(time.monotonic() < deadline, "workspace_export_outcome_timeout")
+        require(chooser_count == 1 and planned.is_set() and dialog_window() is None
+                and not panel.import_in_progress and not learning_import_ui.import_in_progress(),
+                "workspace_export_outcome_incomplete")
+        require_preserved_draft()
+        if mode == "approve":
+            require(phase == "copied" and copying.is_set() and target.is_file() and target.read_bytes() == saved,
+                    "workspace_export_saved_bytes_mismatch")
+            require(panel.status_var.get() == display_language.text(
+                "Exported {0} item(s) as copies. Workspace originals were unchanged."
+            ).format(1), "workspace_export_saved_feedback_mismatch")
+            after = steps()
+            added = after[len(before):]
+            require(after[:len(before)] == before and len(added) == 1
+                    and added[0].action == "export_items" and added[0].scope == "saved"
+                    and added[0].target == source.relative_to(game_root).as_posix() and added[0].count == 1,
+                    "workspace_export_step_mismatch")
+        else:
+            require(not copying.is_set() and steps() == before, "workspace_export_refusal_changed_steps")
+            if mode == "cancel":
+                require(phase == "cancelled" and not target.exists(), "workspace_export_cancel_wrote_file")
+                require(panel.status_var.get() == display_language.text("Export cancelled; no file or Step was created."),
+                        "workspace_export_cancel_feedback_mismatch")
+            else:
+                require(phase == "refused" and refused_existing.is_set() and target.read_bytes() == other_bytes,
+                        "workspace_export_existing_file_changed")
+                require(panel.status_var.get() == display_language.text(
+                    "Export could not be completed. Check the destination before trying again."
+                ), "workspace_export_refusal_feedback_mismatch")
+
+    run_attempt("cancel", chosen)
+    run_attempt("approve", chosen)
+    with occupied.open("xb") as stream:
+        stream.write(other_bytes)
+    run_attempt("occupied", occupied)
+    require(set(exports.iterdir()) == {chosen, occupied} and chosen.read_bytes() == saved,
+            "workspace_export_unexpected_outputs")
+    dialogs.check_consumed()
 
 
 def run_hosted_ui_acceptance(runner_temp: str) -> None:
@@ -2284,6 +2572,7 @@ def main() -> int:
     print("WORKSPACE_UI_CHECK:unicode_workspace_session_reopen_persistence")
     print("WORKSPACE_ZIP_INSPECT_OK synthetic=1 readonly=1")
     print("WORKSPACE_UI_CHECK:background_import_cancel_and_commit")
+    print("WORKSPACE_EXPORT_UI_OK")
     print("WORKSPACE_UI_OK")
     return 0
 
