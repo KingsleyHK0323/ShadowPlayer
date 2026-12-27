@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, call
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
@@ -272,7 +273,38 @@ class InputMethods41Tests(unittest.TestCase):
             if isinstance(label, ast.Constant) and isinstance(label.value, str):
                 commands[label.value] = ast.unparse(command) if command is not None else None
         self.assertEqual(commands.get("Apply"), "apply_settings")
-        self.assertEqual(commands.get("Cancel"), "dialog.destroy")
+        self.assertEqual(commands.get("Cancel"), "cancel_settings")
+        cancel = next(node for node in settings.body
+                      if isinstance(node, ast.FunctionDef) and node.name == commands["Cancel"])
+
+        # OpenAI-Codex_SourceCode04: execute the callback wired to the Cancel button.
+        effects = Mock()
+        effects.diagnostic.active = True
+
+        def stop(*, render):
+            effects.diagnostic.active = False
+
+        def destroy():
+            self.assertFalse(effects.diagnostic.active)
+
+        effects.diagnostic.stop.side_effect = stop
+        effects.dialog.destroy.side_effect = destroy
+        namespace = {
+            "diagnostic": effects.diagnostic,
+            "dialog": effects.dialog,
+            "input_session": effects.input_session,
+            "input_status": effects.input_status,
+            "apply_settings": effects.apply_settings,
+            "selected_sources": effects.selected_sources,
+            "read_binding": effects.read_binding,
+        }
+        callback = ast.Module(body=[cancel], type_ignores=[])
+        exec(compile(callback, visual_play.__file__, "exec"), namespace)
+        namespace[commands["Cancel"]]()
+        self.assertEqual(effects.mock_calls, [
+            call.diagnostic.stop(render=False),
+            call.dialog.destroy(),
+        ])
 
 
 # OpenAI-Codex_Device41

@@ -1095,7 +1095,12 @@ class AppWiringTests(unittest.TestCase):
         self.assertLess(confirmed.lineno, arm.lineno)
 
         # OpenAI-Codex_SourceCode03: start timing before any post-confirmation source check.
-        start = inspect.body[inspect.body.index(confirmed) + 1]
+        confirmation_block = next(
+            block for block in inspect.body if isinstance(block, ast.Try) and confirmed in block.body
+        )
+        self.assertIs(confirmation_block.body[0], confirmed)
+        self.assertEqual(len(confirmation_block.body), 2)
+        start = confirmation_block.body[1]
         self.assertIsInstance(start, ast.If)
         self.assertTrue(expression(start.test, "confirmed is True"))
         self.assertEqual(len(start.body), 1)
@@ -1103,6 +1108,51 @@ class AppWiringTests(unittest.TestCase):
         self.assertIsInstance(start.body[0], ast.Expr)
         self.assertTrue(expression(start.body[0].value, "mailbox.start_review_deadline()"))
         self.assertEqual(len(call_named(inspect, "mailbox.start_review_deadline")), 1)
+
+        # OpenAI-Codex_SourceCode01: only the selected local text review can bind an extended wait.
+        extend_local = functions["extend_local_signal_wait"]
+        current_calls = sorted(
+            call_named(extend_local, "review_is_current"),
+            key=lambda call: (call.lineno, call.col_offset),
+        )
+        select_calls = call_named(extend_local, "select_wait")
+        bind_calls = call_named(extend_local, "mailbox.bind_local_signal_wait")
+        self.assertEqual(len(current_calls), 2)
+        self.assertEqual(len(select_calls), 1)
+        self.assertEqual(len(bind_calls), 1)
+        select = select_calls[0]
+        bind = bind_calls[0]
+        self.assertLess(current_calls[0].lineno, select.lineno)
+        self.assertLess(select.lineno, bind.lineno)
+        self.assertLess(bind.lineno, current_calls[1].lineno)
+        self.assertTrue(expression(select.args[0], "prepared_request"))
+        self.assertTrue(any(k.arg == "proof" and expression(k.value, "request_local_model_proof")
+                            for k in select.keywords))
+        self.assertTrue(any(k.arg == "preflight_is_current" and expression(k.value, "send_scope_is_current")
+                            for k in select.keywords))
+        extend_try = next(n for n in extend_local.body if isinstance(n, ast.Try))
+        guard("review is not request_review or not review_is_current()", extend_try.lineno,
+              select.lineno, statements=extend_try.body)
+        guard("type(selection) is not LocalSignalWaitSelection", select.lineno,
+              bind.lineno, statements=extend_try.body)
+        self.assertTrue(call_named(extend_local, "mailbox.revoke_local_signal_wait"))
+        opt_in_guards = [n for n in inspect.body if isinstance(n, ast.If) and expression(
+            n.test, 'purpose == "signal_review" and request_config.provider == "ollama_local" '
+            'and getattr(request_config, "mode", None) == "local" and request_config.modality == "text" '
+            'and image_png is None and not request_config.api_key '
+            'and isinstance(request_local_model_proof, VerifiedLocalModel) '
+            'and "completion" in request_local_model_proof.capabilities',
+        )]
+        self.assertEqual(len(opt_in_guards), 1, "Full local signal wait eligibility must guard the extension")
+        opt_in = opt_in_guards[0]
+        eligibility = next(n for n in ast.walk(opt_in) if isinstance(n, ast.If) and n is not opt_in)
+        self.assertTrue(expression(eligibility.test,
+                                   "callable(can_extend) and callable(select_wait) and callable(cancel_wait) "
+                                   "and can_extend(prepared_request, proof=request_local_model_proof) is True"))
+        self.assertEqual(ast.unparse(eligibility.body[0]),
+                         "review_options['on_extend_local_signal'] = extend_local_signal_wait")
+        self.assertTrue(any(k.arg is None and expression(k.value, "review_options")
+                            for k in confirmed.value.keywords))
 
         guard("not _current_visual_source_is_current(target, source_label)", 0, prepare.lineno)
         # OpenAI-Codex_SourceCode03: require strict vision consent on both sides of confirmation.
@@ -1326,6 +1376,14 @@ class AppWiringTests(unittest.TestCase):
                             and expression(k.value, "send_scope_is_current")
                             for k in sends[0].keywords))
         self.assertTrue(any(k.arg == "authorize_send" for k in sends[0].keywords))
+        self.assertTrue(any(k.arg is None and expression(k.value, "wait_options")
+                            for k in sends[0].keywords))
+        offer_to_worker = next(n for n in ast.walk(send) if isinstance(n, ast.If) and expression(
+            n.test, "local_signal_wait_selection is not None",
+        ))
+        self.assertEqual(ast.unparse(offer_to_worker.body[0]),
+                         "wait_options['local_signal_wait_selection'] = local_signal_wait_selection")
+        self.assertLess(offer_to_worker.lineno, sends[0].lineno)
 
         # Window selection, first-use notice and per-request vision consent stay separate.
         allow = functions["allow"]
@@ -1387,6 +1445,8 @@ class AppWiringTests(unittest.TestCase):
         original = ast.parse(path.read_text(encoding="utf-8"))
         for mutation in (
                 "truthy_confirmation", "truthy_deadline_start", "initial_truthy_vision", "late_truthy_vision",
+                "extension_wrong_review", "extension_wrong_preflight", "extension_truthy_eligibility",
+                "extension_missing_completion",
                 "send_scope_check_bypassed", "always_current", "source_guard_removed",
                 "source_authorization_bypassed", "source_callback_removed",
                 "snapshot_call_bypassed", "post_snapshot_deadline_bypassed",
@@ -1400,12 +1460,41 @@ class AppWiringTests(unittest.TestCase):
                            if isinstance(n, ast.FunctionDef) and n.name == "inspect_with_ai")
             if mutation == "truthy_confirmation":
                 guard = next(n for n in inspect.body if isinstance(n, ast.If)
-                             and ast.unparse(n.test) == "confirmed is not True")
+                             and ast.unparse(n.test) == "confirmed is not True"
+                             and any(isinstance(s, ast.Return) for s in n.body))
                 guard.test = ast.parse("confirmed is False", mode="eval").body
             elif mutation == "truthy_deadline_start":
-                start = next(n for n in inspect.body if isinstance(n, ast.If)
+                start = next(n for n in ast.walk(inspect) if isinstance(n, ast.If)
                              and ast.unparse(n.test) == "confirmed is True")
                 start.test = ast.Name(id="confirmed", ctx=ast.Load())
+            elif mutation in ("extension_wrong_review", "extension_wrong_preflight"):
+                extend = next(n for n in inspect.body if isinstance(n, ast.FunctionDef)
+                              and n.name == "extend_local_signal_wait")
+                if mutation == "extension_wrong_review":
+                    guard = next(n for n in ast.walk(extend) if isinstance(n, ast.If)
+                                 and "review is not request_review" in ast.unparse(n.test))
+                    guard.test.values[0] = ast.Constant(value=False)
+                else:
+                    selection = next(n for n in ast.walk(extend) if isinstance(n, ast.Call)
+                                     and ast.unparse(n.func) == "select_wait")
+                    next(k for k in selection.keywords if k.arg == "preflight_is_current").value = (
+                        ast.Name(id="review_is_current", ctx=ast.Load())
+                    )
+            elif mutation == "extension_truthy_eligibility":
+                eligibility = next(n for n in ast.walk(inspect) if isinstance(n, ast.If)
+                                   and "can_extend(prepared_request" in ast.unparse(n.test))
+                eligibility.test.values[-1] = eligibility.test.values[-1].left
+            elif mutation == "extension_missing_completion":
+                completion = "'completion' in request_local_model_proof.capabilities"
+                predicates, index = next(
+                    (branch.test.values, index)
+                    for branch in inspect.body
+                    if isinstance(branch, ast.If) and isinstance(branch.test, ast.BoolOp)
+                    and isinstance(branch.test.op, ast.And)
+                    for index, condition in enumerate(branch.test.values)
+                    if ast.unparse(condition) == completion
+                )
+                del predicates[index]
             elif mutation == "initial_truthy_vision":
                 vision_branch = next(n for n in inspect.body if isinstance(n, ast.If)
                                      and ast.unparse(n.test) == "ai_config.modality == 'vision'")
@@ -1512,8 +1601,12 @@ class AppWiringTests(unittest.TestCase):
                     source_guards[1].test = ast.Constant(value=False)
                 else:
                     source_guards[0].body.pop(0)
-            with self.subTest(mutation=mutation), self.assertRaises(AssertionError):
-                self.assert_ai_consent_contract(altered)
+            with self.subTest(mutation=mutation):
+                with self.assertRaises(AssertionError) as rejection:
+                    self.assert_ai_consent_contract(altered)
+                if mutation == "extension_missing_completion":
+                    self.assertIn("Full local signal wait eligibility must guard the extension",
+                                  str(rejection.exception))
 
     def test_notice_gate_precedes_windows_api_and_preference_loading(self):
         # OpenAI-Codex_SourceCode05

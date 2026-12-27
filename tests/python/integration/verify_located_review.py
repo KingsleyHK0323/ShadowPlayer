@@ -99,6 +99,7 @@ class _Probe:
         self.tk = tk
         self.ttk = ttk
         self.bind_reveal = monitor_ui.bind_reveal
+        self.bind_scrollregion = monitor_ui.bind_review_scrollregion
         self.make_snapshot = make_frame_search_snapshot
         self.outcome = FrameSearchOutcome("supported", "Synthetic location", _BOX, 2, 0.0, 0.1, 10, 7, 7)
         self.active = False
@@ -135,14 +136,9 @@ class _Probe:
         def resize(event):
             self.canvas.itemconfigure(item, width=event.width)
 
-        def region(_event):
-            bounds = self.canvas.bbox(item)
-            previous = tuple(map(int, self.canvas.tk.splitlist(self.canvas.cget("scrollregion"))))
-            if bounds is not None and previous != bounds:
-                self.canvas.configure(scrollregion=bounds)
+        self.bind_scrollregion(self.canvas, self.body, item)
 
         self.canvas.bind("<Configure>", resize, add="+")
-        self.body.bind("<Configure>", region, add="+")
         self.origin = self.ttk.Button(self.body, text="Focus start", takefocus=True)
         self.origin.grid(row=0, column=0, sticky="w")
         self.ttk.Frame(self.body, height=204).grid(row=1, column=0)
@@ -221,6 +217,11 @@ class _Probe:
         return (widget.winfo_viewable() == 1 and left <= x and top <= y
                 and x + widget.winfo_width() <= left + self.canvas.winfo_width()
                 and y + widget.winfo_height() <= top + self.canvas.winfo_height())
+
+    def body_extent_is_current(self):
+        bounds = self.canvas.tk.splitlist(self.canvas.cget("scrollregion"))
+        return (self.body.winfo_viewable() == 1 and len(bounds) == 4
+                and int(bounds[3]) == self.body.winfo_reqheight())
 
     def tab_to(self, widget):
         self.canvas.yview_moveto(0)
@@ -395,6 +396,11 @@ def _check_cleanup(probe, model):
     _require(len(probe.started) == previous_starts and probe.ticket is None
              and str(probe.panel.detail.cget("text")) == refused, "LOCATED_DENIED_START")
 
+    # Revoke while viewing the trailing content, as when the result was just read.
+    probe.canvas.yview_moveto(1.0)
+    probe.settle()
+    _require(probe.canvas.yview()[0] > 0.0, "LOCATED_REMAP_SCROLL_SETUP")
+    expanded_height = probe.body.winfo_reqheight()
     probe.review.cancel()
     cancel_count = probe.cancel_count
     probe.panel.set_available(False)
@@ -404,18 +410,22 @@ def _check_cleanup(probe, model):
     _require(str(probe.panel.frame.winfo_manager()) == "grid"
              and not probe.panel.toggle.winfo_viewable() and not probe.panel.detail.winfo_viewable()
              and not str(probe.panel.detail.cget("text")).strip(), "LOCATED_REVOKED_DETAIL")
+    probe.wait(lambda: probe.body_extent_is_current() and probe.body.winfo_reqheight() < expanded_height,
+               "LOCATED_REMAP_CONTAINER")
     probe.panel.set_available(True)
     probe.settle()
     # OpenAI-Codex_SourceCode05: allow the existing Tk deadline to deliver the map event.
     # The retained result must stay hidden both before and after the toggle reappears.
     _require(not probe.panel.detail.winfo_viewable()
              and not str(probe.panel.detail.cget("text")).strip(), "LOCATED_REOPENED_DETAIL")
-    probe.wait(lambda: probe.panel.toggle.winfo_viewable() == 1, "LOCATED_REOPENED_DETAIL")
+    probe.wait(lambda: probe.body_extent_is_current()
+               and probe.panel.frame.winfo_viewable() == 1, "LOCATED_REMAP_CONTAINER")
+    probe.wait(lambda: probe.inside(probe.panel.toggle), "LOCATED_REMAP_TOOLBAR")
     probe.panel.finish(previous)
     probe.settle()
     _require(str(probe.panel.frame.winfo_manager()) == "grid"
-             and probe.panel.toggle.winfo_viewable() and not probe.panel.detail.winfo_viewable()
-             and not str(probe.panel.detail.cget("text")).strip(), "LOCATED_REOPENED_DETAIL")
+             and probe.inside(probe.panel.toggle) and not probe.panel.detail.winfo_viewable()
+             and not str(probe.panel.detail.cget("text")).strip(), "LOCATED_REMAP_REPLAY")
     _require(probe.cancel_count == cancel_count and len(probe.started) == previous_starts,
              "LOCATED_REVOKE_CALLBACK")
 

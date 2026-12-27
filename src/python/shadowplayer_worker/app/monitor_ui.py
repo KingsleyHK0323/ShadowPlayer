@@ -261,6 +261,81 @@ class CollapsibleSection:
 # Signature: OpenAI-Codex_SourceCode05
 
 
+# OpenAI-Codex_SourceCode05
+def bind_review_scrollregion(canvas, content, item):
+    """Keep a north-west Canvas window's requested extent current even while unmapped."""
+    pending = None
+    remaining = 0
+    closed = False
+
+    def sync():
+        nonlocal pending, remaining
+        pending = None
+        if closed or not remaining or not canvas.winfo_exists() or not content.winfo_exists():
+            return
+        coords = canvas.coords(item)
+        if len(coords) != 2 or str(canvas.itemcget(item, "window")) != str(content):
+            return
+
+        left, top = map(int, coords)
+        width = canvas.winfo_pixels(canvas.itemcget(item, "width")) or content.winfo_reqwidth()
+        height = canvas.winfo_pixels(canvas.itemcget(item, "height")) or content.winfo_reqheight()
+        bounds = (left, top, left + width, top + height)
+        previous = tuple(map(int, canvas.tk.splitlist(canvas.cget("scrollregion"))))
+        if bounds != previous:
+            first, last = canvas.yview()
+            at_bottom = first > 0.0 and last >= 1.0
+            canvas.configure(scrollregion=bounds)
+            if at_bottom and canvas.yview()[1] < 1.0:
+                canvas.yview_moveto(1.0)
+
+        remaining -= 1
+        if remaining:
+            pending = canvas.after_idle(sync)
+
+    def request(passes=1):
+        nonlocal pending, remaining
+        if closed or not canvas.winfo_exists() or not content.winfo_exists():
+            return
+        remaining = max(remaining, passes)
+        if pending is None:
+            pending = canvas.after_idle(sync)
+
+    def resize(_event):
+        request()
+
+    def destroy(event):
+        nonlocal closed, pending
+        if event.widget is not content:
+            return
+        closed = True
+        content._review_scrollregion_request = None
+        if pending is not None:
+            canvas.after_cancel(pending)
+            pending = None
+
+    content._review_scrollregion_request = request
+    content.bind("<Configure>", resize, add="+")
+    content.bind("<Destroy>", destroy, add="+")
+    canvas.bind("<Configure>", resize, add="+")
+    request()
+    return request
+
+
+def request_review_scrollregion(widget):
+    """Invalidate only the nearest registered host for a changed review panel."""
+    # Grid and pack may propagate the request one owner per idle turn.
+    for depth in range(16):
+        attributes = getattr(widget, "__dict__", {})
+        request = attributes.get("_review_scrollregion_request")
+        if request is not None:
+            request(depth + 3)
+            return
+        widget = attributes.get("master")
+        if widget is None:
+            return
+
+
 def _focus_scroll_fraction(start, size, view_start, view_size, region_start, region_end, increment):
     """Choose the nearest reachable origin that shows the most of the control."""
     if size <= 0 or view_size <= 1 or region_start >= region_end:

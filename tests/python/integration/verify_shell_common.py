@@ -1151,6 +1151,10 @@ _LOCATED_REVIEW_FAILURES = frozenset({
     "LOCATED_OLD_RESULT_VISIBLE",
     "LOCATED_PRESENT_REVOKED",
     "LOCATED_REENTERED",
+    "LOCATED_REMAP_CONTAINER",
+    "LOCATED_REMAP_REPLAY",
+    "LOCATED_REMAP_SCROLL_SETUP",
+    "LOCATED_REMAP_TOOLBAR",
     "LOCATED_REOPENED_DETAIL",
     "LOCATED_RESULT_TEXT",
     "LOCATED_RESULT_VALUE",
@@ -2399,6 +2403,7 @@ def check_ai_request_review(root, client_type):
               "Source location, mask counts, earlier references and comparison summaries stay local.",
               "REVIEW_TECHNICAL_LABEL")
 
+    review_deadline = time.monotonic() + 6.0
     for dismiss in ("ESCAPE", "REVOKE"):
         existing = set(root.winfo_children())
         timer = None
@@ -2505,6 +2510,15 @@ def check_ai_request_review(root, client_type):
                 "REVIEW_DISMISSAL_FAILED")
         require(dismiss != "REVOKE" or revocation_seen, "REVIEW_REVOCATION_NOT_OBSERVED")
     require(display_language.current() == language, "REVIEW_LANGUAGE_CHANGED")
+    # OpenAI-Codex_SourceCode05: use the unused part of the two existing review deadlines.
+    try:
+        from verify_local_signal_wait import LocalSignalWaitCheckFailure, verify_local_signal_wait
+    except ImportError:
+        raise ShellCheckFailure(stage, "LOCAL_SIGNAL_WAIT_IMPORT", root) from None
+    try:
+        verify_local_signal_wait(root, deadline=review_deadline)
+    except LocalSignalWaitCheckFailure as error:
+        raise ShellCheckFailure(stage, error.args[0], root) from None
 
 
 def check_update_refusal(root, language="en-US"):

@@ -65,6 +65,9 @@ class _Widget:
     def winfo_manager(self):
         return "grid" if self.managed else ""
 
+    def winfo_exists(self):
+        return 1
+
     def winfo_viewable(self):
         return self.master is None or self.managed and self.master.winfo_viewable()
 
@@ -213,6 +216,30 @@ class LocatedActionPanelTests(unittest.TestCase):
         self.assertTrue(self.panel.frame.managed)
         self.assertFalse(self.panel._body.managed)
         self.assertEqual(button.focus_calls + self.panel.toggle.focus_calls, 0)
+        self.cancel.assert_not_called()
+
+    def test_layout_notifications_follow_visible_row_changes_without_moving_focus(self):
+        panel = self.panel
+        changes = []
+        with patch.object(panel_ui, "request_review_scrollregion") as refresh:
+            refresh.side_effect = lambda frame: changes.append((
+                frame, panel._toolbar.managed, panel._body.managed, panel.detail.cget("text"),
+            ))
+            focus = _Widget(self.root)
+            focus.focus_set()
+            panel.set_available(True)
+            panel.set_available(True)
+            panel.toggle.invoke()
+            panel.set_available(False)
+            panel.set_available(True)
+        self.assertEqual(changes, [
+            (panel.frame, True, False, ""),
+            (panel.frame, True, True, "Choose an input source to review."),
+            (panel.frame, False, False, ""),
+            (panel.frame, True, False, ""),
+        ])
+        self.assertIs(self.root.focused, focus)
+        self.review.assert_not_called()
         self.cancel.assert_not_called()
 
     def test_cancel_and_user_collapse_return_focus_only_within_the_owner(self):

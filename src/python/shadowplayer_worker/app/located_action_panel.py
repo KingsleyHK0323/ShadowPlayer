@@ -3,6 +3,7 @@
 from tkinter import ttk
 
 from shadowplayer_worker.app.located_action_review import LocatedActionResult
+from shadowplayer_worker.app.monitor_ui import request_review_scrollregion
 from shadowplayer_worker.app.review_layout import bind_review_actions, bind_review_wrap
 from shadowplayer_worker.teaching.visual_teaching import ACTION_SOURCES
 
@@ -171,10 +172,11 @@ class LocatedActionPanel:
             return
         self._available = available is True
         if not self._available:
-            self.reset()
             self._toolbar.grid_remove()
+            self.reset()
             return
         self._toolbar.grid(row=0, column=0, sticky="ew")
+        self._notify_layout()
 
     def reset(self) -> None:
         """Clear and collapse without moving focus or invoking owner callbacks."""
@@ -184,6 +186,11 @@ class LocatedActionPanel:
         self.toggle.state(("!selected",))
         self._body.grid_remove()
         self.detail.configure(text="")
+        self._notify_layout()
+
+    def _notify_layout(self):
+        if self.frame.winfo_exists() and self.frame.winfo_manager():
+            request_review_scrollregion(self.frame)
 
     def _toggle_panel(self):
         if not self._available:
@@ -198,12 +205,14 @@ class LocatedActionPanel:
         self.toggle.state(("selected",))
         self._body.grid()
         self.detail.configure(text=self._text("choose"))
+        self._notify_layout()
 
     def _show(self, source, message, count=None):
         lines = [self._text(source), message]
         if count is not None:
             lines.append(self._text("count", count))
         self.detail.configure(text="\n".join(lines))
+        self._notify_layout()
 
     def _end(self, source, message, count=None):
         restore_focus = self._focused_in_owner() is self._cancel_button

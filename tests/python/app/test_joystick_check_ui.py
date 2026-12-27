@@ -113,36 +113,57 @@ class JoystickCheckPanelTests(unittest.TestCase):
         panel._fit_holder_height(event)
         panel._holder.configure.assert_called_once_with(height=235)
 
+    # OpenAI-Codex_SourceCode04: drive the one-shot idle callback registered by Start.
     def test_start_reveals_stop_and_first_line_once_in_a_narrow_viewport(self):
         panel = self.fake_panel()
         panel._viewport = viewport = Mock()
-        panel._run = run = Mock(expired=False)
-        panel._reveal_after = "check-reveal"
         panel._reading_line_height = lambda: 20
         viewport.bbox.return_value = (0, 0, 1400, 600)
         viewport.winfo_width.return_value = 220
         viewport.winfo_height.return_value = 120
         viewport.winfo_rootx.return_value = 200
         viewport.winfo_rooty.return_value = 100
-        viewport.canvasx.side_effect = lambda x: x + 120
-        viewport.canvasy.side_effect = lambda y: y + 40
+        origin = {"left": 120, "top": 40}
+        viewport.canvasx.side_effect = lambda x: x + origin["left"]
+        viewport.canvasy.side_effect = lambda y: y + origin["top"]
+        viewport.xview_moveto.side_effect = lambda fraction: origin.update(left=1400 * fraction)
+        viewport.yview_moveto.side_effect = lambda fraction: origin.update(top=600 * fraction)
         panel.frame.winfo_width.return_value = 220
-        panel.frame.winfo_rootx.return_value = 80
-        panel.stop_button.winfo_rooty.return_value = 200
-        panel.reading.winfo_rooty.return_value = 250
+        panel.frame.winfo_rootx.side_effect = lambda: 200 - origin["left"]
+        panel.stop_button.winfo_rooty.side_effect = lambda: 100 + 140 - origin["top"]
+        panel.reading.winfo_rooty.side_effect = lambda: 100 + 190 - origin["top"]
+        run = Mock(expired=False)
+        run.start.return_value = True
+        binding = panel._read_binding.return_value
+        sample = describe_reading(binding, JoystickReading((32767,) * 6, 0, axis_available=(True,) * 6))
+        run.take_result.side_effect = (None, ("reading", sample))
 
-        panel._reveal_started_check(run)
+        with patch.object(joystick_check_ui, "JoystickCheck", return_value=run):
+            panel.start()
+        viewport.xview_moveto.assert_not_called()
+        viewport.yview_moveto.assert_not_called()
+        reveal, = panel.frame.after_idle.call_args.args
+        reveal()
         viewport.xview_moveto.assert_called_once_with(0.0)
         viewport.yview_moveto.assert_called_once_with(90 / 600)
         self.assertIsNone(panel._reveal_after)
+        self.assertLessEqual(origin["left"], 0)
+        self.assertGreaterEqual(origin["left"] + viewport.winfo_width(), 220)
+        self.assertLessEqual(origin["top"], 140)
+        self.assertGreaterEqual(origin["top"] + viewport.winfo_height(), 210)
+        panel.stop_button.focus_set.assert_called_once_with()
 
-        # A later read or the old idle callback cannot undo manual scrolling.
-        run.take_result.return_value = None
-        panel._tick(run)
-        panel._reveal_started_check(run)
+        # Tk has consumed the idle callback. The next reading must respect manual scrolling.
+        origin.update(left=120, top=40)
+        delay, poll = panel.frame.after.call_args.args
+        self.assertGreaterEqual(delay, 100)
+        poll()
+        self.assertIn("Slot 3", panel.reading.configure.call_args.kwargs["text"])
+        self.assertEqual(origin, {"left": 120, "top": 40})
+        panel.frame.after_idle.assert_called_once_with(reveal)
         viewport.xview_moveto.assert_called_once()
         viewport.yview_moveto.assert_called_once()
-        panel.stop_button.focus_set.assert_not_called()
+        panel.stop_button.focus_set.assert_called_once_with()
 
     def test_reveal_geometry_leaves_the_wide_view_unchanged_and_prioritizes_stop_if_too_short(self):
         reveal = joystick_check_ui._reveal_origin

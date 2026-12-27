@@ -425,6 +425,8 @@ try {
             @{ Prefix = 'SEARCH_PICKER_UI_OK'; Expected = 'SEARCH_PICKER_UI_OK'; Stage = 'search_picker' }
             # OpenAI-Codex_SourceCode03: require the exact located-action review receipt.
             @{ Prefix = 'LOCATED_ACTION_UI_OK'; Expected = 'LOCATED_ACTION_UI_OK'; Stage = 'located_action' }
+            # OpenAI-Codex_SourceCode03: require the synthetic local signal wait receipt.
+            @{ Prefix = 'LOCAL_SIGNAL_WAIT_UI_OK'; Expected = 'LOCAL_SIGNAL_WAIT_UI_OK synthetic=1'; Stage = 'local_signal_wait' }
         }
     }
     foreach ($requiredRecord in $requiredSuccessRecords) {

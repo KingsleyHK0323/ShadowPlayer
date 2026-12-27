@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.providers.ai_assist import MultimodalClient, ProviderConfig, provider_defaults
 from shadowplayer_worker.providers.ai_request_preview import (
     REVIEW_ERROR, RequestReviewError, ReviewEpoch, _REVIEW_COPY, _review_text,
-    _show_review, build_request_review,
+    _show_review, build_request_review, review_ai_request,
 )
 from shadowplayer_worker.providers.ollama_local import LocalModelIdentity, VerifiedLocalModel
 
@@ -159,8 +159,12 @@ class Toolkit:
     def __init__(self, drive, fail_cleanup=False):
         self.drive, self.fail_cleanup = drive, fail_cleanup
         self.widgets, self.shown, self.focus, self.timer = [], 0, None, None
-        for kind in ("Toplevel", "Canvas", "Text", "Frame", "Label", "Scrollbar", "Button"):
+        for kind in ("Toplevel", "Canvas", "Text", "Frame", "Label", "Scrollbar", "Button", "Checkbutton"):
             setattr(self, kind, self.factory(kind))
+
+    @staticmethod
+    def BooleanVar(*, master, value):
+        return Mock(get=Mock(return_value=value))
 
     def factory(self, kind):
         return lambda *args, **kwargs: Widget(self, kind, *args, **kwargs)
@@ -174,7 +178,8 @@ class RequestReviewTests(unittest.TestCase):
     def setUp(self):
         # Keep headless lifecycle tests independent of Tk while checking shared tokens.
         self.theme = SimpleNamespace(
-            COLORS={"background": "#123456", "border": "#234567", "focus": "#345678"},
+            COLORS={"background": "#123456", "border": "#234567", "focus": "#345678",
+                    "text": "#456789", "panel": "#56789A"},
             FONT_POINTS={"body": 11}, font_family_for_locale=Mock(return_value="Synthetic font"),
         )
         theme = patch.dict(sys.modules, {"shadowplayer_worker.app.desktop_theme": self.theme})
@@ -360,6 +365,148 @@ class RequestReviewTests(unittest.TestCase):
             tk = Toolkit(drive, fail_cleanup=action == "cleanup")
             with self.subTest(action=action):
                 self.assertIs(_show_review(None, review, lambda: state[0], tk, tk), expected)
+
+    # OpenAI-Codex_SourceCode02: verify the optional local choice on the real dialog path.
+    def test_local_signal_wait_defaults_off_and_uses_the_existing_keyboard_send(self):
+        client = MultimodalClient(config("ollama_local", "text"), transport=Mock())
+        _, review = review_for(client, None, {"dx": 1})
+        cases = (("en-US", False), ("en-US", True), ("en-GB", True),
+                 ("zh-HK", True), ("zh-TW", True), ("zh-CN", True))
+        for code, selected in cases:
+            with self.subTest(code=code, selected=selected):
+                approve = Mock(return_value=True)
+
+                def drive(window):
+                    choice = next(widget for widget in tk.widgets if widget.kind == "Checkbutton")
+                    send = tk.button(_review_text("send", code))
+                    cancel = tk.button(_review_text("cancel", code))
+                    self.assertIs(tk.focus, cancel)
+                    self.assertTrue(choice.visible)
+                    self.assertIs(choice.options["takefocus"], True)
+                    self.assertIs(choice.options["variable"].get(), False)
+                    self.assertEqual(choice.options["text"], _review_text("more_time", code))
+                    self.assertTrue(any(
+                        widget.kind == "Label" and widget.options.get("text") == _review_text("wait", code)
+                        for widget in tk.widgets
+                    ))
+                    self.assertIs(send.master, cancel.master)
+                    self.assertIs(send.master.master, window)
+                    viewport = next(widget for widget in tk.widgets if widget.kind == "Canvas")
+                    viewport.bindings["<Configure>"](SimpleNamespace(width=300))
+                    self.assertEqual(choice.options["wraplength"], 226)
+                    self.assertTrue(send.visible and cancel.visible)
+                    choice.focus_set()
+                    self.assertNotIn("<Return>", window.bindings)
+                    approve.assert_not_called()
+                    choice.options["variable"].get.return_value = selected
+                    send.focus_set()
+                    self.assertEqual(send.bindings["<Return>"](SimpleNamespace(widget=send)), "break")
+
+                tk = Toolkit(drive)
+                with patch("shadowplayer_worker.app.display_language.current", return_value=code):
+                    self.assertIs(_show_review(
+                        None, review, lambda: True, tk, tk, on_extend_local_signal=approve,
+                    ), True)
+                if selected:
+                    approve.assert_called_once_with(review)
+                    self.assertIs(approve.call_args.args[0], review)
+                else:
+                    approve.assert_not_called()
+
+    def test_local_signal_wait_rejects_stale_cancelled_or_unapproved_selection(self):
+        client = MultimodalClient(config("ollama_local", "text"), transport=Mock())
+        _, review = review_for(client, None, {"dx": 1})
+        for case in (
+            "false", "none", "truthy", "exception", "stale", "current exception",
+            "revoked by callback", "cancel", "escape", "window close", "reentrant send",
+        ):
+            with self.subTest(case=case):
+                current = Mock(return_value=True)
+
+                def approve_callback(_review):
+                    if case == "exception":
+                        raise RuntimeError("Synthetic extension failure")
+                    if case == "revoked by callback":
+                        current.return_value = False
+                    if case == "reentrant send" and approve.call_count == 1:
+                        tk.button("Send this request once").options["command"]()
+                    return {"false": False, "none": None, "truthy": 1}.get(case, True)
+
+                approve = Mock(side_effect=approve_callback)
+
+                def drive(window):
+                    choice = next(widget for widget in tk.widgets if widget.kind == "Checkbutton")
+                    choice.options["variable"].get.return_value = True
+                    send = tk.button("Send this request once").options["command"]
+                    if case == "stale":
+                        current.return_value = False
+                    elif case == "current exception":
+                        current.side_effect = RuntimeError("Synthetic current check failure")
+                    if case == "cancel":
+                        tk.button("Cancel").options["command"]()
+                    elif case == "escape":
+                        window.bindings["<Escape>"](None)
+                    elif case == "window close":
+                        window.protocols["WM_DELETE_WINDOW"]()
+                    send()
+                    send()
+
+                tk = Toolkit(drive)
+                result = _show_review(None, review, current, tk, tk, on_extend_local_signal=approve)
+                self.assertIs(result, case == "reentrant send")
+                choice = next(widget for widget in tk.widgets if widget.kind == "Checkbutton")
+                self.assertIs(choice.options["variable"].get(), True)
+                self.assertTrue(next(widget for widget in tk.widgets if widget.kind == "Toplevel").destroyed)
+                self.assertIsNone(tk.timer)
+                if case in ("stale", "current exception", "cancel", "escape", "window close"):
+                    approve.assert_not_called()
+                else:
+                    approve.assert_called_once_with(review)
+
+    def test_local_signal_wait_callback_is_forwarded_only_for_eligible_reviews(self):
+        client = MultimodalClient(config("ollama_local", "text"), transport=Mock())
+        _, review = review_for(client, None, {"dx": 1})
+        approve = Mock(return_value=True)
+        current = Mock(return_value=True)
+        for changed, callback in (
+            (review, approve), (review, None), (review, True),
+            (replace(review, recipient="Custom endpoint"), approve),
+            (replace(review, mode="cloud"), approve),
+            (replace(review, modality="vision"), approve),
+            (replace(review, purpose="scope_reading"), approve),
+            (replace(review, image_png=b"synthetic"), approve),
+            (replace(review, image_bytes=1), approve),
+        ):
+            with self.subTest(purpose=changed.purpose, modality=changed.modality, mode=changed.mode), patch(
+                "shadowplayer_worker.providers.ai_request_preview._show_review", return_value=False,
+            ) as show:
+                review_ai_request(None, changed, is_current=current, on_extend_local_signal=callback)
+                show.assert_called_once()
+                expected = (
+                    {"on_extend_local_signal": approve} if changed is review and callback is approve else {}
+                )
+                self.assertEqual(show.call_args.kwargs, {"make_historical_wait_selection": None, **expected})
+
+    def test_historical_review_keeps_its_own_wait_selection_when_local_extension_is_supplied(self):
+        client = MultimodalClient(config("ollama_local", "text"), transport=Mock())
+        _, review = review_for(client, None, {"dx": 1, "dy": 2}, purpose="historical_review")
+        token = object()
+        historical = Mock(return_value=token)
+        local = Mock(return_value=True)
+
+        def drive(_window):
+            choice, = (widget for widget in tk.widgets if widget.kind == "Checkbutton")
+            self.assertIs(choice.options["variable"].get(), False)
+            choice.options["variable"].get.return_value = True
+            tk.button("Send this request once").options["command"]()
+
+        tk = Toolkit(drive)
+        self.assertIs(_show_review(
+            None, review, lambda: True, tk, tk, make_historical_wait_selection=historical,
+            on_extend_local_signal=local,
+        ), token)
+        historical.assert_called_once_with(review, True)
+        local.assert_not_called()
 
     def test_invalidated_review_never_opens(self):
         client = MultimodalClient(config("custom", "text"), transport=lambda *_a, **_k: self.fail())

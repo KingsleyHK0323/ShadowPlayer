@@ -4,6 +4,7 @@ import ast
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import Mock, call
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.practice import visual_play
@@ -65,7 +66,9 @@ class InputSettingsLayoutTests(unittest.TestCase):
         status_pack = source.index('input_status_label.pack(fill="x", anchor="w")')
         self.assertLess(button_row_pack, status_pack)
         self.assertIn('ttk.Button(button_row, text="Apply", command=apply_settings)', source)
-        self.assertIn('ttk.Button(button_row, text="Cancel", command=dialog.destroy)', source)
+        self.assertIn('ttk.Button(button_row, text="Cancel", command=cancel_settings, default="active")', source)
+        self.assertIn('dialog.protocol("WM_DELETE_WINDOW", cancel_settings)', source)
+        self.assertIn('dialog.bind("<Escape>", escape_settings, add="+")', source)
         self.assertIn('bind_training_text(apply_button, "Apply")', source)
         self.assertIn('bind_training_text(cancel_button, "Cancel")', source)
         self.assertIn(
@@ -81,6 +84,38 @@ class InputSettingsLayoutTests(unittest.TestCase):
         self.assertIn('dialog.geometry(f"{width}x{height}+{left}+{top}")', source)
         self.assertIn("dialog.minsize(min(width, 760), min(height, 480))", source)
         self.assertNotIn("footer = ttk.Frame(settings_body)", source)
+
+        # OpenAI-Codex_SourceCode04: Escape stops a running diagnostic before it can close the dialog.
+        cancel_callbacks = [
+            node for node in dialog.body if isinstance(node, ast.FunctionDef)
+            and node.name in ("cancel_settings", "escape_settings")
+        ]
+        self.assertCountEqual([node.name for node in cancel_callbacks], ("cancel_settings", "escape_settings"))
+        effects = Mock()
+        effects.diagnostic.active = True
+
+        def stop(**_options):
+            effects.diagnostic.active = False
+
+        effects.diagnostic.stop.side_effect = stop
+        namespace = {
+            "diagnostic": effects.diagnostic,
+            "dialog": effects.dialog,
+            "input_session": effects.input_session,
+            "input_status": effects.input_status,
+            "apply_settings": effects.apply_settings,
+        }
+        callbacks = ast.Module(body=cancel_callbacks, type_ignores=[])
+        exec(compile(callbacks, visual_play.__file__, "exec"), namespace)
+        escape = namespace["escape_settings"]
+        self.assertEqual(escape(None), "break")
+        self.assertEqual(effects.mock_calls, [call.diagnostic.stop()])
+        self.assertEqual(escape(None), "break")
+        self.assertEqual(effects.mock_calls, [
+            call.diagnostic.stop(),
+            call.diagnostic.stop(render=False),
+            call.dialog.destroy(),
+        ])
 
 
 # Signature: OpenAI-Codex

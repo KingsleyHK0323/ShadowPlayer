@@ -30,6 +30,9 @@ from urllib.parse import urlsplit
 import uuid
 import webbrowser
 
+from shadowplayer_worker.providers.ai_assist import (
+    LOCAL_SIGNAL_EXTENDED_APP_WAIT_SECONDS, LocalSignalWaitSelection,
+)
 from shadowplayer_worker.providers.ollama_local import (
     LocalModelIdentity, OllamaLocalClient, OllamaLocalError, VerifiedLocalModel,
 )
@@ -3670,12 +3673,36 @@ class AIRequestMailbox:
         self._send_authorized = False
         self._clock = clock
         self._deadline = None
+        self._local_signal_wait = None
+
+    def bind_local_signal_wait(self, selection, cancel_selection):
+        if type(selection) is not LocalSignalWaitSelection or not callable(cancel_selection):
+            return False
+        with self._lock:
+            if self._cancelled or self._deadline is not None or self._local_signal_wait is not None:
+                return False
+            self._local_signal_wait = (selection, cancel_selection)
+            return True
+
+    def revoke_local_signal_wait(self):
+        with self._lock:
+            pending, self._local_signal_wait = self._local_signal_wait, None
+        if pending is not None:
+            selection, cancel_selection = pending
+            try:
+                cancel_selection(selection)
+            except Exception:
+                # The mailbox and send gate still reject cancelled work.
+                pass
 
     def start_review_deadline(self):
-        # Only the UI owner starts the clock, before it schedules polling or the worker.
-        if self._deadline is not None:
-            raise RuntimeError("The AI review deadline was already started")
-        self._deadline = self._clock() + _AI_REVIEW_TIMEOUT
+        # OpenAI-Codex_SourceCode01: the UI owner starts the clock at strict Send confirmation.
+        with self._lock:
+            if self._deadline is not None:
+                raise RuntimeError("The AI review deadline was already started")
+            duration = (LOCAL_SIGNAL_EXTENDED_APP_WAIT_SECONDS if self._local_signal_wait is not None
+                        else _AI_REVIEW_TIMEOUT)
+            self._deadline = self._clock() + duration
 
     def deadline_reached(self):
         return self._deadline is not None and self._clock() >= self._deadline
@@ -3695,7 +3722,9 @@ class AIRequestMailbox:
     def cancel(self):
         with self._lock:
             self._cancelled = True
-            return self._send_authorized
+            sent = self._send_authorized
+        self.revoke_local_signal_wait()
+        return sent
 
     def authorize_send(self, authorizer):
         if not callable(authorizer):
@@ -6616,12 +6645,8 @@ def main(argv=None, *, _dpi_context_active=False):
     monitor_scroll_window = monitor_scroll_canvas.create_window(
         (0, 0), window=monitor_content, anchor="nw",
     )
-    monitor_content.bind(
-        "<Configure>",
-        lambda _event: monitor_scroll_canvas.configure(
-            scrollregion=monitor_scroll_canvas.bbox("all"),
-        ),
-    )
+    # OpenAI-Codex_SourceCode05: reconcile the extent even when the embedded body is unmapped.
+    monitor_ui.bind_review_scrollregion(monitor_scroll_canvas, monitor_content, monitor_scroll_window)
     outer = ttk.Frame(monitor_content, style="Shell.TFrame")
     outer.pack(fill="both", expand=True, padx=10, pady=(10, 0))
     outer.columnconfigure(0, weight=15, minsize=220)
@@ -22763,9 +22788,66 @@ def main(argv=None, *, _dpi_context_active=False):
                 and (request_config.modality != "vision" or vision_scope_reviewed.get() is True)
             )
 
-        confirmed = review_ai_request(root, request_review, is_current=review_is_current)
-        if confirmed is True:
-            mailbox.start_review_deadline()
+        def send_scope_is_current():
+            return (not mailbox.deadline_reached() and request_scope_is_current()
+                    and not mailbox.deadline_reached())
+
+        local_signal_wait_requested = False
+        local_signal_wait_selection = None
+
+        def extend_local_signal_wait(review):
+            nonlocal local_signal_wait_requested, local_signal_wait_selection
+            if local_signal_wait_requested:
+                local_signal_wait_selection = None
+                mailbox.revoke_local_signal_wait()
+                return False
+            local_signal_wait_requested = True
+            try:
+                if review is not request_review or not review_is_current():
+                    return False
+                selection = select_wait(
+                    prepared_request, proof=request_local_model_proof,
+                    preflight_is_current=send_scope_is_current,
+                )
+                if type(selection) is not LocalSignalWaitSelection:
+                    return False
+                if not mailbox.bind_local_signal_wait(selection, cancel_wait):
+                    cancel_wait(selection)
+                    return False
+                if review_is_current():
+                    local_signal_wait_selection = selection
+                    return True
+            except Exception:
+                pass
+            mailbox.revoke_local_signal_wait()
+            return False
+
+        review_options = {}
+        if (purpose == "signal_review" and request_config.provider == "ollama_local"
+                and getattr(request_config, "mode", None) == "local" and request_config.modality == "text"
+                and image_png is None and not request_config.api_key
+                and isinstance(request_local_model_proof, VerifiedLocalModel)
+                and "completion" in request_local_model_proof.capabilities):
+            try:
+                can_extend = getattr(request_client, "can_extend_local_signal_wait", None)
+                select_wait = getattr(request_client, "select_local_signal_wait", None)
+                cancel_wait = getattr(request_client, "cancel_local_signal_wait", None)
+                if (callable(can_extend) and callable(select_wait) and callable(cancel_wait)
+                        and can_extend(prepared_request, proof=request_local_model_proof) is True):
+                    review_options["on_extend_local_signal"] = extend_local_signal_wait
+            except Exception:
+                pass
+
+        try:
+            confirmed = review_ai_request(root, request_review, is_current=review_is_current, **review_options)
+            if confirmed is True:
+                mailbox.start_review_deadline()
+        except Exception:
+            confirmed = False
+        if local_signal_wait_requested and local_signal_wait_selection is None:
+            confirmed = False
+        if confirmed is not True:
+            mailbox.revoke_local_signal_wait()
 
         if not request_scope_is_current():
             if expire_ai_review(mailbox):
@@ -22846,12 +22928,9 @@ def main(argv=None, *, _dpi_context_active=False):
                     pass
             return
 
-        def send_scope_is_current():
-            return (not mailbox.deadline_reached() and request_scope_is_current()
-                    and not mailbox.deadline_reached())
-
         def report_review_transport_busy():
             ai_send_gate.revoke(request_token)
+            mailbox.revoke_local_signal_wait()
             mailbox.publish((request_token, None, None, _AI_REVIEW_ENDPOINT_BUSY))
 
         def request_once():
@@ -22895,6 +22974,9 @@ def main(argv=None, *, _dpi_context_active=False):
                         if not sent:
                             ai_send_gate.revoke(request_token)
 
+                wait_options = {}
+                if local_signal_wait_selection is not None:
+                    wait_options["local_signal_wait_selection"] = local_signal_wait_selection
                 result = request_client.inspect(
                     image_png, context, confirmed=True,
                     purpose=purpose,
@@ -22909,6 +22991,7 @@ def main(argv=None, *, _dpi_context_active=False):
                         if isinstance(request_local_model_proof, VerifiedLocalModel) else None
                     ),
                     authorize_send=authorize_after_preflight,
+                    **wait_options,
                 )
                 if mailbox.deadline_reached():
                     return
@@ -22936,6 +23019,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 entry = (request_token, None, None, safe_detail)
             finally:
                 try:
+                    mailbox.revoke_local_signal_wait()
                     if entry is not None:
                         mailbox.publish(entry)
                 finally:

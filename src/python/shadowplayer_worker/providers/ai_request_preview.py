@@ -326,13 +326,26 @@ def build_request_review(prepared, image_png, *, config, context, purpose,
     raise RequestReviewError(REVIEW_ERROR) from None
 
 
+# OpenAI-Codex_SourceCode02: only the owner can opt in for a local text review.
+def _local_signal_wait_options(review, callback):
+    if (isinstance(review, RequestReview) and callable(callback)
+            and (review.recipient, review.mode, review.purpose, review.modality)
+            == ("Ollama local", "local", "signal_review", "text")
+            and review.image_png is None and review.image_size is None
+            and type(review.image_bytes) is int and review.image_bytes == 0
+            and review.image_sha256 is None):
+        return {"on_extend_local_signal": callback}
+    return {}
+
+
 def review_ai_request(parent, review, *, is_current,
-                      make_historical_wait_selection=None):
+                      make_historical_wait_selection=None, on_extend_local_signal=None):
     """Review one request and return its explicit approval result.
 
     A normal request returns True only after its send click. Historical review
-    returns the one-shot wait selection created by its send click. Declined,
-    stale, or invalid reviews return False.
+    returns the one-shot wait selection created by its send click. If a local
+    Signal Catch review opts in, its owner must approve the extension by returning
+    True from on_extend_local_signal. Declined, stale, or invalid reviews return False.
 
     Call on the UI thread. The caller must recheck its own authorization after
     this returns and before arming its existing one-shot send gate.
@@ -349,13 +362,14 @@ def review_ai_request(parent, review, *, is_current,
         return _show_review(
             parent, review, is_current, tk, ttk,
             make_historical_wait_selection=make_historical_wait_selection,
+            **_local_signal_wait_options(review, on_extend_local_signal),
         )
     except Exception:
         return False
 
 
 def _show_review(parent, review, is_current, tk, ttk, image_tools=None, *,
-                 make_historical_wait_selection=None):
+                 make_historical_wait_selection=None, on_extend_local_signal=None):
     """The toolkit arguments allow lifecycle tests without a Tk window."""
     if not _dialog_lock.acquire(blocking=False):
         return False
@@ -363,6 +377,7 @@ def _show_review(parent, review, is_current, tk, ttk, image_tools=None, *,
         return _run_review(
             parent, review, is_current, tk, ttk, image_tools,
             make_historical_wait_selection=make_historical_wait_selection,
+            **_local_signal_wait_options(review, on_extend_local_signal),
         )
     finally:
         _dialog_lock.release()
@@ -380,7 +395,7 @@ def _review_font(window, language, font_family_for_locale, size):
 
 
 def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
-                make_historical_wait_selection=None):
+                make_historical_wait_selection=None, on_extend_local_signal=None):
     from ..app import display_language
     from ..app.desktop_theme import COLORS, FONT_POINTS, font_family_for_locale
 
@@ -398,6 +413,8 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
     previous_focus = None
     restore_focus = False
     historical_wait = None
+    local_signal_wait = local_signal_choice = None
+    local_signal_confirming = False
 
     def current():
         try:
@@ -586,6 +603,19 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
                 takefocus=True,
             )
             wait_choice.grid(row=10, column=0, sticky="w", pady=3)
+        elif on_extend_local_signal is not None:
+            label(tr("wait"), 9)
+            local_signal_wait = tk.BooleanVar(master=window, value=False)
+            local_signal_choice = tk.Checkbutton(
+                content, name="extend_local_signal_wait", text=tr("more_time"),
+                variable=local_signal_wait, takefocus=True, font=review_font, justify="left", anchor="w",
+                wraplength=max(1, width - 72), background=COLORS["background"],
+                foreground=COLORS["text"], activebackground=COLORS["background"],
+                activeforeground=COLORS["text"], selectcolor=COLORS["panel"],
+                highlightthickness=1, highlightbackground=COLORS["background"],
+                highlightcolor=COLORS["focus"],
+            )
+            local_signal_choice.grid(row=10, column=0, sticky="ew", pady=3)
         if review.image_png is None:
             label(tr("no_image"), 11)
         else:
@@ -726,6 +756,8 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
                 viewport.itemconfigure(content_id, width=interior_width)
                 for widget in labels:
                     widget.configure(wraplength=max(100, interior_width - 30))
+                if local_signal_choice is not None:
+                    local_signal_choice.configure(wraplength=max(1, interior_width - 72))
             except Exception:
                 failed = True
                 close()
@@ -737,10 +769,25 @@ def _run_review(parent, review, is_current, tk, ttk, image_tools, *,
         cancel = ttk.Button(footer, text=tr("cancel"), command=close, default="active", takefocus=True)
         cancel.grid(row=0, column=0, sticky="ew", pady=2)
         def confirm_send():
-            if closed or not image_ready or not current():
+            nonlocal local_signal_confirming
+            if closed or local_signal_confirming:
+                return
+            local_signal_confirming = local_signal_wait is not None
+            if not image_ready or not current() or closed:
                 close()
                 return
             if review.purpose != "historical_review":
+                try:
+                    if local_signal_wait is not None:
+                        extended = local_signal_wait.get()
+                        if type(extended) is not bool or (
+                            extended and (not current() or closed or on_extend_local_signal(review) is not True)
+                        ):
+                            close()
+                            return
+                except Exception:
+                    close()
+                    return
                 close(True)
                 return
             try:

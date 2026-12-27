@@ -54,6 +54,9 @@ class HistoricalEndpointGuardTests(unittest.TestCase):
         result = object()
 
         def inspect(*_args, **kwargs):
+            # OpenAI-Codex_SourceCode01: the ordinary fixture uses the original provider arguments.
+            if kind == "ordinary":
+                self.assertNotIn("local_signal_wait_selection", kwargs)
             self.assertFalse(self.endpoint_lock.locked())
             self.assertIn(key, self.endpoints)
             self.assertIs(kwargs["preflight_is_current"](), True)
@@ -90,7 +93,7 @@ class HistoricalEndpointGuardTests(unittest.TestCase):
         else:
             environment.update(
                 request_client=client, send_scope_is_current=lambda: not mailbox.deadline_reached(),
-                purpose="signal_review", request_local_model_proof=None,
+                purpose="signal_review", request_local_model_proof=None, local_signal_wait_selection=None,
                 VerifiedLocalModel=VerifiedLocalModel, authorize_ai_transport=authorize,
                 api=object(), request_target=object(), request_source=object(),
                 request_visual_source_is_current=lambda: True,

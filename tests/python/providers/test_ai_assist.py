@@ -23,6 +23,9 @@ from shadowplayer_worker.providers.ai_assist import (
     MultimodalClient as _MultimodalClient,
     HistoricalReviewFailure,
     HistoricalReviewFailureCode,
+    LOCAL_SIGNAL_EXTENDED_APP_WAIT_SECONDS,
+    LOCAL_SIGNAL_EXTENDED_TRANSPORT_TIMEOUT_SECONDS,
+    LocalSignalWaitSelection,
     MAX_RESPONSE_BYTES,
     ProviderConfig,
     ProviderError,
@@ -34,7 +37,7 @@ from shadowplayer_worker.providers.ai_assist import (
     default_model_selection, model_selection_display, model_selection_value,
 )
 from shadowplayer_worker.providers.ollama_local import (
-    LocalModelIdentity, OllamaLocalClient, OllamaLocalError,
+    LocalModelIdentity, OllamaLocalClient, OllamaLocalError, VerifiedLocalModel,
 )
 from shadowplayer_worker.learning.play_style import PlayStyle
 from shadowplayer_worker.app.scope_preview import AnalysisSession, OneShotSendGate
@@ -2479,6 +2482,227 @@ class OllamaLocalChatHttpTests(unittest.TestCase):
                 response.close.assert_called_once_with()
                 authorize.assert_called_once_with()
                 transport.assert_called_once()
+
+
+class LocalSignalWaitTests(unittest.TestCase):
+    """Exercise the one-shot local wait with no network or UI. OpenAI-Codex_SourceCode03."""
+
+    def setUp(self):
+        self.context = {"dx": 0, "dy": 1}
+        self.config = ProviderConfig(
+            "local", PROVIDER_DEFAULTS["ollama_local"][1], "offline:latest", provider="ollama_local",
+        )
+        self.proof = VerifiedLocalModel(
+            LocalModelIdentity(self.config.model, "a" * 64, 1024),
+            ("completion",), self.config.modality, self.config.endpoint,
+        )
+        self.verifier = Mock()
+        self.authorize = Mock(return_value=True)
+        self.current = Mock(return_value=True)
+        self.transport = Mock(return_value=FakeResponse(json.dumps({
+            "model": self.config.model, "done": True,
+            "message": {"role": "assistant", "content": json.dumps({
+                "suggestion": {"action": "stay", "reason": "Synthetic observation.", "confidence": .9},
+            })},
+        }).encode("utf-8")))
+        self.client = _MultimodalClient(self.config, self.transport, local_verifier=self.verifier)
+        self.prepared = self.client.prepare_request(None, self.context)
+
+    def select(self, prepared=None):
+        return self.client.select_local_signal_wait(
+            self.prepared if prepared is None else prepared,
+            proof=self.proof, preflight_is_current=self.current,
+        )
+
+    def inspect(self, prepared=None, **overrides):
+        options = {
+            "confirmed": True,
+            "prepared_request": self.prepared if prepared is None else prepared,
+            "preflight_is_current": self.current, "local_expected_identity": self.proof.identity,
+            "local_expected_endpoint": self.proof.endpoint, "authorize_send": self.authorize,
+        }
+        options.update(overrides)
+        return self.client.inspect(None, self.context, **options)
+
+    def assert_no_dispatch(self):
+        self.verifier.verify_model.assert_not_called()
+        self.authorize.assert_not_called()
+        self.transport.assert_not_called()
+
+    def test_default_and_extended_wait_send_the_same_body_after_metadata_and_consent(self):
+        phases = []
+        self.verifier.verify_model.side_effect = lambda *_args, **_kwargs: phases.append("metadata")
+        self.authorize.side_effect = lambda: phases.append("authorize") or True
+        response = self.transport.return_value
+        self.transport.side_effect = lambda *_args, **_kwargs: phases.append("chat") or response
+
+        self.assertEqual(self.inspect().suggestion.action, "stay")
+        later = self.client.prepare_request(None, self.context)
+        self.assertIs(self.client.can_extend_local_signal_wait(later, proof=self.proof), True)
+        selection = self.select(later)
+        self.assertIs(type(selection), LocalSignalWaitSelection)
+        self.assertIsNone(self.select(later))
+        self.assertEqual(self.inspect(later, local_signal_wait_selection=selection).suggestion.action, "stay")
+
+        calls = self.transport.call_args_list
+        self.assertEqual([call.kwargs["timeout"] for call in calls], [20, 60])
+        self.assertEqual(LOCAL_SIGNAL_EXTENDED_TRANSPORT_TIMEOUT_SECONDS, 60)
+        self.assertEqual(LOCAL_SIGNAL_EXTENDED_APP_WAIT_SECONDS, 70.0)
+        self.assertEqual([call.args[0].data for call in calls], [self.prepared.body, later.body])
+        self.assertEqual(self.prepared.body, later.body)
+        self.assertEqual(phases, ["metadata", "authorize", "chat"] * 2)
+
+    def test_wrong_or_omitted_selection_is_rejected_before_metadata_and_cannot_replay_after_a_send(self):
+        selection = self.select()
+        other = self.client.prepare_request(None, self.context)
+        for prepared, overrides in (
+            (self.prepared, {}),
+            (self.prepared, {"local_signal_wait_selection": 60}),
+            (self.prepared, {"local_signal_wait_selection": LocalSignalWaitSelection()}),
+            (self.prepared, {"local_signal_wait_selection": selection, "historical_wait_selection": object()}),
+            (self.prepared, {"local_signal_wait_selection": selection, "preflight_is_current": lambda: True}),
+            (self.prepared, {"local_signal_wait_selection": selection,
+                             "local_expected_identity": replace(self.proof.identity)}),
+            (self.prepared, {"local_signal_wait_selection": selection,
+                             "local_expected_endpoint": "http://127.0.0.1:11435/api/chat"}),
+            (other, {"local_signal_wait_selection": selection}),
+        ):
+            with self.subTest(overrides=tuple(overrides)), self.assertRaisesRegex(ProviderError, "extended local wait"):
+                self.inspect(prepared, **overrides)
+        self.assert_no_dispatch()
+        self.assertFalse(self.client.cancel_local_signal_wait(LocalSignalWaitSelection()))
+
+        self.inspect(local_signal_wait_selection=selection)
+        for replay in (None, selection):
+            with self.assertRaisesRegex(ProviderError, "extended local wait"):
+                self.inspect(local_signal_wait_selection=replay)
+        self.verifier.verify_model.assert_called_once()
+        self.authorize.assert_called_once_with()
+        self.transport.assert_called_once()
+
+    def test_preflight_must_be_strictly_current_for_selection_and_metadata(self):
+        for value in (False, 1, None):
+            self.current.return_value = value
+            self.assertIsNone(self.select())
+        self.current.return_value = True
+        selection = self.select()
+        self.assertIs(type(selection), LocalSignalWaitSelection)
+        self.current.return_value = False
+        with self.assertRaisesRegex(ProviderError, "extended local wait"):
+            self.inspect(local_signal_wait_selection=selection)
+        self.current.return_value = True
+        for replay in (None, selection):
+            with self.assertRaisesRegex(ProviderError, "extended local wait"):
+                self.inspect(local_signal_wait_selection=replay)
+        self.assert_no_dispatch()
+
+    def test_metadata_failure_preserves_the_gate_and_invalidates_extended_preview(self):
+        selection = self.select()
+        self.verifier.verify_model.side_effect = OllamaLocalError("Synthetic model check failure")
+        with self.assertRaises(ProviderError):
+            self.inspect(local_signal_wait_selection=selection)
+        for replay in (None, selection):
+            with self.assertRaisesRegex(ProviderError, "extended local wait"):
+                self.inspect(local_signal_wait_selection=replay)
+        self.verifier.verify_model.assert_called_once()
+        self.authorize.assert_not_called()
+        self.transport.assert_not_called()
+
+    def test_competing_inspections_cannot_select_again_or_downgrade_during_metadata(self):
+        for extended in (False, True):
+            with self.subTest(extended=extended):
+                prepared = self.client.prepare_request(None, self.context)
+                selection = self.select(prepared) if extended else None
+                self.verifier.reset_mock()
+                self.authorize.reset_mock()
+                self.transport.reset_mock()
+
+                def compete(*_args, **_kwargs):
+                    self.assertFalse(self.client._prepared_lock.locked())
+                    self.assertIs(self.client.can_extend_local_signal_wait(prepared, proof=self.proof), False)
+                    self.assertIsNone(self.select(prepared))
+                    for competing_selection in (None, selection):
+                        with self.assertRaisesRegex(ProviderError, "extended local wait"):
+                            self.inspect(prepared, local_signal_wait_selection=competing_selection)
+
+                self.verifier.verify_model.side_effect = compete
+                self.inspect(prepared, local_signal_wait_selection=selection)
+                self.verifier.verify_model.assert_called_once()
+                self.authorize.assert_called_once_with()
+                self.transport.assert_called_once()
+
+    def test_cancel_before_metadata_disables_both_extended_and_default_send(self):
+        selection = self.select()
+        self.assertTrue(self.client.cancel_local_signal_wait(selection))
+        self.assertFalse(self.client.cancel_local_signal_wait(selection))
+        for replay in (None, selection):
+            with self.assertRaisesRegex(ProviderError, "extended local wait"):
+                self.inspect(local_signal_wait_selection=replay)
+        self.assert_no_dispatch()
+
+    def test_cancel_during_authorization_stops_the_uncommitted_send(self):
+        selection = self.select()
+
+        def cancel_then_authorize():
+            self.assertFalse(self.client._prepared_lock.locked())
+            self.assertTrue(self.client.cancel_local_signal_wait(selection))
+            return True
+
+        self.authorize.side_effect = cancel_then_authorize
+        with self.assertRaisesRegex(ProviderError, "extended local wait"):
+            self.inspect(local_signal_wait_selection=selection)
+        self.verifier.verify_model.assert_called_once()
+        self.authorize.assert_called_once_with()
+        self.transport.assert_not_called()
+
+    def test_ineligible_provider_purpose_and_proof_cannot_select(self):
+        for client, request, proof in (
+            (self.client, self.client.prepare_request(None, self.context, purpose="historical_review"), self.proof),
+            (self.client, self.prepared, replace(self.proof, capabilities=("tools",))),
+            (self.client, self.prepared, replace(self.proof, endpoint="http://127.0.0.1:11435/api/chat")),
+            (self.client, self.prepared, replace(self.proof, modality="vision")),
+            (self.client, replace(self.prepared), self.proof),
+        ):
+            with self.subTest(purpose=request.purpose, proof_type=type(proof)):
+                self.assertIs(client.can_extend_local_signal_wait(request, proof=proof), False)
+                self.assertIsNone(client.select_local_signal_wait(request, proof=proof, preflight_is_current=self.current))
+
+        config = ProviderConfig(
+            "cloud", PROVIDER_DEFAULTS["openai"][1], "offline", "synthetic-test-key", provider="openai",
+        )
+        cloud = _MultimodalClient(config, self.transport)
+        prepared = cloud.prepare_request(None, self.context)
+        self.assertIs(cloud.can_extend_local_signal_wait(prepared, proof=self.proof), False)
+        selection = self.select()
+        self.assertIs(type(selection), LocalSignalWaitSelection)
+        with self.assertRaisesRegex(ProviderError, "extended local wait"):
+            cloud.inspect(None, self.context, confirmed=True, prepared_request=prepared,
+                          local_signal_wait_selection=selection)
+
+        historical = self.client.prepare_request(None, self.context, purpose="historical_review")
+        with self.assertRaisesRegex(ProviderError, "extended local wait"):
+            self.inspect(historical, purpose="historical_review", local_signal_wait_selection=selection)
+        self.assert_no_dispatch()
+
+    @unittest.skipIf(Image is None, "Vision checks require Pillow")
+    def test_local_vision_cannot_select_or_use_local_text_wait(self):
+        selection = self.select()
+        vision_config = replace(self.config, model="llava:7b", modality="vision")
+        vision = _MultimodalClient(vision_config, self.transport, local_verifier=self.verifier)
+        vision_proof = VerifiedLocalModel(
+            LocalModelIdentity(vision_config.model, "b" * 64, 1024),
+            ("completion", "vision"), "vision", vision_config.endpoint,
+        )
+        image = png()
+        prepared = vision.prepare_request(image, self.context)
+        self.assertIs(vision.can_extend_local_signal_wait(prepared, proof=vision_proof), False)
+        self.assertIsNone(vision.select_local_signal_wait(
+            prepared, proof=vision_proof, preflight_is_current=self.current,
+        ))
+        with self.assertRaisesRegex(ProviderError, "extended local wait"):
+            vision.inspect(image, self.context, confirmed=True, prepared_request=prepared,
+                           local_signal_wait_selection=selection)
+        self.assert_no_dispatch()
 
 
 class OllamaEndpointValidationTests(unittest.TestCase):

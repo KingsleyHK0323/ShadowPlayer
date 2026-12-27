@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 import hashlib
@@ -24,7 +25,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from shadowplayer_worker.perception.scope_reading import SCENE_KINDS
 from shadowplayer_worker.providers.ollama_local import (
     LocalModelIdentity, OllamaLocalClient, OllamaLocalError,
-    OllamaLocalDiagnosticReason, OllamaLocalErrorCode,
+    OllamaLocalDiagnosticReason, OllamaLocalErrorCode, VerifiedLocalModel,
     has_cloud_model_marker, is_local_model_reference,
     ollama_local_diagnostic_message, validate_local_endpoint,
 )
@@ -35,6 +36,9 @@ from shadowplayer_worker.privacy.verified_storage import write_verified_exclusiv
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_RESPONSE_BYTES = 256 * 1024
 MAX_TIMEOUT_SECONDS = 20
+LOCAL_SIGNAL_EXTENDED_TRANSPORT_TIMEOUT_SECONDS = 60
+LOCAL_SIGNAL_EXTENDED_APP_WAIT_SECONDS = 70.0
+_LOCAL_SIGNAL_WAIT_ERROR = "The extended local wait could not be verified. No request was sent."
 ALLOWED_ACTIONS = {"left": -1, "stay": 0, "right": 1}
 HISTORICAL_REVIEW_PURPOSE = "historical_review"
 ALLOWED_EVENTS = {
@@ -408,6 +412,22 @@ class PreparedAIRequest:
             "body_bytes": len(self.body),
             "body_sha256": self.body_sha256,
         }
+
+
+class LocalSignalWaitSelection:
+    """Opaque one-shot local wait selection. OpenAI-Codex_SourceCode03."""
+
+    __slots__ = ()
+
+
+@dataclass(slots=True)
+class _PreparedRequestState:
+    reference: weakref.ReferenceType[PreparedAIRequest]
+    selection: LocalSignalWaitSelection | None = None
+    proof: weakref.ReferenceType[VerifiedLocalModel] | None = None
+    preflight: weakref.ReferenceType[Callable[[], bool]] | None = None
+    inspecting: bool = False
+    claimed: bool = False
 
 
 @dataclass(frozen=True)
@@ -943,7 +963,7 @@ class MultimodalClient:
         self.config = config
         self._config_identity = config
         self._prepare_token = object()
-        self._prepared_requests: dict[int, weakref.ReferenceType] = {}
+        self._prepared_requests: dict[int, _PreparedRequestState] = {}
         self._prepared_lock = Lock()
         self._local_verifier = (
             (OllamaLocalClient() if local_verifier is None else local_verifier)
@@ -1247,21 +1267,125 @@ class MultimodalClient:
     def _register_prepared_request(self, prepared):
         request_id = id(prepared)
         with self._prepared_lock:
-            expired = [key for key, reference in self._prepared_requests.items()
-                       if reference() is None]
+            expired = [key for key, state in self._prepared_requests.items()
+                       if state.reference() is None]
             for key in expired:
                 self._prepared_requests.pop(key, None)
             if len(self._prepared_requests) >= 16:
                 raise ProviderError("Too many unreviewed request previews are in memory")
-            self._prepared_requests[request_id] = weakref.ref(prepared)
+            self._prepared_requests[request_id] = _PreparedRequestState(weakref.ref(prepared))
         return prepared
 
-    def _claim_prepared_request(self, prepared):
-        request_id = id(prepared)
+    def _registered_prepared_state(self, prepared):
+        """Look up the exact request while the caller holds the prepared lock."""
+        state = self._prepared_requests.get(id(prepared))
+        return state if state is not None and state.reference() is prepared else None
+
+    def _is_local_text_signal_review(self, prepared):
+        config = self.config
+        return (
+            config is self._config_identity and config.provider == "ollama_local"
+            and config.mode == "local" and config.modality == "text" and config.api_key == ""
+            and prepared.purpose == "signal_review" and prepared.provider == config.provider
+            and prepared.mode == config.mode and prepared.modality == config.modality
+            and prepared.endpoint == config.endpoint and prepared.model == config.model
+            and prepared.image_bytes == 0 and prepared.image_size is None and prepared.image_sha256 is None
+        )
+
+    def can_extend_local_signal_wait(
+        self, prepared: PreparedAIRequest, *, proof: VerifiedLocalModel,
+    ) -> bool:
+        """Check the registered local text preview and proof without performing I/O."""
+        if (type(prepared) is not PreparedAIRequest or not self._is_local_text_signal_review(prepared)
+                or type(proof) is not VerifiedLocalModel or type(proof.identity) is not LocalModelIdentity
+                or proof.identity.name != self.config.model or proof.endpoint != self.config.endpoint
+                or proof.modality != "text" or type(proof.capabilities) is not tuple
+                or "completion" not in proof.capabilities):
+            return False
         with self._prepared_lock:
-            reference = self._prepared_requests.pop(request_id, None)
-        if reference is None or reference() is not prepared:
-            raise ProviderError("The prepared request was already used or was not issued by this client")
+            state = self._registered_prepared_state(prepared)
+            return state is not None and not state.inspecting and state.selection is None
+
+    def select_local_signal_wait(
+        self, prepared: PreparedAIRequest, *, proof: VerifiedLocalModel,
+        preflight_is_current: Callable[[], bool],
+    ) -> LocalSignalWaitSelection | None:
+        """Bind the send-click choice to the same live, worker-safe preflight callback."""
+        if not callable(preflight_is_current) or not self.can_extend_local_signal_wait(prepared, proof=proof):
+            return None
+        try:
+            preflight = weakref.ref(preflight_is_current)
+            if preflight_is_current() is not True:
+                return None
+        except Exception:
+            return None
+
+        with self._prepared_lock:
+            state = self._registered_prepared_state(prepared)
+            if (state is None or state.inspecting or state.selection is not None
+                    or self.config is not self._config_identity):
+                return None
+            selection = LocalSignalWaitSelection()
+            state.selection = selection
+            state.proof = weakref.ref(proof)
+            state.preflight = preflight
+            return selection
+
+    def cancel_local_signal_wait(self, selection: LocalSignalWaitSelection) -> bool:
+        """Revoke only the matching selection while its send is uncommitted."""
+        if type(selection) is not LocalSignalWaitSelection:
+            return False
+        with self._prepared_lock:
+            for request_id, state in self._prepared_requests.items():
+                if state.selection is selection:
+                    del self._prepared_requests[request_id]
+                    return True
+        return False
+
+    def _begin_local_signal_inspection(self, prepared, selection, identity, endpoint, preflight):
+        """Reserve the preview before metadata; a default caller cannot bypass a selection."""
+        with self._prepared_lock:
+            state = self._registered_prepared_state(prepared)
+            if (self.config is not self._config_identity or state is None
+                    or state.inspecting or state.selection is not selection):
+                raise ProviderError(_LOCAL_SIGNAL_WAIT_ERROR)
+            if selection is not None:
+                proof = state.proof()
+                if (proof is None or proof.identity is not identity or proof.endpoint != endpoint
+                        or not callable(preflight) or state.preflight() is not preflight):
+                    raise ProviderError(_LOCAL_SIGNAL_WAIT_ERROR)
+            state.inspecting = True
+            return state
+
+    def _finish_local_signal_inspection(self, prepared, inspection):
+        with self._prepared_lock:
+            if self._registered_prepared_state(prepared) is inspection:
+                if inspection.selection is None:
+                    inspection.inspecting = False
+                else:
+                    del self._prepared_requests[id(prepared)]
+
+    def _claim_prepared_request(self, prepared, *, inspection=None):
+        with self._prepared_lock:
+            state = self._registered_prepared_state(prepared)
+            if state is None or state.claimed or (state.inspecting and inspection is not state):
+                if inspection is not None and inspection.selection is not None:
+                    raise ProviderError(_LOCAL_SIGNAL_WAIT_ERROR)
+                raise ProviderError("The prepared request was already used or was not issued by this client")
+            if state.selection is None:
+                del self._prepared_requests[id(prepared)]
+            elif inspection is state:
+                # Keep the extended choice revocable while the existing send gate runs.
+                state.claimed = True
+            else:
+                raise ProviderError(_LOCAL_SIGNAL_WAIT_ERROR)
+
+    def _commit_local_signal_send(self, prepared, inspection):
+        with self._prepared_lock:
+            if (self.config is not self._config_identity
+                    or self._registered_prepared_state(prepared) is not inspection or not inspection.claimed):
+                raise ProviderError(_LOCAL_SIGNAL_WAIT_ERROR)
+            del self._prepared_requests[id(prepared)]
 
     def _validate_prepared_request(self, prepared, image_png, context, purpose):
         if (not isinstance(prepared, PreparedAIRequest)
@@ -1302,7 +1426,8 @@ class MultimodalClient:
                 preflight_is_current=None,
                 local_expected_identity: LocalModelIdentity | None = None,
                 local_expected_endpoint: str | None = None,
-                historical_wait_selection=None) -> InspectionResult:
+                historical_wait_selection=None,
+                local_signal_wait_selection: LocalSignalWaitSelection | None = None) -> InspectionResult:
         historical_local = (
             purpose == HISTORICAL_REVIEW_PURPOSE
             and self.config.provider == "ollama_local"
@@ -1327,6 +1452,10 @@ class MultimodalClient:
                     HistoricalReviewFailureCode.PRE_SEND_INVALID,
                 ) from None
             raise
+        local_signal = self._is_local_text_signal_review(prepared)
+        if local_signal_wait_selection is not None and (not local_signal or historical_wait_selection is not None):
+            raise ProviderError(_LOCAL_SIGNAL_WAIT_ERROR)
+
         transport_timeout = MAX_TIMEOUT_SECONDS
         if historical_wait_selection is not None:
             if not historical_local:
@@ -1343,6 +1472,31 @@ class MultimodalClient:
                 raise HistoricalReviewFailure(
                     HistoricalReviewFailureCode.PRE_SEND_INVALID,
                 ) from None
+
+        inspection = None
+        if local_signal:
+            inspection = self._begin_local_signal_inspection(
+                prepared, local_signal_wait_selection, local_expected_identity,
+                local_expected_endpoint, preflight_is_current,
+            )
+            if local_signal_wait_selection is not None:
+                transport_timeout = LOCAL_SIGNAL_EXTENDED_TRANSPORT_TIMEOUT_SECONDS
+        try:
+            return self._inspect_prepared(
+                prepared, historical_local=historical_local, authorize_send=authorize_send,
+                preflight_is_current=preflight_is_current,
+                local_expected_identity=local_expected_identity, local_expected_endpoint=local_expected_endpoint,
+                transport_timeout=transport_timeout, inspection=inspection,
+            )
+        finally:
+            if inspection is not None:
+                self._finish_local_signal_inspection(prepared, inspection)
+
+    def _inspect_prepared(self, prepared, *, historical_local, authorize_send,
+                          preflight_is_current, local_expected_identity, local_expected_endpoint,
+                          transport_timeout, inspection):
+        purpose = prepared.purpose
+        extended_local_signal = inspection is not None and inspection.selection is not None
         if self.config.provider == "ollama_local":
             if (self._local_verifier is None or not callable(preflight_is_current)
                     or not callable(authorize_send)
@@ -1356,14 +1510,21 @@ class MultimodalClient:
                 raise ProviderError("The selected local model could not be verified. No request was sent.")
             def local_scope_is_current():
                 try:
-                    return preflight_is_current()
+                    current = preflight_is_current()
                 except Exception:
                     return None
+                if current is True and extended_local_signal:
+                    with self._prepared_lock:
+                        return (self.config is self._config_identity
+                                and self._registered_prepared_state(prepared) is inspection)
+                return current
 
             def require_local_scope_current():
                 state = local_scope_is_current()
                 if state is True:
                     return
+                if extended_local_signal:
+                    raise ProviderError(_LOCAL_SIGNAL_WAIT_ERROR)
                 if historical_local:
                     code = (
                         HistoricalReviewFailureCode.PRE_SEND_STALE if state is False else
@@ -1416,7 +1577,7 @@ class MultimodalClient:
                 headers["Authorization"] = "Bearer " + self.config.api_key
         request = Request(self.config.endpoint, data=prepared.body, headers=headers, method="POST")
         try:
-            self._claim_prepared_request(prepared)
+            self._claim_prepared_request(prepared, inspection=inspection)
         except Exception:
             if historical_local:
                 raise HistoricalReviewFailure(
@@ -1437,6 +1598,8 @@ class MultimodalClient:
                     HistoricalReviewFailureCode.CANCELLED_OR_BUSY,
                 ) from None
             raise PermissionError("The selected scope was revoked before the request was sent")
+        if extended_local_signal:
+            self._commit_local_signal_send(prepared, inspection)
         # OpenAI-Codex_SourceCode03: a transport context may suppress a failed read.
         raw = None
         try:

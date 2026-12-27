@@ -693,6 +693,194 @@ class PendingMaskTests(unittest.TestCase):
         app["Thread"].assert_not_called()
         client.inspect.assert_not_called()
 
+    def local_text_signal(self):
+        app, client = self.fixture()
+        identity = scope_preview.LocalModelIdentity("fixture", "opaque-test-digest", 20)
+        endpoint = "http://127.0.0.1:11434/api/chat"
+        proof = scope_preview.VerifiedLocalModel(identity, ("completion",), "text", endpoint)
+        app["ai_local_model_proof"] = proof
+        app["ai_config"] = SimpleNamespace(
+            provider="ollama_local", mode="local", modality="text", model=identity.name,
+            endpoint=endpoint, api_key="", validate=Mock(),
+        )
+        client.can_extend_local_signal_wait.return_value = True
+        return app, client, proof
+
+    # OpenAI-Codex_SourceCode01: old harness clients keep the default request and wait contract.
+    def test_local_signal_without_a_selection_keeps_the_default_path(self):
+        for offer in ("eligible_unchecked", "legacy", "truthy_capability"):
+            with self.subTest(offer=offer):
+                app, client, proof = self.local_text_signal()
+                clock = app["review_test_clock"]
+                if offer == "legacy":
+                    app["MultimodalClient"].return_value = SimpleNamespace(
+                        prepare_request=client.prepare_request, inspect=client.inspect,
+                    )
+                elif offer == "truthy_capability":
+                    client.can_extend_local_signal_wait.return_value = 1
+
+                def review(_root, _review, *, is_current, **options):
+                    self.assertTrue(is_current())
+                    self.assertEqual(set(options), {"on_extend_local_signal"}
+                                     if offer == "eligible_unchecked" else set())
+                    clock.set(200.0)
+                    self.assertFalse(app["ai_active_mailbox"].deadline_reached())
+                    return True
+
+                app["review_ai_request"].side_effect = review
+                app["inspect_with_ai"]("signal_review")
+                app["Thread"].assert_called_once()
+                app["Thread"].call_args.kwargs["target"]()
+                client.inspect.assert_called_once()
+                self.assertNotIn("local_signal_wait_selection", client.inspect.call_args.kwargs)
+                client.select_local_signal_wait.assert_not_called()
+                client.cancel_local_signal_wait.assert_not_called()
+                if offer == "legacy":
+                    client.can_extend_local_signal_wait.assert_not_called()
+                    self.assertEqual(set(app["review_ai_request"].call_args.kwargs), {"is_current"})
+                else:
+                    client.can_extend_local_signal_wait.assert_called_once_with(
+                        client.prepare_request.return_value, proof=proof,
+                    )
+                app["prepare_masked_png"].assert_not_called()
+                mailbox = app["ai_active_mailbox"]
+                clock.set(229.999)
+                self.assertFalse(mailbox.deadline_reached())
+                clock.set(230.0)
+                self.assertTrue(mailbox.deadline_reached())
+
+    def test_local_signal_selection_binds_one_worker_and_times_out_after_send(self):
+        app, client, proof = self.local_text_signal()
+        clock = app["review_test_clock"]
+        selection = object.__new__(scope_preview.LocalSignalWaitSelection)
+        client.select_local_signal_wait.return_value = selection
+
+        def review(_root, facts, *, is_current, on_extend_local_signal):
+            self.assertTrue(is_current())
+            self.assertIs(facts, app["build_request_review"].return_value)
+            clock.set(200.0)
+            self.assertFalse(app["ai_active_mailbox"].deadline_reached())
+            self.assertIs(on_extend_local_signal(facts), True)
+            self.assertFalse(app["ai_active_mailbox"].deadline_reached())
+            return True
+
+        app["review_ai_request"].side_effect = review
+        app["inspect_with_ai"]("signal_review")
+        prepared = client.prepare_request.return_value
+        app["Thread"].assert_called_once()
+        client.can_extend_local_signal_wait.assert_called_once_with(prepared, proof=proof)
+        client.select_local_signal_wait.assert_called_once()
+        preflight = client.select_local_signal_wait.call_args.kwargs["preflight_is_current"]
+        client.select_local_signal_wait.assert_called_once_with(
+            prepared, proof=proof, preflight_is_current=preflight,
+        )
+        app["prepare_masked_png"].assert_not_called()
+        mailbox = app["ai_active_mailbox"]
+        poll = app["root"].after.call_args.args[1]
+        clock.set(230.0)
+        self.assertFalse(mailbox.deadline_reached())
+
+        def inspect_provider(*args, **kwargs):
+            self.assertEqual(args[0], None)
+            self.assertIs(kwargs["local_signal_wait_selection"], selection)
+            self.assertIs(kwargs["prepared_request"], prepared)
+            self.assertIs(kwargs["preflight_is_current"], preflight)
+            self.assertTrue(preflight())
+            self.assertTrue(kwargs["authorize_send"]())
+            self.assertFalse(kwargs["authorize_send"]())
+            clock.set(269.999)
+            self.assertFalse(mailbox.deadline_reached())
+            clock.set(270.0)
+            poll()
+            self.assertIsNone(app["ai_active_mailbox"])
+            self.assertTrue(app["ai_review_endpoints"])
+            return object()
+
+        client.inspect.side_effect = inspect_provider
+        app["Thread"].call_args.kwargs["target"]()
+        client.inspect.assert_called_once()
+        client.cancel_local_signal_wait.assert_called_once_with(selection)
+        self.assertEqual(app["status"].set.call_args.args[0], scope_preview._AI_REVIEW_TIMEOUT_AUTHORIZED)
+        self.assertFalse(app["ai_review_endpoints"])
+        app["render_ai_result"].assert_not_called()
+        with self.assertRaises(Empty):
+            mailbox.take()
+
+    def test_local_signal_selection_cannot_send_after_native_scope_changes(self):
+        app, client, _proof = self.local_text_signal()
+        selection = object.__new__(scope_preview.LocalSignalWaitSelection)
+        client.select_local_signal_wait.return_value = selection
+        transfer = Mock()
+
+        def review(_root, facts, *, is_current, on_extend_local_signal):
+            self.assertTrue(is_current())
+            return on_extend_local_signal(facts)
+
+        def inspect_provider(*_args, preflight_is_current, authorize_send, **kwargs):
+            self.assertIs(kwargs["local_signal_wait_selection"], selection)
+            self.assertTrue(preflight_is_current())
+            app["primary_display_scope_is_current"].return_value = False
+            self.assertFalse(preflight_is_current())
+            if authorize_send():
+                return transfer()
+            return object()
+
+        app["review_ai_request"].side_effect = review
+        client.inspect.side_effect = inspect_provider
+        app["inspect_with_ai"]("signal_review")
+        app["Thread"].assert_called_once()
+        mailbox = app["ai_active_mailbox"]
+        app["Thread"].call_args.kwargs["target"]()
+        client.inspect.assert_called_once()
+        transfer.assert_not_called()
+        self.assertFalse(mailbox.send_authorized)
+        self.assertFalse(app["ai_send_gate"].authorize(mailbox.request_token))
+        client.cancel_local_signal_wait.assert_called_once_with(selection)
+        self.assertFalse(app["ai_review_endpoints"])
+        app["render_ai_result"].assert_not_called()
+
+    def test_local_signal_wait_is_revoked_if_confirmation_or_start_fails(self):
+        for failure in ("declined", "stale_proof", "wrong_review", "dialog_error", "startup_error", "duplicate"):
+            with self.subTest(failure=failure):
+                app, client, _proof = self.local_text_signal()
+                selection = object.__new__(scope_preview.LocalSignalWaitSelection)
+
+                def select_wait(_prepared, *, proof, preflight_is_current):
+                    self.assertTrue(preflight_is_current())
+                    if failure == "stale_proof":
+                        app["ai_local_model_proof"] = None
+                    return selection
+
+                def review(_root, facts, *, is_current, on_extend_local_signal):
+                    self.assertTrue(is_current())
+                    candidate = object() if failure == "wrong_review" else facts
+                    accepted = on_extend_local_signal(candidate)
+                    self.assertIs(accepted, failure not in ("stale_proof", "wrong_review"))
+                    if failure == "dialog_error":
+                        raise RuntimeError("synthetic dialog failure")
+                    if failure == "duplicate":
+                        self.assertIs(on_extend_local_signal(facts), False)
+                    # A mismatched callback cannot fall back even if a dialog returns True.
+                    return failure != "declined"
+
+                client.select_local_signal_wait.side_effect = select_wait
+                app["review_ai_request"].side_effect = review
+                if failure == "startup_error":
+                    app["root"].after.side_effect = RuntimeError("synthetic scheduling failure")
+                app["inspect_with_ai"]("signal_review")
+                app["review_ai_request"].assert_called_once()
+                app["Thread"].assert_not_called()
+                client.inspect.assert_not_called()
+                if failure == "wrong_review":
+                    client.select_local_signal_wait.assert_not_called()
+                    client.cancel_local_signal_wait.assert_not_called()
+                else:
+                    client.select_local_signal_wait.assert_called_once()
+                    client.cancel_local_signal_wait.assert_called_once_with(selection)
+                self.assertIsNone(app["ai_active_mailbox"])
+                self.assertFalse(app["ai_worker_busy"])
+                self.assertFalse(app["ai_send_gate"].authorize(app["ai_request_serial"]))
+
     # OpenAI-Codex_SourceCode01: advance the request clock and run queued callbacks without sleeping.
     def test_confirmation_wait_is_excluded_and_unsent_review_expires_at_the_deadline(self):
         app, client = self.fixture()

@@ -436,6 +436,81 @@ class MonitorFocusRevealTests(unittest.TestCase):
                 self.assertEqual(canvas.moves, [])
 
 
+# OpenAI-Codex_SourceCode05
+class MonitorReviewScrollRegionTests(unittest.TestCase):
+    def setUp(self):
+        self.queue = {}
+        self.bounds = (0, 0, 240, 420)
+        self.canvas = Mock()
+        self.canvas.coords.return_value = (0, 0)
+        self.canvas.winfo_exists.return_value = 1
+        self.canvas.winfo_pixels.side_effect = int
+        self.canvas.tk.splitlist.side_effect = tuple
+        self.canvas.cget.side_effect = lambda _key: self.bounds
+        self.canvas.configure.side_effect = lambda *, scrollregion: setattr(self, "bounds", scrollregion)
+        self.canvas.yview.return_value = (0.35, 0.85)
+        self.canvas.itemcget.side_effect = lambda _item, key: {
+            "width": "240", "height": "0", "window": str(self.body),
+        }[key]
+        self.canvas.after_idle.side_effect = self.queue_idle
+        self.canvas.after_cancel.side_effect = self.queue.pop
+        self.body = Mock()
+        self.body.winfo_exists.return_value = 1
+        self.body.winfo_reqheight.return_value = 420
+        self.body.winfo_viewable.return_value = 0
+        self.body.winfo_height.return_value = 420  # No Configure while off-screen.
+        self.panel = SimpleNamespace(master=SimpleNamespace(master=self.body))
+        self.request = monitor_ui.bind_review_scrollregion(self.canvas, self.body, 7)
+        self.run_idle()
+
+    def queue_idle(self, callback):
+        token = object()
+        self.queue[token] = callback
+        return token
+
+    def run_idle(self):
+        token = next(iter(self.queue))
+        self.queue.pop(token)()
+
+    def test_offscreen_shrink_uses_the_late_request_and_coalesces_layout_notifications(self):
+        monitor_ui.request_review_scrollregion(self.panel)
+        monitor_ui.request_review_scrollregion(self.panel)
+        self.assertEqual(len(self.queue), 1)
+        self.run_idle()  # The parent still requests the old extent on the first turn.
+        self.canvas.configure.assert_not_called()
+        self.body.winfo_reqheight.return_value = 220
+        self.run_idle()
+        self.canvas.configure.assert_called_once_with(scrollregion=(0, 0, 240, 220))
+        self.assertEqual(self.bounds, (0, 0, 240, 220))
+        for _ in range(3):
+            self.run_idle()
+        self.assertFalse(self.queue)
+        self.body.winfo_height.assert_not_called()
+        self.canvas.yview_moveto.assert_not_called()
+        self.canvas.xview_moveto.assert_not_called()
+        self.canvas.focus_set.assert_not_called()
+
+    def test_only_a_view_already_at_the_bottom_keeps_its_trailing_edge(self):
+        self.canvas.yview.side_effect = [(0.5, 1.0), (0.4, 0.8)]
+        self.body.winfo_reqheight.return_value = 480
+        self.request()
+        self.run_idle()
+        self.canvas.configure.assert_called_once_with(scrollregion=(0, 0, 240, 480))
+        self.canvas.yview_moveto.assert_called_once_with(1.0)
+
+    def test_removing_owned_content_cancels_the_pending_work_and_late_callback(self):
+        monitor_ui.request_review_scrollregion(self.panel)
+        token, late = next(iter(self.queue.items()))
+        destroy = next(call.args[1] for call in self.body.bind.call_args_list if call.args[0] == "<Destroy>")
+        destroy(SimpleNamespace(widget=self.body))
+        self.canvas.after_cancel.assert_called_once_with(token)
+        self.assertFalse(self.queue)
+        late()
+        monitor_ui.request_review_scrollregion(self.panel)
+        self.assertFalse(self.queue)
+        self.canvas.configure.assert_not_called()
+
+
 class ScopeConfirmationCallbackTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
