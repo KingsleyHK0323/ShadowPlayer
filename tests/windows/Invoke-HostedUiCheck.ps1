@@ -334,6 +334,26 @@ try {
             Stop-HostedUiCheck -Stage 'direction_probe' -Code 'invalid_format'
         }
         $safeSuccessLines += $directionMarker
+
+        # OpenAI-Codex_SourceCode03: accept the synthetic joystick receipt only on stdout.
+        $joystickMarker = 'JOYSTICK_CHECK_UI_OK synthetic=1'
+        $joystickPrefix = 'JOYSTICK_CHECK_UI_OK'
+        $joystickStderrReceipts = @($inputsStderr | Where-Object {
+            ([string]$_).IndexOf($joystickPrefix, [StringComparison]::OrdinalIgnoreCase) -ge 0
+        })
+        if ($joystickStderrReceipts.Count -ne 0) {
+            Stop-HostedUiCheck -Stage 'joystick_check' -Code 'unexpected_stderr'
+        }
+        $joystickStdoutReceipts = @($inputsStdout | Where-Object {
+            ([string]$_).IndexOf($joystickPrefix, [StringComparison]::OrdinalIgnoreCase) -ge 0
+        })
+        if ($joystickStdoutReceipts.Count -ne 1) {
+            Stop-HostedUiCheck -Stage 'joystick_check' -Code 'unexpected_count'
+        }
+        if (-not [string]::Equals([string]$joystickStdoutReceipts[0], $joystickMarker, [StringComparison]::Ordinal)) {
+            Stop-HostedUiCheck -Stage 'joystick_check' -Code 'invalid_format'
+        }
+        $safeSuccessLines += $joystickMarker
     }
     if ($Kind -ceq 'app_shell') {
         # OpenAI-Codex_SourceCode02: publish only one bounded timing record from a successful shell run.

@@ -267,13 +267,57 @@ class UpdateServiceTests(unittest.TestCase):
                     self.assertTrue(unavailable.newer_packages_unavailable)
                     self.assertIsNone(service._offer)
 
-    def test_missing_assets_do_not_count_for_ineligible_or_equal_versions(self):
+    # OpenAI-Codex_SourceCode02: an eligible promotion still needs a local package set.
+    def test_same_version_promotion_requires_complete_platform_assets(self):
+        for platform, kind, other_platform in (
+            ("windows", "setup", "linux"), ("linux", "deb", "windows"),
+        ):
+            stable, files = fixture(platform=platform)
+            foreign, foreign_files = fixture(platform=other_platform)
+            older, older_files = fixture("1.0.1", platform=platform)
+            same_snapshot, snapshot_files = fixture(platform=platform, snapshot=True)
+            installer, companion, checksums = stable["assets"]
+            cases = {
+                "complete": [installer, companion, checksums],
+                "installer missing": [companion, checksums],
+                "companion missing": [installer, checksums],
+                "checksum file missing": [installer, companion],
+                "other platform only": foreign["assets"],
+            }
+            for case, assets in cases.items():
+                with self.subTest(platform=platform, case=case):
+                    transport = Transport(
+                        [older, same_snapshot, dict(stable, assets=assets)],
+                        files | foreign_files | older_files | snapshot_files,
+                    )
+                    launcher = Mock()
+                    service = updates.UpdateService(transport, launcher)
+                    result = service.check_result(
+                        "Snapshot-v1.0.2", platform=platform, channel="snapshot", consent=True,
+                    )
+                    if case == "complete":
+                        self.assertEqual(result, updates.UpdateCheckResult(updates.Offer(
+                            "v1.0.2", "1.0.2", "release", platform, kind, installer["name"],
+                            installer["size"], sha(files[installer["browser_download_url"]]),
+                            installer["browser_download_url"],
+                        )))
+                        self.assertEqual(transport.calls, [
+                            updates.RELEASES_API, checksums["browser_download_url"],
+                        ])
+                    else:
+                        self.assertEqual(result, updates.UpdateCheckResult(
+                            None, newer_packages_unavailable=True,
+                        ))
+                        self.assertEqual(transport.calls, [updates.RELEASES_API])
+                    launcher.assert_not_called()
+
+    def test_missing_assets_do_not_count_for_ineligible_offers(self):
         for version, snapshot, flags, installed, channel in (
             ("1.0.2", False, {"draft": True}, "1.0.1", "release"),
             ("1.0.2", False, {"prerelease": True}, "1.0.1", "release"),
             ("1.0.2", True, {}, "1.0.1", "release"),
             ("1.0.2", True, {}, "1.0.2", "snapshot"),
-            ("1.0.2", False, {}, "1.0.2", "snapshot"),
+            ("1.0.2", False, {}, "1.0.2", "release"),
             ("1.0.2", False, {}, "1.0.3", "release"),
         ):
             with self.subTest(version=version, snapshot=snapshot, flags=flags, channel=channel):
@@ -284,6 +328,25 @@ class UpdateServiceTests(unittest.TestCase):
                 result = service.check_result(installed, platform="windows", channel=channel, consent=True)
                 self.assertEqual(result, updates.UpdateCheckResult(None))
                 self.assertEqual(transport.calls, [updates.RELEASES_API])
+
+    def test_same_version_promotion_rejects_an_incomplete_checksum_manifest(self):
+        for platform in ("windows", "linux"):
+            with self.subTest(platform=platform):
+                stable, files = fixture(platform=platform)
+                installer, _, checksums = stable["assets"]
+                installer_name = installer["name"]
+                installer_digest = sha(files[installer["browser_download_url"]])
+                checksum_url = checksums["browser_download_url"]
+                incomplete = f"{installer_digest}  {installer_name}\n".encode("ascii")
+                checksums.update(size=len(incomplete), digest="sha256:" + sha(incomplete))
+                files[checksum_url] = incomplete
+                transport = Transport([stable], files)
+                service = updates.UpdateService(transport, Mock())
+                with self.assertRaises(updates.UpdateError):
+                    service.check_result(
+                        "Snapshot-v1.0.2", platform=platform, channel="snapshot", consent=True,
+                    )
+                self.assertEqual(transport.calls, [updates.RELEASES_API, checksum_url])
 
     def test_verified_fallback_beats_missing_newer_platform_assets(self):
         newer, _ = fixture("1.0.3", platform="windows")

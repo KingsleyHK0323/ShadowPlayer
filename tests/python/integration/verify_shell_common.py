@@ -830,6 +830,7 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
     from _tkinter import ALL_EVENTS, DONT_WAIT
     from contextlib import closing
     from tkinter import TclError, ttk
+    from weakref import ref
 
     from PIL import Image
     from shadowplayer_worker.app import display_language
@@ -961,7 +962,9 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
         drain()
         picker, view, _ = start("en-US", anchor_size=(16, 16))
         canvas = view.canvas
-        original_photo = view.photo
+        # OpenAI-Codex_SourceCode05: observe identity without keeping the Tcl image alive.
+        require(view.photo is not None, "SEARCH_PICKER_RESOURCES")
+        original_photo = ref(view.photo)
         require(canvas.bbox(view.image_item) == (0, 0, *frame_size),
                 "SEARCH_PICKER_DRAG_GEOMETRY")
         control(view.panel, "Coordinates").invoke()
@@ -1019,13 +1022,15 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
                 and displayed_text(view.area_fit_label) == "40 × 40 px · Fits 7 of 7 target scales."
                 and _caption_matches(displayed_text(guide), "Restore selection")
                 and guide.instate(("!disabled",)) and root.focus_displayof() is guide
-                and view.photo is original_photo and not results and current(), "SEARCH_PICKER_GUIDE_NARROW")
+                and view.photo is not None and view.photo is original_photo()
+                and not results and current(), "SEARCH_PICKER_GUIDE_NARROW")
 
         guide.event_generate("<KeyPress-space>", when="tail")
         drain()
         require(_caption_matches(displayed_text(guide), "Narrow around center")
                 and tuple(entry.get() for entry in view.entries) == tuple(map(str, wide_area))
-                and view.photo is original_photo and not results and current(), "SEARCH_PICKER_GUIDE_RESTORE")
+                and view.photo is not None and view.photo is original_photo()
+                and not results and current(), "SEARCH_PICKER_GUIDE_RESTORE")
 
         guide.invoke()
         require(_caption_matches(displayed_text(guide), "Restore selection")
@@ -1066,6 +1071,7 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
         drain()
         require(results == [("search", selected_area, True, True, True)], "SEARCH_PICKER_CONFIRM")
         assert_released(picker, prior)
+        require(original_photo() is None, "SEARCH_PICKER_RESIDUE")
 
         picker, view, _ = start("en-US", anchor_size=(32, 32))
         require(not any(entry.get() for entry in view.entries) and view.narrow_button.instate(("disabled",)),

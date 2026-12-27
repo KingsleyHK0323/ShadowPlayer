@@ -1459,6 +1459,75 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "重新載入時會在相同人工保留集上比較排除所選標籤的基準與一筆已採納的本機標註。檔案不會儲存原始純人工組別。",
         "重新加载时会在相同人工保留集上比较排除所选标签后的基准与一条已采纳的本地标注。文件不会保存原始纯人工组别。",
     ),
+    # OpenAI-Codex_SourceCode05: canonical visual teaching progress and import feedback.
+    (
+        "The local visual model is fitted from {0} examples. Predictions are suggestions only. To review an "
+        "action, provide at least {1} matching demonstrations from the same input source with a consistent "
+        "direction. A recorded zero counts as neutral."
+    ): (
+        "The local visual model is fitted from {0} examples. Predictions are suggestions only. To review an "
+        "action, provide at least {1} matching demonstrations from the same input source with a consistent "
+        "direction. A recorded zero counts as neutral.",
+        "本機視覺模型已用 {0} 筆範例完成擬合。預測僅供參考。檢視動作至少需要 {1} 筆來自同一輸入來源、互相符合且方向一致的示範。明確記錄的零值代表中立。",
+        "本機視覺模型已用 {0} 筆範例完成擬合。預測僅供參考。檢視動作至少需要 {1} 筆來自同一輸入來源、相符且方向一致的示範。明確記錄的零值代表中立。",
+        "本地视觉模型已用 {0} 条示例完成拟合。预测仅供参考。查看动作至少需要 {1} 条来自同一输入来源、匹配且方向一致的示范。明确记录的零值表示中立。",
+    ),
+    (
+        "The example count meets the training minimum. This project still needs a fitted model before "
+        "searching."
+    ): (
+        "The example count meets the training minimum. This project still needs a fitted model before "
+        "searching.",
+        "範例數量已達訓練門檻。專案仍須完成模型擬合才可搜尋。",
+        "範例數量已達訓練門檻。此專案仍須完成模型擬合才能搜尋。",
+        "示例数量已达到训练门槛。此项目仍需完成模型拟合才能搜索。",
+    ),
+    (
+        "To fit the visual model, collect at least {0} labels with at least {1} examples per label. Examples "
+        "still needed — {2}. New labels still needed — {3}."
+    ): (
+        "To fit the visual model, collect at least {0} labels with at least {1} examples per label. Examples "
+        "still needed — {2}. New labels still needed — {3}.",
+        "視覺模型擬合至少需要 {0} 種標籤，每種至少 {1} 筆範例。尚欠範例 — {2} 筆。尚欠新標籤 — {3} 種。",
+        "視覺模型擬合至少需要 {0} 種標籤，每種至少 {1} 筆範例。還需範例 — {2} 筆。還需新標籤 — {3} 種。",
+        "视觉模型拟合至少需要 {0} 种标签，每种至少 {1} 条示例。还需示例 — {2} 条。还需新标签 — {3} 种。",
+    ),
+    (
+        "Visual label progress in table order (recorded/required) — {0}. Other short groups — {1}. To fit, "
+        "collect at least {2} labels with at least {3} examples per label. Examples still needed — {4}. New "
+        "labels still needed — {5}."
+    ): (
+        "Visual label progress in table order (recorded/required) — {0}. Other short groups — {1}. To fit, "
+        "collect at least {2} labels with at least {3} examples per label. Examples still needed — {4}. New "
+        "labels still needed — {5}.",
+        "按標籤在表中首次出現的次序顯示進度（已記錄／所需）— {0}。其餘未達標組別 — {1} 組。擬合至少需要 {2} 種標籤，每種至少 {3} 筆範例。尚欠範例 — {4} 筆。尚欠新標籤 — {5} 種。",
+        "依標籤在表中首次出現的順序顯示進度（已記錄／所需）— {0}。其餘未達標組別 — {1} 組。擬合至少需要 {2} 種標籤，每種至少 {3} 筆範例。還需範例 — {4} 筆。還需新標籤 — {5} 種。",
+        "按标签在表中首次出现的顺序显示进度（已记录／所需）— {0}。其余未达标组别 — {1} 组。拟合至少需要 {2} 种标签，每种至少 {3} 条示例。还需示例 — {4} 条。还需新标签 — {5} 种。",
+    ),
+    (
+        "Visual examples imported — {0} across {1} projects. No capture, input, or AI permission was "
+        "restored. In Game Monitor, explicitly authorize a source, pause the preview, choose one fitted "
+        "project and label, then search. When a unique location is found, choose Review taught actions."
+    ): (
+        "Visual examples imported — {0} across {1} projects. No capture, input, or AI permission was "
+        "restored. In Game Monitor, explicitly authorise a source, pause the preview, choose one fitted "
+        "project and label, then search. When a unique location is found, choose Review taught actions.",
+        "已匯入 {0} 筆視覺範例，分屬 {1} 個專案。擷取、輸入或 AI 權限均未恢復。請在遊戲監控明確授權來源並暫停預覽，再選一個已擬合的專案和一個標籤，然後搜尋。找到唯一位置後，選擇「檢視已教動作」。",
+        "已匯入 {0} 筆視覺範例，分屬 {1} 個專案。擷取、輸入或 AI 權限均未恢復。請在遊戲監控明確授權來源並暫停預覽，再選一個已擬合的專案和一個標籤，然後搜尋。找到唯一位置後，選擇「檢視已教動作」。",
+        "已导入 {0} 条视觉示例，分属 {1} 个项目。采集、输入或 AI 权限均未恢复。请在游戏监控中明确授权来源并暂停预览，再选择一个已拟合的项目和一个标签，然后搜索。找到唯一位置后，选择“查看已教动作”。",
+    ),
+    (
+        "Visual training data imported — {0} examples across {1} projects. No capture, input, or AI "
+        "permission was restored. Fit an imported project before searching. Check its training progress in "
+        "Visual teaching projects."
+    ): (
+        "Visual training data imported — {0} examples across {1} projects. No capture, input, or AI "
+        "permission was restored. Fit an imported project before searching. Check its training progress in "
+        "Visual teaching projects.",
+        "已匯入 {0} 筆視覺訓練範例，分屬 {1} 個專案。擷取、輸入或 AI 權限均未恢復。請先完成匯入專案的模型擬合再搜尋。可在「視覺教學專案」查看訓練進度。",
+        "已匯入 {0} 筆視覺訓練範例，分屬 {1} 個專案。擷取、輸入或 AI 權限均未恢復。請先完成匯入專案的模型擬合再搜尋。可在「視覺教學專案」查看訓練進度。",
+        "已导入 {0} 条视觉训练示例，分属 {1} 个项目。采集、输入或 AI 权限均未恢复。请先完成导入项目的模型拟合再搜索。可在“视觉教学项目”中查看训练进度。",
+    ),
 }
 
 # Signature: OpenAI-Codex_SourceCode03

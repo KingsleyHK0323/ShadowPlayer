@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 from PIL import Image, ImageDraw
 
 from .test_pending_mask_ui import Value, install_callbacks
+from .test_search_area_picker import _Widget
 from .test_visual_frame_search_ui import _model as fitted_search_model
 from shadowplayer_worker.app import display_language, monitor_ui, scope_preview, search_area_picker
 from shadowplayer_worker.app import visual_frame_search_ui
@@ -336,49 +337,97 @@ class MonitorReviewSequenceTests(unittest.TestCase):
     def open_picker(self):
         # Keep the real picker and its owner callbacks. Replace only the Tk widget factories.
         app = self.app
-        # OpenAI-Codex_SourceCode01: model a finite Tk ancestry and integer requested sizes.
-        children = {}
+        # OpenAI-Codex_SourceCode05: reuse the picker widget port, including key validation and timers.
+        root = app["root"]
 
-        def widget(parent, widget_class, requested_width):
-            control = Mock(name=widget_class, master=parent)
-            control.winfo_class.return_value = widget_class
-            control.winfo_width.return_value = 180
-            control.winfo_reqwidth.return_value = requested_width
-            control.winfo_children.side_effect = lambda: tuple(children.get(control, ()))
-            children.setdefault(parent, []).append(control)
+        class PickerWidget(_Widget):
+            def bind(self, sequence, callback, add=None):
+                super().bind(sequence, callback)
+
+            def winfo_exists(self):
+                return not self.destroyed
+
+            def winfo_toplevel(self):
+                return root
+
+            def focus_displayof(self):
+                return root.focus_displayof()
+
+            def focus_set(self):
+                root.focus_displayof.return_value = self
+
+        class PickerCanvas(PickerWidget):
+            def __init__(self, parent=None, **options):
+                super().__init__(parent, widget_class="Canvas", **options)
+
+        def widget(parent, widget_class, requested_width, **options):
+            control = PickerWidget(parent, widget_class=widget_class, **options)
+            control.width = 180
+            control.requested_width = requested_width
             return control
 
-        viewport = widget(None, "Canvas", 180)
+        viewport = PickerCanvas()
+        viewport.width = 180
+        viewport.tk.call = Mock(wraps=viewport.tk.call)
         search_panel = widget(viewport, "TFrame", 180)
         app["frame_search_panel"] = search_panel
         host = widget(search_panel, "TFrame", 180)
+        host.destroy = Mock(wraps=host.destroy)
         app["ttk"] = SimpleNamespace(Frame=Mock(return_value=host))
         panel = widget(host, "TFrame", 180)
-        panel.after.return_value = "picker-poll"
-        buttons = Mock(side_effect=lambda parent, **_options: widget(parent, "TButton", 84))
-        def make_frame(parent, **_options):
-            return panel if parent is host else widget(parent, "TFrame", 180)
+        panel.after_cancel = Mock(wraps=panel.after_cancel)
+        panel.destroy = Mock(wraps=panel.destroy)
 
+        def make_frame(parent, **options):
+            if parent is host:
+                panel.configure(**options)
+                return panel
+            return widget(parent, "TFrame", 180, **options)
+
+        style = Mock(return_value=SimpleNamespace(lookup=Mock(return_value="TkDefaultFont")))
         ttk = SimpleNamespace(
-            Frame=make_frame, Label=lambda parent, **_options: widget(parent, "TLabel", 44),
-            Entry=lambda parent, **_options: widget(parent, "TEntry", 42), Button=buttons,
+            Frame=make_frame,
+            Label=lambda parent, **options: widget(parent, "TLabel", 44, **options),
+            Entry=lambda parent, **options: widget(parent, "TEntry", 42, **options),
+            Button=lambda parent, **options: widget(parent, "TButton", 84, **options),
+            Style=style,
         )
         with (
-                patch.multiple(search_area_picker, ttk=ttk,
-                               Canvas=lambda parent, **_options: widget(parent, "Canvas", 180),
+                patch.multiple(search_area_picker, ttk=ttk, Canvas=PickerCanvas, BaseWidget=PickerWidget,
                                ImageTk=SimpleNamespace(PhotoImage=Mock())),
-                patch.object(search_area_picker, "_find_scroll_canvas", return_value=viewport) as lookup,
+                patch.object(search_area_picker, "_find_scroll_canvas",
+                             wraps=search_area_picker._find_scroll_canvas) as lookup,
                 patch.object(search_area_picker, "bind_reveal", wraps=search_area_picker.bind_reveal) as reveal,
         ):
             self.assertIs(app["open_frame_search_picker"](), True)
         lookup.assert_called_once_with(host)
         view = app["frame_search_picker"][2]._view
-        controls = (view.coordinates_button, *view.entries, *view.action_buttons)
+        controls = (view.coordinates_button, *view.entries, *view.action_buttons, view.narrow_button)
         self.assertEqual([binding.args for binding in reveal.call_args_list],
                          [(control, viewport) for control in controls])
-        cancel = next(call.kwargs["command"] for call in buttons.call_args_list
-                      if call.kwargs["text"] == display_language.text("Cancel"))
-        return host, panel, cancel
+        self.assertTrue(all("<FocusIn>" in control.callbacks for control in controls))
+        self.assertEqual(view.canvas.cget("takefocus"), False)
+
+        def focusable_children(parent):
+            for child in parent.children:
+                if child.winfo_class() in ("TButton", "TEntry"):
+                    yield child
+                yield from focusable_children(child)
+
+        self.assertEqual(tuple(focusable_children(panel)), (
+            view.coordinates_button, *view.entries, view.narrow_button, *view.action_buttons,
+        ))
+        style.assert_called_once_with(view.narrow_button.master)
+        style.return_value.lookup.assert_called_with("TButton", "font")
+        viewport.tk.call.assert_any_call("font", "measure", "TkDefaultFont",
+                                         display_language.text("Narrow around center"))
+        self.assertEqual(view.action_buttons[1].cget("text"), display_language.text("Cancel"))
+        return host, panel, view.action_buttons[1].options["command"]
+
+    def enter_picker_bounds(self, view, bounds):
+        for entry, edge in zip(view.entries, bounds, strict=True):
+            entry.delete(0, "end")
+            entry.insert(0, str(edge))
 
     def test_picker_button_requires_authorization_and_no_conflicting_operation(self):
         app = self.app
@@ -434,14 +483,47 @@ class MonitorReviewSequenceTests(unittest.TestCase):
         app["visual_region_generation"] = app["visual_scope_generation"]
 
         host, panel, cancel = self.open_picker()
-        ticket = app["frame_search_picker"][0]
+        ticket, _, picker, _, _ = app["frame_search_picker"]
+        view = picker._view
+        timer = view.timer
+        self.assertIs(panel.root.timers[timer][0], panel)
         self.assert_button("frame_search_picker_button", "disabled")
         self.assert_button("frame_search_area_button", "normal")
         with patch.object(app["frame_search_coordinator"], "start", wraps=app["frame_search_coordinator"].start) as start:
+            coordinates = view.coordinates_button.options["command"]
+            self.assertEqual(view.details.winfo_manager(), "")
+            coordinates()
+            self.assertEqual(view.details.winfo_manager(), "grid")
+            self.enter_picker_bounds(view, (3, 4, 63, 39))
+            view.entries[0].focus_set()
+            coordinates()
+            self.assertEqual(view.details.winfo_manager(), "")
+            self.assertIs(app["root"].focus_displayof(), view.coordinates_button)
+            self.assertEqual(view._entry_bounds(), (3, 4, 63, 39))
+
+            narrow = view.narrow_button
+            narrow.focus_set()
+            adjust = narrow.options["command"]
+            self.assertEqual(narrow.cget("state"), "normal")
+            adjust()
+            self.assertEqual(view._entry_bounds(), (13, 4, 53, 39))
+            self.assertIs(app["root"].focus_displayof(), narrow)
+            adjust()
+            self.assertEqual(view._entry_bounds(), (3, 4, 63, 39))
+            self.assertIsNone(view.restore_area)
+            adjust()
+            self.assertIs(app["visual_project"].region_selection, selected)
+            self.assertEqual(selected.bounds, taught_bounds)
+            self.assertIsNone(app["frame_search_selection"])
+            start.assert_not_called()
+            host.master.focus_set()
             cancel()
             self.assertIsNone(app["frame_search_picker"])
             host.destroy.assert_called_once_with()
-            panel.after_cancel.assert_called_once_with(panel.after.return_value)
+            panel.after_cancel.assert_called_once_with(timer)
+            self.assertNotIn(timer, panel.root.timers)
+            self.assertIsNone(picker._view)
+            self.assertIsNone(view.restore_area)
             panel.destroy.assert_called_once_with()
             self.assertEqual(app["frame_search_status"].get(),
                              display_language.text("Search cancelled. No location is shown."))
@@ -470,17 +552,36 @@ class MonitorReviewSequenceTests(unittest.TestCase):
         app = self.app
         self.select_picker_project()
         retained = app["frame"]
-        for trigger in ("check", "handle_focus_loss"):
+        for trigger in ("check", "handle_focus_loss", "authorization"):
             with self.subTest(trigger=trigger):
                 app["frame_search_label_var"].set("Cross")
                 app["root"].focus_displayof.return_value = SimpleNamespace(winfo_toplevel=lambda: app["root"])
                 host, panel, _ = self.open_picker()
-                ticket = app["frame_search_picker"][0]
-                if trigger == "check":
-                    app["frame_search_label_var"].set("Bars")
+                ticket, _, picker, _, _ = app["frame_search_picker"]
+                view = picker._view
+                if trigger == "authorization":
+                    self.enter_picker_bounds(view, (3, 4, 63, 39))
+                    self.assertEqual(view.narrow_button.cget("state"), "normal")
+                    adjust = view.narrow_button.options["command"]
+                    adjust()
+                    self.assertEqual(view._entry_bounds(), (13, 4, 53, 39))
+                    self.assertEqual(view.restore_area, ((3, 4, 63, 39), (13, 4, 53, 39)))
+                    with patch.object(view, "_replace_coordinates",
+                                      wraps=view._replace_coordinates) as replace_coordinates:
+                        app["api"].foreground_pid.return_value = 0
+                        try:
+                            adjust()
+                        finally:
+                            app["api"].foreground_pid.return_value = getpid()
+                        replace_coordinates.assert_not_called()
                 else:
-                    app["root"].focus_displayof.return_value = None
-                app[trigger]()
+                    if trigger == "check":
+                        app["frame_search_label_var"].set("Bars")
+                    else:
+                        app["root"].focus_displayof.return_value = None
+                    app[trigger]()
+                self.assertIsNone(picker._view)
+                self.assertIsNone(view.restore_area)
                 self.assertIsNone(app["frame_search_picker"])
                 host.destroy.assert_called_once_with()
                 panel.after_cancel.assert_called_once()

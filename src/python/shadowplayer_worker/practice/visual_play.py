@@ -1306,6 +1306,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
     latest_device_control = None
     last_device_poll_at = 0.0
     timed_controls = TimedControlHistory()
+    input_diagnostic = None
 
     def canvas_has_focus():
         try:
@@ -1410,9 +1411,13 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             )
 
     def open_input_settings():
-        if embedded_mode != "Teach":
+        nonlocal input_diagnostic
+        if embedded_mode != "Teach" or input_diagnostic is not None:
             return
+        from shadowplayer_worker.app.joystick_check_ui import JoystickCheckPanel
+
         stop("Teach paused while input settings are open.")
+        diagnostic_generation = capture_worker.generation
         dialog = tk.Toplevel(root)
         dialog.title(training_text("Teach input devices · this session only"))
         width, height, left, top = _input_settings_window_bounds(
@@ -1501,7 +1506,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                 bind_training_wrap(label, settings_canvas, inset=48)
             return label
 
-        settings_label(settings_body, "Explicitly selected inputs are read only while Teach is running and its Signal Catch canvas has focus.", wrap=True).pack(fill="x", anchor="w", pady=(0, 8))
+        settings_label(settings_body, "During Teach, selected inputs are read only while its Signal Catch canvas has focus.", wrap=True).pack(fill="x", anchor="w", pady=(0, 8))
         settings_label(settings_body, "Settings stay in memory for this app session. Device names and identifiers are not stored.", wrap=True).pack(fill="x", anchor="w", pady=(0, 10))
 
         source_frame = ttk.LabelFrame(settings_body, text="Input sources", padding=8)
@@ -1529,7 +1534,6 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         mapping_title = "Joystick slot and control mapping"
         mapping_frame = ttk.LabelFrame(settings_body, text=mapping_title, padding=8)
         bind_training_text(mapping_frame, mapping_title)
-        mapping_frame.pack(fill="x", pady=(0, 2))
         settings_label(mapping_frame, "Each row maps one selected joystick slot to horizontal practice control. Calibrate min/center/max, dead zone, inversion, buttons and POV. For accelerator, brake, clutch or other one-way pedals, select Unipolar and choose whether rest is at min or max.", wrap=True).pack(fill="x", anchor="w", pady=(0, 8))
         settings_label(mapping_frame, JOYSTICK_AXIS_GUIDANCE, wrap=True).pack(
             fill="x", anchor="w", pady=(0, 8),
@@ -1603,29 +1607,49 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                 raise ValueError("Button mappings must be off or 0–31")
             return result
 
+        def selected_sources():
+            return {source for source, variable in source_vars.items() if variable.get()}
+
+        def read_binding(source):
+            values = binding_vars[source]
+            calibration = AxisCalibration(
+                int(values["minimum"].get()), int(values["center"].get()),
+                int(values["maximum"].get()), float(values["deadzone"].get()),
+                bool(values["inverted"].get()), bool(values["unipolar"].get()),
+                bool(values["zero_at_max"].get()),
+            )
+            axis = values["axis"].get()
+            return JoystickBinding(
+                source=source, slot=int(values["slot"].get()), axis=None if axis == "None" else axis,
+                calibration=calibration,
+                left_button=parse_button(values["left"]),
+                right_button=parse_button(values["right"]),
+                use_pov=bool(values["pov"].get()),
+            )
+
+        def diagnostic_is_current():
+            return (input_diagnostic is diagnostic and surface.winfo_viewable()
+                    and capture_worker.generation == diagnostic_generation
+                    and game is None and supplement_round is None and not input_session.active)
+
+        diagnostic_area = ttk.Frame(settings_body, height=1)
+        diagnostic_area.pack(fill="x", pady=(0, 8))
+        diagnostic = JoystickCheckPanel(
+            diagnostic_area, dialog=dialog, viewport=settings_canvas, selected_sources=selected_sources,
+            read_binding=read_binding, is_current=diagnostic_is_current, on_focus=bind_settings_focus,
+        )
+        input_diagnostic = diagnostic
+        diagnostic.watch(source_vars.values(), sources=True)
+        diagnostic.watch(variable for values in binding_vars.values() for variable in values.values())
+        mapping_frame.pack(fill="x", pady=(0, 2))
+
         def apply_settings():
+            diagnostic.stop()
             try:
-                selected = {source for source, variable in source_vars.items() if variable.get()}
+                selected = selected_sources()
                 if not selected:
                     raise ValueError("Select at least one input source before applying Teach settings")
-                bindings = {}
-                for source, values in binding_vars.items():
-                    calibration = AxisCalibration(
-                        int(values["minimum"].get()), int(values["center"].get()),
-                        int(values["maximum"].get()), float(values["deadzone"].get()),
-                        bool(values["inverted"].get()), bool(values["unipolar"].get()),
-                        bool(values["zero_at_max"].get()),
-                    )
-                    axis = values["axis"].get()
-                    if axis == "None":
-                        axis = None
-                    bindings[source] = JoystickBinding(
-                        source=source, slot=int(values["slot"].get()), axis=axis,
-                        calibration=calibration,
-                        left_button=parse_button(values["left"]),
-                        right_button=parse_button(values["right"]),
-                        use_pov=bool(values["pov"].get()),
-                    )
+                bindings = {source: read_binding(source) for source in binding_vars}
                 input_session.configure(selected, bindings)
                 input_status.set(
                     "Saved in memory only. Start Teach to enable selected sources; reads stop when its canvas loses focus."
@@ -1636,10 +1660,26 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             except (ValueError, TypeError, tk.TclError) as error:
                 messagebox.showerror(training_text("Invalid input mapping"), str(error), parent=dialog)
 
+        def cancel_settings():
+            diagnostic.stop(render=False)
+            dialog.destroy()
+
+        def escape_settings(_event):
+            if diagnostic.active:
+                diagnostic.stop()
+            else:
+                cancel_settings()
+            return "break"
+
+        def settings_destroyed(event):
+            nonlocal input_diagnostic
+            if event.widget is dialog and input_diagnostic is diagnostic:
+                input_diagnostic = None
+
         button_row = ttk.Frame(footer)
         button_row.pack(side="bottom", anchor="e", fill="x")
         apply_button = ttk.Button(button_row, text="Apply", command=apply_settings)
-        cancel_button = ttk.Button(button_row, text="Cancel", command=dialog.destroy)
+        cancel_button = ttk.Button(button_row, text="Cancel", command=cancel_settings, default="active")
         bind_training_text(apply_button, "Apply")
         bind_training_text(cancel_button, "Cancel")
         bind_training_columns(dialog, (apply_button, cancel_button), maximum=2, inset=48)
@@ -1648,7 +1688,10 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         input_status_label.pack(fill="x", anchor="w")
         bind_training_wrap(input_status_label, dialog, inset=48)
         bind_training_scroll(settings_canvas, settings_body)
-        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.bind("<Escape>", escape_settings, add="+")
+        dialog.bind("<Destroy>", settings_destroyed, add="+")
+        dialog.protocol("WM_DELETE_WINDOW", cancel_settings)
+        cancel_button.focus_set()
 
     def publish_quality(summary, *, sampling=None):
         if embedded_mode != "Imitation":
@@ -1663,6 +1706,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
     def stop(reason, *, teach_round_completed=False, supplement_reason=None,
              notify_round_stopped=True, input_status_detail=None):
         nonlocal game, pending, session, capture_requested_at, latest_device_control, last_device_poll_at
+        if input_diagnostic is not None and input_diagnostic.active:
+            input_diagnostic.stop()
         stopped_game = game
         # OpenAI-Codex_SourceCode04: keep the previous model until a Teach label has been applied.
         teach_game = (
@@ -2033,6 +2078,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
 
     def start(mode):
         nonlocal game, previous, pending, session, latest_device_control, last_device_poll_at
+        if input_diagnostic is not None:
+            return False
         if supplement_round is not None:
             status.set("Stop the active supplement before starting another play mode.")
             return False
@@ -2474,3 +2521,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_LinuxCore
 # Signature: OpenAI-Codex_Training49
 # Signature: OpenAI-Codex_SourceCode05
+# Signature: OpenAI-Codex_SourceCode04

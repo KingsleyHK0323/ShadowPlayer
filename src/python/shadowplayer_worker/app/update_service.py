@@ -676,7 +676,7 @@ class UpdateService:
                     continue
                 candidates.append((parsed, not snapshot, tag, version, release))
             newer_packages_unavailable = False
-            for parsed, stable, tag, version, release in sorted(
+            for _, stable, tag, version, release in sorted(
                 candidates, reverse=True, key=lambda item: (item[0], item[1]),
             ):
                 name, sums_name = _names(version, platform, kind)
@@ -695,7 +695,8 @@ class UpdateService:
                             _fail()
                         found[n] = _asset(asset, tag, n)
                 if len(found) != 3:
-                    newer_packages_unavailable = newer_packages_unavailable or parsed > current
+                    # OpenAI-Codex_SourceCode02: eligible candidates include Snapshot promotions.
+                    newer_packages_unavailable = True
                     continue
                 sums_size, sums_sha = found[sums_name]
                 if sums_size > SUMS_LIMIT:

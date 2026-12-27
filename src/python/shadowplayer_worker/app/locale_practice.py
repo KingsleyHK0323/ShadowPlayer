@@ -462,11 +462,11 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "示範教學輸入裝置 · 只限本工作階段",
         "示范教学输入设备 · 仅限本会话",
     ),
-    "Explicitly selected inputs are read only while Teach is running and its Signal Catch canvas has focus.": (
-        "Explicitly selected inputs are read only while Teach is running and its Signal Catch canvas has focus.",
-        "只有明確選取的輸入來源會在示範教學執行且 Signal Catch 畫布取得焦點時讀取。",
-        "只有明確選取的輸入來源會在示範教學執行且 Signal Catch 畫布取得焦點時讀取。",
-        "仅在示范教学运行且 Signal Catch 画布获得焦点时读取明确选择的输入来源。",
+    "During Teach, selected inputs are read only while its Signal Catch canvas has focus.": (
+        "During Teach, selected inputs are read only while its Signal Catch canvas has focus.",
+        "示範教學期間，只有 Signal Catch 畫布取得焦點時才會讀取已選的輸入來源。",
+        "示範教學期間，只有 Signal Catch 畫布取得焦點時才會讀取已選的輸入來源。",
+        "示范教学期间，只有 Signal Catch 画布获得焦点时才会读取已选的输入来源。",
     ),
     "Settings stay in memory for this app session. Device names and identifiers are not stored.": (
         "Settings stay in memory for this app session. Device names and identifiers are not stored.",
@@ -1544,3 +1544,4 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
 }
 
 # OpenAI-Codex
+# Signature: OpenAI-Codex_SourceCode04

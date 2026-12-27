@@ -1112,7 +1112,7 @@ class TeachCommitTests(unittest.TestCase):
         factory = ast.parse(
             "def bind():\n"
             "    game = pending = session = capture_requested_at = supplement_round = None\n"
-            "    latest_device_control = None\n"
+            "    latest_device_control = input_diagnostic = None\n"
             "    previous = last_device_poll_at = 0.0\n"
         ).body[0]
         factory.body.extend(callbacks[name] for name in names)
@@ -2255,3 +2255,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_Observed41
 # Signature: OpenAI-Codex_LinuxInputs
 # Signature: OpenAI-Codex_LinuxCore
+# Signature: OpenAI-Codex_SourceCode04

@@ -897,10 +897,38 @@ def _check_hosted_direction():
         ) from None
 
 
+def _check_hosted_joystick():
+    # OpenAI-Codex_SourceCode01: load only the named helper from the owned checkout under -I.
+    import runpy
+    import stat
+
+    try:
+        checkout = Path(os.environ["GITHUB_WORKSPACE"]).resolve(strict=True)
+        integration = checkout / "tests" / "python" / "integration"
+        helper = integration / "verify_joystick_check.py"
+        metadata = helper.stat(follow_symlinks=False)
+        if (Path(__file__).resolve(strict=True) != integration / "verify_inputs_ui.py"
+                or integration.resolve(strict=True) != integration
+                or helper.resolve(strict=True) != helper or not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise RuntimeError("Invalid hosted joystick helper")
+        check = runpy.run_path(str(helper))
+    except Exception:
+        raise _InputCheckFailure("joystick_check", "setup_failed", sys._getframe().f_lineno) from None
+
+    try:
+        check["verify_joystick_check"]()
+    except check["JoystickCheckFailure"] as failure:
+        raise _InputCheckFailure("joystick_check", failure.code, sys._getframe().f_lineno) from None
+    except Exception:
+        raise _InputCheckFailure("joystick_check", "unexpected_error", sys._getframe().f_lineno) from None
+
+
 def _main() -> int:
     try:
         python_version, tk_version = _run_hosted_ui_check()
         _check_hosted_direction()
+        _check_hosted_joystick()
     except _InputCheckFailure as failure:
         print(f"INPUTS_UI_FAIL stage={failure.stage} code={failure.code} line={failure.line}", file=sys.stderr)
         return 1
@@ -912,6 +940,7 @@ def _main() -> int:
     print(f"PYTHON_TK={python_version},{tk_version}")
     print("INPUTS_UI_CHECK stage=simulated_teach "
           f"code=joystick10_pointer4_shared_mouse_touchpad line={sys._getframe().f_lineno}")
+    print("JOYSTICK_CHECK_UI_OK synthetic=1")
     print("INPUTS_UI_OK")
     return 0
 

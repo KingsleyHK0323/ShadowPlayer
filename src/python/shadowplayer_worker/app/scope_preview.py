@@ -8142,8 +8142,13 @@ def main(argv=None, *, _dpi_context_active=False):
                command=lambda: create_visual_project()).grid(
         row=0, column=2, sticky="w", padx=4, pady=(5, 2),
     )
+    # OpenAI-Codex_SourceCode05: the shared status is off-screen on this tab.
+    def load_visual_rows_from_tab():
+        visual_zip_export_status.set("")
+        return load_visual_project(report=report_visual_zip_export)
+
     ttk.Button(visual_projects_row, text="Load visual rows…",
-               command=lambda: load_visual_project()).grid(
+                command=load_visual_rows_from_tab).grid(
         row=0, column=3, sticky="w", padx=4, pady=(5, 2),
     )
     ttk.Label(visual_projects_row, textvariable=visual_project_status,
@@ -11370,6 +11375,15 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         config = ai_config
         proof = ai_local_model_proof
+        # OpenAI-Codex_SourceCode03: both review paths share the transport endpoint.
+        endpoint_key = _ai_review_endpoint_key(config.endpoint)
+        with ai_review_endpoint_lock:
+            endpoint_busy = endpoint_key is None or endpoint_key in ai_review_endpoints
+        if endpoint_busy:
+            historical_review_status.set(historical_review_failure_message(
+                HistoricalReviewFailureCode.CANCELLED_OR_BUSY,
+            ))
+            return
         try:
             plan = prepare_historical_review(
                 historical_comparison_dataset, tuple(review_examples), selected_ids[0],
@@ -11532,7 +11546,18 @@ def main(argv=None, *, _dpi_context_active=False):
                     request_token, None, None, busy_code,
                 ))
                 return
+            endpoint_acquired = False
             try:
+                with ai_review_endpoint_lock:
+                    if endpoint_key is not None and endpoint_key not in ai_review_endpoints:
+                        ai_review_endpoints.add(endpoint_key)
+                        endpoint_acquired = True
+                if not endpoint_acquired:
+                    ai_send_gate.revoke(request_token)
+                    mailbox.publish((
+                        request_token, None, None, HistoricalReviewFailureCode.CANCELLED_OR_BUSY.value,
+                    ))
+                    return
                 if not worker_request_is_current():
                     raise HistoricalReviewFailure(
                         HistoricalReviewFailureCode.PRE_SEND_STALE,
@@ -11583,7 +11608,12 @@ def main(argv=None, *, _dpi_context_active=False):
                     request_token, None, None, failure_code.value,
                 )
             finally:
-                ai_transport_slots.release()
+                try:
+                    if endpoint_acquired:
+                        with ai_review_endpoint_lock:
+                            ai_review_endpoints.discard(endpoint_key)
+                finally:
+                    ai_transport_slots.release()
             mailbox.publish(entry)
 
         try:
@@ -14714,6 +14744,8 @@ def main(argv=None, *, _dpi_context_active=False):
             set_visual_evaluation_status("The review could not be started.")
 
     def render_visual_examples():
+        from shadowplayer_worker.app.visual_teaching_progress import format_visual_teaching_progress
+
         clear_visual_evaluation()
         for item_id in visual_review_tree.get_children(""):
             visual_review_tree.delete(item_id)
@@ -14732,19 +14764,9 @@ def main(argv=None, *, _dpi_context_active=False):
                 ),
             )
         count = len(visual_project.examples)
-        if not count:
-            visual_project_status.set("No visual examples recorded. Select and authorize a region first.")
-        elif visual_project.model is None:
-            labels = len({row.label_id for row in visual_project.examples})
-            visual_project_status.set(
-                f"{count} reviewable visual example(s) · {labels} confirmed label(s) · "
-                "not trained; additional examples may be required."
-            )
-        else:
-            visual_project_status.set(
-                f"{count} reviewed visual example(s) · local visual model is fitted from these labels. "
-                "Predictions remain suggestions only."
-            )
+        visual_project_status.set(format_visual_teaching_progress(
+            visual_project.examples, fitted=visual_project.model is not None,
+        ))
         visual_remove_button.configure(state="disabled")
         visual_export_button.configure(state="normal" if count else "disabled")
         render_visual_project_export_choices()
@@ -16646,7 +16668,9 @@ def main(argv=None, *, _dpi_context_active=False):
 
     @guard_learning_zip_load
     @guard_learning_change
-    def load_visual_project(selected_path=None):
+    def load_visual_project(selected_path=None, *, report=None):
+        if report is None:
+            report = status.set
         if not prepare_learning_file_dialog():
             return False
         base = learning_replacement_snapshot()
@@ -16656,7 +16680,7 @@ def main(argv=None, *, _dpi_context_active=False):
             filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
         )
         if not path:
-            status.set(
+            report(
                 "Visual bundle load cancelled; existing projects were kept. "
                 "Teaching consent was revoked and preview remains paused."
             )
@@ -16714,7 +16738,7 @@ def main(argv=None, *, _dpi_context_active=False):
             return False
         if accepted is not True:
             if current() is True:
-                status.set(
+                report(
                     "Visual example import cancelled; existing projects and models were kept. "
                     "Teaching consent was revoked before file access; preview remains paused."
                 )
@@ -16746,10 +16770,13 @@ def main(argv=None, *, _dpi_context_active=False):
         invalidate_teach_round_state(
             "Visual learning projects were loaded. Pending supplement plans and undo were invalidated."
         )
-        status.set(
-            f"Imported {rows_count} reviewed visual example(s) into {len(names)} project(s). "
-            "No capture, input, or AI permission was restored."
-        )
+        # OpenAI-Codex_SourceCode05: guide only from the projects installed after confirmation.
+        from shadowplayer_worker.app.visual_teaching_progress import format_visual_teaching_import_status
+
+        report(format_visual_teaching_import_status(
+            rows_count, len(names),
+            has_fitted_project=any(getattr(project, "model", None) is not None for project in prepared),
+        ))
         return True
 
     def _release_visual_inputs():

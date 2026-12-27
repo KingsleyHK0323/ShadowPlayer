@@ -475,7 +475,23 @@ def main(argv=None) -> int:
             stage = failure.stage
             raise
 
+        # OpenAI-Codex_SourceCode01: keep the synthetic settings dialog separate from the native probe.
+        stage = "joystick_check_setup"
+        import runpy
+
+        helper = integration_directory / "verify_joystick_check.py"
+        if not helper.is_file() or helper.resolve(strict=True) != helper:
+            raise RuntimeError("The hosted joystick helper is unavailable")
+        check = runpy.run_path(str(helper))
+        stage = "joystick_check"
+        try:
+            check["verify_joystick_check"]()
+        except check["JoystickCheckFailure"] as failure:
+            stage = f"joystick_check_{failure.code}"
+            raise
+
         print("DIRECTION_PROBE_OK action=LEFT received=1")
+        print("JOYSTICK_CHECK_UI_OK synthetic=1")
         print("SHADOWPLAYER_LINUX_TOUCHPAD_TEACH_OK mode=simulated path=shared_canvas_pointer")
         print("SHADOWPLAYER_LINUX_TEACH_DEVICE_MATRIX_OK "
               "mode=simulated joystick=10 touchscreen=1 stylus=1")

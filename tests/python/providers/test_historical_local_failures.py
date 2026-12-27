@@ -594,10 +594,19 @@ class HistoricalLocalFailureTests(unittest.TestCase):
             worker_source.index("ai_transport_slots.acquire(blocking=False)"),
             worker_source.index("client.inspect("),
         )
-        self.assertIn("historical_review_busy", ast.unparse(request))
+        # OpenAI-Codex_SourceCode03: reject a busy endpoint before opening the consent dialog.
+        request_source = ast.unparse(request)
+        self.assertIn("historical_review_busy", request_source)
+        self.assertLess(
+            request_source.index("_ai_review_endpoint_key(config.endpoint)"),
+            request_source.index("if endpoint_busy:"),
+        )
+        self.assertLess(request_source.index("if endpoint_busy:"), request_source.index("review_ai_request("))
         finish = ast.unparse(nested["_finish_historical_request"])
         self.assertIn("mailbox.cancel()", finish)
         self.assertIn("ai_send_gate.revoke", finish)
+        self.assertNotIn("ai_review_endpoints", finish)
+        self.assertNotIn("ai_transport_slots", finish)
         worker_preflight = ast.unparse(request_nested["worker_request_is_current"])
         self.assertIn("historical_request_wait_remaining", worker_preflight)
         authorize = ast.unparse(request_nested["request_once"])
