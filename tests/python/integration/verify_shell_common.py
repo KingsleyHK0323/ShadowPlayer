@@ -24,7 +24,7 @@ _LAYOUT_CASES = (
 )
 _LAYOUT_LOCALES = {"en-US": "US", "en-GB": "GB", "zh-HK": "HK", "zh-TW": "TW", "zh-CN": "CN"}
 _LAYOUT_STEPS = {
-    "prepare": "PREP", "theme": "THEME", "resize": "SIZE",
+    "prepare": "PREP", "theme": "THEME", "resize": "SIZE", "configure_scale": "DPI_CFG",
     "navigation": "NAV", "navigation_tab": "NAV_TAB",
     "settings_tab": "SET_TAB", "settings_open": "SET_OPEN", "settings_resize": "SET_SIZE",
     "settings_focus": "SET_FOCUS", "settings_scroll": "SET_SCROLL",
@@ -485,32 +485,96 @@ def _empty_state_action(root, name, label):
     return control
 
 
+# OpenAI-Codex_SourceCode02
 def _focus_empty_state_action(root, name, label):
     control = _empty_state_action(root, name, label)
     try:
         _tab_traversal(root, stop_at=control)
     except AssertionError:
-        raise ShellCheckFailure("SHELL_EMPTY_STATE", "ACTION_NOT_REACHED_BY_TAB", root, target=name) from None
-    _require_empty_state_action_focus(root, control, name)
-    return control
+        return control, ShellCheckFailure("SHELL_EMPTY_STATE", "ACTION_NOT_REACHED_BY_TAB", root, target=name)
+    return control, _empty_state_action_focus_failure(root, control, name)
 
 
-def _require_empty_state_action_focus(root, control, name):
-    if root.focus_get() is not control:
-        raise ShellCheckFailure("SHELL_EMPTY_STATE", "ACTION_FOCUS_MISMATCH", root, target=name)
-
+def _clipped_action_bounds(root, control):
     # Observe the application's focus scrolling. Do not reposition the page in this check.
     ancestor = control.master
     while ancestor is not None:
         inset = _canvas_inset(ancestor) if ancestor.winfo_class() == "Canvas" else 0
         if not _inside(control, ancestor, inset=inset):
-            raise ShellCheckFailure(
-                "SHELL_EMPTY_STATE", "ACTION_CLIPPED", root, target=name,
-                geometry=(*_relative_bounds(control, ancestor), inset),
-            )
+            return (*_relative_bounds(control, ancestor), inset)
         if ancestor is root:
             break
         ancestor = ancestor.master
+    return None
+
+
+def _empty_state_action_focus_failure(root, control, name):
+    # The caller raises at its own line so both hosted drivers can locate the failed action.
+    if root.focus_get() is not control:
+        return ShellCheckFailure("SHELL_EMPTY_STATE", "ACTION_FOCUS_MISMATCH", root, target=name)
+    if (bounds := _clipped_action_bounds(root, control)) is not None:
+        return ShellCheckFailure("SHELL_EMPTY_STATE", "ACTION_CLIPPED", root, target=name, geometry=bounds)
+    return None
+
+
+def _wait_for_teach_guide_focus(root, control):
+    """Let Tk deliver the pending focus, map and scroll events within the existing driver phase."""
+    from _tkinter import ALL_EVENTS, DONT_WAIT
+    from tkinter import TclError
+
+    wait_ms = 500
+    deadline = time.monotonic() + wait_ms / 1000
+    expired = False
+
+    def expire():
+        nonlocal expired
+        expired = True
+
+    timer = root.after(wait_ms, expire)
+    try:
+        while not expired and time.monotonic() < deadline:
+            if root.tk.dooneevent(ALL_EVENTS | DONT_WAIT):
+                continue
+            # Require a settled queue as well as the application's actual input focus.
+            if (str(root.tk.call("focus", "-displayof", root)) == str(control)
+                    and control.winfo_ismapped() == 1 and control.winfo_viewable() == 1
+                    and _clipped_action_bounds(root, control) is None):
+                return not expired and time.monotonic() < deadline
+            if not expired and time.monotonic() < deadline:
+                root.tk.dooneevent(ALL_EVENTS)  # The Tk timer wakes an otherwise idle queue.
+        return False
+    finally:
+        if not expired:
+            try:
+                root.after_cancel(timer)
+            except TclError:
+                pass  # The hosted root may already have been destroyed.
+
+
+def _teach_guide_focus_failure(root, control, nav_button, nav_toggle, target):
+    focused = str(root.tk.call("focus", "-displayof", root))
+    anchor = nav_button if nav_button.winfo_viewable() == 1 else nav_toggle
+    mapped = control.winfo_ismapped() == 1
+    viewable = control.winfo_viewable() == 1
+    if focused == str(control):
+        focus_kind = "TARGET"
+        bounds = _clipped_action_bounds(root, control)
+        if not mapped or not viewable:
+            code = "TEACH_GUIDE_START_NOT_VIEWABLE"
+        else:
+            code = "TEACH_GUIDE_START_CLIPPED" if bounds is not None else "TEACH_GUIDE_START_UNSETTLED"
+    else:
+        if not focused:
+            focus_kind = "NONE"
+        else:
+            focus_kind = "NAVIGATION" if focused == str(anchor) else "OTHER"
+        code = "TEACH_GUIDE_START_FOCUS_MISMATCH"
+    print(
+        f"SHELL_TEACH_GUIDE_FOCUS_FAILED code={code} focus={focus_kind} "
+        f"target_mapped={int(mapped)} target_viewable={int(viewable)}",
+        flush=True,
+    )
+    return ShellCheckFailure("SHELL_EMPTY_STATE", code, root, target=target)
 
 
 def _check_empty_state_actions(root, labels):
@@ -537,7 +601,9 @@ def _check_empty_state_actions(root, labels):
 
     root.focus_force()  # Only the hosted test's own Tk window.
     activate("ai_assist")
-    monitor_action = _focus_empty_state_action(root, "ai_open_game_monitor", "Open Game Monitor")
+    monitor_action, focus_failure = _focus_empty_state_action(root, "ai_open_game_monitor", "Open Game Monitor")
+    if focus_failure is not None:
+        raise focus_failure
     monitor_action.invoke()
     root.update()
     require_page("monitor", "ai_open_game_monitor")
@@ -572,7 +638,8 @@ def _check_empty_state_actions(root, labels):
     picker, = pickers
     if not picker.instate(("readonly", "!disabled")) or picker.current() != -1 or picker.get() != "":
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_SOURCE_PICKER_NOT_READONLY_EMPTY", root)
-    _require_empty_state_action_focus(root, picker, "MONITOR_SOURCE_PICKER")
+    if (focus_failure := _empty_state_action_focus_failure(root, picker, "MONITOR_SOURCE_PICKER")) is not None:
+        raise focus_failure
 
     _check_narrow_monitor_toolbar(root, preview[0])
     require_page("monitor", "monitor_configure_ai")
@@ -581,11 +648,15 @@ def _check_empty_state_actions(root, labels):
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TAB_CHANGED_CAPTURE_SCOPE", root)
 
     activate("learning_data")
-    _focus_empty_state_action(root, "historical_configure_ai", "Configure AI…")
+    _, focus_failure = _focus_empty_state_action(root, "historical_configure_ai", "Configure AI…")
+    if focus_failure is not None:
+        raise focus_failure
     # Start the next Tab walk from the selected page's navigation button.
     reveal(root, nav["learning_data"], focus=True, target="LEARNING_NAV")
     target = "learning_open_teach"
-    teach_action = _focus_empty_state_action(root, target, "Open Teach")
+    teach_action, focus_failure = _focus_empty_state_action(root, target, "Open Teach")
+    if focus_failure is not None:
+        raise focus_failure
     no_samples = "No samples are stored. Start Teach to record a new in-app Signal Catch demonstration."
     summaries = [
         item for item in teach_action.master.winfo_children()
@@ -595,22 +666,23 @@ def _check_empty_state_actions(root, labels):
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_EMPTY_SUMMARY_MISSING", root, target=target)
     dialogs_before_guide = {item for item in root.winfo_children() if item.winfo_toplevel() is item}
 
-    # OpenAI-Codex_SourceCode02: observe the application's idle focus handoff without activating Teach.
+    nav_toggle, *_ = _navigation_toggle(root)
+    # OpenAI-Codex_SourceCode02: observe the application's focus handoff without activating Teach.
     with patch.object(EmbeddedPlayController, "start", autospec=True, return_value=False) as start_round:
         teach_action.invoke()
-        root.update()  # The normal page transition and its after-idle handoff must both settle.
+        try:
+            start_teach = button(root, training_text("Start Teach", code), allow_wrap=True)
+        except AssertionError:
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_START_NOT_UNIQUE", root, target=target) from None
+        guide_settled = _wait_for_teach_guide_focus(root, start_teach)
         if start_round.call_count:
             raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_STARTED_ROUND", root, target=target)
     require_page("teach", target)
-
-    try:
-        start_teach = button(root, training_text("Start Teach", code), allow_wrap=True)
-    except AssertionError:
-        raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_START_NOT_UNIQUE", root, target=target) from None
     if (start_teach.winfo_class() != "Button" or start_teach.winfo_toplevel() is not root
             or str(start_teach.cget("state")) != "normal"):
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_START_NOT_AVAILABLE", root, target=target)
-    _require_empty_state_action_focus(root, start_teach, target)
+    if not guide_settled or root.focus_get() is not start_teach:
+        raise _teach_guide_focus_failure(root, start_teach, nav["teach"], nav_toggle, target)
     if {item for item in root.winfo_children() if item.winfo_toplevel() is item} != dialogs_before_guide:
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_OPENED_DIALOG", root, target=target)
     if displayed_text(summaries[0]) != no_samples:
@@ -664,7 +736,8 @@ def _check_narrow_monitor_toolbar(root, preview):
             )
         preceding.event_generate("<KeyPress-Tab>", when="tail")
         _layout_update(root)
-        _require_empty_state_action_focus(root, control, name)
+        if (focus_failure := _empty_state_action_focus_failure(root, control, name)) is not None:
+            raise focus_failure
         if viewport.xview()[0] <= 0.0:
             raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TOOLBAR_DID_NOT_SCROLL", root, target=name)
         dialogs = {item for item in root.winfo_children() if item.winfo_toplevel() is item}
@@ -739,7 +812,8 @@ def _check_provider_keyboard_dialog(root, opener, original_dialogs):
 
     def require_closed():
         pump(lambda: not owned_dialogs() and root.focus_get() is opener, "PROVIDER_CANCEL_FOCUS")
-        _require_empty_state_action_focus(root, opener, "monitor_configure_ai")
+        if (focus_failure := _empty_state_action_focus_failure(root, opener, "monitor_configure_ai")) is not None:
+            raise focus_failure
 
     def block_provider(*_args, **_kwargs):
         raise AssertionError("Unexpected provider operation")
@@ -1566,6 +1640,69 @@ def check_shell_layout(root, labels, settings_label, *, layout_trace=None, local
             _LAYOUT_TRACE.reset(token)
 
 
+class _ConfigureScaleMetrics(NamedTuple):
+    size: tuple[int, int]
+    pixels_per_inch: float
+    padding: tuple[int, ...]
+    row_height: int
+
+
+def _configure_scale_metrics(root, style):
+    return _ConfigureScaleMetrics(
+        (root.winfo_width(), root.winfo_height()), root.winfo_fpixels("1i"),
+        _button_padding(root, style), root.winfo_pixels(style.lookup("Workspace.Treeview", "rowheight")),
+    )
+
+
+def _configure_scale_fields(before, after):
+    def fields(metrics, label):
+        width, height = metrics.size
+        padding = ",".join(map(str, metrics.padding))
+        return (f"{label}_wh={width}x{height} {label}_scale_pct={round(metrics.pixels_per_inch / 96 * 100)} "
+                f"{label}_padding={padding} {label}_rowheight={metrics.row_height}")
+
+    return f"{fields(before, 'from')} {fields(after, 'to')}"
+
+
+def _fail_configure_scale(root, code, before, after):
+    print(f"SHELL_TK_CONFIGURE_SCALE_FAILED code={code} {_configure_scale_fields(before, after)}",
+          file=sys.stderr, flush=True)
+    raise ShellCheckFailure(
+        "SETTINGS_LAYOUT", code, root, target="TK_CONFIGURE",
+        geometry=(*before.size, *after.size, *before.padding, *after.padding,
+                  before.row_height, after.row_height),
+    )
+
+
+def _check_configure_scale(root, style, before, width, height, target_scaling):
+    # OpenAI-Codex_SourceCode02: Observe the real resize before the test reapplies the theme.
+    source_scale = max(0.75, before.pixels_per_inch / 96)
+    if (before.size != (850, 540)
+            or before.padding != (round(12 * source_scale), round(8 * source_scale))
+            or before.row_height != round(30 * source_scale)):
+        _fail_configure_scale(root, "DPI_CONFIGURE_BASELINE", before, _configure_scale_metrics(root, style))
+    try:
+        _resize(root, width, height)
+    except AssertionError as error:
+        # _resize uses a plain assertion for its own size deadline. Keep driver timeouts intact.
+        if type(error) is not AssertionError:
+            raise
+        _fail_configure_scale(root, "DPI_CONFIGURE_RESIZE", before, _configure_scale_metrics(root, style))
+    after = _configure_scale_metrics(root, style)
+    actual_scaling = float(root.tk.call("tk", "scaling"))
+    target_pixels = before.pixels_per_inch * 2
+    if (abs(actual_scaling - target_scaling) > max(0.02, target_scaling * 0.01)
+            or abs(after.pixels_per_inch - target_pixels) > max(1.0, target_pixels * 0.01)):
+        _fail_configure_scale(root, "DPI_CONFIGURE_RATIO", before, after)
+    target_scale = max(0.75, after.pixels_per_inch / 96)
+    if (after.padding != (round(12 * target_scale), round(8 * target_scale))
+            or any(new <= old for new, old in zip(after.padding, before.padding, strict=True))):
+        _fail_configure_scale(root, "DPI_CONFIGURE_PADDING", before, after)
+    if after.row_height != round(30 * target_scale) or after.row_height <= before.row_height:
+        _fail_configure_scale(root, "DPI_CONFIGURE_ROWHEIGHT", before, after)
+    return _configure_scale_fields(before, after)
+
+
 def _check_shell_layout(root, labels, settings_label, *, locales_phase=None):
     """Exercise navigation focus at narrow and wide sizes and larger Tk scale."""
     from tkinter import ttk
@@ -1586,18 +1723,35 @@ def _check_shell_layout(root, labels, settings_label, *, locales_phase=None):
                    if str(item.cget("style")) == SELECTED_STYLE)
     initial_visibility = initial_nav[initial].winfo_viewable() == 1
     normal_narrow_pixels = None
+    configure_scale_evidence = None
     previous_factor, previous_padding = 1.0, original_dimensions[0]
     try:
         root.maxsize(max(maxsize[0], 1600), max(maxsize[1], 900))
         for case, (width, height, factor) in enumerate(_LAYOUT_CASES, start=1):
             _layout_mark("theme", case=case, locale=original_language)
-            root.tk.call("tk", "scaling", scaling * factor)
+            before_configure = (_configure_scale_metrics(root, style)
+                                if (width, height, factor) == (720, 540, 2.0) else None)
+            target_scaling = scaling * factor
+            root.tk.call("tk", "scaling", target_scaling)
             actual = float(root.tk.call("tk", "scaling"))
-            if abs(actual - scaling * factor) > max(0.02, scaling * factor * 0.01):
+            if abs(actual - target_scaling) > max(0.02, target_scaling * 0.01):
+                if before_configure is not None:
+                    _fail_configure_scale(
+                        root, "DPI_CONFIGURE_SCALE_REQUEST", before_configure, _configure_scale_metrics(root, style),
+                    )
                 raise AssertionError("Requested Tk scaling was not applied")
+            if before_configure is not None:
+                _layout_mark("configure_scale")
+                configure_scale_evidence = _check_configure_scale(
+                    root, style, before_configure, width, height, target_scaling,
+                )
+                _layout_mark("theme")
             desktop_theme.apply_desktop_theme(root, locale=display_language.current())
             _layout_mark("resize")
-            _resize(root, width, height)
+            if before_configure is None:
+                _resize(root, width, height)
+            else:
+                _layout_update(root, idle_only=True)
             _layout_mark("navigation")
             # The 96-DPI design uses 12 by 8 pixels of button padding per edge.
             dpi_factor = max(0.75, root.winfo_fpixels("1i") / 96)
@@ -1675,6 +1829,9 @@ def _check_shell_layout(root, labels, settings_label, *, locales_phase=None):
     if str(_navigation_pages(root, labels)[initial].cget("style")) != SELECTED_STYLE:
         raise AssertionError("Shell page changed during layout checks")
     _check_native_shell_contract(root)
+    if configure_scale_evidence is None:
+        raise ShellCheckFailure("SETTINGS_LAYOUT", "DPI_CONFIGURE_CASE_MISSING", root, target="TK_CONFIGURE")
+    print(f"SHELL_TK_CONFIGURE_SCALE_OK {_configure_scale_evidence}", flush=True)
 
 
 # OpenAI-Codex_SourceCode03

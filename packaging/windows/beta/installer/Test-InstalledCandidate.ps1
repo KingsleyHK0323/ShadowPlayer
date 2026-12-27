@@ -1668,6 +1668,239 @@ function Test-InstalledPracticeChild {
     }
 }
 
+$setupDownloadLeaseSource = @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace ShadowPlayerBeta {
+    public static class SetupDownloadLease {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FileInformation {
+            public uint Attributes, CreatedLow, CreatedHigh, AccessedLow, AccessedHigh;
+            public uint WrittenLow, WrittenHigh, Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+
+        [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern SafeFileHandle CreateFile(
+            string path, uint access, FileShare share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation info);
+
+        public static SafeFileHandle Open(string path, bool directory, long modifiedNs) {
+            const uint readAttributes = 0x80;
+            const uint genericRead = 0x80000000;
+            const uint openExisting = 3;
+            const uint backupSemantics = 0x02000000;
+            const uint openReparsePoint = 0x00200000;
+            var handle = CreateFile(path, directory ? readAttributes : genericRead,
+                directory ? FileShare.Read | FileShare.Write : FileShare.Read,
+                IntPtr.Zero, openExisting, openReparsePoint | (directory ? backupSemantics : 0), IntPtr.Zero);
+            if (handle.IsInvalid || !GetFileInformationByHandle(handle, out var info) ||
+                (info.Attributes & (uint)(FileAttributes.ReparsePoint | FileAttributes.Device)) != 0 ||
+                ((info.Attributes & (uint)FileAttributes.Directory) != 0) != directory ||
+                (!directory && (info.Links != 1 || !HasExpectedWriteTime(info, modifiedNs)))) {
+                handle.Dispose();
+                throw new IOException("Could not lease an ordinary Setup download item.");
+            }
+            return handle;
+        }
+
+        private static bool HasExpectedWriteTime(FileInformation info, long modifiedNs) {
+            const ulong unixEpochFileTime = 116444736000000000UL;
+            ulong written = ((ulong)info.WrittenHigh << 32) | info.WrittenLow;
+            return modifiedNs > 0 && modifiedNs % 100 == 0 &&
+                written == unixEpochFileTime + (ulong)(modifiedNs / 100);
+        }
+    }
+}
+'@
+
+# OpenAI-Codex_GitHubREPOManager02: bind the hosted install to the verified updater download.
+function Get-SetupHandoffLocalPath {
+    param([string]$Path, [bool]$Directory)
+    if ($Path -cnotmatch '\A[A-Za-z]:[\\/]' -or $Path.Substring(2).Contains(':')) {
+        throw 'The Setup handoff requires a local drive path.'
+    }
+    $canonical = Get-CanonicalPath $Path
+    Assert-NoReparseAncestors -Path $canonical
+    $item = Get-Item -LiteralPath $canonical -Force
+    if ($item.PSIsContainer -ne $Directory -or $item.LinkType -or
+        -not $item.FullName.Equals($canonical, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The Setup handoff path is not a canonical ordinary item.'
+    }
+    return $item.FullName
+}
+
+function Get-HostedSetupHandoff {
+    param([string]$RunnerDirectory, [string]$ArtifactRoot, [string]$MsiDigest, [string]$SetupDigest)
+    Assert-HostedCandidateTestEnvironment
+    if ($env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_JOB -cne 'installed-candidate' -or
+        $env:RUNNER_ARCH -cne 'X64' -or $env:CANDIDATE_KIND -cne 'exe' -or
+        $env:CANDIDATE_SCENARIO -cne 'snapshot-setup-upgrade' -or
+        $env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or $env:CANDIDATE_SOURCE_SHA -cne $env:GITHUB_SHA -or
+        $env:GITHUB_RUN_ID -cnotmatch '\A[1-9][0-9]{0,19}\z' -or
+        $env:GITHUB_RUN_ATTEMPT -cnotmatch '\A[1-9][0-9]{0,7}\z' -or
+        $env:CANDIDATE_PRIMARY_SHA256 -cne $MsiDigest -or $env:CANDIDATE_SECONDARY_SHA256 -cne $SetupDigest -or
+        -not [string]::IsNullOrEmpty($env:CANDIDATE_SETUP_FILE_RECEIPT)) {
+        throw 'The hosted Setup handoff identity does not match the installed-candidate job.'
+    }
+    $verifiedRunner = Get-SetupHandoffLocalPath -Path $env:RUNNER_TEMP -Directory $true
+    if (-not $verifiedRunner.Equals($RunnerDirectory, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The Setup handoff temporary directory changed.'
+    }
+    $fixedArtifacts = [IO.Path]::Combine($verifiedRunner, 'candidate-exe-snapshot-setup-upgrade')
+    if (-not $ArtifactRoot.Equals($fixedArtifacts, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The Setup handoff artifact directory does not match this scenario.'
+    }
+
+    $workspace = Get-SetupHandoffLocalPath -Path $env:GITHUB_WORKSPACE -Directory $true
+    $installerDirectory = [IO.Path]::Combine($workspace, 'packaging\windows\beta\installer')
+    if (-not $PSScriptRoot.Equals($installerDirectory, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The installed-candidate script is outside the verified workspace.'
+    }
+    $toolCache = Get-SetupHandoffLocalPath -Path $env:RUNNER_TOOL_CACHE -Directory $true
+    $pinnedPython = [IO.Path]::Combine($toolCache, 'Python\3.14.11\x64\python.exe')
+    if (-not [string]::Equals($env:SHADOWPLAYER_UPDATE_TEST_PYTHON, $pinnedPython, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The Setup handoff requires the pinned hosted Python executable.'
+    }
+    $python = Get-SetupHandoffLocalPath -Path $pinnedPython -Directory $false
+    $script = Get-SetupHandoffLocalPath -Path (
+        [IO.Path]::Combine($workspace, 'tests\python\integration\verify_candidate_handoff.py')
+    ) -Directory $false
+    $downloadRoot = [IO.Path]::Combine(
+        $verifiedRunner, "shadowplayer-windows-update-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+    )
+    $existingDownload = $null
+    try { $existingDownload = Get-Item -LiteralPath $downloadRoot -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { }
+    if ($null -ne $existingDownload) { throw 'The Setup handoff download directory must be new.' }
+    return @{ Python = $python; Script = $script; Workspace = $workspace; Runner = $verifiedRunner
+              ToolCache = $toolCache; DownloadRoot = $downloadRoot }
+}
+
+function Invoke-HostedSetupHandoff {
+    param([hashtable]$Handoff, [ValidateSet('prepare','check')][string]$Mode, [string]$Receipt)
+    $checking = $Mode -ceq 'check'
+    $budgetMs = if ($checking) { 30000 } else { 180000 }
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = Get-SetupHandoffLocalPath -Path $Handoff.Python -Directory $false
+    $startInfo.WorkingDirectory = $Handoff.Workspace
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    Set-MinimalWindowsChildEnvironment -StartInfo $startInfo -TemporaryDirectory $Handoff.Runner
+    foreach ($name in @('GITHUB_ACTIONS','GITHUB_REPOSITORY','GITHUB_REF','GITHUB_EVENT_NAME','GITHUB_JOB',
+            'GITHUB_SHA','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','RUNNER_ENVIRONMENT','RUNNER_OS','RUNNER_ARCH','ImageOS',
+            'CANDIDATE_KIND','CANDIDATE_SCENARIO','CANDIDATE_SOURCE_SHA','CANDIDATE_PRIMARY_SHA256','CANDIDATE_SECONDARY_SHA256')) {
+        $startInfo.Environment[$name] = [Environment]::GetEnvironmentVariable($name)
+    }
+    $startInfo.Environment['RUNNER_TEMP'] = $Handoff.Runner
+    $startInfo.Environment['RUNNER_TOOL_CACHE'] = $Handoff.ToolCache
+    $startInfo.Environment['GITHUB_WORKSPACE'] = $Handoff.Workspace
+    $startInfo.Environment['SHADOWPLAYER_UPDATE_TEST_PYTHON'] = $startInfo.FileName
+    if ($checking) { $startInfo.Environment['CANDIDATE_SETUP_FILE_RECEIPT'] = $Receipt }
+    $startInfo.ArgumentList.Add('-I')
+    $startInfo.ArgumentList.Add('-B')
+    $startInfo.ArgumentList.Add((Get-SetupHandoffLocalPath -Path $Handoff.Script -Directory $false))
+    $startInfo.ArgumentList.Add("--${Mode}-windows-setup")
+
+    $helperProcess = [Diagnostics.Process]::new()
+    $helperProcess.StartInfo = $startInfo
+    $started = $false
+    try {
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $started = $helperProcess.Start()
+        if (-not $started) { throw 'Could not start the Setup handoff verifier.' }
+        [void]$helperProcess.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $stream = $helperProcess.StandardOutput.BaseStream
+        $buffer = [byte[]]::new(512)
+        $offset = 0
+        while ($offset -lt $buffer.Length) {
+            $remaining = $budgetMs - [int]$watch.ElapsedMilliseconds
+            $pending = $stream.ReadAsync($buffer, $offset, $buffer.Length - $offset)
+            if ($remaining -le 0 -or -not $pending.Wait($remaining)) {
+                throw 'The Setup handoff verifier response timed out.'
+            }
+            $count = $pending.GetAwaiter().GetResult()
+            if ($count -eq 0) { break }
+            $offset += $count
+        }
+        $remaining = $budgetMs - [int]$watch.ElapsedMilliseconds
+        if ($offset -eq $buffer.Length -or $remaining -le 0 -or -not $helperProcess.WaitForExit($remaining) -or
+            $helperProcess.ExitCode -ne 0) {
+            throw 'The Setup handoff verifier did not complete with a bounded successful response.'
+        }
+        $response = [Text.UTF8Encoding]::new($false, $true).GetString($buffer, 0, $offset)
+        if ($response -cnotmatch '\A[\x20-\x7e]+\r?\n\z') { throw 'Invalid Setup handoff response format.' }
+        return $response.TrimEnd([char]13, [char]10)
+    }
+    finally {
+        try {
+            if ($started -and -not $helperProcess.HasExited) { $helperProcess.Kill($true) }
+        }
+        catch { }
+        finally { $helperProcess.Dispose() }
+    }
+}
+
+function Open-HostedSetupDownload {
+    param(
+        [hashtable]$Handoff, [string]$Receipt, [string]$SetupName, [long]$SetupLength,
+        [string]$SetupDigest, [Collections.Generic.List[IDisposable]]$Leases
+    )
+    $fields = $Receipt.Split('|')
+    $expectedPrefix = @($env:GITHUB_SHA, $env:GITHUB_RUN_ID, $env:GITHUB_RUN_ATTEMPT, $SetupName,
+        $SetupLength.ToString([Globalization.CultureInfo]::InvariantCulture), $SetupDigest) -join '|'
+    $invariant = [Globalization.CultureInfo]::InvariantCulture
+    $device = [uint64]0
+    $modifiedNs = [long]0
+    if ($fields.Count -ne 10 -or ($fields[0..5] -join '|') -cne $expectedPrefix -or
+        $SetupLength -lt 1 -or $SetupLength -gt 1073741824 -or $fields[6] -cnotmatch '\A[a-z0-9_]{8}\z' -or
+        $fields[7] -cnotmatch '\A(?:0|[1-9][0-9]{0,19})\z' -or
+        $fields[8] -cnotmatch '\A[1-9][0-9]{0,38}\z' -or $fields[9] -cnotmatch '\A[1-9][0-9]{0,18}\z' -or
+        -not [uint64]::TryParse($fields[7], [Globalization.NumberStyles]::None, $invariant, [ref]$device) -or
+        -not [long]::TryParse($fields[9], [Globalization.NumberStyles]::None, $invariant, [ref]$modifiedNs) -or
+        [Numerics.BigInteger]::Parse($fields[8], $invariant) -ge [Numerics.BigInteger]::Pow(2, 128)) {
+        throw 'The Setup handoff receipt does not match the validated artifact and file identity format.'
+    }
+    $downloadRoot = Get-SetupHandoffLocalPath -Path $Handoff.DownloadRoot -Directory $true
+    $privateName = '.shadowplayer-update-' + $fields[6]
+    $privateDirectory = Get-SetupHandoffLocalPath -Path ([IO.Path]::Combine($downloadRoot, $privateName)) -Directory $true
+
+    # Pin the directory names from the drive down, and open the EXE without following a link.
+    $parents = [Collections.Generic.Stack[string]]::new()
+    for ($directory = [IO.DirectoryInfo]::new($privateDirectory); $null -ne $directory.Parent; $directory = $directory.Parent) {
+        $parents.Push($directory.FullName)
+    }
+    foreach ($directoryPath in $parents) {
+        $Leases.Add([ShadowPlayerBeta.SetupDownloadLease]::Open($directoryPath, $true, 0))
+    }
+    $rootEntries = @(Get-ChildItem -LiteralPath $downloadRoot -Force)
+    $privateEntries = @(Get-ChildItem -LiteralPath $privateDirectory -Force)
+    if ($rootEntries.Count -ne 1 -or $rootEntries[0].Name -cne $privateName -or
+        $privateEntries.Count -ne 1 -or $privateEntries[0].Name -cne $SetupName) {
+        throw 'The Setup handoff download does not contain exactly the expected directory and EXE.'
+    }
+    $downloadedPath = [IO.Path]::Combine($privateDirectory, $SetupName)
+    $handle = [ShadowPlayerBeta.SetupDownloadLease]::Open($downloadedPath, $false, $modifiedNs)
+    $Leases.Add($handle)
+    $file = [IO.FileStream]::new($handle, [IO.FileAccess]::Read)
+    $Leases.Add($file)
+    if ($file.Length -ne $SetupLength) { throw 'The leased Setup download has an invalid size.' }
+    $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($file)).ToLowerInvariant()
+    if ($digest -cne $SetupDigest) {
+        throw 'The leased Setup download does not match the validated artifact.'
+    }
+    return $downloadedPath
+}
+
 function Get-VerifiedBaselineArtifactPath {
     param(
         [string]$Path,
@@ -1745,6 +1978,7 @@ if ($checksumLines.Count -ne 2 -or $checksumLines[0] -cne $expectedChecksumLines
 }
 
 $isSetupUpgradeScenario = $Scenario -in @('setup-upgrade','snapshot-setup-upgrade')
+$useDownloadedSetup = $env:GITHUB_EVENT_NAME -ceq 'push' -and $Kind -ieq 'exe' -and $Scenario -ieq 'snapshot-setup-upgrade'
 $isUpgradeScenario = $Scenario -ine 'fresh'
 $baselineVersion = $null
 $baseline = $null
@@ -1911,7 +2145,33 @@ try {
         $startInfo.ArgumentList.Add('--ci-silent')
         $process = [Diagnostics.Process]::new()
         $process.StartInfo = $startInfo
+        $setupLeases = $null
         try {
+            if ($useDownloadedSetup) {
+                $currentStep = 'candidate Setup download preparation'
+                $handoffInputs = @{
+                    RunnerDirectory = $runnerTemp; ArtifactRoot = $artifactRoot
+                    MsiDigest = $MsiSha256.ToLowerInvariant(); SetupDigest = $SetupSha256.ToLowerInvariant()
+                }
+                $handoff = Get-HostedSetupHandoff @handoffInputs
+                $artifactSetupLength = [long](Get-Item -LiteralPath $setupPath -Force).Length
+                $receipt = Invoke-HostedSetupHandoff -Handoff $handoff -Mode prepare
+
+                $currentStep = 'candidate Setup download lease'
+                Add-Type -TypeDefinition $setupDownloadLeaseSource -Language CSharp -ErrorAction Stop
+                $setupLeases = [Collections.Generic.List[IDisposable]]::new()
+                $downloadInputs = @{
+                    Handoff = $handoff; Receipt = $receipt; SetupName = $setupName; SetupLength = $artifactSetupLength
+                    SetupDigest = $handoffInputs.SetupDigest; Leases = $setupLeases
+                }
+                $startInfo.FileName = Open-HostedSetupDownload @downloadInputs
+
+                $currentStep = 'candidate Setup download identity check'
+                if ((Invoke-HostedSetupHandoff -Handoff $handoff -Mode check -Receipt $receipt) -cne 'CANDIDATE_SETUP_IDENTITY_OK') {
+                    throw 'The leased Setup download did not pass the identity check.'
+                }
+                $currentStep = 'artifact install'
+            }
             if (-not $process.Start()) { throw 'Setup EXE process did not start' }
             $evidenceBuffer = [byte[]]::new(64)
             $evidenceRead = $null
@@ -1933,7 +2193,16 @@ try {
                     -Buffer $evidenceBuffer -PendingRead $evidenceRead -ExpectedSource $expectedSetupSource
             }
         }
-        finally { $process.Dispose() }
+        finally {
+            try { $process.Dispose() }
+            finally {
+                if ($null -ne $setupLeases) {
+                    for ($leaseIndex = $setupLeases.Count - 1; $leaseIndex -ge 0; $leaseIndex--) {
+                        $setupLeases[$leaseIndex].Dispose()
+                    }
+                }
+            }
+        }
     }
     else {
         $installReturnCode = Get-InstallerReturnCode -Executable $msiexecPath -Arguments @('/i',$msiPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$logPath) -WorkingDirectory $runnerTemp
@@ -2148,6 +2417,7 @@ if ($null -ne $cleanupFailure) {
     Write-Output ($cleanupSummary + ' No manual file deletion was attempted.')
     exit 1
 }
+if ($useDownloadedSetup) { Write-Output 'CANDIDATE_SETUP_DOWNLOAD_USED scenario=snapshot-setup-upgrade' }
 Write-Output 'SHADOWPLAYER_SNAPSHOT_FILES_PRESERVED'
 Write-Output 'SHADOWPLAYER_HOSTED_FIRST_RUN_UI_CANCEL_PASS'
 if ($Scenario -ceq 'fresh') { Write-Output 'WINDOWS_INSTALLED_HOME_OK' }

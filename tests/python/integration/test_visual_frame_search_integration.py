@@ -14,11 +14,13 @@ import unittest
 SOURCE_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(SOURCE_ROOT / "src" / "python"))
 
+from shadowplayer_worker.app import display_language
 from shadowplayer_worker.app import scope_preview as scope_module
 from shadowplayer_worker.perception import visual_frame_search as frame_search
 from shadowplayer_worker.app import visual_frame_search_ui as frame_search_ui
 from shadowplayer_worker.perception import visual_screen_review
 from shadowplayer_worker.teaching import visual_teaching
+from shadowplayer_worker.teaching.visual_teaching_runtime import VisualTeachingProject
 
 try:
     from PIL import Image, ImageDraw
@@ -52,10 +54,16 @@ def _visual_model():
     return visual_teaching.VisualTeachingModel.fit(rows)
 
 
-def _synthetic_result(status="supported", region=(110, 54, 174, 118), label_id=1):
+def _synthetic_result(status="supported", region=(110, 54, 174, 118), label_id=1, *, search_region=None):
+    pixels = 40_960
+    factors = frame_search.SEARCH_SCALES
+    if search_region is not None:
+        left, top, right, bottom = search_region
+        pixels = (right - left) * (bottom - top)
+        factors = frame_search.SCOPED_SEARCH_SCALES
     coverage = frame_search.VisualSearchCoverage(
-        256, 160, 40_960, 0, 0, 40_960, 5, 5, 320, 140, 3, 4,
-        (1.0, 0.9, 1.1, 0.75, 1.25), True, False, "synthetic integration coverage",
+        256, 160, pixels, 0, 0, pixels, len(factors), len(factors), 320, 140, 3, 4,
+        factors, True, False, "synthetic integration coverage", search_region=search_region,
     )
     return frame_search.VisualSearchResult(
         status, region, label_id, 2, 0.04, 0.12, coverage, 18,
@@ -188,7 +196,8 @@ def _nested_functions():
     module = ast.parse(source)
     main = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "main")
     names = {
-        "_frame_search_live_binding", "_cancel_frame_search_after",
+        "_visual_scope_is_current", "_screen_review_is_authorized",
+        "_frame_search_selected_region", "_frame_search_live_binding", "_cancel_frame_search_after",
         "_schedule_frame_search_idle", "_schedule_frame_search_poll",
         "poll_frame_search_idle", "clear_frame_search", "cancel_frame_search",
         "_finish_frame_search", "start_frame_search", "poll_frame_search",
@@ -215,10 +224,14 @@ def build_callbacks(image, project, model, rows, coordinator, *,
     frame = image
     photo = _Photo()
     vision_masks = list(masks)
+    mask_mode = crop_mode = visual_region_mode = False
+    visual_project = VisualTeachingProject()
+    visual_scope_mode = "one_shot_region" if target is None else "selected_window"
     visual_scope_generation = 4
     visual_scope_revision = 6
     visual_frame_id = 9
     visual_frame_captured_at_ms = 1000
+    visual_region_frame_id = visual_region_generation = None
     frame_search_label_var = _Variable(\"Label 1 · cross\")
     frame_search_label_choices = {
         \"Label 1 · cross\": (1, \"cross\"),
@@ -231,6 +244,7 @@ def build_callbacks(image, project, model, rows, coordinator, *,
     frame_search_after = None
     frame_search_snapshot = None
     frame_search_frame = None
+    frame_search_selection = None
     frame_search_project = None
     frame_search_model = None
     frame_search_label = None
@@ -251,6 +265,7 @@ def build_callbacks(image, project, model, rows, coordinator, *,
     screen_review_clear_button = _Widget()
     frame_search_label_combo = _Widget()
     frame_search_run_button = _Widget()
+    frame_search_area_button = _Widget()
     frame_search_cancel_button = _Widget()
     frame_search_clear_button = _Widget()
     frame_search_canvas_item = None
@@ -264,8 +279,9 @@ def build_callbacks(image, project, model, rows, coordinator, *,
     def _screen_review_project_rows():
         return tuple(rows_holder[0])
 
-    def _screen_review_is_authorized():
-        return authorized
+    def _current_visual_source_is_current(check_target, check_source):
+        # The native source check is the synthetic boundary.
+        return authorized is True and check_target is target and check_source == source_label
 
     def current_configured_secrets():
         return ()
@@ -285,9 +301,10 @@ def build_callbacks(image, project, model, rows, coordinator, *,
         active_page = value
 
     def set_source(value, *, as_region=False):
-        nonlocal target, source_label
+        nonlocal target, source_label, visual_scope_mode
         target = None if as_region else value
-        source_label = value if as_region else None
+        source_label = value if as_region else "authorized window"
+        visual_scope_mode = "one_shot_region" if as_region else "selected_window"
 
     def set_authorized(value):
         nonlocal authorized
@@ -311,13 +328,22 @@ def build_callbacks(image, project, model, rows, coordinator, *,
         frame_search_label_var.set(value)
 
     def set_rows(value):
-        rows_holder[0] = [tuple(value)]
+        rows_holder[0] = tuple(value)
+
+    def select_area(bounds):
+        nonlocal visual_region_frame_id, visual_region_generation
+        selection = visual_project.select_region(frame.size, bounds, tuple(vision_masks))
+        visual_region_frame_id = visual_frame_id
+        visual_region_generation = visual_scope_generation
+        update_screen_review_controls()
+        return selection
 
     def inspect_state():
         return SimpleNamespace(
             token=frame_search_token, generation=frame_search_generation,
             snapshot=frame_search_snapshot, bound_frame=frame_search_frame,
-            outcome=frame_search_outcome, label=frame_search_label,
+            bound_selection=frame_search_selection, outcome=frame_search_outcome,
+            label=frame_search_label, area_state=frame_search_area_button.options["state"],
             after=frame_search_after, status=frame_search_status.get(),
             rectangles=tuple(canvas.rectangles), deleted=tuple(canvas.deleted),
             coordinator=frame_search_coordinator, root=root,
@@ -325,6 +351,7 @@ def build_callbacks(image, project, model, rows, coordinator, *,
             label_choices=dict(frame_search_label_choices),
         )
 
+    update_screen_review_controls()
     return SimpleNamespace(
         start=start_frame_search, poll=poll_frame_search, cancel=cancel_frame_search,
         binding=_frame_search_live_binding,
@@ -333,6 +360,7 @@ def build_callbacks(image, project, model, rows, coordinator, *,
         set_page=set_page, set_source=set_source, set_authorized=set_authorized,
         set_preview=set_preview, set_frame=set_frame, set_masks=set_masks,
         set_selection=set_selection, set_label=set_label, set_rows=set_rows,
+        select_area=select_area, refresh_controls=update_screen_review_controls,
         inspect=inspect_state, root=root, status=status_set, photo=photo,
     )
 """
@@ -351,6 +379,8 @@ def _build_callbacks(image, project, model, coordinator, *, masker=None, **optio
         "SimpleNamespace": SimpleNamespace,
         "apply_exclusion_masks": masker or scope_module.apply_exclusion_masks,
         "frame_search_ui": frame_search_ui,
+        "language": SimpleNamespace(text=lambda key: display_language.text(key, "en-US")),
+        "VisualTeachingProject": VisualTeachingProject,
         "replace": replace,
         "scope_module": scope_module,
         "screen_review_catalog_signature": scope_module.screen_review_catalog_signature,
@@ -400,7 +430,7 @@ def _build_callbacks(image, project, model, coordinator, *, masker=None, **optio
     fixture = callback_factory(
         image, project, model, rows, coordinator_value,
         target_value=options.pop("target_value", object()),
-        source_label_value=options.pop("source_label_value", None),
+        source_label_value=options.pop("source_label_value", "authorized window"),
         selected=options.pop("selected", ("1",)),
         preview_value=options.pop("preview_value", False),
         authorized_value=options.pop("authorized_value", True),
@@ -478,6 +508,149 @@ class VisualFrameSearchIntegrationTests(unittest.TestCase):
             with self.assertRaises((ValueError, RuntimeError)):
                 masked[0][2].getpixel((2, 2))
             self.assertEqual(frame.getpixel((2, 2)), (255, 0, 255))
+        finally:
+            coordinator.cancel()
+            frame.close()
+
+    # OpenAI-Codex_SourceCode04: run the real eligibility, binding, and drawing callbacks.
+    def test_selected_search_draws_absolute_bounds_and_full_frame_does_not_reuse_selection(self):
+        frame = self._frame()
+        calls = []
+
+        def search(_image, _masks, _model, label_id, **options):
+            calls.append(dict(options))
+            return _synthetic_result(label_id=label_id, search_region=options.get("search_region"))
+
+        coordinator = frame_search_ui.FrameSearchCoordinator(search=search)
+        callbacks, masked = _build_callbacks(frame, self._project(), self.model, coordinator)
+        try:
+            self.assertEqual(callbacks.inspect().area_state, "disabled")
+            bounds = (100, 48, 184, 128)
+            selection = callbacks.select_area(bounds)
+            self.assertEqual(callbacks.inspect().area_state, "normal")
+            self.assertTrue(callbacks.start(selected_area=True))
+            pending = callbacks.inspect()
+            self.assertIs(pending.bound_selection, selection)
+            self.assertEqual(pending.snapshot.selection_identity, id(selection))
+            self.assertEqual(pending.snapshot.search_region, bounds)
+            self.assertEqual(pending.area_state, "disabled")
+            self.assertIn("Searching for cross in the selected area.", pending.status)
+            self.assertTrue(_wait_for(lambda: not coordinator.busy))
+            callbacks.root.fire_next()
+            scoped = callbacks.inspect()
+            self.assertEqual(scoped.outcome.status, "supported")
+            self.assertEqual(scoped.outcome.completed_scales, 7)
+            self.assertEqual(scoped.outcome.region, (110, 54, 174, 118))
+            self.assertEqual(scoped.status.count("Selected area only."), 1)
+            self.assertIn("cross is located in frame pixels 110, 54, 174, 118.", scoped.status)
+            expected_box = frame_search_ui.project_half_open_rect(
+                (110, 54, 174, 118), frame.size,
+                (0, 0, callbacks.photo.width(), callbacks.photo.height()),
+            )
+            self.assertEqual([coordinates for coordinates, _ in scoped.rectangles], [expected_box])
+            self.assertEqual(calls[0]["search_region"], bounds)
+
+            self.assertTrue(callbacks.start())
+            full_pending = callbacks.inspect()
+            self.assertIsNone(full_pending.bound_selection)
+            self.assertIsNone(full_pending.snapshot.search_region)
+            self.assertEqual(full_pending.rectangles, ())
+            self.assertTrue(_wait_for(lambda: not coordinator.busy))
+            callbacks.root.fire_next()
+            full = callbacks.inspect()
+            self.assertEqual(full.outcome.status, "supported")
+            self.assertEqual(full.outcome.completed_scales, 5)
+            self.assertNotIn("Selected area only.", full.status)
+            self.assertNotIn("search_region", calls[1])
+            self.assertEqual(len(masked), 2)
+        finally:
+            coordinator.cancel()
+            frame.close()
+
+    def test_equal_bounds_reselection_expires_queued_result_and_old_poll_cannot_reuse_it(self):
+        frame = self._frame()
+        calls = []
+
+        def search(_image, _masks, _model, label_id, *, search_region, **_options):
+            calls.append(search_region)
+            return _synthetic_result(label_id=label_id, search_region=search_region)
+
+        coordinator = frame_search_ui.FrameSearchCoordinator(search=search)
+        callbacks, _masked = _build_callbacks(frame, self._project(), self.model, coordinator)
+        try:
+            bounds = (100, 48, 184, 128)
+            original = callbacks.select_area(bounds)
+            self.assertTrue(callbacks.start(selected_area=True))
+            self.assertTrue(_wait_for(lambda: not coordinator.busy))
+            old_handle = next(iter(callbacks.root.pending))
+            old_poll = callbacks.root.history[old_handle]
+            replacement = callbacks.select_area(bounds)
+            self.assertEqual(original.bounds, replacement.bounds)
+            self.assertIsNot(original, replacement)
+            self.assertIs(callbacks.inspect().bound_selection, original)
+            callbacks.root.fire_next()
+            stale = callbacks.inspect()
+            self.assertIsNone(stale.token)
+            self.assertIsNone(stale.snapshot)
+            self.assertIsNone(stale.bound_selection)
+            self.assertIsNone(stale.outcome)
+            self.assertEqual(stale.rectangles, ())
+            self.assertIn("The search result was cleared.", stale.status)
+
+            self.assertTrue(callbacks.start(selected_area=True))
+            latest = callbacks.inspect()
+            self.assertIs(latest.bound_selection, replacement)
+            self.assertEqual(latest.snapshot.selection_identity, id(replacement))
+            old_poll()
+            self.assertEqual(callbacks.inspect().token, latest.token)
+            self.assertEqual(callbacks.inspect().after, latest.after)
+            self.assertTrue(_wait_for(lambda: not coordinator.busy))
+            callbacks.root.fire_next()
+            self.assertEqual(callbacks.inspect().outcome.status, "supported")
+            self.assertEqual(calls, [bounds, bounds])
+        finally:
+            coordinator.cancel()
+            frame.close()
+
+    def test_mask_overlap_blocks_search_and_invalidates_queued_selected_result(self):
+        frame = self._frame()
+        calls = []
+
+        def search(_image, _masks, _model, label_id, *, search_region, **_options):
+            calls.append(search_region)
+            return _synthetic_result(label_id=label_id, search_region=search_region)
+
+        coordinator = frame_search_ui.FrameSearchCoordinator(search=search)
+        callbacks, masked = _build_callbacks(frame, self._project(), self.model, coordinator)
+        try:
+            bounds = (100, 48, 184, 128)
+            overlap = ((110, 54, 120, 64),)
+            callbacks.select_area(bounds)
+            callbacks.set_masks(overlap)
+            callbacks.refresh_controls()
+            self.assertEqual(callbacks.inspect().area_state, "disabled")
+            self.assertFalse(callbacks.start(selected_area=True))
+            self.assertIn("Select a visible area", callbacks.inspect().status)
+            self.assertEqual(masked, [])
+            self.assertEqual(calls, [])
+
+            adjacent = ((184, 48, 194, 64),)
+            callbacks.set_masks(adjacent)
+            callbacks.refresh_controls()
+            self.assertEqual(callbacks.inspect().area_state, "normal")
+            self.assertTrue(callbacks.start(selected_area=True))
+            self.assertEqual(masked[0][1], adjacent)
+            self.assertTrue(_wait_for(lambda: not coordinator.busy))
+            callbacks.set_masks(overlap)
+            callbacks.root.fire_next()
+            stale = callbacks.inspect()
+            self.assertEqual(stale.area_state, "disabled")
+            self.assertIsNone(stale.token)
+            self.assertIsNone(stale.bound_selection)
+            self.assertIsNone(stale.outcome)
+            self.assertEqual(stale.rectangles, ())
+            self.assertIn("The search result was cleared.", stale.status)
+            self.assertEqual(calls, [bounds])
         finally:
             coordinator.cancel()
             frame.close()
@@ -665,8 +838,8 @@ class VisualFrameSearchIntegrationTests(unittest.TestCase):
             old_callback()
             self.assertEqual(callbacks.inspect().token, second_token)
             self.assertEqual(callbacks.inspect().after, second_after)
-            self.assertEqual(len(calls), 2)
             self.assertTrue(_wait_for(lambda: not coordinator.busy))
+            self.assertEqual(len(calls), 2)
             callbacks.root.fire_next()
             self.assertEqual(callbacks.inspect().outcome.status, "supported")
         finally:
@@ -730,6 +903,13 @@ class VisualFrameSearchIntegrationTests(unittest.TestCase):
         self.assertIn("clear_frame_search", ast.unparse(nodes["poll_preview"]))
         self.assertIn("clear_frame_search", ast.unparse(nodes["close_app"]))
         self.assertIn("frame_search_shutdown = True", ast.unparse(nodes["close_app"]))
+        area_button = next(
+            node.value for node in ast.walk(main) if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "frame_search_area_button"
+                    for target in node.targets)
+        )
+        area_command = next(keyword.value for keyword in area_button.keywords if keyword.arg == "command")
+        self.assertEqual(ast.unparse(area_command), "lambda: start_frame_search(selected_area=True)")
         label_handler = ast.unparse(nodes["frame_search_label_changed"])
         self.assertIn("clear_frame_search", label_handler)
         self.assertIn("screen_review_catalog_signature", ast.unparse(nodes["_frame_search_live_binding"]))

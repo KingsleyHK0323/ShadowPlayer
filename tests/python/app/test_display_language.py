@@ -54,6 +54,31 @@ class DisplayLanguageCoreTests(unittest.TestCase):
             with self.subTest(english=english):
                 self.assertEqual(language.MESSAGES[english], translations)
 
+    # OpenAI-Codex_SourceCode04: check the exact editor labels and shortcut hint in all five locales.
+    def test_workspace_editor_menu_and_focus_hint_are_localized(self):
+        from shadowplayer_worker.app.locale_workspace import MESSAGES as workspace_messages
+
+        expected = {
+            "Undo": ("Undo", "復原", "復原", "撤销"),
+            "Redo": ("Redo", "重做", "重做", "重做"),
+            "Cut": ("Cut", "剪下", "剪下", "剪切"),
+            "Copy": ("Copy", "複製", "複製", "复制"),
+            "Paste": ("Paste", "貼上", "貼上", "粘贴"),
+            "Select all": ("Select all", "全選", "全選", "全选"),
+            "Tab indents. Ctrl+Tab moves forward. Ctrl+Shift+Tab moves back.": (
+                "Tab indents. Ctrl+Tab moves forward. Ctrl+Shift+Tab moves back.",
+                "按 Tab 縮排。按 Ctrl+Tab 將焦點移到下一個控制項。按 Ctrl+Shift+Tab 將焦點移回上一個控制項。",
+                "按 Tab 縮排。按 Ctrl+Tab 將焦點移至下一個控制項。按 Ctrl+Shift+Tab 將焦點移至上一個控制項。",
+                "按 Tab 缩进。按 Ctrl+Tab 将焦点移到下一个控件。按 Ctrl+Shift+Tab 将焦点移到上一个控件。",
+            ),
+        }
+        codes = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
+        for key, translations in expected.items():
+            self.assertEqual(workspace_messages[key], translations)
+            for code, text in zip(codes, (key, *translations), strict=True):
+                with self.subTest(key=key, code=code):
+                    self.assertEqual(language.text(key, code), text)
+
     def test_stale_numeric_reading_uses_the_shared_feedback_translation(self):
         # Exercise the full merged display catalogue. OpenAI-Codex_SourceCode05.
         english = "This reading is older than the latest confirmed reading. The newer baseline was kept."

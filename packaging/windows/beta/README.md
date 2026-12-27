@@ -42,6 +42,8 @@ The already-published v1.0.0 installer and checksum paths are:
 
 The candidate Windows files are `ShadowPlayer_1.0.2_x64-setup.exe` and `ShadowPlayer_1.0.2_x64_en-US.msi`. The planned hosted matrix runs each candidate installer against five starting states. The matrix covers fresh installations and upgrades from both the MSI and Setup installs of v1.0.0 and Snapshot v1.0.1. Both Setup-origin scenarios verify that the earlier temporary MSI is gone before the upgrade. The candidate Setup includes pinned copies of the two earlier MSIs for exact current-user source recovery. See the [installer build and acceptance contract](installer/README.md) for input hashes, identity checks, and the ten-case matrix.
 
+On an official `Source_Code` push, only the `exe` / `snapshot-setup-upgrade` case uses a private Setup copy downloaded by the updater from the verified local build artifacts through a test transport. The check verifies SHA-256 and file identity under a read lease, then starts that same copy with `--ci-silent` on the disposable GitHub-hosted Windows runner. The other nine cases and manual dispatch keep their existing install paths. The candidate remains unsigned and unpublished. <!-- OpenAI-Codex_SourceCode03 -->
+
 For an authorized upgrade, back up the complete workspace before closing ShadowPlayer. Prefer verified Setup when the original installer source is missing. If Windows Installer still prompts, provide only the verified original MSI for the installed version. Follow the [Windows candidate and source-recovery guide](ReleaseInstructions.md#snapshot-version-102--windows-candidate-guide).
 
 ## Published Snapshot v1.0.1 installation and user-file preservation

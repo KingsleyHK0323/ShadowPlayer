@@ -626,6 +626,17 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
     ),
     "Undo": ("Undo", "復原", "復原", "撤销"),
     "Redo": ("Redo", "重做", "重做", "重做"),
+    # OpenAI-Codex_SourceCode04: JSON and JSONL editor actions and focus hint.
+    "Cut": ("Cut", "剪下", "剪下", "剪切"),
+    "Copy": ("Copy", "複製", "複製", "复制"),
+    "Paste": ("Paste", "貼上", "貼上", "粘贴"),
+    "Select all": ("Select all", "全選", "全選", "全选"),
+    "Tab indents. Ctrl+Tab moves forward. Ctrl+Shift+Tab moves back.": (
+        "Tab indents. Ctrl+Tab moves forward. Ctrl+Shift+Tab moves back.",
+        "按 Tab 縮排。按 Ctrl+Tab 將焦點移到下一個控制項。按 Ctrl+Shift+Tab 將焦點移回上一個控制項。",
+        "按 Tab 縮排。按 Ctrl+Tab 將焦點移至下一個控制項。按 Ctrl+Shift+Tab 將焦點移至上一個控制項。",
+        "按 Tab 缩进。按 Ctrl+Tab 将焦点移到下一个控件。按 Ctrl+Shift+Tab 将焦点移到上一个控件。",
+    ),
     "No {0} edit is available in this tab.": (
         "No {0} edit is available in this tab.", "此分頁沒有可用的{0}編輯。", "此分頁沒有可用的{0}編輯。", "此标签页没有可用的{0}编辑。",
     ),

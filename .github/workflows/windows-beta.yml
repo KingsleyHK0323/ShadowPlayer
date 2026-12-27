@@ -1293,6 +1293,48 @@ jobs:
           }
           Write-Output 'CANDIDATE_SETUP_HANDOFF_MATCHED scenario=snapshot-setup-upgrade'
 
+      # Modified by: OpenAI-Codex_GitHubREPOManager01
+      - name: Require cached Python for the Snapshot Setup download proof
+        if: ${{ github.event_name == 'push' && matrix.kind == 'exe' && matrix.scenario == 'snapshot-setup-upgrade' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:RUNNER_TOOL_CACHE) -or
+              -not [IO.Path]::IsPathFullyQualified($env:RUNNER_TOOL_CACHE)) {
+            throw 'The hosted tool cache path is unavailable.'
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:AGENT_TOOLSDIRECTORY)) {
+            if (-not [IO.Path]::IsPathFullyQualified($env:AGENT_TOOLSDIRECTORY)) {
+              throw 'The setup action cache override is not an absolute path.'
+            }
+            $agentCache = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($env:AGENT_TOOLSDIRECTORY))
+            $runnerCache = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($env:RUNNER_TOOL_CACHE))
+            if (-not [string]::Equals($agentCache, $runnerCache, [StringComparison]::OrdinalIgnoreCase)) {
+              throw 'The setup action would use a different hosted tool cache.'
+            }
+          }
+          # Fail on a cache miss before setup-python can fetch a distribution.
+          $pythonCache = Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.14.11/x64'
+          $pythonExe = Join-Path $pythonCache 'python.exe'
+          $cacheMarker = "${pythonCache}.complete"
+          foreach ($file in @($pythonExe, $cacheMarker)) {
+            $item = Get-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+            if ($null -eq $item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+              throw 'The pinned Python cache entry is invalid.'
+            }
+          }
+
+      - name: Select cached Python x64 for the Snapshot Setup download proof
+        id: snapshot_setup_python
+        if: ${{ github.event_name == 'push' && matrix.kind == 'exe' && matrix.scenario == 'snapshot-setup-upgrade' }}
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: 3.14.11
+          architecture: x64
+          check-latest: false
+          update-environment: false
+          token: ''
+
       - name: Test the selected installer in this disposable hosted runner
         shell: pwsh
         env:
@@ -1303,6 +1345,10 @@ jobs:
           PREVIOUS_SETUP_PATH: ${{ steps.previous_assets.outputs.previous_setup_path }}
           MSI_SHA256: ${{ needs.build.outputs.msi_sha256 }}
           SETUP_SHA256: ${{ needs.build.outputs.setup_sha256 }}
+          SHADOWPLAYER_UPDATE_TEST_PYTHON: ${{ steps.snapshot_setup_python.outputs.python-path || '' }}
+          CANDIDATE_SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
+          CANDIDATE_PRIMARY_SHA256: ${{ needs.build.outputs.msi_sha256 }}
+          CANDIDATE_SECONDARY_SHA256: ${{ needs.build.outputs.setup_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
           $arguments = @(

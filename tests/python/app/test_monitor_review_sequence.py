@@ -67,6 +67,7 @@ _CALLBACKS = (
     "refresh_screen_review_choices", "refresh_frame_search_label_choices", "_screen_review_project_rows",
     "invalidate_screen_review", "clear_screen_review_appearance", "update_screen_review_controls",
     "clear_frame_search", "_cancel_frame_search_after", "draw_frame_search_result",
+    "_frame_search_selected_region", "_visual_scope_is_current",
 )
 
 
@@ -121,7 +122,8 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             visual_mouse_click_press visual_mouse_click_button visual_prediction_token visual_prediction
             visual_prediction_binding visual_evaluation_job visual_export_tree screen_review_plan
             screen_review_appearance_session screen_review_project_signature frame_search_snapshot
-            frame_search_frame frame_search_project frame_search_model frame_search_label frame_search_outcome
+             frame_search_frame frame_search_selection frame_search_project frame_search_model frame_search_label
+             frame_search_outcome
             frame_search_token frame_search_after location_display one_direction_action_panel
             one_direction_keyboard_button practice_run practice_window practice_context practice_poll_after
             practice_poll_ticket bar_selection_start bar_selection_snapshot bar_selection_generation
@@ -193,7 +195,7 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             review_provenance_choice export_button learning_export_button learning_open_teach_button
             learning_quality_label local_change_save_button local_change_compare_button
             local_change_clear_button local_change_details_button local_change_details_frame
-            local_change_details_text frame_search_label_combo frame_search_run_button
+             local_change_details_text frame_search_label_combo frame_search_run_button frame_search_area_button
             frame_search_cancel_button frame_search_clear_button screen_review_preview_button
             screen_review_consent_check screen_review_run_button screen_review_clear_button
             historical_request_button historical_adopt_button historical_reject_button
@@ -271,6 +273,33 @@ class MonitorReviewSequenceTests(unittest.TestCase):
         self.assertEqual(state.measurement_token.frame_id, app["visual_frame_id"])
         self.assertEqual(state.measurement_token, state.current)
         return state.measurement
+
+    def test_selected_area_search_requires_a_current_unmasked_selection(self):
+        # OpenAI-Codex_SourceCode05: exercise the real area gate and selected-area reset.
+        app = self.app
+        app["screen_review_project_tree"].selection.return_value = ("1",)
+        app["frame_search_label_choices"]["Label 1 · Synthetic"] = (1, "Synthetic")
+        app["frame_search_label_var"].set("Label 1 · Synthetic")
+        app["update_screen_review_controls"]()
+        self.assert_button("frame_search_run_button", "normal")
+        self.assert_button("frame_search_area_button", "disabled")
+
+        selected = app["visual_project"].select_region(SIZE, (10, 6, 34, 24), tuple(app["vision_masks"]))
+        app["visual_region_frame_id"] = app["visual_frame_id"]
+        app["visual_region_generation"] = app["visual_scope_generation"]
+        app["update_screen_review_controls"]()
+        self.assertIs(app["_frame_search_selected_region"](), selected)
+        self.assert_button("frame_search_area_button", "normal")
+
+        app["frame_search_selection"] = selected
+        self.assertTrue(app["clear_frame_search"]())
+        self.assertIsNone(app["frame_search_selection"])
+        self.assert_button("frame_search_area_button", "normal")
+
+        app["vision_masks"].append((30, 10, 37, 12))
+        app["update_screen_review_controls"]()
+        self.assertIsNone(app["_frame_search_selected_region"]())
+        self.assert_button("frame_search_area_button", "disabled")
 
     def test_mask_gesture_updates_bar_controls_without_restoring_prior_consent(self):
         app = self.app

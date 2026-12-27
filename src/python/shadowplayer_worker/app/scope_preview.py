@@ -5660,6 +5660,122 @@ def _create_ai_provider_viewport(tk, ttk, root, dialog, linux_api):
     return viewport, panel
 
 
+def _schedule_training_guide_focus(root, target, navigation_controls, *,
+                                   is_current, owns_navigation, reveal, tcl_error):
+    """Hand off focus once the destination is mapped. OpenAI-Codex_SourceCode03."""
+    deadline = monotonic() + 0.5
+    pending = True
+    applying = False
+    idle_job = expiry_job = None
+    bindings = []
+    ancestors = [target]
+    while ancestors[-1] is not root:
+        parent = ancestors[-1].master
+        if parent is None:
+            return
+        ancestors.append(parent)
+
+    def cancel():
+        nonlocal pending, idle_job, expiry_job
+        if not pending:
+            return
+        pending = False
+        jobs = (idle_job, expiry_job)
+        idle_job = expiry_job = None
+        for job in jobs:
+            if job is not None:
+                try:
+                    root.after_cancel(job)
+                except tcl_error:
+                    pass
+        for widget, event_name, binding in bindings:
+            try:
+                widget.unbind(event_name, binding)
+            except tcl_error:
+                pass
+        bindings.clear()
+
+    def current():
+        return pending and monotonic() < deadline and is_current()
+
+    def apply():
+        nonlocal idle_job, applying
+        idle_job = None
+        applying = True
+        try:
+            if not current():
+                cancel()
+            elif target.winfo_viewable():
+                reveal(target, current=current)
+                if not current():
+                    cancel()
+                elif target.winfo_viewable():
+                    cancel()
+                    target.focus_set()
+        except (KeyError, tcl_error):
+            cancel()
+        finally:
+            applying = False
+
+    def schedule():
+        nonlocal idle_job
+        if pending and not applying and idle_job is None:
+            try:
+                idle_job = root.after_idle(apply)
+            except tcl_error:
+                cancel()
+
+    def mapped(event):
+        if any(event.widget is ancestor for ancestor in ancestors):
+            schedule()
+
+    def focus_entered(event):
+        if not pending:
+            return
+        try:
+            if event.widget is root or owns_navigation(event.widget):
+                schedule()
+            else:
+                cancel()
+        except (KeyError, tcl_error):
+            cancel()
+
+    def focus_left(event):
+        if event.widget is root:
+            cancel()
+
+    def destroyed(event):
+        if any(event.widget is ancestor for ancestor in ancestors):
+            cancel()
+
+    def escape(_event):
+        cancel()
+
+    def expire():
+        nonlocal expiry_job
+        expiry_job = None
+        cancel()
+
+    try:
+        watched = [
+            (root, "<Map>", mapped), (root, "<FocusIn>", focus_entered),
+            (root, "<FocusOut>", focus_left), (root, "<Unmap>", focus_left),
+            (root, "<Destroy>", destroyed),
+        ]
+        # The existing root Escape binding stops propagation after handling the key.
+        watched.extend((control, "<Escape>", escape) for control in navigation_controls)
+        for widget, event_name, callback in watched:
+            binding = widget.bind(event_name, callback, add="+")
+            if not binding:
+                cancel()
+                return
+            bindings.append((widget, event_name, binding))
+        expiry_job = root.after(500, expire)
+        schedule()
+    except tcl_error:
+        cancel()
+
+
 def _bind_ai_provider_focus(root, dialog, provider, *, current, closed, page, close, tcl_error):
     opener = None
     opener_page = None
@@ -17706,11 +17822,15 @@ def main(argv=None, *, _dpi_context_active=False):
 
         def owned_focus():
             try:
-                if frame_search_shutdown or not root.winfo_viewable() or root.grab_current() is not None:
+                if (frame_search_shutdown or not root.winfo_viewable() or root.grab_current() is not None
+                        or close_confirmation_active[0]):
                     return None
                 focused = root.focus_displayof()
                 if focused is not None and focused.winfo_toplevel() is root and focused.winfo_viewable():
-                    return focused
+                    root_path = str(root)
+                    stack = root.tk.splitlist(root.tk.call("wm", "stackorder", root_path))
+                    if tuple(map(str, stack)) == (root_path,):
+                        return focused
             except (KeyError, tk.TclError):
                 pass
             return None
@@ -17726,20 +17846,29 @@ def main(argv=None, *, _dpi_context_active=False):
             return
 
         # OpenAI-Codex_SourceCode01: only replace the focus assigned by this page transition.
-        anchor = desktop_shell.nav_buttons[page] if desktop_shell._nav_visible else desktop_shell._nav_toggle
+        navigation = desktop_shell.nav_buttons[page]
+        toggle = desktop_shell._nav_toggle
+        anchor = navigation if desktop_shell._nav_visible else toggle
         expected_model, expected_pending, expected_runtime = model, pending_teach_outcome, temporal_runtime_policy
+
+        def owns_navigation(focused):
+            nonlocal anchor
+            if (anchor is navigation and focused is toggle and not desktop_shell._nav_visible
+                    and not navigation.winfo_viewable()):
+                anchor = toggle
+            return focused is anchor
 
         def focus_state():
             return (
                 teach_round_revision, teach_round_serial, teach_round_active, teach_round_busy,
                 getattr(model, "sample_count", 0), getattr(model, "ready", False),
-                imitation_strategy.get(), language.current(),
+                imitation_strategy.get(), numeric_selection_epoch[0], language.current(),
                 learning_tabs.select() if page == "learning_data" else None,
             )
 
         def target_is_available(target):
             return (
-                target.winfo_toplevel() is root and target.winfo_viewable()
+                target.winfo_toplevel() is root and target.winfo_exists()
                 and (target.instate(("!disabled",)) if target.winfo_class() == "TButton"
                      else str(target.cget("state")) == "normal")
             )
@@ -17750,26 +17879,22 @@ def main(argv=None, *, _dpi_context_active=False):
             if target is None:
                 return
 
-            def current():
+            def is_current():
                 return (active_page == page and frame_search_page_revision == revision + 1
-                        and owned_focus() is anchor and model is expected_model
+                        and owns_navigation(owned_focus()) and model is expected_model
                         and pending_teach_outcome is expected_pending and temporal_runtime_policy is expected_runtime
                         and focus_state() == expected_state and target_is_available(target))
 
-            def reveal_action():
-                try:
-                    if not current():
-                        return
-                    if page == "teach":
-                        reveal_teach_scroll_widget(target, current=current)
-                    else:
-                        desktop_shell._scroll_pages[page].reveal(target)
-                    if current():
-                        target.focus_set()
-                except (KeyError, tk.TclError):
-                    return
+            def reveal(control, *, current):
+                if page == "teach":
+                    reveal_teach_scroll_widget(control, current=current)
+                else:
+                    desktop_shell._scroll_pages[page].reveal(control)
 
-            root.after_idle(reveal_action)
+            _schedule_training_guide_focus(
+                root, target, (navigation, toggle), is_current=is_current, owns_navigation=owns_navigation,
+                reveal=reveal, tcl_error=tk.TclError,
+            )
         except (KeyError, tk.TclError):
             return
 

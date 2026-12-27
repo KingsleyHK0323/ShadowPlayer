@@ -6,6 +6,7 @@ from queue import Empty
 import sys
 from threading import BoundedSemaphore
 from types import SimpleNamespace
+import tkinter as tk
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
@@ -30,6 +31,19 @@ _VISION_CONTROLS = (
     "ai_inspect_button", "ai_page_inspect_button", "ai_read_button", "ai_page_read_button",
     "vision_scope_review_check", "ai_page_vision_check",
 )
+
+def training_guide_root():
+    # OpenAI-Codex_SourceCode05: model one visible Tk root with no initial grab or focus.
+    root = MagicMock(name="training_guide_root")
+    root.__str__.return_value = "."
+    root.master = None
+    root.winfo_viewable.return_value = True
+    root.focus_displayof.return_value = None
+    root.grab_current.return_value = None
+    root.tk.call.return_value = (".",)
+    root.tk.splitlist.side_effect = tuple
+    return root
+
 
 
 def install_callbacks(namespace, names):
@@ -441,10 +455,15 @@ class EmptyStateActionTests(unittest.TestCase):
         from shadowplayer_worker.learning.play_style import PlayStyle
         from shadowplayer_worker.teaching.teach_rounds import MAX_REVISION
 
+        root = training_guide_root()
+
         app = dict(
             vars(scope_preview), model=None, pending_teach_outcome=None,
             PlayStyle=PlayStyle, MAX_TEACH_ROUND_REVISION=MAX_REVISION,
-            teach_round_active=False, teach_round_busy=False, teach_round_serial=0,
+            teach_round_active=False, teach_round_busy=False, teach_round_serial=0, teach_round_revision=0,
+            root=root, tk=tk, frame_search_shutdown=False, frame_search_page_revision=0,
+            close_confirmation_active=[False], numeric_selection_epoch=[0],
+            _schedule_training_guide_focus=scope_preview._schedule_training_guide_focus,
             teach_controller=SimpleNamespace(start_supplement=Mock()),
             imitation_strategy=Value("PlayStyle"), temporal_runtime_policy=None,
             imitation_strategy_status=Value(""), language=display_language, shell_text=shell_text,
@@ -452,6 +471,7 @@ class EmptyStateActionTests(unittest.TestCase):
         install_callbacks(app, (
             "supplementary_teach_guidance", "pending_teach_guidance", "unavailable_temporal_guidance",
             "current_imitation_guidance", "refresh_imitation_guidance", "refresh_home_onboarding",
+            "follow_training_guide", "training_guide_focus_target",
         ))
         return app
 
@@ -503,6 +523,75 @@ class EmptyStateActionTests(unittest.TestCase):
         app["show_page"] = Mock()
         button.invoke()
         app["show_page"].assert_called_once_with("teach")
+        app["root"].after_idle.assert_not_called()
+        app["root"].after.assert_not_called()
+
+    def test_learning_teach_action_reveals_only_the_current_pending_round(self):
+        for stale in (False, True):
+            with self.subTest(stale=stale):
+                app = self.supplementary_guidance_app()
+                root, workspace = app["root"], object()
+                link_focus, navigation_button, navigation_toggle, review_button = (
+                    Mock(master=root) for _ in range(4)
+                )
+                review_button.master = Mock(master=root)
+                for widget in (link_focus, navigation_button, navigation_toggle, review_button):
+                    widget.winfo_toplevel.return_value = root
+                    widget.winfo_viewable.return_value = True
+                    widget.winfo_exists.return_value = True
+                review_button.winfo_class.return_value = "TButton"
+                review_button.instate.return_value = True
+                root.bind.side_effect = lambda event, _callback, *, add: f"root-{event}"
+                root.after_idle.return_value = "guide-idle"
+                root.after.return_value = "guide-expiry"
+                navigation_button.bind.return_value = "nav-escape"
+                navigation_toggle.bind.return_value = "toggle-escape"
+                root.focus_displayof.return_value = link_focus
+                tabs = Mock()
+                tabs.select.return_value = str(workspace)
+
+                def navigate(page):
+                    app.update(active_page=page, frame_search_page_revision=1)
+                    root.focus_displayof.return_value = navigation_button
+
+                app.update(
+                    active_page="learning_data", learning_content=workspace, learning_tabs=tabs,
+                    model=SimpleNamespace(sample_count=1, ready=False), pending_teach_outcome=object(),
+                    teach_supplement_review_button=review_button,
+                    desktop_shell=SimpleNamespace(
+                        _nav_visible=True, nav_buttons={"teach": navigation_button}, _nav_toggle=navigation_toggle,
+                    ),
+                    show_page=Mock(side_effect=navigate), reveal_teach_scroll_widget=Mock(),
+                )
+                install_callbacks(app, ("open_teach_from_learning",))
+                button = self.add_button(app, "learning_open_teach_button", "learning_open_teach", "Open Teach")
+                with patch.object(scope_preview, "monotonic", return_value=10.0):
+                    button.invoke()
+                    app["show_page"].assert_called_once_with("teach")
+                    root.tk.call.assert_any_call("wm", "stackorder", ".")
+                    root.after_idle.assert_called_once()
+                    root.after.assert_called_once()
+                    self.assertEqual(root.after.call_args.args[0], 500)
+                    review_button.focus_set.assert_not_called()
+                    if stale:
+                        app["frame_search_page_revision"] += 1
+                    root.after_idle.call_args.args[0]()
+                if stale:
+                    app["reveal_teach_scroll_widget"].assert_not_called()
+                    review_button.focus_set.assert_not_called()
+                else:
+                    app["reveal_teach_scroll_widget"].assert_called_once()
+                    self.assertIs(app["reveal_teach_scroll_widget"].call_args.args[0], review_button)
+                    review_button.focus_set.assert_called_once_with()
+                root.after_cancel.assert_called_once_with("guide-expiry")
+                self.assertEqual(
+                    [item.args for item in root.unbind.call_args_list],
+                    [(event, f"root-{event}") for event in
+                     ("<Map>", "<FocusIn>", "<FocusOut>", "<Unmap>", "<Destroy>")],
+                )
+                navigation_button.unbind.assert_called_once_with("<Escape>", "nav-escape")
+                navigation_toggle.unbind.assert_called_once_with("<Escape>", "toggle-escape")
+                review_button.invoke.assert_not_called()
 
     def test_home_and_learning_guide_existing_examples_to_the_available_supplement_action(self):
         # OpenAI-Codex_SourceCode05: run both production refresh callbacks in each display language.
@@ -1123,17 +1212,32 @@ class TrainingGuideTests(unittest.TestCase):
         tabs = Mock()
         tabs.select.return_value = "visual-teaching-projects"
         navigate = Mock()
+        root = training_guide_root()
         app = dict(active_page=source, learning_content=workspace, learning_tabs=tabs,
+                   close_confirmation_active=[False], numeric_selection_epoch=[0], language=display_language,
+                   root=root, tk=tk, frame_search_shutdown=False, frame_search_page_revision=0,
                    show_page=navigate, game_policy_changed=Mock(), source_policy_round_stopped=Mock(),
                    game_quality_changed=Mock(), game_demonstration_changed=Mock())
-        install_callbacks(app, ("open_learning_workspace_from", "navigate_from_training_guide"))
+        install_callbacks(app, (
+            "open_learning_workspace_from", "navigate_from_training_guide", "follow_training_guide",
+        ))
         # Read the two real controller options rather than substituting a test route.
         options_name = f"{source}_options"
         options_assignment = next(
             node for node in _MAIN.body if isinstance(node, ast.Assign) and
             any(isinstance(name, ast.Name) and name.id == options_name for name in node.targets)
         )
-        exec(compile(ast.Module(body=[options_assignment], type_ignores=[]), str(_SOURCE), "exec"), app)
+        route_overrides = [
+            node for node in _MAIN.body if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
+                and target.value.id == options_name and isinstance(target.slice, ast.Constant)
+                and target.slice.value == "navigate_to_page"
+                for target in node.targets
+            )
+        ]
+        option_nodes = [options_assignment, *route_overrides]
+        exec(compile(ast.Module(body=option_nodes, type_ignores=[]), str(_SOURCE), "exec"), app)
         route = app[options_name]["navigate_to_page"]
 
         route("learning_data")
@@ -1152,6 +1256,8 @@ class TrainingGuideTests(unittest.TestCase):
         route(other)
         navigate.assert_called_once_with(other)
         tabs.select.assert_not_called()
+        root.after_idle.assert_not_called()
+        root.after.assert_not_called()
 
 
 if __name__ == "__main__":

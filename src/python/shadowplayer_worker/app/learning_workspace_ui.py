@@ -757,6 +757,7 @@ class LearningWorkspacePanel:
         self._unreadable_root_keys = set()
         self._validation_status_state = None
         self._confirming_pending_changes = False
+        self._editor_context_menu_widget = None
         self.root_node_paths = {}
         self.checked_paths = set()
         self._last_editor_tab = None
@@ -1675,6 +1676,11 @@ class LearningWorkspacePanel:
             button.invoke()
 
     def _editor_tab_changed(self, _event=None):
+        menu = getattr(self, "_editor_context_menu_widget", None)
+        if menu is not None:
+            state = self._current_state()
+            if state is None or menu.master is not state["editor"]:
+                self._dismiss_editor_context_menu()
         context = getattr(self, "_import_context", None)
         if context is not None:
             if self.editor_tabs.select() != context.tab:
@@ -2238,6 +2244,199 @@ class LearningWorkspacePanel:
         except (OSError, ValueError, UnicodeError) as error:
             self._set_status(_workspace_error_text(str(error)))
 
+    # OpenAI-Codex_SourceCode01: text commands belong to the visible editor, not the file tree.
+    def _editor_accepts_text_action(self, state):
+        editor = state["editor"]
+        return (not self.import_in_progress and not self._confirming_pending_changes
+                and self._current_state() is state and editor.winfo_viewable()
+                and str(editor.cget("state")) == "normal")
+
+    def _leave_editor_focus(self, state, *, backward=False):
+        editor = state["editor"]
+        try:
+            if (self._current_state() is state and editor.winfo_viewable()
+                    and editor.focus_displayof() is editor):
+                target = editor.tk_focusPrev() if backward else editor.tk_focusNext()
+                if target is None or target is editor or not target.winfo_viewable():
+                    target = self.editor_tabs
+                if target.winfo_toplevel() is editor.winfo_toplevel() and target.winfo_viewable():
+                    target.focus_set()
+        except (self.tk.TclError, KeyError):
+            pass
+        return "break"
+
+    # OpenAI-Codex_SourceCode01: retire only this editor's native popup.
+    def _dismiss_editor_context_menu(self, editor=None):
+        menu = getattr(self, "_editor_context_menu_widget", None)
+        if menu is None or (editor is not None and menu.master is not editor):
+            return
+        self._editor_context_menu_widget = None
+        try:
+            if menu.grab_current() is menu:
+                menu.tk.call("::tk::MenuUnpost", str(menu))
+        finally:
+            menu.destroy()
+
+    def _escape_editor_context_menu(self, editor):
+        menu = getattr(self, "_editor_context_menu_widget", None)
+        if menu is None or menu.master is not editor:
+            return None
+        try:
+            state = self._current_state()
+            if (state is not None and state["editor"] is editor
+                    and editor.winfo_viewable() and editor.focus_displayof() is menu):
+                editor.focus_set()
+        finally:
+            self._dismiss_editor_context_menu(editor)
+        return "break"
+
+    def _show_editor_context_menu(self, event, state, *, pointer=False):
+        editor = state["editor"]
+        try:
+            if (event.widget is not editor or not self._editor_accepts_text_action(state)
+                    or editor.grab_current() is not None):
+                return "break"
+            focused = editor.focus_displayof()
+            if focused is not editor:
+                if (not pointer or focused is None
+                        or focused.winfo_toplevel() is not editor.winfo_toplevel()):
+                    return "break"
+                editor.focus_set()
+                if editor.focus_displayof() is not editor:
+                    return "break"
+            if pointer:
+                x, y = event.x_root, event.y_root
+            else:
+                left, top, _, height = editor.bbox("insert") or (4, 4, 0, 0)
+                x, y = editor.winfo_rootx() + left, editor.winfo_rooty() + top + height
+            self._post_editor_context_menu(state, x, y)
+        except (self.tk.TclError, KeyError):
+            pass
+        return "break"
+
+    def _post_editor_context_menu(self, state, x, y):
+        editor, document = state["editor"], state["document"]
+        root = self.active_root
+        native_windows = editor.tk.call("tk", "windowingsystem") == "win32"
+        self._dismiss_editor_context_menu()
+        menu = self.tk.Menu(editor, tearoff=0)
+        self._editor_context_menu_widget = menu
+        posting = True
+        disposal_requested = destroyed = dispatched = False
+        pending = None
+
+        def current():
+            return (not destroyed and self._editor_context_menu_widget is menu
+                    and state["document"] is document and self.active_root == root
+                    and self._editor_accepts_text_action(state))
+
+        def dispose():
+            nonlocal pending
+            pending = None
+            if not destroyed:
+                if (not disposal_requested and current()
+                        and editor.focus_displayof() in (editor, menu)):
+                    return
+                try:
+                    # A native popup normally restores focus. Keep it on this editor if
+                    # Tk still reports the retiring menu as focused.
+                    if current() and editor.focus_displayof() is menu:
+                        editor.focus_set()
+                finally:
+                    if self._editor_context_menu_widget is menu:
+                        self._dismiss_editor_context_menu(editor)
+
+        def schedule_disposal_check():
+            nonlocal pending
+            # Win32 can unmap its native menu before dispatching the selected command.
+            if not posting and not destroyed and pending is None:
+                pending = editor.after_idle(dispose)
+
+        def request_disposal():
+            nonlocal disposal_requested
+            disposal_requested = True
+            schedule_disposal_check()
+
+        def on_focus_out(event):
+            if event.widget is menu:
+                schedule_disposal_check()
+
+        def on_unmap(event):
+            if event.widget is menu:
+                request_disposal()
+
+        def on_escape(_event):
+            if self._editor_context_menu_widget is menu:
+                self._escape_editor_context_menu(editor)
+            return "break"
+
+        def on_destroy(event):
+            nonlocal destroyed, pending
+            if event.widget is not menu:
+                return
+            destroyed = True
+            if self._editor_context_menu_widget is menu:
+                self._editor_context_menu_widget = None
+            token, pending = pending, None
+            if token is not None:
+                try:
+                    editor.after_cancel(token)
+                except self.tk.TclError:
+                    pass
+
+        def history_available(operation):
+            return editor.tk.getboolean(editor.tk.call(str(editor), "edit", operation))
+
+        def has_text():
+            return editor.compare("end-1c", ">", "1.0")
+
+        def selected():
+            return has_text() and bool(editor.tag_ranges("sel"))
+
+        def invoke(command, available):
+            nonlocal dispatched
+            try:
+                if (dispatched or not current()
+                        or editor.focus_displayof() not in (editor, menu)
+                        or editor.grab_current() not in (None, menu)
+                        or not available()):
+                    return
+                dispatched = True
+                command()
+            finally:
+                request_disposal()
+
+        try:
+            menu.bind("<Destroy>", on_destroy, add="+")
+            menu.bind("<Unmap>", on_unmap, add="+")
+            menu.bind("<Escape>", on_escape, add="+")
+            menu.bind("<FocusOut>", on_focus_out, add="+")
+            actions = (
+                ("Undo", self.undo_current, lambda: history_available("canundo")),
+                ("Redo", self.redo_current, lambda: history_available("canredo")),
+                ("Cut", lambda: editor.event_generate("<<Cut>>"), selected),
+                ("Copy", lambda: editor.event_generate("<<Copy>>"), selected),
+                ("Paste", lambda: editor.event_generate("<<Paste>>"), lambda: True),
+                ("Select all", lambda: editor.event_generate("<<SelectAll>>"), has_text),
+            )
+            for label, command, available in actions:
+                menu.add_command(
+                    label=language.text(label),
+                    command=partial(invoke, command, available),
+                    state="normal" if available() else "disabled",
+                )
+            try:
+                menu.tk_popup(x, y)
+            finally:
+                posting = False
+            # X11 keeps its own grab until unposting. Win32 returns after tracking ends.
+            if not destroyed and (native_windows or disposal_requested or not menu.winfo_ismapped()):
+                request_disposal()
+        except Exception:
+            if not destroyed and self._editor_context_menu_widget is menu:
+                self._dismiss_editor_context_menu(editor)
+            raise
+
     def _create_editor(self, document):
         self._remove_empty_editor()
         tk, ttk = self.tk, self.ttk
@@ -2265,8 +2464,18 @@ class LearningWorkspacePanel:
         validation_var = tk.StringVar(value="Loaded without changing the source file.")
         ttk.Label(frame, textvariable=validation_var, wraplength=900,
                   justify="left").grid(row=2, column=0, columnspan=3, sticky="ew", pady=(5, 0))
+        focus_hint = ttk.Label(frame, wraplength=300, justify="left")
+        focus_hint.grid(row=3, column=0, columnspan=3, sticky="ew")
+        def refresh_focus_hint(code):
+            focus_hint.configure(text=language.text(
+                "Tab indents. Ctrl+Tab moves forward. Ctrl+Shift+Tab moves back.", code,
+            ))
+
+        focus_hint._shadowplayer_refresh_choice_labels = refresh_focus_hint
+        refresh_focus_hint(language.current())
         _bind_workspace_focus(editor)
         editor.insert("1.0", document.text)
+        editor.edit_reset()
         editor.edit_modified(False)
         state = {
             "document": document, "editor": editor, "numbers": numbers,
@@ -2295,6 +2504,20 @@ class LearningWorkspacePanel:
         editor.bind("<<Modified>>", changed)
         editor.bind("<KeyRelease>", update_numbers)
         editor.bind("<ButtonRelease-1>", update_numbers)
+        editor.bind("<Control-Tab>", lambda _event: self._leave_editor_focus(state))
+        def leave_backward(_event):
+            return self._leave_editor_focus(state, backward=True)
+
+        editor.bind("<Control-Shift-Tab>", leave_backward)
+        try:
+            editor.bind("<Control-ISO_Left_Tab>", leave_backward)
+        except tk.TclError:
+            pass  # Some Tk builds do not recognize the X11 keysym.
+        editor.bind("<Button-3>", lambda event: self._show_editor_context_menu(event, state, pointer=True))
+        editor.bind("<Shift-F10>", lambda event: self._show_editor_context_menu(event, state))
+        editor.bind("<Escape>", lambda _event: self._escape_editor_context_menu(editor))
+        editor.bind("<Unmap>", lambda event: self._dismiss_editor_context_menu(editor)
+                    if event.widget is editor else None, add="+")
         update_numbers()
         relative_name = document.path.relative_to(document.root).as_posix()
         tab_title = f"{self._root_display_label(document.root)} · {relative_name}"
@@ -2541,6 +2764,7 @@ class LearningWorkspacePanel:
         return True
 
     def _close_state_now(self, state):
+        self._dismiss_editor_context_menu(state["editor"])
         if getattr(self, "_validation_status_state", None) is state:
             self._validation_status_state = None
         self._cancel_draft_step_timer(state)
@@ -2614,12 +2838,16 @@ class LearningWorkspacePanel:
                 or (document is not original and reloaded.snapshot != document.snapshot)):
             self._set_status(_workspace_label("The file changed while reloading. Your editor text remains open."))
             return False
-        if reloaded.snapshot == document.snapshot and not self._is_dirty(state):
+        dirty = self._is_dirty(state)
+        if reloaded.snapshot == document.snapshot and not dirty:
             return True
+        discarded_draft = document is original and dirty
         if not self._replace_editor_text(
             state, reloaded.text, before_commit=current, reloaded_document=reloaded,
         ):
             return False
+        if discarded_draft:
+            state["editor"].edit_reset()
         state["validation"].set("Reloaded after validation-free text read; use Validate to inspect syntax.")
         self._set_status(f"Reloaded {reloaded.path} from disk.")
         return True

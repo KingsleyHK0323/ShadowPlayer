@@ -5,6 +5,7 @@ OpenAI-Codex_SourceCode03
 OpenAI-Codex_SourceCode02
 """
 
+from contextlib import ExitStack
 import hashlib
 import os
 from pathlib import Path
@@ -27,8 +28,8 @@ finally:
 class CandidateHandoffTests(unittest.TestCase):
     run_identity = ("1" * 40, "123456789", "2")
 
-    def fixture(self, runner, config):
-        root = runner / f"{config.directory_prefix}-{self.run_identity[1]}-{self.run_identity[2]}"
+    def fixture(self, runner, config, *, directory_name=None):
+        root = runner / (directory_name or f"{config.directory_prefix}-{self.run_identity[1]}-{self.run_identity[2]}")
         root.mkdir()
         payloads = {config.primary: b"synthetic package A", config.secondary: b"synthetic package B"}
         hashes = []
@@ -306,6 +307,223 @@ class CandidateHandoffTests(unittest.TestCase):
               patch("builtins.print") as output):
             self.assertEqual(proof.main(), 1)
         output.assert_called_once_with("CANDIDATE_HANDOFF_FAILED", file=sys.stderr)
+
+    # OpenAI-Codex_SourceCode03
+    def windows_setup_environment(self, runner, hashes):
+        return {
+            "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": proof.REPOSITORY,
+            "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/Source_Code",
+            "GITHUB_JOB": "installed-candidate", "RUNNER_ENVIRONMENT": "github-hosted",
+            "RUNNER_ARCH": "X64", "RUNNER_OS": "Windows",
+            "CANDIDATE_KIND": "exe", "CANDIDATE_SCENARIO": "snapshot-setup-upgrade",
+            "GITHUB_SHA": self.run_identity[0], "CANDIDATE_SOURCE_SHA": self.run_identity[0],
+            "GITHUB_RUN_ID": self.run_identity[1], "GITHUB_RUN_ATTEMPT": self.run_identity[2],
+            "RUNNER_TEMP": str(runner),
+            "CANDIDATE_PRIMARY_SHA256": hashes[0], "CANDIDATE_SECONDARY_SHA256": hashes[1],
+        }
+
+    def test_windows_setup_modes_require_the_exact_hosted_job_and_arguments(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(proof, "_windows_setup_toolchain") as toolchain:
+            runner = Path(temp).resolve()
+            hashes = ("a" * 64, "b" * 64)
+            env = self.windows_setup_environment(runner, hashes)
+            args = dict(platform="win32", os_name="nt", isolated=1, no_bytecode=1,
+                        argv=["probe", proof.PREPARE_WINDOWS_SETUP], executable="pinned",
+                        script="probe", version=(3, 14, 11))
+            self.assertEqual(proof._windows_setup_inputs(env, **args),
+                             (toolchain.return_value, runner, self.run_identity, hashes, None))
+            cases = (
+                ("GITHUB_JOB", "build"), ("CANDIDATE_KIND", "msi"), ("CANDIDATE_SCENARIO", "setup-upgrade"),
+                ("GITHUB_EVENT_NAME", "workflow_dispatch"), ("GITHUB_REF", "refs/heads/Website"),
+                ("GITHUB_REPOSITORY", "other/ShadowPlayer"), ("RUNNER_ENVIRONMENT", "self-hosted"),
+                ("RUNNER_ARCH", "ARM64"), ("RUNNER_OS", "Linux"), ("GITHUB_RUN_ATTEMPT", "02"),
+                ("GITHUB_RUN_ID", ".."), ("CANDIDATE_SOURCE_SHA", "2" * 40),
+                ("CANDIDATE_PRIMARY_SHA256", "A" * 64), ("CANDIDATE_SETUP_FILE_RECEIPT", ""),
+            )
+            toolchain.reset_mock()
+            for key, value in cases:
+                with self.subTest(key=key), self.assertRaises(proof.ProofError):
+                    proof._windows_setup_inputs({**env, key: value}, **args)
+            for override in (dict(platform="linux"), dict(os_name="posix"), dict(isolated=0),
+                             dict(no_bytecode=0), dict(argv=["probe", proof.PREPARE_WINDOWS_SETUP, "path"]),
+                             dict(argv=["probe", proof.CHECK_WINDOWS_SETUP])):
+                with self.subTest(override=override), self.assertRaises(proof.ProofError):
+                    proof._windows_setup_inputs(env, **{**args, **override})
+            toolchain.assert_not_called()
+
+    def test_windows_setup_receipt_rejects_noncanonical_or_unbounded_fields(self):
+        run = self.run_identity
+        asset = proof.Asset(proof.WINDOWS.secondary, 12, "a" * 64)
+        suffix = "a1b2_c3d"
+        identity = (0, 2**100, 12, 1900000000000000000)
+        receipt = proof._windows_setup_receipt(run, asset, suffix, identity)
+        self.assertEqual(proof._windows_setup_receipt_suffix(receipt, run, asset.sha256), suffix)
+        for index, bad in (
+            (0, "2" * 40), (1, "000" + run[1]), (2, "03"), (3, "anything.exe"),
+            (4, "+12"), (4, "0"), (4, str(proof.PACKAGE_LIMIT + 1)), (5, "b" * 64),
+            (6, "ABC12345"), (6, "../setup"), (6, "a" * 9),
+            (7, "-1"), (7, str(2**64)), (8, "0"), (8, str(2**128)),
+            (9, "0"), (9, str(2**63)), (9, "\uff11\uff12"),
+        ):
+            fields = receipt.split("|")
+            fields[index] = bad
+            with self.subTest(field=index, bad=bad), self.assertRaises(proof.ProofError):
+                proof._windows_setup_receipt_suffix("|".join(fields), run, asset.sha256)
+        for extra in ("\n", "\r", " ", "|extra", "0" * 500):
+            with self.subTest(extra=extra[:7]), self.assertRaises(proof.ProofError):
+                proof._windows_setup_receipt_suffix(receipt + extra, run, asset.sha256)
+
+    def test_windows_setup_prepare_and_check_bind_to_one_retained_file_without_second_download(self):
+        with tempfile.TemporaryDirectory() as temp:
+            runner = Path(temp).resolve()
+            root, hashes = self.fixture(runner, proof.WINDOWS, directory_name=proof.WINDOWS_SETUP_ARTIFACTS)
+            original = {file.name: file.read_bytes() for file in root.iterdir()}
+            destination = proof._windows_setup_destination(runner, self.run_identity[1:])
+            private = destination / ".shadowplayer-update-a1b2_c3d"
+            target = private / proof.WINDOWS.secondary
+
+            def fake_native(updates, supplied_runner, config, kind, transport, asset, *, windows_run):
+                self.assertIs(updates, update_service)
+                self.assertEqual((supplied_runner, config, kind, windows_run),
+                                 (runner, proof.WINDOWS, "setup", self.run_identity[1:]))
+                self.assertIsInstance(transport, proof.LocalTransport)
+                private.mkdir(parents=True)
+                sums_url = f"{proof.DOWNLOAD_ROOT}/{proof.CANDIDATE_TAG}/{config.sums}"
+                expected = (proof.RELEASES_API, sums_url, asset.url)
+                for index, url in enumerate(expected):
+                    with transport.open(url) as response:
+                        payload = response.read()
+                    if index == 2:
+                        target.write_bytes(payload)
+                return target, proof._identity(target.lstat())
+
+            with (patch.object(update_service.HttpTransport, "open", side_effect=AssertionError("Network used")),
+                  patch.object(proof, "_prove_native", side_effect=fake_native) as native):
+                receipt = proof._prepare_windows_setup(update_service, runner, self.run_identity, hashes)
+                native.assert_called_once()
+            self.assertEqual({file.name: file.read_bytes() for file in root.iterdir()}, original)
+            self.assertEqual(receipt.split("|")[:7], [
+                *self.run_identity, target.name, str(len(original[target.name])), hashes[1], "a1b2_c3d",
+            ])
+            with (patch.object(proof, "_windows_write_open_error", return_value=32) as write_probe,
+                  patch.object(proof.LocalTransport, "open", side_effect=AssertionError("Repeated download")),
+                  patch.object(update_service.UpdateService, "install", side_effect=AssertionError("Install used"))):
+                self.assertEqual(proof._check_windows_setup(runner, self.run_identity, hashes, receipt),
+                                 "CANDIDATE_SETUP_IDENTITY_OK")
+                write_probe.assert_called_once_with(target)
+                fields = receipt.split("|")
+                fields[8] = str(int(fields[8]) + 1)
+                with self.assertRaises(proof.ProofError):
+                    proof._check_windows_setup(runner, self.run_identity, hashes, "|".join(fields))
+                (private / "unexpected").write_bytes(b"extra")
+                with self.assertRaises(proof.ProofError):
+                    proof._check_windows_setup(runner, self.run_identity, hashes, receipt)
+                (private / "unexpected").unlink()
+                with patch.object(proof, "_windows_write_open_error", return_value=None):
+                    with self.assertRaises(proof.ProofError):
+                        proof._check_windows_setup(runner, self.run_identity, hashes, receipt)
+                (root / proof.WINDOWS.primary).write_bytes(b"tampered")
+                with self.assertRaises(proof.ProofError):
+                    proof._check_windows_setup(runner, self.run_identity, hashes, receipt)
+
+    @unittest.skipUnless(sys.platform == "win32" and os.name == "nt", "Requires Windows sharing and file identity.")
+    def test_windows_setup_native_proof_retains_download_and_requires_live_read_lease(self):
+        with tempfile.TemporaryDirectory() as temp:
+            runner = Path(temp).resolve()
+            root, hashes = self.fixture(runner, proof.WINDOWS, directory_name=proof.WINDOWS_SETUP_ARTIFACTS)
+            original = root / proof.WINDOWS.secondary
+            download = update_service.UpdateService.download
+            observed = []
+
+            def capture_download(service, offer, destination, *, consent):
+                verified = download(service, offer, destination, consent=consent)
+                observed.append((verified.path, proof._identity(verified.path.lstat())))
+                return verified
+
+            with (patch.object(update_service.HttpTransport, "open", side_effect=AssertionError("Network used")),
+                  patch.object(update_service.subprocess, "Popen", side_effect=AssertionError("Process launched")),
+                  patch.object(update_service.UpdateService, "download", capture_download)):
+                receipt = proof._prepare_windows_setup(update_service, runner, self.run_identity, hashes)
+                self.assertEqual(len(observed), 1)
+                path, identity = observed[0]
+                self.assertEqual(proof._identity(path.lstat()), identity)
+                self.assertFalse(os.path.samefile(original, path))
+                with self.assertRaises(proof.ProofError):
+                    proof._check_windows_setup(runner, self.run_identity, hashes, receipt)
+                with ExitStack() as leases:
+                    pin = update_service._windows_path_locker()
+                    for directory in reversed(path.parents):
+                        pin(directory, leases, directory=True)
+                    pin(path, leases, directory=False)
+                    self.assertEqual(proof._check_windows_setup(runner, self.run_identity, hashes, receipt),
+                                     "CANDIDATE_SETUP_IDENTITY_OK")
+                with self.assertRaisesRegex(proof.ProofError, "download directory already exists"):
+                    proof._prepare_windows_setup(update_service, runner, self.run_identity, hashes)
+                self.assertEqual(len(observed), 1)
+
+                hard_link = runner / "synthetic-hard-link"
+                os.link(path, hard_link)
+                with self.assertRaises(proof.ProofError):
+                    proof._check_windows_setup(runner, self.run_identity, hashes, receipt)
+                hard_link.unlink()
+                # Keep the original allocated to rule out reuse of its file ID.
+                original_download = runner / "synthetic-original-download"
+                path.replace(original_download)
+                path.write_bytes(original_download.read_bytes())
+                with self.assertRaises(proof.ProofError):
+                    proof._check_windows_setup(runner, self.run_identity, hashes, receipt)
+
+    @unittest.skipUnless(sys.platform == "win32" and os.name == "nt", "Requires native Windows paths.")
+    def test_windows_setup_guard_rejects_unpinned_python_script_and_hard_link(self):
+        with tempfile.TemporaryDirectory() as temp:
+            runner = Path(temp).resolve()
+            workspace = runner / "workspace"
+            script = workspace / "tests" / "python" / "integration" / "verify_candidate_handoff.py"
+            tool_cache = runner / "tools"
+            python = tool_cache / "Python" / "3.14.11" / "x64" / "python.exe"
+            for fixture_path in (script, python):
+                fixture_path.parent.mkdir(parents=True)
+                fixture_path.write_bytes(b"synthetic fixture, never executed")
+            env = self.windows_setup_environment(runner, ("a" * 64, "b" * 64))
+            env.update(GITHUB_WORKSPACE=str(workspace), RUNNER_TOOL_CACHE=str(tool_cache),
+                       SHADOWPLAYER_UPDATE_TEST_PYTHON=str(python))
+            args = dict(platform="win32", os_name="nt", isolated=1, no_bytecode=1,
+                        argv=[str(script), proof.PREPARE_WINDOWS_SETUP], executable=str(python),
+                        script=str(script), version=(3, 14, 11))
+            self.assertEqual(proof._windows_setup_inputs(env, **args)[0], workspace)
+            for override in (dict(version=(3, 14, 12)), dict(executable=str(runner / "python.exe")),
+                             dict(argv=[str(runner / script.name), proof.PREPARE_WINDOWS_SETUP])):
+                with self.subTest(override=override), self.assertRaises(proof.ProofError):
+                    proof._windows_setup_inputs(env, **{**args, **override})
+            with self.assertRaises(proof.ProofError):
+                proof._windows_setup_inputs({**env, "SHADOWPLAYER_UPDATE_TEST_PYTHON": str(script)}, **args)
+            os.link(python, runner / "synthetic-tool-hard-link")
+            with self.assertRaises(proof.ProofError):
+                proof._windows_setup_inputs(env, **args)
+
+    def test_windows_setup_main_emits_only_one_line_and_never_imports_updater_when_checking(self):
+        for mode in (proof.PREPARE_WINDOWS_SETUP, proof.CHECK_WINDOWS_SETUP):
+            with (self.subTest(mode=mode), patch.object(proof.sys, "argv", ["probe", mode]),
+                  patch.object(proof, "_windows_setup_inputs",
+                               return_value=(Path("source"), Path("temp"), self.run_identity, (), "receipt")),
+                  patch.object(proof, "_import_updates") as import_updates,
+                  patch.object(proof, "_prepare_windows_setup", return_value="synthetic|receipt") as prepare,
+                  patch.object(proof, "_check_windows_setup", return_value="CANDIDATE_SETUP_IDENTITY_OK") as check,
+                  patch("builtins.print") as output):
+                self.assertEqual(proof.main(), 0)
+                if mode == proof.PREPARE_WINDOWS_SETUP:
+                    prepare.assert_called_once()
+                    check.assert_not_called()
+                    output.assert_called_once_with("synthetic|receipt")
+                else:
+                    import_updates.assert_not_called()
+                    prepare.assert_not_called()
+                    check.assert_called_once()
+                    output.assert_called_once_with("CANDIDATE_SETUP_IDENTITY_OK")
+                output.reset_mock()
+                check.side_effect = prepare.side_effect = proof.ProofError("private path")
+                self.assertEqual(proof.main(), 1)
+                output.assert_called_once_with("CANDIDATE_HANDOFF_FAILED", file=sys.stderr)
 
     def test_host_rejects_wrong_trigger_job_or_run_identity_and_arguments(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -30,6 +30,13 @@ CANDIDATE_VERSION = "1.0.2"
 PACKAGE_LIMIT = 1024 * 1024 * 1024
 SHA256 = re.compile(r"[0-9a-f]{64}")
 REPARSE_POINT = 0x400
+PREPARE_WINDOWS_SETUP = "--prepare-windows-setup"
+CHECK_WINDOWS_SETUP = "--check-windows-setup"
+WINDOWS_SETUP_ARTIFACTS = "candidate-exe-snapshot-setup-upgrade"
+WINDOWS_SETUP_DIRECTORY = "shadowplayer-windows-update"
+WINDOWS_PRIVATE_PREFIX = ".shadowplayer-update-"
+WINDOWS_PRIVATE_SUFFIX = re.compile(r"[a-z0-9_]{8}")
+WINDOWS_RECEIPT_LIMIT = 512
 
 
 class ProofError(RuntimeError):
@@ -111,13 +118,17 @@ def _open_regular(path, limit):
     return stream, identity
 
 
-def _measure(path):
+def _measure_identity(path):
     stream, identity = _open_regular(path, PACKAGE_LIMIT)
     with stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
         _require(_identity(os.fstat(stream.fileno())) == identity
                  and _identity(path.lstat()) == identity)
-    return Asset(path.name, identity[2], digest)
+    return Asset(path.name, identity[2], digest), identity
+
+
+def _measure(path):
+    return _measure_identity(path)[0]
 
 
 def _read_artifacts(root, config, expected_hashes):
@@ -267,22 +278,28 @@ def _private_directory_identity(path, uid):
     return info.st_dev, info.st_ino
 
 
-def _prove_native(updates, runner_temp, config, kind, transport, expected, *, linux_run=None):
+def _prove_native(updates, runner_temp, config, kind, transport, expected, *,
+                  linux_run=None, windows_run=None):
     windows = (config.platform, kind, sys.platform, os.name) == ("windows", "setup", "win32", "nt")
     linux = (config.platform, kind, sys.platform, os.name) == ("linux", "deb", "linux", "posix")
     _require(windows or linux)
+    _require(windows_run is None or (windows and linux_run is None))
     if linux:
         uid = os.geteuid()
         _require_linux_temp(runner_temp, uid)
 
-    if linux_run is None:
+    if linux_run is None and windows_run is None:
         scratch_directory = TemporaryDirectory(prefix="shadowplayer-native-handoff-", dir=runner_temp)
     else:
-        _require(linux)
-        run_id, attempt = linux_run
-        _require(re.fullmatch(r"[1-9][0-9]{0,19}", run_id)
-                 and re.fullmatch(r"[1-9][0-9]{0,7}", attempt))
-        destination = runner_temp / f"shadowplayer-linux-update-{run_id}-{attempt}"
+        if windows_run is not None:
+            _plain_directory(runner_temp)
+            destination = _windows_setup_destination(runner_temp, windows_run)
+        else:
+            _require(linux)
+            run_id, attempt = linux_run
+            _require(re.fullmatch(r"[1-9][0-9]{0,19}", run_id)
+                     and re.fullmatch(r"[1-9][0-9]{0,7}", attempt))
+            destination = runner_temp / f"shadowplayer-linux-update-{run_id}-{attempt}"
         try:
             destination.mkdir(mode=0o700)
         except FileExistsError:
@@ -292,6 +309,9 @@ def _prove_native(updates, runner_temp, config, kind, transport, expected, *, li
     with scratch_directory as scratch:
         destination = Path(scratch)
         directory_identity = _private_directory_identity(destination, uid) if linux_run is not None else None
+        if windows_run is not None:
+            _plain_directory(destination)
+            retained_directory_identity = _directory_identity(destination)
         handoff = object()
         handoff_allowed = False
         popen_calls = 0
@@ -331,6 +351,8 @@ def _prove_native(updates, runner_temp, config, kind, transport, expected, *, li
             if windows:
                 _require(path.parent.parent == destination and path.parent.name.startswith(".shadowplayer-update-")
                          and list(destination.iterdir()) == [path.parent])
+                if windows_run is not None:
+                    _require(WINDOWS_PRIVATE_SUFFIX.fullmatch(path.parent.name.removeprefix(WINDOWS_PRIVATE_PREFIX)))
                 expected_argv = [str(path)]
                 _require(_windows_write_open_error(path) is None)
             else:
@@ -357,6 +379,14 @@ def _prove_native(updates, runner_temp, config, kind, transport, expected, *, li
             if linux_run is not None:
                 _plain_directory(destination)
                 _require(_private_directory_identity(destination, uid) == directory_identity)
+            if windows_run is not None:
+                _plain_directory(destination)
+                _require(_directory_identity(destination) == retained_directory_identity)
+                suffix = path.parent.name.removeprefix(WINDOWS_PRIVATE_PREFIX)
+                _require(WINDOWS_PRIVATE_SUFFIX.fullmatch(suffix)
+                         and path.parent.name == WINDOWS_PRIVATE_PREFIX + suffix
+                         and list(destination.iterdir()) == [path.parent])
+                return path, file_identity
 
 
 def _host_inputs(environment, platform, isolated, no_bytecode, argv):
@@ -369,6 +399,10 @@ def _host_inputs(environment, platform, isolated, no_bytecode, argv):
         "RUNNER_OS": "Windows" if config is WINDOWS else "Linux",
     }
     _require(all(environment.get(name) == value for name, value in expected.items()))
+    return config, *_run_inputs(environment)
+
+
+def _run_inputs(environment):
     source_sha = environment.get("GITHUB_SHA", "")
     run_id = environment.get("GITHUB_RUN_ID", "")
     attempt = environment.get("GITHUB_RUN_ATTEMPT", "")
@@ -378,7 +412,7 @@ def _host_inputs(environment, platform, isolated, no_bytecode, argv):
              and all(SHA256.fullmatch(digest) for digest in hashes))
     runner_temp = Path(environment["RUNNER_TEMP"])
     _plain_directory(runner_temp)
-    return config, runner_temp, (source_sha, run_id, attempt), hashes
+    return runner_temp, (source_sha, run_id, attempt), hashes
 
 
 def _verify(updates, config, runner_temp, run, hashes, *, retain_linux_deb=False):
@@ -402,15 +436,173 @@ def _verify(updates, config, runner_temp, run, hashes, *, retain_linux_deb=False
     return receipts
 
 
+# OpenAI-Codex_SourceCode03: the installed-candidate job can retain one native Setup download.
+def _directory_identity(path):
+    info = path.lstat()
+    _require(stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & REPARSE_POINT)
+    return info.st_dev, info.st_ino
+
+
+def _windows_setup_destination(runner_temp, run_identity):
+    run_id, attempt = run_identity
+    _require(re.fullmatch(r"[1-9][0-9]{0,19}", run_id)
+             and re.fullmatch(r"[1-9][0-9]{0,7}", attempt))
+    return runner_temp / f"{WINDOWS_SETUP_DIRECTORY}-{run_id}-{attempt}"
+
+
+def _exact_windows_path(value, path):
+    return os.fspath(value).replace("/", "\\").casefold() == str(path).casefold()
+
+
+def _canonical_windows_directory(value):
+    path = Path(value)
+    _require(_exact_windows_path(value, path) and re.fullmatch(r"[A-Za-z]:\\", path.anchor)
+             and all(":" not in part and not part.endswith((" ", ".")) for part in path.parts[1:]))
+    _plain_directory(path)
+    _require(path.resolve(strict=True) == path)
+    return path
+
+
+def _windows_setup_toolchain(environment, runner_temp, executable, script, argv_script, version):
+    _require(version == (3, 14, 11))
+    _require(_canonical_windows_directory(environment["RUNNER_TEMP"]) == runner_temp)
+    workspace = _canonical_windows_directory(environment["GITHUB_WORKSPACE"])
+    script_path = workspace / "tests" / "python" / "integration" / "verify_candidate_handoff.py"
+    _require(_exact_windows_path(script, script_path) and _exact_windows_path(argv_script, script_path))
+    _plain_directory(script_path.parent)
+    _identity(script_path.lstat())
+    _require(script_path.resolve(strict=True) == script_path)
+
+    tool_cache = _canonical_windows_directory(environment["RUNNER_TOOL_CACHE"])
+    python_path = tool_cache / "Python" / "3.14.11" / "x64" / "python.exe"
+    _require(_exact_windows_path(executable, python_path)
+             and _exact_windows_path(environment["SHADOWPLAYER_UPDATE_TEST_PYTHON"], python_path))
+    _plain_directory(python_path.parent)
+    _identity(python_path.lstat())
+    _require(python_path.resolve(strict=True) == python_path)
+    return workspace
+
+
+def _windows_setup_inputs(environment, *, platform, os_name, isolated, no_bytecode, argv,
+                          executable, script, version):
+    _require(platform == "win32" and os_name == "nt" and isolated and no_bytecode and len(argv) == 2)
+    mode = argv[1]
+    _require(mode in (PREPARE_WINDOWS_SETUP, CHECK_WINDOWS_SETUP))
+    expected = {
+        "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": "refs/heads/Source_Code", "GITHUB_JOB": "installed-candidate",
+        "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_ARCH": "X64", "RUNNER_OS": "Windows",
+        "CANDIDATE_KIND": "exe", "CANDIDATE_SCENARIO": "snapshot-setup-upgrade",
+    }
+    _require(all(environment.get(name) == value for name, value in expected.items()))
+    receipt = environment.get("CANDIDATE_SETUP_FILE_RECEIPT")
+    _require((receipt is None) if mode == PREPARE_WINDOWS_SETUP else bool(receipt))
+    runner_temp, run, hashes = _run_inputs(environment)
+    if mode == CHECK_WINDOWS_SETUP:
+        _windows_setup_receipt_suffix(receipt, run, hashes[1])
+    workspace = _windows_setup_toolchain(environment, runner_temp, executable, script, argv[0], version)
+    return workspace, runner_temp, run, hashes, receipt
+
+
+def _bounded_decimal(text, minimum, maximum):
+    _require(re.fullmatch(r"0|[1-9][0-9]*", text) and len(text) <= len(str(maximum)))
+    return minimum <= int(text) <= maximum
+
+
+def _windows_setup_receipt_suffix(receipt, run, setup_hash):
+    _require(type(receipt) is str and 0 < len(receipt) <= WINDOWS_RECEIPT_LIMIT and receipt.isascii())
+    fields = receipt.split("|")
+    _require(len(fields) == 10)
+    source_sha, run_id, attempt, name, size, digest, suffix, device, inode, mtime = fields
+    _require((source_sha, run_id, attempt) == run and name == WINDOWS.secondary
+             and digest == setup_hash and SHA256.fullmatch(digest)
+             and WINDOWS_PRIVATE_SUFFIX.fullmatch(suffix)
+             and _bounded_decimal(size, 1, PACKAGE_LIMIT)
+             and _bounded_decimal(device, 0, 2**64 - 1)
+             and _bounded_decimal(inode, 1, 2**128 - 1)
+             and _bounded_decimal(mtime, 1, 2**63 - 1))
+    return suffix
+
+
+def _windows_setup_receipt(run, asset, suffix, identity):
+    device, inode, size, mtime = identity
+    _require(size == asset.size)
+    receipt = "|".join((*run, asset.name, str(size), asset.sha256, suffix,
+                        str(device), str(inode), str(mtime)))
+    _windows_setup_receipt_suffix(receipt, run, asset.sha256)
+    return receipt
+
+
+def _retained_windows_setup(runner_temp, run, suffix):
+    _require(WINDOWS_PRIVATE_SUFFIX.fullmatch(suffix))
+    destination = _windows_setup_destination(runner_temp, run[1:])
+    private = destination / (WINDOWS_PRIVATE_PREFIX + suffix)
+    path = private / WINDOWS.secondary
+    _plain_directory(private)
+    _require([entry.name for entry in destination.iterdir()] == [private.name]
+             and [entry.name for entry in private.iterdir()] == [path.name])
+    return path
+
+
+def _prepare_windows_setup(updates, runner_temp, run, hashes):
+    _require(updates.RELEASES_API == RELEASES_API and updates.DOWNLOAD_ROOT == DOWNLOAD_ROOT)
+    root = runner_temp / WINDOWS_SETUP_ARTIFACTS
+    packages, checksum, sums = _read_artifacts(root, WINDOWS, hashes)
+    asset = packages[WINDOWS.secondary]
+    transport = LocalTransport(root, packages, checksum, sums, asset)
+    path, identity = _prove_native(
+        updates, runner_temp, WINDOWS, "setup", transport, asset, windows_run=run[1:],
+    )
+    suffix = path.parent.name.removeprefix(WINDOWS_PRIVATE_PREFIX)
+    _require(transport.requests == 3 and path == _retained_windows_setup(runner_temp, run, suffix)
+             and _measure_identity(path) == (asset, identity))
+    return _windows_setup_receipt(run, asset, suffix, identity)
+
+
+def _check_windows_setup(runner_temp, run, hashes, receipt):
+    suffix = _windows_setup_receipt_suffix(receipt, run, hashes[1])
+    packages, _, _ = _read_artifacts(runner_temp / WINDOWS_SETUP_ARTIFACTS, WINDOWS, hashes)
+    path = _retained_windows_setup(runner_temp, run, suffix)
+    asset, identity = _measure_identity(path)
+    _require(asset == packages[WINDOWS.secondary]
+             and _windows_setup_receipt(run, asset, suffix, identity) == receipt
+             and _windows_write_open_error(path) == 32)  # The caller still holds its read lease.
+    return "CANDIDATE_SETUP_IDENTITY_OK"
+
+
+def _import_updates(source, *, installed_setup=False):
+    _plain_directory(source)
+    if installed_setup:
+        app = source / "shadowplayer_worker" / "app"
+        _plain_directory(app)
+        module = app / "update_service.py"
+        _identity(module.lstat())
+        _require(module.resolve(strict=True) == module)
+    sys.path.insert(0, str(source))
+    from shadowplayer_worker.app import update_service
+    if installed_setup:
+        _require(_exact_windows_path(update_service.__file__, module))
+    return update_service
+
+
 def main():
     try:
-        inputs = _host_inputs(os.environ, sys.platform, sys.flags.isolated, sys.flags.dont_write_bytecode, sys.argv)
-        source = Path(__file__).absolute().parents[3] / "src" / "python"
-        _plain_directory(source)
-        sys.path.insert(0, str(source))
-        from shadowplayer_worker.app import update_service
-
-        receipts = _verify(update_service, *inputs, retain_linux_deb=inputs[0] is LINUX)
+        mode = sys.argv[1] if len(sys.argv) == 2 else None
+        if mode in (PREPARE_WINDOWS_SETUP, CHECK_WINDOWS_SETUP):
+            workspace, runner_temp, run, hashes, receipt = _windows_setup_inputs(
+                os.environ, platform=sys.platform, os_name=os.name, isolated=sys.flags.isolated,
+                no_bytecode=sys.flags.dont_write_bytecode, argv=sys.argv, executable=sys.executable,
+                script=__file__, version=sys.version_info[:3],
+            )
+            if mode == PREPARE_WINDOWS_SETUP:
+                updates = _import_updates(workspace / "src" / "python", installed_setup=True)
+                receipts = [_prepare_windows_setup(updates, runner_temp, run, hashes)]
+            else:
+                receipts = [_check_windows_setup(runner_temp, run, hashes, receipt)]
+        else:
+            inputs = _host_inputs(os.environ, sys.platform, sys.flags.isolated, sys.flags.dont_write_bytecode, sys.argv)
+            source = Path(__file__).absolute().parents[3] / "src" / "python"
+            receipts = _verify(_import_updates(source), *inputs, retain_linux_deb=inputs[0] is LINUX)
     except UnprotectedRunnerTemp:
         print("CANDIDATE_HANDOFF_FAILED_LINUX_TEMP_UNPROTECTED", file=sys.stderr)
         return 1

@@ -370,6 +370,163 @@ def verify_workspace_keyboard_navigation(root, panel, first_root: Path, second_r
     require(not panel._details_open and not view.winfo_viewable(),
             "workspace_keyboard_details_not_collapsed")
 
+def verify_loaded_profile_editor_keyboard(root, panel, path, expected_text) -> None:
+    # OpenAI-Codex_SourceCode05: exercise the reopened synthetic profile before its first edit.
+    state = panel.documents[panel._key(path)]
+    editor = state["editor"]
+    selection = panel.tree.selection()
+    editor_tabs = panel.editor_tabs.tabs()
+    selected_tab = panel.editor_tabs.select()
+    active_root = panel.active_root
+    document = state["document"]
+    draft_text, draft_timer = state["draft_step_before"], state["draft_step_after_id"]
+    window_system = root.tk.call("tk", "windowingsystem")
+    require((sys.platform, window_system) in (("linux", "x11"), ("win32", "win32")),
+            "workspace_editor_window_system_unexpected")
+    history = panel.step_history
+    require(history is None and panel._current_state() is state
+            and editor.winfo_toplevel() is root and editor.winfo_viewable()
+            and str(editor.cget("state")) == "normal"
+            and not panel._is_dirty(state) and panel._editor_text(state) == expected_text
+            and bool(expected_text) and not editor.tag_ranges("sel")
+            and root.grab_current() is None and panel._editor_context_menu_widget is None,
+            "workspace_editor_loaded_profile_invalid")
+
+    deadline = time.monotonic() + 3.0
+
+    def await_condition(predicate, marker):
+        wait_until(root, predicate, marker, timeout=max(0.0, deadline - time.monotonic()))
+
+    def focus_editor():
+        editor.focus_set()
+        await_condition(lambda: root.focus_get() is editor, "workspace_editor_focus_missing")
+
+    def require_clean_editor(marker):
+        require(panel._current_state() is state and panel.editor_tabs.tabs() == editor_tabs
+                and panel.editor_tabs.select() == selected_tab and panel.active_root == active_root
+                and state["document"] is document and not panel.import_in_progress
+                and state["draft_step_before"] == draft_text
+                and state["draft_step_after_id"] is draft_timer
+                and panel.tree.selection() == selection and panel.step_history is history
+                and str(editor.cget("state")) == "normal" and not editor.tag_ranges("sel")
+                and panel._editor_text(state) == expected_text and not panel._is_dirty(state),
+                marker)
+
+    focus_editor()
+    require(not int(editor.tk.call(str(editor), "edit", "canundo")),
+            "workspace_editor_initial_undo_stack_not_empty")
+    editor.event_generate("<Control-KeyPress-z>", when="tail")
+    root.update()
+    require(root.focus_get() is editor, "workspace_editor_initial_undo_moved_focus")
+    require_clean_editor("workspace_editor_initial_undo_changed_profile")
+
+    reverse_key = "ISO_Left_Tab" if window_system == "x11" else "Tab"
+    changed_tabs = []
+    tab_binding = panel.editor_tabs.bind(
+        "<<NotebookTabChanged>>", lambda _event: changed_tabs.append(True), add="+",
+    )
+    try:
+        for target, sequence, modifiers, marker in (
+            (editor.tk_focusNext(), "<KeyPress-Tab>", 0x4, "workspace_editor_ctrl_tab_failed"),
+            (editor.tk_focusPrev(), f"<KeyPress-{reverse_key}>", 0x5,
+             "workspace_editor_ctrl_shift_tab_failed"),
+        ):
+            focus_editor()
+            require(target is not None and target is not editor and target.winfo_viewable()
+                    and target.winfo_toplevel() is root, "workspace_editor_tab_neighbor_invalid")
+            editor.event_generate(sequence, state=modifiers, when="tail")
+            await_condition(lambda: root.focus_get() is target, marker)
+            require(not changed_tabs, "workspace_editor_ctrl_tab_switched_notebook")
+            require_clean_editor("workspace_editor_tab_changed_profile")
+    finally:
+        panel.editor_tabs.unbind("<<NotebookTabChanged>>", tab_binding)
+
+    focus_editor()
+    menu = None
+    callback_names = ()
+
+    def inspect_editor_menu(candidate):
+        require(isinstance(candidate, panel.tk.Menu) and candidate.master.winfo_toplevel() is root
+                and panel._editor_context_menu_widget is candidate,
+                "workspace_editor_keyboard_menu_wrong_owner")
+        last_entry = candidate.index("end")
+        require(last_entry is not None, "workspace_editor_keyboard_menu_empty")
+        commands = {
+            str(candidate.entrycget(index, "label")): index
+            for index in range(last_entry + 1)
+            if candidate.type(index) == "command"
+        }
+        require(set(commands) == {"Undo", "Redo", "Cut", "Copy", "Paste", "Select all"}
+                and all(str(candidate.entrycget(commands[name], "state")) == "disabled"
+                        for name in ("Undo", "Redo", "Cut", "Copy")),
+                "workspace_editor_keyboard_menu_commands_invalid")
+        require_clean_editor("workspace_editor_menu_changed_profile")
+        return tuple(candidate._tclCommands or ())
+
+    def menu_posted():
+        active = panel._editor_context_menu_widget
+        return active is not None and active.winfo_exists() and active.winfo_ismapped()
+
+    def menu_dismissed():
+        return (panel._editor_context_menu_widget is None and not menu.winfo_exists()
+                and root.focus_get() is editor and root.grab_current() is None)
+
+    try:
+        if window_system == "win32":
+            # Native tracking is modal. Substitute its no-command return for this editor only.
+            from types import SimpleNamespace
+
+            menu_type = panel.tk.Menu
+            actual_bind = menu_type.bind
+            unmap_callbacks = {}
+
+            def remember_unmap(candidate, sequence=None, func=None, add=None):
+                if sequence == "<Unmap>" and callable(func):
+                    unmap_callbacks.setdefault(candidate, []).append(func)
+                return actual_bind(candidate, sequence, func, add)
+
+            def return_from_native_popup(candidate, *_args, **_kwargs):
+                nonlocal menu, callback_names
+                require(menu is None and candidate.winfo_exists() and not candidate.winfo_ismapped(),
+                        "workspace_editor_native_popup_sequence_invalid")
+                menu = candidate
+                callback_names = inspect_editor_menu(menu)
+                require(root.focus_get() in (editor, menu) and root.grab_current() in (None, menu),
+                        "workspace_editor_keyboard_menu_focus_invalid")
+                for callback in unmap_callbacks.get(menu, ()):
+                    callback(SimpleNamespace(widget=menu))
+
+            with (
+                patch.object(menu_type, "bind", new=remember_unmap),
+                patch.object(menu_type, "tk_popup", new=return_from_native_popup),
+            ):
+                editor.event_generate("<Shift-KeyPress-F10>", when="tail")
+                await_condition(lambda: menu is not None, "workspace_editor_native_popup_not_called")
+                await_condition(menu_dismissed, "workspace_editor_native_menu_focus_not_restored")
+        else:
+            editor.event_generate("<Shift-KeyPress-F10>", when="tail")
+            await_condition(menu_posted, "workspace_editor_keyboard_menu_not_posted")
+            menu = panel._editor_context_menu_widget
+            callback_names = inspect_editor_menu(menu)
+            focused = root.focus_get()
+            require(focused in (editor, menu), "workspace_editor_keyboard_menu_focus_invalid")
+            focused.event_generate("<KeyPress-Escape>", when="tail")
+            await_condition(menu_dismissed, "workspace_editor_menu_escape_did_not_restore_focus")
+        require(not any(menu.tk.call("info", "commands", name)
+                        for name in (str(menu), *callback_names)),
+                "workspace_editor_menu_leaked_commands")
+        require_clean_editor("workspace_editor_menu_dismissal_changed_profile")
+        require(path.read_bytes() == expected_text.encode("utf-8"),
+                "workspace_editor_keyboard_changed_profile_file")
+    finally:
+        active = panel._editor_context_menu_widget
+        if (isinstance(active, panel.tk.Menu) and active.winfo_exists()
+                and active.master.winfo_toplevel() is root):
+            if active.winfo_ismapped():
+                active.tk.call("tk::MenuUnpost", str(active))
+            active.destroy()
+
+
 def open_row_form(root, panel, action: str):
     existing = {
         str(widget) for widget in root.winfo_children()
@@ -1988,6 +2145,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             reopened_json["editor"].get("1.0", "end-1c") == profile_text,
             "reconnected_json_contents_not_restored",
         )
+        verify_loaded_profile_editor_keyboard(root, panel, file_json, profile_text)
 
         select_root(panel, root_b, root)
         select_file(panel, root_b, file_b, root, "workspace_reconnect_root_b_jsonl_row_missing_or_ambiguous")

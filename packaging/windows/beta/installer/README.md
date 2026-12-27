@@ -77,6 +77,8 @@ Run ten planned cases on fresh GitHub-hosted `windows-2025` Source_Code jobs. Ea
 
 In both Setup-origin scenarios, run the verified published Setup with `--ci-silent` and wait for it to exit. Verify that its temporary MSI source is gone and that its Windows Installer-managed cache entry is still present before running the candidate installer. Use the matching previous MSI to verify the predecessor's identity. Pass only the paths for that case's version. A successful upgrade in this matrix establishes the result with the managed cache still present. Actual use of the restored predecessor source requires separate evidence. Preserve failures and leave acceptance pending unless all required checks pass. <!-- OpenAI-Codex_SourceCode05 -->
 
+Only the `exe` / `snapshot-setup-upgrade` case on an official `Source_Code` push exercises the updater download. It serves the verified candidate artifacts through a local test transport and retains one private Setup copy under `RUNNER_TEMP`. PowerShell checks the copy's size and SHA-256 against the build and takes a read lease that blocks writes and deletion. The helper rechecks the file identity and content immediately before PowerShell starts that leased EXE with `--ci-silent`. The lease is held through process exit. The hosted case emits `CANDIDATE_SETUP_DOWNLOAD_USED scenario=snapshot-setup-upgrade` only after validation and cleanup succeed. The other nine cases and manual dispatch keep their existing install paths. This check runs on a disposable GitHub-hosted Windows runner with the unsigned, unpublished candidate. <!-- OpenAI-Codex_SourceCode03 -->
+
 This example selects the fresh MSI case.
 
 ```powershell

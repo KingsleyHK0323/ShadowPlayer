@@ -3341,24 +3341,88 @@ class ScopeTests(unittest.TestCase):
             (11, False, "changed focus", None), (11, False, "changed generation", None),
             (11, False, "changed pending", None), (11, False, "disabled", None),
             (11, False, "reveal moves focus", None), (12, True, "wrong tab", None),
-            (11, False, "new grab", None),
+            (11, False, "new grab", None), (0, False, "empty English", "start"),
+            (0, False, "late map", "start"), (0, False, "mapped ancestor", "start"),
+            (0, False, "fold while waiting", "start"), (0, False, "focus left and returned", None),
+            (0, False, "root lost focus", None), (0, False, "expired", None),
+            (0, False, "escape while waiting", None),
+            (0, False, "destroyed while waiting", None), (0, False, "closing", None),
+            (0, False, "dialog opened", None), (0, False, "strategy reverted", None),
+            (0, False, "changed model", None), (0, False, "changed round", None),
         ):
             with self.subTest(case=case):
                 root, tabs, reveal, viewport = Mock(), Mock(), Mock(), Mock()
                 root.grab_current.return_value = None
+                root.winfo_viewable.return_value = 1
+                root.tk.splitlist.return_value = (str(root),)
                 tabs.select.return_value = "workspace"
+                idle, timers = {}, {}
+                bindings = {
+                    (root, "<Map>"): {"existing-map": Mock()},
+                    (root, "<FocusIn>"): {"existing-focus": Mock()},
+                    (root, "<Escape>"): {"existing-escape": Mock()},
+                }
+
+                def attach(widget):
+                    def bind(event, callback, *, add):
+                        self.assertEqual(add, "+")
+                        token = "guide-" + event
+                        bindings.setdefault((widget, event), {})[token] = callback
+                        return token
+
+                    def unbind(event, token):
+                        self.assertEqual(token, "guide-" + event)
+                        bindings[widget, event].pop(token)
+
+                    widget.bind.side_effect = bind
+                    widget.unbind.side_effect = unbind
+
+                def emit(event, widget, *, owner=root):
+                    for callback in tuple(bindings.get((owner, event), {}).values()):
+                        callback(SimpleNamespace(widget=widget))
+
+                def after_idle(callback):
+                    self.assertNotIn("idle", idle)
+                    idle["idle"] = callback
+                    return "idle"
+
+                def after(_delay, callback):
+                    self.assertNotIn("expiry", timers)
+                    timers["expiry"] = callback
+                    return "expiry"
+
+                def after_cancel(token):
+                    idle.pop(token, None)
+                    timers.pop(token, None)
+
+                attach(root)
+                root.after_idle.side_effect = after_idle
+                root.after.side_effect = after
+                root.after_cancel.side_effect = after_cancel
 
                 def widget(kind="TButton"):
-                    return Mock(winfo_class=Mock(return_value=kind), winfo_toplevel=Mock(return_value=root),
-                                winfo_children=Mock(return_value=()), instate=Mock(return_value=True))
+                    return Mock(master=root, winfo_class=Mock(return_value=kind),
+                                winfo_toplevel=Mock(return_value=root), winfo_exists=Mock(return_value=1),
+                                winfo_viewable=Mock(return_value=1), winfo_children=Mock(return_value=()),
+                                instate=Mock(return_value=True))
 
                 buttons = {name: widget("Button" if name == "start" else "TButton")
                            for name in ("start", "supplement", "review", "load")}
+                locale = "en-US" if case in ("empty English", "late map") else "zh-HK"
                 buttons["start"].cget.side_effect = {
-                    "text": training_text("Start Teach", "zh-HK"), "state": "normal",
+                    "text": training_text("Start Teach", locale), "state": "normal",
                 }.__getitem__
                 nav, toggle, view = widget(), widget(), widget("Frame")
+                attach(nav)
+                attach(toggle)
+                buttons["start"].master = view
                 view.winfo_children.return_value = (buttons["start"],)
+                wait_for_map = case in (
+                    "late map", "mapped ancestor", "fold while waiting", "focus left and returned",
+                    "root lost focus", "expired", "destroyed while waiting", "escape while waiting",
+                )
+                if wait_for_map:
+                    buttons["start"].winfo_viewable.return_value = 0
                 root.focus_displayof.return_value = None if case == "no focus" else widget()
                 temporal = case in ("temporal", "restored", "wrong tab")
                 page = "learning_data" if temporal else "teach"
@@ -3367,6 +3431,8 @@ class ScopeTests(unittest.TestCase):
                 env = dict(
                     root=root, tk=tk, frame_search_shutdown=False, frame_search_page_revision=4,
                     active_page="imitate", model=model, PlayStyle=PlayStyle, imitation_strategy=strategy,
+                    close_confirmation_active=[False], numeric_selection_epoch=[0],
+                    _schedule_training_guide_focus=scope_module._schedule_training_guide_focus,
                     temporal_runtime_policy=object() if case == "restored" else None,
                     desktop_shell=SimpleNamespace(nav_buttons={page: nav}, _nav_toggle=toggle,
                                                   _nav_visible=case != "collapsed", _scroll_pages={page: viewport}),
@@ -3375,7 +3441,7 @@ class ScopeTests(unittest.TestCase):
                     pending_teach_outcome=object() if case == "pending" else None,
                     teach_controller=SimpleNamespace(widget=view, start_supplement=Mock()),
                     teach_supplement_start_button=buttons["supplement"], teach_supplement_review_button=buttons["review"],
-                    language=SimpleNamespace(current=lambda: "zh-HK"), reveal_teach_scroll_widget=reveal,
+                    language=SimpleNamespace(current=lambda: locale), reveal_teach_scroll_widget=reveal,
                 )
 
                 def navigate(_source, destination):
@@ -3401,12 +3467,63 @@ class ScopeTests(unittest.TestCase):
                     tabs.select.return_value = "visual-projects"
                 elif case == "new grab":
                     root.grab_current.return_value = object()
+                elif case == "closing":
+                    env["close_confirmation_active"][0] = True
+                elif case == "dialog opened":
+                    root.tk.splitlist.return_value = (str(root), ".owned_dialog")
+                elif case == "strategy reverted":
+                    env["numeric_selection_epoch"][0] += 2
+                elif case == "changed model":
+                    env["model"] = SimpleNamespace(sample_count=count, ready=ready)
+                elif case == "changed round":
+                    env["teach_round_serial"] += 1
 
                 if case in ("cancel", "no focus"):
                     root.after_idle.assert_not_called()
-                if root.after_idle.called:
+                if idle:
                     root.after_idle.assert_called_once()
-                    root.after_idle.call_args.args[0]()
+                    self.assertEqual(root.after.call_args.args[0], 500)
+                    first_idle = idle.pop("idle")
+                    first_idle()
+                    if wait_for_map:
+                        self.assertFalse(idle)
+                        self.assertIn("expiry", timers)
+                        buttons["start"].focus_set.assert_not_called()
+                        replay_map = bindings[root, "<Map>"]["guide-<Map>"]
+                        replay_focus = bindings[root, "<FocusIn>"]["guide-<FocusIn>"]
+
+                        if case == "fold while waiting":
+                            env["desktop_shell"]._nav_visible = False
+                            nav.winfo_viewable.return_value = 0
+                            root.focus_displayof.return_value = toggle
+                            emit("<FocusIn>", toggle)
+                        elif case == "focus left and returned":
+                            other = widget()
+                            root.focus_displayof.return_value = other
+                            emit("<FocusIn>", other)
+                            root.focus_displayof.return_value = nav
+                        elif case == "root lost focus":
+                            emit("<FocusOut>", root)
+                        elif case == "expired":
+                            timers.pop("expiry")()
+                        elif case == "escape while waiting":
+                            emit("<Escape>", nav, owner=nav)
+                            emit("<Escape>", nav)
+                            bindings[root, "<Escape>"]["existing-escape"].assert_called_once()
+                        elif case == "destroyed while waiting":
+                            emit("<Destroy>", view)
+
+                        buttons["start"].winfo_viewable.return_value = 1
+                        emit("<Map>", view if case == "mapped ancestor" else buttons["start"])
+                        if idle:
+                            idle.pop("idle")()
+                        replay_map(SimpleNamespace(widget=buttons["start"]))
+                        replay_focus(SimpleNamespace(widget=nav))
+                    first_idle()
+                self.assertFalse(idle)
+                self.assertFalse(timers)
+                self.assertEqual({token for events in bindings.values() for token in events},
+                                 {"existing-map", "existing-focus", "existing-escape"})
                 for name, button in buttons.items():
                     self.assertEqual(button.focus_set.call_count, int(name == expected))
                     button.invoke.assert_not_called()

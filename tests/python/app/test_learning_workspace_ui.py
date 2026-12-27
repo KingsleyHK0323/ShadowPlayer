@@ -146,6 +146,10 @@ class FakeText(FakeWidget):
         super().__init__(*_args, **kwargs)
         self.value = ""
         self.modified = False
+        self.undo_baselines = []
+
+    def edit_reset(self):
+        self.undo_baselines.append(self.value)
 
     def insert(self, _index, value):
         self.value += value
@@ -1792,6 +1796,7 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                     panel._record_step.assert_not_called()
                     self.assertIs(state["document"], original)
                     self.assertEqual(editor.get(), '{"draft":1}' + (" " if change == "late_edit" else ""))
+                    self.assertEqual(editor.undo_baselines, [])
                     self.assertNotIn("synthetic private filesystem text", panel.status_var.get())
                     self.assertEqual(path.read_bytes(), b"{}")
 
@@ -1820,6 +1825,7 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                     self.assertIs(state["document"], original)
                     self.assertEqual(state["validated_text"], contents)
                     self.assertEqual(editor.get(), contents)
+                    self.assertEqual(editor.undo_baselines, [])
                     self.assertEqual(path.read_bytes(), b"{}")
 
     def test_reload_applies_only_the_approved_save_or_discard(self):
@@ -1855,6 +1861,7 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                     self.assertEqual(path.read_text(encoding="utf-8"), expected)
                     self.assertEqual(state["document"].text, expected)
                     self.assertEqual(editor.get(), expected)
+                    self.assertEqual(editor.undo_baselines, [] if save_first else [expected])
                     self.assertFalse(state["dirty"])
 
     def test_reload_keeps_the_saved_editor_when_disk_changes_after_save(self):
@@ -1891,6 +1898,7 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
             self.assertIs(state["document"], original)
             self.assertTrue(state["dirty"])
             self.assertEqual(editor.get(), '{"draft":1}')
+            self.assertEqual(editor.undo_baselines, [])
             self.assertEqual(path.read_bytes(), b"{}")
 
     def test_validation_and_format_errors_are_localized_without_exposing_exception_text(self):
@@ -3375,6 +3383,299 @@ class WorkspacePresentationTests(unittest.TestCase):
                     ("en-GB", "zh-HK", "zh-TW", "zh-CN"), translations,
                 ):
                     self.assertEqual(workspace_ui._workspace_label(key, code), expected)
+
+
+class WorkspaceTextEditorInteractionTests(unittest.TestCase):
+    # OpenAI-Codex_SourceCode01: exercise the local Text bindings without a display.
+    def make_editor(self, *, windowing="x11", text_factory=FakeToolkit.Text):
+        code = workspace_ui.language.current()
+        workspace_ui.language.select("en-US")
+        self.addCleanup(workspace_ui.language.select, code)
+        panel = workspace_ui.LearningWorkspacePanel.__new__(workspace_ui.LearningWorkspacePanel)
+        panel.editor_tabs = FakeNotebook()
+        panel.documents, panel.states_by_tab = {}, {}
+        panel.active_root = Path("game")
+        panel.status_var = FakeVariable()
+        panel._confirming_pending_changes = False
+        panel._editor_context_menu_widget = None
+        panel._remove_empty_editor = Mock()
+        panel._root_display_label = lambda _root: "Synthetic"
+        panel._update_controls = Mock()
+        panel._record_draft_step = Mock()
+        panel._record_step = Mock()
+        panel._steps_api = lambda: steps
+        panel._schedule_draft_step = Mock()
+        panel._save_state = Mock()
+        panel.ttk = FakeToolkit
+
+        def make_menu(editor, **options):
+            menu = FakeContextMenu(editor, **options)
+            menu.master = editor
+            menu.grab_current = lambda: editor.grab_current()
+            menu.tk = editor.tk
+            return menu
+
+        panel.tk = SimpleNamespace(
+            Text=text_factory, StringVar=FakeToolkit.StringVar,
+            TclError=FakeToolkit.TclError, Menu=Mock(side_effect=make_menu),
+        )
+        panel._create_editor(SimpleNamespace(
+            path=panel.active_root / "data.json", root=panel.active_root, text="{}",
+        ))
+        state = panel._current_state()
+        editor = state["editor"]
+        window = object()
+        focus = [editor]
+        idle = []
+        editor.cget = lambda name: editor.options.get(name, "normal")
+        editor.winfo_viewable = lambda: not editor.destroyed
+        editor.winfo_toplevel = lambda: window
+        editor.focus_displayof = lambda: focus[0]
+        editor.focus_set = Mock(side_effect=lambda: focus.__setitem__(0, editor))
+        editor.winfo_rootx = lambda: 20
+        editor.winfo_rooty = lambda: 30
+        editor.bbox = lambda _index: (1, 2, 8, 12)
+        editor.grab_current = Mock(return_value=None)
+        editor.compare = Mock(side_effect=lambda *_args: bool(editor.get()))
+        editor.tag_ranges = Mock(return_value=())
+        editor.history_available = {"canundo": True, "canredo": False}
+
+        def tk_call(*args):
+            if args == ("tk", "windowingsystem"):
+                return windowing
+            if args[:2] == (str(editor), "edit"):
+                return editor.history_available[args[2]]
+            if args[0] == "::tk::MenuUnpost":
+                self.assertIs(editor.grab_current(), editor.children[args[1]])
+                editor.grab_current.return_value = None
+                editor.children[args[1]].unmap()
+                return None
+            raise AssertionError(f"Unexpected Tk command: {args!r}")
+
+        editor.tk = SimpleNamespace(call=Mock(side_effect=tk_call), getboolean=bool)
+        editor.event_generate = Mock()
+        editor.clipboard_get = Mock(side_effect=FakeToolkit.TclError("Empty clipboard"))
+        editor.selection_get = Mock(side_effect=AssertionError("Selection was read before dispatch"))
+
+        def schedule_idle(callback):
+            idle.append(callback)
+            return callback
+
+        editor.after_idle = Mock(side_effect=schedule_idle)
+        editor.after_cancel = Mock(side_effect=idle.remove)
+        return panel, state, editor, focus, idle
+
+    def test_open_editor_resets_loaded_undo_and_ctrl_tab_only_moves_focus(self):
+        panel, state, editor, focus, _idle = self.make_editor()
+        self.assertEqual(editor.undo_baselines, ["{}"])
+        self.assertNotIn("<Tab>", editor.bindings)
+        self.assertNotIn("<Shift-Tab>", editor.bindings)
+        next_widget, previous_widget = Mock(), Mock()
+        for target in (next_widget, previous_widget):
+            target.winfo_toplevel.return_value = editor.winfo_toplevel()
+            target.winfo_viewable.return_value = True
+        editor.tk_focusNext = lambda: next_widget
+        editor.tk_focusPrev = lambda: previous_widget
+        event = SimpleNamespace(widget=editor)
+        self.assertEqual(editor.bindings["<Control-Tab>"](event), "break")
+        for sequence in ("<Control-Shift-Tab>", "<Control-ISO_Left_Tab>"):
+            self.assertEqual(editor.bindings[sequence](event), "break")
+        next_widget.focus_set.assert_called_once_with()
+        self.assertEqual(previous_widget.focus_set.call_count, 2)
+        focus[0] = next_widget
+        editor.bindings["<Control-Tab>"](event)
+        next_widget.focus_set.assert_called_once_with()
+        self.assertIs(panel._current_state(), state)
+        self.assertEqual(editor.get(), "{}")
+        panel._record_step.assert_not_called()
+
+    def test_text_menu_uses_only_current_selection_and_records_undo_as_draft(self):
+        panel, state, editor, _focus, idle = self.make_editor()
+        editor.insert("end", " ")
+        editor.edit_undo = Mock(side_effect=lambda: setattr(editor, "value", "{}"))
+        event = SimpleNamespace(widget=editor)
+        self.assertEqual(editor.bindings["<Shift-F10>"](event), "break")
+        menu = panel._editor_context_menu_widget
+        menu.tk_popup.assert_called_once_with(21, 44)
+        entries = {call.kwargs["label"]: call.kwargs for call in menu.add_command.call_args_list}
+        self.assertEqual(set(entries), {"Undo", "Redo", "Cut", "Copy", "Paste", "Select all"})
+        for label in ("Cut", "Copy", "Redo"):
+            self.assertEqual(entries[label]["state"], "disabled")
+        entries["Cut"]["command"]()
+        editor.event_generate.assert_not_called()
+        entries["Undo"]["command"]()
+        editor.edit_undo.assert_called_once_with()
+        self.assertFalse(state["dirty"])
+        self.assertEqual(panel._record_step.call_args.args[0], "undo_draft")
+        self.assertEqual(panel._record_step.call_args.kwargs["scope"], "draft")
+        entries["Paste"]["command"]()
+        editor.event_generate.assert_not_called()
+        idle.pop()()
+        self.assertIsNone(panel._editor_context_menu_widget)
+
+        editor.tag_ranges.return_value = ("1.0", "1.1")
+        self.assertEqual(editor.bindings["<Button-3>"](
+            SimpleNamespace(widget=editor, x_root=80, y_root=100),
+        ), "break")
+        menu = panel._editor_context_menu_widget
+        menu.tk_popup.assert_called_once_with(80, 100)
+        entries = {call.kwargs["label"]: call.kwargs for call in menu.add_command.call_args_list}
+        self.assertEqual(entries["Copy"]["state"], "normal")
+        editor.event_generate.assert_not_called()
+        entries["Copy"]["command"]()
+        editor.event_generate.assert_called_once_with("<<Copy>>")
+        panel._save_state.assert_not_called()
+
+    def test_text_menu_escape_or_stale_context_blocks_commands_and_disposes_once(self):
+        for cause in ("escape", "lost_focus", "changed_tab", "import", "read_only"):
+            with self.subTest(cause=cause):
+                panel, state, editor, focus, idle = self.make_editor()
+                editor.bindings["<Shift-F10>"](SimpleNamespace(widget=editor))
+                menu = panel._editor_context_menu_widget
+                paste = next(call.kwargs["command"] for call in menu.add_command.call_args_list
+                             if call.kwargs["label"] == "Paste")
+                if cause == "escape":
+                    focus[0] = menu
+                    menu.bindings["<Escape>"](SimpleNamespace(widget=menu))
+                elif cause == "lost_focus":
+                    focus[0] = None
+                elif cause == "changed_tab":
+                    panel.editor_tabs.select(FakeWidget())
+                elif cause == "import":
+                    panel._import_context = object()
+                elif cause == "read_only":
+                    editor.configure(state="disabled")
+                paste()
+                if cause != "escape":
+                    idle.pop()()
+                paste()
+                editor.event_generate.assert_not_called()
+                self.assertIsNone(panel._editor_context_menu_widget)
+                self.assertTrue(menu.destroyed)
+                self.assertEqual(idle, [])
+                if cause == "escape":
+                    self.assertIs(focus[0], editor)
+                else:
+                    editor.focus_set.assert_not_called()
+                self.assertIs(state["editor"], editor)
+                panel._save_state.assert_not_called()
+
+    def test_empty_text_menu_passes_paste_to_tk_without_reading_the_clipboard(self):
+        panel, state, editor, _focus, idle = self.make_editor()
+        editor.delete("1.0", "end")
+        editor.history_available.update(canundo=False, canredo=False)
+        editor.tag_ranges.return_value = ("1.0", "end")  # Tk may include the implicit final newline.
+        editor.bindings["<Shift-F10>"](SimpleNamespace(widget=editor))
+        menu = panel._editor_context_menu_widget
+        entries = {call.kwargs["label"]: call.kwargs for call in menu.add_command.call_args_list}
+        self.assertEqual(entries["Paste"]["state"], "normal")
+        for label in ("Undo", "Redo", "Cut", "Copy", "Select all"):
+            self.assertEqual(entries[label]["state"], "disabled")
+        editor.clipboard_get.assert_not_called()
+        editor.selection_get.assert_not_called()
+        editor.event_generate.assert_not_called()
+
+        # The native event may do nothing when Tk cannot obtain clipboard text.
+        entries["Paste"]["command"]()
+        idle.pop()()
+        editor.event_generate.assert_called_once_with("<<Paste>>")
+        editor.clipboard_get.assert_not_called()
+        editor.selection_get.assert_not_called()
+        self.assertEqual(editor.get(), "")
+        self.assertTrue(state["dirty"])
+        self.assertIsNone(panel._editor_context_menu_widget)
+        panel._save_state.assert_not_called()
+
+    def test_empty_text_menu_can_dispatch_available_draft_history(self):
+        for label, operation, step in (("Undo", "canundo", "undo_draft"),
+                                       ("Redo", "canredo", "redo_draft")):
+            with self.subTest(label=label):
+                panel, state, editor, _focus, idle = self.make_editor()
+                editor.delete("1.0", "end")
+                restored = '{"restored":1}'
+                editor.edit_undo = editor.edit_redo = Mock(
+                    side_effect=lambda: setattr(editor, "value", restored),
+                )
+                editor.history_available.update(canundo=False, canredo=False)
+                editor.history_available[operation] = True
+                editor.bindings["<Shift-F10>"](SimpleNamespace(widget=editor))
+                menu = panel._editor_context_menu_widget
+                entries = {call.kwargs["label"]: call.kwargs for call in menu.add_command.call_args_list}
+                self.assertEqual(entries[label]["state"], "normal")
+                entries[label]["command"]()
+                idle.pop()()
+                self.assertEqual(editor.get(), restored)
+                self.assertTrue(state["dirty"])
+                self.assertEqual(panel._record_step.call_args.args[0], step)
+                editor.event_generate.assert_not_called()
+                panel._save_state.assert_not_called()
+
+    def test_editor_escape_unposts_its_own_grab_and_cancels_disposal(self):
+        panel, _state, editor, focus, idle = self.make_editor()
+        event = SimpleNamespace(widget=editor)
+        editor.bindings["<Shift-F10>"](event)
+        menu = panel._editor_context_menu_widget
+        menu.grab_release.assert_not_called()
+        editor.grab_current.return_value = menu
+        focus[0] = menu
+        self.assertEqual(editor.bindings["<Escape>"](event), "break")
+        editor.tk.call.assert_any_call("::tk::MenuUnpost", str(menu))
+        editor.after_cancel.assert_called_once()
+        self.assertEqual(idle, [])
+        self.assertTrue(menu.destroyed)
+        self.assertIsNone(editor.grab_current())
+        self.assertIsNone(panel._editor_context_menu_widget)
+        self.assertIs(focus[0], editor)
+        self.assertIsNone(editor.bindings["<Escape>"](event))
+
+    def test_x11_focus_loss_retires_menu_without_reclaiming_focus(self):
+        panel, _state, editor, focus, idle = self.make_editor()
+        editor.bindings["<Shift-F10>"](SimpleNamespace(widget=editor))
+        menu = panel._editor_context_menu_widget
+        editor.grab_current.return_value = menu
+        focus[0] = editor
+        menu.bindings["<FocusOut>"](SimpleNamespace(widget=menu))
+        idle.pop()()
+        self.assertIs(panel._editor_context_menu_widget, menu)
+
+        focus[0] = None
+        menu.bindings["<FocusOut>"](SimpleNamespace(widget=menu))
+        idle.pop()()
+        editor.focus_set.assert_not_called()
+        self.assertTrue(menu.destroyed)
+        self.assertIsNone(panel._editor_context_menu_widget)
+        self.assertIsNone(editor.grab_current())
+        self.assertEqual(idle, [])
+
+    def test_win32_native_return_retires_menu_without_waiting_for_unmap(self):
+        panel, _state, editor, focus, idle = self.make_editor(windowing="win32")
+        editor.bindings["<Shift-F10>"](SimpleNamespace(widget=editor))
+        menu = panel._editor_context_menu_widget
+        self.assertEqual(len(idle), 1)
+        idle.pop()()
+        self.assertTrue(menu.destroyed)
+        self.assertIsNone(panel._editor_context_menu_widget)
+        self.assertIsNone(editor.grab_current())
+        self.assertIs(focus[0], editor)
+
+    def test_unknown_x11_keysym_keeps_standard_reverse_traversal(self):
+        class WithoutX11Keysym(FakeText):
+            def bind(self, sequence, callback, add=None):
+                if sequence == "<Control-ISO_Left_Tab>":
+                    raise FakeToolkit.TclError("unknown keysym")
+                super().bind(sequence, callback, add=add)
+
+        _panel, _state, editor, _focus, _idle = self.make_editor(
+            text_factory=WithoutX11Keysym, windowing="win32",
+        )
+        previous = Mock()
+        previous.winfo_toplevel.return_value = editor.winfo_toplevel()
+        previous.winfo_viewable.return_value = True
+        editor.tk_focusPrev = lambda: previous
+        event = SimpleNamespace(widget=editor)
+        self.assertNotIn("<Control-ISO_Left_Tab>", editor.bindings)
+        self.assertEqual(editor.bindings["<Control-Shift-Tab>"](event), "break")
+        previous.focus_set.assert_called_once_with()
 
 
 # OpenAI-Codex_SourceCode04
