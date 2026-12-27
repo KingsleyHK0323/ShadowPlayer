@@ -1,5 +1,7 @@
 """Exercise hosted shell deadlines without Tk, sleeping, or a real clock. OpenAI-Codex_SourceCode03."""
 
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -10,7 +12,9 @@ from unittest.mock import MagicMock, Mock, call, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import verify_shell_common as common
-from verify_app_shell_ui import _CheckFailure, _DriverPhase, _UiBudget
+from verify_app_shell_ui import (
+    _CheckFailure, _DriverPhase, _UiBudget, _emit_failure, _home_steps_focus_failure,
+)
 from verify_shell_common import ShellLayoutTrace, _drain_tk_events
 
 # OpenAI-Codex_SourceCode02
@@ -158,6 +162,70 @@ class TestShellLayoutTimeout(unittest.TestCase):
             )
         self.assertEqual(failure.exception.stage, "SETTINGS_LAYOUT")
         self.assertTrue(failure.exception.code.startswith("UI_PHASE_TIMEOUT_"))
+
+
+# OpenAI-Codex_SourceCode02
+class TestHomeStepsFocusDiagnostics(unittest.TestCase):
+    def setUp(self):
+        self.root = Mock()
+        self.root.winfo_width.return_value = 720
+        self.root.winfo_height.return_value = 540
+        self.root.tk.call.return_value = 1.0
+
+    def classify(self, code, target="CONTROL", *, stage="SHELL_EMPTY_STATE"):
+        try:
+            line = sys._getframe().f_lineno + 1
+            raise common.ShellCheckFailure(stage, code, self.root, target=target)
+        except common.ShellCheckFailure as error:
+            return _home_steps_focus_failure(error), line
+
+    def test_known_focus_targets_remain_distinguishable_at_the_same_source_line(self):
+        for target, expected in (
+            ("ai_open_game_monitor", "ACTION_FOCUS_MISMATCH_AI_OPEN_GAME_MONITOR"),
+            ("MONITOR_SOURCE_PICKER", "ACTION_FOCUS_MISMATCH_MONITOR_SOURCE_PICKER"),
+            ("monitor_configure_ai", "ACTION_FOCUS_MISMATCH_MONITOR_CONFIGURE_AI"),
+            ("historical_configure_ai", "ACTION_FOCUS_MISMATCH_HISTORICAL_CONFIGURE_AI"),
+            ("learning_open_teach", "ACTION_FOCUS_MISMATCH_LEARNING_OPEN_TEACH"),
+        ):
+            with self.subTest(target=target):
+                failure, line = self.classify("ACTION_FOCUS_MISMATCH", target)
+                self.assertEqual((failure.stage, failure.code, failure.line), ("HOME_STEPS", expected, line))
+
+    def test_other_focus_reasons_keep_their_fixed_diagnostic(self):
+        for code, target, expected in (
+            ("ACTION_CLIPPED", "MONITOR_SOURCE_PICKER", "ACTION_CLIPPED_MONITOR_SOURCE_PICKER"),
+            ("ACTION_NOT_REACHED_BY_TAB", "learning_open_teach", "ACTION_NOT_REACHED_BY_TAB_LEARNING_OPEN_TEACH"),
+            ("HOME_FOCUS_NOT_RESTORED", "CONTROL", "HOME_FOCUS_NOT_RESTORED"),
+        ):
+            with self.subTest(code=code):
+                failure, line = self.classify(code, target)
+                self.assertEqual((failure.stage, failure.code, failure.line), ("HOME_STEPS", expected, line))
+
+    def test_hosted_failure_line_contains_only_fixed_fields_for_unknown_targets(self):
+        for target, expected in (
+            ("MONITOR_SOURCE_PICKER", "ACTION_FOCUS_MISMATCH_MONITOR_SOURCE_PICKER"),
+            ("synthetic/private title\nUNTRUSTED_KEY", "HOME_FOCUS_UNCLASSIFIED"),
+            (["MONITOR_SOURCE_PICKER"], "HOME_FOCUS_UNCLASSIFIED"),
+        ):
+            with self.subTest(expected=expected):
+                failure, line = self.classify("ACTION_FOCUS_MISMATCH", target)
+                with redirect_stderr(StringIO()) as output:
+                    exit_code = _emit_failure(failure.stage, failure.code, failure.line)
+                self.assertEqual(exit_code, 1)
+                self.assertEqual(
+                    output.getvalue(),
+                    f"APP_SHELL_UI_FAILED stage=HOME_STEPS code={expected} line={line}\n",
+                )
+
+    def test_other_checks_remain_in_the_existing_driver_failure_path(self):
+        for code, stage in (
+            ("ACTION_FOCUS_MISMATCH", "SHELL_NAVIGATION"),
+            ("MONITOR_SCOPE_NOT_EMPTY", "SHELL_EMPTY_STATE"),
+            ("UNTRUSTED_KEY", "SHELL_EMPTY_STATE"),
+        ):
+            with self.subTest(stage=stage, code=code):
+                failure, _line = self.classify(code, "MONITOR_SOURCE_PICKER", stage=stage)
+                self.assertIsNone(failure)
 
 
 # OpenAI-Codex_SourceCode04

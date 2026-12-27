@@ -312,6 +312,35 @@ def _last_traceback_line(tb) -> int:
     return line
 
 
+# OpenAI-Codex_SourceCode02: encode Home focus evidence in the existing bounded failure marker.
+_HOME_FOCUS_TARGETS = {
+    "ai_open_game_monitor": "AI_OPEN_GAME_MONITOR",
+    "MONITOR_SOURCE_PICKER": "MONITOR_SOURCE_PICKER",
+    "monitor_configure_ai": "MONITOR_CONFIGURE_AI",
+    "historical_configure_ai": "HISTORICAL_CONFIGURE_AI",
+    "learning_open_teach": "LEARNING_OPEN_TEACH",
+}
+_HOME_FOCUS_CODES = frozenset(("ACTION_FOCUS_MISMATCH", "ACTION_NOT_REACHED_BY_TAB", "ACTION_CLIPPED"))
+
+
+def _home_steps_focus_failure(error):
+    """Return a fixed Home focus failure, or leave another driver error to its existing handler."""
+    stage, code, target = error.stage, error.code, error.target
+    if type(stage) is not str or stage != "SHELL_EMPTY_STATE" or type(code) is not str:
+        return None
+
+    if code in _HOME_FOCUS_CODES:
+        safe_target = _HOME_FOCUS_TARGETS.get(target) if type(target) is str else None
+        safe_code = f"{code}_{safe_target}" if safe_target is not None else "HOME_FOCUS_UNCLASSIFIED"
+    elif code == "HOME_FOCUS_NOT_RESTORED":
+        safe_code = code if type(target) is str and target == "CONTROL" else "HOME_FOCUS_UNCLASSIFIED"
+    else:
+        return None
+
+    line = _last_traceback_line(error.__traceback__) or sys._getframe().f_lineno
+    return _CheckFailure(_DriverPhase.HOME_STEPS.value, safe_code, line)
+
+
 # OpenAI-Codex_SourceCode03: inspect only the mapped root and its own Win32 wrapper.
 class _Win32ShellFrameApi:
     def __init__(self):
@@ -2036,7 +2065,13 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
             _check(selected_pages() == ("Home",), "NAVIGATION", "HOME_NOT_SELECTED")
             state["page_trace"].append("Home")
             enter_phase(root, _DriverPhase.HOME_STEPS)
-            check_home_steps(root, EXPECTED_PAGE_LABELS)
+            try:
+                check_home_steps(root, EXPECTED_PAGE_LABELS)
+            except ShellCheckFailure as error:
+                focus_failure = _home_steps_focus_failure(error)
+                if focus_failure is None:
+                    raise
+                raise focus_failure from None
             budget.layout_trace = ShellLayoutTrace(budget.check_layout)
             enter_phase(root, _DriverPhase.SETTINGS_LAYOUT)
             check_shell_layout(

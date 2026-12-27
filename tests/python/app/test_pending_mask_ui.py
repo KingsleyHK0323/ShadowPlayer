@@ -636,6 +636,49 @@ class EmptyStateActionTests(unittest.TestCase):
         picker.focus_set.assert_called_once_with()
         self.assert_ai_monitor_jump_only_focuses(app)
 
+    def test_ai_monitor_action_requires_an_exact_root_only_tcl_window_stack(self):
+        # OpenAI-Codex_SourceCode05: a Tcl window object has a pathname but is not a Python string.
+        class TclWindowPath:
+            def __init__(self, path):
+                self.path = path
+
+            def __str__(self):
+                return self.path
+
+        root_entry = TclWindowPath(".")
+        self.assertEqual(str(root_entry), ".")
+        self.assertNotEqual(root_entry, ".")
+        root_only = (root_entry,)
+        cases = (
+            ((".",), True), ((), False), (("",), False), ((".dialog",), False),
+            ((".", ".dialog"), False), ((".", "."), False),
+        )
+        for before in (True, False):
+            for paths, accepted in cases:
+                with self.subTest(before=before, paths=paths):
+                    app, button = self.empty_ai_monitor_app()
+                    root, picker = app["root"], app["picker"]
+                    stack = tuple(TclWindowPath(path) for path in paths)
+                    stacks = (stack, root_only) if before else (root_only, stack)
+                    root.tk.call.side_effect = stacks
+                    button.invoke()
+                    app["show_page"].assert_called_once_with("monitor")
+                    checked_stacks = stacks[:1] if before and not accepted else stacks
+                    self.assertEqual([entry.args[0] for entry in root.tk.splitlist.call_args_list],
+                                     list(checked_stacks))
+                    root.update_idletasks.assert_not_called()
+                    if accepted:
+                        picker.focus_set.assert_called_once_with()
+                        self.assert_ai_monitor_jump_only_focuses(app)
+                    else:
+                        picker.instate.assert_not_called()
+                        picker.focus_set.assert_not_called()
+                        root.after_idle.assert_not_called()
+                        root.after.assert_not_called()
+                        app["monitor_tools"].toggle.invoke.assert_not_called()
+                        app["confirm_monitor_window"].assert_not_called()
+                        app["start_monitoring"].assert_not_called()
+
     def test_ai_monitor_action_preserves_focus_for_changed_or_ineligible_scope(self):
         # Focus queries, stack checks, selection reads, state checks and idle layouts.
         checkpoints = {

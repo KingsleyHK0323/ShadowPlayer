@@ -48,6 +48,7 @@ PROFILE_FILENAMES = ("notice-acceptance.json", "app-preferences.json")
 MAX_APP_CLIENTS = 64
 MAX_HOME_NODES = 512
 MAX_HOME_DEPTH = 24
+MAX_HOME_EVENTS = 512
 PROTOCOL_VERSION = 1
 SESSION_ID = "0123456789abcdef0123456789abcdef"
 MAX_CAPTURE_BYTES = 4096
@@ -821,7 +822,7 @@ def _check_gui_window(executable: Path, *, environment: dict[str, str], image: t
             _stop_direct_process(process)
 
 
-def _home_layout(window, *, X) -> tuple:
+def _home_layout(window, *, X) -> tuple | None:
     """Read only visible descendants within this verified client, without pixels."""
     try:
         geometry = window.get_geometry()
@@ -851,7 +852,10 @@ def _home_layout(window, *, X) -> tuple:
                           min(clip[2], left + rect.width), min(clip[3], top + rect.height))
                 if bounds[2] > bounds[0] and bounds[3] > bounds[1]:
                     pending.append((child, left, top, bounds, depth + 1))
-        return width, controls
+        end_geometry = window.get_geometry()
+        if (end_geometry.width, end_geometry.height) != (width, height):
+            return None
+        return (width, height), controls
     except AcceptanceFailure:
         raise
     except Exception:
@@ -869,6 +873,67 @@ def _read_home(process, image, connection, root, window_id, *, X, Xatom, client_
     return window, _home_layout(window, X=X)
 
 
+# OpenAI-Codex_SourceCode04
+def _wait_stable_home_layout(read_home, *, timeout, accepts):
+    """Require the same qualifying layout in two successive X11 observations."""
+    deadline = time.monotonic() + timeout
+    previous = None
+    while time.monotonic() < deadline:
+        window, layout = read_home()
+        if accepts(layout):
+            if layout == previous and time.monotonic() < deadline:
+                return window, layout
+            previous = layout
+        else:
+            previous = None
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(0.1, remaining))
+    return None
+
+
+def _home_resize_notification(connection, window_id, size, *, X):
+    """Drain a bounded batch from this connection and match the real client resize."""
+    try:
+        queued = connection.pending_events()
+        _require(0 <= queued <= MAX_HOME_EVENTS, "home_resize_event_limit")
+        observed = False
+        for _ in range(queued):
+            event = connection.next_event()
+            if (size is not None and event.type == X.ConfigureNotify and not event.send_event
+                    and event.window.id == window_id and (event.width, event.height) == size):
+                observed = True
+        return observed
+    except AcceptanceFailure:
+        raise
+    except Exception:
+        raise AcceptanceFailure("home_resize_event_read") from None
+
+
+def _resize_home(connection, read_home, window_id, window, size, controls, *, X):
+    # A connection round trip does not acknowledge Openbox's resize or Tk's subsequent layout.
+    _home_resize_notification(connection, window_id, None, X=X)
+    _checked_window_request(connection, window.configure, "home_resize_request", width=size[0])
+    acknowledged = False
+
+    def responds(layout):
+        nonlocal acknowledged
+        if _home_resize_notification(connection, window_id, size, X=X):
+            acknowledged = True
+        if not acknowledged or layout is None:
+            return False
+        current_size, current_controls = layout
+        return (current_size == size and len(current_controls) >= 2
+                and any(current_controls[key] != controls[key]
+                        for key in controls.keys() & current_controls.keys()))
+
+    settled = _wait_stable_home_layout(read_home, timeout=6.0, accepts=responds)
+    if settled is None:
+        raise AcceptanceFailure("home_resize_no_control_response" if acknowledged
+                                else "home_resize_not_observed")
+    return settled
+
+
 def _check_installed_home(executable: Path, *, environment: dict[str, str], image: tuple,
                           connection, root, X, Xatom, xevent, client_list_atom: int) -> None:
     process = _start_installed_app(executable, environment)
@@ -881,31 +946,24 @@ def _check_installed_home(executable: Path, *, environment: dict[str, str], imag
             return _read_home(process, image, connection, root, window_id, X=X, Xatom=Xatom,
                               client_list_atom=client_list_atom)
 
-        ready_deadline = time.monotonic() + 5.0
-        window, (width, controls) = read_home()
-        while len(controls) < 2 and time.monotonic() < ready_deadline:
-            time.sleep(0.1)
-            window, (width, controls) = read_home()
-        _require(len(controls) >= 2, "home_empty_content")
-        original_width = width
-        # Both requests target the verified client only. Mapped leaf widget geometry,
-        # not the outer window geometry alone, must respond in both directions.
-        for requested_width in (width - 160 if width >= 960 else width + 160, original_width):
-            _checked_window_request(
-                connection, window.configure, "home_resize_request", width=requested_width,
-            )
-            deadline = time.monotonic() + 6.0
-            while time.monotonic() < deadline:
-                window, (current_width, current_controls) = read_home()
-                if (current_width == requested_width and len(current_controls) >= 2
-                        and any(current_controls[key] != controls[key]
-                                for key in controls.keys() & current_controls.keys())):
-                    controls = current_controls
-                    break
-                time.sleep(0.1)
-            else:
-                raise AcceptanceFailure("home_resize_no_control_response")
-        window, _layout = read_home()
+        initial = _wait_stable_home_layout(
+            read_home, timeout=5.0, accepts=lambda layout: layout is not None and len(layout[1]) >= 2,
+        )
+        _require(initial is not None, "home_empty_content")
+        window, (original_size, controls) = initial
+        width, height = original_size
+        resized_size = (width - 160 if width >= 960 else width + 160, height)
+        _checked_window_request(
+            connection, window.change_attributes, "home_resize_watch", event_mask=X.StructureNotifyMask,
+        )
+        # Confirm the resize and a response from a shared visible leaf in both directions.
+        window, (_, controls) = _resize_home(
+            connection, read_home, window_id, window, resized_size, controls, X=X,
+        )
+        _resize_home(connection, read_home, window_id, window, original_size, controls, X=X)
+        window, layout = read_home()
+        _require(layout is not None and layout[0] == original_size and len(layout[1]) >= 2,
+                 "home_resize_restore_unstable")
         _request_close(connection, window, X=X, Xatom=Xatom, xevent=xevent)
         _wait_for_exit(process, code="home_stop", timeout=5.0)
         _wait_window_removed(root, window_id, Xatom, client_list_atom=client_list_atom,

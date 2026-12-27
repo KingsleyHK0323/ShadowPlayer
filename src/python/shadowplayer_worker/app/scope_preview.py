@@ -17142,9 +17142,12 @@ def main(argv=None, *, _dpi_context_active=False):
                 if not root.winfo_viewable() or root.grab_current() is not None:
                     return None
                 focused = root.focus_displayof()
-                if (focused is not None and focused.winfo_toplevel() is root and focused.winfo_viewable()
-                        and root.tk.splitlist(root.tk.call("wm", "stackorder", str(root))) == (str(root),)):
-                    return focused
+                if focused is not None and focused.winfo_toplevel() is root and focused.winfo_viewable():
+                    root_path = str(root)
+                    stack = root.tk.splitlist(root.tk.call("wm", "stackorder", root_path))
+                    # OpenAI-Codex_SourceCode05: Windows Tk returns window objects, Unix Tk returns path strings.
+                    if tuple(map(str, stack)) == (root_path,):
+                        return focused
             except (tk.TclError, KeyError):
                 pass
             return None

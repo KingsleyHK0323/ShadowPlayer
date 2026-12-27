@@ -3,6 +3,7 @@
 # OpenAI-Codex_SourceCode01
 
 from array import array
+from collections import deque
 import importlib.util
 import io
 from contextlib import redirect_stderr, redirect_stdout
@@ -19,7 +20,10 @@ _spec = importlib.util.spec_from_file_location(
 verifier = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(verifier)
 
-X = SimpleNamespace(AnyPropertyType=0, IsViewable=2, InputOutput=1, CurrentTime=0, NoEventMask=0)
+X = SimpleNamespace(
+    AnyPropertyType=0, IsViewable=2, InputOutput=1, CurrentTime=0, NoEventMask=0,
+    ConfigureNotify=22, StructureNotifyMask=1 << 17,
+)
 Xatom = SimpleNamespace(WINDOW=33, CARDINAL=6, STRING=31, ATOM=4)
 ATOMS = {
     "_NET_SUPPORTING_WM_CHECK": 101,
@@ -36,6 +40,25 @@ CLIENT_LIST = ATOMS["_NET_CLIENT_LIST"]
 def window_list(*ids):
     return SimpleNamespace(
         property_type=Xatom.WINDOW, format=32, bytes_after=0, value=array("I", ids),
+    )
+
+
+# OpenAI-Codex_SourceCode04
+class HomeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, duration):
+        self.now += duration
+
+
+def configure_notification(window_id, width, height=800, *, synthetic=False):
+    return SimpleNamespace(
+        type=X.ConfigureNotify, send_event=synthetic, window=SimpleNamespace(id=window_id),
+        width=width, height=height,
     )
 
 
@@ -248,19 +271,38 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         input_only = node(7, (10, 10, 40, 40), window_class=2)
         inner = node(2, (3, 4, 100, 100), children=(label, button, hidden, outside, input_only))
         client = node(1, (0, 0, 200, 100), children=(inner,))
-        self.assertEqual(verifier._home_layout(client, X=X), (200, {
+        self.assertEqual(verifier._home_layout(client, X=X), ((200, 100), {
             3: (13, 24, 20, 12), 4: (43, 34, 28, 16),
         }))
-        self.assertEqual(verifier._home_layout(node(1, (0, 0, 200, 100)), X=X), (200, {}))
+        self.assertEqual(verifier._home_layout(node(1, (0, 0, 200, 100)), X=X), ((200, 100), {}))
+        start_geometry = client.get_geometry()
+        changed_geometry = node(1, (0, 0, 180, 100)).get_geometry()
+        client.get_geometry = Mock(side_effect=[start_geometry, changed_geometry])
+        self.assertIsNone(verifier._home_layout(client, X=X))
 
     def test_home_closes_only_after_two_control_layout_responses(self):
         process, window = Mock(pid=777), Mock()
         process.poll.side_effect = [0]
         first = {19: (20, 100, 80, 20), 20: (100, 100, 80, 20)}
         smaller = {19: (20, 100, 50, 20), 20: (70, 100, 50, 20)}
-        layouts = [(window, (1400, first)), (window, (1240, smaller)),
-                   (window, (1400, first)), (window, (1400, first))]
+        original = (window, ((1400, 800), first))
+        narrow = (window, ((1240, 800), smaller))
+        layouts = [
+            (window, ((1400, 800), smaller)), original, original,
+            (window, ((1240, 800), first)), narrow, narrow,
+            (window, ((1400, 800), smaller)), original, original,
+            original,
+        ]
+        events = deque([configure_notification(901, 1240)])
+        self.connection.pending_events = Mock(side_effect=lambda: len(events))
+        self.connection.next_event = Mock(side_effect=events.popleft)
+        window.configure.side_effect = lambda *, width, onerror: events.extend((
+            configure_notification(902, width),
+            configure_notification(901, width, synthetic=True),
+            configure_notification(901, width),
+        ))
         with (
+            patch.object(verifier, "time", HomeClock()),
             patch.object(verifier, "_start_installed_app", return_value=process),
             patch.object(verifier, "_wait_installed_client", return_value=(901, window)) as wait,
             patch.object(verifier, "_read_home", side_effect=layouts) as read_home,
@@ -277,7 +319,9 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         self.assertEqual(window.configure.call_args_list, [
             call(width=1240, onerror=ANY), call(width=1400, onerror=ANY),
         ])
-        self.assertEqual(read_home.call_count, 4)
+        window.change_attributes.assert_called_once_with(event_mask=X.StructureNotifyMask, onerror=ANY)
+        self.assertEqual(read_home.call_count, len(layouts))
+        self.assertEqual(self.connection.next_event.call_count, 7)
         close.assert_called_once_with(self.connection, window, X=X, Xatom=Xatom, xevent=None)
         exited.assert_called_once_with(process, code="home_stop", timeout=5.0)
         removed.assert_called_once_with(
@@ -311,12 +355,20 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         process, window = Mock(pid=777), Mock()
         process.poll.return_value = None
         leaves = {19: (20, 100, 80, 20), 20: (100, 100, 80, 20)}
-        clock = SimpleNamespace(monotonic=Mock(side_effect=[0.0, 1.0, 1.0, 7.0]), sleep=Mock())
+        events = deque()
+        self.connection.pending_events = Mock(side_effect=lambda: len(events))
+        self.connection.next_event = Mock(side_effect=events.popleft)
+        window.configure.side_effect = lambda *, width, onerror: events.append(configure_notification(901, width))
+
+        def layout():
+            width = window.configure.call_args.kwargs["width"] if window.configure.called else 1400
+            return window, ((width, 800), leaves)
+
         with (
-            patch.object(verifier, "time", clock),
+            patch.object(verifier, "time", HomeClock()),
             patch.object(verifier, "_start_installed_app", return_value=process),
             patch.object(verifier, "_wait_installed_client", return_value=(901, window)),
-            patch.object(verifier, "_read_home", side_effect=[(window, (1400, leaves)), (window, (1240, leaves))]),
+            patch.object(verifier, "_read_home", side_effect=layout),
             patch.object(verifier, "_request_close") as close,
             patch.object(verifier, "_stop_direct_process") as stop,
         ):
@@ -329,15 +381,54 @@ class InstalledLinuxWindowTests(unittest.TestCase):
             stop.assert_called_once_with(process)
 
 
+    def test_resize_rejects_stale_synthetic_and_foreign_notifications(self):
+        window = Mock()
+        before = {19: (20, 100, 80, 20), 20: (100, 100, 80, 20)}
+        after = {19: (20, 100, 50, 20), 20: (70, 100, 50, 20)}
+        # Even a matching real event from before the request must not count.
+        events = deque([configure_notification(901, 1240)])
+        self.connection.pending_events = Mock(side_effect=lambda: len(events))
+        self.connection.next_event = Mock(side_effect=events.popleft)
+        window.configure.side_effect = lambda *, width, onerror: events.extend((
+            configure_notification(902, width),
+            configure_notification(901, width, synthetic=True),
+            configure_notification(901, width, height=799),
+        ))
+        with patch.object(verifier, "time", HomeClock()):
+            with self.assertRaisesRegex(verifier.AcceptanceFailure, "^home_resize_not_observed$"):
+                verifier._resize_home(
+                    self.connection, lambda: (window, ((1240, 800), after)),
+                    901, window, (1240, 800), before, X=X,
+                )
+        window.configure.assert_called_once_with(width=1240, onerror=ANY)
+        self.assertEqual(self.connection.next_event.call_count, 4)
+
+    def test_one_transient_control_change_does_not_prove_resize_response(self):
+        window = Mock()
+        before = {19: (20, 100, 80, 20), 20: (100, 100, 80, 20)}
+        after = {19: (20, 100, 50, 20), 20: (70, 100, 50, 20)}
+        observations = [(window, ((1240, 800), after))]
+        events = deque()
+        self.connection.pending_events = Mock(side_effect=lambda: len(events))
+        self.connection.next_event = Mock(side_effect=events.popleft)
+        window.configure.side_effect = lambda *, width, onerror: events.append(configure_notification(901, width))
+
+        def layout():
+            return observations.pop() if observations else (window, ((1240, 800), before))
+
+        with patch.object(verifier, "time", HomeClock()):
+            with self.assertRaisesRegex(verifier.AcceptanceFailure, "^home_resize_no_control_response$"):
+                verifier._resize_home(self.connection, layout, 901, window, (1240, 800), before, X=X)
+        window.configure.assert_called_once_with(width=1240, onerror=ANY)
+
     def test_empty_home_never_receives_a_resize_or_a_close_request(self):
         process, window = Mock(pid=777), Mock()
         process.poll.return_value = None
-        clock = SimpleNamespace(monotonic=Mock(side_effect=[0.0, 5.0]), sleep=Mock())
         with (
-            patch.object(verifier, "time", clock),
+            patch.object(verifier, "time", HomeClock()),
             patch.object(verifier, "_start_installed_app", return_value=process),
             patch.object(verifier, "_wait_installed_client", return_value=(901, window)),
-            patch.object(verifier, "_read_home", return_value=(window, (1400, {}))),
+            patch.object(verifier, "_read_home", return_value=(window, ((1400, 800), {}))),
             patch.object(verifier, "_request_close") as close,
             patch.object(verifier, "_stop_direct_process") as stop,
         ):
@@ -347,6 +438,7 @@ class InstalledLinuxWindowTests(unittest.TestCase):
                     root=self.root, X=X, Xatom=Xatom, xevent=None, client_list_atom=CLIENT_LIST,
                 )
             window.configure.assert_not_called()
+            window.change_attributes.assert_not_called()
             close.assert_not_called()
             stop.assert_called_once_with(process)
 
