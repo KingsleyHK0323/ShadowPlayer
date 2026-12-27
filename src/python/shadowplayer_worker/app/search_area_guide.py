@@ -22,14 +22,20 @@ class AreaPlan:
     narrowed: Rect | None
 
 
-def plan_search_area(bounds: Rect, anchor_size: tuple[int, int], *, masks=()) -> AreaPlan:
-    """Describe geometric fit without predicting a match or completion."""
+def plan_search_area(
+    bounds: Rect, anchor_size: tuple[int, int], *, masks=(), center: tuple[int, int] | None = None,
+) -> AreaPlan:
+    """Describe geometric fit and optionally center the suggestion on a frame pixel."""
     if type(bounds) is not tuple:
         raise ValueError("bounds must be a half-open integer rectangle tuple")
     left, top, right, bottom = _screen_review._rect(bounds, "bounds")
     width, height = right - left, bottom - top
     if min(width, height) < MIN_REGION_DIMENSION:
         raise ValueError("bounds must be at least 16 by 16 pixels")
+    if center is not None and (
+        type(center) is not tuple or len(center) != 2 or any(type(axis) is not int for axis in center)
+    ):
+        raise ValueError("center must be an integer pixel coordinate tuple")
 
     if (type(anchor_size) is not tuple or len(anchor_size) != 2
             or any(type(axis) is not int or not MIN_REGION_DIMENSION <= axis <= MAX_REGION_DIMENSION
@@ -61,13 +67,19 @@ def plan_search_area(bounds: Rect, anchor_size: tuple[int, int], *, masks=()) ->
     )
 
     narrowed = None
-    if fitting_scales:
+    center_in_bounds = center is None or (left <= center[0] < right and top <= center[1] < bottom)
+    if fitting_scales and center_in_bounds:
         # The cap is ceil(2.5 * anchor) and leaves room for every fitting scale.
         smaller_width = min(width, max(32, (5 * anchor_width + 1) // 2))
         smaller_height = min(height, max(32, (5 * anchor_height + 1) // 2))
         if (smaller_width, smaller_height) != (width, height):
-            # Put any unmatched outer pixel on the right or bottom.
-            inner_left = left + (width - smaller_width) // 2
-            inner_top = top + (height - smaller_height) // 2
+            if center is None:
+                # Put any unmatched outer pixel on the right or bottom.
+                inner_left = left + (width - smaller_width) // 2
+                inner_top = top + (height - smaller_height) // 2
+            else:
+                # OpenAI-Codex_SourceCode04: shift the full-sized suggestion inward at an edge.
+                inner_left = min(max(center[0] - smaller_width // 2, left), right - smaller_width)
+                inner_top = min(max(center[1] - smaller_height // 2, top), bottom - smaller_height)
             narrowed = (inner_left, inner_top, inner_left + smaller_width, inner_top + smaller_height)
     return AreaPlan(width, height, fitting_scales, len(SCOPED_SEARCH_SCALES), narrowed)

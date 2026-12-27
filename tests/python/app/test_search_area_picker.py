@@ -472,6 +472,118 @@ class SearchAreaPickerTests(unittest.TestCase):
         self.searched.assert_called_once_with(shortened)
         self.cancelled.assert_not_called()
 
+    # OpenAI-Codex_SourceCode04: a click changes only the pending search area.
+    def test_click_previews_absolute_area_and_keyboard_edits_can_restore_or_submit_once(self):
+        view = self._open_guided((64, 64))
+        original = (16, 8, 300, 180)
+        self._set_coordinates(view, tuple(map(str, original)))
+        self.assertEqual(view.help_label.options["text"], picker_ui._PICK_HINT)
+        uploads = tuple(self.uploads)
+        search = _find_button(view.panel, "Search here")
+        view.canvas.emit("<ButtonPress-1>", x=110, y=62)
+        self.assertEqual(view._entry_bounds(), original)
+        view.canvas.emit("<ButtonRelease-1>", x=110, y=62)
+        self.assertEqual(view._entry_bounds(), (80, 11, 240, 171))
+        self.assertEqual(view.help_label.options["text"], picker_ui._LOCAL_HINT)
+        self.assertEqual(view.canvas.items[view.outline]["dash"], (4, 2))
+        self.assertIn(picker_ui._PICK_HINT, self.translated)
+        self.assertIn(picker_ui._LOCAL_HINT, self.translated)
+        self.searched.assert_not_called()
+
+        _find_button(view.panel, "Coordinates")()
+        self.assertTrue(view.details.visible)
+        self._set_coordinates(view, ("90", "11", "230", "171"))
+        self.assertEqual(view._entry_bounds(), (90, 11, 230, 171))
+        self.assertEqual(view.action_buttons[0].options["state"], "normal")
+        self.assertEqual(" ".join(view.narrow_button.options["text"].split()), "Restore selection")
+        self._set_coordinates(view, ("15", "11", "230", "171"))
+        self.assertEqual(view.action_buttons[0].options["state"], "disabled")
+        self.assertEqual(view.canvas.items[view.outline]["state"], "hidden")
+        search()
+        self.searched.assert_not_called()
+        view.narrow_button.options["command"]()
+        self.assertEqual(view._entry_bounds(), original)
+        self.assertEqual(view.help_label.options["text"], picker_ui._PICK_HINT)
+        self.assertFalse(view.warning.visible)
+        self.assertEqual(view.canvas.items[view.outline]["dash"], ())
+
+        view.canvas.emit("<ButtonPress-1>", x=110, y=62)
+        view.canvas.emit("<ButtonRelease-1>", x=110, y=62)
+        view.entries[2].delete(0, "end")
+        view.entries[2].insert(0, "230")
+        view.entries[2].emit("<KeyRelease>")
+        self.assertEqual(tuple(self.uploads), uploads)
+        self.searched.assert_not_called()
+        search()
+        search()
+        self.searched.assert_called_once_with((80, 11, 230, 171))
+        self.cancelled.assert_not_called()
+        self.assertIsNone(view.click_restore_area)
+
+    def test_click_outside_or_without_a_smaller_area_preserves_the_selection(self):
+        view = self._open_guided((64, 64), masks=((0, 0, 16, 8),))
+        for bounds, click in (
+            ((16, 8, 300, 180), (215, 50)),
+            ((20, 20, 170, 170), (80, 60)),
+            ((20, 20, 60, 170), (30, 50)),
+        ):
+            with self.subTest(bounds=bounds):
+                self._set_coordinates(view, tuple(map(str, bounds)))
+                view.canvas.emit("<ButtonPress-1>", x=click[0], y=click[1])
+                view.canvas.emit("<ButtonRelease-1>", x=click[0], y=click[1])
+                self.assertEqual(view._entry_bounds(), bounds)
+                self.assertIsNone(view.click_restore_area)
+        self._set_coordinates(view, ("0", "0", "290", "175"))
+        view.canvas.emit("<ButtonPress-1>", x=110, y=62)
+        view.canvas.emit("<ButtonRelease-1>", x=110, y=62)
+        self.assertIsNone(view._entry_bounds())
+        self.assertIsNone(view.click_restore_area)
+        self.searched.assert_not_called()
+        self.cancelled.assert_not_called()
+
+    def test_resize_drops_the_gesture_drag_replaces_the_draft_and_expiry_cancels(self):
+        view = self._open_guided((64, 64))
+        original = (16, 8, 300, 180)
+        self._set_coordinates(view, tuple(map(str, original)))
+        view.canvas.emit("<ButtonPress-1>", x=110, y=62)
+        view.canvas.emit("<Configure>", width=160)
+        view.canvas.emit("<ButtonRelease-1>", x=110, y=62)
+        self.assertEqual(view._entry_bounds(), original)
+        self.assertIsNone(view.click_restore_area)
+
+        def click_at_new_scale():
+            view.canvas.emit("<ButtonPress-1>", x=80, y=45)
+            view.canvas.emit("<ButtonRelease-1>", x=80, y=45)
+
+        click_at_new_scale()
+        self.assertEqual(view._entry_bounds(), (81, 11, 241, 171))
+        self.assertEqual(view.click_restore_area, original)
+        view.canvas.emit("<ButtonPress-1>", x=10, y=7)
+        view.canvas.emit("<B1-Motion>", x=149, y=83)
+        view.canvas.emit("<ButtonRelease-1>", x=149, y=83)
+        self.assertEqual(view._entry_bounds(), (20, 14, 300, 168))
+        self.assertIsNone(view.click_restore_area)
+        click_at_new_scale()
+        self.assertIsNotNone(view.click_restore_area)
+        search = _find_button(view.panel, "Search here")
+        restore = view.narrow_button.options["command"]
+        self.current.return_value = False
+        search()
+        restore()
+        self.assertIsNone(view.click_restore_area)
+        self.searched.assert_not_called()
+        self.cancelled.assert_called_once_with()
+
+    def test_returning_a_drag_to_its_start_does_not_preview_a_click(self):
+        view = self._open_guided((64, 64))
+        self._set_coordinates(view, ("16", "8", "300", "180"))
+        view.canvas.emit("<ButtonPress-1>", x=110, y=62)
+        view.canvas.emit("<B1-Motion>", x=140, y=62)
+        view.canvas.emit("<ButtonRelease-1>", x=110, y=62)
+        self.assertIsNone(view.click_restore_area)
+        self.assertIsNone(view._entry_bounds())
+        self.searched.assert_not_called()
+
     def test_guide_rejects_unfitting_or_masked_areas_without_a_fallback_search(self):
         view = self._open_guided((100, 80), masks=((120, 20, 160, 70),))
         self._set_coordinates(view, ("16", "16", "36", "36"))

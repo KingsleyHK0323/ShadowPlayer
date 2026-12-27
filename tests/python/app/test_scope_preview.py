@@ -4770,6 +4770,272 @@ class ScopeTests(unittest.TestCase):
             and node.func.id == "format_ai_result" for node in ast.walk(render)
         ))
 
+    def test_ai_entry_guidance_preserves_results_and_uses_active_configuration(self):
+        # OpenAI-Codex_SourceCode01
+        path = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(path.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = {"sync_ai_detail", "refresh_ai_entry_guidance"}
+        callbacks = [node for node in main.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        writer, toolbar_copy = Mock(), Mock()
+        detail, monitor_result, heading = object(), object(), object()
+        label = Mock(winfo_manager=Mock(return_value=""))
+        text = Mock(get=Mock(return_value=""))
+        numeric = Mock(get=Mock(return_value="Original numeric history"))
+        scene = Mock(get=Mock(return_value="Original scene history"))
+        translate = Mock(side_effect=lambda source: "translated " + source)
+        env = dict(
+            ai_text=text, ai_config=None, ai_local_model_proof=None, ai_model_selection_needed=[False],
+            ai_detail_text=detail, ai_result_text=monitor_result, ai_response_heading=heading,
+            ai_text_mode_copy=toolbar_copy, ai_text_mode_label=label,
+            language=SimpleNamespace(text=translate), replace_text_contents=writer,
+            numeric_history_text=numeric, scene_category_history_text=scene,
+            ai_entry_guidance=scope_module.ai_entry_guidance,
+            _AI_EMPTY_DETAIL=scope_module._AI_EMPTY_DETAIL,
+        )
+        exec(compile(ast.Module(body=callbacks, type_ignores=[]), str(path), "exec"), env)
+        refresh = env["refresh_ai_entry_guidance"]
+        refresh()
+        self.assertTrue(writer.call_args_list[-2].args[1].startswith("translated No AI result. Configure"))
+        env["ai_model_selection_needed"][0] = True
+        refresh()
+        self.assertTrue(writer.call_args_list[-2].args[1].startswith("translated Choose a model in Configure AI…"))
+        env["ai_config"] = SimpleNamespace(provider="ollama_local", model="local-model", modality="text")
+        refresh()
+        self.assertTrue(writer.call_args_list[-2].args[1].startswith("translated Check the installed local list"))
+        toolbar_copy.set.assert_called_with("")
+
+        env["ai_config"] = SimpleNamespace(provider="openrouter", model="approved/model", modality="text")
+        refresh()
+        self.assertEqual(writer.call_args_list[-2].args, (
+            detail, "translated No AI result yet. Review the current frame and confirm each request."
+            "\n\nOriginal numeric history\n\nOriginal scene history",
+        ))
+        self.assertEqual(writer.call_args_list[-1].args, (monitor_result, writer.call_args_list[-2].args[1]))
+        toolbar_copy.set.assert_called_with(
+            "translated Text mode is configured. Reading an image requires Vision mode.",
+        )
+        label.pack.assert_called_once_with(before=heading, anchor="w", pady=(0, 4))
+        label.winfo_manager.return_value = "pack"
+        from shadowplayer_worker.app import display_language
+
+        empty_key = "No AI result yet. Review the current frame and confirm each request."
+        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            with self.subTest(code=code):
+                translate.side_effect = lambda english, code=code: display_language.text(english, code)
+                writer.reset_mock()
+                refresh()
+                localized = display_language.text(empty_key, code)
+                if code.startswith("zh-"):
+                    self.assertNotEqual(localized, empty_key)
+                expected = localized + "\n\nOriginal numeric history\n\nOriginal scene history"
+                self.assertEqual([entry.args for entry in writer.call_args_list],
+                                 [(detail, expected), (monitor_result, expected)])
+
+        text.get.return_value = "Original AI result / error"
+        writer.reset_mock()
+        translate.reset_mock()
+        env["sync_ai_detail"]()
+        original = "Original AI result / error\n\nOriginal numeric history\n\nOriginal scene history"
+        self.assertEqual([entry.args for entry in writer.call_args_list], [(detail, original), (monitor_result, original)])
+        translate.assert_not_called()
+        env["ai_config"].modality = "vision"
+        writer.reset_mock()
+        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            translate.side_effect = lambda english, code=code: display_language.text(english, code)
+            refresh()
+        writer.assert_not_called()
+        toolbar_copy.set.assert_called_with("")
+        label.pack_forget.assert_called_once_with()
+
+    def test_monitor_consent_hint_uses_reserved_space_without_changing_canvas_geometry(self):
+        # OpenAI-Codex_SourceCode01
+        path = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(path.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = {"bind_monitor_vision_consent_slot", "update_monitor_vision_consent_hint"}
+        callbacks = [node for node in main.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        jobs = {}
+        height, text, manager, locale = [1], [""], [""], ["en-US"]
+        probe = Mock(winfo_reqheight=Mock(return_value=28))
+        slot = Mock(winfo_width=Mock(return_value=540), cget=Mock(side_effect=lambda _key: height[0]))
+        slot.configure.side_effect = lambda *, height: set_reserved_height(height)
+
+        def set_reserved_height(value):
+            height[0] = value
+
+        def queue(callback):
+            token = callback.__name__
+            self.assertNotIn(token, jobs)
+            jobs[token] = callback
+            return token
+
+        slot.after_idle.side_effect = queue
+        slot.after_cancel.side_effect = jobs.pop
+        label = Mock(winfo_manager=Mock(side_effect=lambda: manager[0]))
+        label.pack.side_effect = lambda **_kwargs: manager.__setitem__(0, "pack")
+        label.pack_forget.side_effect = lambda: manager.__setitem__(0, "")
+        copy = SimpleNamespace(get=lambda: text[0], set=lambda value: text.__setitem__(0, value))
+        captions = {"en-US": "Review the current frame for consent.", "zh-HK": "檢視目前畫面後再同意。"}
+        translator = Mock(side_effect=lambda _key, code: captions[code])
+        env = dict(
+            ttk=SimpleNamespace(Label=Mock(return_value=probe)),
+            monitor_ui=SimpleNamespace(text=translator), language=SimpleNamespace(current=lambda: locale[0]),
+            monitor_vision_consent_copy=copy, monitor_vision_consent_label=label,
+        )
+        exec(compile(ast.Module(body=callbacks, type_ignores=[]), str(path), "exec"), env)
+        env["bind_monitor_vision_consent_slot"](slot, label, copy)
+        slot.pack_propagate.assert_called_once_with(False)
+        bindings = {entry.args[0]: entry.args[1] for entry in slot.bind.call_args_list}
+
+        def settle():
+            jobs.pop("prepare")()
+            jobs.pop("apply_height")()
+
+        settle()
+        self.assertEqual(height[0], 28)
+        self.assertEqual(text[0], "")
+        probe.pack.assert_not_called()
+        hint = env["update_monitor_vision_consent_hint"]
+        slot.configure.reset_mock()
+        hint(True)
+        hint(True)
+        self.assertEqual(text[0], captions["en-US"])
+        label.pack.assert_called_once_with(anchor="w", fill="x")
+        hint(False)
+        hint(False)
+        self.assertEqual(text[0], "")
+        label.pack_forget.assert_called_once_with()
+        self.assertEqual(jobs, {})
+        slot.configure.assert_not_called()
+        self.assertEqual(height[0], 28)
+
+        slot.winfo_width.return_value = 275
+        probe.winfo_reqheight.return_value = 56
+        locale[0] = "zh-HK"
+        hint(True)
+        slot._shadowplayer_refresh_choice_labels("zh-HK")
+        settle()
+        self.assertEqual((text[0], height[0]), (captions["zh-HK"], 56))
+        label.configure.assert_called_with(wraplength=275)
+        probe.configure.assert_called_with(text=captions["zh-HK"], wraplength=275)
+        slot.configure.reset_mock()
+        hint(False)
+        self.assertEqual(height[0], 56)
+        slot.configure.assert_not_called()
+        bindings["<Configure>"](None)
+        stale = jobs["prepare"]
+        bindings["<Destroy>"](SimpleNamespace(widget=slot))
+        slot.after_cancel.assert_called_once_with("prepare")
+        stale()
+        self.assertEqual(jobs, {})
+        label.focus_set.assert_not_called()
+
+    def test_retained_vision_guidance_offers_monitor_without_a_rendered_photo(self):
+        # OpenAI-Codex_SourceCode01
+        path = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(path.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        callback = next(node for node in main.body
+                        if isinstance(node, ast.FunctionDef) and node.name == "update_ai_scope_summary")
+        for label, overrides, needs_vision, should_pack in (
+            ("missing render", {}, True, True),
+            ("invalid source", {}, True, True),
+            ("approved image", {}, False, False),
+            ("live preview", {"preview_running": True}, True, False),
+            ("crop in progress", {"crop_mode": True}, True, False),
+            ("no frame", {"frame": None}, False, True),
+        ):
+            with self.subTest(label=label):
+                button = Mock(winfo_manager=Mock(return_value=""))
+                toolbar = object()
+                env = dict(
+                    frame=SimpleNamespace(width=480, height=300), source_rect=(0, 0, 480, 300),
+                    source_size=(480, 300), source_label="Synthetic", frame_timestamp=None, photo=None,
+                    mask_mode=False, crop_mode=False, active_page="ai_assist", preview_running=False,
+                    vision_masks=(), signal_review_frame_fit=lambda _frame: "exact", _SIGNAL_REVIEW_CROP_GUIDANCE={},
+                    ai_scope_monitor_button=button, ai_page_toolbar=toolbar, ai_scope_crop_hint=Mock(),
+                    ai_scope_crop_hint_text=Mock(), optional_mask_scope_ready=lambda: False,
+                    ai_scope_mask_hint=Mock(), ai_mask_tools_button=Mock(), ai_scope_summary=Mock(),
+                )
+                env.update(overrides)
+                exec(compile(ast.Module(body=[callback], type_ignores=[]), str(path), "exec"), env)
+                env["update_ai_scope_summary"](vision_review_needed=needs_vision)
+                if should_pack:
+                    button.pack.assert_called_once_with(before=toolbar, anchor="w", pady=(0, 8))
+                else:
+                    button.pack.assert_not_called()
+                    button.pack_forget.assert_called_once_with()
+                button.invoke.assert_not_called()
+
+    def test_first_capture_failure_recovery_belongs_to_the_same_ungranted_selection(self):
+        # OpenAI-Codex_SourceCode01
+        path = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(path.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = {"allow", "monitor_capture_selection_is_current", "refresh_monitor_presentation"}
+        callbacks = [node for node in main.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        allow = next(node for node in callbacks if node.name == "allow")
+        allow.body = [ast.copy_location(ast.Global(names=node.names), node)
+                      if isinstance(node, ast.Nonlocal) else node for node in allow.body]
+        build = compile(ast.Module(body=callbacks, type_ignores=[]), str(path), "exec")
+        for case in ("same selection", "other page", "different index", "replacement window", "new generation",
+                     "clear incomplete", "rendering failure"):
+            with self.subTest(case=case):
+                selected = SimpleNamespace(size=(480, 300), title="Synthetic", pid=123)
+                picker = Mock(current=Mock(return_value=0))
+                panel = SimpleNamespace(update=Mock())
+                env = dict(
+                    frame=None, target=None, source_label=None, source_rect=None, source_size=None,
+                    frame_timestamp=None, visual_scope_generation=4, visual_scope_mode=None,
+                    visual_frame_id=0, visual_scope_display_geometry=None, visual_scope_time_origin=None,
+                    visual_frame_captured_at_ms=None, visual_frame_captured_at_monotonic=None,
+                    frame_search_page_revision=2, active_page="monitor", picker=picker, items=[selected, object()],
+                    preview_running=False, monitor_capture_recovery=[None], api=object(),
+                    monitor_ui=SimpleNamespace(badge_key=Mock(return_value="stopped"), text=lambda label, _code: label),
+                    live_badge=Mock(), language=SimpleNamespace(current=lambda: "en-US"), monitor_guide=panel,
+                    monitor_tools=Mock(), status=Mock(), monotonic=lambda: 20, show=Mock(),
+                    clear_scene_history=Mock(), datetime=Mock(),
+                )
+                exec(build, env)
+
+                def clear(_message="Preview cleared"):
+                    env.update(frame=None, target=None, visual_scope_mode=None,
+                               visual_scope_generation=env["visual_scope_generation"] + 1)
+                    env["refresh_monitor_presentation"]()
+                    return case != "clear incomplete"
+
+                def capture(_api, target, *, on_captured):
+                    self.assertIs(target, selected)
+                    if case == "other page":
+                        env.update(active_page="ai_assist", frame_search_page_revision=3)
+                    elif case == "different index":
+                        picker.current.return_value = 1
+                    elif case == "replacement window":
+                        env["items"][0] = object()
+                    elif case == "new generation":
+                        env["visual_scope_generation"] += 1
+                    elif case == "rendering failure":
+                        on_captured()
+                        return Mock()
+                    raise OSError("synthetic capture failure")
+
+                env["clear"] = Mock(side_effect=clear)
+                env["snapshot"] = Mock(side_effect=capture)
+                if case == "rendering failure":
+                    env["show"].side_effect = RuntimeError("synthetic rendering failure")
+                env["allow"]()
+                env["snapshot"].assert_called_once()
+                self.assertIsNone(env["target"])
+                self.assertIsNone(env["frame"])
+                seen = [entry.kwargs["recovery"] for entry in panel.update.call_args_list]
+                self.assertEqual([reason for reason in seen if reason is not None],
+                                 ["capture_failed"] if case == "same selection" else [])
+                if case == "same selection":
+                    clear("refresh or revoke")
+                    self.assertIsNone(env["monitor_capture_recovery"][0])
+                    self.assertIsNone(panel.update.call_args.kwargs["recovery"])
+
     def test_learning_page_and_teach_embed_show_quality_summary(self):
         source_path = (
             Path(__file__).resolve().parents[3]
@@ -5004,6 +5270,110 @@ class ScopeTests(unittest.TestCase):
         resize(SimpleNamespace(widget=layout, width=736))
         policy.grid_configure.assert_called_with(row=0, column=1, pady=0)
 
+    def test_visual_project_header_reflows_without_moving_focus_or_recreating_controls(self):
+        # OpenAI-Codex_SourceCode01
+        module = ast.parse(Path(scope_module.__file__).read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        fn = next(node for node in main.body if isinstance(node, ast.FunctionDef)
+                  and node.name == "bind_visual_project_header")
+        jobs = {}
+        header = Mock(winfo_width=Mock(return_value=250))
+        label = Mock(winfo_reqwidth=Mock(return_value=140))
+        picker = Mock(winfo_reqwidth=Mock(return_value=250))
+        action_row = Mock()
+        actions = (Mock(), Mock(), Mock())
+
+        def enqueue(callback):
+            self.assertNotIn("layout", jobs)
+            jobs["layout"] = callback
+            return "layout"
+
+        header.after_idle.side_effect = enqueue
+        header.after_cancel.side_effect = jobs.pop
+        bind_action_row = Mock()
+        env = dict(bind_learning_export_row=bind_action_row)
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), "<visual project header>", "exec"), env)
+        env[fn.name](header, label, picker, action_row, actions)
+        self.assertEqual(bind_action_row.call_args.args, (action_row, actions))
+        reported_width = bind_action_row.call_args.kwargs["on_requested_width"]
+        bindings = {entry.args[0]: entry.args[1] for entry in header.bind.call_args_list}
+
+        def resize(width):
+            header.winfo_width.return_value = width
+            bindings["<Configure>"](None)
+            jobs.pop("layout")()
+
+        reported_width(430)
+        self.assertEqual(header.after_idle.call_count, 1)
+        jobs.pop("layout")()
+        picker.grid.assert_called_once_with(row=1, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+        action_row.grid.assert_called_once_with(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+
+        resize(800)
+        picker.grid_configure.assert_called_with(row=0, column=1, columnspan=1, padx=(8, 0), pady=0)
+        action_row.grid_configure.assert_called_with(row=1, column=0, columnspan=3, padx=0, pady=(4, 0))
+        resize(900)
+        action_row.grid_configure.assert_called_with(row=0, column=2, columnspan=1, padx=(8, 0), pady=0)
+        header.columnconfigure.assert_called_with(2, minsize=438)
+
+        # Longer translated action captions trigger a wrap without resizing the header.
+        reported_width(520)
+        jobs.pop("layout")()
+        action_row.grid_configure.assert_called_with(row=1, column=0, columnspan=3, padx=0, pady=(4, 0))
+        header.columnconfigure.assert_called_with(2, minsize=0)
+        reported_width(440)
+        jobs.pop("layout")()
+        action_row.grid_configure.assert_called_with(row=0, column=2, columnspan=1, padx=(8, 0), pady=0)
+        reported_width(449)
+        jobs.pop("layout")()
+        header.columnconfigure.assert_called_with(2, minsize=457)
+
+        # Larger requested sizes at a new scale stack the label and the full-width picker.
+        label.winfo_reqwidth.return_value = 190
+        picker.winfo_reqwidth.return_value = 410
+        header.winfo_width.return_value = 520
+        bindings["<<ThemeChanged>>"](None)
+        jobs.pop("layout")()
+        picker.grid_configure.assert_called_with(row=1, column=0, columnspan=3, padx=0, pady=(2, 0))
+        action_row.grid_configure.assert_called_with(row=2, column=0, columnspan=3, padx=0, pady=(4, 0))
+        resize(1200)
+        action_row.grid_configure.assert_called_with(row=0, column=2, columnspan=1, padx=(8, 0), pady=0)
+        header._shadowplayer_refresh_choice_labels("en-GB")
+        stale = jobs["layout"]
+        bindings["<Destroy>"](SimpleNamespace(widget=header))
+        header.after_cancel.assert_called_once_with("layout")
+        placements = picker.grid_configure.call_count
+        stale()
+        self.assertEqual(picker.grid_configure.call_count, placements)
+        for control in (picker, *actions):
+            control.focus_set.assert_not_called()
+            control.invoke.assert_not_called()
+            control.set.assert_not_called()
+
+    def test_visual_project_header_keeps_the_readonly_source_and_privacy_first_controls(self):
+        # OpenAI-Codex_SourceCode01
+        path = Path(scope_module.__file__)
+        module = ast.parse(path.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        calls = {
+            target.id: node.value for node in main.body
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+            for target in node.targets if isinstance(target, ast.Name)
+        }
+        privacy = {item.arg: ast.unparse(item.value) for item in calls["learning_privacy_button"].keywords}
+        self.assertEqual(privacy["takefocus"], "True")
+        self.assertEqual(privacy["command"], "lambda: open_about()")
+        picker = calls["visual_project_combo"]
+        self.assertEqual(ast.unparse(picker.args[0]), "visual_project_header")
+        config = {item.arg: ast.unparse(item.value) for item in picker.keywords}
+        self.assertEqual(config["state"], "'readonly'")
+        self.assertEqual(config["textvariable"], "visual_project_var")
+        self.assertEqual(config["values"], "tuple(visual_projects)")
+        self.assertEqual(ast.unparse(calls["load_visual_rows_button"].keywords[-1].value),
+                         "load_visual_rows_from_tab")
+
     def test_learning_export_rows_fit_the_viewport_without_rebuilding_controls(self):
         # OpenAI-Codex_SourceCode05
         from shadowplayer_worker.app.desktop_shell import wrap_display_text
@@ -5047,7 +5417,8 @@ class ScopeTests(unittest.TestCase):
         )
         exec(compile(ast.Module(body=[fn], type_ignores=[]), str(source), "exec"), env)
         load, export = button("Load local learning ZIP…"), button("Export selected…")
-        env[fn.name](row, (load, export))
+        requested_widths = []
+        env[fn.name](row, (load, export), on_requested_width=requested_widths.append)
         config = dict((args[0], args[1]) for args, _ in row.bind.call_args_list)
         config["<Configure>"](None)
         row.after_idle.assert_called_once()
@@ -5055,12 +5426,17 @@ class ScopeTests(unittest.TestCase):
         export.grid_configure.assert_called_once_with(row=1, column=0, padx=0)
         self.assertIn("\n", load.configure.call_args.kwargs["textvariable"].get())
         self.assertNotIn("\n", export.configure.call_args.kwargs["textvariable"].get())
+        self.assertEqual(requested_widths[-1], 2 * 32 + 10 + 12 * (
+            len("Load local learning ZIP…") + len("Export selected…")
+        ))
+        intrinsic_width = requested_widths[-1]
 
         width[0] = 740
         config["<Configure>"](None)
         idle.pop("idle")()
         export.grid_configure.assert_called_with(row=0, column=1, padx=(10, 0))
         self.assertEqual(load.configure.call_args.kwargs["textvariable"].get(), "Load local learning ZIP…")
+        self.assertEqual(requested_widths[-1], intrinsic_width)
         # A locale change can alter the requested widths without resizing the window.
         translations["Load local learning ZIP…"] = "Load " + "a local learning archive " * 3
         row._shadowplayer_refresh_choice_labels("en-GB")
@@ -5672,6 +6048,7 @@ class ScopeTests(unittest.TestCase):
                     root=root, dialog=dialog, desktop_theme=theme, desktop_shell=shell,
                     imitate_layout=Mock(), reflow_imitate_layout=Mock(),
                     refresh_monitor_presentation=Mock(), show_home_panel=Mock(),
+                    refresh_ai_entry_guidance=Mock(),
                     active_page=active_page, refresh_imitation_guidance=Mock(),
                     model=SimpleNamespace(sample_count=12 if model_ready else 11, ready=model_ready),
                     refresh_learning_summary=Mock(),
@@ -10341,7 +10718,7 @@ class ScopeTests(unittest.TestCase):
             model_selection_value=model_selection_value, model_selection_display=model_selection_display,
             provider_supports_vision=provider_supports_vision,
             invalidate_analysis=Mock(), clear_reading_baseline=Mock(), update_ai_buttons=Mock(),
-            ai_config_label=FakeVar(), status=FakeVar(),
+            ai_config_label=FakeVar(), status=FakeVar(), ai_model_selection_needed=[False],
             messagebox=SimpleNamespace(showerror=Mock()),
             VerifiedLocalModel=VerifiedLocalModel,
             applying_local_model=[False],
@@ -10363,6 +10740,10 @@ class ScopeTests(unittest.TestCase):
         factory.body[0].body[6] = configure
         exec(compile(ast.fix_missing_locations(factory), str(path), "exec"), env)
         open_dialog, config, selections, history, dialog_ref, local_proof = env["factory"]()
+        model_needed_at_label_update = []
+        env["ai_config_label"].trace_add(
+            "write", lambda *_args: model_needed_at_label_update.append(env["ai_model_selection_needed"][0]),
+        )
         open_dialog()
         first_dialog = dialog_ref[0]
         open_dialog()
@@ -10428,7 +10809,10 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual((provider.get(), model.get()), (PROVIDER_LABELS["openrouter"], "Any Free model"))
         provider.set(PROVIDER_LABELS["ollama_cloud"])
         self.assertEqual(model.get(), "")
+        self.assertIs(model_needed_at_label_update[-1], True)
         provider.set(PROVIDER_LABELS["openrouter"])
+        self.assertEqual(model.get(), "Any Free model")
+        self.assertIs(model_needed_at_label_update[-1], False)
         model.set("")
         provider.set(PROVIDER_LABELS["ollama_cloud"])
         provider.set(PROVIDER_LABELS["openrouter"])
@@ -10633,7 +11017,7 @@ class ScopeTests(unittest.TestCase):
             provider_defaults=provider_defaults, default_model_selection=default_model_selection,
             model_selection_display=model_selection_display, model_selection_value=model_selection_value,
             provider_supports_vision=provider_supports_vision,
-            ai_config_label=FakeVar(), status=FakeVar(),
+            ai_config_label=FakeVar(), status=FakeVar(), ai_model_selection_needed=[False],
             invalidate_analysis=Mock(), clear_reading_baseline=Mock(), update_ai_buttons=Mock(),
             messagebox=SimpleNamespace(showerror=Mock()),
             OllamaLocalClient=Mock(return_value=fake_client),
@@ -13870,6 +14254,7 @@ class OneDirectionActionCallbackTests(unittest.TestCase):
                     "update_mouse_record_controls": Mock(),
                     "picker": SimpleNamespace(current=lambda: -1),
                     "items": (), "visual_scope_mode": "selected_window",
+                    "monitor_capture_recovery": [None],
                     "language": SimpleNamespace(current=lambda: "en-US"),
                     "monitor_ui": monitor_ui,
                     "monitor_guide": SimpleNamespace(update=Mock()),
@@ -13895,7 +14280,7 @@ class OneDirectionActionCallbackTests(unittest.TestCase):
                 )
                 namespace["monitor_guide"].update.assert_called_with(
                     "en-US", mode="selected_window", running=False, retained=True,
-                    has_windows=False, selected=False,
+                    has_windows=False, selected=False, recovery=None,
                 )
                 namespace["monitor_tools"].refresh.assert_called_with("en-US")
 

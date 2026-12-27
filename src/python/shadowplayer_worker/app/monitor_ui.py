@@ -25,6 +25,14 @@ _COPY = {
         "尚未授權擷取。視窗清單僅供查看。請重新整理或選擇視窗，再檢查其授權。",
         "尚未授权捕获。窗口列表仅供查看。请刷新或选择窗口，再检查其授权。",
     ),
+    # OpenAI-Codex_SourceCode04: recovery and consent guidance are presentation only.
+    "capture_failed": (
+        "This window could not be captured. Refresh the window list or choose another window.",
+        "This window could not be captured. Refresh the window list or choose another window.",
+        "無法擷取此視窗。請重新整理視窗清單，或選擇另一個視窗。",
+        "無法擷取此視窗。請重新整理視窗清單，或選取其他視窗。",
+        "无法捕获此窗口。请刷新窗口列表，或选择其他窗口。",
+    ),
     "revoked": (
         "Access revoked · No capture is authorized. Refresh or choose a window to authorize a new source.",
         "Access revoked · No capture is authorised. Refresh or choose a window to authorise a new source.",
@@ -66,6 +74,13 @@ _COPY = {
         "AI 覆核另行處理。請在遊戲監察或 AI 輔助檢查所選資料，並逐次確認要求。",
         "AI 覆核另行處理。請在遊戲監控或 AI 輔助檢查所選資料，並逐次確認要求。",
         "AI 审核单独处理。请在游戏监控或 AI 辅助检查所选数据，并逐次确认请求。",
+    ),
+    "vision_consent_hint": (
+        "Review the frame, then allow one AI image review. Masks are optional. Confirm separately before sending.",
+        "Review the frame, then allow one AI image review. Masks are optional. Confirm separately before sending.",
+        "請先檢視畫格，再允許一次 AI 影像覆核。遮罩屬選用功能，傳送前須另行確認。",
+        "請先檢視影格，再允許一次 AI 影像審查。遮罩可選，傳送前須另行確認。",
+        "请先检查画面，再允许一次 AI 图像审核。遮罩可选，发送前须另行确认。",
     ),
     "choose": ("Choose a window", "Choose a window", "選擇視窗", "選擇視窗", "选择窗口"),
     "refresh": ("Refresh window list", "Refresh window list", "重新整理視窗清單", "重新整理視窗清單", "刷新窗口列表"),
@@ -189,11 +204,19 @@ class MonitorGuide:
             # A modal or a destroyed widget may no longer have a Tkinter peer.
             return False
 
-    def update(self, code, *, mode, running, retained, has_windows, selected):
+    def update(self, code, *, mode, running, retained, has_windows, selected, recovery=None):
+        """Render the current scope. The caller validates recovery against the selected source."""
         state = guide_state(mode=mode, running=running, retained=retained)
+        capture_failed = (
+            state == "none" and has_windows is True and selected is True
+            and type(recovery) is str and recovery == "capture_failed"
+        )
         next_action = None
         if state == "none":
-            next_action = self.refresh if has_windows is not True else self.review if selected is True else self.choose
+            if capture_failed or has_windows is not True:
+                next_action = self.refresh
+            else:
+                next_action = self.review if selected is True else self.choose
         previous = self._shown_widget
         handoff = (previous is not None and next_action is not previous and has_windows is True
                    and next_action is not None and self._owns_action_focus(previous))
@@ -201,7 +224,10 @@ class MonitorGuide:
             self._had_scope, self._revoked = True, False
         elif state == "none" and self._had_scope:
             self._had_scope, self._revoked = False, True
-        shown = "revoked" if state == "none" and self._revoked else state
+        if capture_failed:
+            shown = "capture_failed"
+        else:
+            shown = "revoked" if state == "none" and self._revoked else state
         self.frame.configure(text=text("heading", code))
         self.status.configure(text=text(shown, code))
         self.ai_note.configure(text=text("ai", code))

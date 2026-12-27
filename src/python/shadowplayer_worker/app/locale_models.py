@@ -141,6 +141,25 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "尚無 AI 結果。請設定供應商，並逐次明確確認每個請求。",
         "尚无 AI 结果。请配置供应商，并逐次明确确认每个请求。",
     ),
+    # OpenAI-Codex_SourceCode02: current-mode and empty-result guidance for AI assist.
+    "Text mode is configured. Reading an image requires Vision mode.": (
+        "Text mode is configured. Reading an image requires Vision mode.",
+        "已設定文字模式。讀取影像需要 Vision 模式。",
+        "已設定文字模式。讀取影像須使用 Vision 模式。",
+        "已配置文本模式。读取图像需要 Vision 模式。",
+    ),
+    "No AI result yet. Review the current frame and confirm each request.": (
+        "No AI result yet. Review the current frame and confirm each request.",
+        "尚未有 AI 結果。請檢視目前的影格，並逐次確認每項請求。",
+        "尚無 AI 結果。請檢視目前影格，並逐次確認每個請求。",
+        "尚无 AI 结果。请查看当前帧，并逐一确认每个请求。",
+    ),
+    "Choose a model in Configure AI… before requesting a review.": (
+        "Choose a model in Configure AI… before requesting a review.",
+        "請先在「設定 AI…」選擇模型，再提出檢視請求。",
+        "請先在「設定 AI…」選取模型，再提出檢視請求。",
+        "请先在“配置 AI…”中选择模型，再请求检查。",
+    ),
     "One explicitly confirmed model request is in progress…": (
         "One explicitly confirmed model request is in progress…",
         "一個已明確確認的模型請求正在處理…",

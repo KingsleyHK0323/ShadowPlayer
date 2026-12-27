@@ -786,15 +786,56 @@ class VisualFrameSearchTests(unittest.TestCase):
             ticks = iter((10.0, 12.5))
             expired = self.run_search(frame, search_region=area, clock=lambda: next(ticks), budget_ms=2500)
 
+            backwards_ticks = iter((10.0, 9.9))
+            backwards = self.run_search(
+                frame, search_region=area, budget_ms=2500, clock=lambda: next(backwards_ticks),
+            )
+
         self.assertEqual(cancelled.status, "cancelled")
+        self.assertIsNone(cancelled.limit_reason)
         self.assertEqual(expired.status, "budget_exhausted")
         self.assertEqual(expired.elapsed_ms, 2500)
-        for result in (cancelled, expired):
+        self.assertEqual(expired.limit_reason, "deadline")
+        self.assertEqual(backwards.status, "budget_exhausted")
+        self.assertIsNone(backwards.limit_reason)
+        for result in (cancelled, expired, backwards):
             self.assertIsNone(result.region)
             self.assertEqual(result.coverage.search_region, area)
             self.assertEqual(result.coverage.planned_scales, 7)
             self.assertEqual(result.coverage.completed_scales, 0)
             self.assertFalse(result.coverage.coarse_grid_exhaustive)
+
+    def test_small_scoped_fixture_distinguishes_position_and_ranking_limits(self):
+        # OpenAI-Codex_SourceCode03: drive real cap branches with a fixed clock and small input.
+        position = (149, 71)
+        area = (147, 70, 213, 135)
+        model = self.model()
+        with closing(self.frame_with_icons(
+            (position,), color=(25, 90, 220), kind="cross",
+        )) as frame:
+            def search():
+                return search_visual_label(
+                    frame, (), model, 2, scope_current=True,
+                    search_region=area, budget_ms=2500, clock=lambda: 10.0,
+                )
+
+            complete = search()
+            self.assertEqual(complete.status, "supported")
+            self.assertEqual(complete.region, (149, 71, 213, 135))
+            self.assertIsNone(complete.limit_reason)
+            for cap, reason in (
+                ("MAX_FOOTPRINT_CANDIDATES", "candidate_limit"),
+                ("MAX_QUICK_GRID_CHECKS", "ranking_limit"),
+            ):
+                with self.subTest(cap=cap), patch.object(_frame_search, cap, 0):
+                    limited = search()
+                    self.assertEqual(limited.status, "budget_exhausted")
+                    self.assertEqual(limited.limit_reason, reason)
+                    self.assertEqual(limited.elapsed_ms, 0)
+                    self.assertIsNone(limited.region)
+                    self.assertIsNone(limited.label_id)
+                    self.assertEqual(limited.support_count, 0)
+                    self.assertFalse(limited.coverage.coarse_grid_exhaustive)
 
     def test_stale_bounds_cancellation_budget_and_untrained_label_fail_closed(self):
         frame = self.frame_with_icons(((96, 40),))

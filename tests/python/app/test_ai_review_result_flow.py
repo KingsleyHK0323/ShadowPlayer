@@ -2,6 +2,7 @@
 
 import ast
 import base64
+from dataclasses import replace
 import inspect
 from io import BytesIO
 import json
@@ -17,6 +18,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
+from shadowplayer_worker.app import display_language
 from shadowplayer_worker.app import scope_preview as scope
 from shadowplayer_worker.perception.scope_reading import (
     ScopeMaskIntersectionError, prepare_masked_png, review_scope_reading_scene,
@@ -140,6 +142,9 @@ class AIReviewResultFlowTests(unittest.TestCase):
             mask_mode=False, visual_scope_display_geometry=geometry,
             primary_display_dpi_window=[dpi_window],
             ai_config=config, active_page="ai_assist", visual_scope_generation=1,
+            # OpenAI-Codex_SourceCode03: the real detail callback now reads empty-state settings.
+            ai_local_model_proof=None, ai_model_selection_needed=[False],
+            language=SimpleNamespace(text=lambda message: display_language.text(message, "en-US")),
             visual_frame_id=9, visual_frame_captured_at_ms=900, reading_baseline_revision=0,
             ai_active_mailbox=mailbox, ai_worker_token=mailbox.request_token,
             ai_worker_scope=request_scope, ai_worker_busy=True, ai_worker_after=None,
@@ -176,6 +181,46 @@ class AIReviewResultFlowTests(unittest.TestCase):
         ])
         self.assertEqual(state["ai_detail_text"].mock_calls, widget.mock_calls)
         return review
+
+    def test_ai_detail_empty_state_uses_settings_and_never_replaces_a_result_or_history(self):
+        state, *_ = self._pending_reading((
+            _event("Synthetic current marker", "objective", 0.95, (0, 0, 0.25, 0.25), 0),
+        ))
+        original_empty = "No AI result. Configure a provider and explicitly confirm each request."
+        ready_empty = "No AI result yet. Review the current frame and confirm each request."
+        select_model = "Choose a model in Configure AI… before requesting a review."
+        configured = state["ai_config"]
+        configured_text = replace(configured, modality="text")
+        history = "Synthetic prior confirmed history"
+        state["numeric_history_text"].get.return_value = history
+        history_suffix = "\n\n" + history
+        widgets = (state["ai_detail_text"], state["ai_result_text"])
+        cases = (
+            (None, False, original_empty),
+            (None, True, select_model),
+            (configured, False, ready_empty),
+            (configured_text, False, ready_empty),
+            (configured_text, True, ready_empty),
+        )
+
+        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            state["language"] = SimpleNamespace(text=lambda message: display_language.text(message, code))
+            for config, needs_model, expected in cases:
+                with self.subTest(code=code, mode=getattr(config, "modality", None), needs_model=needs_model):
+                    state["ai_config"] = config
+                    state["ai_model_selection_needed"][0] = needs_model
+                    state["ai_text"].set("")
+                    localized = display_language.text(expected, code)
+                    if code.startswith("zh-"):
+                        self.assertNotEqual(localized, expected)
+                    for widget in widgets:
+                        widget.insert.assert_called_with("1.0", localized + history_suffix)
+
+            for existing in ("Synthetic existing review result", "Synthetic existing review error"):
+                with self.subTest(code=code, existing=existing):
+                    state["ai_text"].set(existing)
+                    for widget in widgets:
+                        widget.insert.assert_called_with("1.0", existing + history_suffix)
 
     def test_parsed_scene_evidence_reaches_read_only_view_with_conflicts_and_pixel_spaces(self):
         state, mailbox, generation, ticket, result = self._pending_reading((

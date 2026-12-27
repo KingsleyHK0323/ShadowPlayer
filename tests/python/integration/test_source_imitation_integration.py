@@ -344,6 +344,10 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
     }
     desktop_shell._active = current_page
     desktop_shell._nav_visible = True
+    # OpenAI-Codex_SourceCode05: real page switches refresh the unregistered Skip button.
+    desktop_shell._content_skip = Mock(spec_set=["state"])
+    desktop_shell._content_targets = {}
+    desktop_shell._content_skip_allowed = None
     # OpenAI-Codex_SourceCode01: page switches reflow the visible navigation before focusing it.
     desktop_shell._nav_canvas = Mock(spec_set=["winfo_viewable", "winfo_width"])
     desktop_shell._nav_canvas.winfo_viewable.return_value = 1
@@ -837,6 +841,7 @@ class SourceImitationIntegrationTests(unittest.TestCase):
         context.set_cells({"active_page": "imitate"})
         desktop_shell = context.namespace["desktop_shell"]
         desktop_shell.raise_page("imitate")
+        desktop_shell._content_skip.state.assert_called_with(("disabled",))
         self.assertTrue(desktop_shell._hosts["imitate"].winfo_ismapped())
         context.callbacks["source_policy_category_changed"]()
         self.assertTrue(context.callbacks["start_source_policy_preview"]())

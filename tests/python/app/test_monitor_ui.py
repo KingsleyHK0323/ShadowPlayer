@@ -79,6 +79,23 @@ class MonitorPresentationTests(unittest.TestCase):
             for code in monitor_ui._CODES:
                 self.assertTrue(monitor_ui.text(key, code, "Window", 42))
 
+    # OpenAI-Codex_SourceCode04: the independent consent hint must describe both steps.
+    def test_vision_consent_hint_has_optional_masks_and_separate_confirmation_in_five_languages(self):
+        english = (
+            "Review the frame, then allow one AI image review. Masks are optional. Confirm separately before sending."
+        )
+        for code in ("en-US", "en-GB"):
+            self.assertEqual(monitor_ui.text("vision_consent_hint", code), english)
+        for code, expected in (
+            ("zh-HK", ("畫格", "一次", "選用功能", "傳送前須另行確認")),
+            ("zh-TW", ("影格", "一次", "遮罩可選", "傳送前須另行確認")),
+            ("zh-CN", ("画面", "一次", "遮罩可选", "发送前须另行确认")),
+        ):
+            with self.subTest(code=code):
+                hint = monitor_ui.text("vision_consent_hint", code)
+                for phrase in expected:
+                    self.assertIn(phrase, hint)
+
     def test_window_confirmation_is_bounded_and_defaults_to_cancel(self):
         box = Mock()
         parent = object()
@@ -195,6 +212,73 @@ class MonitorPresentationTests(unittest.TestCase):
                 replacement.focus_set.assert_called_once_with()
                 previous.pack_forget.assert_called_once_with()
                 self.assertIs(guide.frame.focus_displayof(), replacement)
+
+    def test_capture_failure_moves_focused_review_to_refresh_and_clears_without_running_actions(self):
+        guide = self._focus_guide()
+        guide.frame.grab_current.return_value = None
+        scope = dict(mode=None, running=False, retained=False, has_windows=True, selected=True)
+        guide.update("en-US", **scope)
+        guide.review.winfo_viewable.return_value = 1
+        guide.frame.focus_displayof.return_value = guide.review
+        guide.refresh.reset_mock()
+
+        guide.update("en-US", recovery="capture_failed", **scope)
+        guide.status.configure.assert_called_with(
+            text="This window could not be captured. Refresh the window list or choose another window.",
+        )
+        self.assertIs(guide._shown_widget, guide.refresh)
+        guide.refresh.pack.assert_called_once()
+        guide.refresh.focus_set.assert_called_once_with()
+        guide.review.pack_forget.assert_called_once_with()
+
+        for code, expected in (
+            ("en-GB", "Refresh the window list"),
+            ("zh-HK", "重新整理視窗清單"),
+            ("zh-TW", "選取其他視窗"),
+            ("zh-CN", "刷新窗口列表"),
+        ):
+            with self.subTest(code=code):
+                guide.update(code, recovery="capture_failed", **scope)
+                copy = monitor_ui.text("capture_failed", code)
+                self.assertIn(expected, copy)
+                guide.status.configure.assert_called_with(text=copy)
+        guide.refresh.pack.assert_called_once()
+        guide.refresh.focus_set.assert_called_once_with()
+
+        guide.update("en-US", mode=None, running=False, retained=False,
+                     has_windows=True, selected=False)
+        guide.status.configure.assert_called_with(text=monitor_ui.text("none", "en-US"))
+        self.assertIs(guide._shown_widget, guide.choose)
+        guide.refresh.pack_forget.assert_called_once_with()
+        guide.update("en-US", recovery=None, **scope)
+        self.assertIs(guide._shown_widget, guide.review)
+        guide.status.configure.assert_called_with(text=monitor_ui.text("none", "en-US"))
+
+    def test_capture_recovery_requires_a_selected_unretained_idle_source_and_a_fixed_reason(self):
+        for mode, running, retained, has_windows, selected, expected in (
+            ("selected_window", True, True, True, True, "live"),
+            ("selected_window", False, True, True, True, "paused"),
+            ("selected_window", False, False, True, True, "unknown"),
+            ("one_shot_region", False, True, True, True, "region"),
+            (None, True, False, True, True, "unknown"),
+            (None, False, True, True, True, "unknown"),
+            (None, False, False, False, False, "none"),
+            (None, False, False, True, False, "none"),
+        ):
+            with self.subTest(mode=mode, running=running, retained=retained, selected=selected):
+                guide = self._focus_guide()
+                guide.update("en-US", mode=mode, running=running, retained=retained,
+                             has_windows=has_windows, selected=selected, recovery="capture_failed")
+                guide.status.configure.assert_called_with(text=monitor_ui.text(expected, "en-US"))
+                if expected != "none":
+                    self.assertIsNone(guide._shown_widget)
+        guide = self._focus_guide()
+        for reason in (None, True, "unrecognized reason", {"reason": "capture_failed"}):
+            with self.subTest(reason=reason):
+                guide.update("en-US", mode=None, running=False, retained=False,
+                             has_windows=True, selected=True, recovery=reason)
+                guide.status.configure.assert_called_with(text=monitor_ui.text("none", "en-US"))
+                self.assertIs(guide._shown_widget, guide.review)
 
     def test_background_modal_and_changed_focus_do_not_handoff(self):
         for condition in ("no_focus", "another_widget", "hidden_page", "modal_focus", "modal_grab",

@@ -16,6 +16,7 @@ SearchStatus = Literal[
     "supported", "unknown", "conflict", "ambiguous", "blocked",
     "cancelled", "budget_exhausted", "unchanged",
 ]
+SearchLimitReason = Literal["deadline", "candidate_limit", "ranking_limit"]
 
 MAX_CANDIDATES = 1024
 MAX_FOOTPRINTS = 32
@@ -70,6 +71,7 @@ class VisualSearchResult:
     margin: float | None
     coverage: VisualSearchCoverage
     elapsed_ms: int
+    limit_reason: SearchLimitReason | None = None
 
 
 def _number(value, name, low, high):
@@ -681,8 +683,11 @@ def search_visual_label(
             scale_factors=scale_factors, search_region=search_region,
         )
 
+    # OpenAI-Codex_SourceCode03: a backwards clock is not proof of a deadline.
+    deadline_reached = False
+
     def checkpoint():
-        nonlocal last_clock
+        nonlocal last_clock, deadline_reached
         if cancelled is not None and cancelled():
             return "cancelled"
         now = _number(clock(), "clock", 0, 1e15)
@@ -690,10 +695,11 @@ def search_visual_label(
             return "budget_exhausted"
         last_clock = now
         if (now - start) * 1000 >= budget_ms:
+            deadline_reached = True
             return "budget_exhausted"
         return None
 
-    def result(status, coverage, elapsed, *, region=None, prediction=None):
+    def result(status, coverage, elapsed, *, region=None, prediction=None, limit_reason=None):
         if status not in ("supported", "unchanged"):
             region = None
             prediction = None
@@ -706,6 +712,7 @@ def search_visual_label(
             prediction.distance if prediction is not None else None,
             prediction.margin if prediction is not None else None,
             coverage, max(0, round(elapsed * 1000)),
+            "deadline" if deadline_reached else limit_reason,
         )
 
     try:
@@ -1018,7 +1025,9 @@ def search_visual_label(
                                         detail="candidate density exceeded bound",
                                         visible_pixels=visible_count,
                                     )
-                                    return result("budget_exhausted", cov, last_clock - start)
+                                    return result(
+                                        "budget_exhausted", cov, last_clock - start, limit_reason="candidate_limit",
+                                    )
                             cursor += 1
                     if len(scale_candidates) < MIN_COARSE_SEEDS_FOR_FALLBACK:
                         fallback_crop = raw_score_map.crop(
@@ -1051,7 +1060,9 @@ def search_visual_label(
                                         detail="lower-threshold coarse fallback exceeded bound",
                                         visible_pixels=visible_count,
                                     )
-                                    return result("budget_exhausted", cov, last_clock - start)
+                                    return result(
+                                        "budget_exhausted", cov, last_clock - start, limit_reason="candidate_limit",
+                                    )
                                 coarse_x, coarse_y = cursor % valid_columns, cursor // valid_columns
                                 x = round(coarse_x * width / coarse_width)
                                 y = round(coarse_y * height / coarse_height)
@@ -1083,13 +1094,17 @@ def search_visual_label(
                                             detail="coarse fallback candidate density exceeded bound",
                                             visible_pixels=visible_count,
                                         )
-                                        return result("budget_exhausted", cov, last_clock - start)
+                                        return result(
+                                            "budget_exhausted", cov, last_clock - start, limit_reason="candidate_limit",
+                                        )
                                 if fallback_added >= MAX_CANDIDATES:
                                     cov = make_coverage(
                                         detail="coarse fallback candidate cap reached",
                                         visible_pixels=visible_count,
                                     )
-                                    return result("budget_exhausted", cov, last_clock - start)
+                                    return result(
+                                        "budget_exhausted", cov, last_clock - start, limit_reason="candidate_limit",
+                                    )
                                 cursor += 1
                 finally:
                     for shifted in shifted_cache.values():
@@ -1134,7 +1149,9 @@ def search_visual_label(
                     detail="candidate density exceeded bound after opaque-bound check",
                     visible_pixels=visible_count,
                 )
-                return result("budget_exhausted", cov, last_clock - start)
+                return result(
+                    "budget_exhausted", cov, last_clock - start, limit_reason="candidate_limit",
+                )
 
             # Connected coarse seeds share one target-sized local-search footprint.
             scale_candidates.sort(key=lambda item: (-item[0], item[1][1], item[1][0]))
@@ -1172,7 +1189,9 @@ def search_visual_label(
                             detail="24x16 luminance re-rank bound reached during coarse-seed verification",
                             visible_pixels=visible_count,
                         )
-                        return result("budget_exhausted", cov, last_clock - start)
+                        return result(
+                            "budget_exhausted", cov, last_clock - start, limit_reason="ranking_limit",
+                        )
                     if not target_possible:
                         continue
                     verification = verify_candidate(seed_candidate, local_score)
@@ -1237,7 +1256,9 @@ def search_visual_label(
                                     detail="candidate positions in one footprint exceeded bound",
                                     visible_pixels=visible_count,
                                 )
-                                return result("budget_exhausted", cov, last_clock - start)
+                                return result(
+                                    "budget_exhausted", cov, last_clock - start, limit_reason="candidate_limit",
+                                )
 
                 ranked_rough = []
                 for candidate in footprint_candidates:
@@ -1254,7 +1275,9 @@ def search_visual_label(
                                 detail="bounded native-score count exceeded",
                                 visible_pixels=visible_count,
                             )
-                            return result("budget_exhausted", cov, last_clock - start)
+                            return result(
+                                "budget_exhausted", cov, last_clock - start, limit_reason="candidate_limit",
+                            )
                         x, y = candidate[0], candidate[1]
                         values = tuple(
                             pixel_bytes[(y + sy) * width + x + sx]
@@ -1304,7 +1327,9 @@ def search_visual_label(
                             detail="24x16 luminance re-rank bound reached",
                             visible_pixels=visible_count,
                         )
-                        return result("budget_exhausted", cov, last_clock - start)
+                        return result(
+                            "budget_exhausted", cov, last_clock - start, limit_reason="ranking_limit",
+                        )
                     if target_possible:
                         ranked_local.append((refined_scores[candidate], candidate))
                 ranked_local.sort(key=lambda item: (

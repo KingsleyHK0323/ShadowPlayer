@@ -24,6 +24,12 @@ _AREA_TOO_SMALL = "The selected area is too small for the taught target. Draw a 
 _NARROW_AREA = "Narrow around center"
 _RESTORE_AREA = "Restore selection"
 _AREA_HINT = "Keep the target and any lookalikes in view. A smaller area can help when a search hits its limit."
+_DRAG_HINT = "Drag over the preview to look here once. Your teaching area stays the same."
+_PICK_HINT = (
+    "Click the target inside your selection to preview a smaller area. "
+    "Adjust the coordinates or restore the selection before searching."
+)
+_LOCAL_HINT = "A match outside the selected area cannot be ruled out."
 
 
 def _valid_rect(bounds, size, minimum=1):
@@ -76,6 +82,11 @@ def _drag_bounds(start, end, display_size, frame_size):
     left, right = sorted((start[0], end_x))
     top, bottom = sorted((start[1], end_y))
     return project_half_open_rect((left, top, right + 1, bottom + 1), display_size, (0, 0, *frame_size))
+
+
+def _contains_area(outer, inner):
+    return (outer[0] <= inner[0] < inner[2] <= outer[2]
+            and outer[1] <= inner[1] < inner[3] <= outer[3])
 
 
 def _coordinate_text(value):
@@ -188,6 +199,7 @@ class _PickerView:
         self.photo = None
         self.timer = None
         self.anchor = None
+        self.drag_moved = False
         self.display_size = None
         self.wrap_width = None
         self.actions_inline = None
@@ -196,6 +208,7 @@ class _PickerView:
         self.area_fit_label = None
         self.area_hint_label = None
         self.restore_area = None
+        self.click_restore_area = None
         self.updating_entries = False
 
     def show(self):
@@ -208,7 +221,7 @@ class _PickerView:
 
         self.help_label = ttk.Label(
             panel, style="Muted.TLabel", justify="left", wraplength=_PREVIEW_WIDTH,
-            text=translate("Drag over the preview to look here once. Your teaching area stays the same."),
+            text=translate(_DRAG_HINT),
         )
         self.help_label.grid(row=0, column=0, sticky="w")
 
@@ -378,6 +391,7 @@ class _PickerView:
         self.canvas.configure(height=size[1])
         self.display_size = size
         self.anchor = None
+        self.drag_moved = False
 
     def _entry_bounds(self):
         values = tuple(entry.get() for entry in self.entries)
@@ -393,6 +407,7 @@ class _PickerView:
             return True
         if self.picker._view is not self:
             return False
+        self.anchor = None
         self.restore_area = None
         values = [entry.get() for entry in self.entries]
         values[index] = proposed
@@ -412,18 +427,22 @@ class _PickerView:
         finally:
             self.updating_entries = False
 
-    def _plan_area(self, bounds):
+    def _within_click_selection(self, bounds):
+        original = self.click_restore_area
+        return original is None or (_valid_rect(bounds, self.size) and _contains_area(original, bounds))
+
+    def _plan_area(self, bounds, *, center=None):
         if not _searchable(bounds, self.size, self.masks):
             return None
         try:
-            return self.picker._area_planner(bounds, self.picker._anchor_size, masks=self.masks)
+            return self.picker._area_planner(bounds, self.picker._anchor_size, masks=self.masks, center=center)
         except ValueError:
             return None
 
     def _update_area_guide(self, bounds):
         if self.narrow_button is None:
             return
-        plan = self._plan_area(bounds)
+        plan = self._plan_area(bounds) if self._within_click_selection(bounds) else None
         translate = self.picker._translate
         if self.restore_area is not None and bounds != self.restore_area[1]:
             self.restore_area = None
@@ -441,14 +460,27 @@ class _PickerView:
         else:
             self.area_fit_label.grid_remove()
         fits = plan is not None and plan.fitting_scales > 0
-        self.action_buttons[0].configure(state="disabled" if plan is not None and not fits else "normal")
-        can_adjust = fits and (self.restore_area is not None or plan.narrowed is not None)
+        click_preview = self.click_restore_area is not None
+        search_blocked = not fits and (plan is not None or click_preview)
+        self.action_buttons[0].configure(state="disabled" if search_blocked else "normal")
+        can_narrow = fits and plan.narrowed is not None
+        can_adjust = click_preview or (fits and (self.restore_area is not None or can_narrow))
         self.narrow_button.configure(state="normal" if can_adjust else "disabled")
+        if click_preview or self.restore_area is not None:
+            hint = _LOCAL_HINT
+        elif can_narrow:
+            hint = _PICK_HINT
+        else:
+            hint = _DRAG_HINT
+        translated_hint = translate(hint)
+        if self.help_label.cget("text") != translated_hint:
+            self.help_label.configure(text=translated_hint)
         self._wrap_area_button()
 
     def _wrap_area_button(self):
         button = self.narrow_button
-        key = _RESTORE_AREA if self.restore_area is not None else _NARROW_AREA
+        restoring = self.restore_area is not None or self.click_restore_area is not None
+        key = _RESTORE_AREA if restoring else _NARROW_AREA
         caption = self.picker._translate(key)
         font = self.area_style.lookup("TButton", "font") or "TkDefaultFont"
 
@@ -464,6 +496,14 @@ class _PickerView:
     def _adjust_area(self):
         if not self._check_current():
             return
+        self.anchor = None
+        if self.click_restore_area is not None:
+            original = self.click_restore_area
+            original_plan = self._plan_area(original)
+            if original_plan is not None and original_plan.fitting_scales > 0:
+                self.click_restore_area = None
+                self._set_selection(original)
+            return
         bounds = self._entry_bounds()
         plan = self._plan_area(bounds)
         if plan is None or plan.fitting_scales == 0:
@@ -471,8 +511,7 @@ class _PickerView:
         if self.restore_area is None:
             candidate = plan.narrowed
             if (not _searchable(candidate, self.size, self.masks) or candidate == bounds
-                    or not (bounds[0] <= candidate[0] < candidate[2] <= bounds[2]
-                            and bounds[1] <= candidate[1] < candidate[3] <= bounds[3])):
+                    or not _contains_area(bounds, candidate)):
                 return
             restoring = False
         else:
@@ -486,12 +525,15 @@ class _PickerView:
         if candidate_plan is None or candidate_plan.fitting_scales != plan.fitting_scales:
             return
         self.restore_area = None if restoring else (bounds, candidate)
-        self._replace_coordinates(candidate)
+        self._set_selection(candidate)
+
+    def _set_selection(self, bounds):
+        self._replace_coordinates(bounds)
         self.warning.grid_remove()
-        self._display_selection(candidate)
+        self._display_selection(bounds)
 
     def _display_selection(self, bounds):
-        self._show_outline(bounds)
+        self._show_outline(bounds if self._within_click_selection(bounds) else None)
         self._update_area_guide(bounds)
 
 
@@ -501,7 +543,9 @@ class _PickerView:
             return
         left, top, right, bottom = project_half_open_rect(bounds, self.size, (0, 0, *self.display_size))
         self.canvas.coords(self.outline, left, top, right - 1, bottom - 1)
-        self.canvas.itemconfigure(self.outline, state="normal")
+        self.canvas.itemconfigure(
+            self.outline, state="normal", dash=(4, 2) if self.click_restore_area is not None else (),
+        )
 
     def _toggle_coordinates(self):
         if not self._check_current():
@@ -523,29 +567,63 @@ class _PickerView:
             return
         width, height = self.display_size
         self.anchor = (event.x, event.y) if 0 <= event.x < width and 0 <= event.y < height else None
-        self.restore_area = None
-        self._replace_coordinates(None)
-        self.warning.grid_remove()
-        self._display_selection(None)
+        self.drag_moved = False
+        if self.anchor is None and self.narrow_button is None:
+            self._set_selection(None)
 
     def _move(self, event):
         if self.anchor is not None and self._check_current():
-            self._show_outline(_drag_bounds(self.anchor, (event.x, event.y), self.display_size, self.size))
+            point = (event.x, event.y)
+            self.drag_moved = self.drag_moved or point != self.anchor
+            if self.drag_moved:
+                self._show_outline(_drag_bounds(self.anchor, point, self.display_size, self.size))
+
+    # OpenAI-Codex_SourceCode04: a click previews a smaller area without authorizing a search.
+    def _preview_click(self, bounds, original_plan, point):
+        x, y = point
+        width, height = self.display_size
+        # Map the center of the clicked display pixel to one original half-open frame pixel.
+        center = ((2 * x + 1) * self.size[0] // (2 * width),
+                  (2 * y + 1) * self.size[1] // (2 * height))
+        if not (bounds[0] <= center[0] < bounds[2] and bounds[1] <= center[1] < bounds[3]):
+            return
+        plan = self._plan_area(bounds, center=center)
+        candidate = plan.narrowed if plan is not None else None
+        if (not _searchable(candidate, self.size, self.masks) or candidate == bounds
+                or not _contains_area(bounds, candidate)
+                or not (candidate[0] <= center[0] < candidate[2] and candidate[1] <= center[1] < candidate[3])):
+            return
+        candidate_plan = self._plan_area(candidate)
+        if candidate_plan is None or candidate_plan.fitting_scales != original_plan.fitting_scales:
+            return
+        self.restore_area = None
+        self.click_restore_area = bounds
+        self._set_selection(candidate)
 
     def _release_drag(self, event):
-        if self.anchor is None or not self._check_current():
+        if not self._check_current() or self.anchor is None:
             return
-        bounds = _drag_bounds(self.anchor, (event.x, event.y), self.display_size, self.size)
-        self.anchor = None
-        if bounds is not None:
-            self._replace_coordinates(bounds)
-        self._display_selection(bounds)
+        anchor, self.anchor = self.anchor, None
+        moved, self.drag_moved = self.drag_moved, False
+        point = (event.x, event.y)
+        if not moved and point == anchor and self.narrow_button is not None:
+            if self.click_restore_area is not None:
+                return
+            bounds = self._entry_bounds()
+            plan = self._plan_area(bounds)
+            if plan is not None:
+                if plan.fitting_scales > 0 and plan.narrowed is not None:
+                    self._preview_click(bounds, plan, point)
+                return
+        self.restore_area = None
+        self.click_restore_area = None
+        self._set_selection(_drag_bounds(anchor, point, self.display_size, self.size))
 
     def _submit(self):
-        if not self._check_current():
+        if not self._check_current() or self.anchor is not None:
             return
         bounds = self._entry_bounds()
-        if not _searchable(bounds, self.size, self.masks):
+        if not self._within_click_selection(bounds) or not _searchable(bounds, self.size, self.masks):
             self.warning.grid()
             return
         if self.picker._area_planner is not None:
@@ -573,7 +651,9 @@ class _PickerView:
                 pass  # Tk can already have removed its timer during destruction.
         self.photo = None
         self.restore_area = None
+        self.click_restore_area = None
         self.anchor = None
+        self.drag_moved = False
         self.thumbnail.close()
         return panel
 

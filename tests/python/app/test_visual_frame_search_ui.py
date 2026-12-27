@@ -422,7 +422,7 @@ class VisualFrameSearchUiTests(unittest.TestCase):
                 return _result()
             started.set()
             release.wait(1.5)
-            return _result()
+            return replace(_result("budget_exhausted"), limit_reason="ranking_limit")
 
         coordinator = _frame_search_ui.FrameSearchCoordinator(search=blocking_search)
         token = coordinator.start(snapshot, frame, project, model)
@@ -484,6 +484,7 @@ class VisualFrameSearchUiTests(unittest.TestCase):
         update = coordinator.poll(token, changed)
         self.assertEqual(update.state, "stale")
         self.assertEqual(update.outcome.status, "stale")
+        self.assertIsNone(update.outcome.limit_reason)
         self.assertIsNone(update.outcome.region)
         self.assertIs(coordinator.visible_result, update.outcome)
 
@@ -533,6 +534,7 @@ class VisualFrameSearchUiTests(unittest.TestCase):
         clock_value[0] = 10.051
         expired = coordinator.poll(old_token, snapshot)
         self.assertEqual(expired.outcome.status, "budget_exhausted")
+        self.assertEqual(expired.outcome.limit_reason, "deadline")
         self.assertIsNone(expired.outcome.region)
         self.assertIsNone(coordinator.visible_result.region)
         self.assertTrue(coordinator.busy)
@@ -551,11 +553,12 @@ class VisualFrameSearchUiTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
     def test_queued_result_obeys_exact_owner_deadline_and_clock_direction(self):
-        for now, expected in (
-            (10.049, "supported"),
-            (10.05, "budget_exhausted"),
-            (10.051, "budget_exhausted"),
-            (9.999, "budget_exhausted"),
+        for now, expected, reason in (
+            (10.049, "supported", None),
+            (10.05, "budget_exhausted", "deadline"),
+            (10.051, "budget_exhausted", "deadline"),
+            (9.999, "budget_exhausted", None),
+            (float("nan"), "budget_exhausted", None),
         ):
             with self.subTest(now=now):
                 frame, project, model, snapshot = self.make_request()
@@ -575,11 +578,13 @@ class VisualFrameSearchUiTests(unittest.TestCase):
                 clock_value[0] = now
                 update = coordinator.poll(token, snapshot)
                 self.assertEqual(update.outcome.status, expected)
+                self.assertEqual(update.outcome.limit_reason, reason)
                 if expected == "supported":
                     self.assertIsNotNone(update.outcome.region)
                 else:
                     self.assertIsNone(update.outcome.region)
                     self.assertIsNone(coordinator.poll(token, snapshot))
+                    clock_value[0] = 10.0
                     retry_token = coordinator.start(snapshot, frame, project, model)
                     self.assertTrue(_wait_until(lambda: not coordinator.busy))
                     retry = coordinator.poll(retry_token, snapshot)
@@ -650,6 +655,7 @@ class VisualFrameSearchUiTests(unittest.TestCase):
         self.assertTrue(_wait_until(lambda: not coordinator.busy))
         update = coordinator.poll(token, snapshot)
         self.assertEqual(update.outcome.status, "error")
+        self.assertIsNone(update.outcome.limit_reason)
         self.assertNotIn("private", update.outcome.message)
         self.assertNotIn("frame.png", update.outcome.message)
         self.assertIsNone(update.outcome.region)
@@ -773,11 +779,79 @@ class VisualFrameSearchUiTests(unittest.TestCase):
         self.assertIsNone(coordinator.visible_result)
         self.assertEqual(coordinator.poll(token, snapshot).state, "complete")
 
+    def test_limit_reason_is_whitelisted_and_cannot_change_result_validity(self):
+        # OpenAI-Codex_SourceCode03: injected reasons must remain fixed display facts.
+        frame, project, model, snapshot = self.make_request()
+        private = "private detail from a worker"
+        base = _result("budget_exhausted", completed_scales=2, elapsed_ms=18)
+        base = replace(base, coverage=replace(base.coverage, detail=private))
+
+        class StringSubclass(str):
+            pass
+
+        for reason, elapsed, expected in (
+            (None, 18, None),
+            ("deadline", 2500, "deadline"),
+            ("deadline", 2499, None),
+            ("candidate_limit", 18, "candidate_limit"),
+            ("ranking_limit", 18, "ranking_limit"),
+            (private, 18, None),
+            (StringSubclass("candidate_limit"), 18, None),
+            (["ranking_limit"], 18, None),
+            (True, 18, None),
+        ):
+            with self.subTest(reason=reason, elapsed=elapsed):
+                result = replace(base, limit_reason=reason, elapsed_ms=elapsed)
+                outcome = _frame_search_ui._sanitize_search_result(result, snapshot, 2500)
+                self.assertEqual(outcome.status, "budget_exhausted")
+                self.assertEqual(outcome.limit_reason, expected)
+                self.assertIsNone(outcome.region)
+                self.assertNotIn(private, _frame_search_ui.format_outcome_details(outcome))
+
+        for result, expected_status in (
+            (_result(), "supported"),
+            (replace(_result(), limit_reason="candidate_limit"), "supported"),
+            (replace(_result(completed_scales=4), limit_reason="ranking_limit"), "budget_exhausted"),
+            (replace(_result("cancelled"), limit_reason="ranking_limit"), "cancelled"),
+        ):
+            with self.subTest(status=result.status, completed=result.coverage.completed_scales):
+                outcome = _frame_search_ui._sanitize_search_result(result, snapshot, 2500)
+                self.assertEqual(outcome.status, expected_status)
+                self.assertIsNone(outcome.limit_reason)
+                if expected_status != "supported":
+                    self.assertIsNone(outcome.region)
+
+        with self.assertRaisesRegex(ValueError, "limit reason"):
+            replace(_frame_search_ui._outcome("budget_exhausted"), limit_reason=private)
+        with self.assertRaisesRegex(ValueError, "limit reason"):
+            replace(_frame_search_ui._outcome("cancelled"), limit_reason="candidate_limit")
+
+    def test_known_limits_translate_once_and_keep_the_recovery_instruction(self):
+        reasons = {
+            "deadline": "The search time limit was reached.",
+            "candidate_limit": "Too many candidate positions to check.",
+            "ranking_limit": "Too many matches to compare in detail.",
+        }
+        recovery = "Select a smaller area and search again."
+        for reason, message in reasons.items():
+            translated = {
+                "The bounded search did not finish. No location is shown.": "搜尋未完成。",
+                message: "已達指定上限。",
+                recovery: "請縮小範圍再試。",
+            }
+            with self.subTest(reason=reason):
+                outcome = _frame_search_ui._outcome("budget_exhausted", limit_reason=reason)
+                self.assertEqual(
+                    _frame_search_ui.format_outcome_details(outcome, translate=translated.__getitem__),
+                    "搜尋未完成。 已達指定上限。 請縮小範圍再試。",
+                )
+
     def test_formatter_translates_fixed_templates_then_formats_display_values(self):
         messages = _frame_search_ui._STATUS_MESSAGES
         translated = {message: f"［{index}］" for index, message in enumerate(messages.values())}
         translated.update({
             "Selected area only.": "僅限選取區域。",
+            "A match outside the selected area cannot be ruled out.": "無法排除選區外也有相符項目。",
             "Support from {0} examples. Feature distance {1} and margin {2} are model measures, not probabilities.":
                 "有 {0} 個例子支持。距離 {1}，差距 {2}。",
             "Completed {0} of {1} search scales.": "完成 {0}／{1} 個搜尋尺度。",
@@ -798,6 +872,7 @@ class VisualFrameSearchUiTests(unittest.TestCase):
                     outcome, translate=translated.__getitem__, search_region=_SELECTED_REGION,
                 )
                 self.assertTrue(rendered.startswith("僅限選取區域。 " + translated[message]))
+                self.assertTrue(rendered.endswith("無法排除選區外也有相符項目。"))
                 self.assertNotIn("private", rendered)
                 self.assertNotIn(message, rendered)
                 if status in ("supported", "unchanged"):
@@ -810,6 +885,10 @@ class VisualFrameSearchUiTests(unittest.TestCase):
         full_frame = _frame_search_ui._outcome("budget_exhausted", completed_scales=2, planned_scales=5)
         self.assertEqual(_frame_search_ui.format_outcome_details(full_frame), full_frame.message)
         self.assertNotIn("Selected area only.", _frame_search_ui.format_outcome_details(full_frame))
+        self.assertNotIn(
+            "A match outside the selected area cannot be ruled out.",
+            _frame_search_ui.format_outcome_details(full_frame),
+        )
 
     def test_translated_full_frame_budget_adds_only_the_recovery_hint(self):
         outcome = _frame_search_ui._outcome("budget_exhausted", completed_scales=2, planned_scales=5)

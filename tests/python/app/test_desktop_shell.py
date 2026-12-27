@@ -5,7 +5,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
@@ -22,11 +22,19 @@ class ContentSkipTests(unittest.TestCase):
 
     def make_shell(self):
         shell = desktop_shell.DesktopShell.__new__(desktop_shell.DesktopShell)
-        root = shell.root = Mock()
+        # Model the stable Tk root path even when the mock is attached to children.
+        # OpenAI-Codex_SourceCode05
+        root = shell.root = MagicMock(name="root", spec=desktop_shell.tk.Tk)
+        root.__str__.return_value = "."
         root.master = None
         root.grab_current.return_value = None
-        root.tk.call.return_value = "x11"
-        root.tk.splitlist.return_value = (str(root),)
+        root.tk = Mock()
+        root.tk.stack_order = "."
+        root.tk.call.side_effect = lambda *args: {
+            ("wm", "stackorder", "."): root.tk.stack_order,
+            ("tk", "windowingsystem"): "x11",
+        }[args]
+        root.tk.splitlist.side_effect = lambda value: tuple(value.split())
         shell._active = "home"
         shell._content_targets = {}
         shell._content_skip_allowed = None
@@ -105,11 +113,13 @@ class ContentSkipTests(unittest.TestCase):
                 elif blocked == "grab":
                     shell.root.grab_current.return_value = Mock()
                 elif blocked == "peer":
-                    shell.root.tk.splitlist.return_value = (str(shell.root), ".dialog")
+                    shell.root.tk.stack_order = ". .dialog"
                 else:
                     shell.root.focus_displayof.return_value = self.control(Mock())
                 shell._skip_to_content()
                 shell._reveal_content_target.assert_not_called()
+                if blocked == "peer":
+                    shell.root.tk.call.assert_any_call("wm", "stackorder", ".")
                 shell._content_targets["home"][0].focus_set.assert_not_called()
 
     def test_reveal_cannot_commit_after_page_focus_permission_or_registration_changes(self):
@@ -842,6 +852,14 @@ class DesktopShellGeometryTests(unittest.TestCase):
         shell.shell = Mock(master=shell.root)
         shell._nav_canvas = Mock(master=shell.root)
         shell._nav_toggle = Mock()
+        # Page changes and locale refreshes also maintain the native header controls.
+        shell._shell_header = Mock(winfo_width=Mock(return_value=900))
+        shell._nav_toggle.winfo_reqwidth.return_value = 180
+        shell._content_skip = Mock(spec=desktop_shell.ttk.Button)
+        shell._content_skip.winfo_reqwidth.return_value = 132
+        shell._content_header_stacked = False
+        shell._content_targets = {}
+        shell._content_skip_allowed = None
         shell._nav_content = TestFrame(shell._nav_canvas)
         button = TestButton(shell._nav_content)
         shell._nav_content.children.append(button)
@@ -909,6 +927,7 @@ class DesktopShellGeometryTests(unittest.TestCase):
             resize(260)
             self.assertEqual(button.cget("text"), source)
             shell.raise_page("learning_data")
+            shell._content_skip.state.assert_called_once_with(("disabled",))
             button.focus_set.assert_called_once()
             self.assertEqual(button.cget("style"), "SelectedNav.TButton")
             resize(110)
@@ -932,6 +951,7 @@ class DesktopShellGeometryTests(unittest.TestCase):
 
             shell.refresh_text("zh-HK")
             shell._nav_toggle.configure.assert_called_once_with(text="收合導覽")
+            shell._content_skip.configure.assert_called_with(text="跳至內容")
             check_fit(shell_text(source, "zh-HK"), 110, with_icon=True)
             resize(250)
             dpi[0] = 2

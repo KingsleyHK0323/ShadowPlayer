@@ -1521,6 +1521,24 @@ def _ai_model_is_verified(config, proof):
     )
 
 
+# OpenAI-Codex_SourceCode01: use the active in-memory configuration for empty-state copy only.
+_AI_EMPTY_DETAIL = "No AI result. Configure a provider and explicitly confirm each request."
+_AI_READY_EMPTY_DETAIL = "No AI result yet. Review the current frame and confirm each request."
+_AI_SELECT_MODEL = "Choose a model in Configure AI… before requesting a review."
+_AI_TEXT_MODE_HINT = "Text mode is configured. Reading an image requires Vision mode."
+
+
+def ai_entry_guidance(config, proof, *, model_selection_needed=False):
+    """Return fixed empty-state and toolbar copy without preparing or probing a request."""
+    if config is None:
+        return (_AI_SELECT_MODEL if model_selection_needed else _AI_EMPTY_DETAIL), ""
+    if not config.model.strip():
+        return _AI_SELECT_MODEL, ""
+    if not _ai_model_is_verified(config, proof):
+        return "Check the installed local list, choose a model and select Use selected local model first.", ""
+    return _AI_READY_EMPTY_DETAIL, _AI_TEXT_MODE_HINT if config.modality == "text" else ""
+
+
 def visible_vision_pixel_count(frame_size, masks):
     """Validate a bounded mask set and reject requests with no visible pixels."""
     if (not isinstance(frame_size, (tuple, list)) or len(frame_size) != 2
@@ -6803,6 +6821,7 @@ def main(argv=None, *, _dpi_context_active=False):
     visual_region_frame_id = None
     visual_region_generation = None
     visual_scope_mode = None
+    monitor_capture_recovery = [None]
     visual_region_mode = False
     visual_pressed_keys = set()
     visual_keyboard_focus = False
@@ -7274,6 +7293,67 @@ def main(argv=None, *, _dpi_context_active=False):
         variable=vision_scope_reviewed, command=lambda: monitor_vision_consent_changed(), state="disabled",
     )
     vision_scope_review_check.pack(side="left", anchor="w")
+    monitor_vision_consent_slot = ttk.Frame(center, style="Panel.TFrame", height=1)
+    monitor_vision_consent_slot.pack(fill="x", pady=(0, 4))
+    monitor_vision_consent_copy = tk.StringVar(value="")
+    monitor_vision_consent_label = ttk.Label(
+        monitor_vision_consent_slot, textvariable=monitor_vision_consent_copy, wraplength=520,
+        justify="left", style="Muted.TLabel",
+    )
+
+    def bind_monitor_vision_consent_slot(slot, label, copy):
+        """Reserve the translated prompt height independently of the prompt's visibility."""
+        # OpenAI-Codex_SourceCode01
+        slot.pack_propagate(False)
+        probe = ttk.Label(slot, wraplength=520, justify="left", style="Muted.TLabel", takefocus=False)
+        pending = None
+        disposed = False
+
+        def apply_height():
+            nonlocal pending
+            pending = None
+            if disposed:
+                return
+            requested = probe.winfo_reqheight()
+            if requested > 1 and int(slot.cget("height")) != requested:
+                slot.configure(height=requested)
+
+        def prepare():
+            nonlocal pending
+            if disposed:
+                return
+            width = slot.winfo_width()
+            wraplength = min(520, width) if width > 1 else 520
+            hint = monitor_ui.text("vision_consent_hint", language.current())
+            probe.configure(text=hint, wraplength=wraplength)
+            label.configure(wraplength=wraplength)
+            visible_copy = copy.get()
+            if visible_copy and visible_copy != hint:
+                copy.set(hint)
+            pending = slot.after_idle(apply_height)
+
+        def schedule(_event=None):
+            nonlocal pending
+            if not disposed and pending is None:
+                pending = slot.after_idle(prepare)
+
+        def cancel(event):
+            nonlocal disposed, pending
+            if event.widget is slot:
+                disposed = True
+                if pending is not None:
+                    slot.after_cancel(pending)
+                    pending = None
+
+        for event in ("<Configure>", "<Map>", "<<ThemeChanged>>"):
+            slot.bind(event, schedule, add="+")
+        slot._shadowplayer_refresh_choice_labels = schedule
+        slot.bind("<Destroy>", cancel, add="+")
+        schedule()
+
+    bind_monitor_vision_consent_slot(
+        monitor_vision_consent_slot, monitor_vision_consent_label, monitor_vision_consent_copy,
+    )
     canvas = tk.Canvas(center, width=720, height=420, takefocus=True,
                        bg="#111516", highlightthickness=1,
                        highlightbackground="#315778")
@@ -7507,6 +7587,9 @@ def main(argv=None, *, _dpi_context_active=False):
     analysis_text = tk.StringVar(value="No local analysis yet.")
     ttk.Label(right, text="LOCAL ANALYSIS", style="Section.TLabel").pack(anchor="w")
     ttk.Label(right, textvariable=analysis_text, justify="left", wraplength=270).pack(anchor="w", pady=(4, 8))
+    ai_config = None
+    ai_local_model_proof = None
+    ai_model_selection_needed = [False]
     ai_text = tk.StringVar(value="")
     ai_config_label = tk.StringVar(value="AI model: not configured (offline by default)")
     ttk.Label(right, textvariable=ai_config_label, wraplength=270).pack(anchor="w", pady=(2, 4))
@@ -7620,7 +7703,12 @@ def main(argv=None, *, _dpi_context_active=False):
     ai_page_reject_button.pack(side="left", padx=5)
     ttk.Button(ai_page_toolbar, text="Privacy & data use…",
                command=lambda: open_about()).pack(side="left", padx=(10, 4))
-    ttk.Label(ai_content, text="AI RESPONSE / REVIEW STATE", style="Section.TLabel").pack(anchor="w", pady=(4, 5))
+    ai_text_mode_copy = tk.StringVar(value="")
+    ai_text_mode_label = ttk.Label(
+        ai_content, textvariable=ai_text_mode_copy, wraplength=640, justify="left", style="Muted.TLabel",
+    )
+    ai_response_heading = ttk.Label(ai_content, text="AI RESPONSE / REVIEW STATE", style="Section.TLabel")
+    ai_response_heading.pack(anchor="w", pady=(4, 5))
     ai_detail_frame = ttk.Frame(ai_content, style="Panel.TFrame")
     ai_detail_frame.pack(fill="both", expand=True)
     ai_detail_scroll = ttk.Scrollbar(ai_detail_frame, orient="vertical")
@@ -7650,18 +7738,33 @@ def main(argv=None, *, _dpi_context_active=False):
               justify="left").pack(anchor="w", pady=(8, 0))
 
     def sync_ai_detail(*_args):
-        text = ai_text.get() or "No AI result. Configure a provider and explicitly confirm each request."
-        if numeric_history_text.get():
-            text += "\n\n" + numeric_history_text.get()
-        if scene_category_history_text.get():
-            text += "\n\n" + scene_category_history_text.get()
-        replace_text_contents(ai_detail_text, text)
-        replace_text_contents(ai_result_text, text)
+        result = ai_text.get()
+        if not result:
+            empty_detail, _hint = ai_entry_guidance(
+                ai_config, ai_local_model_proof, model_selection_needed=ai_model_selection_needed[0],
+            )
+            result = language.text(empty_detail)
+        history = "".join(
+            "\n\n" + text for text in (numeric_history_text.get(), scene_category_history_text.get()) if text
+        )
+        replace_text_contents(ai_detail_text, result + history)
+        replace_text_contents(ai_result_text, result + history)
+
+    def refresh_ai_entry_guidance(*_args):
+        _detail, hint = ai_entry_guidance(ai_config, ai_local_model_proof)
+        ai_text_mode_copy.set(language.text(hint) if hint else "")
+        if hint and not ai_text_mode_label.winfo_manager():
+            ai_text_mode_label.pack(before=ai_response_heading, anchor="w", pady=(0, 4))
+        elif not hint and ai_text_mode_label.winfo_manager():
+            ai_text_mode_label.pack_forget()
+        if not ai_text.get():
+            sync_ai_detail()
 
     ai_text.trace_add("write", sync_ai_detail)
     numeric_history_text.trace_add("write", sync_ai_detail)
     scene_category_history_text.trace_add("write", sync_ai_detail)
-    sync_ai_detail()
+    ai_config_label.trace_add("write", refresh_ai_entry_guidance)
+    refresh_ai_entry_guidance()
 
     footer = ttk.Frame(monitor_content, style="Panel.TFrame", padding=(12, 8))
     footer.pack(fill="x", padx=10, pady=(0, 10))
@@ -7899,7 +8002,7 @@ def main(argv=None, *, _dpi_context_active=False):
     learning_summary = tk.StringVar(value="No Signal Catch demonstration is loaded or trained yet.")
     ttk.Label(learning_content, text="CURRENT LOCAL DEMONSTRATION", style="Section.TLabel").pack(anchor="w")
     learning_privacy_button = ttk.Button(
-        learning_content, text="Privacy & local file use…", command=lambda: open_about(),
+        learning_content, text="Privacy & local file use…", command=lambda: open_about(), takefocus=True,
     )
     learning_privacy_button.pack(anchor="w", pady=(2, 6))
     home_export_guide_revision = [None]
@@ -7925,8 +8028,8 @@ def main(argv=None, *, _dpi_context_active=False):
         text="Teach samples and the nearest-neighbor model share one local ZIP. Loading replaces the in-memory model only after confirmation. Exports create a new file and preserve existing files.",
         wraplength=1160, justify="left",
     ).pack(anchor="w", pady=(0, 12))
-    def bind_learning_export_row(row, controls):
-        """Fit existing controls to the available page width."""
+    def bind_learning_export_row(row, controls, *, on_requested_width=None):
+        """Fit existing controls and optionally report their unwrapped single-row width."""
         # OpenAI-Codex_SourceCode05
         entries = []
         style = ttk.Style(row)
@@ -7960,7 +8063,10 @@ def main(argv=None, *, _dpi_context_active=False):
                 if display.get() != wrapped:
                     display.set(wrapped)
 
-            stacked = sum(requested) + gap * (len(entries) - 1) > width
+            requested_width = sum(requested) + gap * (len(entries) - 1)
+            if on_requested_width is not None:
+                on_requested_width(requested_width)
+            stacked = requested_width > width
             if stacked == previous_layout:
                 return
             previous_layout = stacked
@@ -7987,6 +8093,77 @@ def main(argv=None, *, _dpi_context_active=False):
             control.bind("<Configure>", schedule, add="+")
         row._shadowplayer_refresh_choice_labels = schedule
         row.bind("<Destroy>", cancel, add="+")
+        schedule()
+
+    def bind_visual_project_header(header, label, picker, action_row, actions):
+        """Give the existing project selector room before placing the visual actions."""
+        # OpenAI-Codex_SourceCode01
+        gap = 8
+        pending = None
+        disposed = False
+        action_width = None
+        previous_layout = (False, False, 0)
+        header.columnconfigure(1, weight=1)
+        label.grid(row=0, column=0, columnspan=3, sticky="ew")
+        picker.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+        action_row.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+
+        def arrange():
+            nonlocal pending, previous_layout
+            pending = None
+            if disposed:
+                return
+            width = header.winfo_width()
+            if width <= 1:
+                return
+            selector_width = label.winfo_reqwidth() + gap + picker.winfo_reqwidth()
+            picker_inline = selector_width <= width
+            actions_inline = action_width is not None and selector_width + gap + action_width <= width
+            action_column_width = action_width + gap if actions_inline else 0
+            layout = (picker_inline, actions_inline, action_column_width)
+            if layout == previous_layout:
+                return
+            previous_layout = layout
+            # In wide mode, size the column for the unwrapped actions even after a narrow layout.
+            header.columnconfigure(2, minsize=action_column_width)
+            label.grid_configure(columnspan=1 if picker_inline else 3, sticky="w" if picker_inline else "ew")
+            picker.grid_configure(
+                row=0 if picker_inline else 1, column=1 if picker_inline else 0,
+                columnspan=1 if picker_inline else 3, padx=(gap, 0) if picker_inline else 0,
+                pady=0 if picker_inline else (2, 0),
+            )
+            action_row.grid_configure(
+                row=0 if actions_inline else (1 if picker_inline else 2),
+                column=2 if actions_inline else 0, columnspan=1 if actions_inline else 3,
+                padx=(gap, 0) if actions_inline else 0, pady=0 if actions_inline else (4, 0),
+            )
+
+        def schedule(_event=None):
+            nonlocal pending
+            if not disposed and pending is None:
+                pending = header.after_idle(arrange)
+
+        def record_action_width(width):
+            nonlocal action_width
+            if not disposed and action_width != width:
+                action_width = width
+                schedule()
+
+        def cancel(event):
+            nonlocal disposed, pending
+            if event.widget is header:
+                disposed = True
+                if pending is not None:
+                    header.after_cancel(pending)
+                    pending = None
+
+        for event in ("<Configure>", "<Map>", "<<ThemeChanged>>"):
+            header.bind(event, schedule, add="+")
+        for control in (label, picker):
+            control.bind("<Configure>", schedule, add="+")
+        header._shadowplayer_refresh_choice_labels = schedule
+        header.bind("<Destroy>", cancel, add="+")
+        bind_learning_export_row(action_row, actions, on_requested_width=record_action_width)
         schedule()
 
     learning_export_choices = ttk.Frame(learning_content, style="Panel.TFrame")
@@ -8213,37 +8390,38 @@ def main(argv=None, *, _dpi_context_active=False):
     visual_projects_row = ttk.Frame(visual_data_content, style="Panel.TFrame")
     visual_projects_row.grid(row=2, column=0, sticky="nsew")
     visual_projects_row.columnconfigure(0, weight=1)
-    ttk.Label(visual_projects_row, text="In-memory region project").grid(
-        row=0, column=0, sticky="w", padx=6, pady=(5, 2),
-    )
+    visual_project_header = ttk.Frame(visual_projects_row, style="Panel.TFrame")
+    visual_project_header.grid(row=0, column=0, sticky="ew", padx=6, pady=(5, 2))
+    visual_project_label = ttk.Label(visual_project_header, text="In-memory region project")
     visual_project_combo = ttk.Combobox(
-        visual_projects_row, textvariable=visual_project_var,
+        visual_project_header, textvariable=visual_project_var,
         values=tuple(visual_projects), state="readonly", width=30,
     )
-    visual_project_combo.grid(row=0, column=1, sticky="w", padx=4, pady=(5, 2))
-    ttk.Button(visual_projects_row, text="New region project",
-               command=lambda: create_visual_project()).grid(
-        row=0, column=2, sticky="w", padx=4, pady=(5, 2),
+    visual_project_action_row = ttk.Frame(visual_project_header, style="Panel.TFrame")
+    new_visual_project_button = ttk.Button(
+        visual_project_action_row, text="New region project", command=lambda: create_visual_project(),
     )
     # OpenAI-Codex_SourceCode05: the shared status is off-screen on this tab.
     def load_visual_rows_from_tab():
         visual_zip_export_status.set("")
         return load_visual_project(report=report_visual_zip_export)
 
-    ttk.Button(visual_projects_row, text="Load visual rows…",
-                command=load_visual_rows_from_tab).grid(
-        row=0, column=3, sticky="w", padx=4, pady=(5, 2),
+    load_visual_rows_button = ttk.Button(
+        visual_project_action_row, text="Load visual rows…", command=load_visual_rows_from_tab,
+    )
+    review_visual_segment_button = ttk.Button(
+        visual_project_action_row, text="Review last segment…", command=lambda: start_visual_evaluation(),
+    )
+    bind_visual_project_header(
+        visual_project_header, visual_project_label, visual_project_combo, visual_project_action_row,
+        (new_visual_project_button, load_visual_rows_button, review_visual_segment_button),
     )
     ttk.Label(visual_projects_row, textvariable=visual_project_status,
               wraplength=1050, justify="left").grid(
-        row=1, column=0, columnspan=4, sticky="ew", padx=6, pady=(2, 7),
-    )
-    ttk.Button(visual_projects_row, text="Review last segment…",
-               command=lambda: start_visual_evaluation()).grid(
-        row=0, column=4, sticky="w", padx=4, pady=(5, 2)
+        row=1, column=0, sticky="ew", padx=6, pady=(2, 7),
     )
     visual_evaluation_panel = ttk.Frame(visual_projects_row, style="Raised.TFrame", padding=6)
-    visual_evaluation_panel.grid(row=2, column=0, columnspan=5, sticky="nsew", padx=6, pady=6)
+    visual_evaluation_panel.grid(row=2, column=0, sticky="nsew", padx=6, pady=6)
     visual_evaluation_panel.columnconfigure(0, weight=1)
     ttk.Label(visual_evaluation_panel, text="Held-out segment review · temporary model",
               style="Section.TLabel").grid(row=0, column=0, sticky="w")
@@ -8286,7 +8464,7 @@ def main(argv=None, *, _dpi_context_active=False):
     visual_evaluation_panel.grid_remove()
 
     visual_review_frame = ttk.Frame(visual_projects_row, style="Raised.TFrame", padding=6)
-    visual_review_frame.grid(row=2, column=0, columnspan=4, sticky="nsew", padx=6, pady=4)
+    visual_review_frame.grid(row=2, column=0, sticky="nsew", padx=6, pady=4)
     visual_review_frame.rowconfigure(0, weight=1)
     visual_review_frame.columnconfigure(0, weight=1)
     visual_review_frame.rowconfigure(1, weight=0)
@@ -8319,7 +8497,7 @@ def main(argv=None, *, _dpi_context_active=False):
     visual_review_scroll.grid(row=0, column=1, sticky="ns")
     visual_review_horizontal_scroll.grid(row=1, column=0, sticky="ew")
     visual_review_actions = ttk.Frame(visual_projects_row, style="Panel.TFrame")
-    visual_review_actions.grid(row=3, column=0, columnspan=4, sticky="ew", padx=6, pady=6)
+    visual_review_actions.grid(row=3, column=0, sticky="ew", padx=6, pady=6)
     visual_remove_button = ttk.Button(
         visual_review_actions, text="Remove selected visual examples…",
         command=lambda: remove_visual_examples(), state="disabled",
@@ -8347,10 +8525,10 @@ def main(argv=None, *, _dpi_context_active=False):
     ttk.Label(
         visual_projects_row, textvariable=visual_zip_export_status, style="Status.TLabel",
         wraplength=640, justify="left",
-    ).grid(row=4, column=0, columnspan=4, sticky="ew", padx=6)
+    ).grid(row=4, column=0, sticky="ew", padx=6)
     visual_export_selection = ttk.Frame(visual_projects_row, style="Raised.TFrame", padding=6)
     visual_export_selection.grid(
-        row=5, column=0, columnspan=4, sticky="nsew", padx=6, pady=(2, 8),
+        row=5, column=0, sticky="nsew", padx=6, pady=(2, 8),
     )
     visual_export_selection.columnconfigure(0, weight=1)
     visual_export_selection.rowconfigure(1, weight=1)
@@ -9048,8 +9226,6 @@ def main(argv=None, *, _dpi_context_active=False):
             vision_review_consuming[0] = False
 
     vision_review_trace = vision_scope_reviewed.trace_add("write", vision_review_changed)
-    ai_config = None
-    ai_local_model_proof = None
     ai_model_selections = {}
     ai_model_history = {}
     ai_provider_selection = ["ollama_local"]
@@ -10666,16 +10842,28 @@ def main(argv=None, *, _dpi_context_active=False):
             update_teach_supplement_controls()
 
     # OpenAI-Codex_SourceCode05
+    def monitor_capture_selection_is_current(index, selected, generation, page_revision):
+        return (active_page == "monitor" and generation == visual_scope_generation
+                and page_revision == frame_search_page_revision and picker.current() == index
+                and 0 <= index < len(items) and items[index] is selected)
+
     def refresh_monitor_presentation():
         badge = monitor_ui.badge_key(
             mode=visual_scope_mode, running=preview_running, retained=frame is not None,
         )
         live_badge.set(monitor_ui.text(badge, language.current()))
         selected_index = picker.current()
+        recovery = monitor_capture_recovery[0]
+        needs_capture_recovery = (recovery is not None and visual_scope_mode is None
+                                  and frame is None and target is None
+                                  and monitor_capture_selection_is_current(*recovery))
+        if not needs_capture_recovery:
+            monitor_capture_recovery[0] = None
         monitor_guide.update(
             language.current(), mode=visual_scope_mode, running=preview_running,
             retained=frame is not None, has_windows=bool(items),
             selected=0 <= selected_index < len(items),
+            recovery="capture_failed" if needs_capture_recovery else None,
         )
         monitor_tools.refresh(language.current())
 
@@ -13050,8 +13238,7 @@ def main(argv=None, *, _dpi_context_active=False):
         # OpenAI-Codex_SourceCode05: give retained-image guidance the existing navigation action.
         vision_review_link = (
             vision_review_needed and active_page == "ai_assist" and not needs_scope
-            and photo is not None and preview_running is False
-            and signal_review_frame_fit(frame) == "exact"
+            and preview_running is False and crop_mode is False
         )
         if mask_mode is not False or needs_scope or crop_hint or vision_review_link:
             if not ai_scope_monitor_button.winfo_manager():
@@ -13122,6 +13309,15 @@ def main(argv=None, *, _dpi_context_active=False):
                 label.pack(before=anchor, anchor="w", pady=(0, 4))
             else:
                 label.pack_forget()
+
+    def update_monitor_vision_consent_hint(show):
+        hint = monitor_ui.text("vision_consent_hint", language.current()) if show else ""
+        if monitor_vision_consent_copy.get() != hint:
+            monitor_vision_consent_copy.set(hint)
+        if hint and not monitor_vision_consent_label.winfo_manager():
+            monitor_vision_consent_label.pack(anchor="w", fill="x")
+        elif not hint and monitor_vision_consent_label.winfo_manager():
+            monitor_vision_consent_label.pack_forget()
 
     # OpenAI-Codex_SourceCode01: new consent requires a visible part of the rendered preview.
     def monitor_vision_consent_is_visible(*, require_image=True):
@@ -13205,6 +13401,9 @@ def main(argv=None, *, _dpi_context_active=False):
             else "disabled"
         )
         vision_scope_review_check.configure(state=consent_state)
+        update_monitor_vision_consent_hint(
+            consent_state == "normal" and not reviewed and monitor_vision_consent_is_visible(),
+        )
         ai_page_vision_check.configure(state="disabled")
         mask_cancel_button.configure(state="normal" if mask_mode is True else "disabled")
         suggestion = getattr(ai_inspection, "suggestion", None)
@@ -13222,9 +13421,8 @@ def main(argv=None, *, _dpi_context_active=False):
         ai_page_accept_button.configure(state=accept_state)
         ai_reject_button.configure(state=reject_state)
         ai_page_reject_button.configure(state=reject_state)
-        update_ai_scope_summary(vision_review_needed=(
-            vision_problem == _VISION_REVIEW_VISIBLE_PIXELS
-            or (vision_scope_ready and vision_problem == _VISION_REVIEW_IN_MONITOR)
+        update_ai_scope_summary(vision_review_needed=vision_problem in (
+            _VISION_REVIEW_IN_MONITOR, _VISION_REVIEW_VISIBLE_PIXELS,
         ))
         update_export_button()
 
@@ -18166,6 +18364,7 @@ def main(argv=None, *, _dpi_context_active=False):
             except Exception:
                 clear("The one-time direction could not be revalidated after the page changed.")
         frame_search_page_revision += 1
+        monitor_capture_recovery[0] = None
         clear_frame_search("The page changed. Search results were cleared.")
         numeric_selection_epoch[0] += 1
         if export_review_provenance.get():
@@ -18532,6 +18731,8 @@ def main(argv=None, *, _dpi_context_active=False):
             navigate_from_training_guide(source_page, page)
         else:
             navigate()
+        if had_owned_focus:
+            root._shadowplayer_guide_outcome = "NOT_CURRENT"
         if active_page != page or frame_search_page_revision != revision + 1:
             return
         home_export_guide = source_page == "home" and page == "learning_data"
@@ -18540,7 +18741,6 @@ def main(argv=None, *, _dpi_context_active=False):
             refresh_home_export_guide()
         if not had_owned_focus:
             return
-        root._shadowplayer_guide_outcome = "NOT_CURRENT"
 
         # OpenAI-Codex_SourceCode01: only replace the focus assigned by this page transition.
         navigation = desktop_shell.nav_buttons[page]
@@ -19174,6 +19374,7 @@ def main(argv=None, *, _dpi_context_active=False):
             )
             desktop_theme.apply_desktop_theme(root, locale=selected_display_language)
             desktop_shell.refresh_text(selected_display_language)
+            refresh_ai_entry_guidance()
             imitate_layout.after_idle(reflow_imitate_layout)
             refresh_monitor_presentation()
             show_home_panel()
@@ -20694,14 +20895,18 @@ def main(argv=None, *, _dpi_context_active=False):
         if not 0 <= index < len(items):
             status.set("Select a window first.")
             return
+        selected = items[index]
+        generation, page_revision = visual_scope_generation, frame_search_page_revision
+        capture_complete = False
         try:
-            target = items[index]
+            target = selected
             captured_at = []
             frame = snapshot(api, target, on_captured=lambda: captured_at.append(monotonic()))
             if len(captured_at) != 1:
                 frame.close()
                 frame = None
                 raise RuntimeError("The authorized frame capture time could not be verified")
+            capture_complete = True
             frame_timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
             source_label = f"Window {target.title!r}, PID {target.pid}, client area"
             source_rect = (0, 0, target.size[0], target.size[1])
@@ -20717,7 +20922,15 @@ def main(argv=None, *, _dpi_context_active=False):
             status.set("Window authorized. Start preview for continuous observation, or select a crop for analysis.")
             update_monitor_buttons()
         except (OSError, ValueError, RuntimeError, MemoryError) as error:
-            clear(str(error))
+            capture_failed = not capture_complete and monitor_capture_selection_is_current(
+                index, selected, generation, page_revision,
+            )
+            cleared = clear(str(error))
+            recovery = (index, selected, generation + 1, page_revision)
+            if (capture_failed and cleared is True and frame is None and target is None
+                    and monitor_capture_selection_is_current(*recovery)):
+                monitor_capture_recovery[0] = recovery
+                refresh_monitor_presentation()
 
     def retained_scope_snapshot():
         return (
@@ -21966,6 +22179,7 @@ def main(argv=None, *, _dpi_context_active=False):
             if selected != last_model[0]:
                 last_model[0] = selected
                 model_drafts[last_provider[0]] = model_selection_value(last_provider[0], selected)
+                ai_model_selection_needed[0] = not bool(model_drafts[last_provider[0]])
                 if selected:
                     cleared_drafts.discard(last_provider[0])
                 else:
@@ -22063,6 +22277,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 last_model[0] = model_name.get()
                 last_api_key[0] = api_key.get()
                 last_modality[0] = modality.get()
+                ai_model_selection_needed[0] = not bool(selected_model)
                 invalidate_config_edit(
                     "Provider changed. The previous API key, request consent, and AI result were cleared.",
                     clear_key=True,
@@ -22103,6 +22318,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 return
             selected = selected_provider()
             if not model_name.get() and selected in cleared_drafts:
+                ai_model_selection_needed[0] = True
                 ai_config = None
                 ai_model_selections[selected] = ""
                 ai_provider_selection[0] = selected
@@ -22116,6 +22332,9 @@ def main(argv=None, *, _dpi_context_active=False):
                 api_key.get() if mode.get() == "cloud" else "",
                 selected_provider(), modality.get(),
             )
+            if not candidate.model.strip() and ai_config is None:
+                ai_model_selection_needed[0] = True
+                ai_config_label.set("AI model: not configured (offline by default)")
             try:
                 candidate.validate()
             except ProviderError as error:
@@ -22144,6 +22363,7 @@ def main(argv=None, *, _dpi_context_active=False):
                     return
             invalidate_analysis()
             ai_config = candidate
+            ai_model_selection_needed[0] = False
             ai_local_model_proof = (
                 selected_local_proof if candidate.provider == "ollama_local" else None
             )

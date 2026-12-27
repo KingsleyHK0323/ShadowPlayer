@@ -14,7 +14,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
-from shadowplayer_worker.app import display_language, scope_preview
+from shadowplayer_worker.app import display_language, monitor_ui, scope_preview
 from shadowplayer_worker.app.desktop_shell import shell_text
 from shadowplayer_worker.perception.scope_reading import (
     ScopeMaskIntersectionError, prepare_masked_png, review_scope_reading_scene,
@@ -123,6 +123,9 @@ class PendingMaskTests(unittest.TestCase):
             historical_review_busy=False, vision_scope_reviewed=consent,
             vision_review_rendered_frame=(id(frame), 1), vision_review_guidance=Value(""),
             monitor_vision_guidance=Mock(), ai_page_vision_guidance=Mock(),
+            language=display_language, monitor_ui=monitor_ui,
+            monitor_vision_consent_copy=Value(""),
+            monitor_vision_consent_label=Mock(winfo_manager=Mock(return_value="")),
             numeric_reading_opt_in=Value(False), numeric_reading_ticket=[None],
             # OpenAI-Codex_SourceCode01: keep the production numeric revocation callbacks.
             numeric_reading_session=Mock(), numeric_reading_revision=[0], numeric_reading_expiry=[None],
@@ -186,6 +189,7 @@ class PendingMaskTests(unittest.TestCase):
         install_callbacks(namespace, (
             "_request_visual_source_is_current", "update_ai_buttons", "update_ai_scope_summary",
             "vision_review_image_problem", "update_vision_review_guidance", "optional_mask_scope_ready",
+            "update_monitor_vision_consent_hint",
             "monitor_vision_consent_is_visible", "monitor_vision_consent_changed",
             "invalidate_analysis", "refresh_numeric_confirmation_button", "clear_numeric_confirmation",
             "clear_numeric_reading", "numeric_confirmation_is_current", "stage_numeric_confirmation",
@@ -495,15 +499,18 @@ class PendingMaskTests(unittest.TestCase):
 
     # OpenAI-Codex_SourceCode05: the retained-image link only navigates to Game Monitor.
     def test_vision_review_link_navigates_with_visible_or_fully_masked_retained_pixels(self):
-        for masks, expected_problem, source_checks in (
-            ([], scope_preview._VISION_REVIEW_IN_MONITOR, 1),
-            ([(20, 20, 24, 24)], scope_preview._VISION_REVIEW_IN_MONITOR, 1),
-            ([(0, 0, 300, 300), (240, 0, 480, 300)], scope_preview._VISION_REVIEW_VISIBLE_PIXELS, 0),
+        for masks, rendered, expected_problem, source_checks in (
+            ([], True, scope_preview._VISION_REVIEW_IN_MONITOR, 1),
+            ([(20, 20, 24, 24)], True, scope_preview._VISION_REVIEW_IN_MONITOR, 1),
+            ([(0, 0, 300, 300), (240, 0, 480, 300)], True, scope_preview._VISION_REVIEW_VISIBLE_PIXELS, 0),
+            ([], False, scope_preview._VISION_REVIEW_IN_MONITOR, 0),
         ):
-            with self.subTest(masks=masks):
+            with self.subTest(masks=masks, rendered=rendered):
                 app, client = self.fixture()
                 app["begin_mask_selection"] = Mock(wraps=app["begin_mask_selection"])
                 app.update(active_page="ai_assist", vision_masks=masks)
+                if not rendered:
+                    app["vision_review_rendered_frame"] = None
                 consent = app["vision_scope_reviewed"]
                 consent.set(False)
                 button = app["ai_scope_monitor_button"]
@@ -537,6 +544,66 @@ class PendingMaskTests(unittest.TestCase):
                     app[name].assert_not_called()
                 client.inspect.assert_not_called()
 
+    def test_missing_frame_uses_empty_scope_and_live_preview_hides_extra_link(self):
+        # OpenAI-Codex_SourceCode03: navigation is separate from image review eligibility.
+        for live in (False, True):
+            with self.subTest(live=live):
+                app, client = self.fixture()
+                app.update(active_page="ai_assist", preview_running=live, vision_review_rendered_frame=None)
+                app["vision_scope_reviewed"].set(True)
+                button = app["ai_scope_monitor_button"]
+                button.winfo_manager.return_value = ""
+                if not live:
+                    app["frame"] = None
+
+                app["update_ai_buttons"]()
+
+                self.assert_vision_state(app, "disabled")
+                self.assertIs(app["vision_scope_reviewed"].get(), False)
+                if live:
+                    button.pack.assert_not_called()
+                    button.pack_forget.assert_called_once_with()
+                else:
+                    button.pack.assert_called_once_with(before=app["ai_page_toolbar"], anchor="w", pady=(0, 8))
+                    self.assertEqual(
+                        app["ai_scope_summary"].set.call_args.args[0],
+                        "No selected scope. Return to Game Monitor and explicitly allow one window "
+                        "or choose one display region.",
+                    )
+                for name in ("prepare_masked_png", "review_ai_request", "Thread"):
+                    app[name].assert_not_called()
+                client.inspect.assert_not_called()
+
+    def test_monitor_consent_hint_is_shown_once_and_hides_after_a_separate_click(self):
+        app, client = self.fixture()
+        consent = app["vision_scope_reviewed"]
+        consent.set(False)
+        app["vision_masks"] = ()
+        label = app["monitor_vision_consent_label"]
+
+        app["update_ai_buttons"]()
+        self.assert_vision_state(app, "disabled", consent_state="normal")
+        self.assertEqual(
+            app["monitor_vision_consent_copy"].get(),
+            monitor_ui.text("vision_consent_hint", display_language.current()),
+        )
+        # OpenAI-Codex_SourceCode03: toggle the label inside its reserved row.
+        label.pack.assert_called_once_with(anchor="w", fill="x")
+        label.winfo_manager.return_value = "pack"
+        app["update_ai_buttons"]()
+        label.pack.assert_called_once()
+        self.assertIs(consent.get(), False)
+
+        consent.set(True)
+        app["monitor_vision_consent_changed"]()
+        self.assert_vision_state(app, "normal")
+        label.pack_forget.assert_called_once_with()
+        self.assertEqual(app["monitor_vision_consent_copy"].get(), "")
+        app["prepare_masked_png"].assert_not_called()
+        app["review_ai_request"].assert_not_called()
+        app["Thread"].assert_not_called()
+        client.inspect.assert_not_called()
+
     def test_vision_review_link_hides_when_consent_or_scope_is_inapplicable(self):
         app, _ = self.fixture()
         app["active_page"] = "ai_assist"
@@ -562,12 +629,12 @@ class PendingMaskTests(unittest.TestCase):
         self.assert_vision_state(app, "disabled")
         self.assertIs(consent.get(), False)
         source_check.assert_called_once_with(app["target"], app["source_label"])
-        button.pack.assert_not_called()
-        button.pack_forget.assert_called_once()
+        button.pack.assert_called_once_with(before=app["ai_page_toolbar"], anchor="w", pady=(0, 8))
+        button.pack_forget.assert_not_called()
+        button.invoke.assert_not_called()
 
         source_check.return_value = True
         for changed, guidance in (
-            ({"vision_review_rendered_frame": None}, scope_preview._VISION_REVIEW_IN_MONITOR),
             ({"crop_mode": True}, scope_preview._VISION_REVIEW_IN_MONITOR),
             ({"ai_config": SimpleNamespace(provider="ollama_local", modality="vision")}, ""),
             ({"ai_config": SimpleNamespace(provider="custom", modality="text")}, ""),
@@ -580,6 +647,43 @@ class PendingMaskTests(unittest.TestCase):
                 source_check.assert_not_called()
                 button.pack.assert_not_called()
                 button.pack_forget.assert_called_once()
+
+    def test_stale_paused_source_can_navigate_without_restoring_consent_or_sending(self):
+        app, client = self.fixture()
+        app.update(active_page="ai_assist", start_monitoring=Mock(), confirm_monitor_window=Mock())
+        app["_current_visual_source_is_current"].return_value = False
+        app["ai_scope_monitor_button"].winfo_manager.return_value = ""
+        app["show_page"] = Mock(side_effect=lambda page: app.update(active_page=page))
+        install_callbacks(app, ("open_monitor_from_ai_scope",))
+        retained = {name: app[name] for name in (
+            "frame", "photo", "target", "source_label", "source_rect", "source_size",
+            "visual_frame_id", "visual_scope_generation", "vision_masks",
+        )}
+        consent = app["vision_scope_reviewed"]
+        self.assertIs(consent.get(), True)
+
+        app["update_ai_buttons"]()
+        self.assertIs(consent.get(), False)
+        self.assert_vision_state(app, "disabled")
+        app["ai_scope_monitor_button"].pack.assert_called_once_with(
+            before=app["ai_page_toolbar"], anchor="w", pady=(0, 8),
+        )
+        app["show_page"].assert_not_called()
+        app["open_monitor_from_ai_scope"]()
+
+        app["show_page"].assert_called_once_with("monitor")
+        self.assertEqual(app["active_page"], "monitor")
+        self.assertIs(consent.get(), False)
+        for name, value in retained.items():
+            self.assertIs(app[name], value)
+        app["_current_visual_source_is_current"].assert_called_once_with(app["target"], app["source_label"])
+        self.assertEqual(app["root"].mock_calls, [])
+        for name in (
+            "confirm_monitor_window", "start_monitoring", "pause_monitoring", "clear", "show",
+            "prepare_masked_png", "review_ai_request", "Thread",
+        ):
+            app[name].assert_not_called()
+        client.inspect.assert_not_called()
 
     def test_clipped_monitor_preview_requires_another_explicit_consent_click(self):
         app, client = self.fixture()
@@ -1177,6 +1281,8 @@ class EmptyStateActionTests(unittest.TestCase):
             imitation_strategy=Value("PlayStyle"), temporal_runtime_policy=None,
             imitation_strategy_status=Value(""), language=display_language, shell_text=shell_text,
         )
+        # OpenAI-Codex_SourceCode03: use the actual anchor for the restored Home intro.
+        app["home_step_hint_label"] = Mock(name="home_step_hint_label")
         install_callbacks(app, (
             "supplementary_teach_guidance", "pending_teach_guidance", "unavailable_temporal_guidance",
             "current_imitation_guidance", "refresh_imitation_guidance", "refresh_home_onboarding",
@@ -1423,7 +1529,9 @@ class EmptyStateActionTests(unittest.TestCase):
             app["refresh_home_onboarding"]()
             app["refresh_learning_summary"]()
             self.assertTrue(app["home_step_hint"].get().startswith(prefix))
-            self.assertIs(app["home_learning_intro"].pack_options["before"], app["home_teach_link"])
+            self.assertEqual(app["home_learning_intro"].pack_options, {
+                "before": app["home_step_hint_label"], "anchor": "w", "pady": (4, 6),
+            })
             self.assertIsNotNone(app["home_step_guidance"].pack_options)
             self.assertEqual(len(app["learning_summary"].get().splitlines()), 1)
         available.start_supplement.assert_not_called()

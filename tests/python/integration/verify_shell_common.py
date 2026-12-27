@@ -658,8 +658,7 @@ class _ContentSkipProbe:
         if root.focus_displayof() is not heading or _clipped_action_bounds(root, heading) is not None:
             self.fail("SKIP_HEADING_FOCUS", page)
         self.key(heading, "<KeyPress-Tab>", page)
-        if root.focus_displayof() is not first or _clipped_action_bounds(root, first) is not None:
-            self.fail("SKIP_FIRST_CONTROL_FOCUS", page)
+        _check_content_skip_first_focus(root, page, heading, first, visual=visual)
         if page == "monitor":
             if first.current() != -1 or first.get() != "":
                 self.fail("SKIP_MONITOR_PICKER_CHANGED", page)
@@ -676,7 +675,7 @@ class _ContentSkipProbe:
                 self.fail("SKIP_MONITOR_ESCAPE_NOT_HANDLED", page)
 
     def check(self, page):
-        from tkinter import filedialog, messagebox
+        from tkinter import TclError, filedialog, messagebox
         from unittest.mock import patch
         from shadowplayer_worker.app import display_language
         from shadowplayer_worker.practice.visual_play import EmbeddedPlayController
@@ -722,8 +721,15 @@ class _ContentSkipProbe:
                         if book.select() != visual_tab:
                             self.fail("SKIP_CHANGED_LEARNING_TAB", page)
                     finally:
-                        book.select(workspace_tab)
-                        self.settle(page)
+                        # Preserve the route failure if teardown has already destroyed the notebook.
+                        failed = sys.exc_info()[0] is not None
+                        try:
+                            book.select(workspace_tab)
+                        except TclError:
+                            if not failed:
+                                raise
+                        if not failed:
+                            self.settle(page)
                 else:
                     self.check_route(page, skip)
                 if any(mock.called for mock in (open_file, save_file, open_folder, message, start_round)):
@@ -826,17 +832,84 @@ def _focus_empty_state_action(root, name, label):
     return control, _empty_state_action_focus_failure(root, control, name)
 
 
-def _clipped_action_bounds(root, control):
+def _clipped_action_ancestor(root, control):
     # Observe the application's focus scrolling. Do not reposition the page in this check.
     ancestor = control.master
     while ancestor is not None:
         inset = _canvas_inset(ancestor) if ancestor.winfo_class() == "Canvas" else 0
         if not _inside(control, ancestor, inset=inset):
-            return (*_relative_bounds(control, ancestor), inset)
+            return ancestor, (*_relative_bounds(control, ancestor), inset)
         if ancestor is root:
             break
         ancestor = ancestor.master
     return None
+
+
+def _clipped_action_bounds(root, control):
+    clipped = _clipped_action_ancestor(root, control)
+    return clipped[1] if clipped is not None else None
+
+
+# OpenAI-Codex_SourceCode05: report the actual focus and the expected control's clipping independently.
+def _check_content_skip_first_focus(root, page, heading, target, *, visual):
+    from tkinter import TclError
+
+    route = "other"
+    if page == "learning_data":
+        route = "visual" if visual else "workspace"
+
+    try:
+        focused = root.focus_displayof()
+    except (KeyError, TclError):
+        focus = "unknown"
+    else:
+        if focused is target:
+            focus = "target"
+        elif focused is heading:
+            focus = "heading"
+        elif focused is None:
+            focus = "none"
+        else:
+            focus = "other"
+
+    try:
+        clipped = _clipped_action_ancestor(root, target)
+        # Match the shell: a one-pixel edge is not a usable focus rectangle.
+        # OpenAI-Codex_SourceCode05
+        degenerate = min(target.winfo_width(), target.winfo_height()) <= 1
+        if focus == "target" and clipped is None and not degenerate:
+            return
+        if clipped is None:
+            clipping, blocker = "clear", "none"
+            bounds = (*_relative_bounds(target, root), 0)
+        else:
+            ancestor, bounds = clipped
+            clipping = "clipped" if target.winfo_viewable() and ancestor.winfo_viewable() else "unmapped"
+            kind = ancestor.winfo_class()
+            if ancestor is root:
+                blocker = "root"
+            elif kind == "Canvas":
+                blocker = "canvas"
+            elif kind == "TNotebook":
+                blocker = "notebook"
+            elif ancestor.master is not None and ancestor.master.winfo_class() == "TNotebook":
+                blocker = "notebook_pane"
+            else:
+                blocker = "container"
+        if degenerate and clipping != "unmapped":
+            clipping = "degenerate"
+    except TclError:
+        clipping, blocker = "unknown", "unknown"
+        bounds = (0, 0, 0, 0, 0, 0, 0)
+
+    x, y, width, height, ancestor_width, ancestor_height, inset = bounds
+    print(
+        f"CONTENT_SKIP_FIRST_CONTROL_DIAGNOSTIC route={route} focus={focus} "
+        f"clipping={clipping} blocker={blocker} target_xywh={x},{y},{width},{height} "
+        f"ancestor_wh={ancestor_width},{ancestor_height} inset={inset}",
+        flush=True,
+    )
+    _content_skip_failure(root, "SKIP_FIRST_CONTROL_FOCUS", page)
 
 
 def _empty_state_action_focus_failure(root, control, name):
@@ -1426,6 +1499,85 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
         drain()
         require(results == [("search", selected_area, True, True, True), ("cancel", None, True, False, True)],
                 "SEARCH_PICKER_EXPIRY")
+        assert_released(picker, prior)
+
+        # OpenAI-Codex_SourceCode05: use a fresh synthetic ticket and a scaled native preview.
+        ticket_current = True
+        original_results = tuple(results)
+        host.place_configure(width=232)
+        drain()
+        picker, view, translate = start("en-US", anchor_size=(16, 16))
+        canvas = view.canvas
+        control(view.panel, translate("Coordinates")).invoke()
+        write_edges(view, wide_area)
+        drain()
+        preview = canvas.bbox(view.image_item)
+        require(preview is not None and preview[:2] == (0, 0)
+                and 0 < preview[2] < frame_size[0] and 0 < preview[3] < frame_size[1]
+                and _inside(canvas, host) and _inside(canvas, root), "SEARCH_AREA_CLICK_GEOMETRY")
+        width, height = preview[2:]
+        # The frame point is near the right edge, and leaves vertical room to center the smaller area.
+        click_x = 110 * width // frame_size[0]
+        click_y = 70 * height // frame_size[1]
+        frame_y = (2 * click_y + 1) * frame_size[1] // (2 * height)
+        click_area = (wide_area[2] - 40, frame_y - 20, wide_area[2], frame_y + 20)
+        adjusted_area = (*click_area[:2], click_area[2] - 1, click_area[3])
+        restore_button = view.narrow_button
+        search_button = control(view.panel, translate("Search here"))
+        require(_caption_matches(displayed_text(restore_button), translate("Narrow around center"))
+                and restore_button.instate(("!disabled",))
+                and all(entry.winfo_viewable() for entry in view.entries)
+                and displayed_text(view.area_fit_label) == "81 × 65 px · Fits 7 of 7 target scales."
+                and displayed_text(view.help_label) == translate(
+                    "Click the target inside your selection to preview a smaller area. "
+                    "Adjust the coordinates or restore the selection before searching."
+                ), "SEARCH_AREA_CLICK_FIXTURE")
+
+        def expect_selection(bounds, code):
+            require(picker._view is view and current() and tuple(results) == original_results
+                    and tuple(entry.get() for entry in view.entries) == tuple(map(str, bounds))
+                    and canvas.itemcget(view.outline, "state") == "normal", code)
+
+        def preview_and_adjust():
+            for event in ("<ButtonPress-1>", "<ButtonRelease-1>"):
+                canvas.event_generate(event, x=click_x, y=click_y, when="tail")
+            drain()
+            expect_selection(click_area, "SEARCH_AREA_CLICK_PREVIEW")
+            require(bool(canvas.itemcget(view.outline, "dash"))
+                    and restore_button.instate(("!disabled",))
+                    and _caption_matches(displayed_text(restore_button), translate("Restore selection"))
+                    and _inside(restore_button, host) and _inside(restore_button, root)
+                    and displayed_text(view.area_fit_label) == "40 × 40 px · Fits 7 of 7 target scales."
+                    and displayed_text(view.help_label) ==
+                    translate("A match outside the selected area cannot be ruled out."),
+                    "SEARCH_AREA_CLICK_PREVIEW")
+            right_entry = view.entries[2]
+            right_entry.focus_set()
+            right_entry.delete(0, "end")
+            right_entry.insert(0, str(adjusted_area[2]))
+            drain()
+            expect_selection(adjusted_area, "SEARCH_AREA_CLICK_ADJUST")
+            require(root.focus_displayof() is right_entry and bool(canvas.itemcget(view.outline, "dash"))
+                    and search_button.instate(("!disabled",)), "SEARCH_AREA_CLICK_ADJUST")
+
+        preview_and_adjust()
+        restore_button.invoke()
+        drain()
+        expect_selection(wide_area, "SEARCH_AREA_CLICK_RESTORE")
+        require(not canvas.itemcget(view.outline, "dash")
+                and _caption_matches(displayed_text(restore_button), translate("Narrow around center")),
+                "SEARCH_AREA_CLICK_RESTORE")
+
+        preview_and_adjust()
+        search_button.focus_set()
+        drain()
+        require(root.focus_displayof() is search_button and _inside(search_button, host)
+                and _inside(search_button, root), "SEARCH_AREA_CLICK_CONFIRM_FOCUS")
+        prior = resources(view)
+        search_button.invoke()
+        drain()
+        require(tuple(results) == (*original_results, ("search", adjusted_area, True, True, True)),
+                "SEARCH_AREA_CLICK_CONFIRM")
         assert_released(picker, prior)
     except TclError:
         raise ShellCheckFailure("MONITOR", "SEARCH_PICKER_TK_ERROR", root, target="SEARCH_PICKER") from None

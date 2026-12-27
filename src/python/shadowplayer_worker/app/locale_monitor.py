@@ -1076,6 +1076,16 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "在預覽上拖曳，僅在框內搜尋一次。教學區域維持原樣。",
         "在预览上拖动，仅在框内搜索一次。教学区域保持不变。",
     ),
+    (
+        "Click the target inside your selection to preview a smaller area. "
+        "Adjust the coordinates or restore the selection before searching."
+    ): (
+        "Click the target inside your selection to preview a smaller area. "
+        "Adjust the coordinates or restore the selection before searching.",
+        "在所選範圍內點按目標，預覽較小範圍。搜尋前可調整座標或還原選取範圍。",
+        "在所選區域內點選目標，預覽較小區域。搜尋前可調整座標或還原選取區域。",
+        "在所选区域内点击目标，预览较小的区域。搜索前可调整坐标或还原选区。",
+    ),
     "Search here": ("Search here", "在此搜尋", "在此搜尋", "在此搜索"),
     "Coordinates": ("Coordinates", "座標", "座標", "坐标"),
     "Top": ("Top", "上", "上", "上"),
@@ -1212,6 +1222,38 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "僅搜尋所選範圍。",
         "僅搜尋所選區域。",
         "仅搜索所选区域。",
+    ),
+    # OpenAI-Codex_SourceCode01: fixed search-limit reasons for the frame search and area picker.
+    "The search time limit was reached.": (
+        "The search time limit was reached.",
+        "已達搜尋時限。",
+        "已達搜尋時限。",
+        "已达到搜索时限。",
+    ),
+    "Too many candidate positions to check.": (
+        "Too many candidate positions to check.",
+        "候選位置太多，無法全部檢查。",
+        "候選位置太多，無法全部檢查。",
+        "候选位置太多，无法全部检查。",
+    ),
+    "Too many matches to compare in detail.": (
+        "Too many matches to compare in detail.",
+        "相符的結果太多，無法逐一詳細比較。",
+        "相符的結果太多，無法逐一詳細比較。",
+        "匹配项太多，无法逐一详细比较。",
+    ),
+    "A match outside the selected area cannot be ruled out.": (
+        "A match outside the selected area cannot be ruled out.",
+        "無法排除所選範圍以外也有相符結果。",
+        "無法排除所選區域外也有相符結果。",
+        "无法排除所选区域外也有匹配项。",
+    ),
+    # OpenAI-Codex_SourceCode03: the specific limit reason uses the standalone action.
+    "Select a smaller area and search again.": (
+        "Select a smaller area and search again.",
+        "請選取較小範圍後再搜尋。",
+        "請選取較小區域後再搜尋。",
+        "请选择更小的区域后再搜索。",
     ),
     "The search limit was reached. Select a smaller area and search again.": (
         "The search limit was reached. Select a smaller area and search again.",

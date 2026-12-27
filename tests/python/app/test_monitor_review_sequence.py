@@ -54,6 +54,7 @@ _CALLBACKS = (
     "confirm_monitor_window", "allow", "handle_focus_loss", "clear",
     "optional_mask_scope_ready", "update_ai_scope_summary", "update_ai_buttons", "update_export_button",
     "vision_review_image_problem", "update_vision_review_guidance", "monitor_vision_consent_is_visible",
+    "update_monitor_vision_consent_hint", "monitor_capture_selection_is_current",
     "supplementary_teach_guidance", "pending_teach_guidance", "unavailable_temporal_guidance",
     "refresh_learning_summary",
     "refresh_monitor_presentation", "update_monitor_buttons", "show",
@@ -119,6 +120,7 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             # OpenAI-Codex_SourceCode01: leave action-panel behavior to its callback integration tests.
             clear_located_action_review=Mock(), sync_located_action_review=Mock(),
             vision_review_rendered_frame=None, ai_local_model_proof=None,
+            monitor_capture_recovery=[None],
             SearchAreaPicker=search_area_picker.SearchAreaPicker, MAX_CAPTURE_AGE_SECONDS=MAX_CAPTURE_AGE_SECONDS,
             bar_measurement_state=scope_preview.BarMeasurementReviewState(),
             bar_direction_tokens={"Left to right": "left_to_right"},
@@ -188,7 +190,7 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             status live_badge bar_sample_text bar_measurement_status numeric_history_text
             frame_search_status frame_search_label_var screen_review_bounds_text screen_review_status
             ai_scope_summary ai_scope_crop_hint_text ai_text analysis_text scene_category_history_text
-            vision_review_guidance
+            vision_review_guidance monitor_vision_consent_copy
             historical_suggestion_text historical_review_status local_change_status visual_prediction_text
             visual_region_status visual_project_status visual_mouse_strength_var learning_summary
             learning_quality_summary bar_direction_var bar_x_var bar_y_var bar_width_var bar_height_var
@@ -208,7 +210,7 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             preview_stop_button ai_scope_monitor_button ai_mask_tools_button ai_scope_mask_hint
             ai_scope_crop_hint ai_page_toolbar ai_inspect_button ai_page_inspect_button ai_read_button
             ai_page_read_button vision_scope_review_check ai_page_vision_check mask_cancel_button
-            monitor_vision_guidance ai_page_vision_guidance
+            monitor_vision_guidance ai_page_vision_guidance monitor_vision_consent_label
             ai_accept_button ai_page_accept_button ai_reject_button ai_page_reject_button
             review_provenance_choice export_button learning_export_button learning_open_teach_button
             learning_quality_label local_change_save_button local_change_compare_button
@@ -230,6 +232,7 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             app[name].selection.return_value = ()
             app[name].get_children.return_value = ()
         app["picker"].current.return_value = 0
+        app["monitor_vision_consent_label"].winfo_manager.return_value = ""
         app["root"].focus_displayof.return_value = SimpleNamespace(winfo_toplevel=lambda: app["root"])
         app["root"].grab_current.return_value = None
         app["canvas"].winfo_width.return_value = 328
@@ -592,6 +595,66 @@ class MonitorReviewSequenceTests(unittest.TestCase):
                 self.assertIs(app["frame"], retained)
                 self.assertIs(app["target"], self.target)
         app["api"].render.assert_not_called()
+
+    def test_first_capture_recovery_appears_only_after_the_same_selection_is_cleared(self):
+        # OpenAI-Codex_SourceCode03: exercise the real confirmation, clearing and rendering order.
+        app = self.app
+        guide = app["monitor_guide"]
+        self.assertIsNone(guide.update.call_args.kwargs["recovery"])
+        capture = app["api"].render
+        capture.side_effect = OSError("synthetic first capture failure")
+        app["messagebox"].askokcancel.return_value = False
+        app["confirm_monitor_window"]()
+        capture.assert_not_called()
+        self.assertIsNone(guide.update.call_args.kwargs["recovery"])
+
+        observed = []
+
+        def observe(*_args, **options):
+            observed.append(options["recovery"])
+            if options["recovery"] == "capture_failed":
+                self.assertIsNone(app["frame"])
+                self.assertIsNone(app["target"])
+                self.assertIsNone(app["visual_scope_mode"])
+                self.assertFalse(app["preview_running"])
+                self.assertIs(app["vision_scope_reviewed"].get(), False)
+
+        guide.update.side_effect = observe
+        app["messagebox"].askokcancel.return_value = True
+        app["confirm_monitor_window"]()
+        capture.assert_called_once_with(self.target.handle, self.target.size)
+        self.assertIn(None, observed[:-1])
+        self.assertEqual(observed[-1], "capture_failed")
+        self.assertEqual(observed.count("capture_failed"), 1)
+
+        app["picker"].current.return_value = -1
+        app["refresh_monitor_presentation"]()
+        self.assertIsNone(guide.update.call_args.kwargs["recovery"])
+        self.assertEqual(app["monitor_capture_recovery"], [None])
+        app["picker"].current.return_value = 0
+        app["refresh_monitor_presentation"]()
+        self.assertIsNone(guide.update.call_args.kwargs["recovery"])
+        capture.assert_called_once_with(self.target.handle, self.target.size)
+
+    def test_selection_changed_during_failed_capture_has_no_recovery_hint(self):
+        app = self.app
+        app["messagebox"].askokcancel.return_value = True
+
+        def fail_after_selection_change(*_args, **_kwargs):
+            app["picker"].current.return_value = -1
+            raise OSError("synthetic stale capture failure")
+
+        capture = app["api"].render
+        capture.side_effect = fail_after_selection_change
+        app["monitor_guide"].update.reset_mock()
+        app["confirm_monitor_window"]()
+        capture.assert_called_once_with(self.target.handle, self.target.size)
+        updates = app["monitor_guide"].update.call_args_list
+        self.assertTrue(updates)
+        self.assertTrue(all(update.kwargs["recovery"] is None for update in updates))
+        self.assertIsNone(app["frame"])
+        self.assertIs(app["vision_scope_reviewed"].get(), False)
+        self.assertEqual(app["monitor_capture_recovery"], [None])
 
     def test_rendered_vision_frame_is_recorded_after_exclusion_masks(self):
         app = self.app

@@ -38,6 +38,13 @@ _STATUS_MESSAGES = {
     "stale": "The frame or selection changed. The old result was cleared.",
 }
 
+# OpenAI-Codex_SourceCode03: fixed producer reasons are the only limit copy shown.
+_LIMIT_MESSAGES = {
+    "deadline": "The search time limit was reached.",
+    "candidate_limit": "Too many candidate positions to check.",
+    "ranking_limit": "Too many matches to compare in detail.",
+}
+
 
 def _integer(value, name, minimum=0, maximum=_MAX_GENERATION):
     if type(value) is not int or not minimum <= value <= maximum:
@@ -264,10 +271,15 @@ class FrameSearchOutcome:
     elapsed_ms: int
     completed_scales: int
     planned_scales: int
+    limit_reason: _frame_search.SearchLimitReason | None = None
 
     def __post_init__(self):
         if self.status not in _STATUS_MESSAGES:
             raise ValueError("status is not supported")
+        if self.limit_reason is not None and (
+                self.status != "budget_exhausted" or type(self.limit_reason) is not str
+                or self.limit_reason not in _LIMIT_MESSAGES):
+            raise ValueError("limit reason is not supported")
         if not isinstance(self.message, str) or len(self.message) > 512:
             raise ValueError("message is outside the display limit")
         _integer(self.support_count, "support_count", 0, _teaching.MAX_EXAMPLES)
@@ -338,11 +350,11 @@ def _outcome_message(status, support_count, distance, margin, completed, planned
 
 
 def _outcome(status, *, region=None, support_count=0, distance=None, margin=None,
-             elapsed_ms=0, completed_scales=0, planned_scales=0):
+             elapsed_ms=0, completed_scales=0, planned_scales=0, limit_reason=None):
     message = _outcome_message(status, support_count, distance, margin, completed_scales, planned_scales)
     return FrameSearchOutcome(
         status, message, region, support_count, distance, margin,
-        elapsed_ms, completed_scales, planned_scales,
+        elapsed_ms, completed_scales, planned_scales, limit_reason,
     )
 
 
@@ -384,11 +396,18 @@ def _sanitize_search_result(result, snapshot, budget_ms):
         if result.status not in _SEARCH_STATUSES:
             return _outcome("error")
         if result.status not in _SUCCESS_STATUSES:
+            reason = None
+            if result.status == "budget_exhausted":
+                reported_reason = getattr(result, "limit_reason", None)
+                if (type(reported_reason) is str and reported_reason in _LIMIT_MESSAGES
+                        and (reported_reason != "deadline" or elapsed >= budget_ms)):
+                    reason = reported_reason
             return _outcome(
                 result.status,
                 elapsed_ms=elapsed,
                 completed_scales=completed,
                 planned_scales=planned,
+                limit_reason=reason,
             )
         if (planned == 0 or completed != planned
                 or coverage.coarse_grid_exhaustive is not True
@@ -628,6 +647,7 @@ class FrameSearchCoordinator:
                 self._serial += 1
                 self._visible = _outcome(
                     "budget_exhausted", elapsed_ms=self._budget_ms,
+                    limit_reason="deadline" if now is not None and now >= state.started_at else None,
                 )
                 self._drain_results_locked()
                 return FrameSearchUpdate(token, "complete", self._visible)
@@ -688,12 +708,17 @@ def format_outcome_details(
             "Search coverage completed {0} of {1} scales.", translate,
             outcome.completed_scales, outcome.planned_scales,
         )
+    if outcome.status == "budget_exhausted":
+        if outcome.limit_reason is not None:
+            message += " " + _message(_LIMIT_MESSAGES[outcome.limit_reason], translate)
+            message += " " + _message("Select a smaller area and search again.", translate)
+        elif translate is not None or search_region is not None:
+            message += " " + _message(
+                "The search limit was reached. Select a smaller area and search again.", translate,
+            )
     if search_region is not None:
         message = _message("Selected area only.", translate) + " " + message
-    if outcome.status == "budget_exhausted" and (translate is not None or search_region is not None):
-        message += " " + _message(
-            "The search limit was reached. Select a smaller area and search again.", translate,
-        )
+        message += " " + _message("A match outside the selected area cannot be ruled out.", translate)
     return message
 
 

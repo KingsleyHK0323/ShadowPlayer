@@ -26,6 +26,39 @@ class SearchAreaGuideTests(unittest.TestCase):
                 self.assertEqual(plan, AreaPlan(*size, total, total, narrowed))
                 self.assertEqual(plan_search_area(plan.narrowed, anchor).fitting_scales, total)
 
+    # OpenAI-Codex_SourceCode04: test absolute pixel centers and inward edge clamping.
+    def test_click_center_keeps_exact_dimensions_and_scale_fit_at_every_edge(self):
+        bounds = (100, 50, 580, 400)
+        anchor = (64, 64)
+        for center, expected in (
+            ((340, 225), (260, 145, 420, 305)),
+            ((100, 50), (100, 50, 260, 210)),
+            ((579, 50), (420, 50, 580, 210)),
+            ((100, 399), (100, 240, 260, 400)),
+            ((579, 399), (420, 240, 580, 400)),
+        ):
+            with self.subTest(center=center):
+                plan = plan_search_area(bounds, anchor, center=center)
+                self.assertEqual(plan.narrowed, expected)
+                self.assertEqual(plan.fitting_scales, len(SCOPED_SEARCH_SCALES))
+                self.assertEqual(plan_search_area(expected, anchor).fitting_scales, plan.fitting_scales)
+
+    def test_click_center_respects_half_open_selection_and_existing_limits(self):
+        bounds, anchor = (17, 29, 74, 310), (64, 64)
+        plan = plan_search_area(bounds, anchor, center=(73, 309))
+        self.assertEqual(plan.narrowed, (17, 150, 74, 310))
+        self.assertEqual(plan_search_area(plan.narrowed, anchor).fitting_scales, 2)
+        for center in ((16, 100), (74, 100), (30, 28), (30, 310)):
+            with self.subTest(center=center):
+                self.assertIsNone(plan_search_area(bounds, anchor, center=center).narrowed)
+        for center in ((True, 100), (30, 29.0), (30,), [30, 29]):
+            with self.subTest(center=center), self.assertRaises(ValueError):
+                plan_search_area(bounds, anchor, center=center)
+        self.assertIsNone(plan_search_area((0, 0, 47, 500), anchor, center=(10, 200)).narrowed)
+        self.assertIsNone(plan_search_area((0, 0, 160, 160), anchor, center=(10, 20)).narrowed)
+        with self.assertRaisesRegex(ValueError, "intersect"):
+            plan_search_area((0, 0, 480, 350), anchor, center=(400, 300), masks=((0, 0, 1, 1),))
+
     def test_narrow_area_keeps_the_short_axis_and_original_fitting_scales(self):
         anchor = (64, 64)
         plan = plan_search_area((17, 29, 74, 310), anchor)
