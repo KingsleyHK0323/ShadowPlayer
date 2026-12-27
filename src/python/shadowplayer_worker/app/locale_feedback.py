@@ -239,6 +239,23 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "本機端點回傳無效或不支援的模型中繼資料，或回應超出限制。未送出聊天請求。資料沒有變更。",
         "本地端点返回无效或不支持的模型元数据，或响应超出限制。未发送聊天请求。数据未更改。",
     ),
+    # OpenAI-Codex_SourceCode03: distinguish a missing model from an ambiguous selection.
+    "The selected model was not found in the local model list. "
+        "Refresh the list and check the model name and tag. No chat request was sent. No data was changed.": (
+        "The selected model was not found in the local model list. "
+        "Refresh the list and check the model name and tag. No chat request was sent. No data was changed.",
+        "本機模型清單沒有相符項目。請重新列出本機模型，核對模型名稱和標籤。未發出聊天請求。資料沒有變更。",
+        "本機模型清單中沒有相符的項目。請重新列出本機模型，確認模型名稱與標籤。未送出聊天請求。資料沒有變更。",
+        "本地模型列表中没有匹配项。请重新列出本地模型，核对模型名称和标签。未发送聊天请求。数据未更改。",
+    ),
+    "More than one model entry matched the local selection. "
+        "Refresh the local model list and choose a unique name with its tag. No chat request was sent. No data was changed.": (
+        "More than one model entry matched the local selection. "
+        "Refresh the local model list and choose a unique name with its tag. No chat request was sent. No data was changed.",
+        "本機模型清單有多個相符項目。請重新列出本機模型，選擇唯一且含標籤的完整名稱。未發出聊天請求。資料沒有變更。",
+        "本機模型清單中有多個相符的項目。請重新列出本機模型，選擇唯一且包含標籤的完整名稱。未送出聊天請求。資料沒有變更。",
+        "本地模型列表中有多个匹配项。请重新列出本地模型，选择唯一且包含标签的完整名称。未发送聊天请求。数据未更改。",
+    ),
     "No unique verified matching model was found in the installed model list. No chat request was sent. No data was changed.": (
         "No unique verified matching model was found in the installed model list. No chat request was sent. No data was changed.",
         "在已安裝模型清單中找不到唯一可核實的相符模型。未發出聊天請求。資料沒有變更。",

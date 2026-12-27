@@ -585,7 +585,8 @@ def _page_from_title(root, shell, title: str, stage: str):
         headings = [
             widget for widget in _widgets(page)
             if widget.winfo_class() == "TLabel" and widget.winfo_toplevel() is root
-            and str(widget.cget("style")) == "Title.TLabel"
+            # OpenAI-Codex_SourceCode05: this page registers its existing heading.
+            and str(widget.cget("style")) == "ContentHeading.Title.TLabel"
             and widget.winfo_ismapped() == 1 and widget.winfo_viewable() == 1
             and _caption_matches(displayed_text(widget), title)
         ]

@@ -15,6 +15,7 @@ from shadowplayer_worker.privacy import privacy_notice
 # Signature: OpenAI-Codex_SourceCode05
 # Signature: OpenAI-Codex_SourceCode04
 # Signature: OpenAI-Codex_SourceCode03
+# Signature: OpenAI-Codex_SourceCode02
 
 _NAVIGATION_FOCUS_KEYS = ("Up", "Down", "Home", "End")
 _TK_LOCK_MASK = 0x0002
@@ -118,6 +119,49 @@ def _reveal_on_canvas(canvas, widget):
         pass
 
 
+def _content_canvas_inset(container):
+    if isinstance(container, tk.Canvas):
+        return sum(container.winfo_pixels(container.cget(option))
+                   for option in ("borderwidth", "highlightthickness"))
+    return 0
+
+
+def _content_rect_visible(widget, container):
+    if not widget.winfo_viewable() or not container.winfo_viewable():
+        return False
+    inset = _content_canvas_inset(container)
+    left = widget.winfo_rootx() - container.winfo_rootx()
+    top = widget.winfo_rooty() - container.winfo_rooty()
+    width, height = widget.winfo_width(), widget.winfo_height()
+    return (width > 1 and height > 1
+            and inset <= left <= container.winfo_width() - width - inset
+            and inset <= top <= container.winfo_height() - height - inset)
+
+
+def _center_content_in_canvas(canvas, widget):
+    bounds = canvas.bbox("all")
+    inset = _content_canvas_inset(canvas)
+    width = canvas.winfo_width() - 2 * inset
+    height = canvas.winfo_height() - 2 * inset
+    widget_width, widget_height = widget.winfo_width(), widget.winfo_height()
+    if not bounds or width < widget_width or height < widget_height:
+        return False
+    left, top, right, bottom = bounds
+    if left >= right or top >= bottom:
+        return False
+    for start, size, visible, span, lower, upper, move in (
+        (canvas.canvasx(widget.winfo_rootx() - canvas.winfo_rootx()),
+         widget_width, canvas.canvasx(inset), width, left, right, canvas.xview_moveto),
+        (canvas.canvasy(widget.winfo_rooty() - canvas.winfo_rooty()),
+         widget_height, canvas.canvasy(inset), height, top, bottom, canvas.yview_moveto),
+    ):
+        if start < visible or start + size > visible + span:
+            # Aim inside the full-visibility interval even when Tk quantizes scroll steps.
+            center = start - (span - size) / 2
+            move(max(0.0, min(1.0, (center - lower) / (upper - lower))))
+    return True
+
+
 # OpenAI-Codex_SourceCode01
 class _ScrollPage:
     """Reflow to the viewport, retaining horizontal access for fixed-size canvases."""
@@ -191,6 +235,9 @@ class DesktopShell:
     def __init__(self, root, page_labels, *, on_page, on_settings, on_profile, icon=None):
         self.root = root
         self._active = None
+        self._content_targets = {}
+        self._content_skip_allowed = None
+        self._content_move_active = False
         self._nav_visible = True
         self._nav_manually_set = False
         self._sidebar_width = None
@@ -213,13 +260,22 @@ class DesktopShell:
         self.shell.pack(fill="both", expand=True)
         self.shell.columnconfigure(1, weight=1)
         self.shell.rowconfigure(1, weight=1)
-        header = ttk.Frame(self.shell, style="Panel.TFrame", padding=(8, 4))
+        self._shell_header = header = ttk.Frame(self.shell, style="Panel.TFrame", padding=(8, 4))
         header.grid(row=0, column=0, columnspan=2, sticky="ew")
         self._nav_toggle = ttk.Button(
             header, text=shell_text("Collapse navigation", self._language),
             command=self._toggle_navigation,
         )
-        self._nav_toggle.pack(side="left")
+        self._nav_toggle.grid(row=0, column=0, sticky="w")
+        self._content_skip = ttk.Button(
+            header, name="skip_to_content", text=shell_text("Skip to content", self._language),
+            command=self._skip_to_content,
+        )
+        self._content_skip.grid(row=0, column=1, sticky="w", padx=(6, 0))
+        self._content_skip.state(("disabled",))
+        self._content_header_stacked = False
+        header.bind("<Configure>", self._layout_content_header, add="+")
+        header.bind("<<ThemeChanged>>", self._layout_content_header, add="+")
         self.sidebar = ttk.Frame(self.shell, style="Panel.TFrame", padding=_SIDEBAR_PADDING, width=1)
         self.sidebar.grid(row=1, column=0, sticky="nsew", padx=_SIDEBAR_PAD_X, pady=8)
         # The sidebar's capped request owns its width. Its children fill the space it receives.
@@ -439,6 +495,7 @@ class DesktopShell:
 
     def _layout_navigation(self, width):
         self._refresh_navigation_caption()
+        self._layout_content_header()
         if self._nav_visible:
             self.sidebar.grid()
             self.host.grid_configure(column=1, columnspan=1, padx=(0, 8))
@@ -488,6 +545,8 @@ class DesktopShell:
         previous_language = self._language
         self._language = code
         self._refresh_navigation_caption()
+        self._content_skip.configure(text=shell_text("Skip to content", code))
+        self._layout_content_header()
         parents = set()
         for widget, source in self._localized:
             try:
@@ -529,6 +588,167 @@ class DesktopShell:
         # Keep keyboard activation on navigation, including the initial page.
         focus_target = self.nav_buttons[page] if self._nav_visible else self._nav_toggle
         focus_target.focus_set()
+        self.refresh_content_skip()
+
+    def _layout_content_header(self, _event=None):
+        """Keep both native captions intact when the second button needs its own row."""
+        width = self._shell_header.winfo_width()
+        if type(width) is not int or width <= 1:
+            return
+        needed = self._nav_toggle.winfo_reqwidth() + self._content_skip.winfo_reqwidth() + 6 + 16
+        stacked = width < needed
+        if stacked == self._content_header_stacked:
+            return
+        self._content_header_stacked = stacked
+        if stacked:
+            self._content_skip.grid_configure(row=1, column=0, columnspan=2, padx=0, pady=(4, 0))
+        else:
+            self._content_skip.grid_configure(row=0, column=1, columnspan=1, padx=(6, 0), pady=0)
+
+    def register_content_target(self, page, heading, *, first_control, viewport=None):
+        """Register the page's existing heading and a live resolver for its safe first control."""
+        if (page not in self.page_frames or page in self._content_targets or not callable(first_control)
+                or not isinstance(heading, ttk.Label) or not _descendant(heading, self.page_frames[page])
+                or (viewport is not None and (
+                    not isinstance(viewport, tk.Canvas)
+                    or not _descendant(viewport, self.page_frames[page])
+                    or not _descendant(heading, viewport)
+                ))):
+            raise ValueError("Invalid content focus target")
+        heading.configure(style="ContentHeading.Title.TLabel", takefocus=False)
+        self._content_targets[page] = (heading, first_control, viewport)
+        heading.bind("<KeyPress-Tab>", self._tab_from_content_heading, add="+")
+
+        def unregister(event):
+            if event.widget is heading:
+                self._content_targets.pop(page, None)
+                self.refresh_content_skip()
+
+        heading.bind("<Destroy>", unregister, add="+")
+        self.refresh_content_skip()
+
+    def set_content_skip_allowed(self, predicate):
+        """Set the UI owner's read-only permission check and refresh the header button."""
+        self._content_skip_allowed = predicate
+        self.refresh_content_skip()
+
+    def _can_skip_content(self, page):
+        if (page is None or page != self._active or page not in self._content_targets
+                or self.page_frames.keys() != self._content_targets.keys()):
+            return False
+        try:
+            return self._content_skip_allowed is not None and self._content_skip_allowed() is True
+        except Exception:
+            return False
+
+    def refresh_content_skip(self):
+        """Reflect the current permission without changing focus."""
+        try:
+            self._content_skip.state(("!disabled",) if self._can_skip_content(self._active) else ("disabled",))
+        except tk.TclError:
+            pass
+
+    def _content_focus_anchor(self):
+        focused = self.root.focus_displayof()
+        if (focused is None or not focused.winfo_viewable()
+                or focused.winfo_toplevel() is not self.root or self.root.grab_current() is not None):
+            return None
+        stack = self.root.tk.splitlist(self.root.tk.call("wm", "stackorder", str(self.root)))
+        return focused if tuple(map(str, stack)) == (str(self.root),) else None
+
+    def _skip_to_content(self):
+        self._move_content_focus(to_first=False)
+
+    def _tab_from_content_heading(self, event):
+        entry = self._content_targets.get(self._active)
+        if entry is None or event.widget is not entry[0]:
+            return None
+        try:
+            if self._unmodified_navigation_key(event) and self._move_content_focus(to_first=True):
+                return "break"
+        except tk.TclError:
+            pass
+        return None
+
+    def _move_content_focus(self, *, to_first):
+        if self._content_move_active:
+            return False
+        self._content_move_active = True
+        try:
+            return self._perform_content_focus(to_first=to_first)
+        except Exception:
+            # External widget resolvers and destroyed Tk objects cannot grant a focus move.
+            return False
+        finally:
+            self._content_move_active = False
+
+    def _perform_content_focus(self, *, to_first):
+        page = self._active
+        if not self._can_skip_content(page):
+            return False
+        entry = self._content_targets[page]
+        heading, first_control, viewport = entry
+        anchor = self._content_focus_anchor()
+        if (anchor is None or (to_first and anchor is not heading)
+                or (not to_first and (not self._content_skip.winfo_viewable()
+                                      or self._content_skip.instate(("disabled",))))):
+            return False
+
+        page_frame = self.page_frames[page]
+        destination = first_control() if to_first else heading
+
+        def current():
+            return (self._content_targets.get(page) is entry and self._can_skip_content(page)
+                    and self._content_focus_anchor() is anchor)
+
+        def valid_target():
+            if (destination is None or not _descendant(destination, page_frame)
+                    or (viewport is not None and not _descendant(destination, viewport))
+                    or not destination.winfo_viewable() or destination.winfo_toplevel() is not self.root):
+                return False
+            return not to_first or (
+                destination is not heading
+                and str(destination.cget("takefocus")).lower() not in ("0", "false")
+                and ("state" not in destination.keys() or str(destination.cget("state")) != "disabled")
+                and (not isinstance(destination, ttk.Widget) or not destination.instate(("disabled",)))
+            )
+
+        if not current() or not valid_target() or not self._reveal_content_target(destination, page_frame, current):
+            return False
+        if (to_first and first_control() is not destination) or not valid_target() or not current():
+            return False
+        destination.focus_set()
+        return self.root.focus_displayof() is destination
+
+    def _reveal_content_target(self, widget, page_frame, current):
+        """Reveal through the actual ancestor canvases, checking the final clipped rectangle."""
+        ancestors = []
+        parent = widget.master
+        while parent is not None:
+            ancestors.append(parent)
+            if parent is self.root:
+                break
+            parent = parent.master
+        if page_frame not in ancestors or not ancestors or ancestors[-1] is not self.root:
+            return False
+        for parent in ancestors:
+            if not isinstance(parent, tk.Canvas) or _content_rect_visible(widget, parent):
+                continue
+            if not current() or not _center_content_in_canvas(parent, widget):
+                return False
+            # Let Tk apply this scroll's coordinates before inspecting an outer canvas.
+            # Idle handlers may change the page or focus, so revalidate after each pass.
+            self.root.update_idletasks()
+            if not current() or not _content_rect_visible(widget, parent):
+                return False
+        return all(_content_rect_visible(widget, parent) for parent in ancestors)
+
+    def _unmodified_navigation_key(self, event):
+        if not event.state & ~_TK_LOCK_MASK:
+            return True
+        windowing_system = self.root.tk.call("tk", "windowingsystem")
+        lock_mask = _TK_LOCK_MASK | _TK_ADDITIONAL_LOCK_MASKS.get(windowing_system, 0)
+        return not event.state & ~lock_mask
 
     def _move_navigation_focus(self, event):
         """Move focus among page buttons and let the existing FocusIn handler reveal it."""
@@ -536,11 +756,8 @@ class DesktopShell:
             return None
         widget = event.widget
         try:
-            if event.state & ~_TK_LOCK_MASK:
-                windowing_system = self.root.tk.call("tk", "windowingsystem")
-                lock_mask = _TK_LOCK_MASK | _TK_ADDITIONAL_LOCK_MASKS.get(windowing_system, 0)
-                if event.state & ~lock_mask:
-                    return None
+            if not self._unmodified_navigation_key(event):
+                return None
             if (
                 self.root.focus_get() is not widget
                 or widget.winfo_toplevel() is not self.root
@@ -664,6 +881,7 @@ class DesktopShell:
 _SHELL_TEXT = {
     "Collapse navigation": ("Collapse navigation", "收合導覽", "收合導覽", "收起导航"),
     "Expand navigation": ("Expand navigation", "展開導覽", "展開導覽", "展开导航"),
+    "Skip to content": ("Skip to content", "跳至內容", "跳至內容", "跳至内容"),
     "Home": ("Home", "首頁", "首頁", "首页"),
     "Game Monitor": ("Game Monitor", "遊戲監察", "遊戲監控", "游戏监控"),
     "Teach": ("Teach", "示範教學", "示範教學", "示范教学"),

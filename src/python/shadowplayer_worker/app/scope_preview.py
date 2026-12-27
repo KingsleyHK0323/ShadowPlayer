@@ -1170,6 +1170,46 @@ def verify_exported_bytes(path, expected):
     return "verified" if len(actual) == len(expected) and actual == expected else "mismatch"
 
 
+def learning_zip_export_guide_problem(model, examples, *, wants_playstyle, has_visual_projects, include_review,
+                                      missing_log, selected_strategy, temporal_checkpoint, busy):
+    """Check the in-memory learning ZIP selection without preparing or writing a package."""
+    # OpenAI-Codex_SourceCode01
+    if busy:
+        return "Wait for the current learning operation to finish before exporting a ZIP."
+    model_ready = getattr(model, "ready", False) is True
+    includes_playstyle = wants_playstyle and model_ready
+    if include_review and not includes_playstyle:
+        return (
+            "Round status and AI mode require a selected, trained PlayStyle. "
+            "Clear the option or select a trained model."
+        )
+    if not includes_playstyle and not has_visual_projects:
+        if not model_ready:
+            return "Train a PlayStyle model in Teach, or load a compatible learning ZIP."
+        return "Select Learning data or Model to include PlayStyle in the ZIP."
+    if missing_log:
+        return "There is no monitor or AI review activity to export."
+    if not includes_playstyle:
+        return ""
+    if selected_strategy == "Temporal" and temporal_checkpoint is None:
+        return "Load a compatible Temporal ZIP, or manually select PlayStyle in Imitate before exporting."
+    try:
+        ready, recorded, trained = learning_model_row_snapshot(model)
+        if include_review and not any(
+                item.round_completed is not None or item.ai_mode in ("local", "cloud") for item in examples):
+            return "No recorded round status or AI mode is available. Clear the option to export the ordinary ZIP."
+        if ready and learning_export_rows_align(recorded, trained, examples) and len(examples) == model.sample_count:
+            if selected_strategy == "PlayStyle":
+                return ""
+            if selected_strategy == "Temporal":
+                if temporal_export_mapping(temporal_checkpoint.to_dict(), trained, examples):
+                    return ""
+                return "Load a compatible Temporal ZIP, or manually select PlayStyle in Imitate before exporting."
+    except (AttributeError, MemoryError, OSError, RuntimeError, TypeError, ValueError):
+        pass
+    return "The current PlayStyle samples could not be verified for export."
+
+
 def learning_export_rows_align(recorded, trained, examples):
     """Require exact row order and typed actions before a learning ZIP is offered."""
     try:
@@ -6384,6 +6424,7 @@ def main(argv=None, *, _dpi_context_active=False):
     learning_page = page_frames["learning_data"]
 
     feature_page_content = {}
+    content_headings = {}
     feature_shell_padding, feature_content_padding = 18, 14
     for page, title, subtitle in (
         ("teach", "Teach · Signal Catch", "Learn only from actions delivered to the in-app practice canvas."),
@@ -6395,7 +6436,9 @@ def main(argv=None, *, _dpi_context_active=False):
         shell.pack(fill="both", expand=True)
         header = ttk.Frame(shell, style="Panel.TFrame", padding=12)
         header.pack(fill="x", pady=(0, 8))
-        ttk.Label(header, text=title, style="Title.TLabel").pack(anchor="w")
+        heading = ttk.Label(header, text=title, style="Title.TLabel", takefocus=False)
+        heading.pack(anchor="w")
+        content_headings[page] = heading
         ttk.Label(header, text=subtitle, style="Muted.TLabel").pack(anchor="w", pady=(3, 0))
         content = ttk.Frame(shell, style="Panel.TFrame", padding=feature_content_padding)
         content.pack(fill="both", expand=True)
@@ -6415,7 +6458,9 @@ def main(argv=None, *, _dpi_context_active=False):
     home_center.rowconfigure(1, weight=1)
     home_header = ttk.Frame(home_center, style="Panel.TFrame")
     home_header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
-    ttk.Label(home_header, text="Home", style="Title.TLabel").pack(anchor="w")
+    home_heading = ttk.Label(home_header, text="Home", style="Title.TLabel", takefocus=False)
+    home_heading.pack(anchor="w")
+    content_headings["home"] = home_heading
     ttk.Label(
         home_header, text="Project overview and local previews", style="Muted.TLabel",
         wraplength=680, justify="left",
@@ -6468,6 +6513,11 @@ def main(argv=None, *, _dpi_context_active=False):
         wraplength=650, justify="left",
     )
     home_learning_intro.pack(anchor="w", pady=(4, 6))
+    home_step_hint = tk.StringVar()
+    home_step_hint_label = ttk.Label(
+        home_learning_card, textvariable=home_step_hint, wraplength=650, justify="left",
+    )
+    home_step_hint_label.pack(anchor="w", pady=(4, 4))
     home_teach_link = ttk.Button(home_learning_card, command=lambda: follow_training_guide("home", "teach"))
     for label, button in (
         ("1. Teach", home_teach_link),
@@ -6478,9 +6528,6 @@ def main(argv=None, *, _dpi_context_active=False):
     ):
         button.pack(fill="x", pady=2)
         desktop_shell.localize(button, label, language.current())
-    home_step_hint = tk.StringVar()
-    ttk.Label(home_learning_card, textvariable=home_step_hint, wraplength=650,
-              justify="left").pack(anchor="w", pady=(4, 0))
     home_step_guidance = ttk.Label(home_learning_card, wraplength=650, justify="left")
     home_step_guidance.pack(anchor="w", pady=(2, 0))
     desktop_shell.localize(
@@ -6551,7 +6598,7 @@ def main(argv=None, *, _dpi_context_active=False):
             home_step_hint.set(language.lines(guidance))
             return
         if not home_learning_intro.winfo_manager():
-            home_learning_intro.pack(before=home_teach_link, anchor="w", pady=(4, 6))
+            home_learning_intro.pack(before=home_step_hint_label, anchor="w", pady=(4, 6))
         if not home_step_guidance.winfo_manager():
             home_step_guidance.pack(anchor="w", pady=(2, 0))
         hint = (
@@ -6699,6 +6746,7 @@ def main(argv=None, *, _dpi_context_active=False):
     visual_prediction_binding = None
     one_direction_action_panel = None
     one_direction_focus_handoff = [False]
+    direction_review_active = False
     one_direction_clear_message = [None]
     one_direction_clear_result = [None]
     one_direction_buttons = {}
@@ -6845,7 +6893,9 @@ def main(argv=None, *, _dpi_context_active=False):
 
     center_header = ttk.Frame(center, style="Panel.TFrame")
     center_header.pack(fill="x")
-    ttk.Label(center_header, text="Game Monitor", style="Title.TLabel").pack(anchor="w")
+    monitor_heading = ttk.Label(center_header, text="Game Monitor", style="Title.TLabel", takefocus=False)
+    monitor_heading.pack(anchor="w")
+    content_headings["monitor"] = monitor_heading
     live_badge = tk.StringVar(value=monitor_ui.text("badge_stopped", language.current()))
     monitor_badge_label = ttk.Label(center_header, textvariable=live_badge,
                                     style="Status.TLabel", justify="left")
@@ -6888,13 +6938,13 @@ def main(argv=None, *, _dpi_context_active=False):
     for direction_label in ("Up", "Down", "Left", "Right"):
         one_direction_buttons[direction_label] = ttk.Button(
             one_direction_manual_row, text=direction_label,
-            command=lambda value=direction_label: prepare_selected_window_direction(value),
+            command=lambda value=direction_label: review_direction_with_focus_guard(value),
             state="disabled",
         )
         one_direction_buttons[direction_label].pack(side="left", expand=True, fill="x", padx=2)
     one_direction_keyboard_button = ttk.Button(
         one_direction_panel_frame, text="Use keyboard suggestion",
-        command=lambda: prepare_selected_window_direction("keyboard"), state="disabled",
+        command=lambda: review_direction_with_focus_guard("keyboard"), state="disabled",
     )
     one_direction_keyboard_button.pack(fill="x", pady=(4, 0))
     ttk.Label(
@@ -7848,10 +7898,18 @@ def main(argv=None, *, _dpi_context_active=False):
     learning_tabs.add(visual_data_content, text="Visual teaching projects")
     learning_summary = tk.StringVar(value="No Signal Catch demonstration is loaded or trained yet.")
     ttk.Label(learning_content, text="CURRENT LOCAL DEMONSTRATION", style="Section.TLabel").pack(anchor="w")
-    ttk.Button(learning_content, text="Privacy & local file use…",
-               command=lambda: open_about()).pack(anchor="w", pady=(2, 6))
-    ttk.Label(learning_content, textvariable=learning_summary, wraplength=1160,
-              justify="left").pack(anchor="w", pady=(5, 10))
+    learning_privacy_button = ttk.Button(
+        learning_content, text="Privacy & local file use…", command=lambda: open_about(),
+    )
+    learning_privacy_button.pack(anchor="w", pady=(2, 6))
+    home_export_guide_revision = [None]
+    home_export_note = ttk.Label(
+        learning_content, style="Status.TLabel", wraplength=640, justify="left",
+    )
+    learning_summary_label = ttk.Label(
+        learning_content, textvariable=learning_summary, wraplength=1160, justify="left",
+    )
+    learning_summary_label.pack(anchor="w", pady=(5, 10))
     learning_open_teach_button = ttk.Button(
         learning_content, name="learning_open_teach", text="Open Teach",
         command=lambda: follow_training_guide("learning_data", "teach", navigate=open_teach_from_learning),
@@ -14929,6 +14987,19 @@ def main(argv=None, *, _dpi_context_active=False):
         if not (preserve_pending_message and state is not None and state.pending):
             one_direction_status.set(hint if message is None else message)
 
+    def review_direction_with_focus_guard(choice):
+        # Keep shell navigation out of the entire confirmation and dispatch sequence.
+        nonlocal direction_review_active
+        if direction_review_active:
+            return
+        direction_review_active = True
+        try:
+            on_embedded_activity_changed()
+            prepare_selected_window_direction(choice)
+        finally:
+            direction_review_active = False
+            on_embedded_activity_changed()
+
     def prepare_selected_window_direction(choice):
         panel = one_direction_action_panel
         if panel is None:
@@ -18351,9 +18422,49 @@ def main(argv=None, *, _dpi_context_active=False):
         else:
             show_page(page)
 
-    def training_guide_focus_target(page):
+    def home_export_guide_problem():
+        try:
+            selected_visual_snapshot = visual_project_export_snapshot(
+                visual_projects, visual_export_tree.selection() if visual_export_tree is not None else (),
+            )
+        except ValueError:
+            return "Review the selected visual projects before exporting."
+        return learning_zip_export_guide_problem(
+            model, review_examples,
+            wants_playstyle=bool(export_training.get() or export_model.get()),
+            has_visual_projects=bool(selected_visual_snapshot),
+            include_review=export_review_provenance.get(),
+            missing_log=export_log.get() and not (log_lines or ai_reviews.records),
+            selected_strategy=imitation_strategy.get(),
+            temporal_checkpoint=temporal_policy,
+            busy=export_operation_active[0] or learning_zip_load_active[0]
+            or comparison_busy or teach_round_busy or teach_round_active,
+        )
+
+    def refresh_home_export_guide(*_args):
+        if (active_page != "learning_data" or home_export_guide_revision[0] != frame_search_page_revision
+                or learning_tabs.select() != str(learning_content)):
+            if home_export_note.winfo_manager():
+                home_export_note.pack_forget()
+            return
+        from shadowplayer_worker.app.training_ui import training_text
+
+        problem = home_export_guide_problem()
+        if not problem:
+            if home_export_note.winfo_manager():
+                home_export_note.pack_forget()
+            return
+        home_export_note.configure(text=training_text(problem, language.current()))
+        if not home_export_note.winfo_manager():
+            home_export_note.pack(before=learning_summary_label, fill="x", pady=(4, 4))
+
+    def training_guide_focus_target(page, *, source_page):
         if page == "learning_data":
-            if learning_tabs.select() == str(learning_content) and unavailable_temporal_guidance():
+            if learning_tabs.select() != str(learning_content):
+                return None
+            if source_page == "home":
+                return learning_export_button if not home_export_guide_problem() else None
+            if source_page == "imitate" and unavailable_temporal_guidance():
                 return learning_load_button
             return None
         if page != "teach" or teach_round_active or teach_round_busy:
@@ -18367,6 +18478,9 @@ def main(argv=None, *, _dpi_context_active=False):
                 return teach_supplement_start_button
             return None
 
+        return initial_teach_content_control()
+
+    def initial_teach_content_control():
         # The embedded Teach controller owns this existing localized Tk button.
         from shadowplayer_worker.app.training_ui import training_text
 
@@ -18418,11 +18532,15 @@ def main(argv=None, *, _dpi_context_active=False):
             navigate_from_training_guide(source_page, page)
         else:
             navigate()
+        if active_page != page or frame_search_page_revision != revision + 1:
+            return
+        home_export_guide = source_page == "home" and page == "learning_data"
+        if home_export_guide:
+            home_export_guide_revision[0] = frame_search_page_revision
+            refresh_home_export_guide()
         if not had_owned_focus:
             return
         root._shadowplayer_guide_outcome = "NOT_CURRENT"
-        if active_page != page or frame_search_page_revision != revision + 1:
-            return
 
         # OpenAI-Codex_SourceCode01: only replace the focus assigned by this page transition.
         navigation = desktop_shell.nav_buttons[page]
@@ -18438,11 +18556,20 @@ def main(argv=None, *, _dpi_context_active=False):
             return focused is anchor
 
         def focus_state():
+            export_state = None
+            if home_export_guide:
+                selected_names = visual_export_tree.selection() if visual_export_tree is not None else ()
+                selected_projects = tuple((name, visual_projects.get(name)) for name in selected_names)
+                export_state = (
+                    export_review_epoch[0], id(temporal_policy), id(review_examples),
+                    tuple((name, id(project), id(getattr(project, "examples", None)))
+                          for name, project in selected_projects),
+                )
             return (
                 teach_round_revision, teach_round_serial, teach_round_active, teach_round_busy,
                 getattr(model, "sample_count", 0), getattr(model, "ready", False),
                 imitation_strategy.get(), numeric_selection_epoch[0], language.current(),
-                learning_tabs.select() if page == "learning_data" else None,
+                learning_tabs.select() if page == "learning_data" else None, export_state,
             )
 
         def target_is_available(target):
@@ -18454,7 +18581,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
         try:
             expected_state = focus_state()
-            target = training_guide_focus_target(page)
+            target = training_guide_focus_target(page, source_page=source_page)
             if target is None:
                 root._shadowplayer_guide_outcome = "TARGET_NOT_FOUND"
                 return
@@ -18463,7 +18590,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 return (active_page == page and frame_search_page_revision == revision + 1
                         and owns_navigation(owned_focus()) and model is expected_model
                         and pending_teach_outcome is expected_pending and temporal_runtime_policy is expected_runtime
-                        and focus_state() == expected_state and target_is_available(target))
+                        and focus_state() == expected_state and target_is_available(target)
+                        and (not home_export_guide or not home_export_guide_problem()))
 
             def reveal(control, *, current):
                 if page == "teach":
@@ -24477,6 +24605,39 @@ def main(argv=None, *, _dpi_context_active=False):
         monitor_tool_buttons.append(button)
     for label, command in (("Load local learning ZIP…", load_model), ("Clear (Esc)", clear)):
         ttk.Button(toolbar_bottom, text=label, command=command).pack(side="left", padx=4)
+    content_skip_registered = False
+    content_skip_refresh_job = None
+
+    def refresh_content_skip(*_args):
+        # Reconcile activity notifications on the UI thread once the shell is fully built.
+        nonlocal content_skip_refresh_job
+        if not content_skip_registered or frame_search_shutdown or content_skip_refresh_job is not None:
+            return
+
+        def apply():
+            nonlocal content_skip_refresh_job
+            content_skip_refresh_job = None
+            if not frame_search_shutdown:
+                desktop_shell.refresh_content_skip()
+
+        try:
+            content_skip_refresh_job = root.after_idle(apply)
+        except tk.TclError:
+            pass
+
+    def on_embedded_activity_changed():
+        if content_skip_registered and not frame_search_shutdown:
+            desktop_shell.refresh_content_skip()
+
+    def cancel_content_skip_refresh(event):
+        nonlocal content_skip_refresh_job
+        if event.widget is root and content_skip_refresh_job is not None:
+            try:
+                root.after_cancel(content_skip_refresh_job)
+            except tk.TclError:
+                pass
+            content_skip_refresh_job = None
+
     teach_options = {
         "embedded_mode": "Teach",
         "navigate_to_page": lambda page: navigate_from_training_guide("teach", page),
@@ -24486,6 +24647,8 @@ def main(argv=None, *, _dpi_context_active=False):
     }
     if callable_accepts_keyword(create_embedded_play, "supplement_finished"):
         teach_options["supplement_finished"] = receive_teach_supplement
+    if callable_accepts_keyword(create_embedded_play, "on_activity_changed"):
+        teach_options["on_activity_changed"] = on_embedded_activity_changed
     teach_options.update(_embedded_canvas_capture_options(
         sys.platform, api, enabled=linux_canvas_available,
     ))
@@ -24697,6 +24860,8 @@ def main(argv=None, *, _dpi_context_active=False):
         _embedded_canvas_capture_options(sys.platform, api, enabled=linux_canvas_available),
     )
     imitate_options["navigate_to_page"] = lambda page: follow_training_guide("imitate", page)
+    if callable_accepts_keyword(create_embedded_play, "on_activity_changed"):
+        imitate_options["on_activity_changed"] = on_embedded_activity_changed
     imitate_controller = create_embedded_play(imitate_game_host, model, **imitate_options)
     bind_imitate_game_focus_widgets(
         imitate_game_host, callback=schedule_imitate_focus_reveal,
@@ -24772,6 +24937,72 @@ def main(argv=None, *, _dpi_context_active=False):
     screen_review_confirmed.trace_add(
         "write", lambda *_args: update_screen_review_controls(),
     )
+    def content_skip_allowed():
+        # OpenAI-Codex_SourceCode01: recheck local operation owners at the point of focus transfer.
+        try:
+            if (active_page not in content_headings or frame_search_shutdown or close_confirmation_active[0]
+                    or teach_round_active or teach_round_busy or practice_window is not None
+                    or (practice_run is not None and (practice_run.is_active or practice_run.has_pending_operation))
+                    or preview_running or region_selection_token is not None or crop_mode or mask_mode is not False
+                    or visual_region_mode or digit_strip_selection_mode or bar_measurement_mode
+                    or start is not None or bar_selection_start is not None or frame_search_picker is not None
+                    or visual_project.recorder.state in ("recording", "paused")
+                    or visual_mouse_click_binding is not None or visual_controller_session is not None
+                    or direction_review_active or one_direction_focus_handoff[0]
+                    or ai_worker_busy or ai_review_busy or historical_review_busy or comparison_busy
+                    or learning_zip_load_active[0] or export_operation_active[0]
+                    or getattr(workspace_panel, "import_in_progress", False) is True):
+                return False
+            if (getattr(teach_controller, "round_active", None) is not False
+                    or getattr(imitate_controller, "round_active", None) is not False
+                    or not root.winfo_viewable() or root.state() not in ("normal", "zoomed")
+                    or root.grab_current() is not None):
+                return False
+            focused = root.focus_displayof()
+            if focused is None or focused.winfo_toplevel() is not root or not focused.winfo_viewable():
+                return False
+            root_path = str(root)
+            stack = root.tk.splitlist(root.tk.call("wm", "stackorder", root_path))
+            return tuple(map(str, stack)) == (root_path,)
+        except (AttributeError, KeyError, RuntimeError, tk.TclError):
+            return False
+
+    def available_content_control(*widgets):
+        for widget in widgets:
+            if widget is None or not widget.winfo_viewable():
+                continue
+            if isinstance(widget, ttk.Widget):
+                enabled = widget.instate(("!disabled",))
+            else:
+                enabled = str(widget.cget("state")) != "disabled"
+            if enabled:
+                return widget
+        return None
+
+    def learning_first_content_control():
+        tab = learning_tabs.select()
+        if tab == str(learning_content):
+            return available_content_control(learning_privacy_button)
+        if tab == str(visual_data_content):
+            return available_content_control(visual_project_combo)
+        return None
+
+    def register_content_navigation():
+        first_controls = {
+            "home": lambda: available_content_control(home_section_buttons["overview"]),
+            "monitor": lambda: available_content_control(picker),
+            "teach": lambda: available_content_control(initial_teach_content_control()),
+            "imitate": lambda: available_content_control(imitate_game_canvas),
+            "ai_assist": lambda: available_content_control(ai_scope_monitor_button, ai_page_config_button),
+            "learning_data": learning_first_content_control,
+        }
+        for page, first_control in first_controls.items():
+            desktop_shell.register_content_target(
+                page, content_headings[page], first_control=first_control,
+                viewport=monitor_scroll_canvas if page == "monitor" else None,
+            )
+        desktop_shell.set_content_skip_allowed(content_skip_allowed)
+
     def handle_escape(_event=None):
         if active_page == "teach" and teach_controller is not None:
             teach_controller.stop("Teach stopped with Esc; in-app observation memory was cleared.")
@@ -24886,12 +25117,25 @@ def main(argv=None, *, _dpi_context_active=False):
     )
     update_one_direction_controls()
     learning_tabs.bind("<<NotebookTabChanged>>", learning_tab_changed)
+    learning_tabs.bind("<<NotebookTabChanged>>", refresh_home_export_guide, add="+")
+    learning_content.bind("<Map>", refresh_home_export_guide, add="+")
+    visual_export_tree.bind("<<TreeviewSelect>>", refresh_home_export_guide, add="+")
+    learning_summary.trace_add("write", refresh_home_export_guide)
+    register_content_navigation()
+    content_skip_registered = True
+    for event in ("<FocusIn>", "<FocusOut>", "<Map>", "<Unmap>"):
+        root.bind(event, refresh_content_skip, add="+")
+    root.bind("<Destroy>", cancel_content_skip_refresh, add="+")
+    for variable in (status, live_badge, teach_supplement_summary, one_direction_status,
+                     visual_region_status, visual_project_status, frame_search_status, comparison_status_hint):
+        variable.trace_add("write", refresh_content_skip)
     root.protocol("WM_DELETE_WINDOW", close_app)
     # OpenAI-Codex_SourceCode03: reflow within the Home viewport and use its Tab focus reveal.
     bind_learning_export_row(home_legal_actions, home_legal_buttons)
     show_home_section("overview")
     show_home_panel()
     show_page("home")
+    refresh_content_skip()
     if not ui_test_screen2 and not linux_storage_disabled:
         update_state.attach(start_update_check(
             root, platform=sys.platform, permission=update_state.permission,

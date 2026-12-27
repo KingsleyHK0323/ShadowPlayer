@@ -521,6 +521,25 @@ class TrainingLayoutTests(unittest.TestCase):
                 for source in ("Learning data", "Model (included in learning ZIP)", "Export selected…"):
                     self.assertIn(display_language.text(source, code), export_text)
 
+    def test_home_zip_guide_explains_why_playstyle_export_cannot_start_in_five_languages(self):
+        # OpenAI-Codex_SourceCode01
+        reasons = (
+            ("Train a PlayStyle model in Teach, or load a compatible learning ZIP.", "PlayStyle"),
+            ("Select Learning data or Model to include PlayStyle in the ZIP.", "PlayStyle"),
+            ("Load a compatible Temporal ZIP, or manually select PlayStyle in Imitate before exporting.", "Temporal"),
+            ("The current PlayStyle samples could not be verified for export.", "PlayStyle"),
+        )
+        for source, retained_term in reasons:
+            for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+                with self.subTest(source=source, code=code):
+                    message = training_ui.training_text(source, code)
+                    self.assertIn(retained_term, message)
+                    if code.startswith("zh-"):
+                        self.assertNotEqual(message, source)
+                        self.assertTrue(any("\u3400" <= character <= "\u9fff" for character in message))
+                    else:
+                        self.assertEqual(message, source)
+
     def test_score_labels_translate_without_changing_measured_values(self):
         source = "Human    12/3  •  42 px\nTeach    No completed round\nImitation    1/0  •  7 px"
         expected = {

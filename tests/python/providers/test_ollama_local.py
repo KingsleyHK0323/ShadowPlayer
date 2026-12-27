@@ -589,25 +589,51 @@ class OllamaLocalMetadataTests(unittest.TestCase):
                 self.assertEqual([request[:3] for request in connection.requests], [("GET", "/api/tags", None)])
 
 
-    def test_diagnostic_reasons_distinguish_model_identity_locality_and_capability(self):
-        ambiguous_lists = (
-            (),
-            (tag(), tag("LLAVA:7B", digest="b" * 64)),
+    def test_tag_resolution_distinguishes_missing_ambiguous_and_filtered_lists(self):
+        # OpenAI-Codex_SourceCode03: absence requires a complete, unfiltered list.
+        missing = OllamaLocalDiagnosticReason.MODEL_NOT_FOUND
+        ambiguous = OllamaLocalDiagnosticReason.MODEL_MATCH_AMBIGUOUS
+        unverified = OllamaLocalDiagnosticReason.MODEL_NOT_UNIQUELY_VERIFIED
+        cases = (
+            (MODEL, (), missing),
+            (MODEL, (tag("synthetic-other:1"),), missing),
+            (MODEL, (tag(), tag()), ambiguous),
+            (MODEL, (tag(), tag("LLAVA:7B", digest="b" * 64)), ambiguous),
+            ("llava", (tag("llava"), tag("llava:latest")), ambiguous),
+            ("llava", (tag("llava"), tag("LLAVA", digest="b" * 64), tag("llava:latest")), ambiguous),
+            (MODEL, (tag(size=0),), unverified),
+            (MODEL, (tag("synthetic-other:1", digest="synthetic-private"),), unverified),
         )
-        for rows in ambiguous_lists:
-            transport = FakeMetadataTransport([tags_payload(*rows)])
-            with self.assertRaises(OllamaLocalError) as raised:
-                OllamaLocalClient(transport).verify_model(ENDPOINT, MODEL, "text")
-            self.assertIs(raised.exception.code, OllamaLocalErrorCode.MODEL_REJECTED)
-            self.assertIs(
-                raised.exception.diagnostic_reason,
-                OllamaLocalDiagnosticReason.MODEL_NOT_UNIQUELY_VERIFIED,
-            )
-            self.assertEqual(len(transport.calls), 1)
-            self.assertFalse(any("/api/chat" in call[0] for call in transport.calls))
-            self.assertNotIn(MODEL, str(raised.exception))
-            self.assertNotIn(ENDPOINT, str(raised.exception))
+        for selected, rows, reason in cases:
+            with self.subTest(selected=selected, reason=reason):
+                transport = FakeMetadataTransport([tags_payload(*rows)])
+                with self.assertRaises(OllamaLocalError) as raised:
+                    OllamaLocalClient(transport).verify_model(ENDPOINT, selected, "text")
+                self.assertIs(raised.exception.code, OllamaLocalErrorCode.MODEL_REJECTED)
+                self.assertIs(raised.exception.diagnostic_reason, reason)
+                self.assertEqual(len(transport.calls), 1)
+                self.assertTrue(transport.calls[0][0].endswith("/api/tags"))
+                for private in (MODEL, selected, ENDPOINT, "synthetic-other", "synthetic-private"):
+                    self.assertNotIn(private, str(raised.exception))
 
+    def test_single_verified_match_stays_usable_with_unrelated_withheld_entries(self):
+        transport = FakeMetadataTransport([
+            tags_payload(tag(), tag("synthetic-other:1", size=0)),
+            show_payload(),
+        ])
+        result = OllamaLocalClient(transport).verify_model(ENDPOINT, MODEL, "text")
+        self.assertEqual(result.identity.name, MODEL)
+        self.assertEqual([call[0].rsplit("/", 1)[-1] for call in transport.calls], ["tags", "show"])
+
+    def test_incomplete_model_list_is_not_reported_as_missing(self):
+        transport = FakeMetadataTransport([b'{"models": ['])
+        with self.assertRaises(OllamaLocalError) as raised:
+            OllamaLocalClient(transport).verify_model(ENDPOINT, MODEL, "text")
+        self.assertIs(raised.exception.code, OllamaLocalErrorCode.METADATA_INVALID)
+        self.assertIs(raised.exception.diagnostic_reason, OllamaLocalDiagnosticReason.RESPONSE_INVALID)
+        self.assertEqual([call[0].rsplit("/", 1)[-1] for call in transport.calls], ["tags"])
+
+    def test_diagnostic_reasons_distinguish_model_identity_locality_and_capability(self):
         changed = FakeMetadataTransport([tags_payload(tag())])
         selected = LocalModelIdentity(MODEL, "b" * 64, 1024)
         with self.assertRaises(OllamaLocalError) as changed_error:

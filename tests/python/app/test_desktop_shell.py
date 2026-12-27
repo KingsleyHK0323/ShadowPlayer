@@ -16,6 +16,235 @@ from shadowplayer_worker.app.desktop_shell import (
 )
 
 
+# OpenAI-Codex_SourceCode02
+class ContentSkipTests(unittest.TestCase):
+    PAGES = ("home", "monitor", "teach", "imitate", "ai_assist", "learning_data")
+
+    def make_shell(self):
+        shell = desktop_shell.DesktopShell.__new__(desktop_shell.DesktopShell)
+        root = shell.root = Mock()
+        root.master = None
+        root.grab_current.return_value = None
+        root.tk.call.return_value = "x11"
+        root.tk.splitlist.return_value = (str(root),)
+        shell._active = "home"
+        shell._content_targets = {}
+        shell._content_skip_allowed = None
+        shell._content_move_active = False
+        shell.page_frames = {page: Mock(master=root) for page in self.PAGES}
+        shell._content_skip = self.control(root)
+        shell._content_skip.instate.return_value = False
+        root.focus_displayof.return_value = shell._content_skip
+
+        def reveal(widget, frame, current):
+            return current()
+
+        shell._reveal_content_target = Mock(side_effect=reveal)
+        return shell
+
+    def control(self, root, *, parent=None, kind=None):
+        widget = Mock(spec=kind) if kind is not None else Mock()
+        widget.master = parent if parent is not None else root
+        widget.winfo_toplevel = Mock(return_value=root)
+        widget.winfo_viewable = Mock(return_value=True)
+        widget.focus_set = Mock(side_effect=lambda: setattr(root.focus_displayof, "return_value", widget))
+        widget.cget = Mock(side_effect=lambda option: {"takefocus": "1", "state": "normal"}[option])
+        widget.keys = Mock(return_value=("takefocus", "state"))
+        return widget
+
+    def register(self, shell, page):
+        root = shell.root
+        page_frame = shell.page_frames[page]
+        viewport = self.control(root, parent=page_frame, kind=desktop_shell.tk.Canvas) if page == "monitor" else None
+        parent = viewport if viewport is not None else page_frame
+        heading = self.control(root, parent=Mock(master=parent), kind=desktop_shell.ttk.Label)
+        first = self.control(root, parent=Mock(master=parent))
+        resolve = Mock(return_value=first)
+        shell.register_content_target(page, heading, first_control=resolve, viewport=viewport)
+        return heading, first, resolve
+
+    def test_all_six_pages_register_before_skip_can_move_focus(self):
+        shell = self.make_shell()
+        allow = Mock(return_value=True)
+        shell.set_content_skip_allowed(allow)
+        allow.assert_not_called()
+        registered = {}
+        for page in self.PAGES[:-1]:
+            registered[page] = self.register(shell, page)
+            shell._content_skip.state.assert_called_with(("disabled",))
+        shell._skip_to_content()
+        shell._reveal_content_target.assert_not_called()
+        registered[self.PAGES[-1]] = self.register(shell, self.PAGES[-1])
+        shell._content_skip.state.assert_called_with(("!disabled",))
+
+        for page, (heading, first, resolve) in registered.items():
+            with self.subTest(page=page):
+                shell._active = page
+                shell.root.focus_displayof.return_value = shell._content_skip
+                shell._skip_to_content()
+                heading.configure.assert_called_once_with(style="ContentHeading.Title.TLabel", takefocus=False)
+                resolve.assert_not_called()
+                self.assertIs(shell.root.focus_displayof(), heading)
+                key = Mock(widget=heading, state=0)
+                self.assertEqual(shell._tab_from_content_heading(key), "break")
+                self.assertIs(shell.root.focus_displayof(), first)
+                first.focus_set.assert_called_once_with()
+                first.invoke.assert_not_called()
+                self.assertIsNone(shell._tab_from_content_heading(key))
+
+    def test_skip_fails_closed_on_foreign_focus_grab_modal_and_nonboolean_permission(self):
+        for blocked in ("permission", "grab", "peer", "focus"):
+            with self.subTest(blocked=blocked):
+                shell = self.make_shell()
+                for page in self.PAGES:
+                    self.register(shell, page)
+                allow = Mock(return_value=True)
+                shell.set_content_skip_allowed(allow)
+                if blocked == "permission":
+                    allow.return_value = 1
+                elif blocked == "grab":
+                    shell.root.grab_current.return_value = Mock()
+                elif blocked == "peer":
+                    shell.root.tk.splitlist.return_value = (str(shell.root), ".dialog")
+                else:
+                    shell.root.focus_displayof.return_value = self.control(Mock())
+                shell._skip_to_content()
+                shell._reveal_content_target.assert_not_called()
+                shell._content_targets["home"][0].focus_set.assert_not_called()
+
+    def test_reveal_cannot_commit_after_page_focus_permission_or_registration_changes(self):
+        for change in ("page", "focus", "permission", "registration", "clipped"):
+            with self.subTest(change=change):
+                shell = self.make_shell()
+                for page in self.PAGES:
+                    self.register(shell, page)
+                heading = shell._content_targets["home"][0]
+                allow = Mock(return_value=True)
+                shell.set_content_skip_allowed(allow)
+
+                observed = []
+
+                def reveal(widget, frame, current):
+                    observed.append(current())
+                    if change == "page":
+                        shell._active = "teach"
+                    elif change == "focus":
+                        shell.root.focus_displayof.return_value = self.control(shell.root)
+                    elif change == "permission":
+                        allow.return_value = False
+                    elif change == "registration":
+                        destroyed = heading.bind.call_args_list[1].args[1]
+                        destroyed(Mock(widget=heading))
+                        shell._content_skip.state.assert_called_with(("disabled",))
+                    return change != "clipped"
+
+                shell._reveal_content_target.side_effect = reveal
+                shell._skip_to_content()
+                self.assertEqual(observed, [True])
+                heading.focus_set.assert_not_called()
+
+    def test_heading_allows_native_tab_for_modifiers_and_an_unavailable_or_changed_control(self):
+        shell = self.make_shell()
+        registered = {page: self.register(shell, page) for page in self.PAGES}
+        heading, first, resolve = registered["home"]
+        shell.set_content_skip_allowed(lambda: True)
+        shell._skip_to_content()
+        shell._reveal_content_target.reset_mock()
+        for modifier in (1, 4, 8):
+            with self.subTest(modifier=modifier):
+                self.assertIsNone(shell._tab_from_content_heading(Mock(widget=heading, state=modifier)))
+        resolve.assert_not_called()
+        resolve.return_value = None
+        key = Mock(widget=heading, state=0)
+        self.assertIsNone(shell._tab_from_content_heading(key))
+        self.assertIs(shell.root.focus_displayof(), heading)
+        shell._reveal_content_target.assert_not_called()
+
+        resolve.return_value = first
+        first.cget.side_effect = lambda option: {"takefocus": "", "state": "disabled"}[option]
+        self.assertIsNone(shell._tab_from_content_heading(key))
+        shell._reveal_content_target.assert_not_called()
+
+        first.cget.side_effect = lambda option: {"takefocus": "", "state": "normal"}[option]
+        resolve.side_effect = (first, None)
+        self.assertIsNone(shell._tab_from_content_heading(key))
+        self.assertIs(shell.root.focus_displayof(), heading)
+        first.focus_set.assert_not_called()
+
+    def test_monitor_reveals_heading_and_first_control_in_different_canvas_branches(self):
+        shell = self.make_shell()
+        registered = {page: self.register(shell, page) for page in self.PAGES}
+        heading, first, _resolve = registered["monitor"]
+        root, page_frame = shell.root, shell.page_frames["monitor"]
+        canvas = shell._content_targets["monitor"][2]
+        scroll_x = [0]
+        pending_scroll = [0]
+
+        def geometry(widget, x, width):
+            widget.winfo_rootx = Mock(side_effect=x)
+            widget.winfo_rooty = Mock(return_value=0)
+            widget.winfo_width = Mock(return_value=width)
+            widget.winfo_height = Mock(return_value=240)
+            widget.winfo_viewable = Mock(return_value=True)
+
+        for container in (root, page_frame, canvas):
+            geometry(container, lambda: 0, 300)
+        for branch in (heading.master, first.master):
+            geometry(branch, lambda: -scroll_x[0], 800)
+        geometry(heading, lambda: 540 - scroll_x[0], 80)
+        geometry(first, lambda: 20 - scroll_x[0], 80)
+        canvas.bbox.return_value = (0, 0, 800, 240)
+        canvas.cget.side_effect = lambda option: {"borderwidth": "0", "highlightthickness": "0"}[option]
+        canvas.winfo_pixels.side_effect = int
+        canvas.canvasx.side_effect = lambda x: scroll_x[0] + x
+        canvas.canvasy.side_effect = lambda y: y
+        canvas.xview_moveto.side_effect = lambda fraction: pending_scroll.__setitem__(0, round(fraction * 800))
+        root.update_idletasks.side_effect = lambda: scroll_x.__setitem__(0, pending_scroll[0])
+        shell._reveal_content_target = desktop_shell.DesktopShell._reveal_content_target.__get__(shell)
+        shell._active = "monitor"
+        shell.set_content_skip_allowed(lambda: True)
+
+        shell._skip_to_content()
+        self.assertIs(root.focus_displayof(), heading)
+        self.assertTrue(desktop_shell._content_rect_visible(heading, canvas))
+        self.assertFalse(desktop_shell._content_rect_visible(first, canvas))
+        self.assertEqual(shell._tab_from_content_heading(Mock(widget=heading, state=0)), "break")
+        self.assertIs(root.focus_displayof(), first)
+        self.assertTrue(desktop_shell._content_rect_visible(first, canvas))
+        self.assertEqual(canvas.xview_moveto.call_count, 2)
+        self.assertEqual(root.update_idletasks.call_count, 2)
+
+    def test_header_moves_the_same_button_to_its_own_row_when_native_widths_need_it(self):
+        shell = self.make_shell()
+        shell._shell_header = Mock()
+        shell._nav_toggle = Mock()
+        shell._nav_toggle.winfo_reqwidth.return_value = 374
+        shell._content_skip.winfo_reqwidth.return_value = 350
+        shell._content_header_stacked = False
+        shell._shell_header.winfo_width.return_value = 720
+
+        shell._layout_content_header()
+        shell._layout_content_header()
+        shell._content_skip.grid_configure.assert_called_once_with(
+            row=1, column=0, columnspan=2, padx=0, pady=(4, 0),
+        )
+        shell._nav_toggle.winfo_reqwidth.return_value = 340
+        shell._layout_content_header()
+        shell._content_skip.grid_configure.assert_called_with(
+            row=0, column=1, columnspan=1, padx=(6, 0), pady=0,
+        )
+        shell._content_skip.configure.assert_not_called()
+        shell._content_skip.focus_set.assert_not_called()
+
+    def test_skip_caption_uses_all_five_locales(self):
+        for code, expected in (
+            ("en-US", "Skip to content"), ("en-GB", "Skip to content"),
+            ("zh-HK", "跳至內容"), ("zh-TW", "跳至內容"), ("zh-CN", "跳至内容"),
+        ):
+            with self.subTest(code=code):
+                self.assertEqual(shell_text("Skip to content", code), expected)
+
+
 # OpenAI-Codex_SourceCode01
 class ScrollPageTests(unittest.TestCase):
     def make_page(self):

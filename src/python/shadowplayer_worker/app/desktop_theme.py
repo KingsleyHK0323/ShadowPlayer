@@ -66,7 +66,7 @@ FONT_FAMILIES = MappingProxyType({
 
 STYLE_NAMES = (
     "App.TFrame", "Shell.TFrame", "Panel.TFrame", "Raised.TFrame",
-    "TLabel", "Muted.TLabel", "Section.TLabel", "Title.TLabel",
+    "TLabel", "Muted.TLabel", "Section.TLabel", "Title.TLabel", "ContentHeading.Title.TLabel",
     "Status.TLabel", "Warning.TLabel", "Success.TLabel", "Code.TLabel",
     "TButton", "Primary.TButton", "Accent.TButton", "SelectedNav.TButton", "Sensitive.TButton",
     "TEntry", "Readonly.TEntry", "TCombobox", "TCheckbutton",
@@ -176,6 +176,14 @@ def apply_desktop_theme(root, locale="en"):
         ("Code.TLabel", "muted", (mono_family, FONT_POINTS["mono"])),
     ):
         style.configure(name, background=c["panel"], foreground=c[color], font=font)
+
+    # OpenAI-Codex_SourceCode02: programmatic heading focus has a high-contrast outline.
+    style.configure("ContentHeading.Title.TLabel", borderwidth=2, padding=(2, 0), relief="flat")
+    style.map("ContentHeading.Title.TLabel",
+              relief=[("focus", "solid")],
+              background=[("focus", c["focus"])],
+              foreground=[("focus", c["background"])],
+              bordercolor=[("focus", c["focus"])])
 
     style.configure("TButton", background=c["raised"], foreground=c["text"],
                     bordercolor=c["border"], lightcolor=c["border"], darkcolor=c["border"],

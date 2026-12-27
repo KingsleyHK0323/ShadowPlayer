@@ -44,6 +44,8 @@ class OllamaLocalDiagnosticReason(str, Enum):
     HTTP_REJECTED = "http_rejected"
     RESPONSE_INVALID = "response_invalid"
     MODEL_NOT_UNIQUELY_VERIFIED = "model_not_uniquely_verified"
+    MODEL_NOT_FOUND = "model_not_found"
+    MODEL_MATCH_AMBIGUOUS = "model_match_ambiguous"
     MODEL_IDENTITY_CHANGED = "model_identity_changed"
     LOCALITY_UNVERIFIED = "locality_unverified"
     REQUIRED_CAPABILITY_MISSING = "required_capability_missing"
@@ -62,6 +64,12 @@ _OLLAMA_LOCAL_DIAGNOSTIC_MESSAGES = {
         "No chat request was sent.",
     OllamaLocalDiagnosticReason.MODEL_NOT_UNIQUELY_VERIFIED:
         "No unique verified matching model was found in the installed model list. No chat request was sent.",
+    OllamaLocalDiagnosticReason.MODEL_NOT_FOUND:
+        "The selected model was not found in the local model list. Refresh the list and check the model name and tag. "
+        "No chat request was sent.",
+    OllamaLocalDiagnosticReason.MODEL_MATCH_AMBIGUOUS:
+        "More than one model entry matched the local selection. Refresh the local model list and choose a unique name with its tag. "
+        "No chat request was sent.",
     OllamaLocalDiagnosticReason.MODEL_IDENTITY_CHANGED:
         "The selected model identity changed after verification. Select it again before sending. No chat request was sent.",
     OllamaLocalDiagnosticReason.LOCALITY_UNVERIFIED:
@@ -113,6 +121,8 @@ class LocalModelIdentity:
 class LocalModelList:
     models: tuple[LocalModelIdentity, ...]
     omitted_count: int
+    # OpenAI-Codex_SourceCode03: keep bounded collision evidence out of the displayed list.
+    _ambiguous_names: frozenset[str] = field(default_factory=frozenset, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -443,27 +453,36 @@ def _parse_tags(raw: bytes) -> LocalModelList:
     for name, occurrences in candidates.items():
         by_casefold.setdefault(name.casefold(), []).append(occurrences)
     verified = []
-    for groups in by_casefold.values():
+    ambiguous_names = set()
+    for folded_name, groups in by_casefold.items():
         if (len(groups) == 1 and len(groups[0]) == 1
                 and isinstance(groups[0][0], LocalModelIdentity)):
             verified.append(groups[0][0])
         else:
+            if len(groups) > 1 or len(groups[0]) > 1:
+                ambiguous_names.add(folded_name)
             omitted += sum(
                 isinstance(item, LocalModelIdentity)
                 for occurrences in groups for item in occurrences
             )
-    return LocalModelList(tuple(verified), omitted)
+    return LocalModelList(tuple(verified), omitted, frozenset(ambiguous_names))
 
 
-def _find_selected_identity(models: tuple[LocalModelIdentity, ...], model: str) -> LocalModelIdentity:
-    candidates = tuple(item for item in models
-                       if item.name == model or (":" not in model.rsplit("/", 1)[-1] and item.name == model + ":latest"))
-    if len(candidates) == 1:
+def _find_selected_identity(listing: LocalModelList, model: str) -> LocalModelIdentity:
+    names = (model,) if ":" in model.rsplit("/", 1)[-1] else (model, model + ":latest")
+    candidates = tuple(item for item in listing.models if item.name in names)
+    if len(candidates) > 1 or any(name.casefold() in listing._ambiguous_names for name in names):
+        reason = OllamaLocalDiagnosticReason.MODEL_MATCH_AMBIGUOUS
+    elif candidates:
         return candidates[0]
+    elif listing.omitted_count:
+        reason = OllamaLocalDiagnosticReason.MODEL_NOT_UNIQUELY_VERIFIED
+    else:
+        reason = OllamaLocalDiagnosticReason.MODEL_NOT_FOUND
     raise OllamaLocalError(
-        "The selected model is missing or ambiguous in the installed list.",
+        "The selected model could not be verified.",
         code=OllamaLocalErrorCode.MODEL_REJECTED,
-        diagnostic_reason=OllamaLocalDiagnosticReason.MODEL_NOT_UNIQUELY_VERIFIED,
+        diagnostic_reason=reason,
     )
 
 
@@ -557,7 +576,7 @@ class OllamaLocalClient:
             raise OllamaLocalError("The selected model could not be verified as a local model.", code=OllamaLocalErrorCode.REQUEST_INVALID)
         parsed = _endpoint(endpoint)
         listing = self.list_models(endpoint, is_current=is_current)
-        identity = _find_selected_identity(listing.models, model)
+        identity = _find_selected_identity(listing, model)
         if expected_identity is not None and identity != expected_identity:
             raise OllamaLocalError(
                 "The selected local model changed. List and confirm it again.",

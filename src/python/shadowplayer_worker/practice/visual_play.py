@@ -217,7 +217,7 @@ class EmbeddedPlayController:
 
     def __init__(self, widget, mode, policy, start, stop, replace_policy,
                  refresh_policy_state=None, start_supplement=None,
-                 get_supplement_active=None, get_policy=None):
+                 get_supplement_active=None, get_policy=None, get_round_active=None):
         if mode not in EMBEDDED_MODES:
             raise ValueError("Embedded Signal Catch pages support Teach or Imitation")
         self.widget = widget
@@ -230,6 +230,7 @@ class EmbeddedPlayController:
         self._start_supplement = start_supplement
         self._get_supplement_active = get_supplement_active
         self._get_policy = get_policy
+        self._get_round_active = get_round_active
         self._policy_transaction_active = False
         self._policy_transaction_failed = False
 
@@ -248,6 +249,17 @@ class EmbeddedPlayController:
         if self.mode != "Teach" or not callable(self._start_supplement):
             return False
         return bool(self._start_supplement(round_id, base_revision))
+
+    @property
+    def round_active(self) -> bool | None:
+        """Read round activity without treating missing evidence as idle."""
+        if not callable(self._get_round_active):
+            return None
+        try:
+            active = self._get_round_active()
+        except Exception:
+            return None
+        return active if type(active) is bool else None
 
     @property
     def supplement_active(self):
@@ -1161,7 +1173,7 @@ class Round:
 def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
          quality_changed=None, demonstration_changed=None, supplement_finished=None,
          navigate_to_page=None, round_stopped=None, canvas_capture=None,
-         on_teach_round_started=None):
+         on_teach_round_started=None, on_activity_changed=None):
     import tkinter as tk
     from tkinter import messagebox, ttk
     from shadowplayer_worker.app.locale_practice import JOYSTICK_AXIS_GUIDANCE
@@ -1286,6 +1298,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
     game = None
     teach_handoff = _TeachDemonstrationHandoff()
     supplement_round = None
+    notifying_activity = False
     pending = None
     previous = 0.0
     session = None
@@ -1703,9 +1716,28 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         if embedded_mode != "Imitation" and quality_changed is not None:
             quality_changed(summary)
 
+    # OpenAI-Codex_SourceCode04: expose local round state to the shell's Skip control.
+    def get_round_active():
+        return game is not None or supplement_round is not None
+
+    def notify_activity_changed():
+        nonlocal notifying_activity
+        if notifying_activity or not callable(on_activity_changed):
+            return
+        notifying_activity = True
+        try:
+            # This synchronous observer only refreshes the shell's Skip state.
+            on_activity_changed()
+        except Exception:
+            pass
+        finally:
+            notifying_activity = False
+
     def stop(reason, *, teach_round_completed=False, supplement_reason=None,
              notify_round_stopped=True, input_status_detail=None):
         nonlocal game, pending, session, capture_requested_at, latest_device_control, last_device_poll_at
+        if notifying_activity:
+            return False
         if input_diagnostic is not None and input_diagnostic.active:
             input_diagnostic.stop()
         stopped_game = game
@@ -1825,6 +1857,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                     )
             except tk.TclError:
                 pass
+        if stopped_game is not None or finishing_supplement is not None:
+            notify_activity_changed()
 
     def draw():
         x, y = COURSE[game.drops], game.y
@@ -2078,7 +2112,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
 
     def start(mode):
         nonlocal game, previous, pending, session, latest_device_control, last_device_poll_at
-        if input_diagnostic is not None:
+        if notifying_activity or input_diagnostic is not None:
             return False
         if supplement_round is not None:
             status.set("Stop the active supplement before starting another play mode.")
@@ -2115,23 +2149,28 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                 return
         canvas.focus_set()
         game = Round(mode)
-        if mode == "Teach":
-            teach_handoff.begin_round()
-        if mode != "Human":
-            session = SignalCatchSession()
-            session.activate()
-        if mode == "Teach":
-            latest_device_control = None
-            last_device_poll_at = 0.0
-            keyboard_keys.clear()
-            timed_controls.clear()
-            initial_control, initial_sources, initial_active = current_teach_state()
-            sync_teach_input(initial_control, time.monotonic(), initial_sources, initial_active)
-            input_timeline.activate()
-            quality_status.set(format_teach_sampling_status(0, 0, 0))
-        draw()
-        previous = time.monotonic()
-        pending = root.after(35, tick)
+        try:
+            if mode == "Teach":
+                teach_handoff.begin_round()
+            if mode != "Human":
+                session = SignalCatchSession()
+                session.activate()
+            if mode == "Teach":
+                latest_device_control = None
+                last_device_poll_at = 0.0
+                keyboard_keys.clear()
+                timed_controls.clear()
+                initial_control, initial_sources, initial_active = current_teach_state()
+                sync_teach_input(initial_control, time.monotonic(), initial_sources, initial_active)
+                input_timeline.activate()
+                quality_status.set(format_teach_sampling_status(0, 0, 0))
+            draw()
+            previous = time.monotonic()
+            pending = root.after(35, tick)
+        except Exception:
+            stop("Stopped")
+            raise
+        notify_activity_changed()
         if mode == "Teach":
             notify_teach_round_started(lambda started=game: game is started)
 
@@ -2207,6 +2246,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
 
     def start_supplement_round(round_id, base_revision):
         nonlocal pending, latest_device_control, last_device_poll_at, supplement_round
+        if notifying_activity:
+            return False
         if controller is not None:
             try:
                 controller._require_policy_controller_usable()
@@ -2267,34 +2308,33 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             return False
 
         supplement_round = candidate
-        _control, available_sources, _active = current_teach_state()
-        if available_sources:
-            try:
-                started = begin_supplement_capture()
-            except Exception as error:
-                stop("Supplement stopped after invalid capture setup.",
-                     supplement_reason="invalid")
-                print(f"Signal Catch supplement start failed: {error}", file=sys.stderr)
-                return True
-            if started:
-                notify_teach_round_started(lambda: supplement_round is candidate)
-            else:
-                stop("Supplement input source is unavailable.",
-                     supplement_reason="unavailable")
-            return True
-
-        status.set(
-            "Waiting for selected pointer input. Move the mouse on this canvas or keep a touch/pen contact active until capture begins; no frame is being captured."
-        )
         try:
-            pending = root.after(25, await_supplement_source)
+            _control, available_sources, _active = current_teach_state()
+            started = begin_supplement_capture() if available_sources else False
         except Exception as error:
-            supplement_round.clear()
-            supplement_round = None
-            input_session.stop()
-            status.set("The supplement could not wait for an input source.")
-            print(f"Signal Catch supplement wait could not start: {error}", file=sys.stderr)
-            return False
+            stop("Supplement stopped after invalid capture setup.",
+                 supplement_reason="invalid")
+            print(f"Signal Catch supplement start failed: {error}", file=sys.stderr)
+            return True
+        if available_sources and not started:
+            stop("Supplement input source is unavailable.",
+                 supplement_reason="unavailable")
+            return True
+        if not available_sources:
+            try:
+                status.set(
+                    "Waiting for selected pointer input. Move the mouse on this canvas or keep a touch/pen contact active until capture begins; no frame is being captured."
+                )
+                pending = root.after(25, await_supplement_source)
+            except Exception as error:
+                supplement_round.clear()
+                supplement_round = None
+                input_session.stop()
+                notify_activity_changed()
+                status.set("The supplement could not wait for an input source.")
+                print(f"Signal Catch supplement wait could not start: {error}", file=sys.stderr)
+                return False
+        notify_activity_changed()
         notify_teach_round_started(lambda: supplement_round is candidate)
         return True
 
@@ -2509,6 +2549,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         surface, embedded_mode, policy, start, stop, replace_policy,
         refresh_embedded_start_button, start_supplement_round,
         lambda: supplement_round is not None, lambda: policy,
+        get_round_active=get_round_active,
     )
     refresh_embedded_start_button()
     return controller

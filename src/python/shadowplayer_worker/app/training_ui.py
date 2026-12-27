@@ -9,6 +9,55 @@ from shadowplayer_worker.app.locale_practice import TRAINING_ENGLISH_COPY
 
 # Exact app-owned labels only. Other messages use the shared display dictionary.
 _TRAINING_MESSAGES = {
+    # OpenAI-Codex_SourceCode01: preserve actionable ZIP guidance across display languages.
+    "Wait for the current learning operation to finish before exporting a ZIP.": (
+        "Wait for the current learning operation to finish before exporting a ZIP.",
+        "請等待目前的學習作業完成，再匯出 ZIP。",
+        "請等待目前的學習作業完成，再匯出 ZIP。",
+        "请等待当前的学习操作完成，再导出 ZIP。",
+    ),
+    "Train a PlayStyle model in Teach, or load a compatible learning ZIP.": (
+        "Train a PlayStyle model in Teach, or load a compatible learning ZIP.",
+        "請在「示範教學」訓練 PlayStyle 模型，或載入相容的學習 ZIP。",
+        "請在「示範教學」訓練 PlayStyle 模型，或載入相容的學習 ZIP。",
+        "请在“示范教学”训练 PlayStyle 模型，或加载兼容的学习 ZIP。",
+    ),
+    "Select Learning data or Model to include PlayStyle in the ZIP.": (
+        "Select Learning data or Model to include PlayStyle in the ZIP.",
+        "請勾選「學習資料」或「模型」，將 PlayStyle 納入 ZIP。",
+        "請勾選「學習資料」或「模型」，將 PlayStyle 納入 ZIP。",
+        "请勾选“学习数据”或“模型”，将 PlayStyle 纳入 ZIP。",
+    ),
+    "There is no monitor or AI review activity to export.": (
+        "There is no monitor or AI review activity to export.",
+        "沒有可匯出的監控或 AI 審閱活動。",
+        "沒有可匯出的監控或 AI 檢閱活動。",
+        "没有可导出的监控或 AI 审阅活动。",
+    ),
+    "Load a compatible Temporal ZIP, or manually select PlayStyle in Imitate before exporting.": (
+        "Load a compatible Temporal ZIP, or manually select PlayStyle in Imitate before exporting.",
+        "請載入相容的 Temporal ZIP，或在「模仿」手動選擇 PlayStyle 後再匯出。",
+        "請載入相容的 Temporal ZIP，或在「模仿」手動選擇 PlayStyle 後再匯出。",
+        "请加载兼容的 Temporal ZIP，或在“模仿”手动选择 PlayStyle 后再导出。",
+    ),
+    "No recorded round status or AI mode is available. Clear the option to export the ordinary ZIP.": (
+        "No recorded round status or AI mode is available. Clear the option to export the ordinary ZIP.",
+        "沒有已記錄的回合狀態或 AI 模式。取消勾選該選項可匯出一般 ZIP。",
+        "沒有已記錄的回合狀態或 AI 模式。取消勾選該選項可匯出一般 ZIP。",
+        "没有已记录的回合状态或 AI 模式。取消勾选该选项可导出普通 ZIP。",
+    ),
+    "The current PlayStyle samples could not be verified for export.": (
+        "The current PlayStyle samples could not be verified for export.",
+        "無法核實目前的 PlayStyle 樣本是否可匯出。",
+        "無法驗證目前的 PlayStyle 樣本是否可匯出。",
+        "无法验证当前的 PlayStyle 样本是否可导出。",
+    ),
+    "Review the selected visual projects before exporting.": (
+        "Review the selected visual projects before exporting.",
+        "所選的視覺專案無效。請檢查選擇後再匯出。",
+        "所選的視覺專案無效。請檢查選擇後再匯出。",
+        "所选的视觉项目无效。请检查选择后再导出。",
+    ),
     "Start Teach": ("Start Teach", "開始示範教學", "開始示範教學", "开始示范教学"),
     "Keyboard arrows are available. Additional device inputs are off.": (
         "Keyboard arrows are available. Additional device inputs are off.",

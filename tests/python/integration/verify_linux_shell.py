@@ -468,7 +468,8 @@ def _page_from_title(root, title: str):
         matches = [
             widget for widget in _widgets(root)
             if widget.winfo_class() == "TLabel"
-            and str(widget.cget("style")) == "Title.TLabel"
+            # OpenAI-Codex_SourceCode05: this page registers its existing heading.
+            and str(widget.cget("style")) == "ContentHeading.Title.TLabel"
             and str(widget.cget("text")) == heading
         ]
         if len(matches) != 1:

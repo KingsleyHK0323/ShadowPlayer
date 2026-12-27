@@ -2596,6 +2596,60 @@ class LocalSignalWaitTests(unittest.TestCase):
                 self.inspect(local_signal_wait_selection=replay)
         self.assert_no_dispatch()
 
+    def test_extended_wait_rejects_revoked_scope_or_callback_error_after_metadata(self):
+        # OpenAI-Codex_SourceCode03: recheck before consent and retire the choice on failure.
+        private = "synthetic-private-scope-detail"
+
+        def fail_scope_check():
+            raise RuntimeError(private)
+
+        expected = "The extended local wait could not be verified. No request was sent."
+        for current_check in (lambda: False, fail_scope_check):
+            with self.subTest(callback=current_check):
+                prepared = self.client.prepare_request(None, self.context)
+                self.current.side_effect = None
+                selection = self.select(prepared)
+                self.assertIs(type(selection), LocalSignalWaitSelection)
+                self.verifier.verify_model.reset_mock()
+
+                def finish_metadata(*_args, **_kwargs):
+                    self.current.side_effect = current_check
+
+                self.verifier.verify_model.side_effect = finish_metadata
+                with self.assertRaises(ProviderError) as raised:
+                    self.inspect(prepared, local_signal_wait_selection=selection)
+                self.assertEqual(str(raised.exception), expected)
+                self.assertNotIn(private, str(raised.exception))
+                self.assertFalse(self.client.cancel_local_signal_wait(selection))
+
+                self.current.side_effect = None
+                for replay in (None, selection):
+                    with self.assertRaisesRegex(ProviderError, "extended local wait"):
+                        self.inspect(prepared, local_signal_wait_selection=replay)
+                self.verifier.verify_model.assert_called_once()
+        self.authorize.assert_not_called()
+        self.transport.assert_not_called()
+
+    def test_unexpected_verifier_provider_error_stays_private_and_retires_the_choice(self):
+        selection = self.select()
+        self.assertIs(type(selection), LocalSignalWaitSelection)
+        private = "synthetic-private-verifier-detail"
+        self.verifier.verify_model.side_effect = ProviderError(private)
+
+        with self.assertRaises(ProviderError) as raised:
+            self.inspect(local_signal_wait_selection=selection)
+        self.assertEqual(
+            str(raised.exception), "The selected local model could not be verified. No request was sent.",
+        )
+        self.assertNotIn(private, str(raised.exception))
+        self.assertFalse(self.client.cancel_local_signal_wait(selection))
+        for replay in (None, selection):
+            with self.assertRaisesRegex(ProviderError, "extended local wait"):
+                self.inspect(local_signal_wait_selection=replay)
+        self.verifier.verify_model.assert_called_once()
+        self.authorize.assert_not_called()
+        self.transport.assert_not_called()
+
     def test_metadata_failure_preserves_the_gate_and_invalidates_extended_preview(self):
         selection = self.select()
         self.verifier.verify_model.side_effect = OllamaLocalError("Synthetic model check failure")

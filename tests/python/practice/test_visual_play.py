@@ -317,6 +317,20 @@ class EmbeddedControllerTests(unittest.TestCase):
         self.assertIs(controller.policy, replacement)
         replace_policy.assert_called_once_with(replacement)
 
+    def test_controller_round_activity_requires_strict_readable_evidence(self):
+        args = (object(), "Teach", PlayStyle(), Mock(), Mock(), Mock())
+        self.assertIsNone(play.EmbeddedPlayController(*args).round_active)
+        self.assertIsNone(play.EmbeddedPlayController(*args, get_round_active=False).round_active)
+        read_activity = Mock(side_effect=(True, False, None, 0, 1, RuntimeError("unavailable")))
+        controller = play.EmbeddedPlayController(*args, get_round_active=read_activity)
+        self.assertIs(controller.round_active, True)
+        self.assertIs(controller.round_active, False)
+        for _ in range(4):
+            self.assertIsNone(controller.round_active)
+        self.assertEqual(read_activity.call_count, 6)
+        with self.assertRaises(AttributeError):
+            controller.round_active = False
+
     def test_supplement_controller_is_optional_and_teach_only(self):
         supplement_start = Mock(return_value=True)
         supplement_active = Mock(return_value=True)
@@ -1107,6 +1121,7 @@ class TeachCommitTests(unittest.TestCase):
             "current_teach_control", "sync_teach_input", "publish_quality", "stop",
             "tick", "start", "begin_supplement_capture", "await_supplement_source",
             "start_supplement_round", "notify_teach_round_started", "record_supplement_key", "key_down", "key_up",
+            "get_round_active", "notify_activity_changed",
         )
         callbacks = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
         factory = ast.parse(
@@ -1114,11 +1129,13 @@ class TeachCommitTests(unittest.TestCase):
             "    game = pending = session = capture_requested_at = supplement_round = None\n"
             "    latest_device_control = input_diagnostic = None\n"
             "    previous = last_device_poll_at = 0.0\n"
+            "    notifying_activity = False\n"
         ).body[0]
         factory.body.extend(callbacks[name] for name in names)
         factory.body.extend(ast.parse(
             "return SimpleNamespace(start=start, tick=tick, stop=stop, game=lambda: game,\n"
             "                       start_supplement=start_supplement_round,\n"
+            "                       get_round_active=get_round_active,\n"
             "                       key_down=key_down, key_up=key_up)"
         ).body)
         cls.code = compile(ast.fix_missing_locations(ast.Module(body=[factory], type_ignores=[])),
@@ -1164,7 +1181,7 @@ class TeachCommitTests(unittest.TestCase):
             standalone=False, controller=None, messagebox=Mock(), policy=policy,
             policy_changed=Mock(), quality_changed=Mock(), demonstration_changed=Mock(),
             supplement_finished=Mock(), round_stopped=None, quality_status=Mock(),
-            on_teach_round_started=Mock(),
+            on_teach_round_started=Mock(), on_activity_changed=Mock(),
             status=Mock(), input_status=Mock(), results=Mock(), scores={}, draw=Mock(), print=Mock(),
             keys=set(), keyboard_keys=set(), tk=SimpleNamespace(TclError=RuntimeError),
             training_text=lambda message: message, format_quality_summary=format_quality_summary,
@@ -1237,10 +1254,95 @@ class TeachCommitTests(unittest.TestCase):
                 self.assertIs(second_current(), True)
                 self._assert_original_demonstration(env, old_data)
 
+    # OpenAI-Codex_SourceCode04: exercise the actual round callbacks without Tk or device reads.
+    def test_round_activity_reports_prepared_rounds_and_waiting_supplements(self):
+        for supplement, source in (
+            (False, devices.SOURCE_KEYBOARD), (True, devices.SOURCE_KEYBOARD),
+            (True, devices.SOURCE_SHARED_POINTER),
+        ):
+            with self.subTest(supplement=supplement, source=source):
+                driver, env, _clock, _backend, old_data = self._make_teach((source,))
+                controller = play.EmbeddedPlayController(
+                    object(), "Teach", env["policy"], driver.start, driver.stop, Mock(),
+                    get_round_active=driver.get_round_active,
+                )
+                states = []
+
+                def observe():
+                    states.append((
+                        controller.round_active,
+                        env["root"].after.call_count,
+                        env["root"].after_cancel.call_args,
+                        env["input_session"].active,
+                        env["supplement_finished"].call_count,
+                    ))
+
+                env["on_activity_changed"].side_effect = observe
+                self.assertIs(controller.round_active, False)
+                self._start(driver, supplement=supplement)
+                self.assertIs(controller.round_active, True)
+                self.assertEqual(len(states), 1)
+                self.assertEqual(states[0][:3], (True, 1, None))
+                if source == devices.SOURCE_SHARED_POINTER:
+                    self.assertIsNone(driver.game())
+                controller.stop()
+                self.assertIs(controller.round_active, False)
+                controller.stop()
+                self.assertEqual(len(states), 2)
+                self.assertEqual(states[1][:2], (False, 1))
+                self.assertEqual(states[1][2].args, ("teach-timer",))
+                self.assertIs(states[1][3], False)
+                self.assertEqual(states[1][4], int(supplement))
+                self.assertEqual(env["on_activity_changed"].call_count, 2)
+                self._assert_original_demonstration(env, old_data)
+
+    def test_activity_notification_cannot_reenter_round_operations_or_prevent_stop(self):
+        driver, env, _clock, _backend, old_data = self._make_teach((devices.SOURCE_KEYBOARD,))
+        attempts = []
+
+        def observer():
+            attempts.append((driver.get_round_active(), driver.start("Teach"),
+                             driver.start_supplement(2, 0), driver.stop("Nested stop")))
+            raise RuntimeError("refresh failed")
+
+        env["on_activity_changed"].side_effect = observer
+        self._start(driver)
+        self.assertIs(driver.get_round_active(), True)
+        driver.stop("Stopped")
+        self.assertIs(driver.get_round_active(), False)
+        self.assertEqual(attempts, [(True, False, False, False), (False, False, False, False)])
+        env["root"].after_cancel.assert_called_once_with("teach-timer")
+        self._assert_original_demonstration(env, old_data)
+
+    def test_failed_round_scheduling_publishes_idle_after_cleanup(self):
+        for supplement, source in (
+            (False, devices.SOURCE_KEYBOARD), (True, devices.SOURCE_KEYBOARD),
+            (True, devices.SOURCE_SHARED_POINTER),
+        ):
+            with self.subTest(supplement=supplement, source=source):
+                driver, env, _clock, _backend, old_data = self._make_teach((source,))
+                states = []
+                env["root"].after.side_effect = RuntimeError("scheduling failed")
+                env["on_activity_changed"].side_effect = lambda: states.append(
+                    (driver.get_round_active(), env["input_session"].active),
+                )
+                if supplement:
+                    self._start(driver, supplement=True)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "scheduling failed"):
+                        self._start(driver)
+                self.assertEqual(states, [(False, False)])
+                self.assertIsNone(driver.game())
+                env["on_teach_round_started"].assert_not_called()
+                env["capture_worker"].request.assert_not_called()
+                self._assert_original_demonstration(env, old_data)
+
     def test_cancelled_teach_start_does_not_schedule_canvas_reveal(self):
         driver, env, _clock, _backend, old_data = self._make_teach((devices.SOURCE_KEYBOARD,), consent=False)
         self._start(driver)
         env["on_teach_round_started"].assert_not_called()
+        env["on_activity_changed"].assert_not_called()
+        self.assertIs(driver.get_round_active(), False)
         self.assertIsNone(driver.game())
         self._assert_original_demonstration(env, old_data)
 

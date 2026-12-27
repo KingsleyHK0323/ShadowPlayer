@@ -494,10 +494,11 @@ def _labels(root, label: str):
     ]
 
 
+# OpenAI-Codex_SourceCode05: the content heading keeps the existing title semantics.
 def _page_from_title(root, title: str):
     matches = [
         widget for widget in _labels(root, title)
-        if str(widget.cget("style")) == "Title.TLabel"
+        if str(widget.cget("style")) == "ContentHeading.Title.TLabel"
     ]
     _check(len(matches) == 1, "PAGE_SCOPE", "PAGE_TITLE_NOT_UNIQUE")
     return matches[0].master.master.master
@@ -2080,18 +2081,29 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
             state["page_trace"].append("Home")
             enter_phase(root, _DriverPhase.HOME_STEPS)
             try:
-                check_home_steps(root, EXPECTED_PAGE_LABELS)
+                check_home_steps(root, EXPECTED_PAGE_LABELS, check_skip_budget=budget.check)
             except ShellCheckFailure as error:
+                if error.stage == "SHELL_CONTENT_SKIP":
+                    raise _CheckFailure(
+                        _DriverPhase.HOME_STEPS.value, error.code, _last_traceback_line(error.__traceback__),
+                    ) from None
                 focus_failure = _home_steps_focus_failure(error)
                 if focus_failure is None:
                     raise
                 raise focus_failure from None
             budget.layout_trace = ShellLayoutTrace(budget.check_layout)
             enter_phase(root, _DriverPhase.SETTINGS_LAYOUT)
-            check_shell_layout(
-                root, EXPECTED_PAGE_LABELS, "Settings", layout_trace=budget.layout_trace,
-                locales_phase=lambda: locales_phase(root),
-            )
+            try:
+                check_shell_layout(
+                    root, EXPECTED_PAGE_LABELS, "Settings", layout_trace=budget.layout_trace,
+                    locales_phase=lambda: locales_phase(root),
+                )
+            except ShellCheckFailure as error:
+                if error.stage != "SHELL_CONTENT_SKIP":
+                    raise
+                raise _CheckFailure(
+                    _DriverPhase.SETTINGS_LAYOUT.value, error.code, _last_traceback_line(error.__traceback__),
+                ) from None
             budget.check()
             budget.require_settings_locales()
             _check_win32_shell_frame(root, check_system_menu=True)

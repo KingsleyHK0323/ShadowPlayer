@@ -427,6 +427,8 @@ try {
             @{ Prefix = 'LOCATED_ACTION_UI_OK'; Expected = 'LOCATED_ACTION_UI_OK'; Stage = 'located_action' }
             # OpenAI-Codex_SourceCode03: require the synthetic local signal wait receipt.
             @{ Prefix = 'LOCAL_SIGNAL_WAIT_UI_OK'; Expected = 'LOCAL_SIGNAL_WAIT_UI_OK synthetic=1'; Stage = 'local_signal_wait' }
+            # OpenAI-Codex_SourceCode05: require the shared six-page keyboard and locale receipt.
+            @{ Prefix = 'CONTENT_SKIP_UI_OK'; Expected = 'CONTENT_SKIP_UI_OK pages=6'; Stage = 'content_skip' }
         }
     }
     foreach ($requiredRecord in $requiredSuccessRecords) {

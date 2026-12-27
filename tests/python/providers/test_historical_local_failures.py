@@ -358,10 +358,23 @@ class HistoricalLocalFailureTests(unittest.TestCase):
                 "The local endpoint returned invalid or unsupported model metadata, or exceeded a response limit. "
                 "No chat request was sent.",
             ),
+            # OpenAI-Codex_SourceCode03: classify only evidence from the real verifier.
+            (
+                ({"models": []},),
+                HistoricalReviewFailureCode.PRE_SEND_MODEL_NOT_FOUND,
+                "The selected model was not found in the local model list. "
+                "Refresh the list and check the model name and tag. No chat request was sent.",
+            ),
             (
                 ({"models": [*valid_tags["models"], {
                     **valid_tags["models"][0], "digest": "b" * 64,
                 }]},),
+                HistoricalReviewFailureCode.PRE_SEND_MODEL_MATCH_AMBIGUOUS,
+                "More than one model entry matched the local selection. "
+                "Refresh the local model list and choose a unique name with its tag. No chat request was sent.",
+            ),
+            (
+                ({"models": [{**valid_tags["models"][0], "digest": private}]},),
                 HistoricalReviewFailureCode.PRE_SEND_MODEL_NOT_UNIQUELY_VERIFIED,
                 "No unique verified matching model was found in the installed model list. No chat request was sent.",
             ),

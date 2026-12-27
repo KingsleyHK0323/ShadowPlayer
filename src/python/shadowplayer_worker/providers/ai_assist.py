@@ -97,6 +97,8 @@ class HistoricalReviewFailureCode(str, Enum):
     PRE_SEND_MODEL_REJECTED = "pre_send_model_rejected"
     PRE_SEND_MODEL_METADATA_INVALID = "pre_send_model_metadata_invalid"
     PRE_SEND_MODEL_NOT_UNIQUELY_VERIFIED = "pre_send_model_not_uniquely_verified"
+    PRE_SEND_MODEL_NOT_FOUND = "pre_send_model_not_found"
+    PRE_SEND_MODEL_MATCH_AMBIGUOUS = "pre_send_model_match_ambiguous"
     PRE_SEND_MODEL_IDENTITY_CHANGED = "pre_send_model_identity_changed"
     PRE_SEND_MODEL_LOCALITY_UNVERIFIED = "pre_send_model_locality_unverified"
     PRE_SEND_MODEL_REQUIRED_CAPABILITY_MISSING = "pre_send_model_required_capability_missing"
@@ -117,6 +119,11 @@ _OLLAMA_MODEL_REJECTION_FAILURE_CODES = {
         HistoricalReviewFailureCode.PRE_SEND_MODEL_METADATA_INVALID,
     OllamaLocalDiagnosticReason.MODEL_NOT_UNIQUELY_VERIFIED:
         HistoricalReviewFailureCode.PRE_SEND_MODEL_NOT_UNIQUELY_VERIFIED,
+    # OpenAI-Codex_SourceCode03: preserve absence and collisions as distinct trusted reasons.
+    OllamaLocalDiagnosticReason.MODEL_NOT_FOUND:
+        HistoricalReviewFailureCode.PRE_SEND_MODEL_NOT_FOUND,
+    OllamaLocalDiagnosticReason.MODEL_MATCH_AMBIGUOUS:
+        HistoricalReviewFailureCode.PRE_SEND_MODEL_MATCH_AMBIGUOUS,
     OllamaLocalDiagnosticReason.MODEL_IDENTITY_CHANGED:
         HistoricalReviewFailureCode.PRE_SEND_MODEL_IDENTITY_CHANGED,
     OllamaLocalDiagnosticReason.LOCALITY_UNVERIFIED:
@@ -418,6 +425,10 @@ class LocalSignalWaitSelection:
     """Opaque one-shot local wait selection. OpenAI-Codex_SourceCode03."""
 
     __slots__ = ()
+
+
+class _LocalSignalScopeInvalid(Exception):
+    """An extended review lost its own current-scope check."""
 
 
 @dataclass(slots=True)
@@ -1524,7 +1535,7 @@ class MultimodalClient:
                 if state is True:
                     return
                 if extended_local_signal:
-                    raise ProviderError(_LOCAL_SIGNAL_WAIT_ERROR)
+                    raise _LocalSignalScopeInvalid
                 if historical_local:
                     code = (
                         HistoricalReviewFailureCode.PRE_SEND_STALE if state is False else
@@ -1541,6 +1552,8 @@ class MultimodalClient:
                     is_current=local_scope_is_current,
                 )
                 require_local_scope_current()
+            except _LocalSignalScopeInvalid:
+                raise ProviderError(_LOCAL_SIGNAL_WAIT_ERROR) from None
             except HistoricalReviewFailure:
                 raise
             except PermissionError:

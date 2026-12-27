@@ -720,7 +720,8 @@ def _open_ai_configuration(root, language, code: str):
         widget for widget in _widgets(root)
         if widget.winfo_class() == "TLabel"
         and str(widget.cget("text")) == ai_label
-        and str(widget.cget("style")) == "Title.TLabel"
+        # OpenAI-Codex_SourceCode05: this page registers its existing heading.
+        and str(widget.cget("style")) == "ContentHeading.Title.TLabel"
     ]
     _check(len(title_labels) == 1, "MODEL", "AI_PAGE_TITLE_NOT_UNIQUE")
     ai_page = title_labels[0].master.master.master

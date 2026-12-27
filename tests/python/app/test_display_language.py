@@ -155,7 +155,12 @@ class DisplayLanguageCoreTests(unittest.TestCase):
 
 
     def test_local_model_diagnostics_are_registered_and_fixed_for_all_languages(self):
+        # OpenAI-Codex_SourceCode03: compare settings and historical status in all locales.
         from shadowplayer_worker.app.locale_models import MESSAGES as model_messages
+        from shadowplayer_worker.providers.ai_assist import (
+            HistoricalReviewFailureCode,
+            historical_review_failure_message,
+        )
         from shadowplayer_worker.providers.ollama_local import (
             OllamaLocalDiagnosticReason,
             OllamaLocalError,
@@ -191,6 +196,20 @@ class DisplayLanguageCoreTests(unittest.TestCase):
                 "在已安裝模型清單中找不到唯一可核實的相符模型。未發出聊天請求。",
                 "在已安裝模型清單中找不到唯一可驗證的相符模型。未送出聊天請求。",
                 "在已安装模型列表中找不到唯一可验证的匹配模型。未发送聊天请求。",
+            ),
+            OllamaLocalDiagnosticReason.MODEL_NOT_FOUND: (
+                "The selected model was not found in the local model list. "
+                "Refresh the list and check the model name and tag. No chat request was sent.",
+                "本機模型清單沒有相符項目。請重新列出本機模型，核對模型名稱和標籤。未發出聊天請求。",
+                "本機模型清單中沒有相符的項目。請重新列出本機模型，確認模型名稱與標籤。未送出聊天請求。",
+                "本地模型列表中没有匹配项。请重新列出本地模型，核对模型名称和标签。未发送聊天请求。",
+            ),
+            OllamaLocalDiagnosticReason.MODEL_MATCH_AMBIGUOUS: (
+                "More than one model entry matched the local selection. "
+                "Refresh the local model list and choose a unique name with its tag. No chat request was sent.",
+                "本機模型清單有多個相符項目。請重新列出本機模型，選擇唯一且含標籤的完整名稱。未發出聊天請求。",
+                "本機模型清單中有多個相符的項目。請重新列出本機模型，選擇唯一且包含標籤的完整名稱。未送出聊天請求。",
+                "本地模型列表中有多个匹配项。请重新列出本地模型，选择唯一且包含标签的完整名称。未发送聊天请求。",
             ),
             OllamaLocalDiagnosticReason.MODEL_IDENTITY_CHANGED: (
                 "The selected model identity changed after verification. Select it again before sending. No chat request was sent.",
@@ -240,6 +259,29 @@ class DisplayLanguageCoreTests(unittest.TestCase):
                     with self.subTest(language=code):
                         self.assertEqual(language.text(english, code), expected_text)
                         self.assertNotIn("synthetic detail must not appear", expected_text)
+
+        history_codes = {
+            OllamaLocalDiagnosticReason.MODEL_NOT_FOUND: HistoricalReviewFailureCode.PRE_SEND_MODEL_NOT_FOUND,
+            OllamaLocalDiagnosticReason.MODEL_MATCH_AMBIGUOUS:
+                HistoricalReviewFailureCode.PRE_SEND_MODEL_MATCH_AMBIGUOUS,
+        }
+        history_suffixes = {
+            "zh-HK": "資料沒有變更。",
+            "zh-TW": "資料沒有變更。",
+            "zh-CN": "数据未更改。",
+        }
+        for reason, failure_code in history_codes.items():
+            english = historical_review_failure_message(failure_code.value)
+            self.assertEqual(english, expected[reason][0])
+            message = english + " No data was changed."
+            self.assertIn(message, language.MESSAGES)
+            for code, index in codes.items():
+                rendered = english if index is None else expected[reason][index]
+                with self.subTest(reason=reason, language=code, historical=True):
+                    self.assertEqual(
+                        language.text(message, code),
+                        rendered + history_suffixes.get(code, " No data was changed."),
+                    )
 
         user_text = "Unregistered local model text: synthetic-value"
         self.assertNotIn(user_text, model_messages)

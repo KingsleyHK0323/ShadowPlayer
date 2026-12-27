@@ -3106,6 +3106,14 @@ class ScopeTests(unittest.TestCase):
         calls = [node for node in ast.walk(module) if isinstance(node, ast.Call)
                  and isinstance(node.func, ast.Name) and node.func.id == "create_embedded_play"]
         self.assertEqual(len(calls), 2)
+        activity_options = [
+            ast.unparse(node) for node in ast.walk(module) if isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Name) and node.value.id == "on_embedded_activity_changed"
+        ]
+        self.assertCountEqual(activity_options, [
+            "teach_options['on_activity_changed'] = on_embedded_activity_changed",
+            "imitate_options['on_activity_changed'] = on_embedded_activity_changed",
+        ])
         expected = {
             "teach_options": ("teach_scroll_content", "Teach", "teach"),
             "imitate_options": ("imitate_game_host", "Imitation", "imitate"),
@@ -3332,7 +3340,8 @@ class ScopeTests(unittest.TestCase):
         path = Path(scope_module.__file__)
         main = next(node for node in ast.parse(path.read_text(encoding="utf-8")).body
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
-        names = {"training_guide_focus_target", "follow_training_guide", "unavailable_temporal_guidance"}
+        names = {"training_guide_focus_target", "follow_training_guide", "unavailable_temporal_guidance",
+                 "initial_teach_content_control"}
         callbacks = [node for node in main.body if isinstance(node, ast.FunctionDef) and node.name in names]
         compiled = compile(ast.Module(body=callbacks, type_ignores=[]), str(path), "exec")
         for count, ready, case, expected in (
@@ -3340,6 +3349,10 @@ class ScopeTests(unittest.TestCase):
             (11, False, "collapsed", "supplement"), (12, False, "one action", "supplement"),
             (12, True, "ready", None), (0, False, "pending", "review"),
             (12, True, "temporal", "load"), (12, True, "restored", None),
+            (12, True, "home export", "export"), (12, True, "home log only", None),
+            (0, False, "home visual ZIP", "export"), (0, False, "home visual selection changed", None),
+            (0, False, "home visual rows changed", None),
+            (12, True, "home expired export", None), (12, True, "home options changed", None),
             (11, False, "cancel", None), (11, False, "no focus", None),
             (11, False, "changed focus", None), (11, False, "changed generation", None),
             (11, False, "changed pending", None), (11, False, "disabled", None),
@@ -3441,7 +3454,7 @@ class ScopeTests(unittest.TestCase):
                                 instate=Mock(return_value=True))
 
                 buttons = {name: widget("Button" if name == "start" else "TButton")
-                           for name in ("start", "supplement", "review", "load")}
+                           for name in ("start", "supplement", "review", "load", "export")}
                 locale = "en-US" if case in ("empty English", "late map") else "zh-HK"
                 buttons["start"].cget.side_effect = {
                     "text": training_text("Start Teach", locale), "state": "normal",
@@ -3467,19 +3480,29 @@ class ScopeTests(unittest.TestCase):
                 if wait_for_map:
                     buttons["start"].winfo_viewable.return_value = 0
                 root.focus_displayof.return_value = None if case == "no focus" else widget()
-                temporal = case in ("temporal", "restored", "wrong tab")
+                home_export = case.startswith("home ")
+                source_page = "home" if home_export else "imitate"
+                temporal = home_export or case in ("temporal", "restored", "wrong tab")
                 page = "learning_data" if temporal else "teach"
                 strategy = Mock(get=Mock(return_value="Temporal" if temporal else "PlayStyle"))
                 model = SimpleNamespace(sample_count=count, ready=ready)
                 env = dict(
                     root=root, tk=tk, frame_search_shutdown=False, frame_search_page_revision=4,
-                    active_page="imitate", model=model, PlayStyle=PlayStyle, imitation_strategy=strategy,
+                    active_page=source_page, model=model, PlayStyle=PlayStyle, imitation_strategy=strategy,
                     close_confirmation_active=[False], numeric_selection_epoch=[0],
                     _schedule_training_guide_focus=scope_module._schedule_training_guide_focus,
                     temporal_runtime_policy=object() if case == "restored" else None,
                     desktop_shell=SimpleNamespace(nav_buttons={page: nav}, _nav_toggle=toggle,
                                                   _nav_visible=not collapsed, _scroll_pages={page: viewport}),
                     learning_tabs=tabs, learning_content="workspace", learning_load_button=buttons["load"],
+                    learning_export_button=buttons["export"],
+                    home_export_guide_revision=[None], export_review_epoch=[0],
+                    temporal_policy=object(), review_examples=(),
+                    visual_export_tree=Mock(selection=Mock(return_value=("visual project",)))
+                    if case.startswith("home visual") else None,
+                    visual_projects={"visual project": SimpleNamespace(examples=self._visual_checkpoint_rows("Marker"))},
+                    refresh_home_export_guide=Mock(),
+                    home_export_guide_problem=Mock(return_value="Select PlayStyle" if case == "home log only" else ""),
                     teach_round_active=False, teach_round_busy=False, teach_round_revision=1, teach_round_serial=1,
                     pending_teach_outcome=object() if case == "pending" else None,
                     teach_controller=SimpleNamespace(widget=view, start_supplement=Mock()),
@@ -3494,9 +3517,20 @@ class ScopeTests(unittest.TestCase):
 
                 env["navigate_from_training_guide"] = Mock(side_effect=navigate)
                 exec(compiled, env)
-                env["follow_training_guide"]("imitate", page)
-                env["navigate_from_training_guide"].assert_called_once_with("imitate", page)
-                if case == "changed focus":
+                env["follow_training_guide"](source_page, page)
+                env["navigate_from_training_guide"].assert_called_once_with(source_page, page)
+                if home_export:
+                    self.assertEqual(env["home_export_guide_revision"], [5])
+                    env["refresh_home_export_guide"].assert_called_once_with()
+                if case == "home expired export":
+                    env["home_export_guide_problem"].return_value = "Temporal checkpoint changed"
+                elif case == "home options changed":
+                    env["export_review_epoch"][0] += 1
+                elif case == "home visual selection changed":
+                    env["visual_export_tree"].selection.return_value = ()
+                elif case == "home visual rows changed":
+                    env["visual_projects"]["visual project"].examples = self._visual_checkpoint_rows("Other marker")
+                elif case == "changed focus":
                     root.focus_displayof.return_value = widget()
                 elif case == "changed generation":
                     env["frame_search_page_revision"] += 2
@@ -3521,7 +3555,7 @@ class ScopeTests(unittest.TestCase):
                 elif case == "changed round":
                     env["teach_round_serial"] += 1
 
-                if case in ("cancel", "no focus", "initial extra window"):
+                if case in ("cancel", "no focus", "initial extra window", "home log only"):
                     root.after_idle.assert_not_called()
                 if idle:
                     root.after_idle.assert_called_once()
@@ -3612,14 +3646,238 @@ class ScopeTests(unittest.TestCase):
                 for name, button in buttons.items():
                     self.assertEqual(button.focus_set.call_count, int(name == expected))
                     button.invoke.assert_not_called()
-                if expected == "load":
-                    viewport.reveal.assert_called_once_with(buttons["load"])
+                if expected in ("load", "export"):
+                    viewport.reveal.assert_called_once_with(buttons[expected])
                 elif expected is not None:
                     self.assertIs(reveal.call_args.args[0], buttons[expected])
                 elif case != "reveal moves focus":
                     reveal.assert_not_called()
                     viewport.reveal.assert_not_called()
                 strategy.set.assert_not_called()
+
+    def test_home_export_guide_uses_playstyle_rows_and_the_selected_checkpoint(self):
+        # OpenAI-Codex_SourceCode01
+        examples = (SimpleNamespace(round_completed=True, ai_mode="off"),)
+        model = SimpleNamespace(ready=True, sample_count=1)
+        checkpoint = {"samples": [[0, 0, 0, 0]]}
+        policy = SimpleNamespace(to_dict=Mock(return_value=checkpoint))
+        evaluate = scope_module.learning_zip_export_guide_problem
+        options = dict(wants_playstyle=True, has_visual_projects=False, include_review=False, missing_log=False,
+                       selected_strategy="Temporal", temporal_checkpoint=policy, busy=False)
+        recorded, trained = (object(),), (object(),)
+        with (patch.object(scope_module, "learning_model_row_snapshot", return_value=(True, recorded, trained)),
+              patch.object(scope_module, "learning_export_rows_align", return_value=True) as align,
+              patch.object(scope_module, "temporal_export_mapping", return_value=(0,)) as map_rows):
+            self.assertEqual(evaluate(model, examples, **options), "")
+            align.assert_called_once_with(recorded, trained, examples)
+            map_rows.assert_called_once_with(checkpoint, trained, examples)
+            for overrides, expected in (
+                ({"wants_playstyle": False}, "Select Learning data or Model"),
+                ({"temporal_checkpoint": None}, "manually select PlayStyle"),
+                ({"missing_log": True}, "no monitor or AI review activity"),
+                ({"busy": True}, "Wait for the current learning operation"),
+            ):
+                with self.subTest(overrides=overrides):
+                    self.assertIn(expected, evaluate(model, examples, **(options | overrides)))
+            self.assertIn("Train a PlayStyle model", evaluate(None, examples, **options))
+            map_rows.return_value = None
+            self.assertIn("manually select PlayStyle", evaluate(model, examples, **options))
+            map_rows.reset_mock()
+            self.assertEqual(evaluate(model, examples, **(options | {"selected_strategy": "PlayStyle"})), "")
+            map_rows.assert_not_called()
+            align.return_value = False
+            self.assertIn("could not be verified", evaluate(model, examples, **options))
+            no_review = (SimpleNamespace(round_completed=None, ai_mode="off"),)
+            self.assertIn("No recorded round status", evaluate(
+                model, no_review, **(options | {"include_review": True}),
+            ))
+
+    def test_home_export_guide_validates_visual_selection_and_existing_zip_constraints(self):
+        # OpenAI-Codex_SourceCode01
+        # OpenAI-Codex_SourceCode01
+        path = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(path.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = {"home_export_guide_problem", "training_guide_focus_target"}
+        callbacks = [node for node in main.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        export_button = Mock()
+        tree = Mock(selection=Mock(return_value=("reviewed",)))
+        workspace = "workspace"
+        no_model = SimpleNamespace(ready=False)
+        ready_model = SimpleNamespace(ready=True)
+        projects = {
+            "reviewed": SimpleNamespace(examples=self._visual_checkpoint_rows("Marker")),
+            "empty": SimpleNamespace(examples=()),
+        }
+        env = dict(
+            model=no_model, review_examples=(), visual_projects=projects, visual_export_tree=tree,
+            export_training=Mock(get=Mock(return_value=True)), export_model=Mock(get=Mock(return_value=True)),
+            export_review_provenance=Mock(get=Mock(return_value=False)),
+            export_log=Mock(get=Mock(return_value=False)), log_lines=(), ai_reviews=SimpleNamespace(records=()),
+            imitation_strategy=Mock(get=Mock(return_value="Temporal")), temporal_policy=None,
+            export_operation_active=[False], learning_zip_load_active=[False],
+            comparison_busy=False, teach_round_busy=False, teach_round_active=False,
+            learning_content=workspace, learning_tabs=Mock(select=Mock(return_value=workspace)),
+            learning_export_button=export_button, learning_load_button=Mock(),
+            unavailable_temporal_guidance=Mock(return_value="The selected Temporal model is unavailable."),
+            learning_zip_export_guide_problem=scope_module.learning_zip_export_guide_problem,
+            visual_project_export_snapshot=scope_module.visual_project_export_snapshot,
+        )
+        exec(compile(ast.Module(body=callbacks, type_ignores=[]), str(path), "exec"), env)
+        get_target = env["training_guide_focus_target"]
+        problem = env["home_export_guide_problem"]
+        self.assertIs(get_target("learning_data", source_page="home"), export_button)
+        self.assertEqual(problem(), "")
+
+        env["model"] = ready_model
+        self.assertIn("compatible Temporal ZIP", problem())
+        self.assertIsNone(get_target("learning_data", source_page="home"))
+        env["export_training"].get.return_value = False
+        env["export_model"].get.return_value = False
+        self.assertIs(get_target("learning_data", source_page="home"), export_button)
+        self.assertEqual(problem(), "")
+
+        env["export_review_provenance"].get.return_value = True
+        self.assertIn("require a selected, trained PlayStyle", problem())
+        self.assertIsNone(get_target("learning_data", source_page="home"))
+        env["export_review_provenance"].get.return_value = False
+        env["export_log"].get.return_value = True
+        self.assertIn("no monitor or AI review activity", problem())
+        self.assertIsNone(get_target("learning_data", source_page="home"))
+        env["log_lines"] = ("local event",)
+        self.assertIs(get_target("learning_data", source_page="home"), export_button)
+
+        env["export_operation_active"][0] = True
+        self.assertIsNone(get_target("learning_data", source_page="home"))
+        env["export_operation_active"][0] = False
+        for project in ("missing", "empty"):
+            with self.subTest(project=project):
+                tree.selection.return_value = (project,)
+                self.assertIn("Review the selected visual projects", problem())
+                self.assertIsNone(get_target("learning_data", source_page="home"))
+        tree.selection.return_value = ()
+        self.assertIsNone(get_target("learning_data", source_page="home"))
+        self.assertIs(get_target("learning_data", source_page="imitate"), env["learning_load_button"])
+        for option in ("export_training", "export_model", "export_log", "export_review_provenance"):
+            env[option].set.assert_not_called()
+        export_button.invoke.assert_not_called()
+        env["learning_load_button"].invoke.assert_not_called()
+
+    def test_content_skip_targets_and_idle_guard_are_read_only(self):
+        # OpenAI-Codex_SourceCode01
+        import tkinter as tk
+
+        source = Path(scope_module.__file__)
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = {"register_content_navigation", "content_skip_allowed", "available_content_control",
+                 "learning_first_content_control"}
+        callbacks = [node for node in main.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        root = Mock(name="root")
+        focused = Mock()
+        focused.winfo_toplevel.return_value = root
+        focused.winfo_viewable.return_value = 1
+        root.focus_displayof.return_value = focused
+        root.winfo_viewable.return_value = 1
+        root.state.return_value = "normal"
+        root.grab_current.return_value = None
+
+        class WindowPath:
+            def __str__(self):
+                return str(root)
+
+        root.tk.splitlist.return_value = (WindowPath(),)
+        shell = Mock()
+
+        def control():
+            return Mock(winfo_viewable=Mock(return_value=1), cget=Mock(return_value="normal"))
+
+        overview, picker, start_teach, imitate_canvas, ai_link, ai_config, privacy, projects = (
+            control() for _ in range(8)
+        )
+        pages = ("home", "monitor", "teach", "imitate", "ai_assist", "learning_data")
+        # The feature headers are created before Home and Monitor in the real builder.
+        headings = {page: object() for page in (*pages[2:], *pages[:2])}
+        monitor_viewport = object()
+        workspace, visual_tab = "workspace", "visual"
+        tabs = Mock(select=Mock(return_value=workspace))
+        env = dict(
+            root=root, tk=tk, ttk=SimpleNamespace(Widget=type("TtkWidget", (), {})),
+            desktop_shell=shell, content_headings=headings, monitor_scroll_canvas=monitor_viewport,
+            active_page="home", frame_search_shutdown=False, close_confirmation_active=[False],
+            teach_round_active=False, teach_round_busy=False, practice_window=None, practice_run=None,
+            preview_running=False, region_selection_token=None, crop_mode=False, mask_mode=False,
+            visual_region_mode=False, digit_strip_selection_mode=False, bar_measurement_mode=False,
+            start=None, bar_selection_start=None, frame_search_picker=None,
+            visual_project=SimpleNamespace(recorder=SimpleNamespace(state="idle")),
+            visual_mouse_click_binding=None, visual_controller_session=None, direction_review_active=False,
+            one_direction_focus_handoff=[False], ai_worker_busy=False, ai_review_busy=False,
+            historical_review_busy=False, comparison_busy=False, learning_zip_load_active=[False],
+            export_operation_active=[False], workspace_panel=SimpleNamespace(import_in_progress=False),
+            teach_controller=SimpleNamespace(round_active=False), imitate_controller=SimpleNamespace(round_active=False),
+            home_section_buttons={"overview": overview}, picker=picker,
+            initial_teach_content_control=Mock(return_value=start_teach), imitate_game_canvas=imitate_canvas,
+            ai_scope_monitor_button=ai_link, ai_page_config_button=ai_config, learning_privacy_button=privacy,
+            visual_project_combo=projects, learning_tabs=tabs, learning_content=workspace,
+            visual_data_content=visual_tab,
+        )
+        exec(compile(ast.Module(body=callbacks, type_ignores=[]), str(source), "exec"), env)
+        env["register_content_navigation"]()
+        self.assertEqual(shell.register_content_target.call_count, 6)
+        registered = {}
+        for call, page, first in zip(shell.register_content_target.call_args_list, pages,
+                                     (overview, picker, start_teach, imitate_canvas, ai_link, privacy), strict=True):
+            self.assertEqual(call.args, (page, headings[page]))
+            self.assertIs(call.kwargs["viewport"], monitor_viewport if page == "monitor" else None)
+            registered[page] = call.kwargs["first_control"]
+            self.assertIs(registered[page](), first)
+        ai_link.winfo_viewable.return_value = 0
+        self.assertIs(registered["ai_assist"](), ai_config)
+        tabs.select.return_value = visual_tab
+        self.assertIs(registered["learning_data"](), projects)
+        start_teach.cget.return_value = "disabled"
+        self.assertIsNone(registered["teach"]())
+        for widget in (overview, picker, start_teach, imitate_canvas, ai_link, ai_config, privacy, projects):
+            widget.invoke.assert_not_called()
+            widget.focus_set.assert_not_called()
+        shell.set_content_skip_allowed.assert_called_once_with(env["content_skip_allowed"])
+        allowed = shell.set_content_skip_allowed.call_args.args[0]
+        self.assertIs(allowed(), True)
+        for key in ("teach_round_active", "preview_running", "mask_mode", "crop_mode", "direction_review_active",
+                    "visual_region_mode", "digit_strip_selection_mode", "bar_measurement_mode", "ai_worker_busy",
+                    "frame_search_shutdown"):
+            with self.subTest(key=key):
+                env[key] = True
+                self.assertIs(allowed(), False)
+                env[key] = False
+        for key in ("region_selection_token", "practice_window", "visual_mouse_click_binding"):
+            with self.subTest(key=key):
+                env[key] = object()
+                self.assertIs(allowed(), False)
+                env[key] = None
+        for controller in (env["teach_controller"], env["imitate_controller"]):
+            for activity in (True, None, 0):
+                with self.subTest(activity=activity):
+                    controller.round_active = activity
+                    self.assertIs(allowed(), False)
+            controller.round_active = False
+        for state in ("recording", "paused"):
+            env["visual_project"].recorder.state = state
+            self.assertIs(allowed(), False)
+        env["visual_project"].recorder.state = "idle"
+        for key in ("close_confirmation_active", "one_direction_focus_handoff"):
+            env[key][0] = True
+            self.assertIs(allowed(), False)
+            env[key][0] = False
+        root.grab_current.return_value = object()
+        self.assertIs(allowed(), False)
+        root.grab_current.return_value = None
+        root.tk.splitlist.return_value = (str(root), ".dialog")
+        self.assertIs(allowed(), False)
+        root.tk.splitlist.return_value = (str(root),)
+        root.focus_displayof.return_value = None
+        self.assertIs(allowed(), False)
 
     def test_playstyle_imitation_guidance_distinguishes_empty_partial_and_ready(self):
         # OpenAI-Codex_SourceCode01
@@ -3698,7 +3956,7 @@ class ScopeTests(unittest.TestCase):
             PlayStyle=PlayStyle, MAX_TEACH_ROUND_REVISION=MAX_REVISION, teach_controller=None,
             imitation_strategy=strategy, temporal_policy=None, temporal_runtime_policy=None, practice_window=None,
             language=display_language, shell_text=shell_text, home_step_hint=home_hint,
-            home_learning_intro=home_intro, home_step_guidance=home_steps, home_teach_link=object(),
+            home_learning_intro=home_intro, home_step_guidance=home_steps, home_step_hint_label=object(),
             learning_summary=learning_summary, learning_open_teach_button=Mock(),
             learning_quality_label=object(), learning_quality_summary=Mock(),
             model_source=None, format_quality_summary=Mock(return_value=""), workspace_panel=None,
@@ -3795,7 +4053,7 @@ class ScopeTests(unittest.TestCase):
         home_intro.winfo_manager.return_value = ""
         home_steps.winfo_manager.return_value = ""
         app["refresh_home_onboarding"]()
-        home_intro.pack.assert_called_once_with(before=app["home_teach_link"], anchor="w", pady=(4, 6))
+        home_intro.pack.assert_called_once_with(before=app["home_step_hint_label"], anchor="w", pady=(4, 6))
         home_steps.pack.assert_called_once_with(anchor="w", pady=(2, 0))
         ready_home_hint = "A model is ready. Open Imitate to try it, then review and export in Learning data."
         home_hint.set.assert_called_with(shell_text(ready_home_hint, display_language.current()))

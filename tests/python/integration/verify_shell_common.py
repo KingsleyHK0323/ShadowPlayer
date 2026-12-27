@@ -457,13 +457,308 @@ def _check_home_navigation_keys(root, nav):
         _layout_update(root)
 
 
-def check_home_steps(root, labels, step_labels=HOME_STEPS):
+# OpenAI-Codex_SourceCode05
+CONTENT_HEADING_STYLE = "ContentHeading.Title.TLabel"
+_CONTENT_SKIP_CAPTIONS = {
+    "en-US": "Skip to content", "en-GB": "Skip to content",
+    "zh-HK": "跳至內容", "zh-TW": "跳至內容", "zh-CN": "跳至内容",
+}
+_CONTENT_SKIP_HEADINGS = {
+    "home": "Home", "monitor": "Game Monitor", "teach": "Teach · Signal Catch",
+    "imitate": "Imitate · Signal Catch", "ai_assist": "AI assist", "learning_data": "Learning data",
+}
+
+
+def _content_skip_failure(root, code, page):
+    # Linux's existing driver classifies shared exceptions generically.
+    print(f"CONTENT_SKIP_UI_FAILED code={code} page={page}", flush=True)
+    raise ShellCheckFailure("SHELL_CONTENT_SKIP", code, root, target=page)
+
+
+# OpenAI-Codex_SourceCode05: observe native focus restoration before checking the locale header.
+def _wait_for_locale_shell_focus(root, page):
+    """Allow the window manager to restore focus within the current layout phase."""
+    from _tkinter import ALL_EVENTS, DONT_WAIT
+    from tkinter import TclError
+
+    trace = _LAYOUT_TRACE.get()
+    check_budget = trace.check_budget if trace is not None else lambda: None
+    wait_ms = 500
+    deadline = time.monotonic() + wait_ms / 1000
+    wake = root.after(wait_ms, lambda: None)
+    try:
+        while _drain_tk_events(root.tk, ALL_EVENTS | DONT_WAIT, check_budget, deadline=deadline):
+            focused = root.focus_displayof()
+            if (focused is not None and focused.winfo_toplevel() is root
+                    and focused.winfo_viewable() and root.grab_current() is None):
+                return
+            root.tk.dooneevent(ALL_EVENTS)  # The local timer wakes an otherwise idle queue.
+    finally:
+        try:
+            root.after_cancel(wake)
+        except TclError:
+            pass  # An existing driver deadline may have destroyed the root.
+    _content_skip_failure(root, "SKIP_HEADER_FOCUS_NOT_RESTORED", page)
+
+
+def _content_skip_button(root, page, *, wait_for_focus=False):
+    from shadowplayer_worker.app import display_language
+
+    if wait_for_focus:
+        _wait_for_locale_shell_focus(root, page)
+
+    toggle, *_ = _navigation_toggle(root)
+    caption = _CONTENT_SKIP_CAPTIONS[display_language.current()]
+    matches = [
+        item for item in toggle.master.winfo_children()
+        if item.winfo_class() == "TButton" and item.winfo_name() == "skip_to_content"
+    ]
+    if len(matches) != 1:
+        _content_skip_failure(root, "SKIP_BUTTON_NOT_UNIQUE", page)
+    skip = matches[0]
+    if skip.instate(("disabled",)):
+        _content_skip_failure(root, "SKIP_HEADER_DISABLED", page)
+    if not _caption_matches(displayed_text(skip), caption):
+        _content_skip_failure(root, "SKIP_HEADER_CAPTION", page)
+    left, top, width, height, _, _ = _relative_bounds(skip, toggle.master)
+    toggle_left, toggle_top, toggle_width, toggle_height, _, _ = _relative_bounds(toggle, toggle.master)
+    inline = (left >= toggle_left + toggle_width
+              and max(top, toggle_top) < min(top + height, toggle_top + toggle_height))
+    stacked = top >= toggle_top + toggle_height and left == toggle_left
+    if (not _inside(skip, toggle.master) or not _inside(skip, root)
+            or width < skip.winfo_reqwidth() or height < skip.winfo_reqheight()
+            or not (inline or stacked)):
+        _content_skip_failure(root, "SKIP_HEADER_CLIPPED", page)
+    return skip, toggle
+
+
+class _ContentSkipProbe:
+    """Use already activated pages and a bounded allowance for the new key events."""
+
+    def __init__(self, root, nav, check_budget):
+        self.root = root
+        self.nav = nav
+        self.check_budget = check_budget
+        self.pages = set()
+        self.remaining = 2.0
+        self.deadline = None
+
+    def fail(self, code, page):
+        _content_skip_failure(self.root, code, page)
+
+    def settle(self, page):
+        from _tkinter import ALL_EVENTS, DONT_WAIT
+
+        if not _drain_tk_events(self.root.tk, ALL_EVENTS | DONT_WAIT, self.check_budget,
+                                deadline=self.deadline):
+            self.fail("SKIP_EVENT_DEADLINE", page)
+
+    def key(self, control, sequence, page, *, state=0):
+        if self.root.focus_displayof() is not control:
+            self.fail("SKIP_KEY_SOURCE_FOCUS", page)
+        control.event_generate(sequence, when="tail", state=state)
+        self.settle(page)
+
+    def check_header_tab_order(self, skip, toggle):
+        root = self.root
+        home = self.nav["home"]
+        home.focus_set()
+        self.settle("home")
+        reverse = "ISO_Left_Tab" if root.tk.call("tk", "windowingsystem") == "x11" else "Tab"
+        self.key(home, f"<KeyPress-{reverse}>", "home", state=0x0001)
+        if root.focus_displayof() is not skip:
+            self.fail("SKIP_REVERSE_TAB_ORDER", "home")
+        _, expanded, collapsed, _ = _navigation_toggle(root)
+        toggle.invoke()
+        self.settle("home")
+        _check_navigation_result(root, home, toggle, False, collapsed)
+        toggle.focus_set()
+        self.settle("home")
+        self.key(toggle, "<KeyPress-Tab>", "home")
+        if root.focus_displayof() is not skip:
+            self.fail("SKIP_COLLAPSED_TAB_ORDER", "home")
+        toggle.invoke()
+        self.settle("home")
+        _check_navigation_result(root, home, toggle, True, expanded)
+
+    def heading(self, page):
+        from shadowplayer_worker.app import display_language
+
+        caption = display_language.text(_CONTENT_SKIP_HEADINGS[page])
+        headings = [
+            item for item, _ in _shell_tree(self.root, "all")
+            if item.winfo_class() == "TLabel" and item.winfo_viewable() == 1
+            and item.winfo_toplevel() is self.root and _caption_matches(displayed_text(item), caption)
+            and str(item.cget("style")) == CONTENT_HEADING_STYLE
+        ]
+        if len(headings) != 1 or str(headings[0].cget("takefocus")).lower() not in ("0", "false"):
+            self.fail("SKIP_HEADING_CONTRACT", page)
+        return headings[0]
+
+    def first_control(self, page, heading, *, learning_tab=None, visual=False):
+        from shadowplayer_worker.app import display_language
+        from shadowplayer_worker.app.training_ui import training_text
+
+        root = self.root
+        if page == "home":
+            return button(heading.master.master, display_language.text("Overview"), allow_wrap=True)
+        if page == "monitor":
+            allow_window = button(root, _shell_caption("Allow selected window"), allow_wrap=True)
+            pickers = [item for item in allow_window.master.master.winfo_children()
+                       if item.winfo_class() == "TCombobox" and item.instate(("readonly", "!disabled"))]
+            if len(pickers) != 1 or pickers[0].current() != -1 or pickers[0].get() != "":
+                self.fail("SKIP_MONITOR_PICKER", page)
+            return pickers[0]
+        page_body = heading.master.master
+        if page == "teach":
+            return button(page_body, training_text("Start Teach", display_language.current()), allow_wrap=True)
+        if page == "imitate":
+            start = button(page_body, training_text("Start Imitate", display_language.current()), allow_wrap=True)
+            canvas = start.master
+            while canvas is not None and canvas is not page_body:
+                if canvas.winfo_class() == "Canvas" and str(canvas.cget("takefocus")) == "1":
+                    return canvas
+                canvas = canvas.master
+            self.fail("SKIP_IMITATE_VIEWPORT", page)
+        if page == "ai_assist":
+            openers = [item for item in widgets(page_body) if item.winfo_name() == "ai_open_game_monitor"]
+            if len(openers) != 1:
+                self.fail("SKIP_AI_ACTION_NOT_UNIQUE", page)
+            opener = openers[0]
+            if opener.winfo_viewable() and not opener.instate(("disabled",)):
+                return opener
+            return button(page_body, display_language.text("Configure AI…"), allow_wrap=True)
+        if visual:
+            projects = [item for item in widgets(learning_tab) if item.winfo_class() == "TCombobox"
+                        and item.instate(("readonly", "!disabled"))]
+            if len(projects) != 1:
+                self.fail("SKIP_VISUAL_PROJECT_PICKER", page)
+            return projects[0]
+        return button(learning_tab, display_language.text("Privacy & local file use…"), allow_wrap=True)
+
+    def check_route(self, page, skip, *, learning_tab=None, visual=False):
+        root = self.root
+        try:
+            heading = self.heading(page)
+            first = self.first_control(page, heading, learning_tab=learning_tab, visual=visual)
+        except ShellCheckFailure:
+            raise
+        except AssertionError:
+            self.fail("SKIP_FIRST_CONTROL_NOT_UNIQUE", page)
+        if (not first.winfo_viewable() or str(first.cget("state")) == "disabled"
+                or first.winfo_toplevel() is not root):
+            self.fail("SKIP_FIRST_CONTROL_UNAVAILABLE", page)
+        skip.focus_set()
+        self.settle(page)
+        if root.focus_displayof() is not skip:
+            self.fail("SKIP_BUTTON_FOCUS", page)
+        for event in ("<KeyPress-space>", "<KeyRelease-space>"):
+            skip.event_generate(event, when="tail")
+        self.settle(page)
+        if root.focus_displayof() is not heading or _clipped_action_bounds(root, heading) is not None:
+            self.fail("SKIP_HEADING_FOCUS", page)
+        self.key(heading, "<KeyPress-Tab>", page)
+        if root.focus_displayof() is not first or _clipped_action_bounds(root, first) is not None:
+            self.fail("SKIP_FIRST_CONTROL_FOCUS", page)
+        if page == "monitor":
+            if first.current() != -1 or first.get() != "":
+                self.fail("SKIP_MONITOR_PICKER_CHANGED", page)
+            heading.focus_set()
+            self.settle(page)
+            self.key(heading, "<KeyPress-Escape>", page)
+            if first.current() != -1 or first.get() != "":
+                self.fail("SKIP_MONITOR_ESCAPE_CHANGED_SOURCE", page)
+            from shadowplayer_worker.app import display_language
+
+            message = display_language.text("Escape stopped preview and cleared the selected scope.")
+            if not any(item.winfo_class() == "TLabel" and item.winfo_viewable()
+                       and displayed_text(item) == message for item in widgets(root)):
+                self.fail("SKIP_MONITOR_ESCAPE_NOT_HANDLED", page)
+
+    def check(self, page):
+        from tkinter import filedialog, messagebox
+        from unittest.mock import patch
+        from shadowplayer_worker.app import display_language
+        from shadowplayer_worker.practice.visual_play import EmbeddedPlayController
+
+        if page in self.pages:
+            return
+        root = self.root
+        before = root.focus_displayof()
+        dialogs = {item for item in root.winfo_children() if item.winfo_toplevel() is item}
+        started = time.monotonic()
+        self.deadline = started + self.remaining
+        try:
+            skip, toggle = _content_skip_button(root, page)
+            with (
+                patch.object(filedialog.Open, "show", return_value="") as open_file,
+                patch.object(filedialog.SaveAs, "show", return_value="") as save_file,
+                patch.object(filedialog.Directory, "show", return_value="") as open_folder,
+                patch.object(messagebox.Message, "show", return_value="cancel") as message,
+                patch.object(EmbeddedPlayController, "start", autospec=True, return_value=False) as start_round,
+            ):
+                if page == "home":
+                    self.check_header_tab_order(skip, toggle)
+                if page == "learning_data":
+                    page_body = self.heading(page).master.master
+                    caption = display_language.text("Visual teaching projects")
+                    visual_tabs = [
+                        (book, tab) for book in widgets(page_body) if book.winfo_class() == "TNotebook"
+                        for tab in book.tabs() if _caption_matches(book.tab(tab, "text"), caption)
+                    ]
+                    if len(visual_tabs) != 1:
+                        self.fail("SKIP_VISUAL_TAB_NOT_UNIQUE", page)
+                    book, visual_tab = visual_tabs[0]
+                    workspace_tab = book.select()
+                    if not workspace_tab or workspace_tab == visual_tab:
+                        self.fail("SKIP_WORKSPACE_TAB_NOT_SELECTED", page)
+                    self.check_route(page, skip, learning_tab=root.nametowidget(workspace_tab))
+                    if book.select() != workspace_tab:
+                        self.fail("SKIP_CHANGED_LEARNING_TAB", page)
+                    try:
+                        book.select(visual_tab)
+                        self.settle(page)
+                        self.check_route(page, skip, learning_tab=root.nametowidget(visual_tab), visual=True)
+                        if book.select() != visual_tab:
+                            self.fail("SKIP_CHANGED_LEARNING_TAB", page)
+                    finally:
+                        book.select(workspace_tab)
+                        self.settle(page)
+                else:
+                    self.check_route(page, skip)
+                if any(mock.called for mock in (open_file, save_file, open_folder, message, start_round)):
+                    self.fail("SKIP_ACTIVATED_CONTROL", page)
+            if ({item for item in root.winfo_children() if item.winfo_toplevel() is item} != dialogs
+                    or root.grab_current() is not None):
+                self.fail("SKIP_OPENED_DIALOG", page)
+            selected = tuple(key for key, item in self.nav.items() if str(item.cget("style")) == SELECTED_STYLE)
+            if selected != (page,):
+                self.fail("SKIP_CHANGED_PAGE", page)
+            if before is not None and before.winfo_toplevel() is root and before.winfo_viewable():
+                before.focus_set()
+                self.settle(page)
+            self.pages.add(page)
+        finally:
+            self.remaining -= time.monotonic() - started
+
+
+def check_home_steps(root, labels, step_labels=HOME_STEPS, *, check_skip_budget=None):
+    from tkinter import filedialog
+    from unittest.mock import patch
+    from shadowplayer_worker.practice.visual_play import EmbeddedPlayController
+
+    if check_skip_budget is None:
+        def check_skip_budget():
+            pass
+
     nav = _navigation_pages(root, labels)
     open_navigation(root, nav["home"])
     reveal(root, nav["home"], target="HOME_NAV")
     nav["home"].invoke()
     root.update()
     _check_home_navigation_keys(root, nav)
+    skip_probe = _ContentSkipProbe(root, nav, check_skip_budget)
+    skip_probe.check("home")
     for step, destination, target_code in zip(
         step_labels, ("teach", "imitate", "learning_data"),
         ("HOME_TEACH", "HOME_IMITATE", "HOME_LEARNING_DATA"), strict=True,
@@ -475,20 +770,37 @@ def check_home_steps(root, labels, step_labels=HOME_STEPS):
                 "SHELL_NAVIGATION", "HOME_STEP_NOT_UNIQUE", root, target=target_code,
             ) from None
         reveal(root, target, target=target_code)
-        target.invoke()
-        root.update()
+        dialogs = {item for item in root.winfo_children() if item.winfo_toplevel() is item}
+        with (
+            patch.object(filedialog.Open, "show", return_value="") as open_file,
+            patch.object(EmbeddedPlayController, "start", autospec=True, return_value=False) as start_round,
+        ):
+            target.invoke()
+            root.update()
+            if open_file.called or start_round.called:
+                _content_skip_failure(root, "HOME_STEP_ACTIVATED_CONTROL", destination)
+        if {item for item in root.winfo_children() if item.winfo_toplevel() is item} != dialogs:
+            _content_skip_failure(root, "HOME_STEP_OPENED_DIALOG", destination)
         nav = _navigation_pages(root, labels)
         if str(nav[destination].cget("style")) != SELECTED_STYLE:
             raise ShellCheckFailure(
                 "SHELL_NAVIGATION", "HOME_STEP_DESTINATION", root, target=target_code,
             )
+        if destination == "learning_data":
+            load_buttons = [item for item in widgets(root) if item.winfo_name() == "learning_load_zip"]
+            if len(load_buttons) != 1 or root.focus_displayof() is load_buttons[0]:
+                _content_skip_failure(root, "HOME_STEP_UNEXPECTED_LOAD_FOCUS", destination)
+        skip_probe.check(destination)
         open_navigation(root, nav["home"])
         reveal(root, nav["home"], target="HOME_NAV")
         nav["home"].invoke()
         root.update()
     if str(_navigation_pages(root, labels)["home"].cget("style")) != SELECTED_STYLE:
         raise ShellCheckFailure("SHELL_NAVIGATION", "HOME_NOT_RESTORED", root)
-    _check_empty_state_actions(root, labels)
+    _check_empty_state_actions(root, labels, check_skip=skip_probe.check)
+    if skip_probe.pages != set(_CONTENT_SKIP_HEADINGS):
+        _content_skip_failure(root, "SKIP_PAGES_INCOMPLETE", "home")
+    root._hosted_content_skip_verified = True
 
 
 # OpenAI-Codex_SourceCode01
@@ -602,7 +914,7 @@ def _teach_guide_focus_failure(root, control, nav_button, nav_toggle, target):
     return ShellCheckFailure("SHELL_EMPTY_STATE", code, root, target=target)
 
 
-def _check_empty_state_actions(root, labels):
+def _check_empty_state_actions(root, labels, *, check_skip=None):
     """Use the shared startup route while there is no capture scope or demonstration."""
     from unittest.mock import patch
 
@@ -626,6 +938,8 @@ def _check_empty_state_actions(root, labels):
 
     root.focus_force()  # Only the hosted test's own Tk window.
     activate("ai_assist")
+    if check_skip is not None:
+        check_skip("ai_assist")
     monitor_action, focus_failure = _focus_empty_state_action(root, "ai_open_game_monitor", "Open Game Monitor")
     if focus_failure is not None:
         raise focus_failure
@@ -671,6 +985,8 @@ def _check_empty_state_actions(root, labels):
     if (any(not control.instate(("disabled",)) for control in (start_preview, pause_preview, stop_preview))
             or any(preview[0].type(item) == "image" for item in preview[0].find_all())):
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TAB_CHANGED_CAPTURE_SCOPE", root)
+    if check_skip is not None:
+        check_skip("monitor")
 
     activate("learning_data")
     _, focus_failure = _focus_empty_state_action(root, "historical_configure_ai", "Configure AI…")
@@ -696,7 +1012,7 @@ def _check_empty_state_actions(root, labels):
     titles = [
         item for item, _kind in _shell_tree(root, "all")
         if item.winfo_class() == "TLabel" and item.winfo_toplevel() is root
-        and str(item.cget("style")) == "Title.TLabel"
+        and str(item.cget("style")) == CONTENT_HEADING_STYLE
         and _caption_matches(displayed_text(item), teach_title)
     ]
     start_caption = training_text("Start Teach", code)
@@ -1834,6 +2150,7 @@ def _check_narrow_locales(root, labels, initial, settings_label, style, padding)
                      side_effect=AssertionError("Unexpected locale matrix browser request")) as browser,
     ):
         try:
+            skip_in_header = None
             for code in (original, *(other for other in codes if other != original)):
                 if display_language.current() != code:
                     _change_test_locale(root, nav[initial], settings_label, code)
@@ -1850,7 +2167,12 @@ def _check_narrow_locales(root, labels, initial, settings_label, style, padding)
                     _check_hong_kong_font(root, style)
 
                 _set_navigation_visibility(root, nav[initial], False)
+                collapsed_skip, _ = _content_skip_button(root, initial, wait_for_focus=True)
                 _set_navigation_visibility(root, nav[initial], True)
+                expanded_skip, _ = _content_skip_button(root, initial, wait_for_focus=True)
+                if expanded_skip is not collapsed_skip or skip_in_header not in (None, expanded_skip):
+                    _content_skip_failure(root, "SKIP_HEADER_REPLACED", initial)
+                skip_in_header = expanded_skip
                 settings = button(nav[initial].master, _shell_caption(settings_label),
                                   direct=True, allow_wrap=True)
                 _check_settings_button_size(settings, style, padding)
@@ -2184,6 +2506,7 @@ def _check_shell_layout(root, labels, settings_label, *, locales_phase=None):
     initial_visibility = initial_nav[initial].winfo_viewable() == 1
     normal_narrow_pixels = None
     configure_scale_evidence = None
+    content_skip_locales_checked = False
     previous_factor, previous_padding = 1.0, original_dimensions[0]
     try:
         root.maxsize(max(maxsize[0], 1600), max(maxsize[1], 900))
@@ -2255,6 +2578,7 @@ def _check_shell_layout(root, labels, settings_label, *, locales_phase=None):
                         raise AssertionError("Settings changed the active page")
                     with (nullcontext() if locales_phase is None else locales_phase()):
                         _check_narrow_locales(root, labels, initial, settings_label, style, padding)
+                    content_skip_locales_checked = True
                     _layout_mark("home_links", locale=original_language)
                     _check_home_legal_links(root, labels, initial)
                 continue  # Keep the existing navigation geometry cases below.
@@ -2292,6 +2616,11 @@ def _check_shell_layout(root, labels, settings_label, *, locales_phase=None):
     if configure_scale_evidence is None:
         raise ShellCheckFailure("SETTINGS_LAYOUT", "DPI_CONFIGURE_CASE_MISSING", root, target="TK_CONFIGURE")
     print(f"SHELL_TK_CONFIGURE_SCALE_OK {configure_scale_evidence}", flush=True)
+    if getattr(root, "_hosted_content_skip_verified", False) is True:
+        if not content_skip_locales_checked:
+            _content_skip_failure(root, "SKIP_LOCALES_NOT_CHECKED", initial)
+        del root._hosted_content_skip_verified
+        print("CONTENT_SKIP_UI_OK pages=6", flush=True)
 
 
 # OpenAI-Codex_SourceCode03
