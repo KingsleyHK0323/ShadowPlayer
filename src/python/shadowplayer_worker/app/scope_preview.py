@@ -5988,10 +5988,14 @@ def main(argv=None, *, _dpi_context_active=False):
         VisualTeachingFrameLedger, VisualTeachingProject,
         format_visual_prediction, preview_click_strength, resolve_visual_action,
     )
-    from shadowplayer_worker.teaching.visual_teaching import MIN_PREDICTION_SUPPORT, VisualPrediction, visual_examples_to_dict
+    from shadowplayer_worker.teaching.visual_teaching import (
+        ACTION_SOURCES, MIN_PREDICTION_SUPPORT, VisualPrediction, visual_examples_to_dict,
+    )
     from shadowplayer_worker.teaching.visual_teaching_session import group_visual_examples
     from shadowplayer_worker.teaching.visual_teaching_session import validate_confirmed_label
     from shadowplayer_worker.app import visual_frame_search_ui as frame_search_ui
+    from shadowplayer_worker.app.located_action_panel import LocatedActionPanel
+    from shadowplayer_worker.app.located_action_review import LocatedActionResult, LocatedActionReview
     from shadowplayer_worker.app.search_area_picker import SearchAreaPicker
     from shadowplayer_worker.app.window_action_ui import OneDirectionActionPanel
     from shadowplayer_worker.devices.window_action import Direction, MAX_CAPTURE_AGE_SECONDS, WindowActionGate
@@ -6630,6 +6634,11 @@ def main(argv=None, *, _dpi_context_active=False):
         value="Choose one fitted project and a taught label, then search a paused frame.",
     )
     frame_search_coordinator = frame_search_ui.FrameSearchCoordinator()
+    located_action_review = LocatedActionReview()
+    located_action_panel = None
+    located_action_available = None
+    located_action_request = None
+    located_action_after = None
     frame_search_label_choices = {}
     frame_search_token = None
     frame_search_generation = 0
@@ -7301,17 +7310,17 @@ def main(argv=None, *, _dpi_context_active=False):
     frame_search_area_actions = ttk.Frame(frame_search_panel, style="Panel.TFrame")
     frame_search_area_actions.grid(row=2, column=0, sticky="ew", padx=3, pady=(0, 3))
     frame_search_area_button = ttk.Button(
-        frame_search_area_actions, name="frame_search_selected_area", text="Search selected area",
+        frame_search_area_actions, name="frame_search_selected_area", text="Search teaching area",
         command=lambda: start_frame_search(selected_area=True), state="disabled",
     )
     frame_search_area_button.pack(anchor="w")
     ttk.Label(
         frame_search_area_actions,
-        text="Select a visible area on this paused frame to search only inside it.",
+        text="Use the teaching area on this frame, or choose a separate search area.",
         wraplength=300, justify="left",
     ).pack(anchor="w", fill="x")
     frame_search_picker_button = ttk.Button(
-        frame_search_area_actions, name="frame_search_choose_area", text="Choose another search area",
+        frame_search_area_actions, name="frame_search_choose_area", text="Choose search area",
         command=lambda: open_frame_search_picker(), state="disabled",
     )
     frame_search_picker_button.pack(anchor="w", pady=(3, 0))
@@ -13175,6 +13184,130 @@ def main(argv=None, *, _dpi_context_active=False):
             snapshot = replace(snapshot, frame_identity=expected.frame_identity)
         return snapshot, project, model, label_text, display_label
 
+    # OpenAI-Codex_SourceCode01: review one located action without changing teaching or dispatch state.
+    def _located_action_binding(expected, outcome):
+        if (frame_search_shutdown or frame_search_token is not None
+                or expected is None or expected is not frame_search_snapshot
+                or outcome is None or outcome is not frame_search_outcome
+                or outcome.status not in ("supported", "unchanged") or outcome.region is None
+                or not 0 < outcome.completed_scales == outcome.planned_scales):
+            return None
+        try:
+            if not root.winfo_viewable() or not _frame_search_picker_has_focus():
+                return None
+            live, project, model, _label_text, display_label = _frame_search_live_binding(expected)
+        except (tk.TclError, PermissionError, ValueError, TypeError, KeyError):
+            return None
+        if (live != expected or project is not frame_search_project
+                or model is not frame_search_model or display_label != frame_search_label):
+            return None
+        return model
+
+    def clear_located_action_review(*, hide=False):
+        nonlocal located_action_available, located_action_request, located_action_after
+        was_available = located_action_available is not None
+        if hide:
+            located_action_available = None
+        pending, located_action_request = located_action_request, None
+        scheduled, located_action_after = located_action_after, None
+        if pending is not None:
+            located_action_review.cancel()
+        if scheduled is not None:
+            try:
+                root.after_cancel(scheduled[1])
+            except tk.TclError:
+                pass
+        # The panel completes a manual cancellation and restores its own focus.
+        if hide and was_available and located_action_panel is not None:
+            located_action_panel.set_available(False)
+
+    def sync_located_action_review():
+        nonlocal located_action_available, located_action_panel
+        expected, outcome = frame_search_snapshot, frame_search_outcome
+        if _located_action_binding(expected, outcome) is None:
+            clear_located_action_review(hide=True)
+            return
+        if (located_action_available is not None
+                and (located_action_available[0] is not expected or located_action_available[1] is not outcome)):
+            clear_located_action_review(hide=True)
+        if located_action_panel is None:
+            located_action_panel = LocatedActionPanel(
+                frame_search_panel, locale=language.current, on_review=start_located_action_review,
+                on_cancel=clear_located_action_review,
+                on_reveal=lambda widget: monitor_ui.bind_reveal(widget, monitor_scroll_canvas),
+            )
+            located_action_panel.frame.grid(row=6, column=0, sticky="ew")
+        located_action_available = (expected, outcome)
+        located_action_panel.set_available(True)
+
+    def schedule_located_action_poll(request):
+        nonlocal located_action_after
+        marker = object()
+        try:
+            handle = root.after(30, lambda: poll_located_action_review(request, marker))
+        except tk.TclError:
+            clear_located_action_review(hide=True)
+            return False
+        located_action_after = (marker, handle)
+        return True
+
+    def start_located_action_review(source):
+        nonlocal located_action_request
+        if (type(source) is not str or source not in ACTION_SOURCES
+                or located_action_available is None or located_action_request is not None
+                or located_action_review.busy):
+            return False
+        expected, outcome = located_action_available
+        model = _located_action_binding(expected, outcome)
+        if model is None:
+            clear_located_action_review(hide=True)
+            return False
+        try:
+            masked_frame = apply_exclusion_masks(frame, tuple(vision_masks))
+            try:
+                if _located_action_binding(expected, outcome) is not model:
+                    clear_located_action_review(hide=True)
+                    return False
+                token = located_action_review.start(expected, outcome, masked_frame, model, source)
+                request = (token, expected, outcome, source)
+                located_action_request = request
+            finally:
+                masked_frame.close()
+        except Exception:
+            if located_action_request is not None:
+                clear_located_action_review(hide=True)
+            return False
+        return schedule_located_action_poll(request)
+
+    def poll_located_action_review(request, marker):
+        nonlocal located_action_request, located_action_after
+        if (request is not located_action_request or located_action_after is None
+                or located_action_after[0] is not marker):
+            return
+        located_action_after = None
+        token, expected, outcome, source = request
+        model = _located_action_binding(expected, outcome)
+        if model is None:
+            clear_located_action_review(hide=True)
+            return
+        result = located_action_review.poll(token, expected, outcome, source)
+        if result is None:
+            schedule_located_action_poll(request)
+            return
+        if (request is not located_action_request or type(result) is not LocatedActionResult
+                or result.source != source or _located_action_binding(expected, outcome) is not model):
+            if request is located_action_request:
+                clear_located_action_review(hide=True)
+            return
+        located_action_request = None
+        located_action_panel.finish(result)
+
+    def located_action_focus_left(widget_path, detail):
+        # Moving from the root to its child is not a loss of application focus.
+        if ((widget_path == str(root) and detail != "NotifyInferior")
+                or not _frame_search_picker_has_focus()):
+            clear_located_action_review(hide=True)
+
     # OpenAI-Codex_SourceCode01: the independent picker owns only a masked thumbnail.
     def _close_frame_search_picker():
         nonlocal frame_search_picker
@@ -13331,6 +13464,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 or frame_search_generation != expected_generation):
             return False
         _close_frame_search_picker()
+        clear_located_action_review(hide=True)
         active_token = frame_search_token
         _cancel_frame_search_after()
         frame_search_generation += 1
@@ -13419,7 +13553,7 @@ def main(argv=None, *, _dpi_context_active=False):
             selection = _frame_search_selected_region() if selected_area else requested_area
             if selected_area and selection is None:
                 clear_frame_search(language.text(
-                    "Select a visible area on this paused frame to search only inside it."
+                    "Use the teaching area on this frame, or choose a separate search area."
                 ))
                 return False
             preflight, preflight_project, preflight_model, preflight_text, preflight_display = (
@@ -13656,6 +13790,7 @@ def main(argv=None, *, _dpi_context_active=False):
         frame_search_clear_button.configure(
             state="normal" if frame_search_outcome is not None else "disabled",
         )
+        sync_located_action_review()
 
     def clear_screen_review_appearance():
         nonlocal screen_review_appearance_session, screen_review_appearance_scope
@@ -23611,6 +23746,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 return
         if frame_search_picker is not None:
             _invalidate_frame_search_picker()
+        sync_located_action_review()
         check_location_preview()
         if (active_page == "monitor" and visual_scope_mode == "selected_window"
                 and not preview_running and target is not None and frame is not None
@@ -24310,6 +24446,14 @@ def main(argv=None, *, _dpi_context_active=False):
 
     root.bind("<Escape>", handle_escape)
     root.bind("<FocusOut>", handle_focus_loss)
+    # Tkinter's Event omits the native FocusOut detail.
+    located_action_focus_binding = root.register(located_action_focus_left)
+    root.bind("<FocusOut>", f"+{located_action_focus_binding} %W %d")
+    root.bind(
+        "<Unmap>", lambda event: clear_located_action_review(hide=True) if event.widget is root else None,
+        add="+",
+    )
+    root.bind("<FocusIn>", lambda _event: sync_located_action_review(), add="+")
     def learning_tab_changed(_event):
         numeric_selection_epoch[0] += 1
         if export_review_provenance.get():

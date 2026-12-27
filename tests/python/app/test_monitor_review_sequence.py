@@ -114,6 +114,8 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             historical_review_epoch=ReviewEpoch(), ai_send_gate=scope_preview.OneShotSendGate(),
             numeric_reading_session=NumericReadingSession(), location_session=LocationSession(),
             frame_search_coordinator=FrameSearchCoordinator(), frame_search_ui=visual_frame_search_ui,
+            # OpenAI-Codex_SourceCode01: leave action-panel behavior to its callback integration tests.
+            clear_located_action_review=Mock(), sync_located_action_review=Mock(),
             SearchAreaPicker=search_area_picker.SearchAreaPicker, MAX_CAPTURE_AGE_SECONDS=MAX_CAPTURE_AGE_SECONDS,
             bar_measurement_state=scope_preview.BarMeasurementReviewState(),
             bar_direction_tokens={"Left to right": "left_to_right"},
@@ -329,16 +331,46 @@ class MonitorReviewSequenceTests(unittest.TestCase):
     def open_picker(self):
         # Keep the real picker and its owner callbacks. Replace only the Tk widget factories.
         app = self.app
-        host = Mock(name="picker_host")
-        host.winfo_width.return_value = 180
+        # OpenAI-Codex_SourceCode01: model a finite Tk ancestry and integer requested sizes.
+        children = {}
+
+        def widget(parent, widget_class, requested_width):
+            control = Mock(name=widget_class, master=parent)
+            control.winfo_class.return_value = widget_class
+            control.winfo_width.return_value = 180
+            control.winfo_reqwidth.return_value = requested_width
+            control.winfo_children.side_effect = lambda: tuple(children.get(control, ()))
+            children.setdefault(parent, []).append(control)
+            return control
+
+        viewport = widget(None, "Canvas", 180)
+        search_panel = widget(viewport, "TFrame", 180)
+        app["frame_search_panel"] = search_panel
+        host = widget(search_panel, "TFrame", 180)
         app["ttk"] = SimpleNamespace(Frame=Mock(return_value=host))
-        panel = Mock(name="picker_view_panel")
-        buttons = Mock()
-        ttk = SimpleNamespace(Frame=Mock(side_effect=(panel, Mock(), Mock())), Label=Mock(),
-                              Entry=Mock(), Button=buttons)
-        with patch.multiple(search_area_picker, ttk=ttk, Canvas=Mock(),
-                            ImageTk=SimpleNamespace(PhotoImage=Mock())):
+        panel = widget(host, "TFrame", 180)
+        panel.after.return_value = "picker-poll"
+        buttons = Mock(side_effect=lambda parent, **_options: widget(parent, "TButton", 84))
+        def make_frame(parent, **_options):
+            return panel if parent is host else widget(parent, "TFrame", 180)
+
+        ttk = SimpleNamespace(
+            Frame=make_frame, Label=lambda parent, **_options: widget(parent, "TLabel", 44),
+            Entry=lambda parent, **_options: widget(parent, "TEntry", 42), Button=buttons,
+        )
+        with (
+                patch.multiple(search_area_picker, ttk=ttk,
+                               Canvas=lambda parent, **_options: widget(parent, "Canvas", 180),
+                               ImageTk=SimpleNamespace(PhotoImage=Mock())),
+                patch.object(search_area_picker, "_find_scroll_canvas", return_value=viewport) as lookup,
+                patch.object(search_area_picker, "bind_reveal", wraps=search_area_picker.bind_reveal) as reveal,
+        ):
             self.assertIs(app["open_frame_search_picker"](), True)
+        lookup.assert_called_once_with(host)
+        view = app["frame_search_picker"][2]._view
+        controls = (view.coordinates_button, *view.entries, *view.action_buttons)
+        self.assertEqual([binding.args for binding in reveal.call_args_list],
+                         [(control, viewport) for control in controls])
         cancel = next(call.kwargs["command"] for call in buttons.call_args_list
                       if call.kwargs["text"] == display_language.text("Cancel"))
         return host, panel, cancel

@@ -403,6 +403,8 @@ try {
         }
         'app_shell' {
             @{ Prefix = 'SEARCH_PICKER_UI_OK'; Expected = 'SEARCH_PICKER_UI_OK'; Stage = 'search_picker' }
+            # OpenAI-Codex_SourceCode03: require the exact located-action review receipt.
+            @{ Prefix = 'LOCATED_ACTION_UI_OK'; Expected = 'LOCATED_ACTION_UI_OK'; Stage = 'located_action' }
         }
     }
     foreach ($requiredRecord in $requiredSuccessRecords) {

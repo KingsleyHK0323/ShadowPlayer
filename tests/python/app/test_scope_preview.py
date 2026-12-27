@@ -13394,6 +13394,7 @@ class OneDirectionActionCallbackTests(unittest.TestCase):
                     "monotonic": clock,
                     "_current_visual_source_is_current": Mock(return_value=True),
                     "check_location_preview": Mock(),
+                    "sync_located_action_review": Mock(),
                     "frame_search_picker": None,
                     "clear": Mock(),
                 }
@@ -14429,6 +14430,8 @@ class SelectedAreaFrameSearchTests(unittest.TestCase):
             frame_search_generation=0, frame_search_token=None, frame_search_after=None,
             frame_search_frame=None, frame_search_selection=None, frame_search_snapshot=None,
             frame_search_picker=None, _close_frame_search_picker=Mock(),
+            # OpenAI-Codex_SourceCode01: isolate the action panel in the area-only assertions.
+            clear_located_action_review=Mock(), sync_located_action_review=Mock(),
             _frame_search_picker_available=Mock(return_value=True),
             frame_search_project=None, frame_search_model=None, frame_search_label=None,
             frame_search_outcome=None, frame_search_shutdown=False,

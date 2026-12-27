@@ -2,7 +2,7 @@
 
 from contextlib import closing
 from threading import current_thread, main_thread
-from tkinter import Canvas, TclError, ttk
+from tkinter import BaseWidget, Canvas, TclError, ttk
 
 from PIL import Image, ImageDraw, ImageTk
 
@@ -17,6 +17,7 @@ _MIN_AREA_EDGE = 16
 _CURRENT_POLL_MS = 100
 _INVALID_AREA = "Choose an area at least 16 pixels wide and high, outside the masks."
 _CONTROL_GAP = 4
+_MAX_VIEWPORT_ANCESTORS = 12
 
 
 def _valid_rect(bounds, size, minimum=1):
@@ -73,6 +74,23 @@ def _drag_bounds(start, end, display_size, frame_size):
 
 def _coordinate_text(value):
     return value == "" or (len(value) <= 4 and value.isascii() and value.isdecimal())
+
+
+def _find_scroll_canvas(widget):
+    """Find the nearest Tk scroll canvas. OpenAI-Codex_SourceCode03."""
+    visited = {id(widget)}
+    for _ in range(_MAX_VIEWPORT_ANCESTORS):
+        # Inspect the actual type so a mock's advertised __class__ cannot qualify.
+        if not issubclass(type(widget), BaseWidget):
+            return None
+        widget = widget.master
+        identity = id(widget)
+        if identity in visited:
+            return None
+        if issubclass(type(widget), Canvas):
+            return widget
+        visited.add(identity)
+    return None
 
 
 class SearchAreaPicker:
@@ -219,9 +237,7 @@ class _PickerView:
         self.warning.grid(row=5, column=0, sticky="w")
         self.warning.grid_remove()
 
-        viewport = parent.master
-        while viewport is not None and viewport.winfo_class() != "Canvas":
-            viewport = viewport.master
+        viewport = _find_scroll_canvas(parent)
         if viewport is not None:
             for control in (self.coordinates_button, *self.entries, *self.action_buttons):
                 bind_reveal(control, viewport)

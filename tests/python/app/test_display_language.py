@@ -667,8 +667,8 @@ class DisplayLanguageCoreTests(unittest.TestCase):
             "Choose one fitted project and a taught label, then search a paused frame.",
             "Target label",
             "Search on this frame",
-            "Search selected area",
-            "Select a visible area on this paused frame to search only inside it.",
+            "Search teaching area",
+            "Use the teaching area on this frame, or choose a separate search area.",
             "Cancel search",
             "Clear result",
             "Search result cleared.",
@@ -736,7 +736,14 @@ class DisplayLanguageCoreTests(unittest.TestCase):
     def test_search_area_picker_localizes_labels_and_frame_dimensions(self):
         # Check the fixed picker keys, including shared labels. OpenAI-Codex_SourceCode03
         expected = {
-            "Choose another search area": ("選擇另一個搜尋範圍", "選擇另一個搜尋區域", "选择另一个搜索区域"),
+            # OpenAI-Codex_SourceCode04: verify both search entry points and their shared hint.
+            "Search teaching area": ("搜尋教學範圍", "搜尋教學區域", "搜索教学区域"),
+            "Use the teaching area on this frame, or choose a separate search area.": (
+                "使用此影格的教學範圍，或另選搜尋範圍。",
+                "使用此影格的教學區域，或另選搜尋區域。",
+                "使用当前帧的教学区域，或另选搜索区域。",
+            ),
+            "Choose search area": ("選擇搜尋範圍", "選擇搜尋區域", "选择搜索区域"),
             "Drag over the preview to look here once. Your teaching area stays the same.": (
                 "在預覽上拖曳，僅在框內搜尋一次。教學範圍維持原樣。",
                 "在預覽上拖曳，僅在框內搜尋一次。教學區域維持原樣。",

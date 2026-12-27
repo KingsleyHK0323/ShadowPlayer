@@ -358,6 +358,10 @@ class _Win32ShellFrameApi:
         native.GetWindowLongPtrW.restype = ct.c_ssize_t
         native.GetWindowTextW.argtypes = [ct.c_void_p, ct.POINTER(ct.c_wchar), ct.c_int]
         native.GetWindowTextW.restype = ct.c_int
+        native.GetSystemMenu.argtypes = [ct.c_void_p, ct.c_int]
+        native.GetSystemMenu.restype = ct.c_void_p
+        native.GetMenuItemCount.argtypes = [ct.c_void_p]
+        native.GetMenuItemCount.restype = ct.c_int
 
     def top_level(self, hwnd):
         return self._native.GetAncestor(hwnd, 2)  # GA_ROOT
@@ -384,8 +388,14 @@ class _Win32ShellFrameApi:
         length = self._native.GetWindowTextW(hwnd, buffer, len(buffer))
         return length == len(expected) and buffer.value == expected
 
+    # OpenAI-Codex_SourceCode05: query the menu without resetting or opening it.
+    def has_system_menu(self, hwnd):
+        menu = self._native.GetSystemMenu(hwnd, False)
+        return bool(menu) and self._native.GetMenuItemCount(menu) > 0
 
-def _check_win32_shell_frame(root, *, api=None):
+
+
+def _check_win32_shell_frame(root, *, api=None, check_system_menu=False):
     stage = "SETTINGS_LAYOUT"
     _check(root.winfo_toplevel() is root and root.state() == "normal"
            and root.winfo_ismapped() == 1 and root.winfo_viewable() == 1,
@@ -411,6 +421,8 @@ def _check_win32_shell_frame(root, *, api=None):
         ):
             _check(style & mask == mask, stage, code)
         _check(api.has_title(hwnd, "ShadowPlayer"), stage, "WIN32_FRAME_TITLE_MISMATCH")
+        if check_system_menu:
+            _check(api.has_system_menu(hwnd), stage, "WIN32_FRAME_SYSTEM_MENU_UNAVAILABLE")
         _check(root.winfo_id() == inner and api.process_id(inner) == pid
                and api.top_level(inner) == hwnd and api.process_id(hwnd) == pid,
                stage, "WIN32_FRAME_IDENTITY_CHANGED")
@@ -1819,6 +1831,7 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
     from verify_shell_common import (
         SELECTED_STYLE, ShellCheckFailure, ShellLayoutTrace, check_ai_request_review, check_home_steps,
         check_shell_layout, check_update_refusal, declined_update_checks,
+        check_located_action_review,
         check_search_area_picker,
         navigation as shell_navigation, open_navigation, reveal,
     )
@@ -2081,7 +2094,7 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
             )
             budget.check()
             budget.require_settings_locales()
-            _check_win32_shell_frame(root)
+            _check_win32_shell_frame(root, check_system_menu=True)
             budget.check()
             enter_phase(root, _DriverPhase.UPDATE_REFUSAL)
             check_update_refusal(root)
@@ -2145,6 +2158,16 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
                         raise _CheckFailure(
                             error.stage, error.code, _last_traceback_line(error.__traceback__),
                         ) from None
+
+                    def check_review_budget():
+                        budget.check()
+                        _check(state["failure"] is None, "MONITOR", "LOCATED_HOST_CALLBACK")
+                        _check(selected_pages() == ("Game Monitor",), "MONITOR", "LOCATED_HOST_PAGE")
+
+                    check_located_action_review(
+                        root, check_budget=check_review_budget,
+                        remaining_ms=budget.remaining_ms, require=_check,
+                    )
 
                 if label == "AI assist":
                     ai_page = _page_from_title(root, "AI assist")

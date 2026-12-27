@@ -21,6 +21,7 @@ from pathlib import Path
 import signal
 import sys
 import tempfile
+from time import monotonic
 import tkinter as tk
 from tkinter import ttk
 from unittest.mock import patch
@@ -177,7 +178,28 @@ def _check_openbox_size_limits(words):
         _require(max(1, minimum[1]) < maximum[1], "X11", "OPENBOX_FRAME_HEIGHT_LOCKED")
 
 
-def _check_openbox_shell_frame(root, api, tk_xid, client_xid):
+# OpenAI-Codex_SourceCode05: read the close protocol from the owned X11 client.
+def _check_openbox_close_protocol(client, window):
+    stage = "X11"
+    try:
+        protocols = client._display.intern_atom("WM_PROTOCOLS", only_if_exists=True)
+        delete_window = client._display.intern_atom("WM_DELETE_WINDOW", only_if_exists=True)
+        _require(bool(protocols and delete_window), stage, "OPENBOX_CLOSE_PROTOCOL_MISSING")
+        atom_type = client._Xatom.ATOM
+        advertised = window.get_property(protocols, atom_type, 0, 16)
+        _require(advertised is not None, stage, "OPENBOX_CLOSE_PROTOCOL_MISSING")
+        _require(advertised.property_type == atom_type and advertised.format == 32
+                 and advertised.bytes_after == 0 and len(advertised.value) <= 16,
+                 stage, "OPENBOX_CLOSE_PROTOCOL_INVALID")
+        _require(delete_window in advertised.value, stage, "OPENBOX_CLOSE_PROTOCOL_MISSING")
+    except _CheckFailure:
+        raise
+    except Exception as error:
+        raise _CheckFailure(stage, "OPENBOX_CLOSE_PROTOCOL_QUERY_FAILED",
+                            _last_traceback_line(error.__traceback__)) from None
+
+
+def _check_openbox_shell_frame(root, api, tk_xid, client_xid, *, check_close_protocol=False):
     stage = "X11"
     _require(root.winfo_id() == tk_xid and type(client_xid) is int
              and 0 < client_xid < 1 << 32,
@@ -195,6 +217,8 @@ def _check_openbox_shell_frame(root, api, tk_xid, client_xid):
             _require(hints.property_type == atoms.WM_SIZE_HINTS and hints.format == 32,
                      stage, "OPENBOX_FRAME_HINTS_INVALID")
             _check_openbox_size_limits(tuple(hints.value))
+        if check_close_protocol:
+            _check_openbox_close_protocol(client, window)
         _require(root.winfo_id() == tk_xid
                  and client._application_window_is_current(client_xid) is True,
                  stage, "OPENBOX_FRAME_IDENTITY_CHANGED")
@@ -536,6 +560,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
     from verify_shell_common import (
         SELECTED_STYLE, ShellCheckFailure, check_ai_request_review, check_home_steps,
         check_shell_layout, check_update_refusal, declined_update_checks, displayed_text,
+        check_located_action_review,
         check_search_area_picker,
         navigation as shell_navigation, open_navigation, reveal,
     )
@@ -553,6 +578,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
 
     state = {
         "root": None,
+        "ui_deadline": 0.0,
         "root_destroyed": False,
         "driver_started": False,
         "driver_finished": False,
@@ -842,7 +868,9 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
             state["callback_phase"] = _CallbackPhase.SETTINGS_LAYOUT
             _check_openbox_shell_frame(root, state["api"], registration["xid"], registration["client_xid"])
             check_shell_layout(root, EXPECTED_PAGE_LABELS, "Settings")
-            _check_openbox_shell_frame(root, state["api"], registration["xid"], registration["client_xid"])
+            _check_openbox_shell_frame(
+                root, state["api"], registration["xid"], registration["client_xid"], check_close_protocol=True,
+            )
             state["callback_phase"] = _CallbackPhase.UPDATE_REFUSAL
             check_update_refusal(root)
             state["callback_phase"] = _CallbackPhase.UPDATE_CHOICES
@@ -885,6 +913,20 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                         raise _CheckFailure(
                             error.stage, error.code, _last_traceback_line(error.__traceback__),
                         ) from None
+
+                    def check_review_callbacks():
+                        _require(state["failure"] is None, "MONITOR", "LOCATED_HOST_CALLBACK")
+                        _require(selected_pages(navigation) == ("Game Monitor",), "MONITOR", "LOCATED_HOST_PAGE")
+
+                    def review_remaining_ms():
+                        wall_remaining, _interval = signal.getitimer(signal.ITIMER_REAL)
+                        ui_remaining = state["ui_deadline"] - monotonic()
+                        return int(1000 * min(wall_remaining, ui_remaining))
+
+                    check_located_action_review(
+                        root, check_budget=check_review_callbacks,
+                        remaining_ms=review_remaining_ms, require=_require,
+                    )
 
                 if label == "Imitate":
                     imitate_page = _page_from_title(root, "Imitate")
@@ -1103,6 +1145,7 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
             add="+",
         )
         root.after(0, lambda: drive(root))
+        state["ui_deadline"] = monotonic() + UI_TIMEOUT_MS / 1000
         root.after(UI_TIMEOUT_MS, lambda: timeout(root))
         return original_mainloop(root, n)
 

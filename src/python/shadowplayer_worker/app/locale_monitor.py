@@ -1050,24 +1050,25 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "請選擇一個已訓練專案及一個已教標籤，再搜尋暫停影格。",
         "请选择一个已训练项目和一个已教标签，再搜索暂停帧。",
     ),
-    "Search selected area": (
-        "Search selected area",
-        "搜尋所選範圍",
-        "搜尋所選區域",
-        "搜索所选区域",
+    # OpenAI-Codex_SourceCode04: distinguish the teaching area from a separate search area.
+    "Search teaching area": (
+        "Search teaching area",
+        "搜尋教學範圍",
+        "搜尋教學區域",
+        "搜索教学区域",
     ),
-    "Select a visible area on this paused frame to search only inside it.": (
-        "Select a visible area on this paused frame to search only inside it.",
-        "請在此暫停影格選取可見範圍，搜尋只會在該範圍內進行。",
-        "請在此暫停影格選取可見區域，搜尋只會在該區域內進行。",
-        "请在此暂停帧选取可见区域，搜索仅在该区域内进行。",
+    "Use the teaching area on this frame, or choose a separate search area.": (
+        "Use the teaching area on this frame, or choose a separate search area.",
+        "使用此影格的教學範圍，或另選搜尋範圍。",
+        "使用此影格的教學區域，或另選搜尋區域。",
+        "使用当前帧的教学区域，或另选搜索区域。",
     ),
     # Search area picker labels and guidance. OpenAI-Codex_SourceCode03
-    "Choose another search area": (
-        "Choose another search area",
-        "選擇另一個搜尋範圍",
-        "選擇另一個搜尋區域",
-        "选择另一个搜索区域",
+    "Choose search area": (
+        "Choose search area",
+        "選擇搜尋範圍",
+        "選擇搜尋區域",
+        "选择搜索区域",
     ),
     "Drag over the preview to look here once. Your teaching area stays the same.": (
         "Drag over the preview to look here once. Your teaching area stays the same.",

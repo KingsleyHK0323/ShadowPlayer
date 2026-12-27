@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, PropertyMock, call, patch
 import weakref
 
 from PIL import Image, ImageDraw
@@ -131,6 +131,10 @@ class _Widget:
             self.master.children.remove(self)
 
 
+class _CanvasWidget(_Widget):
+    pass
+
+
 class _Photo:
     pass
 
@@ -189,6 +193,51 @@ class SearchAreaGeometryTests(unittest.TestCase):
                             self.assertEqual(narrow.getpixel((x, y)), (0, 0, 0, 255))
 
 
+class ScrollCanvasTests(unittest.TestCase):
+    """Check parent discovery without creating a Tcl interpreter. OpenAI-Codex_SourceCode03."""
+
+    def test_scroll_canvas_stops_at_actual_tk_type_boundary(self):
+        impostor = Mock(spec=picker_ui.BaseWidget)
+        master = PropertyMock(side_effect=AssertionError("Foreign master was read"))
+        parent = object.__new__(picker_ui.BaseWidget)
+        parent.master = impostor
+        with patch.object(type(impostor), "master", master, create=True):
+            self.assertIsNone(picker_ui._find_scroll_canvas(impostor))
+            self.assertIsNone(picker_ui._find_scroll_canvas(parent))
+        master.assert_not_called()
+
+    def test_scroll_canvas_stops_on_a_cycle(self):
+        reads = []
+
+        class Parent(picker_ui.BaseWidget):
+            @property
+            def master(self):
+                reads.append(id(self))
+                return self.next_parent
+
+        first = object.__new__(Parent)
+        second = object.__new__(Parent)
+        first.next_parent = second
+        second.next_parent = first
+
+        self.assertIsNone(picker_ui._find_scroll_canvas(first))
+        self.assertEqual(reads, [id(first), id(second)])
+
+    def test_scroll_canvas_accepts_the_last_allowed_parent_only(self):
+        outer = object.__new__(picker_ui.Canvas)
+        nearest = object.__new__(picker_ui.Canvas)
+        nearest.master = outer
+        parent = nearest
+        for _ in range(picker_ui._MAX_VIEWPORT_ANCESTORS):
+            child = object.__new__(picker_ui.BaseWidget)
+            child.master = parent
+            parent = child
+        self.assertIs(picker_ui._find_scroll_canvas(parent), nearest)
+        too_deep = object.__new__(picker_ui.BaseWidget)
+        too_deep.master = parent
+        self.assertIsNone(picker_ui._find_scroll_canvas(too_deep))
+
+
 class SearchAreaPickerTests(unittest.TestCase):
     def setUp(self):
         self.root = _Widget()
@@ -205,7 +254,7 @@ class SearchAreaPickerTests(unittest.TestCase):
         self.addCleanup(self.picker.close)
         ttk = SimpleNamespace(Frame=_Widget, Label=_Widget, Button=_Widget, Entry=_Widget)
         self.enterContext(patch.object(picker_ui, "ttk", ttk))
-        self.enterContext(patch.object(picker_ui, "Canvas", _Widget))
+        self.enterContext(patch.object(picker_ui, "Canvas", _CanvasWidget))
         self.enterContext(patch.object(picker_ui, "ImageTk", SimpleNamespace(PhotoImage=self._photo)))
 
     def _translate(self, key):
@@ -348,14 +397,17 @@ class SearchAreaPickerTests(unittest.TestCase):
         self._resources_were_released()
 
     def test_picker_controls_reveal_in_the_nearest_scrolling_canvas(self):
-        viewport = _Widget(self.root, widget_class="Canvas")
+        viewport = _CanvasWidget(_CanvasWidget(self.root))
         self.parent = _Widget(_Widget(viewport))
         self.picker = picker_ui.SearchAreaPicker(
             self.parent, translate=self._translate, is_current=self.current,
             on_search=self.searched, on_cancel=self.cancelled,
         )
         self.addCleanup(self.picker.close)
-        with patch.object(picker_ui, "bind_reveal") as bind_reveal:
+        with (
+            patch.object(picker_ui, "BaseWidget", _Widget),
+            patch.object(picker_ui, "bind_reveal") as bind_reveal,
+        ):
             view = self._open()
             controls = (view.coordinates_button, *view.entries, *view.action_buttons)
             self.assertEqual(bind_reveal.call_args_list, [call(control, viewport) for control in controls])

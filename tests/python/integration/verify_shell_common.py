@@ -805,6 +805,24 @@ def _check_narrow_monitor_toolbar(root, preview):
             or abs(viewport.yview()[0] - original_view[1]) > 0.01):
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TOOLBAR_STATE_NOT_RESTORED", root, target=name)
 
+# OpenAI-Codex_SourceCode05
+def _picker_narrow_controls_code(locale, control, reason, geometry):
+    """Fit fixed identifiers and host-relative integers into the existing 64-character code."""
+    base = "SEARCH_PICKER_NARROW_CONTROLS"
+    locale_id = {"en-US": "ENUS", "en-GB": "ENGB", "zh-HK": "ZHHK", "zh-TW": "ZHTW", "zh-CN": "ZHCN"}.get(locale)
+    control_id = {"Coordinates": "CO", "Search here": "GO", "Cancel": "CA"}.get(control)
+    if locale_id is None or control_id is None or reason not in ("V", "H", "R", "T"):
+        return base
+    classified = f"{base}_{locale_id}{control_id}{reason}"
+    # Geometry is x, y, width, height, host width and host height. N is a negative offset.
+    if (len(geometry) != 6 or any(type(value) is not int or not -999 <= value <= 999 for value in geometry)
+            or any(value < 0 for value in geometry[2:])):
+        return classified
+    encoded = tuple(str(value) if value >= 0 else f"N{-value}" for value in geometry)
+    return "_".join((classified, *encoded))
+
+
+
 
 # OpenAI-Codex_SourceCode05
 def check_search_area_picker(root, *, check_budget=lambda: None):
@@ -908,9 +926,21 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
             for key in ("Coordinates", "Search here", "Cancel"):
                 label = translate(key)
                 target = control(view.panel, label)
-                require(target.winfo_viewable() and _inside(target, host) and _inside(target, root)
-                        and (not code.startswith("zh-") or label != key),
-                        "SEARCH_PICKER_NARROW_CONTROLS")
+                if not target.winfo_viewable():
+                    reason = "V"
+                elif not _inside(target, host):
+                    reason = "H"
+                elif not _inside(target, root):
+                    reason = "R"
+                elif code.startswith("zh-") and label == key:
+                    reason = "T"
+                else:
+                    continue
+                try:
+                    geometry = _relative_bounds(target, host)
+                except TclError:
+                    geometry = ()
+                require(False, _picker_narrow_controls_code(code, key, reason, geometry))
             preview = view.canvas.bbox(view.image_item)
             require(preview is not None and 0 < preview[2] - preview[0] < frame_size[0]
                     and _inside(view.help_label, host) and _inside(view.canvas, host),
@@ -1004,6 +1034,95 @@ def check_search_area_picker(root, *, check_budget=lambda: None):
     require(not host.winfo_exists() and focus_owned() and root.focus_displayof() is previous_focus,
             "SEARCH_PICKER_TEARDOWN")
     print("SEARCH_PICKER_UI_OK", flush=True)
+
+
+# OpenAI-Codex_SourceCode05
+_LOCATED_REVIEW_FAILURES = frozenset({
+    "LOCATED_AUTO_START",
+    "LOCATED_AVAILABILITY_RESET",
+    "LOCATED_BUSY_CONTROLS",
+    "LOCATED_CANCELLED_RESULT",
+    "LOCATED_CANCEL_CALLBACK",
+    "LOCATED_CANCEL_CONTROL",
+    "LOCATED_CANCEL_DISPLAY",
+    "LOCATED_CANCEL_FOCUS",
+    "LOCATED_CANCEL_TEXT",
+    "LOCATED_CANCEL_WORKER",
+    "LOCATED_DENIED_START",
+    "LOCATED_DETAIL_CLIPPED",
+    "LOCATED_FINISH_FOCUS",
+    "LOCATED_FIXTURE_CHANGED",
+    "LOCATED_FOCUS_CLIPPED",
+    "LOCATED_FOCUS_LEFT",
+    "LOCATED_FOCUS_START",
+    "LOCATED_HOST_GRAB",
+    "LOCATED_HOST_INTERNAL",
+    "LOCATED_HOST_SIZE",
+    "LOCATED_HOST_TIMEOUT",
+    "LOCATED_OLD_RESULT_VISIBLE",
+    "LOCATED_PRESENT_REVOKED",
+    "LOCATED_REENTERED",
+    "LOCATED_REOPENED_DETAIL",
+    "LOCATED_RESULT_TEXT",
+    "LOCATED_RESULT_VALUE",
+    "LOCATED_REVIEW_NOT_STARTED",
+    "LOCATED_REVIEW_TIMEOUT",
+    "LOCATED_REVOKED_DETAIL",
+    "LOCATED_REVOKE_CALLBACK",
+    "LOCATED_SOURCE_CAPTION",
+    "LOCATED_SOURCE_SET",
+    "LOCATED_SOURCE_VISIBILITY",
+    "LOCATED_STALE_DETAIL",
+    "LOCATED_STALE_REPLAY",
+    "LOCATED_STALE_RESULT",
+    "LOCATED_STALE_WORKER",
+    "LOCATED_TAB_TARGET",
+    "LOCATED_TAB_TIMEOUT",
+    "LOCATED_TK_CALLBACK",
+    "LOCATED_TOGGLE_CAPTION",
+})
+
+
+def check_located_action_review(root, *, check_budget, remaining_ms, require):
+    """Run the shared hosted review on the current Monitor root within its existing budget."""
+    from tkinter import TclError
+
+    def root_is_ready():
+        try:
+            focus = root.focus_displayof()
+            return (root.winfo_viewable() == 1 and root.winfo_toplevel() is root
+                    and focus is not None and focus.winfo_toplevel() is root
+                    and root.grab_current() is None)
+        except TclError:
+            return False
+
+    check_budget()
+    require(root_is_ready(), "MONITOR", "LOCATED_HOST_ROOT")
+    try:
+        from verify_located_review import _HostedReviewError, verify_located_review
+    except ImportError:
+        require(False, "MONITOR", "LOCATED_HOST_IMPORT")
+        return
+
+    # The probe has a four-second wait. Leave room for fixture setup and teardown.
+    require(remaining_ms() >= 4250, "MONITOR", "LOCATED_HOST_BUDGET")
+    missing = object()
+    callback_handler = vars(root).get("report_callback_exception", missing)
+    try:
+        outcome = verify_located_review(root)
+    except _HostedReviewError as error:
+        check_budget()
+        code = error.args[0] if len(error.args) == 1 else None
+        require(False, "MONITOR",
+                code if type(code) is str and code in _LOCATED_REVIEW_FAILURES else "LOCATED_HOST_INTERNAL")
+        return
+    check_budget()
+    require(remaining_ms() > 0, "MONITOR", "LOCATED_HOST_BUDGET")
+    require(outcome is None, "MONITOR", "LOCATED_HOST_RETURN")
+    require(root_is_ready(), "MONITOR", "LOCATED_HOST_ROOT")
+    require(vars(root).get("report_callback_exception", missing) is callback_handler,
+            "MONITOR", "LOCATED_HOST_CALLBACK_RESTORE")
+    print("LOCATED_ACTION_UI_OK", flush=True)
 
 
 # OpenAI-Codex_SourceCode03

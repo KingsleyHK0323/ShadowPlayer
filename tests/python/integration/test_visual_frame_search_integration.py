@@ -9,12 +9,14 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 
 SOURCE_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(SOURCE_ROOT / "src" / "python"))
 
 from shadowplayer_worker.app import display_language
+from shadowplayer_worker.app.located_action_review import LocatedActionResult
 from shadowplayer_worker.app import scope_preview as scope_module
 from shadowplayer_worker.perception import visual_frame_search as frame_search
 from shadowplayer_worker.app import visual_frame_search_ui as frame_search_ui
@@ -236,6 +238,24 @@ class _PickerView:
         self.on_cancel()
 
 
+class _ActionPanel:
+    """Stand in for the Tk panel. The production code still owns every result and callback."""
+
+    def __init__(self, parent, *, locale, on_review, on_cancel, on_reveal):
+        self.frame = _PickerHost(parent)
+        self.available = False
+        self.on_review = on_review
+        self.on_cancel = on_cancel
+        self.finish = Mock()
+        self.reset = Mock()
+        on_reveal(self.frame)
+
+    def set_available(self, available):
+        self.available = available
+        if not available:
+            self.reset()
+
+
 def _nested_functions():
     source = (SOURCE_ROOT / "src" / "python" / "shadowplayer_worker" / "app" / "scope_preview.py").read_text(
         encoding="utf-8",
@@ -246,6 +266,9 @@ def _nested_functions():
         "_visual_scope_is_current", "_screen_review_is_authorized",
         "_frame_search_selected_region", "_valid_frame_search_region", "_frame_search_live_binding",
         "_frame_search_picker_available", "_frame_search_picker_has_focus",
+        "_located_action_binding", "clear_located_action_review", "sync_located_action_review",
+        "schedule_located_action_poll", "start_located_action_review", "poll_located_action_review",
+        "located_action_focus_left",
         "_close_frame_search_picker", "_invalidate_frame_search_picker", "open_frame_search_picker",
         "_cancel_frame_search_after",
         "_schedule_frame_search_idle", "_schedule_frame_search_poll",
@@ -266,7 +289,7 @@ def _nested_functions():
 _FACTORY_BODY = """
 def build_callbacks(image, project, model, rows, coordinator, *,
                     target_value, source_label_value=None, selected=(\"1\",),
-                    preview_value=False, authorized_value=True, masks=()):
+                    preview_value=False, authorized_value=True, masks=(), action_review=None):
     active_page = \"monitor\"
     preview_running = preview_value
     target = target_value
@@ -292,6 +315,8 @@ def build_callbacks(image, project, model, rows, coordinator, *,
         \"Label 2 · bars\": (2, \"bars\"),
     }
     frame_search_coordinator = coordinator
+    located_action_review = action_review
+    located_action_after = located_action_request = located_action_panel = located_action_available = None
     frame_search_token = None
     frame_search_generation = 0
     frame_search_page_revision = 3
@@ -331,7 +356,10 @@ def build_callbacks(image, project, model, rows, coordinator, *,
     focused = True
     root.focus_displayof = lambda: root if focused else None
     root.winfo_toplevel = lambda: root
+    root.winfo_viewable = lambda: True
     root.grab_current = lambda: None
+    monitor_scroll_canvas = object()
+    monitor_ui = SimpleNamespace(bind_reveal=Mock())
     authorized = authorized_value
     rows_holder = [tuple(rows)]
     show_calls = [0]
@@ -379,6 +407,14 @@ def build_callbacks(image, project, model, rows, coordinator, *,
         nonlocal focused
         focused = value
 
+    def replace_model(model):
+        slot, name, project, _old_model, _examples, _anchor = rows_holder[0][0]
+        rows_holder[0] = ((slot, name, project, model, model.examples, model.normalized_region_anchor),)
+
+    def replace_outcome():
+        nonlocal frame_search_outcome
+        frame_search_outcome = replace(frame_search_outcome)
+
     def set_bar_selection(value):
         nonlocal bar_measurement_mode
         bar_measurement_mode = value
@@ -421,6 +457,7 @@ def build_callbacks(image, project, model, rows, coordinator, *,
             picker=frame_search_picker[2] if frame_search_picker is not None else None,
             picker_state=frame_search_picker_button.options["state"],
             teaching_selection=visual_project.region_selection,
+            action_panel=located_action_panel, action_after=located_action_after,
         )
 
     update_screen_review_controls()
@@ -435,6 +472,8 @@ def build_callbacks(image, project, model, rows, coordinator, *,
         select_area=select_area, refresh_controls=update_screen_review_controls,
         open_picker=open_frame_search_picker, invalidate_picker=_invalidate_frame_search_picker,
         set_focus=set_focus, set_bar_selection=set_bar_selection,
+        replace_model=replace_model, replace_outcome=replace_outcome,
+        focus_left=located_action_focus_left,
         inspect=inspect_state, root=root, status=status_set, photo=photo,
     )
 """
@@ -453,7 +492,12 @@ def _build_callbacks(image, project, model, coordinator, *, masker=None, **optio
         "SimpleNamespace": SimpleNamespace,
         "apply_exclusion_masks": masker or scope_module.apply_exclusion_masks,
         "frame_search_ui": frame_search_ui,
-        "language": SimpleNamespace(text=lambda key: display_language.text(key, "en-US")),
+        "language": SimpleNamespace(text=lambda key: display_language.text(key, "en-US"),
+                                    current=lambda: "en-US"),
+        "ACTION_SOURCES": visual_teaching.ACTION_SOURCES,
+        "LocatedActionPanel": _ActionPanel,
+        "LocatedActionResult": LocatedActionResult,
+        "Mock": Mock,
         "VisualTeachingProject": VisualTeachingProject,
         "replace": replace,
         "scope_module": scope_module,
@@ -512,6 +556,7 @@ def _build_callbacks(image, project, model, coordinator, *, masker=None, **optio
         preview_value=options.pop("preview_value", False),
         authorized_value=options.pop("authorized_value", True),
         masks=options.pop("masks", ()),
+        action_review=options.pop("action_review", None),
     )
     return fixture, wrapped_masker_calls
 
@@ -707,7 +752,10 @@ class VisualFrameSearchIntegrationTests(unittest.TestCase):
             callbacks.refresh_controls()
             self.assertEqual(callbacks.inspect().area_state, "disabled")
             self.assertFalse(callbacks.start(selected_area=True))
-            self.assertIn("Select a visible area", callbacks.inspect().status)
+            self.assertEqual(
+                callbacks.inspect().status,
+                "Use the teaching area on this frame, or choose a separate search area.",
+            )
             self.assertEqual(masked, [])
             self.assertEqual(calls, [])
 
@@ -1081,6 +1129,183 @@ class VisualFrameSearchIntegrationTests(unittest.TestCase):
                     replacement.close()
                     frame.close()
 
+    # OpenAI-Codex_SourceCode01: use the real search callbacks and a bounded, controllable action receipt.
+    def located_app(self, *, selected_area=False, result_factory=_synthetic_result):
+        frame = self._frame()
+        frame.putpixel((2, 2), (255, 0, 255))
+        worker = Mock(busy=False)
+        worker.start.side_effect = (11, 12, 13)
+        worker.poll.return_value = None
+        coordinator = frame_search_ui.FrameSearchCoordinator(
+            search=lambda *_args, **options: result_factory(search_region=options.get("search_region")),
+        )
+        app, copies = _build_callbacks(
+            frame, self._project(), self.model, coordinator, masks=((0, 0, 8, 8),),
+            action_review=worker,
+        )
+        self.addCleanup(frame.close)
+        self.addCleanup(app.clear, "Test complete.")
+        if selected_area:
+            app.select_area((100, 48, 184, 128))
+        self.assertTrue(app.start(selected_area=selected_area))
+        self.assertIsNone(app.inspect().action_panel)
+        self.assertTrue(_wait_for(lambda: not coordinator.busy))
+        app.root.fire_next()
+        return app, copies, worker
+
+    def test_located_action_reviews_only_an_explicit_source_and_preserves_supported_zero(self):
+        app, copies, worker = self.located_app()
+        state = app.inspect()
+        panel = state.action_panel
+        self.assertTrue(panel.available)
+        worker.start.assert_not_called()
+        self.assertFalse(panel.on_review("touch"))
+        worker.start.assert_not_called()
+        self.assertEqual(len(copies), 1)
+
+        def accept(snapshot, outcome, masked, model, source):
+            self.assertIs(snapshot, state.snapshot)
+            self.assertIs(outcome, state.outcome)
+            self.assertIs(model, self.model)
+            self.assertEqual(source, "keyboard")
+            self.assertIsNot(masked, copies[0][2])
+            self.assertEqual(masked.getpixel((2, 2)), (0, 0, 0))
+            return 11
+
+        worker.start.side_effect = accept
+        self.assertIs(panel.on_review("keyboard"), True)
+        self.assertFalse(panel.on_review("mouse"))
+        worker.start.assert_called_once()
+        self.assertEqual(len(copies), 2)
+        self.assertEqual(copies[1][0].getpixel((2, 2)), (255, 0, 255))
+        with self.assertRaises(ValueError):
+            copies[1][2].getpixel((2, 2))
+        app.focus_left(str(app.root), "NotifyInferior")
+        self.assertTrue(panel.available)
+        first = app.root.fire_next()
+        pending = tuple(app.root.pending)
+        app.root.history[first]()
+        self.assertEqual(tuple(app.root.pending), pending)
+        worker.poll.assert_called_once_with(11, state.snapshot, state.outcome, "keyboard")
+        zero = LocatedActionResult("supported", "keyboard", 2, 0.0)
+        worker.poll.return_value = zero
+        app.root.fire_next()
+        panel.finish.assert_called_once_with(zero)
+        self.assertEqual(zero.value, 0.0)
+
+        app.set_focus(False)
+        app.focus_left(str(app.root), "NotifyNonlinearVirtual")
+        self.assertFalse(panel.available)
+        panel.reset.assert_called_once_with()
+        self.assertFalse(panel.on_review("mouse"))
+        self.assertIsNone(app.inspect().action_after)
+        self.assertIs(app.inspect().outcome, state.outcome)
+
+    def test_located_action_rejects_late_receipts_after_cancel_and_a_new_source(self):
+        from shadowplayer_worker.app.located_action_panel import LocatedActionPanel
+
+        app, _copies, worker = self.located_app()
+        panel = app.inspect().action_panel
+        self.assertIs(panel.on_review("mouse"), True)
+        old = app.inspect().action_after[1]
+
+        # Drive the real panel cancellation and focus restoration with only Tk widgets replaced.
+        view = LocatedActionPanel.__new__(LocatedActionPanel)
+        view._language = 0
+        view._request = ("mouse", object())
+        view._cancelling = False
+        view._expanded = True
+        view._on_cancel = panel.on_cancel
+        view.frame, view._cancel_button, view.detail = Mock(), Mock(), Mock()
+        view.toggle, view._body = Mock(), Mock()
+        view.source_buttons = {source: Mock() for source in visual_teaching.ACTION_SOURCES}
+        view.frame.focus_displayof.return_value = view._cancel_button
+        view.frame.grab_current.return_value = None
+        view._cancel_button.winfo_toplevel.return_value = view.frame.winfo_toplevel.return_value
+        panel.reset.side_effect = view.reset
+
+        self.assertTrue(view._cancel_pending())
+        self.assertNotIn(old, app.root.pending)
+        self.assertTrue(panel.available)
+        self.assertTrue(view._expanded)
+        self.assertIsNone(view._request)
+        panel.reset.assert_not_called()
+        view.detail.configure.assert_called_once_with(text="Mouse\nReview canceled.")
+        view.source_buttons["mouse"].focus_set.assert_called_once_with()
+        self.assertIs(panel.on_review("controller"), True)
+        current = app.inspect().action_after
+        app.root.history[old]()
+        self.assertIs(app.inspect().action_after, current)
+        worker.poll.assert_not_called()
+        worker.cancel.assert_called_once_with()
+        timeout = LocatedActionResult("timeout", "controller", 0, None)
+        worker.poll.return_value = timeout
+        app.root.fire_next()
+        self.assertEqual(worker.poll.call_args.args[0], 12)
+        panel.finish.assert_called_once_with(timeout)
+
+    def test_located_action_drops_work_when_search_identity_or_permissions_change(self):
+        project_swap = self._project()
+        changes = {
+            "authorization": lambda app: app.set_authorized(False),
+            "source": lambda app: app.set_source(object()),
+            "frame": lambda app: app.set_frame(self._frame_for_review_test()),
+            "mask": lambda app: app.set_masks(((2, 2, 10, 10),)),
+            "page": lambda app: app.set_page("ai_assist"),
+            "page revision": lambda app: app.set_page_revision(4),
+            "label": lambda app: app.set_label("Label 2 · bars"),
+            "project": lambda app: app.set_rows((
+                (1, "Project 1", project_swap, self.model, self.model.examples, self.model.normalized_region_anchor),
+            )),
+            "model": lambda app: app.replace_model(_visual_model()),
+            "teaching area": lambda app: app.select_area((100, 48, 184, 128)),
+            "outcome identity": lambda app: app.replace_outcome(),
+        }
+        for name, change in changes.items():
+            with self.subTest(name=name):
+                app, copies, worker = self.located_app(selected_area=name == "teaching area")
+                panel = app.inspect().action_panel
+                self.assertIs(panel.on_review("mouse"), True)
+                handle = app.inspect().action_after[1]
+                worker.poll.return_value = LocatedActionResult("supported", "mouse", 2, 0.5)
+                change(app)
+                if handle in app.root.pending:
+                    app.root.fire_next()
+                else:
+                    app.root.history[handle]()
+                panel.finish.assert_not_called()
+                worker.cancel.assert_called_once_with()
+                self.assertFalse(panel.available)
+                self.assertIsNone(app.inspect().action_after)
+                # A stale panel callback must fail before making another masked copy.
+                self.assertFalse(panel.on_review("controller"))
+                self.assertEqual(len(copies), 2)
+
+    def _frame_for_review_test(self):
+        frame = self._frame()
+        self.addCleanup(frame.close)
+        return frame
+
+    def test_located_action_rechecks_scope_after_poll_and_requires_unique_search(self):
+        app, _copies, worker = self.located_app()
+        panel = app.inspect().action_panel
+
+        def result_then_revoke(*_args):
+            app.set_authorized(False)
+            return LocatedActionResult("supported", "keyboard", 2, 0.0)
+
+        worker.poll.side_effect = result_then_revoke
+        self.assertIs(panel.on_review("keyboard"), True)
+        app.root.fire_next()
+        panel.finish.assert_not_called()
+        self.assertFalse(panel.available)
+
+        other, _copies, other_worker = self.located_app(
+            result_factory=lambda **options: _synthetic_result("unknown", None, **options),
+        )
+        self.assertIsNone(other.inspect().action_panel)
+        other_worker.start.assert_not_called()
+
     def test_production_invalidation_hooks_clear_search_on_page_frame_scope_and_close(self):
         source = (SOURCE_ROOT / "src" / "python" / "shadowplayer_worker" / "app" / "scope_preview.py").read_text(
             encoding="utf-8",
@@ -1096,13 +1321,19 @@ class VisualFrameSearchIntegrationTests(unittest.TestCase):
         self.assertIn("clear_frame_search", ast.unparse(nodes["poll_preview"]))
         self.assertIn("clear_frame_search", ast.unparse(nodes["close_app"]))
         self.assertIn("frame_search_shutdown = True", ast.unparse(nodes["close_app"]))
-        area_button = next(
-            node.value for node in ast.walk(main) if isinstance(node, ast.Assign)
-            and any(isinstance(target, ast.Name) and target.id == "frame_search_area_button"
-                    for target in node.targets)
-        )
-        area_command = next(keyword.value for keyword in area_button.keywords if keyword.arg == "command")
-        self.assertEqual(ast.unparse(area_command), "lambda: start_frame_search(selected_area=True)")
+        # Both buttons keep distinct captions and callbacks: only one reuses the teaching area.
+        for name, caption, command in (
+            ("frame_search_area_button", "Search teaching area", "lambda: start_frame_search(selected_area=True)"),
+            ("frame_search_picker_button", "Choose search area", "lambda: open_frame_search_picker()"),
+        ):
+            with self.subTest(button=name):
+                button = next(
+                    node.value for node in ast.walk(main) if isinstance(node, ast.Assign)
+                    and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)
+                )
+                keywords = {keyword.arg: keyword.value for keyword in button.keywords}
+                self.assertEqual(ast.literal_eval(keywords["text"]), caption)
+                self.assertEqual(ast.unparse(keywords["command"]), command)
         label_handler = ast.unparse(nodes["frame_search_label_changed"])
         self.assertIn("clear_frame_search", label_handler)
         self.assertIn("screen_review_catalog_signature", ast.unparse(nodes["_frame_search_live_binding"]))
