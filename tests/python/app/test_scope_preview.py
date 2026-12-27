@@ -3238,6 +3238,129 @@ class ScopeTests(unittest.TestCase):
                     training_text("Start Teach", code), display_language.text(partial, code),
                 )
 
+    def test_imitation_guide_tracks_pending_and_discarded_supplements(self):
+        # OpenAI-Codex_SourceCode01
+        from shadowplayer_worker.app import display_language
+        from shadowplayer_worker.app.training_ui import training_text
+        from shadowplayer_worker.teaching.teach_rounds import MAX_REVISION
+
+        source = Path(scope_module.__file__)
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        main = next(node for node in module.body if isinstance(node, ast.FunctionDef)
+                    and node.name == "main")
+        callbacks = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
+        names = (
+            "supplementary_teach_guidance", "current_imitation_guidance",
+            "update_imitation_strategy_controls", "update_teach_supplement_controls",
+            "discard_teach_supplement",
+        )
+        discard = callbacks["discard_teach_supplement"]
+        discard.body = [
+            ast.copy_location(ast.Global(names=node.names), node)
+            if isinstance(node, ast.Nonlocal) else node for node in discard.body
+        ]
+        initializer = next(
+            node for node in main.body if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "imitation_strategy_status"
+                    for target in node.targets)
+        )
+        guide = Mock()
+        strategy = Mock()
+        strategy.get.return_value = "PlayStyle"
+        variables = SimpleNamespace(StringVar=Mock(return_value=guide))
+        pending = object()
+        empty_model = SimpleNamespace(sample_count=0, ready=False)
+        controller = SimpleNamespace(start_supplement=Mock())
+        app = dict(
+            vars(scope_module), tk=variables, root=object(), model=empty_model,
+            PlayStyle=PlayStyle, MAX_TEACH_ROUND_REVISION=MAX_REVISION, teach_controller=None,
+            imitation_strategy=strategy, temporal_policy=None, practice_window=None,
+            playstyle_strategy_button=Mock(), temporal_strategy_button=Mock(),
+            teach_round_active=False, teach_round_busy=False, teach_round_serial=0,
+            pending_teach_outcome=None, refresh_teach_supplement_summary=Mock(),
+            teach_supplement_start_button=None, teach_supplement_review_button=Mock(),
+            teach_supplement_undo_button=Mock(), teach_round_comparison_button=None,
+            teach_round_undo_token=None, teach_round_dialog=None, teach_round_revision=1,
+            messagebox=SimpleNamespace(askyesno=Mock(side_effect=(False, True))),
+            invalidate_teach_round_comparison=Mock(), close_teach_round_dialog=Mock(),
+            teach_round_temporal_choice=Mock(), teach_round_preview=Mock(), teach_round_status=Mock(),
+        )
+        exec(compile(ast.Module(body=[callbacks[name] for name in names] + [initializer],
+                                type_ignores=[]), str(source), "exec"), app)
+        empty = scope_module.playstyle_imitation_guidance(empty_model)
+        self.assertEqual(variables.StringVar.call_args.kwargs["value"], empty)
+        app["update_teach_supplement_controls"]()
+        guide.set.assert_not_called()
+
+        app.update(teach_controller=controller, teach_supplement_start_button=Mock(),
+                   pending_teach_outcome=pending)
+        for count in range(1, 12):
+            with self.subTest(count=count):
+                app["model"] = SimpleNamespace(sample_count=count, ready=False)
+                app["update_imitation_strategy_controls"]()
+                pending_hint = guide.set.call_args.args[0]
+                self.assertIn("Review pending round…", pending_hint)
+                self.assertNotIn("Start supplementary Teach…", pending_hint)
+                app["update_teach_supplement_controls"]()
+                app["teach_supplement_start_button"].configure.assert_called_with(state="disabled")
+                app["teach_supplement_review_button"].configure.assert_called_with(state="normal")
+
+        partial_model = app["model"]
+        self.assertFalse(app["discard_teach_supplement"]())
+        self.assertIs(app["pending_teach_outcome"], pending)
+        app["update_imitation_strategy_controls"]()
+        guide.set.assert_called_with(pending_hint)
+        self.assertTrue(app["discard_teach_supplement"]())
+        self.assertIsNone(app["pending_teach_outcome"])
+        self.assertIs(app["model"], partial_model)
+        partial_hint = guide.set.call_args.args[0]
+        self.assertIn("Start supplementary Teach…", partial_hint)
+        app["teach_supplement_start_button"].configure.assert_called_with(state="normal")
+        app["teach_supplement_review_button"].configure.assert_called_with(state="disabled")
+
+        app["teach_round_busy"] = True
+        app["update_teach_supplement_controls"]()
+        busy_hint = guide.set.call_args.args[0]
+        self.assertIn("check supplementary teaching availability", busy_hint)
+        self.assertNotIn("Start supplementary Teach…", busy_hint)
+        app["teach_supplement_start_button"].configure.assert_called_with(state="disabled")
+        app.update(teach_round_busy=False, model=SimpleNamespace(sample_count=PlayStyle.CAPACITY, ready=False))
+        app["update_imitation_strategy_controls"]()
+        capacity_hint = guide.set.call_args.args[0]
+        self.assertIn("2,048-example limit", capacity_hint)
+        self.assertNotIn("Start supplementary Teach…", capacity_hint)
+
+        ready_model = SimpleNamespace(sample_count=12, ready=True)
+        app.update(model=ready_model, pending_teach_outcome=pending)
+        app["update_imitation_strategy_controls"]()
+        ready = scope_module.playstyle_imitation_guidance(ready_model)
+        guide.set.assert_called_with(ready)
+        app["model"] = empty_model
+        app["update_imitation_strategy_controls"]()
+        guide.set.assert_called_with(empty)
+        strategy.get.return_value = "Temporal"
+        app["update_imitation_strategy_controls"]()
+        temporal_missing = guide.set.call_args.args[0]
+        self.assertIn("until a compatible temporal model is loaded", temporal_missing)
+        app["temporal_policy"] = object()
+        app["update_imitation_strategy_controls"]()
+        temporal_ready = guide.set.call_args.args[0]
+        self.assertIn("uses only sequential", temporal_ready)
+
+        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            with self.subTest(language=code):
+                for source_text in (pending_hint, partial_hint, busy_hint, capacity_hint,
+                                    ready, empty, temporal_missing, temporal_ready):
+                    self.assertIn(source_text, display_language.MESSAGES)
+                    if code.startswith("zh-"):
+                        self.assertNotEqual(display_language.text(source_text, code), source_text)
+                self.assertIn(training_text("Review pending round…", code),
+                              display_language.text(pending_hint, code))
+                self.assertIn(training_text("Start supplementary Teach…", code),
+                              display_language.text(partial_hint, code))
+        controller.start_supplement.assert_not_called()
+        strategy.set.assert_not_called()
+
     def test_cancelled_package_replacement_preserves_model_and_package_hash(self):
         current = PlayStyle()
         for index in range(20):
@@ -5679,6 +5802,57 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("cancel_button.focus_set()", source)
         self.assertIn("dialog.bind('<Escape>'", source)
         self.assertIn("answer = [False]", source)
+
+    def test_zip_preview_text_fields_allow_forward_and_reverse_tab_without_confirming(self):
+        # OpenAI-Codex_SourceCode01
+        parent = object()
+        dialog = Mock()
+        dialog.winfo_screenwidth.return_value = 1024
+        dialog.winfo_screenheight.return_value = 768
+        summary, details = Mock(), Mock()
+        toggle, cancel, confirm = Mock(), Mock(), Mock()
+        tk = SimpleNamespace(Toplevel=Mock(return_value=dialog),
+                             Text=Mock(side_effect=(summary, details)))
+        ttk = SimpleNamespace(Frame=Mock(), Scrollbar=Mock(),
+                              Button=Mock(side_effect=(toggle, cancel, confirm)))
+
+        def verify_traversal():
+            cancel_widget = ttk.Button.call_args_list[1]
+            self.assertEqual(cancel_widget.kwargs["default"], "active")
+            cancel.focus_set.assert_called_once_with()
+            details.grid_remove.assert_called_once_with()
+            ttk.Button.call_args_list[0].kwargs["command"]()
+            self.assertEqual(details.grid.call_count, 2)
+
+            for field, previous, following in ((summary, cancel, toggle), (details, toggle, cancel)):
+                with self.subTest(field=field):
+                    field.configure.assert_any_call(state="disabled")
+                    field.tk_focusPrev.return_value = previous
+                    field.tk_focusNext.return_value = following
+                    handlers = dict(call.args for call in field.bind.call_args_list)
+                    self.assertEqual(set(handlers), {"<Tab>", "<Shift-Tab>", "<ISO_Left_Tab>"})
+                    previous.focus_set.reset_mock()
+                    following.focus_set.reset_mock()
+                    self.assertEqual(handlers["<Tab>"](object()), "break")
+                    following.focus_set.assert_called_once_with()
+                    previous.focus_set.assert_not_called()
+                    for sequence in ("<Shift-Tab>", "<ISO_Left_Tab>"):
+                        previous.focus_set.reset_mock()
+                        self.assertEqual(handlers[sequence](object()), "break")
+                        previous.focus_set.assert_called_once_with()
+                    dialog.destroy.assert_not_called()
+                    confirm.focus_set.assert_not_called()
+
+            cancel_widget.kwargs["command"]()
+
+        dialog.wait_window.side_effect = verify_traversal
+        self.assertFalse(scope_module.confirm_scrolled_preview(
+            tk, ttk, parent, "Review ZIP", "Immutable summary", hash_details="Synthetic SHA-256",
+        ))
+        dialog.grab_set.assert_called_once_with()
+        dialog.destroy.assert_called_once_with()
+        summary.insert.assert_called_once_with("1.0", "Immutable summary")
+        details.insert.assert_called_once_with("1.0", "Synthetic SHA-256")
 
     def test_learning_zip_export_requires_preview_confirmation_before_exact_plan_save(self):
         source_path = (

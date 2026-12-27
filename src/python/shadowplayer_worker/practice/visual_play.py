@@ -1663,7 +1663,11 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
              notify_round_stopped=True, input_status_detail=None):
         nonlocal game, pending, session, capture_requested_at, latest_device_control, last_device_poll_at
         stopped_game = game
-        teach_game = stopped_game if getattr(stopped_game, "mode", None) == "Teach" else None
+        # OpenAI-Codex_SourceCode04: keep the previous model until a Teach label has been applied.
+        teach_game = (
+            stopped_game if getattr(stopped_game, "mode", None) == "Teach"
+            and teach_handoff.sample_sources else None
+        )
         teach_policy = policy
         finishing_supplement = supplement_round
         supplement_outcome = None
@@ -1717,7 +1721,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                 input_timeline.clear()
                 timed_controls.clear()
                 if finishing_supplement is None:
-                    if stopped_game is not None:
+                    if stopped_game is not None and (stopped_game.mode != "Teach" or teach_game is not None):
                         reset_policy = getattr(policy, "reset", None)
                         if callable(reset_policy):
                             reset_policy()
@@ -1926,32 +1930,6 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                     )
                     teach_step_label = label
                     teach_step_control = aligned_control
-                    if supplement_round is not None:
-                        if label is None:
-                            supplement_round.omit_observation()
-                        else:
-                            label_action, source_category = label
-                            supplement_round.append(
-                                observation.captured_at, observation.dx, observation.dy,
-                                label_action, source_category,
-                            )
-                        quality_status.set(format_teach_sampling_status(
-                            input_timeline.sample_count, len(supplement_round.rows),
-                            supplement_round.omitted_count,
-                        ))
-                    else:
-                        if label is None:
-                            teach_handoff.observe(None)
-                        else:
-                            label_action, source_category = label
-                            policy.record(
-                                observation.captured_at, observation.dx, observation.dy,
-                                label_action,
-                            )
-                            teach_handoff.observe(source_category)
-                        counts = teach_handoff.counts
-                        summary = input_timeline.quality_summary if not counts[2] else None
-                        publish_quality(summary, sampling=counts)
             except UnsupportedImitationAction as error:
                 stop(str(error))
                 return
@@ -1968,6 +1946,41 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         try:
             if game.mode == "Teach":
                 _advance_teach_step(game, teach_step_label, teach_step_control, elapsed)
+                # The deadline and the game step must succeed before committing a label.
+                if supplement_round is not None:
+                    if teach_step_label is None:
+                        supplement_round.omit_observation()
+                    else:
+                        label_action, source_category = teach_step_label
+                        supplement_round.append(
+                            observation.captured_at, observation.dx, observation.dy,
+                            label_action, source_category,
+                        )
+                    quality_status.set(format_teach_sampling_status(
+                        input_timeline.sample_count, len(supplement_round.rows),
+                        supplement_round.omitted_count,
+                    ))
+                else:
+                    if teach_step_label is None:
+                        teach_handoff.observe(None)
+                    else:
+                        replacing = not teach_handoff.sample_sources
+                        if replacing:
+                            policy.clear()
+                        label_action, source_category = teach_step_label
+                        policy.record(
+                            observation.captured_at, observation.dx, observation.dy,
+                            label_action,
+                        )
+                        teach_handoff.observe(source_category)
+                        if replacing and policy_changed is not None:
+                            policy_changed(policy, "teach_reset")
+                    counts = teach_handoff.counts
+                    if teach_handoff.sample_sources:
+                        summary = input_timeline.quality_summary if not counts[2] else None
+                        publish_quality(summary, sampling=counts)
+                    else:
+                        quality_status.set(format_teach_sampling_status(*counts))
             else:
                 game.advance(action, elapsed)
         except Exception as error:
@@ -1981,7 +1994,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                 return
             scores[game.mode] = (f"{game.catches}/{game.drops}  •  {game.travel_px:.0f} px"
                                  f"  •  {game.reversals} turns  •  {game.seconds:.1f} s")
-            if game.mode == "Teach":
+            if game.mode == "Teach" and teach_handoff.sample_sources:
                 trained = False
                 try:
                     trained = policy.train()
@@ -1999,10 +2012,13 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
                 print(f"Signal Catch result display failed: {error}", file=sys.stderr)
             completion = "Round complete. The score shows catches for this round."
             if game.mode == "Teach":
-                completion += (
-                    " PlayStyle is ready. Open Imitate to try it."
-                    if trained else " PlayStyle is not ready. " + imitation_policy_description(policy)
-                )
+                if teach_handoff.sample_sources:
+                    completion += (
+                        " PlayStyle is ready. Open Imitate to try it."
+                        if trained else " PlayStyle is not ready. " + imitation_policy_description(policy)
+                    )
+                else:
+                    completion += " No validated demonstration was recorded. The current model was kept."
             stop(completion,
                  teach_round_completed=game.mode == "Teach")
             return
@@ -2034,19 +2050,16 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             return
         if mode == "Teach":
             replacement_prompt = (
-                "Starting a new Teach round clears the current {0} in-memory samples and model. "
-                "Export the learning ZIP first if you want to keep them."
+                "When this Teach round records its first sample, it will replace the current "
+                "{0} in-memory samples and model. Export the learning ZIP first if you want to keep them."
             )
             if policy.sample_count and not messagebox.askokcancel(
                 "Replace Signal Catch demonstration" if standalone else training_text("Replace Signal Catch demonstration"),
                 (replacement_prompt if standalone else training_text(replacement_prompt)).format(policy.sample_count),
-                parent=root,
+                parent=root, default="cancel",
             ):
                 status.set("Teach round cancelled. The current demonstration and model were kept.")
                 return
-            policy.clear()
-            if policy_changed is not None:
-                policy_changed(policy, "teach_reset")
         canvas.focus_set()
         game = Round(mode)
         if mode == "Teach":
@@ -2062,7 +2075,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             initial_control, initial_sources, initial_active = current_teach_state()
             sync_teach_input(initial_control, time.monotonic(), initial_sources, initial_active)
             input_timeline.activate()
-            publish_quality(input_timeline.quality_summary)
+            quality_status.set(format_teach_sampling_status(0, 0, 0))
         draw()
         previous = time.monotonic()
         pending = root.after(35, tick)

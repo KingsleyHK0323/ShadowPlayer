@@ -15,6 +15,7 @@ sys.path.insert(0, str(_REPOSITORY_ROOT / "src" / "python"))
 from shadowplayer_worker.perception.scope_reading import (
     FrameSummary,
     MAX_IMAGE_BYTES,
+    NumericConflict,
     PreparedImage,
     RegionChange,
     SCENE_KINDS,
@@ -380,6 +381,67 @@ class ScopeReadingTests(unittest.TestCase):
              for item in explicit_mismatch.conflicts],
             [(0, 0)],
         )
+
+    # OpenAI-Codex_SourceCode03
+    def test_numeric_conflict_uses_the_sent_png_when_source_boxes_differ(self):
+        first_bounds = (.2, .1, .0155, .021)
+        second_bounds = (.2005, .101, .0155, .021)
+        dimensions = {"source_size": (2000, 1000), "png_size": (1000, 500)}
+        first = self.text("Score: 10", value=10, bounds=first_bounds)
+        for label, value, expected in (
+            ("Ｓｃｏｒｅ: 11", 11, (NumericConflict(0, 1),)),
+            ("Ｓｃｏｒｅ: 10", 10, ()),
+            ("Lives: 11", 11, ()),
+            ("Score1: 11", 11, ()),
+        ):
+            with self.subTest(label=label):
+                second = self.text(label, value=value, bounds=second_bounds)
+                verification = verify_scope_reading((first, second), (), **dimensions)
+                left, right = verification.observations
+                self.assertEqual(left.source_box, (400, 100, 431, 121))
+                self.assertEqual(right.source_box, (401, 101, 432, 122))
+                self.assertEqual(left.png_box, (200, 50, 216, 61))
+                self.assertEqual(right.png_box, left.png_box)
+                self.assertEqual(verification.conflicts, expected)
+                self.assertEqual(verification.evidence_sufficient, not expected)
+                for observation in (left, right):
+                    self.assertEqual(observation.adoptable, not expected)
+                    self.assertEqual(observation.reasons, ("numeric-conflict",) if expected else ())
+
+        separate = verify_scope_reading(
+            (first, self.text("Ｓｃｏｒｅ: 11", value=11, bounds=second_bounds)), (),
+            source_size=(2000, 1000), png_size=(2000, 1000),
+        )
+        self.assertEqual(separate.conflicts, ())
+
+        distinct_word_boundaries = verify_scope_reading(
+            (self.text("AB C: 10", value=10, bounds=first_bounds),
+             self.text("A BC: 11", value=11, bounds=second_bounds)), (), **dimensions,
+        )
+        self.assertEqual(distinct_word_boundaries.conflicts, ())
+        self.assertTrue(all(row.adoptable for row in distinct_word_boundaries.observations))
+
+    def test_single_row_marks_only_explicitly_incompatible_units(self):
+        for label, value, expected in (
+            ("Health: 80%", "80 ms", (NumericConflict(0, 0),)),
+            ("Health (%)", "80 ms", (NumericConflict(0, 0),)),
+            ("Health 80%", "80 ms", (NumericConflict(0, 0),)),
+            ("Delay: 0 ms", "0 milliseconds", ()),
+            ("Delay: 1 s", "1000 ms", ()),
+            ("Health: 0%", 0, ()),
+            ("Health", "80 ms", ()),
+            ("Health: 80% / 90%", "80 ms", ()),
+            ("Health: unknown", "80 ms", ()),
+            ("Health: 80 mystery", "80 ms", ()),
+        ):
+            with self.subTest(label=label, value=value):
+                result = verify_scope_reading(
+                    (self.text(label, value=value),), (),
+                    source_size=(100, 100), png_size=(100, 100),
+                )
+                self.assertEqual(result.conflicts, expected)
+                self.assertEqual(result.observations[0].adoptable, not expected)
+                self.assertEqual(result.observations[0].reasons, ("numeric-conflict",) if expected else ())
 
     def test_invalid_scope_shapes_fail_without_echoing_response_text(self):
         secret = "synthetic-private-text"
@@ -785,6 +847,43 @@ class NumericReadingHistoryTests(unittest.TestCase):
         with self.assertRaises(StaleNumericReading):
             self.session.commit(expired, is_current=lambda: True)
         self.assertIsNone(self.session._frame)
+
+    def test_conflicting_review_rows_cannot_replace_a_confirmed_zero(self):
+        dimensions = {"source_size": (2000, 1000), "png_size": (1000, 500)}
+        score_bounds = (.2, .1, .0155, .021)
+
+        def preview(rows, frame):
+            verification = verify_scope_reading(rows, (), **dimensions)
+            return self.session.preview(
+                rows, verification, scope=("scope",), frame_id=frame,
+                captured_at_ms=100 * frame, is_current=lambda: True,
+            )
+
+        initial = preview((self.row("Score: 0", 0, bounds=score_bounds),), 1)
+        self.session.commit(initial, is_current=lambda: True)
+        for rows in (
+            (self.row("Score: 10", 10, bounds=score_bounds),
+             self.row("Ｓｃｏｒｅ: 11", 11, bounds=(.2005, .101, .0155, .021))),
+            (self.row("Health: 80%", "80 ms"),),
+        ):
+            with self.subTest(rows=rows):
+                rejected = preview(rows, 2)
+                self.assertTrue(all(row.current is None and row.status == "unconfirmed"
+                                    for row in rejected.history.rows))
+                self.assertEqual(rejected.points, ())
+                self.assertEqual(rejected.history.previous_frame, 1)
+
+        approved = preview((self.row("Ｓｃｏｒｅ: 2", 2, bounds=score_bounds),), 3)
+        self.assertEqual(approved.history.rows[0].previous, 0)
+        self.assertEqual(approved.history.rows[0].difference, 2)
+        self.session.commit(approved, is_current=lambda: True)
+        later = preview((self.row("Score: 3", 3, bounds=score_bounds),), 4)
+        self.assertEqual(later.history.rows[0].previous, 2)
+        self.assertEqual(later.history.rows[0].difference, 1)
+
+    def test_independent_field_word_boundaries_remain_distinct_in_history(self):
+        result = self.read((self.row("AB C", 1), self.row("A BC", 2, bounds=(.6, .6, .2, .2))), 1, 100)
+        self.assertEqual(tuple(row.current for row in result.rows), (1, 2))
 
     def test_units_and_compatibility_numbers_are_not_guessed(self):
         for value in ("10ms%", "5%px", "5%%", "1M", "1MS", "²", "①", "１", "1㎳"):

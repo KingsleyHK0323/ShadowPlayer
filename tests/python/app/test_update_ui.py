@@ -7,6 +7,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
@@ -586,28 +587,114 @@ class UpdateUITests(unittest.TestCase):
             self.service.download.assert_not_called()
             self.service.install.assert_not_called()
 
-    def test_launcher_error_keeps_verified_file_and_cannot_relaunch(self):
-        self.service.install.return_value = Mock(wait=Mock(return_value=7))
-        ui.open_update_dialog(self.root, current_version="1.0.1", platform="windows",
-                              channel="release", language="en-US", service=self.service)
-        window = self.windows[0]
-        self.check_manual(window)
-        window.tick()
-        self.button("Download").invoke()
-        window.tick()
-        self.button("Open installer").invoke()
-        window.tick()
-        window.tick()
-        status = next(w.options["textvariable"] for w in self.root.widgets
-                      if "textvariable" in w.options)
-        self.assertIn("verified download was kept", status.get())
-        self.assertIn("Open the verified file manually", status.get())
-        self.assertTrue(any(w.options.get("textvariable") and
-                            w.options["textvariable"].get() == str(self.verified.path)
-                            for w in self.root.widgets))
-        self.assertEqual(self.button("Open installer").options["state"], "disabled")
-        self.button("Open installer").invoke()
-        self.service.install.assert_called_once()
+    # OpenAI-Codex_SourceCode02: exercise the real re-verification through the dialog.
+    def test_changed_download_is_not_opened_or_presented_as_verified(self):
+        from tests.python.app.test_update_service import Transport, fixture
+
+        for platform, kind in (("windows", "setup"), ("linux", "deb")):
+            with self.subTest(platform=platform), TemporaryDirectory() as temporary:
+                self.root.widgets.clear()
+                self.ask.reset_mock()
+                folder = Path(temporary).resolve(strict=True)
+                self.folder.return_value = str(folder)
+                release, files = fixture(platform=platform)
+                asset = release["assets"][0]
+                transport = Transport([release], files)
+                launcher = Mock()
+                service = UpdateService(transport, launcher=launcher)
+                window = ui.open_update_dialog(
+                    self.root, current_version="1.0.1", platform=platform, channel="release",
+                    language="en-US", service=service,
+                )
+                self.check_manual(window)
+                window.tick()
+                download = self.button("Download")
+                installer = self.button("Open installer")
+                download.invoke()
+                window.tick()
+                status, details = [widget.options["textvariable"] for widget in self.root.widgets
+                                   if "textvariable" in widget.options]
+                path = folder / asset["name"]
+                self.assertEqual(details.get(), str(path))
+                original = files[asset["browser_download_url"]]
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(installer.options["state"], "normal")
+
+                changed = b"x" * len(original)
+                path.write_bytes(changed)
+                installer.invoke()
+                window.tick()
+                self.assertEqual(status.get(),
+                                 "Opening the installer could not be confirmed. Check the selected package again.")
+                self.assertEqual(details.get(), "")
+                self.assertEqual(path.read_bytes(), changed)
+                launcher.assert_not_called()
+                self.assertEqual(len(transport.calls), 3)
+                self.assertEqual(self.ask.call_count, 3)
+                self.assertEqual(download.options["state"], "disabled")
+                self.assertEqual(installer.options["state"], "disabled")
+                installer.options["command"]()
+                download.options["command"]()
+                window.tick()
+                self.assertEqual(len(transport.calls), 3)
+                self.assertEqual(self.ask.call_count, 3)
+                launcher.assert_not_called()
+
+                self.button("Check selected package").invoke()
+                window.tick()
+                self.assertEqual(self.ask.call_count, 4)
+                self.assertEqual(len(transport.calls), 5)
+                self.assertTrue(all(call.kwargs["default"] == "no" for call in self.ask.call_args_list))
+                self.assertEqual(path.read_bytes(), changed)
+                launcher.assert_not_called()
+                self.button("Cancel").invoke()
+
+    def test_installer_failures_distinguish_handoff_from_monitoring_and_exit(self):
+        before_handoff = "Opening the installer could not be confirmed. Check the selected package again."
+        for error, process, handed_off, expected in (
+            (UpdateError("synthetic detail"), None, False, before_handoff),
+            (None, None, False, before_handoff),
+            (None, object(), False, before_handoff),
+            (None, Mock(wait=Mock(side_effect=OSError("synthetic detail"))), True,
+             "Opening was requested, but the installer result could not be confirmed. Check the selected package again."),
+            (None, Mock(wait=Mock(return_value=7)), True,
+             "The installer or file handler exited with an error. Check the selected package again."),
+        ):
+            with self.subTest(handed_off=handed_off, expected=expected):
+                self.root.widgets.clear()
+                self.service.reset_mock()
+                self.service.install.side_effect = error
+                self.service.install.return_value = process
+                window = ui.open_update_dialog(
+                    self.root, current_version="1.0.1", platform="windows", channel="release",
+                    language="en-US", service=self.service,
+                )
+                self.check_manual(window)
+                window.tick()
+                self.button("Download").invoke()
+                window.tick()
+                installer = self.button("Open installer")
+                installer.invoke()
+                window.tick()
+                status, details = [widget.options["textvariable"] for widget in self.root.widgets
+                                   if "textvariable" in widget.options]
+                if handed_off:
+                    self.assertEqual(
+                        status.get(), "Opening was requested. Follow the system prompts. Installation is not confirmed.",
+                    )
+                    window.tick()
+                    process.wait.assert_called_once_with(timeout=0.25)
+                self.assertEqual(status.get(), expected)
+                self.assertEqual(details.get(), "")
+                self.assertEqual(self.button("Check selected package").options["state"], "normal")
+                self.assertEqual(self.button("Download").options["state"], "disabled")
+                self.assertEqual(installer.options["state"], "disabled")
+                installer.options["command"]()
+                window.tick()
+                self.service.check.assert_called_once()
+                self.service.download.assert_called_once()
+                self.service.install.assert_called_once()
+                self.button("Cancel").invoke()
 
     def test_launcher_wait_is_cancellable_and_does_not_claim_installation(self):
         process = Mock()
@@ -1367,16 +1454,21 @@ class UpdateUITests(unittest.TestCase):
         self.service.check.assert_called_once()
         self.service.install.assert_not_called()
 
-    def test_windows_installer_restart_request_is_not_a_failure(self):
-        for platform, kind, expected in (
-            ("windows", "setup", "Restart Windows"),
-            ("linux", "deb", "could not be opened or exited with an error"),
+    def test_windows_setup_restart_and_zero_status_keep_their_existing_meanings(self):
+        for platform, kind, result, expected in (
+            ("windows", "setup", 3010, "The installer requested a restart. Restart Windows when you are ready."),
+            ("windows", "setup", 0,
+             "Opening was requested. Follow the system prompts. Installation is not confirmed."),
+            ("linux", "deb", 3010,
+             "The installer or file handler exited with an error. Check the selected package again."),
+            ("linux", "deb", 1602,
+             "The installer or file handler exited with an error. Check the selected package again."),
         ):
-            with self.subTest(platform=platform, kind=kind):
+            with self.subTest(platform=platform, kind=kind, result=result):
                 self.root.widgets.clear()
                 self.service.reset_mock()
                 self.offer.kind = kind
-                self.service.install.return_value = Mock(wait=Mock(return_value=3010))
+                self.service.install.return_value = Mock(wait=Mock(return_value=result))
                 ui.open_update_dialog(self.root, current_version="1.0.1", platform=platform,
                                       channel="release", language="en-US", service=self.service,
                                       kind=kind, _offer=self.offer)
@@ -1389,12 +1481,58 @@ class UpdateUITests(unittest.TestCase):
                 window.tick()
                 status = next(w.options["textvariable"] for w in self.root.widgets
                               if "textvariable" in w.options)
-                self.assertIn(expected, status.get())
+                self.assertEqual(status.get(), expected)
                 if platform == "windows":
                     self.assertNotIn("error", status.get())
                 self.assertEqual(self.button("Open installer").options["state"], "disabled")
                 self.service.install.assert_called_once()
                 self.button("Cancel").invoke()
+
+    def test_windows_setup_cancellation_is_reported_in_all_five_languages(self):
+        for language, expected in (
+            ("en-US", "Windows Setup was canceled."),
+            ("en-GB", "Windows Setup was cancelled."),
+            ("zh-HK", "Windows 安裝已取消。"),
+            ("zh-TW", "Windows 安裝已取消。"),
+            ("zh-CN", "Windows 安装已取消。"),
+        ):
+            with self.subTest(language=language):
+                self.root.widgets.clear()
+                self.service.reset_mock()
+                self.ask.reset_mock()
+                process = Mock(wait=Mock(return_value=1602))
+                self.service.install.return_value = process
+                window = ui.open_update_dialog(
+                    self.root, current_version="1.0.1", platform="windows", channel="release",
+                    language=language, service=self.service,
+                )
+                window.run_idle()
+                check = self.button(ui.translate("Check selected package", language))
+                download = self.button(ui.translate("Download", language))
+                installer = self.button(ui.translate("Open installer", language))
+                check.invoke()
+                window.tick()
+                download.invoke()
+                window.tick()
+                self.service.install.assert_not_called()
+                installer.invoke()
+                window.tick()
+                window.tick()
+                status, details = [widget.options["textvariable"] for widget in self.root.widgets
+                                   if "textvariable" in widget.options]
+                self.assertEqual(status.get(), expected)
+                self.assertEqual(details.get(), "")
+                self.assertEqual(check.options["state"], "normal")
+                self.assertEqual(download.options["state"], "disabled")
+                self.assertEqual(installer.options["state"], "disabled")
+                installer.options["command"]()
+                self.service.check.assert_called_once()
+                self.service.download.assert_called_once()
+                self.service.install.assert_called_once()
+                process.wait.assert_called_once_with(timeout=0.25)
+                self.assertEqual(self.ask.call_count, 3)
+                self.assertTrue(all(call.kwargs["default"] == "no" for call in self.ask.call_args_list))
+                self.button(ui.translate("Cancel", language)).invoke()
 
     def test_startup_defers_first_prompt_and_refuses_without_network(self):
         ready = [False]

@@ -3259,6 +3259,8 @@ def learning_zip_import_preview(review, text, *, translate=None):
 
 def confirm_scrolled_preview(tk, ttk, parent, title, text, *, hash_details=None, current=None):
     """Ask for explicit confirmation in a bounded, scrollable local preview."""
+    from shadowplayer_worker.app.review_layout import bind_review_text_tab
+
     dialog = tk.Toplevel(parent)
     dialog.title(title)
     dialog.transient(parent)
@@ -3279,6 +3281,8 @@ def confirm_scrolled_preview(tk, ttk, parent, title, text, *, hash_details=None,
     scrollbar.grid(row=0, column=1, sticky="ns")
     preview.insert("1.0", text)
     preview.configure(state="disabled")
+    # OpenAI-Codex_SourceCode01: keep Tab traversal within the confirmation dialog.
+    bind_review_text_tab(preview)
     answer = [False]
     focus_check = None
 
@@ -3329,6 +3333,7 @@ def confirm_scrolled_preview(tk, ttk, parent, title, text, *, hash_details=None,
         detail = tk.Text(body, wrap="word", height=5, takefocus=True)
         detail.insert("1.0", hash_details)
         detail.configure(state="disabled")
+        bind_review_text_tab(detail)
         detail.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         detail_scroll = ttk.Scrollbar(body, orient="vertical", command=detail.yview)
         detail.configure(yscrollcommand=detail_scroll.set)
@@ -6194,6 +6199,16 @@ def main(argv=None, *, _dpi_context_active=False):
             return "Open Teach to check supplementary teaching availability. Your existing examples are kept."
         return playstyle_imitation_guidance(model)
 
+    def current_imitation_guidance():
+        # OpenAI-Codex_SourceCode01: keep the raw source for live language changes.
+        if imitation_strategy.get() == "Temporal":
+            if temporal_policy is not None:
+                return "Temporal imitation is explicitly selected. It uses only sequential, labeled in-app Teach observations; unknown states stop."
+            return "Temporal remains selected but is unavailable. Imitate is disabled until a compatible temporal model is loaded; no PlayStyle fallback is used."
+        if not model.ready and model.sample_count:
+            return supplementary_teach_guidance()
+        return playstyle_imitation_guidance(model)
+
     def refresh_home_onboarding():
         ready = getattr(model, "ready", False) is True
         if not ready and getattr(model, "sample_count", 0):
@@ -8205,7 +8220,7 @@ def main(argv=None, *, _dpi_context_active=False):
     temporal_strategy_button.grid(row=1, column=0, sticky="w", pady=1)
     imitation_strategy_status = tk.StringVar(
         master=root,
-        value=playstyle_imitation_guidance(model),
+        value=current_imitation_guidance(),
     )
     imitation_strategy_status_label = ttk.Label(
         imitate_strategy_panel, textvariable=imitation_strategy_status,
@@ -9403,6 +9418,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 teach_round_comparison_button.configure(
                     state=("normal" if comparison_ready else "disabled"),
                 )
+            imitation_strategy_status.set(current_imitation_guidance())
         except Exception:
             return
 
@@ -12154,17 +12170,7 @@ def main(argv=None, *, _dpi_context_active=False):
         temporal_strategy_button.configure(
             state=("normal" if temporal_available and not practice_active else "disabled"),
         )
-        if imitation_strategy.get() == "Temporal":
-            if temporal_available:
-                imitation_strategy_status.set(
-                    "Temporal imitation is explicitly selected. It uses only sequential, labeled in-app Teach observations; unknown states stop."
-                )
-            else:
-                imitation_strategy_status.set(
-                    "Temporal remains selected but is unavailable. Imitate is disabled until a compatible temporal model is loaded; no PlayStyle fallback is used."
-                )
-        else:
-            imitation_strategy_status.set(playstyle_imitation_guidance(model))
+        imitation_strategy_status.set(current_imitation_guidance())
 
     def apply_selected_imitation_policy():
         if imitate_controller is None:

@@ -3,6 +3,7 @@
 OpenAI-Codex
 OpenAI-Codex_SourceCode02
 OpenAI-Codex_SourceCode04
+OpenAI-Codex_SourceCode05
 """
 
 from __future__ import annotations
@@ -185,6 +186,7 @@ class FakeTree(FakeWidget):
         super().__init__(*_args, **kwargs)
         self.rows = {}
         self.selected = ()
+        self.focused = ""
 
     def heading(self, *_args, **_kwargs):
         return None
@@ -199,10 +201,13 @@ class FakeTree(FakeWidget):
         if not items:
             self.rows.clear()
             self.selected = ()
+            self.focused = ""
             return
         for item in items:
             self.rows.pop(item, None)
         self.selected = tuple(item for item in self.selected if item in self.rows)
+        if self.focused not in self.rows:
+            self.focused = ""
 
     def get_children(self, _item=""):
         return tuple(self.rows)
@@ -210,8 +215,14 @@ class FakeTree(FakeWidget):
     def selection(self):
         return self.selected
 
-    def selection_set(self, item):
-        self.selected = (str(item),)
+    def selection_set(self, *items):
+        self.selected = tuple(str(item) for item in items)
+
+    def focus(self, item=None):
+        if item is not None:
+            assert item in self.rows
+            self.focused = item
+        return self.focused
 
     def selection_remove(self, *items):
         if not items:
@@ -1912,6 +1923,130 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         panel.selection_mode_var = FakeVariable(False)
         panel._update_controls = lambda: None
         return panel
+
+    def test_refresh_keeps_focused_row_and_selection_by_path_when_iids_shift(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory).resolve()
+            other, root = parent / "other", parent / "game"
+            other.mkdir()
+            root.mkdir()
+            for name in ("a.json", "b.json"):
+                (root / name).write_text("{}", encoding="utf-8")
+            panel = self._root_tree_panel(root)
+            panel.roots.insert(0, other)
+            with patch.object(panel.tree, "see", wraps=panel.tree.see) as see:
+                panel.refresh_tree(select_root=root)
+                self.assertEqual(panel.tree.selection(), ("root:1",))
+                self.assertEqual(panel.tree.focus(), "root:1")
+                see.assert_called_with("root:1")
+
+                panel.tree.selection_set("1|a.json", "1|b.json")
+                panel.tree.focus("1|b.json")
+                panel.checked_paths.add((panel._key(root), panel._key(root / "a.json")))
+                checked_before = panel.checked_paths.copy()
+                panel.roots.remove(other)
+                panel.refresh_tree()
+                self.assertEqual(panel.tree.selection(), ("0|a.json", "0|b.json"))
+                self.assertEqual(panel.tree.focus(), "0|b.json")
+                see.assert_called_with("0|b.json")
+
+                panel.query_var.set("a.json")
+                panel.refresh_tree()
+                self.assertEqual(panel.tree.selection(), ("0|a.json",))
+                self.assertEqual(panel.tree.focus(), "0|a.json")
+                see.assert_called_with("0|a.json")
+                self.assertEqual(panel.checked_paths, checked_before)
+
+    def test_context_menu_uses_keyboard_focus_and_keeps_right_click_and_batch_rules(self):
+        root = Path("synthetic-game")
+        panel = self._root_tree_panel(root)
+        panel._current_state = lambda: None
+        panel._tree_selection_changed = Mock()
+        panel._set_status = Mock()
+        first, focused = "a", "b"
+        for iid in (first, focused):
+            panel.tree.insert("", "end", iid=iid)
+            panel.path_by_iid[iid] = (root, root / f"{iid}.json", False)
+        panel.tree.selection_set(first, focused)
+        panel.tree.focus(focused)
+        panel.tree.bbox = Mock(return_value=(4, 20, 100, 18))
+        panel.tree.winfo_rootx = lambda: 10
+        panel.tree.winfo_rooty = lambda: 30
+        panel.tree.identify_row = Mock(return_value=first)
+        panel.tree.see = Mock()
+        menu = Mock()
+        panel.tk = SimpleNamespace(Menu=Mock(return_value=menu))
+        labels = (
+            "Open selected", "New JSON/JSONL…", "New folder…", "Rename…", "Move…",
+            "Import file…", "Import folder…", "Export file…", "Export folder…",
+            "Delete to recovery…", "Undo delete",
+        )
+        panel.action_buttons = {label: Mock() for label in labels}
+        panel.buttons = {button: Mock(return_value=True) for button in panel.action_buttons.values()}
+        open_button = panel.action_buttons["Open selected"]
+        observed = []
+        open_button.invoke.side_effect = lambda: observed.append(panel._selected_view())
+
+        self.assertEqual(panel._keyboard_context_menu(), "break")
+        panel.tree.bbox.assert_called_once_with(focused)
+        panel.tree.see.assert_called_once_with(focused)
+        panel.tree.identify_row.assert_not_called()
+        menu.tk_popup.assert_called_once_with(14, 59)
+        menu.grab_release.assert_called_once_with()
+        self.assertEqual(panel.tree.selection(), (first, focused))
+        panel._tree_selection_changed.assert_not_called()
+        open_button.invoke.assert_not_called()
+        open_action = menu.add_command.call_args_list[0].kwargs["command"]
+        panel.buttons[open_button].assert_called_once_with(root, False, panel.path_by_iid[focused])
+
+        panel.tree.focus(first)
+        open_action()
+        open_button.invoke.assert_not_called()
+        panel.tree.focus(focused)
+        open_action()
+        self.assertEqual(observed, [(root, root / "b.json", False)])
+        self.assertEqual(panel.tree.selection(), (focused,))
+        panel._tree_selection_changed.assert_called_once_with()
+
+        panel._show_context_menu(SimpleNamespace(y=7, x_root=11, y_root=13))
+        panel.tree.identify_row.assert_called_once_with(7)
+        self.assertEqual(panel.tree.selection(), (first,))
+        self.assertEqual(panel.tree.focus(), first)
+        self.assertEqual(menu.add_command.call_args_list[len(labels)].kwargs["command"], open_button.invoke)
+        menu.tk_popup.assert_called_with(11, 13)
+
+        panel.checked_paths.add((panel._key(root), panel._key(root / "b.json")))
+        panel.selection_mode_var.set(True)
+        checked_before = panel.checked_paths.copy()
+        panel.tk.Menu.reset_mock()
+        self.assertEqual(panel._keyboard_context_menu(), "break")
+        self.assertEqual(panel._show_context_menu(SimpleNamespace(y=7)), "break")
+        panel.tk.Menu.assert_not_called()
+        self.assertEqual(panel.tree.selection(), (first,))
+        self.assertEqual(panel.checked_paths, checked_before)
+        self.assertEqual(panel._set_status.call_count, 2)
+
+    def test_read_only_details_tab_supports_x11_and_windows_traversal(self):
+        panel = workspace_ui.LearningWorkspacePanel.__new__(workspace_ui.LearningWorkspacePanel)
+        view = panel.details_text = Mock()
+        for keysym, state, backwards in (("ISO_Left_Tab", 0, True), ("Tab", 1, True), ("Tab", 0, False)):
+            with self.subTest(keysym=keysym, state=state):
+                view.reset_mock()
+                self.assertEqual(panel._details_keypress(SimpleNamespace(keysym=keysym, state=state)), "break")
+                previous, following = view.tk_focusPrev, view.tk_focusNext
+                target, unused = (previous, following) if backwards else (following, previous)
+                target.assert_called_once_with()
+                target.return_value.focus_set.assert_called_once_with()
+                unused.assert_not_called()
+
+        view.tk_focusPrev.return_value = None
+        self.assertEqual(panel._details_keypress(SimpleNamespace(keysym="ISO_Left_Tab", state=0)), "break")
+        view.tk_focusNext.return_value = view
+        self.assertEqual(panel._details_keypress(SimpleNamespace(keysym="Tab", state=0)), "break")
+        view.focus_set.assert_not_called()
+        self.assertIsNone(panel._details_keypress(SimpleNamespace(keysym="c", state=4)))
+        self.assertEqual(panel._details_keypress(SimpleNamespace(keysym="x", state=0)), "break")
+
 
     def test_selected_root_kind_is_localized_on_insertion_and_language_switch(self):
         # Keep user names, child rows and selection intact. OpenAI-Codex_SourceCode05.

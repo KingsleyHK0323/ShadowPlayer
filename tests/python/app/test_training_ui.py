@@ -550,6 +550,49 @@ class TrainingLayoutTests(unittest.TestCase):
                 self.assertEqual(template.format(12), text)
                 self.assertEqual(template.format(0), text.replace(" 12 ", " 0 "))
 
+    def test_teach_first_sample_warning_and_empty_round_use_complete_copy_in_five_languages(self):
+        # OpenAI-Codex_SourceCode01
+        from shadowplayer_worker.app import display_language as language
+
+        warning = (
+            "When this Teach round records its first sample, it will replace the current {0} "
+            "in-memory samples and model. Export the learning ZIP first if you want to keep them."
+        )
+        completion = (
+            "Round complete. The score shows catches for this round. "
+            "No validated demonstration was recorded. The current model was kept."
+        )
+        expected = {
+            "en-US": (warning, completion),
+            "en-GB": (warning, completion),
+            "zh-HK": (
+                "本次示範教學回合記錄首個樣本時，會取代目前記憶體中的 {0} 個樣本及模型。如要保留，請先匯出學習 ZIP。",
+                "回合完成。本回合分數顯示接住的數量。沒有記錄到經核實的示範。已保留目前模型。",
+            ),
+            "zh-TW": (
+                "本次示範教學回合記錄第一個樣本時，會取代目前記憶體中的 {0} 個樣本和模型。若要保留，請先匯出學習 ZIP。",
+                "回合完成。本回合分數顯示接住的數量。未記錄任何通過驗證的示範。已保留目前模型。",
+            ),
+            "zh-CN": (
+                "本次示范教学回合记录第一个样本时，将替换当前内存中的 {0} 个样本和模型。如需保留，请先导出学习 ZIP。",
+                "回合完成。本回合分数显示接住的数量。未记录任何通过验证的示范。已保留当前模型。",
+            ),
+        }
+        self.assertIn(warning, language.MESSAGES)
+        self.assertIn(completion, language.MESSAGES)
+        for code, (warning_copy, completion_copy) in expected.items():
+            with self.subTest(language=code):
+                translated_warning = training_ui.training_text(warning, code)
+                self.assertEqual(translated_warning, warning_copy)
+                self.assertEqual(language.text(warning, code), warning_copy)
+                self.assertEqual(translated_warning.count("{0}"), 1)
+                for count in (0, 12):
+                    self.assertEqual(
+                        translated_warning.format(count), warning_copy.replace("{0}", str(count))
+                    )
+                self.assertEqual(training_ui.training_text(completion, code), completion_copy)
+                self.assertEqual(language.text(completion, code), completion_copy)
+
     def test_variable_refresh_keeps_english_source_and_disposes_trace(self):
         from shadowplayer_worker.app import display_language as language
 

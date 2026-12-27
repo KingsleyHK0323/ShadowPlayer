@@ -732,6 +732,23 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "開始新的示範教學回合會清除目前的 {0} 筆記憶體資料及模型。要繼續嗎？",
         "开始新的示范教学回合会清除当前的 {0} 条内存数据和模型。要继续吗？",
     ),
+    # OpenAI-Codex_SourceCode01: retain the former prompt for callers using its original key.
+    "Starting a new Teach round clears the current {0} in-memory samples and model. Export the learning ZIP first if you want to keep them.": (
+        "Starting a new Teach round clears the current {0} in-memory samples and model. Export the learning ZIP first if you want to keep them.",
+        "開始新的示範教學回合會清除目前記憶體中的 {0} 個樣本及模型。如要保留，請先匯出學習 ZIP。",
+        "開始新的示範教學回合會清除目前記憶體中的 {0} 個樣本和模型。如要保留，請先匯出學習 ZIP。",
+        "开始新的示范教学回合会清除当前内存中的 {0} 个样本和模型。如需保留，请先导出学习 ZIP。",
+    ),
+    (
+        "When this Teach round records its first sample, it will replace the current {0} "
+        "in-memory samples and model. Export the learning ZIP first if you want to keep them."
+    ): (
+        "When this Teach round records its first sample, it will replace the current {0} "
+        "in-memory samples and model. Export the learning ZIP first if you want to keep them.",
+        "本次示範教學回合記錄首個樣本時，會取代目前記憶體中的 {0} 個樣本及模型。如要保留，請先匯出學習 ZIP。",
+        "本次示範教學回合記錄第一個樣本時，會取代目前記憶體中的 {0} 個樣本和模型。若要保留，請先匯出學習 ZIP。",
+        "本次示范教学回合记录第一个样本时，将替换当前内存中的 {0} 个样本和模型。如需保留，请先导出学习 ZIP。",
+    ),
     "Teach round cancelled. The current demonstration and model were kept.": (
         "Teach round cancelled. The current demonstration and model were kept.",
         "示範教學回合已取消。已保留目前示範及模型。",
@@ -1373,6 +1390,16 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "回合完成。本回合分數顯示接住的數量。PlayStyle 尚未就緒。{0}",
         "回合完成。本回合分數顯示接住的數量。PlayStyle 尚未就緒。{0}",
         "回合完成。本回合分数显示接住的数量。PlayStyle 尚未就绪。{0}",
+    ),
+    (
+        "Round complete. The score shows catches for this round. "
+        "No validated demonstration was recorded. The current model was kept."
+    ): (
+        "Round complete. The score shows catches for this round. "
+        "No validated demonstration was recorded. The current model was kept.",
+        "回合完成。本回合分數顯示接住的數量。沒有記錄到經核實的示範。已保留目前模型。",
+        "回合完成。本回合分數顯示接住的數量。未記錄任何通過驗證的示範。已保留目前模型。",
+        "回合完成。本回合分数显示接住的数量。未记录任何通过验证的示范。已保留当前模型。",
     ),
     "Supplement round complete.": (
         "Supplement round complete.",

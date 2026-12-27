@@ -956,20 +956,23 @@ class LearningWorkspacePanel:
         if shell is not None:
             shell._workspace_schedule_scroll()
 
+    # OpenAI-Codex_SourceCode05: anchor keyboard actions to the actual focused row.
     def _keyboard_context_menu(self, _event=None):
-        selected = self.tree.selection()
-        if not selected:
+        if not self._context_menu_allowed():
             return "break"
-        bounds = self.tree.bbox(selected[0])
+        iid = self.tree.focus()
+        if iid not in self.path_by_iid or not self.tree.exists(iid):
+            return "break"
+        self.tree.see(iid)
+        bounds = self.tree.bbox(iid)
         if not bounds:
             return "break"
-        from types import SimpleNamespace
         x, y, _width, height = bounds
-        event = SimpleNamespace(
-            y=y + height // 2, x_root=self.tree.winfo_rootx() + x,
-            y_root=self.tree.winfo_rooty() + y + height // 2,
+        return self._post_context_menu(
+            self.tree.winfo_rootx() + x,
+            self.tree.winfo_rooty() + y + height // 2,
+            keyboard_iid=iid,
         )
-        return self._show_context_menu(event)
 
     def _show_empty_editor(self):
         if self.editor_tabs.tabs():
@@ -1047,9 +1050,10 @@ class LearningWorkspacePanel:
             view.yview_moveto(1)
         elif event.state & 0x4 and keysym.lower() in ("c", "a"):
             return None
-        elif keysym == "Tab":
-            focus_target = view.tk_focusPrev() if event.state & 0x1 else view.tk_focusNext()
-            if focus_target is not view:
+        elif keysym in ("Tab", "ISO_Left_Tab"):
+            backwards = keysym == "ISO_Left_Tab" or bool(event.state & 0x1)
+            focus_target = view.tk_focusPrev() if backwards else view.tk_focusNext()
+            if focus_target is not None and focus_target is not view:
                 focus_target.focus_set()
             return "break"
         return "break"
@@ -1379,11 +1383,16 @@ class LearningWorkspacePanel:
                 selected[1].suffix.lstrip(".").upper(),
             ))
 
+    def _context_menu_allowed(self):
+        if not self.selection_mode_var.get():
+            return True
+        self._set_status(
+            "Select items mode uses checked rows with the visible batch buttons; context actions are paused to avoid acting on a different focused row."
+        )
+        return False
+
     def _show_context_menu(self, event):
-        if self.selection_mode_var.get():
-            self._set_status(
-                "Select items mode uses checked rows with the visible batch buttons; context actions are paused to avoid acting on a different focused row."
-            )
+        if not self._context_menu_allowed():
             return "break"
         iid = self.tree.identify_row(event.y)
         if not iid:
@@ -1399,6 +1408,16 @@ class LearningWorkspacePanel:
         if not self.tree.exists(iid):
             return "break"
 
+        return self._post_context_menu(event.x_root, event.y_root)
+
+    def _post_context_menu(self, x_root, y_root, *, keyboard_iid=None):
+        target = None
+        if keyboard_iid is not None:
+            target = self.path_by_iid.get(keyboard_iid)
+            if target is None:
+                return "break"
+        selection = self.tree.selection() if target is not None else ()
+        has_doc = target is not None and self._current_state() is not None
         menu = self.tk.Menu(self.tree, tearoff=0)
         self.context_menu = menu
         groups = (
@@ -1413,14 +1432,33 @@ class LearningWorkspacePanel:
                 menu.add_separator()
             for label in labels:
                 button = self.action_buttons[label]
-                menu.add_command(
-                    label=label,
-                    command=button.invoke,
-                    state=button.cget("state"),
-                )
-        menu.tk_popup(event.x_root, event.y_root)
+                if target is None:
+                    command = button.invoke
+                    state = button.cget("state")
+                else:
+                    state = "normal" if self.buttons[button](target[0], has_doc, target) else "disabled"
+                    command = lambda button=button: self._invoke_keyboard_context_action(
+                        menu, button, keyboard_iid, target, selection,
+                    )
+                menu.add_command(label=label, command=command, state=state)
+        menu.tk_popup(x_root, y_root)
         menu.grab_release()
         return "break"
+
+    def _invoke_keyboard_context_action(self, menu, button, iid, target, selection):
+        if (self.context_menu is not menu or self.selection_mode_var.get()
+                or self.tree.focus() != iid or self.tree.selection() != selection
+                or self.path_by_iid.get(iid) is not target or not self.tree.exists(iid)):
+            return
+        if not self.buttons[button](target[0], self._current_state() is not None, target):
+            return
+        # A chosen context action is for this row. Posting or dismissing the menu
+        # leaves the existing range untouched, including when the focus is outside it.
+        self.tree.selection_set(iid)
+        self._tree_selection_changed()
+        if (self.tree.selection() == (iid,) and self.path_by_iid.get(iid) == target
+                and self.active_root == target[0] and not self.selection_mode_var.get()):
+            button.invoke()
 
     def _editor_tab_changed(self, _event=None):
         self._invalidate_zip_inspection()
@@ -1708,10 +1746,14 @@ class LearningWorkspacePanel:
 
     def refresh_tree(self, select_root=None):
         self._invalidate_zip_inspection()
-        previous = self._selected_view()
-        previous_path = previous[1] if previous else None
-        if select_root is not None and previous is not None and previous[0] != select_root:
-            previous_path = None
+        selected_before = {
+            view for iid in self.tree.selection()
+            if (view := self.path_by_iid.get(iid)) is not None
+            and (select_root is None or view[0] == select_root)
+        }
+        focused_before = self.path_by_iid.get(self.tree.focus())
+        if focused_before is not None and select_root is not None and focused_before[0] != select_root:
+            focused_before = None
         self.tree.delete(*self.tree.get_children(""))
         self.path_by_iid.clear()
         self.kind_by_iid.clear()
@@ -1730,7 +1772,6 @@ class LearningWorkspacePanel:
         skipped = 0
         skipped_sensitive = 0
         truncated_roots = []
-        selected_iid = None
         for index, root in enumerate(self.roots):
             root_iid = f"root:{index}"
             root_key = self._key(root)
@@ -1740,8 +1781,6 @@ class LearningWorkspacePanel:
             root_label = self._root_display_label(root)
             self.tree.insert("", "end", iid=root_iid, text=root_label,
                              values=("", self._root_scan_label(root_key), "", ""), open=True)
-            if previous_path == root or (select_root == root and selected_iid is None):
-                selected_iid = root_iid
             if root not in roots_to_scan:
                 continue
             try:
@@ -1786,16 +1825,24 @@ class LearningWorkspacePanel:
                     self.kind_by_iid[iid] = kind
                     if entry.is_directory:
                         pending.append((entry.relative, iid))
-                    if previous_path and entry.path == previous_path:
-                        selected_iid = iid
 
-        if selected_iid and selected_iid in self.tree.get_children(""):
-            self.tree.selection_set(selected_iid)
-        elif selected_iid and self.tree.exists(selected_iid):
-            self.tree.selection_set(selected_iid)
-            self.tree.see(selected_iid)
-        elif self.active_root in self.roots:
-            self.tree.selection_set(self.root_iid_by_path[self._key(self.active_root)])
+        selected_iids = []
+        focused_iid = None
+        for iid, view in self.path_by_iid.items():
+            if view in selected_before:
+                selected_iids.append(iid)
+            if view == focused_before:
+                focused_iid = iid
+        fallback_root = select_root if select_root is not None else self.active_root
+        if not selected_iids and fallback_root in self.roots:
+            selected_iids.append(self.root_iid_by_path[self._key(fallback_root)])
+        if selected_iids:
+            self.tree.selection_set(*selected_iids)
+        if focused_iid is None and selected_iids:
+            focused_iid = selected_iids[0]
+        if focused_iid is not None:
+            self.tree.focus(focused_iid)
+            self.tree.see(focused_iid)
         self._refresh_root_scan_labels()
         if truncated_roots or skipped or skipped_sensitive:
             details = []

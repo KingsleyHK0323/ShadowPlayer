@@ -344,6 +344,15 @@ def _boxes_intersect(first: PixelBox, second: PixelBox) -> bool:
             and max(first[1], second[1]) < min(first[3], second[3]))
 
 
+def _near_same_region(first: PixelBox, second: PixelBox) -> bool:
+    intersection = max(0, min(first[2], second[2]) - max(first[0], second[0])) * max(
+        0, min(first[3], second[3]) - max(first[1], second[1]))
+    first_area = (first[2] - first[0]) * (first[3] - first[1])
+    second_area = (second[2] - second[0]) * (second[3] - second[1])
+    union = first_area + second_area - intersection
+    return union > 0 and intersection * 10 >= union * 9
+
+
 def _has_visible_text(value: str) -> bool:
     for character in value:
         category = unicodedata.category(character)
@@ -354,7 +363,7 @@ def _has_visible_text(value: str) -> bool:
     return False
 
 
-def _normalized_field(value: str) -> str:
+def _normalized_field(value: str, *, compact: bool = False) -> str:
     normalized = unicodedata.normalize("NFKC", value)
     whitespace_normalized = " ".join(normalized.split())
     normalized_characters = []
@@ -364,6 +373,11 @@ def _normalized_field(value: str) -> str:
             continue
         normalized_characters.append(" " if category.startswith("C") else character)
     separated_controls = "".join(normalized_characters)
+    if compact:
+        return "".join(
+            character.casefold() for character in separated_controls
+            if unicodedata.category(character)[0] in "LN"
+        )
     return " ".join(separated_controls.split()).casefold()
 
 
@@ -398,15 +412,13 @@ _UNIT_ALIASES = {
 }
 
 
-def _numeric_field_name(value: str) -> str:
-    normalized = unicodedata.normalize("NFKC", value)
-    return "".join(
-        character.casefold() for character in normalized
-        if unicodedata.category(character)[0] in "LN"
-    )
+@dataclass(frozen=True, slots=True)
+class _NumericField:
+    normalized: str
+    compact: str
 
 
-def _numeric_field_descriptor(value: str) -> tuple[str, str | None]:
+def _numeric_field_descriptor(value: str) -> tuple[_NumericField | None, str | None]:
     normalized = unicodedata.normalize("NFKC", value).translate(
         str.maketrans({"−": "-", "﹣": "-", "＋": "+"}),
     ).strip()
@@ -417,7 +429,11 @@ def _numeric_field_descriptor(value: str) -> tuple[str, str | None]:
         if candidate_unit is not None:
             default_unit = candidate_unit
             normalized = normalized[:unit_annotation.start()].rstrip()
-    return _numeric_field_name(normalized), default_unit
+    compact = _normalized_field(normalized, compact=True)
+    if not compact:
+        return None, default_unit
+    name = _normalized_field(normalized.rstrip(" :="))
+    return _NumericField(name, compact), default_unit
 
 
 def _numeric_unit(value: str) -> str | None:
@@ -472,7 +488,7 @@ def _embedded_numeric_claim(text: str):
     return (field, number, unit or prefix_unit), True
 
 
-def _structured_numeric_claim(value, *, field: str, default_unit: str | None):
+def _structured_numeric_claim(value, *, field: _NumericField | None, default_unit: str | None):
     structured = _numeric_literal(value)
     if structured is None or not field:
         return None
@@ -480,7 +496,7 @@ def _structured_numeric_claim(value, *, field: str, default_unit: str | None):
     return field, number, unit or default_unit
 
 
-def _row_numeric_claims(text: str, value) -> tuple[tuple[str, Decimal, str | None], ...]:
+def _row_numeric_claims(text: str, value) -> tuple[tuple[_NumericField, Decimal, str | None], ...]:
     embedded, contains_number = _embedded_numeric_claim(text)
     normalized = unicodedata.normalize("NFKC", text).translate(
         str.maketrans({"−": "-", "﹣": "-", "＋": "+"}),
@@ -558,41 +574,57 @@ def _validate_rows(rows, maximum: int, name: str) -> tuple:
     return tuple(rows)
 
 
-def _numeric_conflicts(text_rows: Sequence[tuple], source_boxes: Sequence[PixelBox]
-                       ) -> tuple[NumericConflict, ...]:
-    claims = tuple(
-        _row_numeric_claims(text, value) for text, value in text_rows
+# OpenAI-Codex_SourceCode03
+def _row_has_conflicting_units(text: str, value) -> bool:
+    structured = _numeric_literal(value)
+    if structured is None or structured[1] is None:
+        return False
+    parts = re.split(r"[:=]", unicodedata.normalize("NFKC", text))
+    if len(parts) > 2:
+        return False
+    field, label_unit = _numeric_field_descriptor(parts[0])
+    if not field:
+        return False
+    if len(parts) == 2:
+        visible = _numeric_literal(parts[1])
+        visible_unit = visible[1] if visible else None
+    else:
+        embedded, _ = _embedded_numeric_claim(text)
+        visible_unit = embedded[2] if embedded else None
+    explicit_units = (label_unit, visible_unit)
+    supplied_unit = structured[1]
+    # Time and distance readings may use different scales. Do not infer a conversion.
+    convertible = ({"ms", "s", "min", "h"}, {"m", "km"})
+    return any(
+        unit is not None and unit != supplied_unit
+        and not any(unit in family and supplied_unit in family for family in convertible)
+        for unit in explicit_units
     )
-    conflicts = set()
+
+
+def _numeric_conflicts(
+    text_rows: Sequence[tuple], source_boxes: Sequence[PixelBox], png_boxes: Sequence[PixelBox],
+) -> tuple[NumericConflict, ...]:
+    claims = tuple(_row_numeric_claims(text, value) for text, value in text_rows)
+    conflicts = {
+        (index, index) for index, (text, value) in enumerate(text_rows)
+        if _row_has_conflicting_units(text, value)
+    }
     for first_index, first_claims in enumerate(claims):
-        first_box = source_boxes[first_index]
-        first_area = (first_box[2] - first_box[0]) * (first_box[3] - first_box[1])
         for second_index in range(first_index, len(claims)):
-            if second_index != first_index:
-                second_box = source_boxes[second_index]
-                intersection_width = max(0, min(first_box[2], second_box[2])
-                                         - max(first_box[0], second_box[0]))
-                intersection_height = max(0, min(first_box[3], second_box[3])
-                                          - max(first_box[1], second_box[1]))
-                intersection = intersection_width * intersection_height
-                second_area = ((second_box[2] - second_box[0])
-                               * (second_box[3] - second_box[1]))
-                union = first_area + second_area - intersection
-                if not intersection or intersection * 10 < union * 9:
-                    continue
-            else:
-                intersection = first_area
-            for second_claim in claims[second_index]:
-                for first_claim in first_claims:
-                    if (not _same_numeric_field(first_claim[0], second_claim[0])
-                            or first_claim[2] != second_claim[2]
-                            or first_claim[1] == second_claim[1]):
-                        continue
-                    if first_index == second_index or intersection:
-                        conflicts.add((first_index, second_index))
-                        break
-                if (first_index, second_index) in conflicts:
-                    break
+            same_source_region = _near_same_region(source_boxes[first_index], source_boxes[second_index])
+            if not same_source_region and png_boxes[first_index] != png_boxes[second_index]:
+                continue
+            # A shared PNG box alone is enough only for the same normalized field.
+            if any(
+                (first_field.normalized == second_field.normalized
+                 or same_source_region
+                 and _same_numeric_field(first_field.compact, second_field.compact))
+                and first_unit == second_unit and first_number != second_number
+                for first_field, first_number, first_unit in first_claims
+                for second_field, second_number, second_unit in claims[second_index]
+            ):
+                conflicts.add((first_index, second_index))
     return tuple(NumericConflict(first, second) for first, second in sorted(conflicts))
 
 
@@ -701,7 +733,7 @@ def verify_scope_reading(
         source_event_boxes.append(source_box)
         png_event_boxes.append(png_box)
 
-    conflicts = _numeric_conflicts(raw_text, source_boxes[:len(text_rows)])
+    conflicts = _numeric_conflicts(raw_text, source_boxes, png_boxes)
     conflicted_indices = {
         index for conflict in conflicts
         for index in (conflict.first_text_index, conflict.second_text_index)
@@ -1211,13 +1243,6 @@ def _history_field(row):
     return name, (parsed[0][0], next(iter(units), None))
 
 
-def _history_overlap(a, b):
-    intersection = max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(
-        0, min(a[3], b[3]) - max(a[1], b[1]))
-    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - intersection
-    return union > 0 and intersection * 10 >= union * 9
-
-
 class StaleNumericReading(ValueError):
     """A late reading cannot replace the newest confirmed baseline."""
 
@@ -1274,7 +1299,7 @@ class NumericReadingSession:
                 if obs.index != i:
                     raise ValueError("The reading is no longer available")
                 parsed = _history_field(row)
-                key = self._digest(digest_key, b"field\0", parsed[0].casefold()) if parsed else None
+                key = self._digest(digest_key, b"field\0", _normalized_field(parsed[0])) if parsed else None
                 value = parsed[1] if parsed else None
                 valid = (obs.adoptable is True and not obs.reasons and not verification.conflicts
                          and obs.confidence >= SCOPE_EVIDENCE_THRESHOLD and value is not None)
@@ -1290,7 +1315,7 @@ class NumericReadingSession:
                     continue
                 matches = [p for p in old_points if p.key == key]
                 match = matches[0] if len(matches) == 1 else None
-                if match is None or match.unit != value[1] or not _history_overlap(match.box, box):
+                if match is None or match.unit != value[1] or not _near_same_region(match.box, box):
                     results.append(NumericReadingDifference(
                         i, name, value[1], None, value[0], None,
                         "needs earlier matching reading" if comparable else "needs a later frame"))

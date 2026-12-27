@@ -311,6 +311,32 @@ def create_editor_file(panel, dialogs, root, name: str) -> Path:
     return candidate
 
 
+def verify_workspace_keyboard_navigation(root, panel, first_root: Path, second_root: Path) -> None:
+    # OpenAI-Codex_SourceCode05: send Tk key events within the synthetic workspace window.
+    tree = panel.tree
+    first_iid = panel.root_iid_by_path[panel._key(first_root)]
+    second_iid = panel.root_iid_by_path[panel._key(second_root)]
+    require(tree.winfo_viewable() and tree.focus() == second_iid and bool(tree.bbox(second_iid))
+            and tree.selection() == (second_iid,), "workspace_new_root_item_focus_missing")
+    tree.focus_force()
+    wait_until(root, lambda: root.focus_get() is tree, "workspace_tree_keyboard_focus_missing")
+    tree.event_generate("<KeyPress-Up>", when="tail")
+    wait_until(root, lambda: tree.focus() == first_iid and tree.selection() == (first_iid,)
+               and panel.active_root == first_root, "workspace_tree_keyboard_up_failed")
+
+    toggle = panel._details_toggle
+    click(toggle, root, "workspace_keyboard_details_toggle_unreachable")
+    view = panel.details_text
+    require(view.winfo_viewable() and view.cget("state") == "disabled"
+            and view.tk_focusPrev() is toggle, "workspace_keyboard_details_previous_control_missing")
+    view.focus_set()
+    wait_until(root, lambda: root.focus_get() is view, "workspace_keyboard_details_focus_missing")
+    key = "ISO_Left_Tab" if view.tk.call("tk", "windowingsystem") == "x11" else "Tab"
+    view.event_generate(f"<KeyPress-{key}>", state=0x1, when="tail")
+    wait_until(root, lambda: root.focus_get() is toggle, "workspace_keyboard_details_reverse_tab_failed")
+    click(toggle, root, "workspace_keyboard_details_toggle_unreachable")
+    require(not view.winfo_viewable(), "workspace_keyboard_details_not_collapsed")
+
 def open_row_form(root, panel, action: str):
     existing = {
         str(widget) for widget in root.winfo_children()
@@ -715,6 +741,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         label_a = panel.tree.item(panel.root_iid_by_path[panel._key(root_a)], "text")
         label_b = panel.tree.item(panel.root_iid_by_path[panel._key(root_b)], "text")
         require(label_a != label_b, "same_named_game_roots_not_disambiguated")
+        verify_workspace_keyboard_navigation(root, panel, root_a, root_b)
 
         select_root(panel, root_a, root)
         history = panel.step_history

@@ -117,12 +117,6 @@ MESSAGES = {
         "DEB 已核實。請從顯示的位置手動安裝。",
         "DEB 已驗證。請從顯示的位置手動安裝。",
         "DEB 已验证。请从显示的位置手动安装。"),
-    "Open the verified file manually from the location shown.": (
-        "Open the verified file manually from the location shown.",
-        "Open the verified file manually from the location shown.",
-        "請從顯示的位置手動開啟已核實的檔案。",
-        "請從顯示的位置手動開啟已驗證的檔案。",
-        "请从显示的位置手动打开已验证的文件。"),
     "Allow a GitHub release check?": ("Allow a GitHub release check?", "Allow a GitHub release check?", "允許檢查 GitHub 發行版本？", "允許檢查 GitHub 發行版本？", "允许检查 GitHub 发布版本？"),
     "Allow automatic GitHub release checks at startup? Change this in Settings.": (
         "Allow automatic GitHub release checks at startup? Change this in Settings.",
@@ -160,12 +154,27 @@ MESSAGES = {
         "已要求開啟。請依照系統提示操作。尚未確認安裝。",
         "已要求開啟。請依照系統提示操作。尚未確認安裝。",
         "已请求打开。请按照系统提示操作。尚未确认安装。"),
-    "The installer or file handler could not be opened or exited with an error. The verified download was kept.": (
-        "The installer or file handler could not be opened or exited with an error. The verified download was kept.",
-        "The installer or file handler could not be opened or exited with an error. The verified download was kept.",
-        "無法開啟安裝程式或檔案處理程式，或其以錯誤結束。已保留核實的下載檔案。",
-        "無法開啟安裝程式或檔案處理程式，或其以錯誤結束。已保留驗證過的下載檔案。",
-        "无法打开安装程序或文件处理程序，或其以错误退出。已保留验证过的下载文件。"),
+    "Opening the installer could not be confirmed. Check the selected package again.": (
+        "Opening the installer could not be confirmed. Check the selected package again.",
+        "Opening the installer could not be confirmed. Check the selected package again.",
+        "未能確認已開啟安裝程式。請重新檢查所選套件。",
+        "無法確認安裝程式已開啟。請重新檢查所選套件。",
+        "无法确认安装程序已打开。请重新检查所选软件包。"),
+    "Opening was requested, but the installer result could not be confirmed. Check the selected package again.": (
+        "Opening was requested, but the installer result could not be confirmed. Check the selected package again.",
+        "Opening was requested, but the installer result could not be confirmed. Check the selected package again.",
+        "已要求開啟，但未能確認安裝程式的結果。請重新檢查所選套件。",
+        "已要求開啟，但無法確認安裝程式的結果。請重新檢查所選套件。",
+        "已请求打开，但无法确认安装程序的结果。请重新检查所选软件包。"),
+    "The installer or file handler exited with an error. Check the selected package again.": (
+        "The installer or file handler exited with an error. Check the selected package again.",
+        "The installer or file handler exited with an error. Check the selected package again.",
+        "安裝程式或檔案處理程式以錯誤結束。請重新檢查所選套件。",
+        "安裝程式或檔案處理程式以錯誤結束。請重新檢查所選套件。",
+        "安装程序或文件处理程序以错误退出。请重新检查所选软件包。"),
+    "Windows Setup was canceled.": (
+        "Windows Setup was canceled.", "Windows Setup was cancelled.",
+        "Windows 安裝已取消。", "Windows 安裝已取消。", "Windows 安装已取消。"),
     "Archive verified. Extract to a new folder and replace the installation manually after closing ShadowPlayer.": (
         "Archive verified. Extract to a new folder and replace the installation manually after closing ShadowPlayer.",
         "Archive verified. Extract to a new folder and replace the installation manually after closing ShadowPlayer.",
@@ -609,7 +618,13 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
         if (not current(generation) or not approved or state["verified"] is not verified
                 or state["offer"] is not offer):
             return
-        submit("install", lambda: service.install(verified, consent=True, cancel=cancelled))
+        def open_verified():
+            process = service.install(verified, consent=True, cancel=cancelled)
+            if not callable(getattr(process, "wait", None)):
+                raise TypeError("Invalid installer process.")
+            return process
+
+        submit("install", open_verified)
 
     def show_offer(value):
         set_status(*(package_guidance(value.kind) or ("Software updates",)))
@@ -633,24 +648,22 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
             show_offer(notice)
         refresh()
 
-    def reset_after_failure(*messages, keep_download_path=False):
+    # OpenAI-Codex_SourceCode02: an uncertain or interrupted handoff cannot reuse a download.
+    def reset_for_recheck(message):
         state["offer"] = state["verified"] = state["notice"] = None
         state["checked"] = False
-        if not keep_download_path:
-            set_details()
-        set_status(*messages)
+        set_details()
+        set_status(message)
 
     def check_failed():
-        reset_after_failure("Update check failed. Select Check selected package to try again.")
+        reset_for_recheck("Update check failed. Select Check selected package to try again.")
 
     def download_failed():
-        reset_after_failure("Download failed. Check the selected package again before choosing a download folder.")
+        reset_for_recheck("Download failed. Check the selected package again before choosing a download folder.")
 
-    def launch_failed():
-        reset_after_failure(
-            "The installer or file handler could not be opened or exited with an error. The verified download was kept.",
-            "Open the verified file manually from the location shown.",
-            keep_download_path=True,
+    def monitor_failed():
+        reset_for_recheck(
+            "Opening was requested, but the installer result could not be confirmed. Check the selected package again."
         )
 
 
@@ -673,8 +686,10 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
                     check_failed()
                 elif operation == "download":
                     download_failed()
+                elif operation == "install":
+                    reset_for_recheck("Opening the installer could not be confirmed. Check the selected package again.")
                 else:
-                    launch_failed()
+                    monitor_failed()
             elif operation == "check":
                 if value.offer is None:
                     set_status(
@@ -712,16 +727,20 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
                             set_status("Archive verified. Extract to a new folder and replace the installation manually after closing ShadowPlayer.")
             elif operation == "install":
                 state["verified"] = state["offer"] = None
-                if value is None:
-                    launch_failed()
-                else:
-                    set_status("Opening was requested. Follow the system prompts. Installation is not confirmed.")
-                    submit("monitor", lambda: _wait_for_exit(value, cancelled.is_set))
+                set_status("Opening was requested. Follow the system prompts. Installation is not confirmed.")
+                submit("monitor", lambda: _wait_for_exit(value, cancelled.is_set))
             elif operation == "monitor":
-                if value == 3010 and platform == "windows" and state["selection"] == "setup":
+                windows_setup = (platform, state["selection"]) == ("windows", "setup")
+                if value == 3010 and windows_setup:
                     set_status("The installer requested a restart. Restart Windows when you are ready.")
-                elif value not in (0, None):
-                    launch_failed()
+                elif value == 1602 and windows_setup:
+                    reset_for_recheck("Windows Setup was canceled.")
+                elif value is None:
+                    monitor_failed()
+                elif value != 0:
+                    reset_for_recheck(
+                        "The installer or file handler exited with an error. Check the selected package again."
+                    )
                 else:
                     set_status("Opening was requested. Follow the system prompts. Installation is not confirmed.")
             refresh()

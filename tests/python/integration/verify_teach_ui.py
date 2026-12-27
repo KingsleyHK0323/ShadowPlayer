@@ -735,6 +735,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
         "phase": None,
         "phase_steps": 0,
         "clear_stop_wait": 0,
+        "replacement_frames_left": None,
         "deadline": 0.0,
         "overall_deadline": 0.0,
         "owned_linux_roots": [],
@@ -888,6 +889,13 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
             return True
 
         def poll(self):
+            # OpenAI-Codex_SourceCode05: gate delivery only during the two replacement rounds.
+            budget = state["replacement_frames_left"]
+            if self._result is None or budget == 0:
+                return None
+            if budget is not None:
+                state["replacement_frames_left"] = budget - 1
+                state["replacement_frame_at"] = self._result[2]
             result = self._result
             self._result = None
             return result
@@ -1257,6 +1265,45 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
         _check(prediction == 1 and reason == "supported",
                stage, "SUPPORTED_TRAINED_PREDICTION_MISMATCH")
         return policy, rows, prediction
+
+    def _check_preserved_teach_model(controller):
+        policy = state["model_before_restart"]
+        rows = state["export_rows"]
+        _check(controller is not None and controller.policy is policy
+               and policy.sample_count == len(rows) and policy.ready is True
+               and tuple(policy.recorded_samples()) == rows
+               and tuple(policy.trained_samples()) == rows
+               and policy.predict_supported_with_reason(EXPECTED_DX, EXPECTED_DY)
+               == (state["trained_prediction"], "supported"),
+               "CLEAR", "PENDING_REPLACEMENT_CHANGED_OLD_MODEL")
+
+    def _start_teach_replacement(root, controller):
+        teach_page = _page(root, "Teach · Signal Catch", "CLEAR")
+        _check_preserved_teach_model(controller)
+        start_button = _page_button(
+            root, "Teach · Signal Catch", "Start Teach", "CLEAR", "START_TEACH",
+        )
+        title = "Replace Signal Catch demonstration"
+        prior_prompts = state["confirmation_titles"].count(title)
+        start_button.invoke()
+        root.update_idletasks()
+        _check(state["failure"] is None, "CLEAR", "REPLACEMENT_CONFIRMATION_FAILED")
+        _check(state["confirmation_titles"].count(title) == prior_prompts + 1,
+               "CLEAR", "REPLACEMENT_CONFIRMATION_NOT_SHOWN")
+        canvas = _canvas_for_page(teach_page, controller, "CLEAR")
+        _check(root.focus_get() is canvas, "CLEAR", "NEW_TEACH_ROUND_DID_NOT_FOCUS_CANVAS")
+        _check_preserved_teach_model(controller)
+        return canvas
+
+    def _stop_teach_replacement(root, controller):
+        stop_button = _page_button(
+            root, "Teach · Signal Catch", "Stop and clear session", "CLEAR", "STOP_TEACH",
+        )
+        stop_button.invoke()
+        root.update_idletasks()
+        _check(_embedded_status_text(root, controller, "CLEAR") == "Stopped",
+               "CLEAR", "TEACH_SESSION_DID_NOT_STOP")
+
 
     def _begin_imitation(root, stage: str, *, navigate_from_teach: bool = True):
         if navigate_from_teach:
@@ -2157,54 +2204,79 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                     nav_button.invoke()
                     root.update_idletasks()
                     _require_active_navigation(root, "Teach", "CLEAR", "TEACH_PAGE")
-                    teach_page = _page(root, "Teach · Signal Catch", "CLEAR")
+                    # OpenAI-Codex_SourceCode05: start with a requested frame held by the fake.
                     controller = state["controllers"].get("Teach")
-                    _check(controller is not None and controller.policy.ready is True
-                           and tuple(controller.policy.trained_samples()) == state["export_rows"],
-                           "CLEAR", "EXPORTED_MODEL_NOT_PRESENT_BEFORE_CLEAR")
-                    clear_button = _page_button(
-                        root, "Teach · Signal Catch", "Start Teach", "CLEAR", "START_TEACH",
-                    )
-                    prior_replace_prompts = state["confirmation_titles"].count(
-                        "Replace Signal Catch demonstration",
-                    )
-                    clear_button.invoke()
-                    _check(state["failure"] is None,
-                           "CLEAR", "REPLACEMENT_CONFIRMATION_FAILED")
-                    _check(state["confirmation_titles"].count(
-                        "Replace Signal Catch demonstration",
-                    ) == prior_replace_prompts + 1,
-                           "CLEAR", "REPLACEMENT_CONFIRMATION_NOT_SHOWN")
-                    clear_canvas = _canvas_for_page(teach_page, controller, "CLEAR")
-                    _check(root.focus_get() is clear_canvas,
-                           "CLEAR", "NEW_TEACH_ROUND_DID_NOT_FOCUS_CANVAS")
-                    _check(controller.policy is state["model_before_restart"]
-                           and controller.policy.sample_count == 0
-                           and controller.policy.ready is False,
-                           "CLEAR", "TEACH_DATA_NOT_CLEARED")
-                    stop_button = _page_button(
-                        root, "Teach · Signal Catch", "Stop and clear session",
-                        "CLEAR", "STOP_TEACH",
-                    )
-                    stop_button.invoke()
-                    root.update_idletasks()
-                    _check(controller.policy.sample_count == 0
+                    state["replacement_frames_left"] = 0
+                    state["replacement_capture_count"] = state["capture_requests"]
+                    _start_teach_replacement(root, controller)
+                    state["phase"] = "first_stop_pending"
+                elif phase == "first_stop_pending":
+                    controller = state["controllers"].get("Teach")
+                    _check_preserved_teach_model(controller)
+                    if state["capture_requests"] > state["replacement_capture_count"]:
+                        _check(state["replacement_frames_left"] == 0
+                               and state["capture_requests"] == state["replacement_capture_count"] + 1,
+                               "CLEAR", "PENDING_REPLACEMENT_CAPTURE_MISMATCH")
+                        _stop_teach_replacement(root, controller)
+                        _check_preserved_teach_model(controller)
+                        state["replacement_capture_count"] = state["capture_requests"]
+                        state["phase"] = "first_replace"
+                elif phase == "first_replace":
+                    controller = state["controllers"].get("Teach")
+                    _check(state["capture_requests"] == state["replacement_capture_count"]
                            and _embedded_status_text(root, controller, "CLEAR") == "Stopped",
-                           "CLEAR", "TEACH_SESSION_DID_NOT_STOP")
-                    state["clear_stop_wait"] = 0
-                    state["phase"] = "first_stop_wait"
+                           "CLEAR", "PENDING_TEACH_SESSION_RESUMED")
+                    canvas = _start_teach_replacement(root, controller)
+                    if linux:
+                        _verify_linux_canvas_view(root, canvas, "CLEAR")
+                    _check_focused_canvas_is_visible(root, canvas, "CLEAR")
+                    state["replacement_canvas"] = canvas
+                    state["replacement_key_at"] = clock.value
+                    _send_teach_key(root, canvas, "Left", True)
+                    _check(state["failure"] is None, "CLEAR", "REPLACEMENT_KEY_CALLBACK_FAILED")
+                    state["replacement_frames_left"] = 1
+                    state["phase"] = "first_replace_wait"
+                elif phase == "first_replace_wait":
+                    if state["replacement_frames_left"] == 0:
+                        controller = state["controllers"].get("Teach")
+                        policy = state["model_before_restart"]
+                        _check(controller is not None and controller.policy is policy
+                               and policy.sample_count == 1 and policy.ready is False
+                               and policy.predict_supported_with_reason(EXPECTED_DX, EXPECTED_DY)
+                               == (None, "untrained"),
+                               "CLEAR", "FIRST_SAMPLE_DID_NOT_REPLACE_TRAINED_MODEL")
+                        rows = tuple(policy.recorded_samples())
+                        _check(len(rows) == 1 and rows[0][0] == 0.0
+                               and state["replacement_frame_at"] > state["replacement_key_at"]
+                               and abs(rows[0][1] - EXPECTED_DX) < 1e-9
+                               and abs(rows[0][2] - EXPECTED_DY) < 1e-9
+                               and type(rows[0][3]) is int and rows[0][3] == -1,
+                               "CLEAR", "REPLACEMENT_ROW_NOT_FROM_FOCUSED_LEFT_INPUT")
+                        _send_teach_key(root, state["replacement_canvas"], "Left", False)
+                        _stop_teach_replacement(root, controller)
+                        _check(controller.policy is policy and policy.sample_count == 1
+                               and policy.ready is False
+                               and tuple(policy.recorded_samples()) == rows,
+                               "CLEAR", "STOP_CHANGED_REPLACEMENT_MODEL")
+                        state["replacement_rows"] = rows
+                        state["replacement_capture_count"] = state["capture_requests"]
+                        state["replacement_frames_left"] = None
+                        state["clear_stop_wait"] = 0
+                        state["phase"] = "first_stop_wait"
                 elif phase == "first_stop_wait":
                     state["clear_stop_wait"] += 1
                     if state["clear_stop_wait"] >= 8:
                         controller = state["controllers"].get("Teach")
-                        _check(controller is not None and controller.policy.sample_count == 0
-                               and controller.policy.ready is False
+                        policy = state["model_before_restart"]
+                        _check(controller is not None and controller.policy is policy
+                               and policy.sample_count == 1 and policy.ready is False
+                               and tuple(policy.recorded_samples()) == state["replacement_rows"]
+                               and state["capture_requests"] == state["replacement_capture_count"]
                                and _embedded_status_text(root, controller, "CLEAR") == "Stopped",
                                "CLEAR", "TEACH_SESSION_RESUMED_AFTER_STOP")
                         archive_bytes = zip_path.read_bytes()
                         _check(hashlib.sha256(archive_bytes).hexdigest() == state["export_sha256"],
                                "CLEAR", "EXPORTED_ZIP_CHANGED_AFTER_CLEAR")
-                        state["phase"] = "first_close"
                         _close_root(root, "SHUTDOWN")
                         return
                 else:
@@ -2387,6 +2459,16 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                 state, _CheckFailure("CONFIRMATION", "UNEXPECTED_CONFIRMATION", sys._getframe().f_lineno),
             )
             return False
+        _check(state["phase"] in ("first_clear", "first_replace")
+               and kwargs.get("parent") is state["active_root"]
+               and kwargs.get("default") == "cancel",
+               "CLEAR", "REPLACEMENT_CONFIRMATION_CONTRACT_MISMATCH")
+        _check_preserved_teach_model(state["controllers"].get("Teach"))
+        expected_count = len(state["export_rows"])
+        _check(message == (
+            "When this Teach round records its first sample, it will replace the current "
+            f"{expected_count} in-memory samples and model. Export the learning ZIP first if you want to keep them."
+        ), "CLEAR", "REPLACEMENT_CONFIRMATION_TEXT_MISMATCH")
         state["confirmation_titles"].append(title)
         return True
 

@@ -2,15 +2,17 @@
 
 OpenAI-Codex_vision; supplement inputs by OpenAI-Codex_beta_teach_inputs;
 transactional controller by OpenAI-Codex_beta_controller; joystick conflict regression by OpenAI-Codex_Source_Code_01.
+OpenAI-Codex_SourceCode04
 """
 
 import ast
+import io
 import sys
 import time
 import unittest
 from pathlib import Path
 from threading import Event
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
@@ -1052,22 +1054,25 @@ class EmbeddedControllerTests(unittest.TestCase):
         self.assertIn("quality_summary", {
             node.attr for node in ast.walk(nested["tick"]) if isinstance(node, ast.Attribute)
         })
-        self.assertIn("publish_quality", call_names(nested["start"]))
+        self.assertNotIn("publish_quality", call_names(nested["start"]))
         self.assertIn("activate", call_names(nested["start"]))
         self.assertIn("clear", call_names(nested["stop"]))
         self.assertNotIn("publish_quality", call_names(nested["stop"]))
         self.assertIn("format_quality_summary", call_names(nested["publish_quality"]))
         start_calls = call_names(nested["start"])
         self.assertIn("askokcancel", start_calls)
-        start_prompt = min(node.lineno for node in ast.walk(nested["start"])
-                           if isinstance(node, ast.Call)
-                           and isinstance(node.func, ast.Attribute)
-                           and node.func.attr == "askokcancel")
-        start_clear = min(node.lineno for node in ast.walk(nested["start"])
-                          if isinstance(node, ast.Call)
-                          and isinstance(node.func, ast.Attribute)
-                          and node.func.attr == "clear")
-        self.assertLess(start_prompt, start_clear)
+        def clears_policy(node):
+            return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "policy"
+                    and node.func.attr == "clear")
+
+        self.assertFalse(any(clears_policy(node) for node in ast.walk(nested["start"])))
+        tick_nodes = tuple(ast.walk(nested["tick"]))
+        advance = next(node for node in tick_nodes
+                       if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                       and node.func.id == "_advance_teach_step")
+        reset = next(node for node in tick_nodes if clears_policy(node))
+        self.assertLess(advance.lineno, reset.lineno)
 
         transfer = nested["transfer"]
         transfer_load = min(node.lineno for node in ast.walk(transfer)
@@ -1088,6 +1093,250 @@ class EmbeddedControllerTests(unittest.TestCase):
         self.assertLess(transfer_load, transfer_prompt)
         self.assertLess(transfer_prompt, transfer_replace)
 
+
+
+class TeachCommitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Exercise the real callbacks with a synthetic clock, canvas and device backend.
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        main = next(node for node in ast.parse(source).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = (
+            "canvas_has_focus", "current_continuous_values", "current_teach_state",
+            "current_teach_control", "sync_teach_input", "publish_quality", "stop",
+            "tick", "start", "begin_supplement_capture", "await_supplement_source",
+            "start_supplement_round", "record_supplement_key", "key_down", "key_up",
+        )
+        callbacks = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
+        factory = ast.parse(
+            "def bind():\n"
+            "    game = pending = session = capture_requested_at = supplement_round = None\n"
+            "    latest_device_control = None\n"
+            "    previous = last_device_poll_at = 0.0\n"
+        ).body[0]
+        factory.body.extend(callbacks[name] for name in names)
+        factory.body.extend(ast.parse(
+            "return SimpleNamespace(start=start, tick=tick, stop=stop, game=lambda: game,\n"
+            "                       start_supplement=start_supplement_round,\n"
+            "                       key_down=key_down, key_up=key_up)"
+        ).body)
+        cls.code = compile(ast.fix_missing_locations(ast.Module(body=[factory], type_ignores=[])),
+                           "<teach-commit>", "exec")
+
+    def _make_teach(self, sources, *, joystick=None, consent=True):
+        from shadowplayer_worker.devices.human_input import HumanInputTimeline, format_quality_summary
+
+        clock = SimpleNamespace(now=1.0)
+        canvas = Mock()
+        canvas.winfo_id.return_value = 1
+        canvas.winfo_width.return_value = play.WIDTH
+        canvas.winfo_height.return_value = play.HEIGHT
+        root = Mock()
+        root.focus_get.return_value = None
+        root.after.return_value = "teach-timer"
+        canvas.focus_set.side_effect = lambda: setattr(root.focus_get, "return_value", canvas)
+        capture = Mock()
+        capture.generation = 1
+        capture.busy = False
+        capture.request.return_value = True
+        backend = Mock(slot_label="synthetic slot")
+        backend.poll.return_value = ({}, {0: "disconnected"}) if joystick is None else (
+            {0: devices.JoystickReading((joystick,) * 6, 0)}, {0: "connected"},
+        )
+        inputs = devices.InputDeviceSession(joystick_backend=backend)
+        inputs.configure(sources)
+        policy = PlayStyle()
+        for index in range(policy.MIN_SAMPLES):
+            direction = -1 if index % 2 == 0 else 1
+            policy.record(index / 30, direction * 35, 120, direction)
+        self.assertTrue(policy.train())
+        timeline = HumanInputTimeline()
+        policy.teach_quality = dict(timeline.quality_summary, observations=policy.MIN_SAMPLES,
+                                    direction_labels=policy.MIN_SAMPLES)
+        old_data = (policy.recorded_samples(), policy.trained_samples(), policy.teach_quality.copy())
+        observer = Mock(active=True)
+        observer.observe.side_effect = lambda _image, at: SimpleNamespace(captured_at=at, dx=20, dy=120)
+        env = dict(
+            vars(play), SimpleNamespace=SimpleNamespace, root=root, canvas=canvas,
+            sys=SimpleNamespace(platform="linux", stderr=io.StringIO()),
+            time=SimpleNamespace(monotonic=lambda: clock.now), embedded_mode="Teach",
+            standalone=False, controller=None, messagebox=Mock(), policy=policy,
+            policy_changed=Mock(), quality_changed=Mock(), demonstration_changed=Mock(),
+            supplement_finished=Mock(), round_stopped=None, quality_status=Mock(),
+            status=Mock(), input_status=Mock(), results=Mock(), scores={}, draw=Mock(), print=Mock(),
+            keys=set(), keyboard_keys=set(), tk=SimpleNamespace(TclError=RuntimeError),
+            training_text=lambda message: message, format_quality_summary=format_quality_summary,
+            input_timeline=timeline, timed_controls=devices.TimedControlHistory(),
+            input_session=inputs, SOURCE_KEYBOARD=devices.SOURCE_KEYBOARD,
+            combine_controls=devices.combine_controls, teach_handoff=play._TeachDemonstrationHandoff(),
+            SignalCatchSession=lambda: observer, capture_worker=capture, canvas_capture=Mock(),
+        )
+        env["messagebox"].askokcancel.return_value = consent
+        exec(self.code, env)
+        return env["bind"](), env, clock, backend, old_data
+
+    @staticmethod
+    def _start(driver, *, supplement=False):
+        pillow = ModuleType("PIL")
+        pillow.ImageChops = object()
+        with patch.dict(sys.modules, {"PIL": pillow}):
+            if supplement:
+                driver.start_supplement(1, 0)
+            else:
+                driver.start("Teach")
+
+    @staticmethod
+    def _frame(driver, env, clock, *, request, captured, received):
+        worker = env["capture_worker"]
+        clock.now = request
+        worker.poll.return_value = None
+        driver.tick()
+        clock.now = received
+        worker.poll.return_value = (worker.generation, object(), captured, None)
+        driver.tick()
+
+    def _assert_original_demonstration(self, env, old_data):
+        policy = env["policy"]
+        self.assertEqual((policy.recorded_samples(), policy.trained_samples(), policy.teach_quality), old_data)
+        env["policy_changed"].assert_not_called()
+        env["quality_changed"].assert_not_called()
+        env["demonstration_changed"].assert_not_called()
+
+    def test_no_available_input_or_no_consent_preserves_the_original_demonstration(self):
+        for sources, consent, focused, should_poll in (
+            ((), True, True, False),
+            (("Game controller",), False, True, False),
+            (("Game controller",), True, False, False),
+            (("Game controller",), True, True, True),
+            (("Game controller", "Steering wheel"), True, True, True),
+        ):
+            with self.subTest(sources=sources, consent=consent, focused=focused):
+                driver, env, clock, backend, old_data = self._make_teach(sources, consent=consent)
+                self._start(driver)
+                self._assert_original_demonstration(env, old_data)
+                confirmation = env["messagebox"].askokcancel
+                if sources:
+                    confirmation.assert_called_once()
+                    self.assertEqual(confirmation.call_args.kwargs,
+                                     {"parent": env["root"], "default": "cancel"})
+                else:
+                    confirmation.assert_not_called()
+                if not consent:
+                    env["canvas"].focus_set.assert_not_called()
+                    env["status"].set.assert_called_with(
+                        "Teach round cancelled. The current demonstration and model were kept."
+                    )
+                if sources and consent:
+                    if not focused:
+                        env["root"].focus_get.return_value = None
+                    clock.now = 1.035
+                    driver.tick()
+                else:
+                    self.assertIsNone(driver.game())
+                if should_poll:
+                    backend.poll.assert_called_once()
+                    self.assertEqual(backend.poll.call_args.kwargs, {"enabled": True, "focused": True})
+                    self.assertIn("every selected input source is unavailable",
+                                  env["status"].set.call_args.args[0])
+                else:
+                    backend.poll.assert_not_called()
+                env["capture_worker"].request.assert_not_called()
+                self._assert_original_demonstration(env, old_data)
+                self.assertIsNone(driver.game())
+
+    def test_round_with_no_observed_pointer_action_does_not_retrain_the_old_model(self):
+        driver, env, clock, backend, old_data = self._make_teach((devices.SOURCE_SHARED_POINTER,))
+        self._start(driver)
+        game = driver.game()
+        game.drops = len(play.COURSE) - 1
+        game.y = play.PAD_Y - play.RADIUS
+        self._frame(driver, env, clock, request=1.035, captured=1.045, received=1.050)
+        self.assertEqual(game.drops, len(play.COURSE))
+        self.assertIsNone(driver.game())
+        backend.poll.assert_not_called()
+        self._assert_original_demonstration(env, old_data)
+
+    def test_first_applied_short_tap_replaces_the_model_with_only_real_keyboard_rows(self):
+        driver, env, clock, backend, old_data = self._make_teach(("Keyboard", "Game controller"))
+        self._start(driver)
+        self._assert_original_demonstration(env, old_data)
+        right = SimpleNamespace(keysym="Right")
+        clock.now = 1.010
+        driver.key_down(right)
+        clock.now = 1.020
+        driver.key_up(right)
+        self._frame(driver, env, clock, request=1.035, captured=1.045, received=1.050)
+        self.assertGreater(driver.game().x, play.WIDTH / 2)
+        env["policy_changed"].assert_called_once_with(env["policy"], "teach_reset")
+        self._frame(driver, env, clock, request=1.075, captured=1.085, received=1.100)
+        driver.stop("Stopped")
+        rows = env["policy"].recorded_samples()
+        self.assertEqual([row[3] for row in rows], [1, 0])
+        self.assertIs(type(rows[1][3]), int)
+        env["demonstration_changed"].assert_called_once()
+        self.assertEqual(env["demonstration_changed"].call_args.args[1], rows)
+        self.assertEqual(env["demonstration_changed"].call_args.kwargs["sample_sources"], ("manual_keyboard",) * 2)
+        self.assertIs(env["demonstration_changed"].call_args.kwargs["completed"], False)
+        self.assertFalse(env["policy"].ready)
+        self.assertTrue(backend.poll.called)
+
+    def test_first_advance_exception_keeps_the_original_demonstration(self):
+        driver, env, clock, _backend, old_data = self._make_teach(("Keyboard",))
+        self._start(driver)
+        advance = Mock(side_effect=ValueError("synthetic step rejected"))
+        driver.game().advance = advance
+        self._frame(driver, env, clock, request=1.035, captured=1.045, received=1.050)
+        advance.assert_called_once()
+        self.assertEqual(advance.call_args.args[0], 0)
+        self.assertIs(type(advance.call_args.args[0]), int)
+        self.assertIsNone(driver.game())
+        self._assert_original_demonstration(env, old_data)
+
+    def test_expired_or_rejected_steps_do_not_add_rows_to_either_teach_route(self):
+        for supplement in (False, True):
+            for late in (False, True):
+                with self.subTest(supplement=supplement, late=late):
+                    driver, env, clock, backend, old_data = self._make_teach(
+                        ("Game controller",), joystick=32767,
+                    )
+                    self._start(driver, supplement=supplement)
+                    self._frame(driver, env, clock, request=1.035, captured=1.045, received=1.050)
+                    game = driver.game()
+                    self.assertGreater(game.seconds, 0)
+                    self.assertEqual(game.x, play.WIDTH / 2)
+                    advance = Mock(side_effect=ValueError("synthetic step rejected"))
+                    game.advance = advance
+                    backend.poll.return_value = (
+                        {0: devices.JoystickReading((65535,) * 6, 0)}, {0: "connected"},
+                    )
+                    self._frame(driver, env, clock, request=1.075, captured=1.085,
+                                received=1.155 if late else 1.100)
+                    self.assertIsNone(driver.game())
+                    if late:
+                        advance.assert_not_called()
+                    else:
+                        advance.assert_called_once()
+                        self.assertEqual(advance.call_args.args[0], 1.0)
+                    if supplement:
+                        env["supplement_finished"].assert_called_once()
+                        outcome = env["supplement_finished"].call_args.args[0]
+                        self.assertFalse(outcome.completed)
+                        self.assertEqual(outcome.reason, "capture" if late else "invalid")
+                        self.assertEqual(outcome.sample_sources, ("manual_game_controller",))
+                        rows = outcome.rows
+                        self._assert_original_demonstration(env, old_data)
+                    else:
+                        env["demonstration_changed"].assert_called_once()
+                        self.assertIs(env["demonstration_changed"].call_args.kwargs["completed"], False)
+                        rows = env["demonstration_changed"].call_args.args[1]
+                        self.assertEqual(rows, env["policy"].recorded_samples())
+                        self.assertEqual(env["demonstration_changed"].call_args.kwargs["sample_sources"],
+                                         ("manual_game_controller",))
+                        env["supplement_finished"].assert_not_called()
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0][3], 0.0)
+                    self.assertIs(type(rows[0][3]), float)
 
 
 @unittest.skipIf(Image is None, "Pixel checks require Pillow")

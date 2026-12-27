@@ -16,12 +16,6 @@ _TRAINING_MESSAGES = {
         "可使用鍵盤方向鍵。其他輸入裝置已關閉。",
         "可使用键盘方向键。其他输入设备已关闭。",
     ),
-    "Starting a new Teach round clears the current {0} in-memory samples and model. Export the learning ZIP first if you want to keep them.": (
-        "Starting a new Teach round clears the current {0} in-memory samples and model. Export the learning ZIP first if you want to keep them.",
-        "開始新的示範教學回合會清除目前記憶體中的 {0} 個樣本及模型。如要保留，請先匯出學習 ZIP。",
-        "開始新的示範教學回合會清除目前記憶體中的 {0} 個樣本和模型。如要保留，請先匯出學習 ZIP。",
-        "开始新的示范教学回合会清除当前内存中的 {0} 个样本和模型。如需保留，请先导出学习 ZIP。",
-    ),
 }
 
 
