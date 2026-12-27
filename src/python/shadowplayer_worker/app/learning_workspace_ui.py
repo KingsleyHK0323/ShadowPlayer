@@ -17,6 +17,30 @@ _WORKSPACE_LABELS = {
         "草稿在確認期間已變更。請檢查草稿後再試。",
         "草稿在确认期间已更改。请检查草稿后重试。",
     ),
+    "ZIP inspection cancelled.": (
+        "ZIP inspection cancelled.",
+        "已取消檢查 ZIP。",
+        "已取消檢查 ZIP。",
+        "已取消检查 ZIP。",
+    ),
+    "Another ZIP is being read. Try again when it finishes.": (
+        "Another ZIP is being read. Try again when it finishes.",
+        "正在讀取另一個 ZIP，請在完成後再試。",
+        "正在讀取另一個 ZIP，請在完成後再試。",
+        "正在读取另一个 ZIP，请在完成后重试。",
+    ),
+    "The ZIP could not be checked. The file was not changed.": (
+        "The ZIP could not be checked. The file was not changed.",
+        "無法檢查 ZIP。檔案未變更。",
+        "無法檢查 ZIP。檔案未變更。",
+        "无法检查 ZIP。文件未更改。",
+    ),
+    "The ZIP did not pass validation or changed during inspection.": (
+        "The ZIP did not pass validation or changed during inspection.",
+        "ZIP 未通過驗證，或在檢查期間已變更。",
+        "ZIP 未通過驗證，或在檢查期間已變更。",
+        "ZIP 未通过验证，或在检查期间已更改。",
+    ),
     "Show file tree": ("Show file tree", "顯示檔案樹", "顯示檔案樹", "显示文件树"),
     "Show editor": ("Show editor", "顯示編輯器", "顯示編輯器", "显示编辑器"),
     "Show more actions": ("Show more actions", "顯示更多操作", "顯示更多操作", "显示更多操作"),
@@ -622,7 +646,9 @@ class LearningWorkspacePanel:
         self.scope_var = tk.StringVar(value="Current root")
         self.selection_mode_var = tk.BooleanVar(value=False)
         self.action_hint_var = tk.StringVar(value="Add a root or select a file or folder to enable workspace actions.")
+        self._zip_inspection = None
         self._build(parent)
+        self._watch_zip_inspection_context()
         self.tree._shadowplayer_refresh_choice_labels = self._refresh_workspace_locale
         self.file_drop_target = NativeFileDropTarget(
             self.tree, self.handle_drop, on_error=self._set_status,
@@ -959,10 +985,12 @@ class LearningWorkspacePanel:
 
     def _set_details(self, text):
         """Update the bounded read-only details view without changing workspace data."""
+        self._invalidate_zip_inspection()
         self._localized_details = ()
         self._write_details(text)
 
     def _set_localized_details(self, *messages):
+        self._invalidate_zip_inspection()
         self._localized_details = messages
         self._write_details("\n".join(_workspace_message(message) for message in messages))
 
@@ -1103,6 +1131,7 @@ class LearningWorkspacePanel:
         self._update_controls()
 
     def _render_checkbox(self, iid, view):
+        self._invalidate_zip_inspection()
         values = list(self.tree.item(iid, "values"))
         key = (os.path.normcase(str(view[0])), os.path.normcase(str(view[1])))
         values[0] = "[x]" if key in self.checked_paths else "[ ]"
@@ -1140,6 +1169,8 @@ class LearningWorkspacePanel:
         return selected
 
     def _set_active_root(self, root):
+        if root != getattr(self, "active_root", None):
+            self._invalidate_zip_inspection()
         self.active_root = root
         self.path_var.set(str(root) if root else "No workspace selected")
         self._update_controls()
@@ -1392,6 +1423,7 @@ class LearningWorkspacePanel:
         return "break"
 
     def _editor_tab_changed(self, _event=None):
+        self._invalidate_zip_inspection()
         shell = _workspace_shell(self.editor_tabs)
         if shell is not None:
             shell._workspace_schedule_scroll()
@@ -1675,6 +1707,7 @@ class LearningWorkspacePanel:
         self._refresh_localized_details(code)
 
     def refresh_tree(self, select_root=None):
+        self._invalidate_zip_inspection()
         previous = self._selected_view()
         previous_path = previous[1] if previous else None
         if select_root is not None and previous is not None and previous[0] != select_root:
@@ -1795,6 +1828,7 @@ class LearningWorkspacePanel:
                 return
             suffix = path.suffix.casefold()
             if suffix == ".zip":
+                self._invalidate_zip_inspection()
                 self.on_load_package(path)
                 return
             if suffix == ".sqlite3":
@@ -2291,6 +2325,81 @@ class LearningWorkspacePanel:
         ttk = self.ttk
         ttk.Button(dialog, text="Close", command=dialog.destroy).grid(row=2, column=1, sticky="e", padx=6, pady=6)
 
+    def _invalidate_zip_inspection(self, *_args):
+        self._zip_inspection = None
+
+    def _watch_zip_inspection_context(self):
+        window = self.shell.winfo_toplevel()
+
+        def ancestor_unmapped(event):
+            # Hiding a page or notebook tab can unmap an ancestor of the panel.
+            widget = self.shell
+            while widget is not None and self._zip_inspection is not None:
+                if event.widget is widget:
+                    self._invalidate_zip_inspection()
+                    return
+                widget = widget.master
+
+        unmap_binding = window.bind("<Unmap>", ancestor_unmapped, add="+")
+        options = (self.query_var, self.filter_var, self.sort_var, self.scope_var,
+                   self.selection_mode_var, self.status_var)
+        traces = tuple((option, option.trace_add("write", self._invalidate_zip_inspection))
+                       for option in options)
+
+        def stop_watching(_event):
+            self._invalidate_zip_inspection()
+            try:
+                if unmap_binding:
+                    window.unbind("<Unmap>", unmap_binding)
+                for option, trace in traces:
+                    option.trace_remove("write", trace)
+            except self.tk.TclError:
+                pass  # The Tk window may already be closing.
+
+        self.shell.bind("<Destroy>", stop_watching, add="+")
+
+    def _inspect_zip(self, root, path):
+        from shadowplayer_worker.app.learning_read_ui import (
+            ZipReadBusy, ZipReadCancelled, ZipReadFailed, read_zip_responsively,
+        )
+
+        shell = self.shell
+        roots = tuple(self.roots)
+        active_root = self.active_root
+        selection = self._selected_views()
+        if root not in roots or not selection or selection[0] != (root, path, False):
+            return None
+        ticket = object()
+        self._zip_inspection = ticket
+
+        def current():
+            if (self._zip_inspection is not ticket or self.shell is not shell
+                    or self.active_root != active_root or tuple(self.roots) != roots):
+                return False
+            try:
+                return bool(shell.winfo_viewable()) and self._selected_views() == selection
+            except self.tk.TclError:
+                return False
+
+        try:
+            if not current():
+                return None
+            report = read_zip_responsively(shell, workspace.check_file_integrity, root, path, current=current)
+            return report if current() else None
+        except (ZipReadCancelled, ZipReadBusy, ZipReadFailed) as error:
+            if current():
+                if isinstance(error, ZipReadCancelled):
+                    message = "ZIP inspection cancelled."
+                elif isinstance(error, ZipReadBusy):
+                    message = "Another ZIP is being read. Try again when it finishes."
+                else:
+                    message = "The ZIP could not be checked. The file was not changed."
+                self._set_status(_workspace_label(message))
+            return None
+        finally:
+            if self._zip_inspection is ticket:
+                self._invalidate_zip_inspection()
+
     def inspect_selected(self):
         selected = self._selected_view()
         if selected is None or selected[2]:
@@ -2312,11 +2421,17 @@ class LearningWorkspacePanel:
             except (OSError, ValueError) as error:
                 self._set_status(f"Database integrity inspection failed without changing the file. {error}")
             return
-        try:
-            report = workspace.check_file_integrity(root, path)
-        except (OSError, ValueError, UnicodeError) as error:
-            self._set_status(f"Integrity inspection failed without changing the file. {error}")
-            return
+        is_zip = path.suffix.casefold() == ".zip"
+        if is_zip:
+            report = self._inspect_zip(root, path)
+            if report is None:
+                return
+        else:
+            try:
+                report = workspace.check_file_integrity(root, path)
+            except (OSError, ValueError, UnicodeError) as error:
+                self._set_status(f"Integrity inspection failed without changing the file. {error}")
+                return
         state = self.documents.get(self._key(path))
         external_change = bool(
             state and state["document"].snapshot.sha256 != report["sha256"]
@@ -2419,11 +2534,15 @@ class LearningWorkspacePanel:
         if external_change:
             lines.append(("Disk SHA-256 differs from the open editor snapshot; reload or compare before saving.",))
         if report["issues"]:
-            lines.append(("Issues: {0}", "; ".join(report["issues"][:8])))
+            if is_zip:
+                lines.append(("The ZIP did not pass validation or changed during inspection.",))
+            else:
+                lines.append(("Issues: {0}", "; ".join(report["issues"][:8])))
         else:
             lines.append(("Content hash and supported data format checks completed; SHA-256 does not prove authorship.",))
         self._set_localized_details(*lines)
-        self._set_status(language.text("Inspected {0} without changing it.").format(path.name))
+        subject = language.text("Learning ZIP") if is_zip else path.name
+        self._set_status(language.text("Inspected {0} without changing it.").format(subject))
 
     def analyze_workspace(self):
         if self.active_root is None:

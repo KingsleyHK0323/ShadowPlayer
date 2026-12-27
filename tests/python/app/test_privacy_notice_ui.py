@@ -94,10 +94,11 @@ class StartupNoticeWindowRegistrationTests(unittest.TestCase):
         }):
             with patch.object(notice_ui.language, "current", return_value="en-US"):
                 with patch.object(notice_ui, "_install_language_ui") as install:
-                    result = notice_ui.run_startup_notice(
-                        registered_tk, ttk, link_open,
-                    )
+                    with self.assertRaises(notice_ui.StartupNoticeWindowError) as failure:
+                        notice_ui.run_startup_notice(registered_tk, ttk, link_open)
 
+        self.assertFalse(failure.exception.display_unavailable)
+        root.mainloop.assert_not_called()
         api.register_application_window.assert_called_once_with(root)
         root.withdraw.assert_called_once_with()
         root.destroy.assert_called_once_with()
@@ -105,7 +106,28 @@ class StartupNoticeWindowRegistrationTests(unittest.TestCase):
         install.assert_not_called()
         self.assertEqual(ttk.mock_calls, [])
         link_open.assert_not_called()
-        self.assertEqual(result, (False, False))
+
+    # OpenAI-Codex_SourceCode03
+    def test_linux_tk_startup_failure_remains_distinct_from_cancellation(self):
+        tkinter_module, font_module = self._fake_tkinter_modules()
+        tkinter_module.TclError = type("FakeTclError", (Exception,), {})
+        tkinter_module.Tk = Mock(side_effect=tkinter_module.TclError("private display details"))
+        api = SimpleNamespace(register_application_window=Mock())
+        registered_tk = scope_module._RegisteredTkModule(tkinter_module, api)
+        ttk, link_open = Mock(), Mock()
+
+        with patch.dict(sys.modules, {"tkinter": tkinter_module, "tkinter.font": font_module}):
+            with self.assertRaises(notice_ui.StartupNoticeWindowError) as failure:
+                notice_ui.run_startup_notice(registered_tk, ttk, link_open)
+            with self.assertRaises(tkinter_module.TclError):
+                notice_ui.run_startup_notice(tkinter_module, ttk, link_open)
+
+        self.assertTrue(failure.exception.display_unavailable)
+        self.assertTrue(failure.exception.__suppress_context__)
+        self.assertNotIn("private display details", str(failure.exception))
+        api.register_application_window.assert_not_called()
+        self.assertEqual(ttk.mock_calls, [])
+        link_open.assert_not_called()
 
 
 class _NoticeVariable:

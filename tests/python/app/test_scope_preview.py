@@ -3343,10 +3343,20 @@ class ScopeTests(unittest.TestCase):
                         names.append(child.func.attr)
             return names
 
+        reader_wrapper = nested["read_selected_learning_zip"]
+        read_calls = [node for node in ast.walk(reader_wrapper) if isinstance(node, ast.Call)
+                      and isinstance(node.func, ast.Name) and node.func.id == "read_zip_responsively"]
+        self.assertEqual(len(read_calls), 1)
+        self.assertEqual([arg.id for arg in read_calls[0].args],
+                         ["root", "_load_local_learning_review", "path"])
+        self.assertEqual([arg.arg for arg in read_calls[0].keywords], ["current"])
+        self.assertNotIn("_load_local_learning_review", call_names(reader_wrapper))
+
         for name in ("load_model", "load_recent_project"):
             calls = call_names(nested[name])
             self.assertIn("prepare_learning_file_dialog", calls)
-            self.assertIn("_load_local_learning_review", calls)
+            self.assertIn("read_selected_learning_zip", calls)
+            self.assertNotIn("_load_local_learning_review", calls)
             self.assertIn("apply_learning_candidate", calls)
             self.assertNotIn("askokcancel", calls)
             self.assertNotIn("confirmed_learning_candidate", calls)
@@ -3359,7 +3369,7 @@ class ScopeTests(unittest.TestCase):
             load_line = min(
                 node.lineno for node in ast.walk(nested[name])
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id == "_load_local_learning_review"
+                and node.func.id == "read_selected_learning_zip"
             )
             apply_line = min(
                 node.lineno for node in ast.walk(nested[name])
@@ -3381,14 +3391,15 @@ class ScopeTests(unittest.TestCase):
             confirmations = [node for node in calls if node.func.id == "confirm_scrolled_preview"]
             self.assertEqual(len(confirmations), 1)
             confirmation = confirmations[0]
-            self.assertEqual([keyword.arg for keyword in confirmation.keywords], ["hash_details"])
+            self.assertEqual([keyword.arg for keyword in confirmation.keywords], ["hash_details", "current"])
             metadata = next(node for node in calls if node.func.id == "learning_zip_import_preview")
             replacement = next(node for node in calls if node.func.id == install_call)
             self.assertLess(metadata.lineno, confirmation.lineno)
             self.assertLess(confirmation.lineno, replacement.lineno)
             if name == "load_visual_project":
                 preflight = next(node for node in calls if node.func.id == "prepare_learning_file_dialog")
-                reader = next(node for node in calls if node.func.id == "_load_local_learning_review")
+                reader = next(node for node in calls if node.func.id == "read_selected_learning_zip")
+                self.assertNotIn("_load_local_learning_review", names)
                 self.assertLess(preflight.lineno, reader.lineno)
                 self.assertLess(reader.lineno, metadata.lineno)
         replacement_function = nested["replace_learning_model"]
@@ -3406,9 +3417,9 @@ class ScopeTests(unittest.TestCase):
         self.assertLess(clear, commit)
 
     def test_reviewed_zip_paths_require_confirmation_and_apply_only_the_reviewed_project(self):
-        # OpenAI-Codex_SourceCode05
+        # OpenAI-Codex_SourceCode05, OpenAI-Codex_SourceCode01
         from zipfile import ZipFile
-        from shadowplayer_worker.app import display_language
+        from shadowplayer_worker.app import display_language, learning_read_ui
         from shadowplayer_worker.learning import learning_package as package
         from shadowplayer_worker.learning.learning_review import examples_from_rows
 
@@ -3417,7 +3428,8 @@ class ScopeTests(unittest.TestCase):
         main = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "main")
         functions = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
         names = (
-            "guard_learning_change", "prepare_learning_file_dialog", "apply_learning_candidate",
+            "guard_learning_change", "guard_learning_zip_load", "prepare_learning_file_dialog",
+            "learning_zip_context_guard", "read_selected_learning_zip", "apply_learning_candidate",
             "load_model", "load_recent_project", "load_visual_project",
         )
         code = compile(ast.Module(body=[functions[name] for name in names], type_ignores=[]),
@@ -3465,6 +3477,13 @@ class ScopeTests(unittest.TestCase):
             ("load_visual_project", v6, 6, "Review visual learning bundle", "secret-changed"),
             ("load_visual_project", v7, 7, "Review v7 visual projects", "accept"),
             ("load_visual_project", v4, 4, None, "no-visual-projects"),
+            ("load_model", v4, 4, None, "late-page"),
+            ("load_recent_project", v5, 5, None, "late-focus"),
+            ("load_visual_project", v6, 6, None, "late-tab"),
+            ("load_visual_project", v6, 6, None, "late-scope"),
+            ("load_recent_project", v5, 5, None, "late-close"),
+            ("load_model", v4, 4, None, "cancel-read"),
+            ("load_model", v4, 4, None, "timeout"),
         )
         # Keep every original case and repeat cancellation and visual-only import across locales.
         localized_cases = tuple((case, code) for case in (cases[7], cases[9])
@@ -3482,14 +3501,23 @@ class ScopeTests(unittest.TestCase):
                         self.assertNotIn(plan.sha256, template)
                         return display_language.text(template, locale)
 
-                    root = object()
+                    root = Mock()
+                    root.focus_displayof.return_value = root
+                    root.winfo_toplevel.return_value = root
+                    root.grab_current.return_value = None
                     current_model = object()
                     current_projects = (object(),)
                     teaching_consent = SimpleNamespace(get=Mock(return_value=True))
                     events = []
                     reviewed = []
                     env = dict(
-                        root=root, tk=object(), ttk=object(), Path=Path,
+                        root=root, tk=SimpleNamespace(TclError=RuntimeError), ttk=object(), Path=Path,
+                        wraps=scope_module.wraps, ZipReadBusy=learning_read_ui.ZipReadBusy,
+                        ZipReadCancelled=learning_read_ui.ZipReadCancelled, ZipReadFailed=learning_read_ui.ZipReadFailed,
+                        active_page="home", frame_search_page_revision=1, frame_search_shutdown=False,
+                        learning_tabs=SimpleNamespace(select=lambda: "learning"),
+                        numeric_selection_epoch=[0], visual_scope_generation=1,
+                        learning_zip_load_active=[False], zip_preview_label=translate,
                         model=current_model, preview_running=True,
                         visual_project=SimpleNamespace(
                             examples=current_projects, recorder=SimpleNamespace(state="recording"),
@@ -3538,7 +3566,32 @@ class ScopeTests(unittest.TestCase):
                         reviewed.append(review)
                         return review
 
-                    def review_dialog(tk, ttk, parent, title, summary, *, hash_details):
+                    def read_responsively(parent, reader, selected, *, current):
+                        self.assertIs(parent, root)
+                        self.assertIs(reader, env["_load_local_learning_review"])
+                        self.assertIs(current(), True)
+                        review = reader(selected)
+                        if decision == "late-page":
+                            env["frame_search_page_revision"] += 2  # Left and returned to the same page.
+                        elif decision == "late-focus":
+                            root.focus_displayof.return_value = None
+                        elif decision == "late-tab":
+                            env["numeric_selection_epoch"][0] += 2
+                        elif decision == "late-scope":
+                            env["visual_scope_generation"] += 1
+                        elif decision == "late-close":
+                            env["frame_search_shutdown"] = True
+                        elif decision == "cancel-read":
+                            raise learning_read_ui.ZipReadCancelled()
+                        elif decision == "timeout":
+                            raise learning_read_ui.ZipReadFailed()
+                        elif decision == "accept" and entry == "load_recent_project":
+                            self.assertIs(env["load_model"](), False)
+                        self.assertIs(current(), not decision.startswith("late-"))
+                        return review
+
+                    def review_dialog(tk, ttk, parent, title, summary, *, hash_details, current):
+                        self.assertIs(current(), True)
                         events.append("review ZIP")
                         self.assertIs(tk, env["tk"])
                         self.assertIs(ttk, env["ttk"])
@@ -3576,6 +3629,7 @@ class ScopeTests(unittest.TestCase):
                         stop_visual_teaching=stop_teaching, pause_monitoring=pause_preview,
                         filedialog=SimpleNamespace(askopenfilename=choose_zip),
                         _load_local_learning_review=Mock(side_effect=read_zip),
+                        read_zip_responsively=Mock(side_effect=read_responsively),
                         confirm_scrolled_preview=Mock(side_effect=review_dialog),
                         messagebox=SimpleNamespace(askokcancel=Mock(side_effect=AssertionError)),
                     )
@@ -3595,6 +3649,10 @@ class ScopeTests(unittest.TestCase):
                     self.assertEqual(events, expected_events)
                     self.assertEqual(len(reviewed), 1)
                     env["_load_local_learning_review"].assert_called_once_with(str(path))
+                    env["read_zip_responsively"].assert_called_once()
+                    if prompt is None:
+                        env["confirm_scrolled_preview"].assert_not_called()
+                    self.assertFalse(env["learning_zip_load_active"][0])
                     env["messagebox"].askokcancel.assert_not_called()
                     env["start_monitoring"].assert_not_called()
                     self.assertIs(env["model"], current_model)
@@ -5812,7 +5870,7 @@ class ScopeTests(unittest.TestCase):
                 and node.func.id == "prepare_learning_file_dialog"),
             min(node.lineno for node in ast.walk(nested["load_recent_project"])
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                 and node.func.id == "_load_local_learning_review"),
+                 and node.func.id == "read_selected_learning_zip"),
         )
 
     def test_added_ai_training_row_uses_the_reviewed_request_mode(self):

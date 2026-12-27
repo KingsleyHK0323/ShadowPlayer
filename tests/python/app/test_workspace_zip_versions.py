@@ -14,7 +14,7 @@ from zipfile import ZipFile
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
-from shadowplayer_worker.app import display_language, scope_preview
+from shadowplayer_worker.app import display_language, learning_read_ui, scope_preview
 from shadowplayer_worker.app.learning_workspace_ui import LearningWorkspacePanel
 from shadowplayer_worker.learning import learning_package as package
 from shadowplayer_worker.learning.learning_review import examples_from_rows
@@ -32,7 +32,8 @@ class WorkspaceZipVersionTests(unittest.TestCase):
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
         functions = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
         names = (
-            "guard_learning_change", "prepare_learning_file_dialog", "_prepare_visual_import",
+            "guard_learning_change", "guard_learning_zip_load", "read_selected_learning_zip",
+            "prepare_learning_file_dialog", "_prepare_visual_import",
             "_prepare_visual_project_import", "review_examples_for_candidate",
             "replace_learning_model", "apply_learning_candidate", "load_model",
         )
@@ -108,11 +109,15 @@ class WorkspaceZipVersionTests(unittest.TestCase):
         consent = Mock()
         consent.get.return_value = True
         recorder = SimpleNamespace(state="recording")
-        env = dict(vars(scope_preview), root=object(), tk=object(), ttk=object(),
+        root_widget = Mock()
+        root_widget.winfo_exists.return_value = True
+        root_widget.focus_displayof.return_value.winfo_toplevel.return_value = root_widget
+        root_widget.grab_current.return_value = None
+        env = dict(vars(scope_preview), root=root_widget, tk=object(), ttk=object(),
                    status=SimpleNamespace(set=Mock()), imitation_strategy=strategy,
                    visual_project=SimpleNamespace(recorder=recorder), visual_teach_consent=consent,
                    comparison_busy=False, ai_review_busy=False, teach_round_busy=False,
-                   preview_running=True, learning_change_busy=[False],
+                   preview_running=True, learning_change_busy=[False], learning_zip_load_active=[False],
                    stop_active_teach_supplement=Mock(return_value=True), invalidate_comparison_view=Mock(),
                    learning_replacement_snapshot=lambda: current, current_configured_secrets=lambda: (),
                    install_prepared_learning_state=Mock(), refresh_committed_learning_state=Mock(return_value=True),
@@ -123,8 +128,15 @@ class WorkspaceZipVersionTests(unittest.TestCase):
                    start_monitoring=Mock(side_effect=AssertionError("Unexpected capture")))
         decisions = iter((False, True))
 
-        def review(tk, ttk, parent, title, summary, *, hash_details):
+        def review(tk, ttk, parent, title, summary, *, hash_details, current=None):
             self.assertEqual((tk, ttk, parent), (env["tk"], env["ttk"], env["root"]))
+            self.assertIsNotNone(current)
+            parent.grab_current.return_value = object()
+            try:
+                self.assertIs(current(), True)
+            finally:
+                parent.grab_current.return_value = None
+            self.assertTrue(env["learning_zip_load_active"][0])
             self.assertFalse(env["preview_running"])
             self.assertFalse(consent.get())
             env["install_prepared_learning_state"].assert_not_called()
@@ -157,7 +169,21 @@ class WorkspaceZipVersionTests(unittest.TestCase):
             consent.get.return_value = False
             recorder.state = "stopped"
 
+        def read_responsively(parent, reader, *paths, current):
+            self.assertIs(parent, env["root"])
+            self.assertIs(reader, env["_load_local_learning_review"])
+            self.assertEqual(paths, (path,))
+            self.assertIs(current(), True)
+            result = reader(*paths)
+            self.assertIs(current(), True)
+            return result
+
         env.update(confirm_scrolled_preview=Mock(side_effect=review),
+                   learning_zip_context_guard=Mock(return_value=lambda: env["learning_zip_load_active"][0]),
+                   read_zip_responsively=Mock(side_effect=read_responsively),
+                   ZipReadBusy=learning_read_ui.ZipReadBusy,
+                   ZipReadCancelled=learning_read_ui.ZipReadCancelled,
+                   ZipReadFailed=learning_read_ui.ZipReadFailed,
                    stop_visual_teaching=Mock(side_effect=stop_teaching),
                    pause_monitoring=Mock(side_effect=lambda: env.update(preview_running=False)),
                    _load_local_learning_review=Mock(wraps=scope_preview._load_local_learning_review))
@@ -172,13 +198,18 @@ class WorkspaceZipVersionTests(unittest.TestCase):
 
         panel.open_selected()
         env["confirm_scrolled_preview"].assert_called_once()
+        env["read_zip_responsively"].assert_called_once()
         env["_load_local_learning_review"].assert_called_once_with(path)
+        self.assertFalse(env["learning_zip_load_active"][0])
         env["status"].set.assert_called_with("Learning ZIP load cancelled. The current learning data was kept.")
         env["install_prepared_learning_state"].assert_not_called()
         env["record_recent_project"].assert_not_called()
         self.assertEqual(sha256(path.read_bytes()).hexdigest(), digest)
 
         panel.open_selected()
+        self.assertEqual(env["read_zip_responsively"].call_count, 2)
+        self.assertEqual(env["_load_local_learning_review"].call_count, 2)
+        self.assertFalse(env["learning_zip_load_active"][0])
         env["install_prepared_learning_state"].assert_called_once()
         base, = env["install_prepared_learning_state"].call_args.args
         self.assertIs(base, current)

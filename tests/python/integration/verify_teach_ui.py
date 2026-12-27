@@ -29,6 +29,7 @@ import re
 import sys
 import tempfile
 import time
+from threading import Event, Lock, get_ident
 from zipfile import ZipFile
 
 
@@ -62,6 +63,83 @@ class _CheckFailure(RuntimeError):
 def _check(condition: bool, stage: str, code: str) -> None:
     if condition is not True:
         raise _CheckFailure(stage, code, sys._getframe(1).f_lineno)
+
+
+# OpenAI-Codex_SourceCode05: instrument the real ZIP reader without giving its worker Tk state.
+class _ZipReloadProbe:
+    def __init__(self, path, deadline, read_project, build_preview):
+        self._path = path
+        self._deadline = deadline
+        self._ui_thread = get_ident()
+        self._read_project = read_project
+        self._build_preview = build_preview
+        self._lock = Lock()
+        self._entered = Event()
+        self._release = Event()
+        self._closed = Event()
+        self._reads = 0
+        self._previews = 0
+        self._result = None
+        self._failure_code = None
+        self._heartbeat_seen = False
+
+    def _reject(self, code):
+        with self._lock:
+            if self._failure_code is None:
+                self._failure_code = code
+        raise ValueError(code)
+
+    def read(self, path):
+        with self._lock:
+            self._reads += 1
+            first_read = self._reads == 1
+        if not first_read:
+            self._reject("ZIP_READER_CALLED_MORE_THAN_ONCE")
+        if get_ident() == self._ui_thread:
+            self._reject("ZIP_READER_ON_UI_THREAD")
+        if Path(path) != self._path:
+            self._reject("ZIP_READER_PATH_MISMATCH")
+        self._entered.set()
+        if (not self._release.wait(max(0.0, self._deadline - time.monotonic()))
+                or time.monotonic() >= self._deadline):
+            self._reject("ZIP_READ_HEARTBEAT_TIMEOUT")
+        if self._closed.is_set():
+            self._reject("ZIP_READ_PROBE_CLOSED")
+        result = self._read_project(path)
+        with self._lock:
+            self._result = result
+        return result
+
+    def preview(self, review, *args, **kwargs):
+        if get_ident() != self._ui_thread:
+            self._reject("ZIP_PREVIEW_OFF_UI_THREAD")
+        with self._lock:
+            self._previews += 1
+            same_read = (self._reads == 1 and self._previews == 1
+                         and self._result is not None and review is self._result)
+        if not self._heartbeat_seen or not same_read:
+            self._reject("ZIP_PREVIEW_NOT_FROM_SINGLE_READ")
+        return self._build_preview(review, *args, **kwargs)
+
+    def heartbeat(self, preview_exists):
+        _check(get_ident() == self._ui_thread, "RELOAD", "ZIP_HEARTBEAT_OFF_UI_THREAD")
+        if preview_exists:
+            self.require_review()
+        elif self._entered.is_set() and not self._release.is_set():
+            self._heartbeat_seen = True
+            self._release.set()
+
+    def require_review(self):
+        with self._lock:
+            failure_code = self._failure_code
+            observed_once = self._reads == 1 and self._previews == 1 and self._result is not None
+        _check(failure_code is None, "RELOAD", failure_code or "ZIP_READ_FAILED")
+        _check(self._heartbeat_seen, "RELOAD", "ZIP_READ_HEARTBEAT_NOT_OBSERVED")
+        _check(observed_once, "RELOAD", "ZIP_SINGLE_READ_PREVIEW_NOT_OBSERVED")
+
+    def close(self):
+        self._closed.set()
+        self._release.set()
 
 
 def _last_traceback_line(tb) -> int:
@@ -1346,6 +1424,55 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
         confirm.invoke()
         return hash_rows
 
+    def _wait_for_reload_focus(root, deadline):
+        # OpenAI-Codex_SourceCode05: allow the window manager to return focus after Cancel.
+        stage = "RELOAD"
+
+        def root_is_current():
+            return state["active_root"] is root and root.winfo_exists() == 1
+
+        def root_has_focus():
+            if root.winfo_viewable() != 1 or root.grab_current() is not None:
+                return False
+            focused = root.focus_displayof()
+            return focused is not None and focused.winfo_toplevel() is root and focused.winfo_viewable() == 1
+
+        _check(root_is_current(), stage, "RELOAD_ROOT_CHANGED_BEFORE_READ")
+        if not root_has_focus() and time.monotonic() < deadline:
+            ready = tk.BooleanVar(master=root, value=False)
+            timer = None
+
+            def observe_focus():
+                nonlocal timer
+                timer = None
+                if (state["failure"] is None and root_is_current()
+                        and time.monotonic() < deadline and not root_has_focus()):
+                    timer = root.after(POLL_INTERVAL_MS, observe_focus)
+                else:
+                    ready.set(True)
+
+            def stop_on_destroy(event):
+                if event.widget is root:
+                    ready.set(True)
+
+            binding = root.bind("<Destroy>", stop_on_destroy, add="+")
+            try:
+                timer = root.after(0, observe_focus)
+                root.wait_variable(ready)
+            finally:
+                if timer is not None:
+                    try:
+                        root.after_cancel(timer)
+                    except tk.TclError:
+                        pass
+                try:
+                    root.unbind("<Destroy>", binding)
+                except tk.TclError:
+                    pass
+        _check(state["failure"] is None, stage, "RELOAD_ROOT_CALLBACK_FAILED")
+        _check(root_is_current(), stage, "RELOAD_ROOT_CHANGED_BEFORE_READ")
+        _check(time.monotonic() < deadline and root_has_focus(), stage, "RELOAD_ROOT_FOCUS_TIMEOUT")
+
     def _run_zip_preview(root, button, decision, *, load_archive=None):
         if load_archive is None:
             stage, title, dialog_counter = "EXPORT", "Review local export", "save_dialog_calls"
@@ -1355,6 +1482,14 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
         dialogs_before = state[dialog_counter]
         dismissed = False
         review_deadline = min(state["deadline"], state["overall_deadline"], time.monotonic() + 8.0)
+        read_probe = None
+        if load_archive is not None:
+            _check(_safe_child_path(isolated_root, zip_path) and zip_path.is_file(),
+                   "RELOAD", "ZIP_SOURCE_OUTSIDE_RUNNER_TEMP")
+            read_probe = _ZipReloadProbe(
+                zip_path, review_deadline, learning_package.load_learning_project_review,
+                scope_preview.learning_zip_import_preview,
+            )
         review_timer = None
         reviewed_hashes = ()
         preview_timeout = f"{stage}_PREVIEW_TIMEOUT"
@@ -1381,6 +1516,8 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                     and str(widget.transient()) == str(root)
                 ]
                 _check(len(previews) <= 1, stage, f"{stage}_PREVIEW_NOT_UNIQUE")
+                if read_probe is not None:
+                    read_probe.heartbeat(bool(previews))
                 dialog = previews[0] if previews else None
                 if dialog is None or not dialog.winfo_viewable() or root.grab_current() is not dialog:
                     retry_review(preview_timeout)
@@ -1412,16 +1549,30 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                 ))
                 _destroy_after_failure(root)
 
-        # Tk services this callback inside the product's own wait_window event loop.
-        review_timer = root.after(0, review_when_ready)
-        try:
-            button.invoke()
-        finally:
-            if review_timer is not None:
-                try:
-                    root.after_cancel(review_timer)
-                except tk.TclError:
-                    pass
+        # Tk services the same callback during the product read and preview waits.
+        with ExitStack() as read_hooks:
+            if read_probe is not None:
+                _wait_for_reload_focus(root, review_deadline)
+                _require_active_navigation(root, "Learning data", "RELOAD", "LEARNING_DATA_PAGE")
+                _check(button.winfo_exists() == 1 and button.winfo_toplevel() is root
+                       and button.winfo_viewable() == 1 and not button.instate(("disabled",)),
+                       "RELOAD", "ZIP_LOAD_CONTROL_CHANGED_WHILE_WAITING")
+                read_hooks.enter_context(patch.object(learning_package, "load_learning_project_review",
+                                                      new=read_probe.read))
+                read_hooks.enter_context(patch.object(scope_preview, "learning_zip_import_preview",
+                                                      new=read_probe.preview))
+                read_hooks.callback(read_probe.close)
+            review_timer = root.after(0, review_when_ready)
+            try:
+                button.invoke()
+            finally:
+                if review_timer is not None:
+                    try:
+                        root.after_cancel(review_timer)
+                    except tk.TclError:
+                        pass
+        if read_probe is not None and state["failure"] is None:
+            read_probe.require_review()
         _check(state["failure"] is None, stage, f"{stage}_CALLBACK_FAILED")
         _check(state[dialog_counter] == dialogs_before + 1, stage,
                "SAVE_DIALOG_NOT_USED" if stage == "EXPORT" else "ZIP_LOAD_DIALOG_NOT_USED")

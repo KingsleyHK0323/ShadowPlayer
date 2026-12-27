@@ -2,6 +2,7 @@
 
 OpenAI-Codex
 OpenAI-Codex_SourceCode02
+OpenAI-Codex_SourceCode04
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.app import display_language_ui
 from shadowplayer_worker.app import learning_database_ui as database_ui
+from shadowplayer_worker.app import learning_read_ui
 from shadowplayer_worker.app import learning_steps_ui as steps_ui
 from shadowplayer_worker.app import learning_workspace_ui as workspace_ui
 from shadowplayer_worker.workspace import learning_workspace_store as store
@@ -2049,6 +2051,172 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
             listing.assert_not_called()
             restore.assert_not_called()
 
+    def _zip_inspection_panel(self, root, archive):
+        panel = self._root_tree_panel(root)
+        panel.tk = FakeToolkit
+        panel.shell = FakeWidget()
+        host = FakeWidget()
+        host.master = None
+        host.unbind = Mock()
+        panel.shell.master = host
+        panel.shell.winfo_toplevel = lambda: host
+        panel.shell.winfo_viewable = panel.shell.winfo_exists
+        panel.path_var = FakeVariable()
+        panel.status_var = FakeVariable("Previous status")
+        panel.details_var.set("Previous details")
+        panel.documents = {}
+        panel.path_by_iid = {
+            "archive": (root, archive, False),
+            "other": (root, root / "other.json", False),
+        }
+        panel.tree.selection_set("archive")
+        panel.on_load_package = Mock(side_effect=AssertionError("Inspection must not load a model"))
+        panel._watch_zip_inspection_context()
+        return panel
+
+    def test_zip_inspection_publishes_the_checked_corrupt_snapshot_without_writing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            archive = root / "private-name.zip"
+            original = b"This fixture is not a ZIP archive."
+            archive.write_bytes(original)
+            panel = self._zip_inspection_panel(root, archive)
+            checked = []
+
+            def delayed_read(parent, reader, *paths, current):
+                self.assertIs(parent, panel.shell)
+                self.assertIs(reader, workspace.check_file_integrity)
+                self.assertEqual(paths, (root, archive))
+                self.assertIs(current(), True)
+                host = panel.shell.master
+                host.bindings["<Unmap>"](SimpleNamespace(widget=FakeWidget()))
+                self.assertIs(current(), True)
+                self.assertEqual(panel.details_var.get(), "Previous details")
+                self.assertEqual(panel.status_var.get(), "Previous status")
+                checked.append(reader(*paths))
+                self.assertIs(current(), True)
+                return checked[0]
+
+            with (
+                patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", "en-US"),
+                patch.object(learning_read_ui, "read_zip_responsively", side_effect=delayed_read) as read,
+            ):
+                panel.inspect_selected()
+            read.assert_called_once()
+            self.assertEqual(len(checked), 1)
+            self.assertFalse(checked[0]["valid"])
+            self.assertTrue(checked[0]["issues"])
+            self.assertIn(f'SHA-256: {checked[0]["sha256"]}', panel.details_var.get())
+            self.assertIn("Format/schema check: invalid", panel.details_var.get())
+            self.assertIn("The ZIP did not pass validation or changed during inspection.", panel.details_var.get())
+            self.assertEqual(panel.status_var.get(), "Inspected Learning ZIP without changing it.")
+            self.assertNotIn(archive.name, panel.status_var.get())
+            self.assertNotIn(checked[0]["issues"][0], panel.details_var.get())
+            panel.on_load_package.assert_not_called()
+            self.assertEqual(archive.read_bytes(), original)
+            self.assertEqual(list(root.iterdir()), [archive])
+
+    def test_zip_inspection_does_not_read_a_disconnected_root(self):
+        root = Path("Folder")
+        panel = self._zip_inspection_panel(root, root / "archive.zip")
+        panel.roots.clear()
+        with patch.object(learning_read_ui, "read_zip_responsively") as read:
+            panel.inspect_selected()
+        read.assert_not_called()
+        self.assertEqual(panel.status_var.get(), "Previous status")
+        self.assertEqual(panel.details_var.get(), "Previous details")
+
+    def test_zip_inspection_reports_cancel_busy_and_failed_in_five_languages(self):
+        outcomes = (
+            (learning_read_ui.ZipReadCancelled, (
+                "ZIP inspection cancelled.", "ZIP inspection cancelled.",
+                "已取消檢查 ZIP。", "已取消檢查 ZIP。", "已取消检查 ZIP。",
+            )),
+            (learning_read_ui.ZipReadBusy, (
+                "Another ZIP is being read. Try again when it finishes.",
+                "Another ZIP is being read. Try again when it finishes.",
+                "正在讀取另一個 ZIP，請在完成後再試。", "正在讀取另一個 ZIP，請在完成後再試。",
+                "正在读取另一个 ZIP，请在完成后重试。",
+            )),
+            (learning_read_ui.ZipReadFailed, (
+                "The ZIP could not be checked. The file was not changed.",
+                "The ZIP could not be checked. The file was not changed.",
+                "無法檢查 ZIP。檔案未變更。", "無法檢查 ZIP。檔案未變更。",
+                "无法检查 ZIP。文件未更改。",
+            )),
+        )
+        locales = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
+        root = Path("Folder")
+        for failure, messages in outcomes:
+            for code, expected in zip(locales, messages, strict=True):
+                with self.subTest(failure=failure, code=code):
+                    panel = self._zip_inspection_panel(root, root / "archive.zip")
+                    with (
+                        patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", code),
+                        patch.object(learning_read_ui, "read_zip_responsively", side_effect=failure),
+                        patch.object(workspace, "check_file_integrity") as inspect,
+                    ):
+                        panel.inspect_selected()
+                    self.assertEqual(panel.status_var.get(), expected)
+                    self.assertEqual(panel.details_var.get(), "Previous details")
+                    self.assertIsNone(panel._zip_inspection)
+                    inspect.assert_not_called()
+                    panel.on_load_package.assert_not_called()
+
+    def test_zip_inspection_drops_late_reports_and_errors_after_workspace_changes(self):
+        root = Path("Folder")
+        archive = root / "archive.zip"
+
+        def change_selection(panel):
+            for item in ("other", "archive"):
+                panel.tree.selection_set(item)
+                panel._tree_selection_changed()
+
+        def change_filter(panel):
+            for value in ("JSON", "All files"):
+                panel.filter_var.set(value)
+
+        def change_mode(panel):
+            for active in (True, False):
+                panel.selection_mode_var.set(active)
+
+        def change_root(panel):
+            for folder in (root / "different", root):
+                panel._set_active_root(folder)
+
+        def hide_and_return(panel):
+            host = panel.shell.master
+            host.bindings["<Unmap>"](SimpleNamespace(widget=host))
+
+        def close_panel(panel):
+            panel.shell.bindings["<Destroy>"](SimpleNamespace(widget=panel.shell))
+            panel.shell.destroy()
+
+        def change_feedback(panel):
+            panel.status_var.set("A newer operation reported its status")
+
+        for change in (change_selection, change_filter, change_mode, change_root,
+                       hide_and_return, close_panel, change_feedback):
+            for cancelled in (False, True):
+                with self.subTest(change=change.__name__, cancelled=cancelled):
+                    panel = self._zip_inspection_panel(root, archive)
+                    latest = []
+
+                    def late_result(_parent, _reader, *_paths, current):
+                        self.assertIs(current(), True)
+                        change(panel)
+                        latest.extend((panel.status_var.get(), panel.details_var.get()))
+                        self.assertIs(current(), False)
+                        if cancelled:
+                            raise learning_read_ui.ZipReadCancelled
+                        return {"late": True}
+
+                    with patch.object(learning_read_ui, "read_zip_responsively", side_effect=late_result):
+                        panel.inspect_selected()
+                    self.assertEqual([panel.status_var.get(), panel.details_var.get()], latest)
+                    self.assertIsNone(panel._zip_inspection)
+                    panel.on_load_package.assert_not_called()
+
     def test_report_statistics_relocalize_without_reopening_files_or_translating_values(self):
         root = Path("Folder")
         document = root / "File.jsonl"
@@ -2070,6 +2238,7 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         with (
             patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", "zh-CN"),
             patch.object(workspace, "check_file_integrity", return_value=report) as inspect,
+            patch.object(learning_read_ui, "read_zip_responsively") as read_zip,
         ):
             panel.inspect_selected()
             self.assertIn("非空白数据行：2", panel.details_var.get())
@@ -2082,6 +2251,7 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                     self.assertIn(report["sha256"], panel.details_var.get())
                     self.assertEqual(panel._selected_view(), (root, document, False))
             inspect.assert_called_once_with(root, document)
+            read_zip.assert_not_called()
 
     def test_workspace_summary_switches_locale_without_rescanning(self):
         panel = self._root_tree_panel(Path("Folder"))

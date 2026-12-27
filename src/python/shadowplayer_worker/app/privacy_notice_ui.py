@@ -32,6 +32,15 @@ except ImportError:
 _DISPLAY_LANGUAGE_CODES = ("en-GB", "en-US", "zh-HK", "zh-TW", "zh-CN")
 
 
+# OpenAI-Codex_SourceCode03
+class StartupNoticeWindowError(RuntimeError):
+    """The startup notice could not obtain a trusted window."""
+
+    def __init__(self, *, display_unavailable=False):
+        super().__init__("The startup notice could not obtain a trusted window.")
+        self.display_unavailable = display_unavailable
+
+
 def _localized_template(template, code, *values):
     return language.text(template, code).format(*values)
 
@@ -302,7 +311,12 @@ def run_startup_notice(tk, ttk, link_open, *, storage_available=True):
 
     can_remember = storage_available is True
     result = {"accepted": False, "remember": False}
-    window = tk.Tk()
+    try:
+        window = tk.Tk()
+    except tk.TclError:
+        if not callable(getattr(tk, "register_tk_window", None)):
+            raise
+        raise StartupNoticeWindowError(display_unavailable=True) from None
     selected_code = language.current()
     window.title(_localized_template(
         "{0} — Terms, privacy and data use", selected_code, PRODUCT_VERSION_LABEL,
@@ -317,7 +331,7 @@ def run_startup_notice(tk, ttk, link_open, *, storage_available=True):
             window.destroy()
         except Exception:
             pass
-        return False, False
+        raise StartupNoticeWindowError() from None
     language_controller = _install_language_ui(window)
     family = _apply_notice_theme(window, selected_code)
     window.columnconfigure(0, weight=1)

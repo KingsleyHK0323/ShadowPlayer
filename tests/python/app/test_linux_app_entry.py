@@ -47,6 +47,77 @@ class LinuxAppEntryTests(unittest.TestCase):
                     )
                     link_open.assert_not_called()
 
+    # OpenAI-Codex_SourceCode03
+    def test_both_startup_notice_paths_distinguish_failure_from_cancel(self):
+        source = Path(scope_module.__file__).read_text(encoding="utf-8")
+        main = next(node for node in ast.parse(source).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        gates = (
+            next(node for node in main.body if isinstance(node, ast.If)
+                 and ast.unparse(node.test) == "not notice_is_current(notice_path)"),
+            next(node for node in ast.walk(main) if isinstance(node, ast.If)
+                 and ast.unparse(node.test) == "not notice_accepted_this_session"),
+        )
+        display_message = "ShadowPlayer could not open the startup notice display. Check the graphical session."
+        cases = (
+            ("dependency", "connection_dependency", False,
+             "ShadowPlayer could not load the python-xlib dependency required for the startup notice."),
+            ("x11_display", "connection_display", False, display_message),
+            ("tk_display", None, True, display_message),
+            ("native_rejection", "private backend details", False,
+             "ShadowPlayer could not verify the startup notice window."),
+            ("missing_diagnostics", None, False,
+             "ShadowPlayer could not verify the startup notice window."),
+            ("cancel", None, False, None),
+        )
+        for gate in gates:
+            probe = ast.parse("def run_notice_gate():\n    continue_startup()\n")
+            probe.body[0].body[:0] = gate.body
+            gate_code = compile(probe, "<notice-gate>", "exec")
+            for case, reason, display_unavailable, message in cases:
+                with self.subTest(line=gate.lineno, case=case):
+                    backend = SimpleNamespace(close=Mock())
+                    if reason is not None:
+                        backend.registration_failure = Mock(return_value=reason)
+                    if case == "native_rejection":
+                        backend.close.side_effect = OSError("private cleanup details")
+                    notice = Mock(return_value=(False, False))
+                    if message is not None:
+                        notice.side_effect = notice_ui.StartupNoticeWindowError(
+                            display_unavailable=display_unavailable,
+                        )
+                    registered, ttk, link_open = object(), object(), Mock()
+                    persist, continue_startup = Mock(), Mock()
+                    namespace = {
+                        "__builtins__": {},
+                        "run_startup_notice": notice,
+                        "StartupNoticeWindowError": notice_ui.StartupNoticeWindowError,
+                        "_exit_startup_notice_failure": scope_module._exit_startup_notice_failure,
+                        "registered_tk": registered,
+                        "ttk": ttk,
+                        "webbrowser": SimpleNamespace(open=link_open),
+                        "notice_path": None,
+                        "linux_storage_disabled": True,
+                        "linux_api": backend,
+                        "sys": SimpleNamespace(platform="linux"),
+                        "complete_notice_decision": persist,
+                        "continue_startup": continue_startup,
+                    }
+                    exec(gate_code, namespace)
+                    if message is None:
+                        self.assertEqual(namespace["run_notice_gate"](), 0)
+                        backend.close.assert_not_called()
+                    else:
+                        with self.assertRaises(SystemExit) as failure:
+                            namespace["run_notice_gate"]()
+                        self.assertEqual(failure.exception.code, message)
+                        self.assertTrue(failure.exception.__suppress_context__)
+                        backend.close.assert_called_once_with()
+                    notice.assert_called_once_with(registered, ttk, link_open, storage_available=False)
+                    persist.assert_not_called()
+                    continue_startup.assert_not_called()
+                    link_open.assert_not_called()
+
     def test_startup_notice_registration_failure_is_not_accepted(self):
         window = Mock()
         # OpenAI-Codex_SourceCode03: a valid notice title cannot override native rejection.

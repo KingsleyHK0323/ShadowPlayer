@@ -325,6 +325,30 @@ def _register_linux_app_or_disable(registered_tk, root, title, api):
     return registered
 
 
+# OpenAI-Codex_SourceCode03
+def _exit_startup_notice_failure(api, *, display_unavailable):
+    """Close the backend and report a fixed diagnostic through the launcher."""
+    reason = None
+    if api is not None:
+        try:
+            reason = api.registration_failure()
+        except Exception:
+            pass
+        try:
+            api.close()
+        except Exception:
+            pass
+    if type(reason) is not str:
+        reason = None
+    if display_unavailable or reason == "connection_display":
+        message = "ShadowPlayer could not open the startup notice display. Check the graphical session."
+    elif reason == "connection_dependency":
+        message = "ShadowPlayer could not load the python-xlib dependency required for the startup notice."
+    else:
+        message = "ShadowPlayer could not verify the startup notice window."
+    raise SystemExit(message) from None
+
+
 def _linux_region_button_visible(platform_name, region_enabled):
     """Keep the explicit region action visible when Linux capture is unavailable."""
     return platform_name == "linux" or region_enabled is True
@@ -3233,7 +3257,7 @@ def learning_zip_import_preview(review, text, *, translate=None):
     return summary, "\n".join(details)
 
 
-def confirm_scrolled_preview(tk, ttk, parent, title, text, *, hash_details=None):
+def confirm_scrolled_preview(tk, ttk, parent, title, text, *, hash_details=None, current=None):
     """Ask for explicit confirmation in a bounded, scrollable local preview."""
     dialog = tk.Toplevel(parent)
     dialog.title(title)
@@ -3256,13 +3280,49 @@ def confirm_scrolled_preview(tk, ttk, parent, title, text, *, hash_details=None)
     preview.insert("1.0", text)
     preview.configure(state="disabled")
     answer = [False]
+    focus_check = None
+
+    def dialog_has_focus():
+        try:
+            focused = dialog.focus_displayof()
+            return focused is not None and focused.winfo_toplevel() is dialog
+        except (tk.TclError, KeyError):
+            return False
+
+    def cancel_focus_check(event=None):
+        nonlocal focus_check
+        if event is not None and event.widget is not dialog:
+            return
+        if focus_check is not None:
+            try:
+                parent.after_cancel(focus_check)
+            except tk.TclError:
+                pass
+            focus_check = None
 
     def cancel():
+        cancel_focus_check()
         dialog.destroy()
 
     def accept():
-        answer[0] = True
-        dialog.destroy()
+        answer[0] = current is None or (dialog_has_focus() and current() is True)
+        cancel()
+
+    def check_focus():
+        nonlocal focus_check
+        focus_check = None
+        if not dialog_has_focus():
+            cancel()
+
+    def schedule_focus_check(_event):
+        nonlocal focus_check
+        if focus_check is None:
+            focus_check = parent.after_idle(check_focus)
+
+    if current is not None:
+        # OpenAI-Codex_SourceCode01: internal Tab changes can also generate FocusOut.
+        dialog.bind("<FocusOut>", schedule_focus_check, add="+")
+        dialog.bind("<Destroy>", cancel_focus_check, add="+")
 
     if hash_details is not None:
         expanded = [False]
@@ -5652,6 +5712,9 @@ def main(argv=None, *, _dpi_context_active=False):
     from shadowplayer_worker.app import monitor_ui  # OpenAI-Codex_SourceCode01
     from shadowplayer_worker.app.display_choices import bind_display_choices
     from shadowplayer_worker.app.digit_strip_ui import DigitFrame, DigitStripPanel
+    from shadowplayer_worker.app.learning_read_ui import (
+        ZipReadBusy, ZipReadCancelled, ZipReadFailed, read_zip_responsively,
+    )
     from PIL import ImageTk, Image
     from shadowplayer_worker.providers.ai_request_preview import (
         REVIEW_ERROR, RequestReviewError, ReviewEpoch, build_request_review, review_ai_request,
@@ -5740,7 +5803,7 @@ def main(argv=None, *, _dpi_context_active=False):
         notice_is_current, scaled_font_size,
     )
     from shadowplayer_worker.app.privacy_notice_ui import (
-        build_settings_data_summary, open_about_dialog, run_startup_notice,
+        StartupNoticeWindowError, build_settings_data_summary, open_about_dialog, run_startup_notice,
     )
 
     windows_action_factory = None
@@ -5793,10 +5856,13 @@ def main(argv=None, *, _dpi_context_active=False):
     if not notice_is_current(notice_path):
         # OpenAI-Codex_SourceCode03
         notice_options = {"storage_available": False} if linux_storage_disabled else {}
-        accepted, remember_notice = run_startup_notice(
-            registered_tk if registered_tk is not None else tk, ttk, webbrowser.open,
-            **notice_options,
-        )
+        try:
+            accepted, remember_notice = run_startup_notice(
+                registered_tk if registered_tk is not None else tk, ttk, webbrowser.open,
+                **notice_options,
+            )
+        except StartupNoticeWindowError as error:
+            _exit_startup_notice_failure(linux_api, display_unavailable=error.display_unavailable)
         if not accepted:
             return 0
         notice_accepted_this_session = True
@@ -5824,10 +5890,13 @@ def main(argv=None, *, _dpi_context_active=False):
             notice_path = preferences_file = None
             linux_storage_disabled = True
             if not notice_accepted_this_session:
-                accepted, remember_notice = run_startup_notice(
-                    registered_tk if registered_tk is not None else tk, ttk, webbrowser.open,
-                    storage_available=False,
-                )
+                try:
+                    accepted, remember_notice = run_startup_notice(
+                        registered_tk if registered_tk is not None else tk, ttk, webbrowser.open,
+                        storage_available=False,
+                    )
+                except StartupNoticeWindowError as error:
+                    _exit_startup_notice_failure(linux_api, display_unavailable=error.display_unavailable)
                 if not accepted:
                     return 0
                 notice_accepted_this_session = True
@@ -12128,6 +12197,22 @@ def main(argv=None, *, _dpi_context_active=False):
         status.set(f"{strategy} is selected for the next in-app Imitate round.")
 
     learning_change_busy = [False]
+    learning_zip_load_active = [False]
+
+    def guard_learning_zip_load(callback):
+        @wraps(callback)
+        def guarded(*args, **kwargs):
+            if learning_zip_load_active[0]:
+                status.set(zip_preview_label(
+                    "A learning update is already in progress. Finish it before starting another."
+                ))
+                return False
+            learning_zip_load_active[0] = True
+            try:
+                return callback(*args, **kwargs)
+            finally:
+                learning_zip_load_active[0] = False
+        return guarded
 
     def guard_learning_change(callback):
         def guarded(*args, **kwargs):
@@ -15550,6 +15635,60 @@ def main(argv=None, *, _dpi_context_active=False):
             return False
         return True
 
+    def learning_zip_context_guard():
+        # OpenAI-Codex_SourceCode01: use the page, tab and capture invalidation counters
+        # while the reader waits. The full learning snapshot is checked at the review boundary.
+        def snapshot():
+            return (
+                active_page, frame_search_page_revision, learning_tabs.select(),
+                numeric_selection_epoch[0], visual_scope_generation, preview_running,
+                visual_teach_consent.get(), current_configured_secrets(),
+            )
+
+        expected = snapshot()
+
+        def current():
+            if frame_search_shutdown:
+                return False
+            try:
+                return bool(root.winfo_exists() and root.winfo_viewable() and snapshot() == expected)
+            except (tk.TclError, KeyError):
+                return False
+
+        return current
+
+    def read_selected_learning_zip(path, current, feedback):
+        def can_read():
+            if current() is not True:
+                return False
+            try:
+                focused = root.focus_displayof()
+                return (focused is not None and focused.winfo_toplevel() is root
+                        and root.grab_current() is None)
+            except (tk.TclError, KeyError):
+                return False
+
+        try:
+            if not can_read():
+                raise ZipReadCancelled()
+            review = read_zip_responsively(root, _load_local_learning_review, path, current=can_read)
+            if not can_read():
+                raise ZipReadCancelled()
+        except (ZipReadCancelled, ZipReadBusy) as error:
+            if current() is True:
+                message = (
+                    "A learning update is already in progress. Finish it before starting another."
+                    if isinstance(error, ZipReadBusy)
+                    else "Learning ZIP load cancelled. The current learning data was kept."
+                )
+                feedback.set(zip_preview_label(message))
+            return None
+        except ZipReadFailed:
+            if current() is True:
+                raise
+            return None
+        return review
+
     @run_one_export_at_a_time
     def export_visual_project(*, report=None):
         if report is None:
@@ -15650,11 +15789,13 @@ def main(argv=None, *, _dpi_context_active=False):
         record_recent_project(path, 0)
         report(f"Exported the confirmed v6 visual bundle ({plan.size_bytes:,} bytes). Existing files were not overwritten.")
 
+    @guard_learning_zip_load
     @guard_learning_change
     def load_visual_project(selected_path=None):
         if not prepare_learning_file_dialog():
             return False
         base = learning_replacement_snapshot()
+        current = learning_zip_context_guard()
         path = selected_path or filedialog.askopenfilename(
             parent=root, title="Load visual learning bundle",
             filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
@@ -15668,7 +15809,9 @@ def main(argv=None, *, _dpi_context_active=False):
         try:
             if learning_replacement_snapshot()[:2] != base[:2]:
                 raise RuntimeError("The visual projects changed while choosing a file")
-            review = _load_local_learning_review(path)
+            review = read_selected_learning_zip(path, current, status)
+            if review is None:
+                return False
             if learning_replacement_snapshot()[:2] != base[:2]:
                 raise RuntimeError("The visual projects changed while reading the file")
             candidate = review.project
@@ -15705,18 +15848,21 @@ def main(argv=None, *, _dpi_context_active=False):
                 ).format(len(rows), len(prepared), labels)
             summary, hashes = learning_zip_import_preview(review, preview_text, translate=translate)
             title = translate("Review v7 visual projects" if is_v7 else "Review visual learning bundle")
-            accepted = confirm_scrolled_preview(tk, ttk, root, title, summary, hash_details=hashes)
+            accepted = confirm_scrolled_preview(
+                tk, ttk, root, title, summary, hash_details=hashes, current=current,
+            )
         except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
-            status.set(
+            status.set(zip_preview_label(
                 "Visual examples were rejected; existing projects were kept. "
                 "Teaching consent was revoked and preview remains paused."
-            )
+            ))
             return False
         if accepted is not True:
-            status.set(
-                "Visual example import cancelled; existing projects and models were kept. "
-                "Teaching consent was revoked before file access; preview remains paused."
-            )
+            if current() is True:
+                status.set(
+                    "Visual example import cancelled; existing projects and models were kept. "
+                    "Teaching consent was revoked before file access; preview remains paused."
+                )
             return False
         if learning_replacement_snapshot()[:2] != base[:2]:
             status.set("The visual projects changed during review. Open the ZIP again.")
@@ -15726,10 +15872,14 @@ def main(argv=None, *, _dpi_context_active=False):
                 current_configured_secrets()):
             status.set("Visual import stopped because a label matches configured sensitive data; no project was added.")
             return False
+        if current() is not True:
+            return False
         try:
             if not clear(
                     "Visual data import confirmed. Select and authorize the region before any new capture."):
                 raise RuntimeError("The visual review list could not be refreshed")
+            if learning_replacement_snapshot()[:2] != base[:2]:
+                raise RuntimeError("The visual projects changed before installation")
             names = _install_visual_import(prepared)
         except Exception as error:
             status.set(
@@ -17810,8 +17960,10 @@ def main(argv=None, *, _dpi_context_active=False):
         )
 
     @guard_learning_change
-    def apply_learning_candidate(review, path, base):
+    def apply_learning_candidate(review, path, base, *, current=None):
         """Confirm and install the validated project from one ZIP snapshot."""
+        if current is not None and current() is not True:
+            return False
         if learning_replacement_snapshot()[:2] != base[:2]:
             status.set("The learning data changed before review. Open the ZIP again.")
             return False
@@ -17840,9 +17992,12 @@ def main(argv=None, *, _dpi_context_active=False):
             configured_secrets=current_configured_secrets(), translate=translate,
         )
         summary, hashes = learning_zip_import_preview(review, preview, translate=translate)
-        confirmed = confirm_scrolled_preview(tk, ttk, root, title, summary, hash_details=hashes)
+        confirmed = confirm_scrolled_preview(
+            tk, ttk, root, title, summary, hash_details=hashes, current=current,
+        )
         if confirmed is not True:
-            status.set("Learning ZIP load cancelled. The current learning data was kept.")
+            if current is None or current() is True:
+                status.set("Learning ZIP load cancelled. The current learning data was kept.")
             return False
         if learning_replacement_snapshot()[:2] != base[:2]:
             status.set("The learning data changed during review. Open the ZIP again.")
@@ -17851,6 +18006,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 [row.confirmed_label for rows in project_rows for row in rows],
                 current_configured_secrets()):
             status.set("A visual label contains configured sensitive data. The import was stopped.")
+            return False
+        if current is not None and current() is not True:
             return False
         try:
             replace_learning_model(candidate, path, base, projects=projects)
@@ -17874,20 +18031,26 @@ def main(argv=None, *, _dpi_context_active=False):
             status.set("The learning data was loaded. The Recent list could not refresh.")
         return True
 
+    @guard_learning_zip_load
     def load_recent_project(entry):
         if not prepare_learning_file_dialog():
             home_feedback.set("The learning project was not opened because capture could not be safely paused.")
             return
         try:
             base = learning_replacement_snapshot()
+            current = learning_zip_context_guard()
             path = entry["path"]
-            review = _load_local_learning_review(path)
+            review = read_selected_learning_zip(path, current, home_feedback)
+            if review is None:
+                return
             now = learning_replacement_snapshot()
             if now[:2] != base[:2]:
                 raise RuntimeError("The learning data changed before the recent project was opened.")
-            applied = apply_learning_candidate(review, path, base)
+            applied = apply_learning_candidate(review, path, base, current=current)
+            if not applied and current() is not True:
+                return
         except (OSError, ValueError, TypeError, MemoryError, RuntimeError):
-            home_feedback.set("The recent project could not be loaded. Preview remains paused.")
+            home_feedback.set(zip_preview_label("The recent project could not be loaded. Preview remains paused."))
             return
         if applied:
             name = _safe_configured_text(Path(path).name, current_configured_secrets())
@@ -19950,10 +20113,12 @@ def main(argv=None, *, _dpi_context_active=False):
                 session.result = None
                 status.set(str(error))
 
+    @guard_learning_zip_load
     def load_model(selected_path=None):
         if not prepare_learning_file_dialog():
             return
         base = learning_replacement_snapshot()
+        current = learning_zip_context_guard()
         path = selected_path or filedialog.askopenfilename(
             parent=root, title="Load local learning ZIP",
             filetypes=[("ShadowPlayer learning ZIP", "*.zip")],
@@ -19969,17 +20134,21 @@ def main(argv=None, *, _dpi_context_active=False):
             if learning_replacement_snapshot()[:2] != base[:2]:
                 status.set("The learning data changed while choosing a file. Open it again.")
                 return
-            review = _load_local_learning_review(path)
+            review = read_selected_learning_zip(path, current, status)
+            if review is None:
+                if current() is True:
+                    update_ai_buttons()
+                return
             if learning_replacement_snapshot()[:2] != base[:2]:
                 status.set("The learning data changed while reading the file. Open it again.")
                 return
-            apply_learning_candidate(review, path, base)
+            apply_learning_candidate(review, path, base, current=current)
         except (OSError, ValueError, TypeError, MemoryError, RuntimeError):
-            status.set(
+            status.set(zip_preview_label(
                 "Local learning ZIP was rejected; current models and examples remain unchanged. "
                 "The source frame remains, but visual region selection and teaching consent were cleared. "
                 "Preview remains paused and is not resumed automatically."
-            )
+            ))
         update_ai_buttons()
 
     def configure_ai(opener=None):
