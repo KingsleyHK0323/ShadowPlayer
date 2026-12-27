@@ -16,11 +16,17 @@ from zipfile import ZipFile
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.app import display_language, learning_close, learning_read_ui, scope_preview
 from shadowplayer_worker.app.learning_workspace_ui import LearningWorkspacePanel
+from shadowplayer_worker.app.visual_close import VisualSaveHistory
 from shadowplayer_worker.learning import learning_package as package
 from shadowplayer_worker.learning.learning_review import examples_from_rows
 from shadowplayer_worker.teaching.visual_teaching import VisualExample, VisualFeature
 from shadowplayer_worker.teaching.visual_teaching_runtime import VisualTeachingProject
 from shadowplayer_worker.teaching.visual_teaching_session import group_visual_examples
+
+
+def _visual_example(label, region):
+    feature = VisualFeature((100,) * 384, (60, 60) * 24, 1000, 100, 20)
+    return VisualExample(1, feature, 1, label, 0, 1, None, region, "no_action")
 
 
 class WorkspaceZipVersionTests(unittest.TestCase):
@@ -35,7 +41,8 @@ class WorkspaceZipVersionTests(unittest.TestCase):
             "guard_learning_change", "guard_learning_zip_load", "read_selected_learning_zip",
             "prepare_learning_file_dialog", "_prepare_visual_import",
             "_prepare_visual_project_import", "review_examples_for_candidate",
-            "current_learning_fingerprint", "replace_learning_model", "apply_learning_candidate", "load_model",
+            "current_learning_fingerprint", "remember_installed_visual_projects",
+            "replace_learning_model", "apply_learning_candidate", "load_model",
         )
         cls.callbacks = compile(ast.Module(body=[functions[name] for name in names], type_ignores=[]),
                                 str(source), "exec")
@@ -66,11 +73,8 @@ class WorkspaceZipVersionTests(unittest.TestCase):
         package.save_package(discrete, paths[2], quality)
         package.save_package(continuous, paths[3])
 
-        feature = VisualFeature((100,) * 384, (60, 60) * 24, 1000, 100, 20)
-        menu = (VisualExample(1, feature, 1, "Menu", 0, 1, None,
-                              (0.1, 0.2, 0.3, 0.4), "no_action"),)
-        track = (VisualExample(1, feature, 1, "Track", 0, 1, None,
-                               (0.6, 0.2, 0.8, 0.4), "no_action"),)
+        menu = (_visual_example("Menu", (0.1, 0.2, 0.3, 0.4)),)
+        track = (_visual_example("Track", (0.6, 0.2, 0.8, 0.4)),)
         sources = ("manual_keyboard",) * 12
         scope = dict(source_category="manual_keyboard", consent_scope="this_local_export_only")
         v7 = package.prepare_multi_visual_bundle_preview(
@@ -111,7 +115,8 @@ class WorkspaceZipVersionTests(unittest.TestCase):
         digest = sha256(original).hexdigest()
         with ZipFile(BytesIO(original)) as archive:
             members = {item.filename: archive.read(item) for item in archive.infolist()}
-        current = (object(), (object(),))
+        initial_learning_state = (object(), (object(),))
+        learning_state = initial_learning_state
         previous_model = package.PlayStyle()
         for timestamp, dx, dy, action in expected_rows:
             previous_model.record(timestamp, dx, dy + 1, action)
@@ -124,6 +129,20 @@ class WorkspaceZipVersionTests(unittest.TestCase):
         )
         history = learning_close.LearningSaveHistory()
         history.observe_load(previous_saved)
+        visual_history = VisualSaveHistory()
+        saved_visual = VisualTeachingProject()
+        unsaved_visual = VisualTeachingProject()
+        # Both existing projects match the Menu dataset in the imported visual ZIPs.
+        menu_rows = (_visual_example("Menu", (0.1, 0.2, 0.3, 0.4)),)
+        saved_visual.replace_examples(menu_rows)
+        unsaved_visual.replace_examples(menu_rows)
+        visual_projects = {"Visual project 1": saved_visual, "Visual project 2": unsaved_visual}
+        old_visual_entries = tuple(visual_projects.items())
+        old_visual_projects = tuple(visual_projects.values())
+        self.assertTrue(visual_history.remember((saved_visual,), (saved_visual.examples,)))
+        old_visual_state = visual_history.snapshot(old_visual_projects)
+        self.assertEqual((old_visual_state.unsaved_projects, old_visual_state.unsaved_examples), (1, 1))
+        reviewed_visual_groups = None
         strategy = Mock()
         strategy.get.return_value = "PlayStyle"
         consent = Mock()
@@ -136,10 +155,11 @@ class WorkspaceZipVersionTests(unittest.TestCase):
         env = dict(vars(scope_preview), root=root_widget, tk=object(), ttk=object(),
                    status=SimpleNamespace(set=Mock()), imitation_strategy=strategy,
                    visual_project=SimpleNamespace(recorder=recorder), visual_teach_consent=consent,
+                   visual_projects=visual_projects, visual_save_history=visual_history,
                    comparison_busy=False, ai_review_busy=False, teach_round_busy=False,
                    preview_running=True, learning_change_busy=[False], learning_zip_load_active=[False],
                    stop_active_teach_supplement=Mock(return_value=True), invalidate_comparison_view=Mock(),
-                   learning_replacement_snapshot=lambda: current, current_configured_secrets=lambda: (),
+                   learning_replacement_snapshot=lambda: learning_state, current_configured_secrets=lambda: (),
                    model=previous_model, review_examples=current_examples, temporal_policy=None,
                    learning_fingerprint=learning_close.learning_fingerprint, learning_save_history=history,
                    unverifiable_learning_fingerprint=object(), refresh_committed_learning_state=Mock(return_value=True),
@@ -150,14 +170,28 @@ class WorkspaceZipVersionTests(unittest.TestCase):
                    start_monitoring=Mock(side_effect=AssertionError("Unexpected capture")))
         decisions = iter((False, True))
 
+        def assert_old_visual_baseline():
+            self.assertIs(env["visual_projects"], visual_projects)
+            self.assertEqual(tuple(visual_projects.items()), old_visual_entries)
+            self.assertEqual(visual_history.snapshot(old_visual_projects), old_visual_state)
+
         def install_learning_state(_base, *, replacement_model, replacement_temporal, replacement_examples,
                                    source, category, projects, clear_scope):
+            assert_old_visual_baseline()
+            self.assertEqual(tuple(project.examples for project in projects), reviewed_visual_groups)
             if failure == "install":
                 raise OSError("Synthetic controller rejected replacement")
             env.update(model=replacement_model, temporal_policy=replacement_temporal,
                        review_examples=replacement_examples, model_source=source, model_source_category=category)
+            for project in projects:
+                visual_projects[f"Visual project {len(visual_projects) + 1}"] = project
+            before_acknowledgement = visual_history.snapshot(projects)
+            self.assertEqual(before_acknowledgement.unsaved_projects, len(projects))
+            self.assertEqual(before_acknowledgement.unsaved_examples,
+                             sum(len(rows) for rows in reviewed_visual_groups))
 
         def assert_old_baseline():
+            assert_old_visual_baseline()
             self.assertIs(env["model"], previous_model)
             self.assertEqual(env["review_examples"], current_examples)
             self.assertIsNone(env["temporal_policy"])
@@ -166,6 +200,8 @@ class WorkspaceZipVersionTests(unittest.TestCase):
             self.assertEqual(history.missing(previous_saved), ())
 
         def review(tk, ttk, parent, title, summary, *, hash_details, current=None):
+            nonlocal learning_state
+
             self.assertEqual((tk, ttk, parent), (env["tk"], env["ttk"], env["root"]))
             self.assertIsNotNone(current)
             parent.grab_current.return_value = object()
@@ -203,7 +239,9 @@ class WorkspaceZipVersionTests(unittest.TestCase):
             ])
             decision = next(decisions)
             if decision and failure == "stale":
-                env["learning_replacement_snapshot"] = lambda: (object(), current[1])
+                # The preview remains eligible while the visual project state changes.
+                self.assertIs(current(), True)
+                learning_state = (initial_learning_state[0], (object(),))
             return decision
 
         def stop_teaching(_message):
@@ -211,12 +249,17 @@ class WorkspaceZipVersionTests(unittest.TestCase):
             recorder.state = "stopped"
 
         def read_responsively(parent, reader, *paths, current):
+            nonlocal reviewed_visual_groups
+
             self.assertIs(parent, env["root"])
             self.assertIs(reader, env["_load_local_learning_review"])
             self.assertEqual(paths, (path,))
             self.assertIs(current(), True)
+            assert_old_visual_baseline()
             result = reader(*paths)
+            reviewed_visual_groups = scope_preview.visual_bundle_project_groups(result.project)
             self.assertIs(current(), True)
+            assert_old_visual_baseline()
             return result
 
         env.update(install_prepared_learning_state=Mock(side_effect=install_learning_state),
@@ -250,6 +293,7 @@ class WorkspaceZipVersionTests(unittest.TestCase):
         self.assertEqual(sha256(path.read_bytes()).hexdigest(), digest)
 
         panel.open_selected()
+        self.assertEqual(env["confirm_scrolled_preview"].call_count, 2)
         self.assertEqual(env["read_zip_responsively"].call_count, 2)
         self.assertEqual(env["_load_local_learning_review"].call_count, 2)
         self.assertFalse(env["learning_zip_load_active"][0])
@@ -270,7 +314,7 @@ class WorkspaceZipVersionTests(unittest.TestCase):
             return
         env["install_prepared_learning_state"].assert_called_once()
         base, = env["install_prepared_learning_state"].call_args.args
-        self.assertIs(base, current)
+        self.assertIs(base, initial_learning_state)
         installed = env["install_prepared_learning_state"].call_args.kwargs
         self.assertEqual(installed["replacement_model"].trained_samples(), expected_rows)
         self.assertIs(installed["clear_scope"], True)
@@ -278,6 +322,13 @@ class WorkspaceZipVersionTests(unittest.TestCase):
         self.assertEqual(tuple(project.examples[0].confirmed_label for project in projects),
                          () if version < 6 else ("Menu",) if version == 6 else ("Menu", "Track"))
         self.assertTrue(all(project.region_selection is None for project in projects))
+        self.assertEqual(tuple(project.examples for project in projects), reviewed_visual_groups)
+        self.assertEqual(tuple(visual_projects.values()), old_visual_projects + projects)
+        self.assertEqual(visual_history.snapshot(old_visual_projects), old_visual_state)
+        imported_visual_state = visual_history.snapshot(projects)
+        self.assertEqual((imported_visual_state.unsaved_projects, imported_visual_state.unsaved_examples), (0, 0))
+        full_visual_state = visual_history.snapshot(tuple(visual_projects.values()))
+        self.assertEqual((full_visual_state.unsaved_projects, full_visual_state.unsaved_examples), (1, 1))
         if version == 8:
             self.assertIs(installed["replacement_examples"][0].round_completed, True)
         self.assertIs(env["model"], installed["replacement_model"])

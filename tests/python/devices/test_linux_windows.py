@@ -592,6 +592,59 @@ class LinuxX11IdentityTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {"DISPLAY": ":99"}, clear=True))
 
+    def test_native_focus_uses_verified_window_and_rechecks_after_sync(self):
+        # OpenAI-Codex_SourceCode03: exercise LinuxX11Client against the python-xlib 0.33 call shape.
+        cases = (
+            ("focused", True, ("request", "sync", "foreground")),
+            ("wrong foreground", False, ("request", "sync", "foreground")),
+            ("unmapped target", False, ()),
+            ("same process", False, ()),
+            ("request failed", False, ("request",)),
+            ("sync failed", False, ("request", "sync")),
+            ("protocol error", False, ("request", "sync", "error handled")),
+        )
+        for case, expected, expected_events in cases:
+            with self.subTest(case=case):
+                target_pid = os.getpid() if case == "same process" else os.getpid() + 1
+                x11, display, target, _canvas, other = _x11_client(existing_pid=target_pid)
+                target.mapped = case != "unmapped target"
+                other.change_property(display.atoms["_NET_WM_PID"], display.xatom.CARDINAL, 32, [target_pid])
+                display.x.RevertToParent = 2
+                display.x.CurrentTime = 0
+                geometry, _ = _geometry()
+                events = []
+                requests = []
+                error_handlers = []
+
+                def set_input_focus(focus, revert_to, time, onerror=None):
+                    events.append("request")
+                    requests.append((focus, revert_to, time))
+                    error_handlers.append(onerror)
+                    if case == "request failed":
+                        raise OSError("synthetic focus request failure")
+
+                def sync():
+                    events.append("sync")
+                    if case == "sync failed":
+                        raise OSError("synthetic focus sync failure")
+                    if case == "protocol error" and error_handlers[0](object(), object()) is True:
+                        events.append("error handled")
+
+                def get_input_focus():
+                    events.append("foreground")
+                    return SimpleNamespace(focus=other if case == "wrong foreground" else target)
+
+                with (patch.object(x11, "_same_user_process", side_effect=lambda pid: pid == target_pid),
+                      patch.object(x11, "_geometry_snapshot",
+                                   return_value=(geometry, (0, 0), ((1, 0, 0, 800, 600, 0, 0),))),
+                      patch.object(display, "set_input_focus", set_input_focus, create=True),
+                      patch.object(display, "sync", sync),
+                      patch.object(display, "get_input_focus", get_input_focus, create=True)):
+                    self.assertIs(x11.set_input_focus(target.id), expected)
+
+                self.assertEqual(events, list(expected_events))
+                self.assertEqual(requests, [(target, 2, 0)] if expected_events else [])
+
     # OpenAI-Codex_SourceCode03: model the nested Tk scroll and frame windows.
     def _nested_canvas(self, depth):
         x11, display, client, canvas, other = _x11_client()

@@ -3238,9 +3238,11 @@ class ScopeTests(unittest.TestCase):
                     training_text("Start Teach", code), display_language.text(partial, code),
                 )
 
-    def test_imitation_guide_tracks_pending_and_discarded_supplements(self):
+    def test_learning_guides_track_pending_rounds_and_selected_strategy(self):
         # OpenAI-Codex_SourceCode01
+        # OpenAI-Codex_SourceCode03
         from shadowplayer_worker.app import display_language
+        from shadowplayer_worker.app.desktop_shell import shell_text
         from shadowplayer_worker.app.training_ui import training_text
         from shadowplayer_worker.teaching.teach_rounds import MAX_REVISION
 
@@ -3250,9 +3252,10 @@ class ScopeTests(unittest.TestCase):
                     and node.name == "main")
         callbacks = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
         names = (
-            "supplementary_teach_guidance", "current_imitation_guidance",
-            "update_imitation_strategy_controls", "update_teach_supplement_controls",
-            "discard_teach_supplement",
+            "supplementary_teach_guidance", "pending_teach_guidance", "unavailable_temporal_guidance",
+            "current_imitation_guidance", "refresh_imitation_guidance", "refresh_home_onboarding",
+            "refresh_learning_summary", "selected_imitation_policy", "update_imitation_strategy_controls",
+            "update_teach_supplement_controls", "discard_teach_supplement",
         )
         discard = callbacks["discard_teach_supplement"]
         discard.body = [
@@ -3271,10 +3274,18 @@ class ScopeTests(unittest.TestCase):
         pending = object()
         empty_model = SimpleNamespace(sample_count=0, ready=False)
         controller = SimpleNamespace(start_supplement=Mock())
+        home_hint = Mock()
+        home_intro, home_steps = Mock(), Mock()
+        learning_summary = Mock()
         app = dict(
             vars(scope_module), tk=variables, root=object(), model=empty_model,
             PlayStyle=PlayStyle, MAX_TEACH_ROUND_REVISION=MAX_REVISION, teach_controller=None,
-            imitation_strategy=strategy, temporal_policy=None, practice_window=None,
+            imitation_strategy=strategy, temporal_policy=None, temporal_runtime_policy=None, practice_window=None,
+            language=display_language, shell_text=shell_text, home_step_hint=home_hint,
+            home_learning_intro=home_intro, home_step_guidance=home_steps, home_teach_link=object(),
+            learning_summary=learning_summary, learning_open_teach_button=Mock(),
+            learning_quality_label=object(), learning_quality_summary=Mock(),
+            model_source=None, format_quality_summary=Mock(return_value=""), workspace_panel=None,
             playstyle_strategy_button=Mock(), temporal_strategy_button=Mock(),
             teach_round_active=False, teach_round_busy=False, teach_round_serial=0,
             pending_teach_outcome=None, refresh_teach_supplement_summary=Mock(),
@@ -3337,15 +3348,47 @@ class ScopeTests(unittest.TestCase):
         guide.set.assert_called_with(ready)
         app["model"] = empty_model
         app["update_imitation_strategy_controls"]()
-        guide.set.assert_called_with(empty)
+        guide.set.assert_called_with(pending_hint)
+        app["refresh_home_onboarding"]()
+        home_hint.set.assert_called_with(display_language.text(pending_hint))
+        home_intro.pack_forget.assert_called_once_with()
+        home_steps.pack_forget.assert_called_once_with()
+        app["refresh_learning_summary"]()
+        learning_summary.set.assert_called_with(pending_hint)
+
         strategy.get.return_value = "Temporal"
+        app.update(model=ready_model, pending_teach_outcome=None)
         app["update_imitation_strategy_controls"]()
         temporal_missing = guide.set.call_args.args[0]
         self.assertIn("until a compatible temporal model is loaded", temporal_missing)
-        app["temporal_policy"] = object()
+        self.assertFalse(app["selected_imitation_policy"]().ready)
+        app["refresh_home_onboarding"]()
+        home_hint.set.assert_called_with(display_language.text(temporal_missing))
+
+        runtime = SimpleNamespace(ready=True)
+        app.update(temporal_policy=object(), temporal_runtime_policy=runtime)
         app["update_imitation_strategy_controls"]()
         temporal_ready = guide.set.call_args.args[0]
         self.assertIn("uses only sequential", temporal_ready)
+        self.assertIs(app["selected_imitation_policy"](), runtime)
+        home_intro.winfo_manager.return_value = ""
+        home_steps.winfo_manager.return_value = ""
+        app["refresh_home_onboarding"]()
+        home_intro.pack.assert_called_once_with(before=app["home_teach_link"], anchor="w", pady=(4, 6))
+        home_steps.pack.assert_called_once_with(anchor="w", pady=(2, 0))
+        ready_home_hint = "A model is ready. Open Imitate to try it, then review and export in Learning data."
+        home_hint.set.assert_called_with(shell_text(ready_home_hint, display_language.current()))
+
+        # Loading PlayStyle-only data must leave the manually selected Temporal strategy unavailable.
+        app.update(temporal_policy=None, temporal_runtime_policy=None)
+        app["update_imitation_strategy_controls"]()
+        guide.set.assert_called_with(temporal_missing)
+        app["refresh_home_onboarding"]()
+        home_hint.set.assert_called_with(display_language.text(temporal_missing))
+
+        app.update(model=empty_model, pending_teach_outcome=pending)
+        combined = pending_hint + "\n" + temporal_missing
+        self.assertEqual(app["current_imitation_guidance"](), combined)
 
         for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
             with self.subTest(language=code):
@@ -3358,6 +3401,38 @@ class ScopeTests(unittest.TestCase):
                               display_language.text(pending_hint, code))
                 self.assertIn(training_text("Start supplementary Teach…", code),
                               display_language.text(partial_hint, code))
+                app["language"] = SimpleNamespace(
+                    current=lambda: code, lines=lambda value: display_language.lines(value, code),
+                )
+                app["refresh_home_onboarding"]()
+                app["refresh_imitation_guidance"]()
+                app["refresh_learning_summary"]()
+                expected = "\n".join(display_language.text(source_text, code) for source_text in (
+                    pending_hint, temporal_missing,
+                ))
+                home_hint.set.assert_called_with(expected)
+                guide.set.assert_called_with(expected)
+                learning_summary.set.assert_called_with(pending_hint)
+
+        app["language"] = display_language
+        strategy.get.return_value = "PlayStyle"
+        app["messagebox"].askyesno.side_effect = (False, True)
+        app["update_imitation_strategy_controls"]()
+        self.assertFalse(app["discard_teach_supplement"]())
+        self.assertIs(app["pending_teach_outcome"], pending)
+        guide.set.assert_called_with(pending_hint)
+        self.assertTrue(app["discard_teach_supplement"]())
+        self.assertIs(app["model"], empty_model)
+        guide.set.assert_called_with(empty)
+        app["refresh_home_onboarding"]()
+        home_hint.set.assert_called_with(shell_text(
+            "Complete a Teach round first. Open Teach, select Start Teach, and finish the round.",
+            display_language.current(),
+        ))
+        app["refresh_learning_summary"]()
+        learning_summary.set.assert_called_with(
+            "No samples are stored. Start Teach to record a new in-app Signal Catch demonstration."
+        )
         controller.start_supplement.assert_not_called()
         strategy.set.assert_not_called()
 
@@ -3664,7 +3739,7 @@ class ScopeTests(unittest.TestCase):
                         _prepare_visual_import=Mock(return_value=(object(),)),
                         _prepare_visual_project_import=Mock(return_value=(object(), object())),
                         _install_visual_import=Mock(return_value=("Visual project 2", "Visual project 3")),
-                        replace_learning_model=Mock(),
+                        remember_installed_visual_projects=Mock(), replace_learning_model=Mock(),
                         refresh_committed_learning_state=Mock(return_value=True),
                         record_recent_project=Mock(), invalidate_teach_round_state=Mock(),
                         clear=Mock(return_value=True), start_monitoring=Mock(),
@@ -3791,9 +3866,14 @@ class ScopeTests(unittest.TestCase):
                         env["_install_visual_import"].assert_called_once_with(
                             env["_prepare_visual_project_import"].return_value,
                         )
+                        env["remember_installed_visual_projects"].assert_called_once_with(
+                            env["_prepare_visual_project_import"].return_value,
+                            scope_module.visual_bundle_project_groups(reviewed[0].project),
+                        )
                     else:
                         env["clear"].assert_not_called()
                         env["_install_visual_import"].assert_not_called()
+                        env["remember_installed_visual_projects"].assert_not_called()
                     if accepted and entry != "load_visual_project":
                         env["replace_learning_model"].assert_called_once()
                         call = env["replace_learning_model"].call_args
@@ -3805,6 +3885,77 @@ class ScopeTests(unittest.TestCase):
                     else:
                         env["replace_learning_model"].assert_not_called()
                         env["record_recent_project"].assert_not_called()
+
+    @staticmethod
+    def _visual_checkpoint_rows(label):
+        feature = VisualFeature(
+            luma_grid=(100,) * 384, chroma_grid=(60, 60) * 24, aspect_ratio_milli=1000,
+            mean_luminance_q255=100, contrast_q255=20,
+        )
+        return (VisualExample(
+            example_id=1, feature=feature, label_id=1, confirmed_label=label,
+            relative_time_ms=0, segment_id=1, action=None,
+            normalized_region=(0.1, 0.2, 0.3, 0.4), input_source="no_action",
+        ),)
+
+    def test_visual_export_checkpoints_use_verified_archive_groups_and_exact_live_projects(self):
+        # OpenAI-Codex_SourceCode01
+        from shadowplayer_worker.app.visual_close import VisualSaveHistory
+        from shadowplayer_worker.learning.learning_package import prepare_review_provenance_preview
+
+        main = ast.parse(inspect.getsource(scope_module.main)).body[0]
+        names = {"remember_installed_visual_projects", "remember_exported_visual_projects"}
+        callbacks = [node for node in main.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        code = compile(ast.Module(body=callbacks, type_ignores=[]), "<visual ZIP checkpoints>", "exec")
+        rows, other_rows = (self._visual_checkpoint_rows(label) for label in ("Menu", "Gameplay"))
+        single = prepare_learning_bundle_preview(
+            None, source_category="unknown", consent_scope="this_local_export_only",
+            sample_sources=(), visual_examples=rows,
+        )
+        multi = prepare_multi_visual_bundle_preview(
+            None, source_category="unknown", consent_scope="this_local_export_only",
+            sample_sources=(), visual_projects=(rows, other_rows),
+        )
+        policy = PlayStyle()
+        for index in range(12):
+            action = -1 if index < 6 else 1
+            policy.record(index / 30, action * 50, 5, action)
+        self.assertTrue(policy.train())
+        sources = ("manual_keyboard",) * policy.sample_count
+        reviewed_base = prepare_multi_visual_bundle_preview(
+            policy, source_category="manual_keyboard", consent_scope="this_local_export_only",
+            sample_sources=sources, visual_projects=(rows, other_rows),
+        )
+        reviewed = prepare_review_provenance_preview(
+            reviewed_base, examples_from_rows(policy.trained_samples(), sources, round_completed=True),
+        )
+        cases = (
+            ("partial", single.data, True, 2), ("both", multi.data, True, 1),
+            ("reviewed", reviewed.data, True, 1),
+            ("changed", multi.data, False, 3), ("reversed", multi.data, False, 3),
+            ("invalid", b"invalid synthetic ZIP", False, 3), ("detached", multi.data, False, 2),
+        )
+        for scenario, data, accepted, unsaved in cases:
+            with self.subTest(scenario=scenario):
+                first, second, unselected = (VisualTeachingProject() for _ in range(3))
+                for project, examples in ((first, rows), (second, other_rows), (unselected, rows)):
+                    project.replace_examples(examples)
+                projects = {"first": first, "second": second, "unselected": unselected}
+                selected = (first,) if scenario == "partial" else (first, second)
+                if scenario == "changed":
+                    first.replace_examples(self._visual_checkpoint_rows("Edited"))
+                elif scenario == "reversed":
+                    selected = (second, first)
+                elif scenario == "detached":
+                    del projects["first"]
+                history = VisualSaveHistory()
+                env = dict(visual_projects=projects, visual_save_history=history,
+                           visual_bundle_project_groups=scope_module.visual_bundle_project_groups)
+                exec(code, env)
+                self.assertIs(env["remember_exported_visual_projects"](selected, data), accepted)
+                snapshot = history.snapshot(tuple(projects.values()))
+                self.assertEqual((snapshot.unsaved_projects, snapshot.unsaved_examples), (unsaved, unsaved))
+                self.assertEqual(history.snapshot((unselected,)).unsaved_projects, 1)
 
     def test_learning_close_history_observes_only_a_successfully_installed_zip_model(self):
         module = ast.parse(inspect.getsource(scope_module.main))
@@ -4379,19 +4530,32 @@ class ScopeTests(unittest.TestCase):
                 (False, True, "verified", "Export could not start. No files were saved.", 0),
                 (True, False, "verified", "Export cancelled. No files were saved.", 0),
                 (True, True, "mismatch", "its output did not match the reviewed bytes", 1),
+                (True, True, "unreadable", "its output could not be read back", 1),
+                (True, True, "stale", "learning data changed during writing", 1),
                 (True, True, "verified", "Saved new learning ZIP.", 1),
             )
             for ready, confirmed, readback, expected, writes in cases:
                 with self.subTest(expected=expected):
                     local, global_status, save, recent = Mock(), Mock(), Mock(), Mock()
                     row = SimpleNamespace(confirmed_label="example")
+                    included, unselected = object(), object()
+                    remember = Mock()
+                    current = Mock(return_value=True)
+
+                    def readback_result(*_args):
+                        if readback == "stale":
+                            current.return_value = False
+                            return "verified"
+                        return readback
+
                     env = dict(
                         status=global_status, learning_zip_export_status=local,
                         visual_project_export_snapshot=lambda *_: (("Example", (row,)),),
-                        visual_projects={}, visual_export_tree=None, export_training=option_off,
+                        visual_projects={"Example": included, "Unselected": unselected},
+                        visual_export_tree=None, export_training=option_off,
                         export_model=option_off, export_review_provenance=option_off, export_log=option_off,
                         capture_export_context=lambda **_: object(), model=None,
-                        prepare_learning_file_dialog=lambda: ready, export_context_is_current=lambda *_: True,
+                        prepare_learning_file_dialog=lambda: ready, export_context_is_current=current,
                         prepare_learning_bundle_preview=lambda *_args, **_kwargs: plan,
                         format_visual_bundle_preview=lambda *_args, **_kwargs: "Reviewed ZIP",
                         current_configured_secrets=tuple, _contains_configured_secret=lambda *_: False,
@@ -4401,8 +4565,8 @@ class ScopeTests(unittest.TestCase):
                         zip_preview_translator=lambda: lambda template: template,
                         filedialog=SimpleNamespace(asksaveasfilename=lambda **_: destination),
                         root=None, tk=None, ttk=None, save_package_preview=save,
-                        verify_exported_bytes=lambda *_: readback, record_recent_project=recent,
-                        update_ai_buttons=Mock(),
+                        verify_exported_bytes=readback_result, record_recent_project=recent,
+                        remember_exported_visual_projects=remember, update_ai_buttons=Mock(),
                     )
                     exec(compiled, env)
                     env["make_export"]()(report=env["report_learning_zip_export"])
@@ -4411,6 +4575,10 @@ class ScopeTests(unittest.TestCase):
                     self.assertIn(expected, local.set.call_args.args[0])
                     self.assertEqual(save.call_count, writes)
                     self.assertEqual(recent.call_count, int(ready and confirmed and readback == "verified"))
+                    if ready and confirmed and readback == "verified":
+                        remember.assert_called_once_with((included,), data)
+                    else:
+                        remember.assert_not_called()
 
             # The log-only path asks with translated captions and opaque file facts.
             log_destination = Path(directory) / "colour {0} 審核.json"
@@ -4747,6 +4915,7 @@ class ScopeTests(unittest.TestCase):
 
         cases = (
             ("locale saved", True, False, True, True, True, True),
+            ("locale saved on imitate", True, False, True, True, True, True),
             ("locale save unavailable", True, False, True, False, True, True),
             ("consent revoked", True, True, False, True, False, False),
             ("consent revoke not saved", True, True, False, False, False, False),
@@ -4776,6 +4945,7 @@ class ScopeTests(unittest.TestCase):
 
                 disk = Mock(side_effect=persist)
                 root = object()
+                active_page = {"locale saved": "learning_data", "locale saved on imitate": "imitate"}.get(name, "home")
                 env = dict(
                     persisted_language=None,
                     _display_language_code_for_name=scope_module._display_language_code_for_name,
@@ -4797,7 +4967,7 @@ class ScopeTests(unittest.TestCase):
                     root=root, dialog=dialog, desktop_theme=theme, desktop_shell=shell,
                     imitate_layout=Mock(), reflow_imitate_layout=Mock(),
                     refresh_monitor_presentation=Mock(), show_home_panel=Mock(),
-                    active_page="learning_data" if name == "locale saved" else "home",
+                    active_page=active_page, refresh_imitation_guidance=Mock(),
                     model=SimpleNamespace(sample_count=11, ready=False), refresh_learning_summary=Mock(),
                 )
                 exec(compiled, env)
@@ -4819,7 +4989,8 @@ class ScopeTests(unittest.TestCase):
                 controller.refresh.assert_called_once_with()
                 theme.apply_desktop_theme.assert_called_once_with(root, locale="zh-HK")
                 shell.refresh_text.assert_called_once_with("zh-HK")
-                self.assertEqual(env["refresh_learning_summary"].call_count, int(name == "locale saved"))
+                self.assertEqual(env["refresh_learning_summary"].call_count, int(active_page == "learning_data"))
+                self.assertEqual(env["refresh_imitation_guidance"].call_count, int(active_page == "imitate"))
                 dialog.destroy.assert_called_once_with()
 
     def test_both_manual_update_entries_leave_the_language_to_the_dialog(self):
@@ -5718,6 +5889,16 @@ class ScopeTests(unittest.TestCase):
                                     for target in node.targets)]
         self.assertEqual(len(gate_calls), 1)
         self.assertEqual(len(gate_assignments), 1)
+        visual_gate = next(node for node in state_gate.body
+                           if isinstance(node, ast.If) and isinstance(node.test, ast.Name)
+                           and node.test.id == "selected_visual_projects")
+        self.assertEqual(ast.unparse(visual_gate.body[0]),
+                         "remember_exported_visual_projects(selected_visual_projects, package_data)")
+        direct = nested["export_visual_project"]
+        direct_gate = next(node for node in direct.body if isinstance(node, ast.If)
+                           and ast.unparse(node.test) == "readback == 'verified'")
+        self.assertEqual(ast.unparse(direct_gate.body[0]),
+                         "remember_exported_visual_projects((project,), plan.data)")
         model_gate = next(node for node in state_gate.body
                           if isinstance(node, ast.If) and isinstance(node.test, ast.Name)
                           and node.test.id == "include_play_style")
@@ -8206,12 +8387,17 @@ class ScopeTests(unittest.TestCase):
 
     def _bind_app_close(self, namespace, *, real_close=False):
         # OpenAI-Codex_SourceCode01: bind the real callbacks without starting Tk.
+        from shadowplayer_worker.app.visual_close import VisualSaveHistory
+
+        namespace.setdefault("visual_projects", {})
+        namespace.setdefault("visual_save_history", VisualSaveHistory())
         module = ast.parse(inspect.getsource(scope_module.main))
         main = next(node for node in module.body if isinstance(node, ast.FunctionDef))
         functions = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
         names = [
-            "current_learning_fingerprint", "learning_close_state", "learning_close_warning",
-            "request_app_close", "revoke_notice_acceptance",
+            "current_learning_fingerprint", "current_visual_close_state",
+            "learning_close_state", "learning_close_warning", "request_app_close",
+            "revoke_notice_acceptance",
         ]
         if real_close:
             names.append("close_app")
@@ -8229,6 +8415,7 @@ class ScopeTests(unittest.TestCase):
 
     def test_main_close_discloses_only_unsaved_or_in_progress_learning(self):
         from shadowplayer_worker.app.learning_close import LearningSaveHistory, learning_fingerprint
+        from shadowplayer_worker.app.visual_close import VisualSaveHistory, VisualSaveSnapshot
 
         prefix = "Closing ShadowPlayer will discard the following data."
         footer = "Choose Cancel to keep working or OK to discard and close."
@@ -8236,8 +8423,23 @@ class ScopeTests(unittest.TestCase):
             "Samples in the unsaved demonstration — 1",
             "This demonstration is not trained yet. Return to Teach to review it.",
         )
+        unsaved_visual = (
+            "Visual teaching projects with unsaved changes — 1",
+            "Examples in those projects — 1",
+        )
+        unknown_visual = ("ShadowPlayer could not verify whether the visual teaching projects were saved.",)
         cases = {
             "empty": (),
+            "visual empty": (),
+            "visual saved": (),
+            "visual cancel": unsaved_visual,
+            "visual close": unsaved_visual,
+            "visual changed": unsaved_visual,
+            "visual workspace changed": unsaved_visual,
+            "visual unknown": unknown_visual,
+            "visual unknown changed": unknown_visual,
+            "visual unknown replaced": unknown_visual,
+            "visual snapshot error": unknown_visual,
             "unsaved cancel": untrained,
             "unsaved close": untrained,
             "stale learning": untrained,
@@ -8272,8 +8474,25 @@ class ScopeTests(unittest.TestCase):
                         )
                     else:
                         history.observe_load(checkpoint)
-                elif details and scenario not in ("active", "unverified"):
+                elif details and scenario not in ("active", "unverified") and not scenario.startswith("visual "):
                     model.record(0, 0, 25, -1)
+
+                project = VisualTeachingProject()
+                projects = {}
+                visual_history = VisualSaveHistory()
+                if scenario.startswith("visual "):
+                    projects["synthetic project"] = project
+                    if scenario != "visual empty":
+                        rows = self._visual_checkpoint_rows("Menu")
+                        project.replace_examples(rows)
+                        if scenario == "visual saved":
+                            self.assertIs(visual_history.remember((project,), (rows,)), True)
+                if scenario.startswith("visual unknown"):
+                    visual_history = Mock()
+                    visual_history.snapshot.side_effect = lambda _: VisualSaveSnapshot(None, None, (), object())
+                if scenario == "visual snapshot error":
+                    visual_history = Mock()
+                    visual_history.snapshot.side_effect = ValueError("synthetic fingerprint error")
 
                 root = SimpleNamespace(winfo_exists=lambda: 1, destroy=Mock())
                 workspace = Mock(confirm_pending_close=Mock(return_value=True))
@@ -8292,6 +8511,7 @@ class ScopeTests(unittest.TestCase):
                     frame_search_page_revision=0, workspace_panel=workspace,
                     close_confirmation_active=[False], native_messagebox=SimpleNamespace(askokcancel=prompt),
                     language=SimpleNamespace(text=translate), update_state=Mock(),
+                    visual_projects=projects, visual_save_history=visual_history,
                     clear_frame_search=Mock(), clear_visual_evaluation=Mock(), clear_source_policy=Mock(),
                     clear_historical_session=Mock(), stop_active_practice=Mock(), close_teach_round_dialog=Mock(),
                     invalidate_comparison_view=Mock(), scope_check_loop=Mock(), clear=Mock(),
@@ -8306,13 +8526,21 @@ class ScopeTests(unittest.TestCase):
                 def confirm_learning(*_args, **_kwargs):
                     if scenario == "stale learning":
                         model.record(1, 10, 25, 1)
+                    if scenario in ("visual changed", "visual unknown changed"):
+                        project.replace_examples(self._visual_checkpoint_rows("Edited"))
+                    if scenario == "visual unknown replaced":
+                        replacement = VisualTeachingProject()
+                        replacement.replace_examples(project.examples)
+                        projects["synthetic project"] = replacement
                     if scenario == "reentrant close":
                         close()
-                    return scenario not in ("unsaved cancel", "reentrant close")
+                    return scenario not in ("unsaved cancel", "reentrant close", "visual cancel")
 
                 def confirm_workspace():
                     if scenario == "stale workspace":
                         model.record(1, 10, 25, 1)
+                    if scenario == "visual workspace changed":
+                        project.replace_examples(self._visual_checkpoint_rows("Edited"))
                     return True
 
                 prompt.side_effect = confirm_learning
@@ -8329,11 +8557,15 @@ class ScopeTests(unittest.TestCase):
                 else:
                     prompt.assert_not_called()
                 workspace.confirm_pending_changes.assert_not_called()
-                if scenario in ("unsaved cancel", "stale learning", "reentrant close"):
+                denied_before_workspace = (
+                    "unsaved cancel", "stale learning", "reentrant close", "visual cancel",
+                    "visual changed", "visual unknown changed", "visual unknown replaced",
+                )
+                if scenario in denied_before_workspace:
                     workspace.confirm_pending_close.assert_not_called()
                 else:
                     workspace.confirm_pending_close.assert_called_once_with()
-                if scenario in ("unsaved cancel", "stale learning", "stale workspace", "reentrant close"):
+                if scenario in (*denied_before_workspace, "stale workspace", "visual workspace changed"):
                     root.destroy.assert_not_called()
                     namespace["update_state"].stop.assert_not_called()
                     namespace["clear"].assert_not_called()
@@ -8346,7 +8578,8 @@ class ScopeTests(unittest.TestCase):
         from shadowplayer_worker.app.learning_close import LearningSaveHistory, learning_fingerprint
 
         for scenario in ("cancel", "truthy", "stale prompt", "learning cancel", "stale learning",
-                         "workspace cancel", "stale workspace", "storage failed", "success"):
+                         "visual cancel", "stale visual", "workspace cancel", "stale workspace",
+                         "storage failed", "success"):
             with self.subTest(scenario=scenario):
                 calls = []
                 draft = "unsaved synthetic draft"
@@ -8357,7 +8590,13 @@ class ScopeTests(unittest.TestCase):
                 model = PlayStyle()
                 if scenario in ("learning cancel", "stale learning"):
                     model.record(0, 0, 25, -1)
+                visual = VisualTeachingProject()
+                visual_projects = {}
+                if scenario in ("visual cancel", "stale visual"):
+                    visual.replace_examples(self._visual_checkpoint_rows("Menu"))
+                    visual_projects["synthetic project"] = visual
                 namespace = {
+                    "visual_projects": visual_projects,
                     "frame_search_page_revision": 4,
                     "linux_storage_disabled": False,
                     "root": root,
@@ -8386,7 +8625,9 @@ class ScopeTests(unittest.TestCase):
                     calls.append("learning")
                     if scenario == "stale learning":
                         model.record(1, 10, 25, 1)
-                    return scenario != "learning cancel"
+                    if scenario == "stale visual":
+                        visual.replace_examples(self._visual_checkpoint_rows("Edited"))
+                    return scenario not in ("learning cancel", "visual cancel")
 
                 def confirm_workspace():
                     calls.append("workspace")
@@ -8421,6 +8662,16 @@ class ScopeTests(unittest.TestCase):
                     self.assertEqual(namespace["native_messagebox"].askokcancel.call_args.kwargs,
                                      {"parent": root, "default": "cancel"})
                     self.assertEqual(model.sample_count, 1 if scenario == "learning cancel" else 2)
+                elif scenario in ("visual cancel", "stale visual"):
+                    self.assertEqual(calls, ["notice", "learning"])
+                    workspace.confirm_pending_close.assert_not_called()
+                    question = namespace["native_messagebox"].askokcancel
+                    question.assert_called_once()
+                    self.assertEqual(question.call_args.kwargs, {"parent": root, "default": "cancel"})
+                    self.assertIn("Examples in those projects — 1", question.call_args.args[1])
+                    self.assertEqual(visual.examples, self._visual_checkpoint_rows(
+                        "Menu" if scenario == "visual cancel" else "Edited",
+                    ))
                 elif scenario in ("workspace cancel", "stale workspace"):
                     self.assertEqual(calls, ["notice", "workspace"])
                 else:

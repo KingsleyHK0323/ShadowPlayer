@@ -12,13 +12,13 @@ from math import isfinite
 import os
 from pathlib import Path, PurePosixPath
 import re
-import shutil
 import stat
 import sys
 import time
 import uuid
 
 from shadowplayer_worker.privacy.verified_storage import write_verified_exclusive
+from shadowplayer_worker.workspace.exclusive_move import rename_no_replace
 
 
 MAX_DATA_BYTES = 4 * 1024 * 1024
@@ -763,6 +763,135 @@ def _normalize_entry_paths(root: Path, paths, *, check_tree=True) -> tuple[Path,
     return candidates
 
 
+# OpenAI-Codex_SourceCode02: Keep rollback ownership separate from destination exclusion.
+def _transaction_stamp(path: Path) -> tuple[int, ...]:
+    info = path.lstat()
+    if (_stat_is_reparse_point(info) or not info.st_ino
+            or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))):
+        raise WorkspaceConflict("A transaction path is no longer an ordinary file or directory")
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_nlink, info.st_ctime_ns)
+
+
+def _transaction_directory(path: Path) -> tuple[int, ...]:
+    stamp = _transaction_stamp(path)
+    if not stat.S_ISDIR(stamp[2]) or path.resolve(strict=True) != path:
+        raise WorkspaceConflict("A transaction directory could not be verified")
+    return stamp[:3]
+
+
+class _RollbackUnavailable(WorkspaceConflict):
+    """An item exceeded the bounded effort available for rollback verification."""
+
+
+def _rollback_tree(
+    path: Path, expected=None, *, verify_contents: bool, staged_copy=False,
+) -> dict[Path, tuple]:
+    """Capture bounded metadata, with hashes only for copies and recovery records."""
+    parent = _transaction_directory(path.parent)
+    root_stamp = _transaction_stamp(path)
+    mounts = _recovery_nested_mounts(path) if stat.S_ISDIR(root_stamp[2]) else ()
+    tree = {}
+    remaining = MAX_FOLDER_BYTES
+
+    def visit(relative, depth):
+        nonlocal remaining
+        if len(tree) >= MAX_SCAN_ENTRIES or depth > _MAX_RECOVERY_DEPTH:
+            raise _RollbackUnavailable("A transaction tree exceeds the rollback scan limits")
+        if relative in mounts:
+            raise WorkspaceConflict("A transaction tree crosses a nested mount")
+        entry = path / relative
+        _reject_sensitive_name(entry.name)
+        before = _transaction_stamp(entry)
+        if before[0] != root_stamp[0]:
+            raise WorkspaceConflict("A transaction entry crossed filesystem boundaries")
+        # A rename can change the top entry's ctime. Compare it during each
+        # scan and retain it across rename for descendants only.
+        signature = before if relative.parts else before[:-1]
+        is_directory = stat.S_ISDIR(before[2])
+        known = None
+        if expected is not None:
+            known = expected.get(relative)
+            if known is None:
+                raise WorkspaceConflict("A transaction tree contains an unrecognized entry")
+            expected_signature, _digest = known
+            if staged_copy and is_directory:
+                # Directory timestamps changed as this transaction added children.
+                signature_to_check = signature[:3]
+                expected_signature = expected_signature[:3]
+            else:
+                signature_to_check = signature
+            if signature_to_check != expected_signature:
+                raise WorkspaceConflict("A transaction entry changed; its data was retained")
+        digest = None
+        if verify_contents and not is_directory:
+            if before[3] > remaining:
+                raise _RollbackUnavailable("A transaction tree exceeds the rollback byte limit")
+            flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            with os.fdopen(os.open(entry, flags), "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(opened.st_mode)
+                        or (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns)
+                        != (before[0], before[1], before[3], before[4])):
+                    raise WorkspaceConflict("A transaction file changed before it could be read")
+                hasher = hashlib.sha256()
+                unread = before[3]
+                while unread:
+                    chunk = stream.read(min(unread, 1024 * 1024))
+                    if not chunk:
+                        raise WorkspaceConflict("A transaction file changed while it was read")
+                    hasher.update(chunk)
+                    unread -= len(chunk)
+                if stream.read(1):
+                    raise WorkspaceConflict("A transaction file changed while it was read")
+                digest = hasher.hexdigest()
+            remaining -= before[3]
+        if known is not None and digest != known[1]:
+            raise WorkspaceConflict("A transaction file's contents changed")
+        tree[relative] = (signature, digest)
+        if is_directory:
+            with os.scandir(entry) as children:
+                for child in children:
+                    visit(relative / child.name, depth + 1)
+        if _transaction_stamp(entry) != before:
+            raise WorkspaceConflict("A transaction entry changed while it was checked")
+
+    visit(Path(), 0)
+    if expected is not None and tree.keys() != expected.keys():
+        raise WorkspaceConflict("A transaction tree is missing previously verified entries")
+    if _transaction_stamp(path) != root_stamp or _transaction_directory(path.parent) != parent:
+        raise WorkspaceConflict("A transaction directory changed while it was checked")
+    return tree
+
+
+def _snapshot_for_rollback(path: Path) -> dict[Path, tuple] | None:
+    try:
+        return _rollback_tree(path, verify_contents=False)
+    except (PermissionError, _RollbackUnavailable):
+        # A later failure cannot automatically move back an item whose
+        # metadata could not be captured within the scan limits.
+        return None
+
+
+def _move_back(
+    source: Path, destination: Path, tree, source_parent, destination_parent, *, verify_contents: bool,
+) -> None:
+    if (tree is None or _transaction_directory(source.parent) != source_parent
+            or _transaction_directory(destination.parent) != destination_parent):
+        raise WorkspaceConflict("A rollback entry or directory changed; its data was retained")
+    _rollback_tree(source, tree, verify_contents=verify_contents)
+    if (_transaction_directory(source.parent) != source_parent
+            or _transaction_directory(destination.parent) != destination_parent):
+        raise WorkspaceConflict("A rollback directory changed; its data was retained")
+    rename_no_replace(source, destination)
+
+
+def _remove_empty_transaction_directory(path: Path, identity) -> None:
+    if _transaction_directory(path) != identity:
+        raise WorkspaceConflict("A transaction directory changed; its data was retained")
+    path.rmdir()
+
 def plan_move_entries(
     root: str | os.PathLike[str], paths, destination_folder: str | os.PathLike[str],
 ) -> tuple[tuple[Path, Path], ...]:
@@ -799,7 +928,8 @@ def move_entries(
     canonical_root = normalize_root(root)
     plan = plan_move_entries(canonical_root, paths, destination_folder)
     stage = canonical_root / f".shadowplayer-batch-{uuid.uuid4().hex}"
-    stage.mkdir()
+    stage.mkdir(mode=0o700)
+    stage_identity = _transaction_directory(stage)
     staged = []
     committed = []
     try:
@@ -807,40 +937,52 @@ def move_entries(
             _assert_tree_has_no_links(source)
             _assert_not_sqlite_sidecar(target)
             slot = stage / f"item-{index:05d}"
-            os.rename(source, slot)
-            staged.append((source, slot, target))
-        for source, slot, target in staged:
+            source_parent = _transaction_directory(source.parent)
+            target_parent = _transaction_directory(target.parent)
+            source_stamp = _transaction_stamp(source)
+            tree = _snapshot_for_rollback(source)
+            if (_transaction_stamp(source) != source_stamp
+                    or _transaction_directory(source.parent) != source_parent
+                    or _transaction_directory(stage) != stage_identity):
+                raise WorkspaceConflict("A batch move directory changed")
+            rename_no_replace(source, slot)
+            staged.append((source, slot, target, tree, source_parent, target_parent))
+        for source, slot, target, tree, source_parent, target_parent in staged:
             _assert_not_sqlite_sidecar(target)
-            if target.exists() and target != source:
-                raise FileExistsError(target)
-            os.rename(slot, target)
-            committed.append((source, slot, target))
+            if (_transaction_directory(stage) != stage_identity
+                    or _transaction_directory(target.parent) != target_parent):
+                raise WorkspaceConflict("A batch move directory changed")
+            if tree is not None:
+                _rollback_tree(slot, tree, verify_contents=False)
+            rename_no_replace(slot, target)
+            committed.append((source, slot, target, tree, target_parent))
+        _remove_empty_transaction_directory(stage, stage_identity)
     except Exception as error:
-        rollback_errors = []
-        for source, slot, target in reversed(committed):
+        unreturned = {slot for _source, slot, _target, _tree, _parent in committed}
+        for _source, slot, target, tree, target_parent in reversed(committed):
             try:
-                if target.exists() and not slot.exists():
-                    os.rename(target, slot)
-            except OSError as rollback_error:
-                rollback_errors.append(rollback_error)
-        for source, slot, _target in reversed(staged):
+                _move_back(target, slot, tree, target_parent, stage_identity, verify_contents=False)
+            except (OSError, WorkspaceError):
+                continue
+            unreturned.remove(slot)
+        for source, slot, _target, tree, source_parent, _target_parent in reversed(staged):
+            if slot in unreturned:
+                continue
             try:
-                if slot.exists() and not source.exists():
-                    os.rename(slot, source)
-                elif slot.exists() and source.exists():
-                    rollback_errors.append(WorkspaceConflict(f"Both the original path and recovery slot exist: {source}"))
-                elif not source.exists():
-                    rollback_errors.append(WorkspaceConflict(f"Recovery copy remains at {slot}"))
-            except OSError as rollback_error:
-                rollback_errors.append(rollback_error)
-        if not rollback_errors:
-            stage.rmdir()
-        else:
-            raise WorkspaceConflict(
-                f"Batch move stopped; staged items were retained at {stage} because rollback was incomplete"
-            ) from error
-        raise
-    stage.rmdir()
+                _move_back(slot, source, tree, stage_identity, source_parent, verify_contents=False)
+            except (OSError, WorkspaceError):
+                unreturned.add(slot)
+        if not unreturned:
+            try:
+                _remove_empty_transaction_directory(stage, stage_identity)
+            except (OSError, WorkspaceError):
+                raise WorkspaceConflict(
+                    f"Batch move stopped; its staging directory was retained at {stage}"
+                ) from error
+            raise
+        raise WorkspaceConflict(
+            f"Batch move stopped; check the original and destination paths and the staging directory at {stage}"
+        ) from error
     return tuple(target for _source, target in plan)
 
 
@@ -855,7 +997,7 @@ def rename_entry(root: str | os.PathLike[str], path: str | os.PathLike[str], new
         return source
     if target.exists():
         raise FileExistsError(target)
-    os.rename(source, target)
+    rename_no_replace(source, target)
     return target
 
 
@@ -1013,27 +1155,66 @@ def _same_transfer_tree(source: Path, expected: tuple[TransferFileSnapshot, ...]
     return current == expected
 
 
-def _write_transfer_item(item: TransferItemPlan, target: Path) -> None:
+def _write_transfer_item(item: TransferItemPlan, target: Path, created: dict) -> None:
     if not _same_transfer_tree(item.source, item.files):
         raise WorkspaceConflict(f"The selected source changed after preflight: {item.source}")
     if item.is_directory:
         target.mkdir()
+        created[Path()] = (_transaction_stamp(target)[:-1], None)
         for node in item.files:
-            relative = PurePosixPath(node.relative)
-            destination = target.joinpath(*relative.parts)
+            relative = Path(*PurePosixPath(node.relative).parts)
+            destination = target / relative
+            if _transaction_directory(destination.parent) != created[relative.parent][0][:3]:
+                raise WorkspaceConflict("A staged copy directory changed")
             if node.is_directory:
                 destination.mkdir()
+                created[relative] = (_transaction_stamp(destination), None)
                 continue
-            source_file = item.source.joinpath(*relative.parts)
+            source_file = item.source / relative
             payload, snapshot = _validate_transfer_file(source_file)
             if snapshot != node.snapshot:
                 raise WorkspaceConflict(f"The selected source changed during import: {source_file}")
             _write_exclusive(destination, payload)
+            created[relative] = (_transaction_stamp(destination), snapshot.sha256)
     else:
         payload, snapshot = _validate_transfer_file(item.source)
         if not item.files or snapshot != item.files[0].snapshot:
             raise WorkspaceConflict(f"The selected source changed during import: {item.source}")
         _write_exclusive(target, payload)
+        created[Path()] = (_transaction_stamp(target)[:-1], snapshot.sha256)
+
+
+def _rollback_transfer(stage, stage_identity, destination_identity, staged, committed):
+    incomplete = False
+    for slot, target, tree in reversed(committed):
+        try:
+            _move_back(target, slot, tree, destination_identity, stage_identity, verify_contents=True)
+        except (OSError, WorkspaceError):
+            incomplete = True
+    if incomplete:
+        raise WorkspaceConflict("One or more published items could not be safely moved back")
+    if _transaction_directory(stage) != stage_identity:
+        raise WorkspaceConflict("The transfer staging directory changed")
+    if set(stage.iterdir()) != {slot for slot, _target, created in staged if created}:
+        raise WorkspaceConflict("The transfer staging directory contains unrecognized entries")
+    copies = [
+        (slot, _rollback_tree(slot, created, verify_contents=True, staged_copy=True))
+        for slot, _target, created in staged if created
+    ]
+    for slot, tree in copies:
+        for relative in sorted(tree, key=lambda entry: len(entry.parts), reverse=True):
+            entry = slot / relative
+            stamp, digest = tree[relative]
+            expected_parent = tree[relative.parent][0][:3] if relative.parts else stage_identity
+            if _transaction_directory(entry.parent) != expected_parent:
+                raise WorkspaceConflict("A staged copy directory changed")
+            if digest is None:
+                _remove_empty_transaction_directory(entry, stamp[:3])
+            else:
+                expected_stamp = stamp[:-1] if relative.parts else stamp
+                _rollback_tree(entry, {Path(): (expected_stamp, digest)}, verify_contents=True)
+                entry.unlink()
+    _remove_empty_transaction_directory(stage, stage_identity)
 
 
 def execute_import_plan(plan: WorkspaceTransferPlan) -> tuple[Path, ...]:
@@ -1053,22 +1234,29 @@ def execute_import_plan(plan: WorkspaceTransferPlan) -> tuple[Path, ...]:
             raise FileExistsError(target)
 
     stage = destination / f".shadowplayer-transfer-{uuid.uuid4().hex}"
-    stage.mkdir()
+    destination_identity = _transaction_directory(destination)
+    stage.mkdir(mode=0o700)
+    stage_identity = _transaction_directory(stage)
     staged = []
     committed = []
     try:
         for index, item in enumerate(plan.items):
+            if _transaction_directory(stage) != stage_identity:
+                raise WorkspaceConflict("The transfer staging directory changed")
             slot = stage / f"item-{index:05d}"
-            _write_transfer_item(item, slot)
-            staged.append((slot, destination / item.name))
+            created = {}
+            staged.append((slot, destination / item.name, created))
+            _write_transfer_item(item, slot, created)
         for item in plan.items:
             if not _same_transfer_tree(item.source, item.files):
                 raise WorkspaceConflict(f"The selected source changed before import commit: {item.source}")
-        for slot, target in staged:
-            if target.exists():
-                raise FileExistsError(target)
-            os.rename(slot, target)
-            committed.append((slot, target))
+        for slot, target, created in staged:
+            tree = _rollback_tree(slot, created, verify_contents=True, staged_copy=True)
+            if (_transaction_directory(stage) != stage_identity
+                    or _transaction_directory(destination) != destination_identity):
+                raise WorkspaceConflict("A transfer directory changed before publication")
+            rename_no_replace(slot, target)
+            committed.append((slot, target, tree))
         for item, target in zip(plan.items, targets):
             for node in item.files:
                 relative = PurePosixPath(node.relative)
@@ -1079,21 +1267,16 @@ def execute_import_plan(plan: WorkspaceTransferPlan) -> tuple[Path, ...]:
                 if not node.is_directory and database_path.suffix.casefold() == ".sqlite3":
                     from shadowplayer_worker.workspace import learning_workspace_store as store
                     store.validate_database_path(database_path)
+        _remove_empty_transaction_directory(stage, stage_identity)
     except Exception as error:
-        rollback_errors = []
-        for slot, target in reversed(committed):
-            try:
-                if target.exists() and not slot.exists():
-                    os.rename(target, slot)
-            except OSError as rollback_error:
-                rollback_errors.append(rollback_error)
-        if rollback_errors:
+        try:
+            _rollback_transfer(stage, stage_identity, destination_identity, staged, committed)
+        except (OSError, WorkspaceError):
             raise WorkspaceConflict(
-                f"Import stopped; staged copies were retained at {stage} because rollback was incomplete"
+                f"Import stopped; check the destination and staging directory at {stage} "
+                "because rollback was incomplete"
             ) from error
-        shutil.rmtree(stage)
         raise
-    stage.rmdir()
     return targets
 
 
@@ -1168,38 +1351,40 @@ def execute_export_plan(plan: WorkspaceExportPlan) -> tuple[Path, ...]:
             raise FileExistsError(destination / item.name)
 
     stage = destination / f".shadowplayer-transfer-{uuid.uuid4().hex}"
-    stage.mkdir()
+    destination_identity = _transaction_directory(destination)
+    stage.mkdir(mode=0o700)
+    stage_identity = _transaction_directory(stage)
     staged = []
     committed = []
     try:
         for index, item in enumerate(plan.items):
+            if _transaction_directory(stage) != stage_identity:
+                raise WorkspaceConflict("The transfer staging directory changed")
             slot = stage / f"item-{index:05d}"
-            _write_transfer_item(item, slot)
-            staged.append((slot, destination / item.name))
+            created = {}
+            staged.append((slot, destination / item.name, created))
+            _write_transfer_item(item, slot, created)
         for item in plan.items:
             if not _same_transfer_tree(item.source, item.files):
                 raise WorkspaceConflict(f"The workspace source changed before export commit: {item.source}")
-        for slot, target in staged:
+        for slot, target, created in staged:
             _assert_not_sqlite_sidecar(target)
-            if target.exists():
-                raise FileExistsError(target)
-            os.rename(slot, target)
-            committed.append((slot, target))
+            tree = _rollback_tree(slot, created, verify_contents=True, staged_copy=True)
+            if (_transaction_directory(stage) != stage_identity
+                    or _transaction_directory(destination) != destination_identity):
+                raise WorkspaceConflict("A transfer directory changed before publication")
+            rename_no_replace(slot, target)
+            committed.append((slot, target, tree))
+        _remove_empty_transaction_directory(stage, stage_identity)
     except Exception as error:
-        rollback_errors = []
-        for slot, target in reversed(committed):
-            try:
-                if target.exists() and not slot.exists():
-                    os.rename(target, slot)
-            except OSError as rollback_error:
-                rollback_errors.append(rollback_error)
-        if rollback_errors:
+        try:
+            _rollback_transfer(stage, stage_identity, destination_identity, staged, committed)
+        except (OSError, WorkspaceError):
             raise WorkspaceConflict(
-                f"Export stopped; staged copies were retained at {stage} because rollback was incomplete"
+                f"Export stopped; check the destination and staging directory at {stage} "
+                "because rollback was incomplete"
             ) from error
-        shutil.rmtree(stage)
         raise
-    stage.rmdir()
     return tuple(destination / item.name for item in plan.items)
 
 
@@ -1454,7 +1639,8 @@ def trash_entries(root: str | os.PathLike[str], paths, *, expected=None) -> tupl
     nested_mounts = _recovery_nested_mounts(canonical_root)
     trash = _trash_directory(canonical_root)
     bucket = trash / uuid.uuid4().hex
-    bucket.mkdir()
+    bucket.mkdir(mode=0o700)
+    bucket_identity = _transaction_directory(bucket)
     manifest = bucket / "restore.json"
     entries = [
         {
@@ -1475,8 +1661,14 @@ def trash_entries(root: str | os.PathLike[str], paths, *, expected=None) -> tupl
                                       nested_mounts, len(before_move)) != before_move:
                 raise RecoveryConflict("The selected recovery entry changed before the move")
             stored = bucket / entry["stored_name"]
-            os.rename(source, stored)
-            moved.append((source, stored, entry))
+            source_parent = _transaction_directory(source.parent)
+            tree = _snapshot_for_rollback(source)
+            if (_transaction_directory(bucket) != bucket_identity
+                    or _capture_recovery_item(canonical_root, relative, plan.root_identity[0],
+                                              nested_mounts, len(before_move)) != before_move):
+                raise RecoveryConflict("The selected recovery entry changed before the move")
+            rename_no_replace(source, stored)
+            moved.append((source, stored, entry, tree, source_parent))
         if len(entries) == 1:
             metadata = {
                 "schema": TRASH_SCHEMA,
@@ -1492,35 +1684,39 @@ def trash_entries(root: str | os.PathLike[str], paths, *, expected=None) -> tupl
             }
         _write_exclusive(manifest, json.dumps(metadata, ensure_ascii=False).encode("utf-8"))
     except Exception as error:
-        rollback_errors = []
-        for source, stored, _entry in reversed(moved):
+        incomplete = False
+        remaining = []
+        for source, stored, entry, tree, source_parent in reversed(moved):
             try:
-                if stored.exists() and not source.exists():
-                    os.rename(stored, source)
-                elif stored.exists() and source.exists():
-                    rollback_errors.append(WorkspaceConflict(f"Both the original path and recovery slot exist: {source}"))
-                elif not source.exists():
-                    rollback_errors.append(WorkspaceConflict(f"Recovery item is missing from {stored}"))
-            except OSError as rollback_error:
-                rollback_errors.append(rollback_error)
-        if not rollback_errors:
-            manifest.unlink(missing_ok=True)
-            bucket.rmdir()
-        else:
-            remaining = [
-                entry for _source, stored, entry in moved if stored.exists()
-            ]
+                _move_back(stored, source, tree, bucket_identity, source_parent, verify_contents=False)
+            except (OSError, WorkspaceError):
+                incomplete = True
+                try:
+                    if tree is not None and _transaction_directory(bucket) == bucket_identity:
+                        _rollback_tree(stored, tree, verify_contents=False)
+                        remaining.append(entry)
+                except (OSError, WorkspaceError):
+                    continue
+        if not incomplete:
+            try:
+                _remove_empty_transaction_directory(bucket, bucket_identity)
+            except (OSError, WorkspaceError):
+                incomplete = True
+        if incomplete:
             if remaining:
                 metadata = {
                     "schema": TRASH_BATCH_SCHEMA,
                     "deleted_ns": time.time_ns(),
-                    "entries": remaining,
+                    "entries": list(reversed(remaining)),
                 }
-                _write_exclusive(
-                    manifest, json.dumps(metadata, ensure_ascii=False).encode("utf-8"),
-                )
+                try:
+                    if _transaction_directory(bucket) == bucket_identity:
+                        _write_exclusive(manifest, json.dumps(metadata, ensure_ascii=False).encode("utf-8"))
+                except (OSError, WorkspaceError):
+                    # An independently created record remains untouched.
+                    pass
             raise WorkspaceConflict(
-                f"Recovery move stopped; recoverable items remain in {bucket} because rollback was incomplete"
+                f"Recovery move stopped; check the original paths and the recovery bucket at {bucket}"
             ) from error
         raise
     return sources
@@ -1632,6 +1828,26 @@ def _replace_recovery_manifest(path: Path, record: dict, *, expected_bytes: byte
         _remove_owned_stage(temporary, temporary_identity)
 
 
+def _checked_recovery_manifest(manifest: Path, payload: bytes) -> dict:
+    tree = _rollback_tree(manifest, verify_contents=True)
+    if tree[Path()][1] != hashlib.sha256(payload).hexdigest():
+        raise WorkspaceConflict("Recovery metadata changed during restore")
+    return tree
+
+
+def _finish_recovery_bucket(bucket, bucket_identity, manifest, manifest_tree):
+    if (_transaction_directory(bucket) != bucket_identity
+            or set(bucket.iterdir()) != {manifest}
+            or _rollback_tree(manifest, verify_contents=True) != manifest_tree):
+        raise WorkspaceConflict("The recovery bucket changed; its contents were retained")
+    manifest.unlink()
+    try:
+        _remove_empty_transaction_directory(bucket, bucket_identity)
+    except (OSError, WorkspaceError):
+        # The restore is committed. A concurrent addition must stay in place.
+        pass
+
+
 def restore_recoverable_item(
     root: str | os.PathLike[str], bucket_id: str, relative_path: str,
 ) -> Path:
@@ -1642,6 +1858,8 @@ def restore_recoverable_item(
     if _is_reparse_point(manifest):
         raise WorkspaceError("The recovery record is not a regular app file")
     manifest_bytes = manifest.read_bytes()
+    manifest_tree = _checked_recovery_manifest(manifest, manifest_bytes)
+    bucket_identity = _transaction_directory(bucket)
     record = json.loads(manifest_bytes.decode("utf-8"))
     entries = _restore_entries_from_record(record)
     wanted = PurePosixPath(relative_path)
@@ -1671,16 +1889,21 @@ def restore_recoverable_item(
     if destination.suffix.casefold() == ".sqlite3":
         _assert_no_sqlite_sidecars(stored)
 
-    if _is_reparse_point(manifest) or manifest.read_bytes() != manifest_bytes:
+    destination_parent = _transaction_directory(destination.parent)
+    stored_stamp = _transaction_stamp(stored)
+    tree = _snapshot_for_rollback(stored)
+    if (_transaction_stamp(stored) != stored_stamp
+            or _transaction_directory(bucket) != bucket_identity
+            or _rollback_tree(manifest, verify_contents=True) != manifest_tree):
         raise WorkspaceConflict("Recovery metadata changed before restore; the item remains recoverable")
 
-    os.rename(stored, destination)
+    rename_no_replace(stored, destination)
     try:
-        if _is_reparse_point(manifest) or manifest.read_bytes() != manifest_bytes:
+        if (_transaction_directory(bucket) != bucket_identity
+                or _rollback_tree(manifest, verify_contents=True) != manifest_tree):
             raise WorkspaceConflict("Recovery metadata changed during restore; the item remains recoverable")
         if record.get("schema") == TRASH_SCHEMA:
-            manifest.unlink()
-            bucket.rmdir()
+            _finish_recovery_bucket(bucket, bucket_identity, manifest, manifest_tree)
         else:
             remaining = [entry for i, entry in enumerate(record["entries"]) if i != index]
             if remaining:
@@ -1688,15 +1911,13 @@ def restore_recoverable_item(
                 updated["entries"] = remaining
                 _replace_recovery_manifest(manifest, updated, expected_bytes=manifest_bytes)
             else:
-                manifest.unlink()
-                bucket.rmdir()
+                _finish_recovery_bucket(bucket, bucket_identity, manifest, manifest_tree)
     except Exception as error:
         try:
-            if destination.exists() and not stored.exists():
-                os.rename(destination, stored)
-        except OSError as rollback_error:
+            _move_back(destination, stored, tree, destination_parent, bucket_identity, verify_contents=False)
+        except (OSError, WorkspaceError) as rollback_error:
             raise WorkspaceConflict(
-                f"The item was restored to {destination}, but recovery metadata could not be updated; original bytes remain present"
+                f"Restore stopped; check {destination} and the recovery bucket at {bucket}"
             ) from rollback_error
         raise WorkspaceConflict("Restore was rolled back because recovery metadata could not be updated") from error
     return destination
@@ -1716,17 +1937,21 @@ def undo_last_delete(root: str | os.PathLike[str]) -> Path:
         if _is_reparse_point(manifest):
             continue
         try:
-            record = json.loads(manifest.read_text(encoding="utf-8"))
+            manifest_bytes = manifest.read_bytes()
+            record = json.loads(manifest_bytes.decode("utf-8"))
             if isinstance(record, dict) and record.get("schema") in {TRASH_SCHEMA, TRASH_BATCH_SCHEMA}:
                 if type(record.get("deleted_ns")) is not int:
                     continue
                 _restore_entries_from_record(record)
-                candidates.append((int(record["deleted_ns"]), bucket, record))
+                candidates.append((int(record["deleted_ns"]), bucket, record, manifest_bytes))
         except (OSError, ValueError, TypeError, KeyError):
             continue
     if not candidates:
         raise WorkspaceError("There is no recoverable deletion in this workspace")
-    _, bucket, record = max(candidates, key=lambda item: item[0])
+    _, bucket, record, manifest_bytes = max(candidates, key=lambda item: item[0])
+    manifest = bucket / "restore.json"
+    manifest_tree = _checked_recovery_manifest(manifest, manifest_bytes)
+    bucket_identity = _transaction_directory(bucket)
     record_entries = _restore_entries_from_record(record)
     restore_plan = []
     targets = set()
@@ -1763,25 +1988,28 @@ def undo_last_delete(root: str | os.PathLike[str]) -> Path:
     restored = []
     try:
         for stored, destination in restore_plan:
-            if destination.exists():
-                raise FileExistsError(destination)
-            os.rename(stored, destination)
-            restored.append((stored, destination))
+            destination_parent = _transaction_directory(destination.parent)
+            stored_stamp = _transaction_stamp(stored)
+            tree = _snapshot_for_rollback(stored)
+            if (_transaction_stamp(stored) != stored_stamp
+                    or _transaction_directory(bucket) != bucket_identity
+                    or _rollback_tree(manifest, verify_contents=True) != manifest_tree):
+                raise WorkspaceConflict("Recovery metadata changed before restore")
+            rename_no_replace(stored, destination)
+            restored.append((stored, destination, tree, destination_parent))
+        _finish_recovery_bucket(bucket, bucket_identity, manifest, manifest_tree)
     except Exception as error:
-        rollback_errors = []
-        for stored, destination in reversed(restored):
+        incomplete = False
+        for stored, destination, tree, destination_parent in reversed(restored):
             try:
-                if destination.exists() and not stored.exists():
-                    os.rename(destination, stored)
-            except OSError as rollback_error:
-                rollback_errors.append(rollback_error)
-        if rollback_errors:
+                _move_back(destination, stored, tree, destination_parent, bucket_identity, verify_contents=False)
+            except (OSError, WorkspaceError):
+                incomplete = True
+        if incomplete:
             raise WorkspaceConflict(
-                f"Restore stopped; the recovery bucket remains at {bucket} because rollback was incomplete"
+                f"Restore stopped; check the original paths and the recovery bucket at {bucket}"
             ) from error
         raise
-    (bucket / "restore.json").unlink()
-    bucket.rmdir()
     return restore_plan[0][1]
 
 

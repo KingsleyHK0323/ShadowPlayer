@@ -615,11 +615,20 @@ class LinuxX11Client:
             details = self.window_details(handle)
             if details is None:
                 return False
+            # OpenAI-Codex_SourceCode03: bind the focus request to the verified window.
+            focus_error = False
+
+            def on_error(_failure, _request):
+                nonlocal focus_error
+                focus_error = True
+                return True
+
             self._display.set_input_focus(
-                self._X.RevertToParent, self._window(handle), self._X.CurrentTime,
+                focus=self._window(handle), revert_to=self._X.RevertToParent,
+                time=self._X.CurrentTime, onerror=on_error,
             )
             self._display.sync()
-            return self.foreground_window_id() == handle
+            return not focus_error and self.foreground_window_id() == handle
         except Exception:
             return False
 

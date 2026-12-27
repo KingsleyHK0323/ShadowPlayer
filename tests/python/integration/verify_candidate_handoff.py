@@ -1,6 +1,7 @@
 """Bind a synthetic updater handoff to the exact hosted installation artifacts.
 
 OpenAI-Codex_GitHubREPOManager02
+OpenAI-Codex_SourceCode03
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import re
 import stat
 import sys
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 
 REPOSITORY = "KingsleyHK0323/ShadowPlayer"
@@ -30,6 +32,10 @@ REPARSE_POINT = 0x400
 
 class ProofError(RuntimeError):
     """The hosted handoff could not be proven."""
+
+
+class UnprotectedRunnerTemp(ProofError):
+    """The Linux runner cannot host a protected native handoff."""
 
 
 @dataclass(frozen=True)
@@ -168,6 +174,20 @@ def _expect_consent_denial(updates, operation):
     raise ProofError("The updater accepted a refused operation.")
 
 
+def _check_offer(updates, service, config, kind, transport, expected, handoff_started):
+    def check(consent):
+        return service.check(CURRENT_TAG, platform=config.platform, channel="snapshot",
+                             kind=kind, consent=consent)
+
+    _expect_consent_denial(updates, lambda: check(False))
+    _require(transport.requests == 0 and not handoff_started())
+    offer = check(True)
+    expected_offer = updates.Offer(CANDIDATE_TAG, CANDIDATE_VERSION, "snapshot", config.platform, kind,
+                                   expected.name, expected.size, expected.sha256, expected.url)
+    _require(type(offer) is updates.Offer and offer == expected_offer and transport.requests == 2)
+    return offer
+
+
 def _prove(updates, runner_temp, config, kind, transport, expected):
     calls = []
     handoff = object()
@@ -180,16 +200,8 @@ def _prove(updates, runner_temp, config, kind, transport, expected):
 
     service = updates.UpdateService(transport=transport, launcher=spy)
 
-    def check(consent):
-        return service.check(CURRENT_TAG, platform=config.platform, channel="snapshot",
-                             kind=kind, consent=consent)
-
-    _expect_consent_denial(updates, lambda: check(False))
-    _require(transport.requests == 0 and not calls)
-    offer = check(True)
-    expected_offer = updates.Offer(CANDIDATE_TAG, CANDIDATE_VERSION, "snapshot", config.platform, kind,
-                                   expected.name, expected.size, expected.sha256, expected.url)
-    _require(type(offer) is updates.Offer and offer == expected_offer and transport.requests == 2)
+    offer = _check_offer(updates, service, config, kind, transport, expected, lambda: bool(calls))
+    _require(not calls)
 
     with TemporaryDirectory(prefix="shadowplayer-candidate-handoff-", dir=runner_temp) as scratch:
         destination = Path(scratch)
@@ -214,6 +226,110 @@ def _prove(updates, runner_temp, config, kind, transport, expected):
         _require(transport.requests == 3 and len(calls) == (0 if kind == "tar" else 1)
                  and list(destination.iterdir()) == [expected_path])
     return expected
+
+
+def _require_linux_temp(runner_temp, uid):
+    for directory in (runner_temp, *runner_temp.parents):
+        info = directory.lstat()
+        if (uid == 0 or not stat.S_ISDIR(info.st_mode)
+                or info.st_uid not in (0, uid) or info.st_mode & 0o022):
+            raise UnprotectedRunnerTemp("The Linux runner temporary directory is not protected.")
+
+
+def _windows_write_open_error(path):
+    """Query Windows sharing by requesting write access without changing the file."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True, winmode=0x00000800)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+
+    # GENERIC_WRITE, share read/write/delete, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL.
+    handle = create(str(path), 0x40000000, 0x0007, None, 3, 0x0080, None)
+    if handle == ctypes.c_void_p(-1).value:
+        return ctypes.get_last_error()
+    _require(handle and close(handle))
+    return None
+
+
+def _prove_native(updates, runner_temp, config, kind, transport, expected):
+    windows = (config.platform, kind, sys.platform, os.name) == ("windows", "setup", "win32", "nt")
+    linux = (config.platform, kind, sys.platform, os.name) == ("linux", "deb", "linux", "posix")
+    _require(windows or linux)
+    if linux:
+        uid = os.geteuid()
+        _require_linux_temp(runner_temp, uid)
+
+    with TemporaryDirectory(prefix="shadowplayer-native-handoff-", dir=runner_temp) as scratch:
+        destination = Path(scratch)
+        handoff = object()
+        handoff_allowed = False
+        popen_calls = 0
+
+        def observe(argv, *, shell, close_fds):
+            nonlocal popen_calls
+            popen_calls += 1
+            _require(handoff_allowed and popen_calls == 1)
+            _require(argv == expected_argv and shell is False and close_fds is True)
+            _require(_identity(path.lstat()) == file_identity and _measure(path) == expected)
+            if windows:
+                _require(_windows_write_open_error(path) == 32)  # ERROR_SHARING_VIOLATION
+            else:
+                folder = path.parent.lstat()
+                package = path.lstat()
+                _require(folder.st_uid == package.st_uid == uid
+                         and stat.S_IMODE(folder.st_mode) == 0o700
+                         and stat.S_IMODE(package.st_mode) == 0o600)
+            return handoff
+
+        with patch.object(updates.subprocess, "Popen", observe):
+            _require(updates.subprocess.Popen is observe)
+            service = updates.UpdateService(transport=transport)
+            _require(service.launcher is updates.launch_installer)
+            offer = _check_offer(updates, service, config, kind, transport, expected, lambda: popen_calls > 0)
+            _require(popen_calls == 0)
+            _expect_consent_denial(updates, lambda: service.download(offer, destination, consent=False))
+            _require(transport.requests == 2 and popen_calls == 0 and not list(destination.iterdir()))
+
+            verified = service.download(offer, destination, consent=True)
+            _require(type(verified) is updates.Verified and verified.offer is offer
+                     and not verified.manual_install_only and transport.requests == 3)
+            path = verified.path
+            _require(path.name == expected.name)
+            _plain_directory(path.parent)
+            file_identity = _identity(path.lstat())
+            if windows:
+                _require(path.parent.parent == destination and path.parent.name.startswith(".shadowplayer-update-")
+                         and list(destination.iterdir()) == [path.parent])
+                expected_argv = [str(path)]
+                _require(_windows_write_open_error(path) is None)
+            else:
+                # A private 0700 destination is used directly by the DEB download.
+                _require(path.parent == destination)
+                expected_argv = ["/usr/bin/xdg-open", str(path)]
+            _require(list(path.parent.iterdir()) == [path])
+            _expect_consent_denial(updates, lambda: service.install(verified, consent=False))
+            _require(popen_calls == 0 and _identity(path.lstat()) == file_identity)
+
+            handoff_allowed = True
+            _require(service.install(verified, consent=True) is handoff)
+            handoff_allowed = False
+            try:
+                service.install(verified, consent=True)
+            except updates.UpdateError:
+                pass
+            else:
+                raise ProofError("The updater reused the native handoff.")
+            _require(popen_calls == 1 and transport.requests == 3
+                     and _identity(path.lstat()) == file_identity and list(path.parent.iterdir()) == [path])
+            if windows:
+                _require(_windows_write_open_error(path) is None)
 
 
 def _host_inputs(environment, platform, isolated, no_bytecode, argv):
@@ -248,6 +364,9 @@ def _verify(updates, config, runner_temp, run, hashes):
         asset = packages[config.primary if kind == "deb" else config.secondary]
         transport = LocalTransport(root, packages, checksum, sums, asset)
         selected = _prove(updates, runner_temp, config, kind, transport, asset)
+        if kind in ("setup", "deb"):
+            native_transport = LocalTransport(root, packages, checksum, sums, asset)
+            _prove_native(updates, runner_temp, config, kind, native_transport, asset)
         receipts.append("|".join((source_sha, run_id, attempt, selected.name, str(selected.size), selected.sha256)))
     return receipts
 
@@ -261,6 +380,9 @@ def main():
         from shadowplayer_worker.app import update_service
 
         receipts = _verify(update_service, *inputs)
+    except UnprotectedRunnerTemp:
+        print("CANDIDATE_HANDOFF_FAILED_LINUX_TEMP_UNPROTECTED", file=sys.stderr)
+        return 1
     except Exception:
         print("CANDIDATE_HANDOFF_FAILED", file=sys.stderr)
         return 1

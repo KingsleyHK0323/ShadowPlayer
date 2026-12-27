@@ -798,6 +798,25 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "ShadowPlayer 無法確認目前的學習資料是否已儲存。",
         "ShadowPlayer 无法验证当前的学习数据是否已保存。",
     ),
+    # OpenAI-Codex_SourceCode05: keep visual-project warnings distinct from Teach counts.
+    "Visual teaching projects with unsaved changes — {0}": (
+        "Visual teaching projects with unsaved changes — {0}",
+        "有未儲存變更的視覺教學專案數 — {0}",
+        "有未儲存變更的視覺教學專案數 — {0}",
+        "有未保存更改的视觉教学项目数 — {0}",
+    ),
+    "Examples in those projects — {0}": (
+        "Examples in those projects — {0}",
+        "這些專案的範例總數 — {0}",
+        "這些專案的範例總數 — {0}",
+        "这些项目的示例总数 — {0}",
+    ),
+    "ShadowPlayer could not verify whether the visual teaching projects were saved.": (
+        "ShadowPlayer could not verify whether the visual teaching projects were saved.",
+        "ShadowPlayer 未能核實視覺教學專案是否已儲存。",
+        "ShadowPlayer 無法確認視覺教學專案是否已儲存。",
+        "ShadowPlayer 无法验证视觉教学项目是否已保存。",
+    ),
     "Choose Cancel to keep working or OK to discard and close.": (
         "Choose Cancel to keep working or OK to discard and close.",
         "選擇「取消」以繼續操作，或選擇「確定」以捨棄資料並關閉。",

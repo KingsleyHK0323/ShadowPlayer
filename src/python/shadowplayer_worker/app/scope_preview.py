@@ -5718,6 +5718,7 @@ def main(argv=None, *, _dpi_context_active=False):
     from shadowplayer_worker.app.display_choices import bind_display_choices
     from shadowplayer_worker.app.digit_strip_ui import DigitFrame, DigitStripPanel
     from shadowplayer_worker.app.learning_close import LearningSaveHistory, learning_fingerprint
+    from shadowplayer_worker.app.visual_close import VisualSaveHistory
     from shadowplayer_worker.app.learning_read_ui import (
         ZipReadBusy, ZipReadCancelled, ZipReadFailed, read_zip_responsively,
     )
@@ -6207,22 +6208,48 @@ def main(argv=None, *, _dpi_context_active=False):
             return "Open Teach to check supplementary teaching availability. Your existing examples are kept."
         return playstyle_imitation_guidance(model)
 
+    def pending_teach_guidance():
+        # OpenAI-Codex_SourceCode03: the active model can be empty while a round awaits review.
+        if pending_teach_outcome is not None and not getattr(model, "ready", False):
+            return supplementary_teach_guidance()
+        return ""
+
+    def unavailable_temporal_guidance():
+        if imitation_strategy.get() == "Temporal" and temporal_runtime_policy is None:
+            return ("Temporal remains selected but is unavailable. Imitate is disabled until a "
+                    "compatible temporal model is loaded; no PlayStyle fallback is used.")
+        return ""
+
     def current_imitation_guidance():
         # OpenAI-Codex_SourceCode01: keep the raw source for live language changes.
+        pending = pending_teach_guidance()
+        unavailable = unavailable_temporal_guidance()
+        if pending or unavailable:
+            return "\n".join(filter(None, (pending, unavailable)))
         if imitation_strategy.get() == "Temporal":
-            if temporal_policy is not None:
-                return "Temporal imitation is explicitly selected. It uses only sequential, labeled in-app Teach observations; unknown states stop."
-            return "Temporal remains selected but is unavailable. Imitate is disabled until a compatible temporal model is loaded; no PlayStyle fallback is used."
+            return ("Temporal imitation is explicitly selected. It uses only sequential, labeled "
+                    "in-app Teach observations; unknown states stop.")
         if not model.ready and model.sample_count:
             return supplementary_teach_guidance()
         return playstyle_imitation_guidance(model)
 
+    def refresh_imitation_guidance():
+        guidance = current_imitation_guidance()
+        # The display-language controller handles single messages from the source variable.
+        # Translate each registered message explicitly when both conditions are shown.
+        imitation_strategy_status.set(language.lines(guidance) if "\n" in guidance else guidance)
+
     def refresh_home_onboarding():
-        ready = getattr(model, "ready", False) is True
-        if not ready and getattr(model, "sample_count", 0):
+        temporal_selected = imitation_strategy.get() == "Temporal"
+        ready = (temporal_runtime_policy is not None if temporal_selected
+                 else getattr(model, "ready", False) is True)
+        pending = pending_teach_guidance()
+        unavailable = unavailable_temporal_guidance()
+        if pending or unavailable or (not ready and getattr(model, "sample_count", 0)):
             home_learning_intro.pack_forget()
             home_step_guidance.pack_forget()
-            home_step_hint.set(language.text(supplementary_teach_guidance()))
+            guidance = "\n".join(filter(None, (pending, unavailable))) or supplementary_teach_guidance()
+            home_step_hint.set(language.lines(guidance))
             return
         if not home_learning_intro.winfo_manager():
             home_learning_intro.pack(before=home_teach_link, anchor="w", pady=(4, 6))
@@ -6432,6 +6459,7 @@ def main(argv=None, *, _dpi_context_active=False):
     visual_controller_session = None
     visual_controller_after = None
     visual_projects = {"Visual project 1": VisualTeachingProject()}
+    visual_save_history = VisualSaveHistory()
     visual_project_number = 1
     screen_review_plan = None
     screen_review_snapshots = []
@@ -9439,7 +9467,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 teach_round_comparison_button.configure(
                     state=("normal" if comparison_ready else "disabled"),
                 )
-            imitation_strategy_status.set(current_imitation_guidance())
+            refresh_imitation_guidance()
         except Exception:
             return
 
@@ -10455,7 +10483,10 @@ def main(argv=None, *, _dpi_context_active=False):
             format_quality_summary(getattr(model, "teach_quality", None))
         )
         if sample_count == 0:
-            learning_summary.set("No samples are stored. Start Teach to record a new in-app Signal Catch demonstration.")
+            learning_summary.set(
+                pending_teach_guidance()
+                or "No samples are stored. Start Teach to record a new in-app Signal Catch demonstration."
+            )
         else:
             readiness = "ready to imitate" if ready else "not ready to imitate (needs at least 12 samples and two actions)"
             summary = f"{sample_count} samples · {readiness} · Source: {source}. Screenshots are not stored."
@@ -12191,7 +12222,7 @@ def main(argv=None, *, _dpi_context_active=False):
         temporal_strategy_button.configure(
             state=("normal" if temporal_available and not practice_active else "disabled"),
         )
-        imitation_strategy_status.set(current_imitation_guidance())
+        refresh_imitation_guidance()
 
     def apply_selected_imitation_policy():
         if imitate_controller is None:
@@ -15529,6 +15560,23 @@ def main(argv=None, *, _dpi_context_active=False):
             projects.append(project)
         return tuple(projects)
 
+    # OpenAI-Codex_SourceCode01: only live project instances can acquire a saved checkpoint.
+    def remember_installed_visual_projects(projects, included_groups):
+        installed_ids = {id(project) for project in visual_projects.values()}
+        if not projects or any(id(project) not in installed_ids for project in projects):
+            return False
+        return visual_save_history.remember(projects, included_groups)
+
+    def remember_exported_visual_projects(projects, verified_bytes):
+        from shadowplayer_worker.learning.learning_package import load_learning_project_bytes
+
+        try:
+            archive = load_learning_project_bytes(verified_bytes)
+            included_groups = visual_bundle_project_groups(archive)
+        except (OSError, ValueError, TypeError, RuntimeError, MemoryError):
+            return False
+        return remember_installed_visual_projects(projects, included_groups)
+
     def _install_visual_import(projects):
         nonlocal visual_project, visual_project_number
         if not projects:
@@ -15724,7 +15772,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 or learning_tabs.select() != str(visual_data_content)):
             report("Open the visual teaching projects tab before exporting its reviewed examples.")
             return
-        rows = tuple(visual_project.examples)
+        project = visual_project
+        rows = tuple(project.examples)
         if not rows:
             report("Record or load visual examples before exporting a visual bundle.")
             return
@@ -15813,6 +15862,8 @@ def main(argv=None, *, _dpi_context_active=False):
         if not export_context_is_current(watch, context):
             report("The confirmed visual bundle was written and byte-verified, but the active visual project changed during writing; recent projects were not updated.")
             return
+        if readback == "verified":
+            remember_exported_visual_projects((project,), plan.data)
         record_recent_project(path, 0)
         report(f"Exported the confirmed v6 visual bundle ({plan.size_bytes:,} bytes). Existing files were not overwritten.")
 
@@ -15914,6 +15965,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 + _safe_configured_text(str(error), current_configured_secrets())
             )
             return False
+        remember_installed_visual_projects(prepared, project_rows)
         invalidate_teach_round_state(
             "Visual learning projects were loaded. Pending supplement plans and undo were invalidated."
         )
@@ -17523,6 +17575,27 @@ def main(argv=None, *, _dpi_context_active=False):
         return True
 
     # OpenAI-Codex_SourceCode01
+    def current_visual_close_state():
+        from weakref import ref
+
+        projects = tuple(visual_projects.values())
+        try:
+            snapshot = visual_save_history.snapshot(projects)
+            if snapshot.unsaved_projects is not None and snapshot.unsaved_examples is not None:
+                return snapshot, ()
+        except Exception:
+            # A failed fingerprint still needs an explicit, revalidated discard.
+            pass
+
+        # Unknown contents still need a stable session witness before explicit discard.
+        try:
+            revisions = tuple((ref(project), project.recorder.revision) for project in projects)
+            if any(type(revision) is not int or revision < 0 for _project, revision in revisions):
+                raise ValueError("Invalid visual project revision")
+        except (AttributeError, MemoryError, RuntimeError, TypeError, ValueError):
+            return None, object()
+        return None, revisions
+
     def learning_close_state():
         fingerprint = current_learning_fingerprint()
         if fingerprint is unverifiable_learning_fingerprint:
@@ -17540,11 +17613,13 @@ def main(argv=None, *, _dpi_context_active=False):
             id(pending_teach_outcome), fallback,
         )
         return (fingerprint, missing, pending_teach_outcome is not None,
-                teach_round_active, round_state)
+                teach_round_active, round_state, current_visual_close_state())
 
     def learning_close_warning(learning_state):
-        fingerprint, missing, pending, active, _round_state = learning_state
-        if not (missing or pending or active):
+        fingerprint, missing, pending, active, _round_state, visual_state = learning_state
+        visual_snapshot, _visual_revisions = visual_state
+        if not (missing or pending or active or visual_snapshot is None
+                or visual_snapshot.unsaved_projects):
             return None
         translate = language.text
         lines = [translate("Closing ShadowPlayer will discard the following data.")]
@@ -17562,6 +17637,13 @@ def main(argv=None, *, _dpi_context_active=False):
             lines.append(translate("A Teach round is still in progress."))
         if "unverified" in missing:
             lines.append(translate("ShadowPlayer could not verify whether the current learning data was saved."))
+        if visual_snapshot is None:
+            lines.append(translate("ShadowPlayer could not verify whether the visual teaching projects were saved."))
+        elif visual_snapshot.unsaved_projects:
+            lines.append(translate("Visual teaching projects with unsaved changes — {0}").format(
+                visual_snapshot.unsaved_projects,
+            ))
+            lines.append(translate("Examples in those projects — {0}").format(visual_snapshot.unsaved_examples))
         lines.append(translate("Choose Cancel to keep working or OK to discard and close."))
         return "\n".join(lines)
 
@@ -17999,9 +18081,12 @@ def main(argv=None, *, _dpi_context_active=False):
             imitate_layout.after_idle(reflow_imitate_layout)
             refresh_monitor_presentation()
             show_home_panel()
-            if (language_changed and active_page == "learning_data"
-                    and model is not None and model.sample_count and not model.ready):
-                refresh_learning_summary()
+            if language_changed:
+                if active_page == "imitate":
+                    refresh_imitation_guidance()
+                elif (active_page == "learning_data" and model is not None
+                      and model.sample_count and not model.ready):
+                    refresh_learning_summary()
             dialog.destroy()
 
         footer = ttk.Frame(panel, style="Panel.TFrame")
@@ -18044,11 +18129,14 @@ def main(argv=None, *, _dpi_context_active=False):
             category = "unknown"
         source = str(Path(path).absolute()) if replacement_model is not None else None
         examples = review_examples_for_candidate(candidate) if replacement_model is not None else ()
+        included_groups = visual_bundle_project_groups(candidate) if projects else ()
         install_prepared_learning_state(
             base, replacement_model=replacement_model, replacement_temporal=replacement_temporal,
             replacement_examples=examples, source=source, category=category,
             projects=projects, clear_scope=True,
         )
+        if projects:
+            remember_installed_visual_projects(projects, included_groups)
         if replacement_model is not None:
             fingerprint = current_learning_fingerprint()
             if fingerprint is not unverifiable_learning_fingerprint:
@@ -22459,6 +22547,7 @@ def main(argv=None, *, _dpi_context_active=False):
             report("Visual project selection is invalid; no files were saved.")
             return
         selected_visual_names = tuple(name for name, _rows in selected_visual_snapshot)
+        selected_visual_projects = tuple(visual_projects[name] for name in selected_visual_names)
         visual_groups = tuple(rows for _name, rows in selected_visual_snapshot)
         wants_play_style = bool(export_training.get() or export_model.get())
         include_play_style = bool(wants_play_style and model is not None and model.ready)
@@ -22884,6 +22973,8 @@ def main(argv=None, *, _dpi_context_active=False):
             package_verified and export_context_is_current(data_watch, data_context)
         )
         if package_state_current:
+            if selected_visual_projects:
+                remember_exported_visual_projects(selected_visual_projects, package_data)
             if include_play_style:
                 model_source = str(package_path)
                 fingerprint = current_learning_fingerprint()

@@ -679,6 +679,60 @@ class TrainingLayoutTests(unittest.TestCase):
                 self.assertIn(cancel, translated[-1])
                 self.assertIn(ok, translated[-1])
 
+    def test_visual_project_close_warnings_keep_counts_and_uncertainty_separate(self):
+        # OpenAI-Codex_SourceCode05
+        from string import Formatter
+
+        from shadowplayer_worker.app import display_language as language, locale_practice
+
+        sources = (
+            "Visual teaching projects with unsaved changes — {0}",
+            "Examples in those projects — {0}",
+            "ShadowPlayer could not verify whether the visual teaching projects were saved.",
+        )
+        expected = {
+            "en-GB": sources,
+            "en-US": sources,
+            "zh-HK": (
+                "有未儲存變更的視覺教學專案數 — {0}",
+                "這些專案的範例總數 — {0}",
+                "ShadowPlayer 未能核實視覺教學專案是否已儲存。",
+            ),
+            "zh-TW": (
+                "有未儲存變更的視覺教學專案數 — {0}",
+                "這些專案的範例總數 — {0}",
+                "ShadowPlayer 無法確認視覺教學專案是否已儲存。",
+            ),
+            "zh-CN": (
+                "有未保存更改的视觉教学项目数 — {0}",
+                "这些项目的示例总数 — {0}",
+                "ShadowPlayer 无法验证视觉教学项目是否已保存。",
+            ),
+        }
+        keys = tuple(locale_practice.MESSAGES)
+        footer = keys.index("Choose Cancel to keep working or OK to discard and close.")
+        self.assertEqual(keys[footer - len(sources):footer], sources)
+        self.assertTrue(all(source in language.MESSAGES for source in sources))
+        formatter = Formatter()
+        for code, expected_lines in expected.items():
+            with self.subTest(language=code):
+                translated = tuple(language.text(source, code) for source in sources)
+                self.assertEqual(translated, expected_lines)
+                fields = tuple(
+                    [(name, spec, conversion) for _, name, spec, conversion in formatter.parse(line)
+                     if name is not None]
+                    for line in translated
+                )
+                self.assertEqual(fields, ([("0", "", None)], [("0", "", None)], []))
+                for projects, examples in ((0, 0), (1, 12), (2, 2048)):
+                    self.assertEqual(
+                        (translated[0].format(projects), translated[1].format(examples)),
+                        (expected_lines[0].replace("{0}", str(projects)),
+                         expected_lines[1].replace("{0}", str(examples))),
+                    )
+                self.assertEqual(translated[2].format(), expected_lines[2])
+
+
     def test_variable_refresh_keeps_english_source_and_disposes_trace(self):
         from shadowplayer_worker.app import display_language as language
 

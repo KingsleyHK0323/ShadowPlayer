@@ -1,12 +1,15 @@
 """Synthetic tests of the hosted package receipt and consent boundary.
 
 OpenAI-Codex_GitHubREPOManager02
+OpenAI-Codex_SourceCode03
 """
 
 import hashlib
 from pathlib import Path
+import stat
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -41,7 +44,8 @@ class CandidateHandoffTests(unittest.TestCase):
             (proof.LINUX, (proof.LINUX.primary, proof.LINUX.secondary)),
         ):
             with (self.subTest(platform=config.platform), tempfile.TemporaryDirectory() as temp,
-                  patch.object(update_service.HttpTransport, "open", side_effect=AssertionError("Network used"))):
+                  patch.object(update_service.HttpTransport, "open", side_effect=AssertionError("Network used")),
+                  patch.object(proof, "_prove_native", autospec=True) as prove_native):
                 runner = Path(temp).resolve()
                 root, hashes = self.fixture(runner, config)
                 original = {file.name: file.read_bytes() for file in root.iterdir()}
@@ -51,8 +55,52 @@ class CandidateHandoffTests(unittest.TestCase):
                     for name in expected_names
                 ]
                 self.assertEqual(receipts, expected)
+                prove_native.assert_called_once()
+                updates, destination, package_set, kind, native_transport, asset = prove_native.call_args.args
+                self.assertIs(updates, update_service)
+                self.assertEqual(destination, runner)
+                self.assertIs(package_set, config)
+                self.assertEqual(kind, "setup" if config is proof.WINDOWS else "deb")
+                self.assertIsInstance(native_transport, proof.LocalTransport)
+                self.assertEqual(native_transport.requests, 0)
+                self.assertEqual(asset, proof._measure(root / expected_names[0]))
                 self.assertEqual({file.name: file.read_bytes() for file in root.iterdir()}, original)
                 self.assertEqual(list(runner.iterdir()), [root])
+
+    def test_native_failure_prevents_a_receipt(self):
+        for config in (proof.WINDOWS, proof.LINUX):
+            with (self.subTest(platform=config.platform), tempfile.TemporaryDirectory() as temp,
+                  patch.object(proof, "_prove_native", autospec=True,
+                               side_effect=proof.ProofError("synthetic native failure")) as prove_native):
+                runner = Path(temp).resolve()
+                root, hashes = self.fixture(runner, config)
+                with self.assertRaisesRegex(proof.ProofError, "^synthetic native failure$"):
+                    proof._verify(update_service, config, runner, self.run_identity, hashes)
+                prove_native.assert_called_once()
+                self.assertEqual(list(runner.iterdir()), [root])
+
+    def test_linux_temp_checks_each_ancestor_without_changing_permissions(self):
+        uid = 1001
+        ancestor = Mock()
+        runner = Mock(parents=(ancestor,))
+        runner.lstat.return_value = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=uid)
+        ancestor.lstat.return_value = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+        proof._require_linux_temp(runner, uid)
+        for mode, owner in (
+            (stat.S_IFDIR | 0o775, uid),
+            (stat.S_IFDIR | 0o1777, 0),
+            (stat.S_IFDIR | 0o755, uid + 1),
+            (stat.S_IFLNK | 0o755, uid),
+        ):
+            with self.subTest(mode=mode, owner=owner), self.assertRaises(proof.UnprotectedRunnerTemp):
+                ancestor.lstat.return_value = SimpleNamespace(st_mode=mode, st_uid=owner)
+                proof._require_linux_temp(runner, uid)
+
+    def test_linux_temp_failure_reports_only_a_fixed_code(self):
+        with (patch.object(proof, "_host_inputs", side_effect=proof.UnprotectedRunnerTemp("synthetic path")),
+              patch("builtins.print") as output):
+            self.assertEqual(proof.main(), 1)
+        output.assert_called_once_with("CANDIDATE_HANDOFF_FAILED_LINUX_TEMP_UNPROTECTED", file=sys.stderr)
 
     def test_tar_download_does_not_call_install(self):
         config = proof.LINUX

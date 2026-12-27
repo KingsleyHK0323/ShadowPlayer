@@ -1425,14 +1425,14 @@ class LearningWorkspaceTests(unittest.TestCase):
             sources.append(source)
             source_hashes[source] = hashlib.sha256(source.read_bytes()).hexdigest()
         plan = plan_import_entries(self.root, sources, self.root)
-        original_rename = os.rename
+        original_rename = workspace_api.rename_no_replace
 
         def fail_second_commit(source, destination):
             if Path(destination).name == "two.json":
                 raise OSError("synthetic second commit failure")
             return original_rename(source, destination)
 
-        with patch.object(workspace_api.os, "rename", side_effect=fail_second_commit):
+        with patch.object(workspace_api, "rename_no_replace", side_effect=fail_second_commit):
             with self.assertRaisesRegex(OSError, "synthetic second commit failure"):
                 execute_import_plan(plan)
 
@@ -1450,14 +1450,14 @@ class LearningWorkspaceTests(unittest.TestCase):
         destination = self.root / "destination"
         destination.mkdir()
         hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (source_a, source_b)}
-        original_rename = os.rename
+        original_rename = workspace_api.rename_no_replace
 
         def fail_second_stage(source, target):
             if Path(source) == source_b and Path(target).name.startswith("item-"):
                 raise OSError("synthetic second move failure")
             return original_rename(source, target)
 
-        with patch.object(workspace_api.os, "rename", side_effect=fail_second_stage):
+        with patch.object(workspace_api, "rename_no_replace", side_effect=fail_second_stage):
             with self.assertRaisesRegex(OSError, "synthetic second move failure"):
                 move_entries(self.root, (source_a, source_b), destination)
 
@@ -1537,14 +1537,14 @@ class LearningWorkspaceTests(unittest.TestCase):
         first.write_bytes(b'{"first":1}')
         second.write_bytes(b'{"second":2}')
         original_hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (first, second)}
-        original_rename = os.rename
+        original_rename = workspace_api.rename_no_replace
 
         def fail_second_trash(source, target):
             if Path(source) == second:
                 raise OSError("synthetic second recovery failure")
             return original_rename(source, target)
 
-        with patch.object(workspace_api.os, "rename", side_effect=fail_second_trash):
+        with patch.object(workspace_api, "rename_no_replace", side_effect=fail_second_trash):
             with self.assertRaisesRegex(OSError, "synthetic second recovery failure"):
                 trash_entries(self.root, (first, second))
 
@@ -1618,18 +1618,274 @@ class LearningWorkspaceTests(unittest.TestCase):
 
         failing_destination = self.base / "failed-exports"
         failing_destination.mkdir()
-        original_rename = os.rename
+        original_rename = workspace_api.rename_no_replace
 
         def fail_second_export(source, target):
             if Path(target).name == "second.jsonl":
                 raise OSError("synthetic second export failure")
             return original_rename(source, target)
 
-        with patch.object(workspace_api.os, "rename", side_effect=fail_second_export):
+        with patch.object(workspace_api, "rename_no_replace", side_effect=fail_second_export):
             with self.assertRaisesRegex(OSError, "synthetic second export failure"):
                 export_entries(self.root, (first, second), failing_destination)
         self.assertEqual(tuple(failing_destination.iterdir()), ())
         self.assertEqual({path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (first, second)}, source_hashes)
+
+    # OpenAI-Codex_SourceCode02: Inject competing writes at the real no-replace boundary.
+    def test_import_late_collision_rolls_back_known_outputs_only(self):
+        folder = self.base / "first"
+        folder.mkdir()
+        (folder / "child.json").write_bytes(b'{"source":1}')
+        second = self.base / "second.json"
+        second.write_bytes(b'{"source":2}')
+        plan = plan_import_entries(self.root, (folder, second), self.root)
+        collision = self.root / second.name
+        rename = workspace_api.rename_no_replace
+        observed = []
+
+        def compete(source, destination):
+            observed.append((source, destination))
+            if destination == collision and source.parent != self.root:
+                collision.write_bytes(b'{"external":true}')
+            return rename(source, destination)
+
+        with patch.object(workspace_api, "rename_no_replace", side_effect=compete):
+            with self.assertRaises(FileExistsError):
+                execute_import_plan(plan)
+
+        self.assertEqual(tuple(self.root.iterdir()), (collision,))
+        self.assertEqual(collision.read_bytes(), b'{"external":true}')
+        self.assertEqual((folder / "child.json").read_bytes(), b'{"source":1}')
+        self.assertEqual(second.read_bytes(), b'{"source":2}')
+        self.assertEqual(len(observed), 3)
+        self.assertEqual(observed[-1], (self.root / folder.name, observed[0][0]))
+
+    def test_export_rollback_preserves_changed_published_tree_and_late_directory(self):
+        first = self.root / "first"
+        second = self.root / "second"
+        first.mkdir()
+        second.mkdir()
+        (first / "child.json").write_bytes(b'{"original":1}')
+        destination = self.base / "exports"
+        destination.mkdir()
+        published = destination / first.name
+        collision = destination / second.name
+        rename = workspace_api.rename_no_replace
+
+        def compete(source, target):
+            if target == collision:
+                # A directory can appear after the existence check even when empty.
+                collision.mkdir()
+                (published / "late.json").write_bytes(b'{"external":true}')
+            return rename(source, target)
+
+        with patch.object(workspace_api, "rename_no_replace", side_effect=compete) as move:
+            with self.assertRaisesRegex(WorkspaceConflict, "rollback was incomplete"):
+                export_entries(self.root, (first, second), destination)
+
+        self.assertEqual(move.call_count, 2)
+        self.assertTrue(collision.is_dir())
+        self.assertEqual(tuple(collision.iterdir()), ())
+        self.assertEqual((published / "late.json").read_bytes(), b'{"external":true}')
+        self.assertEqual((published / "child.json").read_bytes(), b'{"original":1}')
+        self.assertEqual(tuple(first.iterdir()), (first / "child.json",))
+        stage, = destination.glob(".shadowplayer-transfer-*")
+        self.assertTrue((stage / "item-00001").is_dir())
+
+    def test_import_rollback_preserves_new_file_in_private_stage(self):
+        source = self.base / "first.json"
+        source.write_bytes(b'{"original":1}')
+        original = workspace_api.rename_no_replace
+        abandoned = None
+
+        def fail_commit(slot, target):
+            nonlocal abandoned
+            if target == self.root / source.name:
+                abandoned = slot.parent / "late.json"
+                abandoned.write_bytes(b'{"external":true}')
+                raise OSError("synthetic commit failure")
+            return original(slot, target)
+
+        with patch.object(workspace_api, "rename_no_replace", side_effect=fail_commit):
+            with self.assertRaisesRegex(WorkspaceConflict, "rollback was incomplete"):
+                import_entries(self.root, (source,), self.root)
+
+        self.assertIsNotNone(abandoned)
+        self.assertFalse((self.root / source.name).exists())
+        self.assertEqual(abandoned.read_bytes(), b'{"external":true}')
+        self.assertEqual((abandoned.parent / "item-00000").read_bytes(), source.read_bytes())
+
+    def test_rename_preserves_empty_directory_created_at_commit(self):
+        source = self.root / "source"
+        source.mkdir()
+        (source / "child.json").write_bytes(b'{"original":true}')
+        collision = self.root / "destination"
+        rename = workspace_api.rename_no_replace
+        external_identity = []
+
+        def compete(old, new):
+            self.assertEqual((old, new), (source, collision))
+            collision.mkdir()
+            external_identity.append(collision.stat().st_ino)
+            return rename(old, new)
+
+        with patch.object(workspace_api, "rename_no_replace", side_effect=compete):
+            with self.assertRaises(FileExistsError):
+                rename_entry(self.root, source, collision.name)
+
+        self.assertEqual([collision.stat().st_ino], external_identity)
+        self.assertEqual(tuple(collision.iterdir()), ())
+        self.assertEqual((source / "child.json").read_bytes(), b'{"original":true}')
+
+    def test_batch_move_rollback_never_overwrites_recreated_original(self):
+        first = self.root / "first.json"
+        second = self.root / "second.json"
+        destination = self.root / "destination"
+        destination.mkdir()
+        first.write_bytes(b'{"original":1}')
+        second.write_bytes(b'{"original":2}')
+        target_collision = destination / second.name
+        rename = workspace_api.rename_no_replace
+
+        def compete(source, target):
+            if target == target_collision:
+                first.write_bytes(b'{"external":1}')
+                target_collision.write_bytes(b'{"external":2}')
+            return rename(source, target)
+
+        with patch.object(workspace_api, "rename_no_replace", side_effect=compete):
+            with self.assertRaisesRegex(WorkspaceConflict, "staging directory"):
+                move_entries(self.root, (first, second), destination)
+
+        self.assertEqual(first.read_bytes(), b'{"external":1}')
+        self.assertEqual(second.read_bytes(), b'{"original":2}')
+        self.assertEqual(target_collision.read_bytes(), b'{"external":2}')
+        self.assertFalse((destination / first.name).exists())
+        stage, = self.root.glob(".shadowplayer-batch-*")
+        self.assertEqual((stage / "item-00000").read_bytes(), b'{"original":1}')
+
+    def test_recovery_rollback_keeps_replaced_staged_child_and_foreign_manifest(self):
+        first = self.root / "first"
+        first.mkdir()
+        (first / "child.json").write_bytes(b'{"original":1}')
+        second = self.root / "second.json"
+        second.write_bytes(b'{"original":2}')
+        rename = workspace_api.rename_no_replace
+
+        def compete(source, target):
+            if source == second:
+                bucket = target.parent
+                staged_child = bucket / "entry-00000" / "child.json"
+                staged_child.write_bytes(b'{"external":1}')
+                (bucket / "restore.json").write_bytes(b'{"external":true}')
+                raise OSError("synthetic recovery failure")
+            return rename(source, target)
+
+        with patch.object(workspace_api, "rename_no_replace", side_effect=compete) as move:
+            with self.assertRaisesRegex(WorkspaceConflict, "recovery bucket"):
+                trash_entries(self.root, (first, second))
+
+        self.assertEqual(move.call_count, 2)
+        self.assertFalse(first.exists())
+        self.assertEqual(second.read_bytes(), b'{"original":2}')
+        bucket, = (self.root / ".shadowplayer-trash").iterdir()
+        self.assertEqual((bucket / "entry-00000" / "child.json").read_bytes(), b'{"external":1}')
+        self.assertEqual((bucket / "restore.json").read_bytes(), b'{"external":true}')
+
+    # OpenAI-Codex_SourceCode02: Ordinary workspace transactions only inspect metadata.
+    def test_move_and_recovery_do_not_open_ordinary_child_payloads(self):
+        original = self.root / "original"
+        original.mkdir()
+        (original / "empty").mkdir()
+        payload_name = "ordinary-payload.txt"
+        payload = b"unrelated synthetic text"
+        (original / payload_name).write_bytes(payload)
+        other = self.root / "other"
+        other.mkdir()
+        destination = self.root / "destination"
+        destination.mkdir()
+        collision = destination / other.name
+        rename = workspace_api.rename_no_replace
+        os_open = os.open
+        path_open = Path.open
+
+        def reject_payload(path):
+            if isinstance(path, (str, os.PathLike)) and Path(path).name == payload_name:
+                self.fail("An ordinary child was opened during a metadata-only transaction")
+
+        def checked_os_open(path, *args, **kwargs):
+            reject_payload(path)
+            return os_open(path, *args, **kwargs)
+
+        def checked_path_open(path, *args, **kwargs):
+            reject_payload(path)
+            return path_open(path, *args, **kwargs)
+
+        def compete(source, target):
+            if target == collision:
+                collision.mkdir()
+            return rename(source, target)
+
+        with (
+            patch.object(os, "open", side_effect=checked_os_open),
+            patch.object(Path, "open", checked_path_open),
+        ):
+            with patch.object(workspace_api, "rename_no_replace", side_effect=compete):
+                with self.assertRaises(FileExistsError):
+                    move_entries(self.root, (original, other), destination)
+
+            self.assertTrue((original / "empty").is_dir())
+            self.assertTrue(other.is_dir())
+            self.assertEqual(tuple(destination.iterdir()), (collision,))
+            self.assertFalse(any(self.root.glob(".shadowplayer-batch-*")))
+
+            moved = move_entry(self.root, original, destination)
+            self.assertEqual(moved, destination / original.name)
+            self.assertFalse(original.exists())
+            trash_entries(self.root, (moved,))
+            self.assertFalse(moved.exists())
+            item, = list_recoverable_deletions(self.root)
+            self.assertEqual(
+                restore_recoverable_item(self.root, item["bucket_id"], item["relative_path"]), moved,
+            )
+            trash_entries(self.root, (moved,))
+            self.assertEqual(undo_last_delete(self.root), moved)
+
+        self.assertEqual((moved / payload_name).read_bytes(), payload)
+        self.assertEqual(tuple((moved / "empty").iterdir()), ())
+        self.assertEqual(tuple(collision.iterdir()), ())
+        self.assertFalse(has_recoverable_deletions(self.root))
+
+    def test_undo_keeps_edited_restored_file_on_second_destination_collision(self):
+        first = self.root / "first.json"
+        second = self.root / "second.json"
+        first.write_bytes(b'{"value":1}')
+        second.write_bytes(b'{"value":2}')
+        trash_entries(self.root, (first, second))
+        bucket, = (self.root / ".shadowplayer-trash").iterdir()
+        manifest = bucket / "restore.json"
+        manifest_bytes = manifest.read_bytes()
+        rename = workspace_api.rename_no_replace
+
+        def compete(source, target):
+            if target == second:
+                before = first.stat()
+                first.write_bytes(b'{"value":3}')
+                os.utime(first, ns=(before.st_atime_ns, before.st_mtime_ns - 10_000_000_000))
+                self.assertNotEqual(first.stat().st_mtime_ns, before.st_mtime_ns)
+                second.write_bytes(b'{"external":true}')
+            return rename(source, target)
+
+        with patch.object(workspace_api, "rename_no_replace", side_effect=compete) as move:
+            with self.assertRaisesRegex(WorkspaceConflict, "recovery bucket"):
+                undo_last_delete(self.root)
+
+        self.assertEqual(move.call_count, 2)
+        self.assertEqual(first.read_bytes(), b'{"value":3}')
+        self.assertEqual(second.read_bytes(), b'{"external":true}')
+        self.assertFalse((bucket / "entry-00000").exists())
+        self.assertEqual((bucket / "entry-00001").read_bytes(), b'{"value":2}')
+        self.assertEqual(manifest.read_bytes(), manifest_bytes)
 
     def test_sensitive_data_is_blocked_and_workspace_statistics_are_bounded(self):
         secret = self.root / "api_token.json"
