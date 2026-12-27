@@ -174,7 +174,21 @@ These changes are in development. The public Snapshot v1.0.1 is a separate relea
 - The source-recovery and error-dialog changes are not in the published Snapshot v1.0.1. GitHub-hosted verification is pending. <!-- OpenAI-Codex_SourceCode02 -->
 
 <!-- RELEASE-START -->
-No synchronized release notes are available here yet. See the [GitHub Releases page](https://github.com/KingsleyHK0323/ShadowPlayer/releases).
+## Release notes
+
+### [Snapshot v1.0.1](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.0.1) — 2026-12-22
+- Channel: Snapshot
+- No conventional commits were found between the known release tags.
+- Snapshot builds are not formal acceptance releases.
+
+### [v1.0.0](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0) — 2026-12-21
+- Channel: Release
+- Features: 1 conventional commit.
+
+### [v0.0.1](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/latest) — 2026-12-13
+- Channel: Legacy
+- No earlier published release tag is available for comparison.
+
 <!-- RELEASE-END -->
 
 - Document the proposed GitHub release metadata and Pages synchronization contract, generated release-summary regions, and manual recovery. Workflow integration remains pending review. <!-- OpenAI-Codex_SourceCode01 -->
