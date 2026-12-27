@@ -5675,11 +5675,12 @@ def _schedule_training_guide_focus(root, target, navigation_controls, *,
             return
         ancestors.append(parent)
 
-    def cancel():
+    def cancel(outcome):
         nonlocal pending, idle_job, expiry_job
         if not pending:
             return
         pending = False
+        root._shadowplayer_guide_outcome = outcome
         jobs = (idle_job, expiry_job)
         idle_job = expiry_job = None
         for job in jobs:
@@ -5698,22 +5699,28 @@ def _schedule_training_guide_focus(root, target, navigation_controls, *,
     def current():
         return pending and monotonic() < deadline and is_current()
 
+    def cancel_stale():
+        cancel("EXPIRED" if monotonic() >= deadline else "STATE_CHANGED")
+
     def apply():
         nonlocal idle_job, applying
         idle_job = None
         applying = True
         try:
             if not current():
-                cancel()
+                cancel_stale()
             elif target.winfo_viewable():
                 reveal(target, current=current)
                 if not current():
-                    cancel()
+                    cancel_stale()
                 elif target.winfo_viewable():
-                    cancel()
+                    cancel("FOCUS_NOT_CONFIRMED")
                     target.focus_set()
+                    if root.focus_displayof() is target:
+                        root._shadowplayer_guide_outcome = "FOCUSED"
         except (KeyError, tcl_error):
-            cancel()
+            if pending:
+                cancel("TK_ERROR")
         finally:
             applying = False
 
@@ -5723,42 +5730,56 @@ def _schedule_training_guide_focus(root, target, navigation_controls, *,
             try:
                 idle_job = root.after_idle(apply)
             except tcl_error:
-                cancel()
+                cancel("NOT_SCHEDULED")
 
     def mapped(event):
         if any(event.widget is ancestor for ancestor in ancestors):
             schedule()
 
-    def focus_entered(event):
+    def focus_entered(widget_path, detail):
         if not pending:
             return
         try:
-            if event.widget is root or owns_navigation(event.widget):
+            widget = root.nametowidget(widget_path)
+            if widget is root or owns_navigation(widget):
                 schedule()
-            else:
-                cancel()
-        except (KeyError, tcl_error):
-            cancel()
+                return
+            # Tk delivers virtual FocusIn to the navigation control's ancestors as well.
+            # A real focus change or a stale navigation anchor still cancels this handoff.
+            if detail in ("NotifyVirtual", "NotifyNonlinearVirtual") and current():
+                focused = root.focus_displayof()
+                if focused is not None and owns_navigation(focused):
+                    ancestor = focused.master
+                    while ancestor is not None and ancestor is not root:
+                        if ancestor is widget:
+                            schedule()
+                            return
+                        ancestor = ancestor.master
+            cancel("FOCUS_CHANGED")
+        except KeyError:
+            cancel("FOCUS_CHANGED")
+        except tcl_error:
+            cancel("TK_ERROR")
 
     def focus_left(event):
         if event.widget is root:
-            cancel()
+            cancel("FOCUS_LOST")
 
     def destroyed(event):
         if any(event.widget is ancestor for ancestor in ancestors):
-            cancel()
+            cancel("TARGET_GONE")
 
     def escape(_event):
-        cancel()
+        cancel("CANCELLED")
 
     def expire():
         nonlocal expiry_job
         expiry_job = None
-        cancel()
+        cancel("EXPIRED")
 
     try:
         watched = [
-            (root, "<Map>", mapped), (root, "<FocusIn>", focus_entered),
+            (root, "<Map>", mapped),
             (root, "<FocusOut>", focus_left), (root, "<Unmap>", focus_left),
             (root, "<Destroy>", destroyed),
         ]
@@ -5767,13 +5788,19 @@ def _schedule_training_guide_focus(root, target, navigation_controls, *,
         for widget, event_name, callback in watched:
             binding = widget.bind(event_name, callback, add="+")
             if not binding:
-                cancel()
+                cancel("NOT_SCHEDULED")
                 return
             bindings.append((widget, event_name, binding))
+        # Tkinter Event omits the native focus detail (%d). Keep the Tcl wrapper in
+        # Tkinter's callable binding format so unbind can remove only this command.
+        binding = root.register(focus_entered)
+        bindings.append((root, "<FocusIn>", binding))
+        root.bind("<FocusIn>", f'+if {{"[{binding} %W %d]" == "break"}} break\n')
         expiry_job = root.after(500, expire)
+        root._shadowplayer_guide_outcome = "PENDING"
         schedule()
     except tcl_error:
-        cancel()
+        cancel("NOT_SCHEDULED")
 
 
 def _bind_ai_provider_focus(root, dialog, provider, *, current, closed, page, close, tcl_error):
@@ -17817,10 +17844,12 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def follow_training_guide(source_page, page, *, navigate=None):
         """Navigate first and reveal only the current, enabled next action."""
+        # OpenAI-Codex_SourceCode03: one in-memory outcome for hosted focus checks.
+        root._shadowplayer_guide_outcome = "NOT_CURRENT"
         if active_page != source_page:
             return
 
-        def owned_focus():
+        def owned_focus(*, initial=False):
             try:
                 if (frame_search_shutdown or not root.winfo_viewable() or root.grab_current() is not None
                         or close_confirmation_active[0]):
@@ -17831,18 +17860,25 @@ def main(argv=None, *, _dpi_context_active=False):
                     stack = root.tk.splitlist(root.tk.call("wm", "stackorder", root_path))
                     if tuple(map(str, stack)) == (root_path,):
                         return focused
+                    if initial:
+                        root._shadowplayer_guide_outcome = "INITIAL_STACK_BLOCKED"
             except (KeyError, tk.TclError):
                 pass
             return None
 
         eligible_page = page in ("teach", "learning_data")
-        had_owned_focus = eligible_page and owned_focus() is not None
+        if eligible_page:
+            root._shadowplayer_guide_outcome = "INITIAL_FOCUS_BLOCKED"
+        had_owned_focus = eligible_page and owned_focus(initial=True) is not None
         revision = frame_search_page_revision
         if navigate is None:
             navigate_from_training_guide(source_page, page)
         else:
             navigate()
-        if not had_owned_focus or active_page != page or frame_search_page_revision != revision + 1:
+        if not had_owned_focus:
+            return
+        root._shadowplayer_guide_outcome = "NOT_CURRENT"
+        if active_page != page or frame_search_page_revision != revision + 1:
             return
 
         # OpenAI-Codex_SourceCode01: only replace the focus assigned by this page transition.
@@ -17877,6 +17913,7 @@ def main(argv=None, *, _dpi_context_active=False):
             expected_state = focus_state()
             target = training_guide_focus_target(page)
             if target is None:
+                root._shadowplayer_guide_outcome = "TARGET_NOT_FOUND"
                 return
 
             def is_current():
@@ -17891,12 +17928,13 @@ def main(argv=None, *, _dpi_context_active=False):
                 else:
                     desktop_shell._scroll_pages[page].reveal(control)
 
+            root._shadowplayer_guide_outcome = "NOT_SCHEDULED"
             _schedule_training_guide_focus(
                 root, target, (navigation, toggle), is_current=is_current, owns_navigation=owns_navigation,
                 reveal=reveal, tcl_error=tk.TclError,
             )
         except (KeyError, tk.TclError):
-            return
+            root._shadowplayer_guide_outcome = "TK_ERROR"
 
     def record_recent_project(path, sample_count, *, reviewed_import=False):
         nonlocal recent_learning_projects

@@ -14,6 +14,25 @@ from typing import NamedTuple
 SELECTED_STYLE = "SelectedNav.TButton"
 HOME_STEPS = ("1. Teach", "2. Imitate", "3. Review & Export ZIP")
 
+# OpenAI-Codex_SourceCode05: mirror the fixed training-guide outcomes emitted by scope_preview.
+_TEACH_GUIDE_OUTCOMES = frozenset({
+    "CANCELLED",
+    "EXPIRED",
+    "FOCUSED",
+    "FOCUS_CHANGED",
+    "FOCUS_LOST",
+    "FOCUS_NOT_CONFIRMED",
+    "INITIAL_FOCUS_BLOCKED",
+    "INITIAL_STACK_BLOCKED",
+    "NOT_CURRENT",
+    "NOT_SCHEDULED",
+    "PENDING",
+    "STATE_CHANGED",
+    "TARGET_GONE",
+    "TARGET_NOT_FOUND",
+    "TK_ERROR",
+})
+
 
 # OpenAI-Codex_SourceCode02
 _LAYOUT_TRACE = ContextVar("shell_layout_trace", default=None)
@@ -535,9 +554,12 @@ def _wait_for_teach_guide_focus(root, control):
         while not expired and time.monotonic() < deadline:
             if root.tk.dooneevent(ALL_EVENTS | DONT_WAIT):
                 continue
+            if control.winfo_exists() != 1:
+                return False
             # Require a settled queue as well as the application's actual input focus.
             if (str(root.tk.call("focus", "-displayof", root)) == str(control)
                     and control.winfo_ismapped() == 1 and control.winfo_viewable() == 1
+                    and str(control.cget("state")) == "normal"
                     and _clipped_action_bounds(root, control) is None):
                 return not expired and time.monotonic() < deadline
             if not expired and time.monotonic() < deadline:
@@ -569,9 +591,12 @@ def _teach_guide_focus_failure(root, control, nav_button, nav_toggle, target):
         else:
             focus_kind = "NAVIGATION" if focused == str(anchor) else "OTHER"
         code = "TEACH_GUIDE_START_FOCUS_MISMATCH"
+    outcome = getattr(root, "_shadowplayer_guide_outcome", None)
+    if type(outcome) is not str or outcome not in _TEACH_GUIDE_OUTCOMES:
+        outcome = "UNAVAILABLE"
     print(
         f"SHELL_TEACH_GUIDE_FOCUS_FAILED code={code} focus={focus_kind} "
-        f"target_mapped={int(mapped)} target_viewable={int(viewable)}",
+        f"target_mapped={int(mapped)} target_viewable={int(viewable)} guide_outcome={outcome}",
         flush=True,
     )
     return ShellCheckFailure("SHELL_EMPTY_STATE", code, root, target=target)
@@ -666,22 +691,45 @@ def _check_empty_state_actions(root, labels):
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_EMPTY_SUMMARY_MISSING", root, target=target)
     dialogs_before_guide = {item for item in root.winfo_children() if item.winfo_toplevel() is item}
 
+    # OpenAI-Codex_SourceCode05: resolve the hidden Teach control before invoking the guide.
+    teach_title = display_language.text("Teach · Signal Catch", code)
+    titles = [
+        item for item, _kind in _shell_tree(root, "all")
+        if item.winfo_class() == "TLabel" and item.winfo_toplevel() is root
+        and str(item.cget("style")) == "Title.TLabel"
+        and _caption_matches(displayed_text(item), teach_title)
+    ]
+    start_caption = training_text("Start Teach", code)
+    if len(titles) != 1:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_PAGE_NOT_UNIQUE", root, target=target)
+    teach_panel = titles[0].master.master
+    try:
+        start_teach = button(teach_panel, start_caption, allow_wrap=True)
+    except AssertionError:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_START_NOT_UNIQUE", root, target=target) from None
+    if (start_teach.winfo_class() != "Button" or start_teach.winfo_toplevel() is not root
+            or teach_panel.winfo_viewable() != 0 or start_teach.winfo_viewable() != 0):
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_START_NOT_HIDDEN", root, target=target)
+
     nav_toggle, *_ = _navigation_toggle(root)
     # OpenAI-Codex_SourceCode02: observe the application's focus handoff without activating Teach.
     with patch.object(EmbeddedPlayController, "start", autospec=True, return_value=False) as start_round:
         teach_action.invoke()
-        try:
-            start_teach = button(root, training_text("Start Teach", code), allow_wrap=True)
-        except AssertionError:
-            raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_START_NOT_UNIQUE", root, target=target) from None
         guide_settled = _wait_for_teach_guide_focus(root, start_teach)
         if start_round.call_count:
             raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_STARTED_ROUND", root, target=target)
     require_page("teach", target)
+    try:
+        observed_start = button(root, start_caption, allow_wrap=True)
+    except AssertionError:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_START_NOT_UNIQUE", root, target=target) from None
+    if observed_start is not start_teach:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_START_REPLACED", root, target=target)
     if (start_teach.winfo_class() != "Button" or start_teach.winfo_toplevel() is not root
             or str(start_teach.cget("state")) != "normal"):
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_START_NOT_AVAILABLE", root, target=target)
-    if not guide_settled or root.focus_get() is not start_teach:
+    if (not guide_settled or root.focus_get() is not start_teach or start_teach.winfo_ismapped() != 1
+            or start_teach.winfo_viewable() != 1 or _clipped_action_bounds(root, start_teach) is not None):
         raise _teach_guide_focus_failure(root, start_teach, nav["teach"], nav_toggle, target)
     if {item for item in root.winfo_children() if item.winfo_toplevel() is item} != dialogs_before_guide:
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_OPENED_DIALOG", root, target=target)

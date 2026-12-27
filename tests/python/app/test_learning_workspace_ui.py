@@ -147,6 +147,22 @@ class FakeText(FakeWidget):
         self.value = ""
         self.modified = False
         self.undo_baselines = []
+        self.vertical_viewport_fraction = 1.0
+        self._vertical_view_start = 0.0
+
+    # OpenAI-Codex_SourceCode05: share Tk's fraction query and movement contract.
+    def yview(self, *args):
+        if not args:
+            return (self._vertical_view_start, self._vertical_view_start + self.vertical_viewport_fraction)
+        operation, fraction = args
+        assert operation == "moveto", f"Unsupported Text yview operation: {operation}"
+        self.yview_moveto(fraction)
+
+    def yview_moveto(self, fraction):
+        self._vertical_view_start = max(0.0, min(float(fraction), 1.0 - self.vertical_viewport_fraction))
+        scroll_command = self.options.get("yscrollcommand")
+        if scroll_command is not None:
+            scroll_command(*self.yview())
 
     def edit_reset(self):
         self.undo_baselines.append(self.value)
@@ -3487,6 +3503,45 @@ class WorkspaceTextEditorInteractionTests(unittest.TestCase):
         next_widget.focus_set.assert_called_once_with()
         self.assertIs(panel._current_state(), state)
         self.assertEqual(editor.get(), "{}")
+        panel._record_step.assert_not_called()
+
+    def test_editor_and_line_numbers_share_the_vertical_view_after_scrolling_and_edits(self):
+        scrollbars = {}
+
+        def make_scrollbar(*args, **kwargs):
+            scrollbar = FakeWidget(*args, **kwargs)
+            scrollbar.set = Mock()
+            scrollbars[kwargs["orient"]] = scrollbar
+            return scrollbar
+
+        with patch.object(FakeToolkit, "Scrollbar", side_effect=make_scrollbar):
+            panel, state, editor, _focus, _idle = self.make_editor()
+        numbers = state["numbers"]
+        vertical_bar = scrollbars["vertical"]
+        self.assertEqual(numbers.get(), "1")
+        self.assertEqual(editor.yview(), (0.0, 1.0))
+        self.assertEqual(numbers.yview(), editor.yview())
+
+        editor.insert("end", "\n \n \n ")
+        self.assertEqual(numbers.get(), "1\n2\n3\n4")
+        editor.vertical_viewport_fraction = numbers.vertical_viewport_fraction = 0.25
+        vertical_bar.options["command"]("moveto", "0.5")
+        self.assertEqual(editor.yview(), (0.5, 0.75))
+        self.assertEqual(numbers.yview(), editor.yview())
+        vertical_bar.set.assert_called_once_with(0.5, 0.75)
+
+        numbers.yview_moveto("0.0")
+        self.assertNotEqual(numbers.yview(), editor.yview())
+        editor.insert("end", "\n ")
+        self.assertEqual(numbers.get(), "1\n2\n3\n4\n5")
+        self.assertEqual(numbers.yview(), editor.yview())
+        self.assertEqual(numbers.options["state"], "disabled")
+
+        for sequence in ("<KeyRelease>", "<ButtonRelease-1>"):
+            with self.subTest(sequence=sequence):
+                numbers.yview_moveto("0.0")
+                editor.bindings[sequence](SimpleNamespace(widget=editor))
+                self.assertEqual(numbers.yview(), editor.yview())
         panel._record_step.assert_not_called()
 
     def test_text_menu_uses_only_current_selection_and_records_undo_as_draft(self):

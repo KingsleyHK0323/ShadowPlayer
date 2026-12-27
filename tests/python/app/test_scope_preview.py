@@ -3349,37 +3349,68 @@ class ScopeTests(unittest.TestCase):
             (0, False, "destroyed while waiting", None), (0, False, "closing", None),
             (0, False, "dialog opened", None), (0, False, "strategy reverted", None),
             (0, False, "changed model", None), (0, False, "changed round", None),
+            (0, False, "initial extra window", None),
+            (0, False, "virtual nav ancestor", "start"), (0, False, "virtual toggle ancestor", "start"),
+            (0, False, "ordinary nav ancestor", None), (0, False, "virtual wrong ancestor", None),
+            (0, False, "virtual ancestor after focus change", None),
+            (0, False, "virtual ancestor with grab", None),
         ):
             with self.subTest(case=case):
-                root, tabs, reveal, viewport = Mock(), Mock(), Mock(), Mock()
+                # Keep the Tcl path stable when assigned to a child's master. OpenAI-Codex_SourceCode03
+                root, tabs, reveal, viewport = Mock(name="root"), Mock(), Mock(), Mock()
                 root.grab_current.return_value = None
                 root.winfo_viewable.return_value = 1
-                root.tk.splitlist.return_value = (str(root),)
+                root.tk.splitlist.return_value = (
+                    (str(root), ".owned_dialog") if case == "initial extra window" else (str(root),)
+                )
                 tabs.select.return_value = "workspace"
-                idle, timers = {}, {}
+                idle, timers, registered = {}, {}, {}
+                bound_paths = {str(root): root}
+                root.nametowidget.side_effect = bound_paths.__getitem__
                 bindings = {
                     (root, "<Map>"): {"existing-map": Mock()},
                     (root, "<FocusIn>"): {"existing-focus": Mock()},
                     (root, "<Escape>"): {"existing-escape": Mock()},
                 }
 
+                def register(callback):
+                    token = "guide-<FocusIn>"
+                    registered[token] = callback
+                    return token
+
+                root.register.side_effect = register
+
                 def attach(widget):
-                    def bind(event, callback, *, add):
-                        self.assertEqual(add, "+")
+                    def bind(event, callback, *, add=None):
                         token = "guide-" + event
+                        if isinstance(callback, str):
+                            self.assertIs(widget, root)
+                            self.assertEqual(event, "<FocusIn>")
+                            self.assertEqual(callback, f'+if {{"[{token} %W %d]" == "break"}} break\n')
+                            focus_callback = registered[token]
+
+                            def forward_focus(received):
+                                focus_callback(str(received.widget), received.detail)
+
+                            bindings.setdefault((widget, event), {})[token] = forward_focus
+                            return None
+                        self.assertEqual(add, "+")
                         bindings.setdefault((widget, event), {})[token] = callback
                         return token
 
                     def unbind(event, token):
                         self.assertEqual(token, "guide-" + event)
                         bindings[widget, event].pop(token)
+                        if event == "<FocusIn>":
+                            registered.pop(token)
 
                     widget.bind.side_effect = bind
                     widget.unbind.side_effect = unbind
 
-                def emit(event, widget, *, owner=root):
+                def emit(event, widget, *, owner=root, detail="NotifyNonlinear"):
+                    bound_paths[str(widget)] = widget
                     for callback in tuple(bindings.get((owner, event), {}).values()):
-                        callback(SimpleNamespace(widget=widget))
+                        callback(SimpleNamespace(widget=widget, detail=detail))
 
                 def after_idle(callback):
                     self.assertNotIn("idle", idle)
@@ -3413,6 +3444,13 @@ class ScopeTests(unittest.TestCase):
                     "text": training_text("Start Teach", locale), "state": "normal",
                 }.__getitem__
                 nav, toggle, view = widget(), widget(), widget("Frame")
+                nav_parent, toggle_parent = widget("Frame"), widget("Frame")
+                nav.master, toggle.master = nav_parent, toggle_parent
+                collapsed = case in ("collapsed", "virtual toggle ancestor")
+                for watched_button in buttons.values():
+                    watched_button.focus_set.side_effect = (
+                        lambda button=watched_button: setattr(root.focus_displayof, "return_value", button)
+                    )
                 attach(nav)
                 attach(toggle)
                 buttons["start"].master = view
@@ -3420,6 +3458,8 @@ class ScopeTests(unittest.TestCase):
                 wait_for_map = case in (
                     "late map", "mapped ancestor", "fold while waiting", "focus left and returned",
                     "root lost focus", "expired", "destroyed while waiting", "escape while waiting",
+                    "virtual nav ancestor", "virtual toggle ancestor", "ordinary nav ancestor",
+                    "virtual wrong ancestor", "virtual ancestor after focus change", "virtual ancestor with grab",
                 )
                 if wait_for_map:
                     buttons["start"].winfo_viewable.return_value = 0
@@ -3435,7 +3475,7 @@ class ScopeTests(unittest.TestCase):
                     _schedule_training_guide_focus=scope_module._schedule_training_guide_focus,
                     temporal_runtime_policy=object() if case == "restored" else None,
                     desktop_shell=SimpleNamespace(nav_buttons={page: nav}, _nav_toggle=toggle,
-                                                  _nav_visible=case != "collapsed", _scroll_pages={page: viewport}),
+                                                  _nav_visible=not collapsed, _scroll_pages={page: viewport}),
                     learning_tabs=tabs, learning_content="workspace", learning_load_button=buttons["load"],
                     teach_round_active=False, teach_round_busy=False, teach_round_revision=1, teach_round_serial=1,
                     pending_teach_outcome=object() if case == "pending" else None,
@@ -3447,7 +3487,7 @@ class ScopeTests(unittest.TestCase):
                 def navigate(_source, destination):
                     if case != "cancel":
                         env.update(active_page=destination, frame_search_page_revision=5)
-                        root.focus_displayof.return_value = toggle if case == "collapsed" else nav
+                        root.focus_displayof.return_value = toggle if collapsed else nav
 
                 env["navigate_from_training_guide"] = Mock(side_effect=navigate)
                 exec(compiled, env)
@@ -3478,7 +3518,7 @@ class ScopeTests(unittest.TestCase):
                 elif case == "changed round":
                     env["teach_round_serial"] += 1
 
-                if case in ("cancel", "no focus"):
+                if case in ("cancel", "no focus", "initial extra window"):
                     root.after_idle.assert_not_called()
                 if idle:
                     root.after_idle.assert_called_once()
@@ -3492,7 +3532,28 @@ class ScopeTests(unittest.TestCase):
                         replay_map = bindings[root, "<Map>"]["guide-<Map>"]
                         replay_focus = bindings[root, "<FocusIn>"]["guide-<FocusIn>"]
 
-                        if case == "fold while waiting":
+                        if case == "virtual nav ancestor":
+                            emit("<FocusIn>", nav_parent, detail="NotifyVirtual")
+                            self.assertIn("idle", idle)
+                        elif case == "virtual toggle ancestor":
+                            emit("<FocusIn>", toggle_parent, detail="NotifyNonlinearVirtual")
+                            self.assertIn("idle", idle)
+                        elif case == "ordinary nav ancestor":
+                            emit("<FocusIn>", nav_parent)
+                            self.assertFalse(idle)
+                        elif case == "virtual wrong ancestor":
+                            emit("<FocusIn>", toggle_parent, detail="NotifyVirtual")
+                        elif case == "virtual ancestor after focus change":
+                            other = widget()
+                            other.master = nav_parent
+                            root.focus_displayof.return_value = other
+                            emit("<FocusIn>", nav_parent, detail="NotifyVirtual")
+                            root.focus_displayof.return_value = nav
+                        elif case == "virtual ancestor with grab":
+                            root.grab_current.return_value = object()
+                            emit("<FocusIn>", nav_parent, detail="NotifyVirtual")
+                            root.grab_current.return_value = None
+                        elif case == "fold while waiting":
                             env["desktop_shell"]._nav_visible = False
                             nav.winfo_viewable.return_value = 0
                             root.focus_displayof.return_value = toggle
@@ -3518,10 +3579,31 @@ class ScopeTests(unittest.TestCase):
                         if idle:
                             idle.pop("idle")()
                         replay_map(SimpleNamespace(widget=buttons["start"]))
-                        replay_focus(SimpleNamespace(widget=nav))
+                        replay_focus(SimpleNamespace(widget=nav, detail="NotifyNonlinear"))
                     first_idle()
                 self.assertFalse(idle)
                 self.assertFalse(timers)
+                self.assertFalse(registered)
+                outcomes = {
+                    "initial extra window": "INITIAL_STACK_BLOCKED",
+                    "no focus": "INITIAL_FOCUS_BLOCKED",
+                    "cancel": "NOT_CURRENT",
+                    "ready": "TARGET_NOT_FOUND",
+                    "ordinary nav ancestor": "FOCUS_CHANGED",
+                    "virtual wrong ancestor": "FOCUS_CHANGED",
+                    "virtual ancestor after focus change": "FOCUS_CHANGED",
+                    "virtual ancestor with grab": "FOCUS_CHANGED",
+                    "root lost focus": "FOCUS_LOST",
+                    "expired": "EXPIRED",
+                    "escape while waiting": "CANCELLED",
+                    "destroyed while waiting": "TARGET_GONE",
+                    "changed model": "STATE_CHANGED",
+                    "dialog opened": "STATE_CHANGED",
+                }
+                if expected is not None:
+                    self.assertEqual(root._shadowplayer_guide_outcome, "FOCUSED")
+                elif case in outcomes:
+                    self.assertEqual(root._shadowplayer_guide_outcome, outcomes[case])
                 self.assertEqual({token for events in bindings.values() for token in events},
                                  {"existing-map", "existing-focus", "existing-escape"})
                 for name, button in buttons.items():
