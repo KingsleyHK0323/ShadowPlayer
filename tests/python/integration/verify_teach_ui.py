@@ -2229,11 +2229,18 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                     canvas = _start_teach_replacement(root, controller)
                     if linux:
                         _verify_linux_canvas_view(root, canvas, "CLEAR")
-                    _check_focused_canvas_is_visible(root, canvas, "CLEAR")
                     state["replacement_canvas"] = canvas
                     state["replacement_key_at"] = clock.value
                     _send_teach_key(root, canvas, "Left", True)
                     _check(state["failure"] is None, "CLEAR", "REPLACEMENT_KEY_CALLBACK_FAILED")
+                    state["phase"] = "first_replace_visible"
+                elif phase == "first_replace_visible":
+                    # OpenAI-Codex_SourceCode05: let Tk deliver the normal focus reveal
+                    # while holding the first capture response in the synthetic worker.
+                    _check_focused_canvas_is_visible(root, state["replacement_canvas"], "CLEAR")
+                    _check_preserved_teach_model(state["controllers"].get("Teach"))
+                    _check(state["replacement_frames_left"] == 0,
+                           "CLEAR", "REPLACEMENT_FRAME_WAS_NOT_HELD")
                     state["replacement_frames_left"] = 1
                     state["phase"] = "first_replace_wait"
                 elif phase == "first_replace_wait":
@@ -2277,6 +2284,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                         archive_bytes = zip_path.read_bytes()
                         _check(hashlib.sha256(archive_bytes).hexdigest() == state["export_sha256"],
                                "CLEAR", "EXPORTED_ZIP_CHANGED_AFTER_CLEAR")
+                        state["phase"] = "first_close"
                         _close_root(root, "SHUTDOWN")
                         return
                 else:

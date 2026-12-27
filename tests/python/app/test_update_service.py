@@ -11,10 +11,12 @@ import stat
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from email.message import Message
 from pathlib import Path
+from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.response import addinfourl
@@ -55,6 +57,18 @@ class Transport:
         self.calls.append(url)
         data = json.dumps(self.releases).encode() if url == updates.RELEASES_API else self.files[url]
         return io.BytesIO(data)
+
+
+class BlockingBoundary:
+    """Keep a substitute inside a known boundary until the test releases it."""
+
+    def __init__(self):
+        self.entered = Event()
+        self.release = Event()
+
+    def pause(self):
+        self.entered.set()
+        self.release.wait()
 
 
 class UpdateServiceTests(unittest.TestCase):
@@ -549,6 +563,163 @@ class UpdateServiceTests(unittest.TestCase):
                         if target == sums_url:
                             self.assertIsNone(service._offer)
                     launcher.assert_not_called()
+
+    # OpenAI-Codex_SourceCode02: keep the worker parked while cancelling independently.
+    def cancel_at_boundary(self, action, cancellation, boundary):
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            operation = workers.submit(action)
+            try:
+                self.assertTrue(boundary.entered.wait(10), "The worker did not reach the boundary")
+                workers.submit(cancellation.set).result(timeout=5)
+                self.assertTrue(cancellation.is_set())
+                self.assertFalse(operation.done(), "Cancellation must return while the native call is blocked")
+            finally:
+                boundary.release.set()
+        return operation
+
+    def test_cancellation_does_not_wait_at_the_https_boundary(self):
+        release, _files = fixture()
+        real_build_opener = updates.build_opener
+        for in_flight in (False, True):
+            with self.subTest(in_flight=in_flight):
+                boundary = BlockingBoundary()
+                cancellation = updates.UpdateCancellation()
+                launcher = Mock()
+                service = updates.UpdateService(launcher=launcher)
+
+                def build_opener(*handlers):
+                    if not in_flight:
+                        boundary.pause()
+                    return real_build_opener(*handlers)
+
+                def send(_handler, request):
+                    if in_flight:
+                        boundary.pause()
+                    body = io.BytesIO(json.dumps([release]).encode())
+                    response = addinfourl(body, Message(), request.full_url, 200)
+                    response.msg = "Synthetic response"
+                    return response
+
+                with patch.object(updates, "build_opener", side_effect=build_opener), \
+                        patch.object(updates.HTTPSHandler, "https_open", autospec=True, side_effect=send) as dispatch:
+                    action = lambda: self.check(service, cancel=cancellation)
+                    result = self.cancel_at_boundary(action, cancellation, boundary)
+                    with self.assertRaisesRegex(updates.UpdateError, "Update cancelled"):
+                        result.result()
+                    self.assertEqual(dispatch.call_count, int(in_flight))
+                    if in_flight:
+                        self.assertEqual(dispatch.call_args.args[1].full_url, updates.RELEASES_API)
+                self.assertIsNone(service._offer)
+                launcher.assert_not_called()
+
+    def test_cancellation_during_final_destination_check_prevents_publication(self):
+        service, _, launcher, _ = self.service()
+        offer = self.check(service)
+        cancellation = updates.UpdateCancellation()
+        boundary = BlockingBoundary()
+        real_lexists = os.path.lexists
+        with tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder).resolve(strict=True)
+            expected = destination / offer.name
+            destination_checks = []
+
+            def lexists(path):
+                if Path(path) == expected:
+                    destination_checks.append(path)
+                    if len(destination_checks) == 2:
+                        boundary.pause()
+                return real_lexists(path)
+
+            with patch.object(updates.os.path, "lexists", side_effect=lexists), \
+                    patch.object(updates.os, "link") as publish:
+                action = lambda: service.download(offer, destination, consent=True, cancel=cancellation)
+                result = self.cancel_at_boundary(action, cancellation, boundary)
+                with self.assertRaisesRegex(updates.UpdateError, "Update cancelled"):
+                    result.result()
+                publish.assert_not_called()
+            self.assertEqual(len(destination_checks), 2)
+            self.assertEqual(list(destination.iterdir()), [])
+        self.assertIsNone(service._verified)
+        launcher.assert_not_called()
+
+    def test_native_handoff_cancellation_does_not_wait_or_reopen_an_admitted_process(self):
+        for in_flight in (False, True):
+            with self.subTest(in_flight=in_flight), tempfile.TemporaryDirectory() as folder:
+                release, files = fixture()
+                service = updates.UpdateService(Transport([release], files))
+                offer = self.check(service, kind="setup")
+                cancellation = updates.UpdateCancellation()
+                boundary = BlockingBoundary()
+                process = Mock()
+
+                @contextmanager
+                def protect(path, checked_offer, cancel, private_directory):
+                    self.assertIs(checked_offer, offer)
+                    self.assertIs(cancel, cancellation)
+                    self.assertEqual(private_directory[0], path.parent)
+
+                    def recheck():
+                        if not in_flight:
+                            boundary.pause()
+
+                    yield path, recheck
+
+                def start(_argv, **_options):
+                    boundary.pause()
+                    return process
+
+                destination = Path(folder).resolve(strict=True)
+                with patch.object(updates, "os", Mock(wraps=os)) as host_os, \
+                        patch.object(updates, "_private_windows_installer", side_effect=protect), \
+                        patch.object(updates.subprocess, "Popen", side_effect=start) as launch:
+                    host_os.name = "nt"
+                    verified = service.download(offer, destination, consent=True, cancel=cancellation)
+                    action = lambda: service.install(verified, consent=True, cancel=cancellation)
+                    result = self.cancel_at_boundary(action, cancellation, boundary)
+
+                    if in_flight:
+                        self.assertIs(result.result(), process)
+                        self.assertIsNone(service._verified)
+                        with self.assertRaises(updates.UpdateError):
+                            service.install(verified, consent=True, cancel=updates.UpdateCancellation())
+                        launch.assert_called_once_with(
+                            [str(verified.path)], shell=False, close_fds=True,
+                        )
+                    else:
+                        with self.assertRaisesRegex(updates.UpdateError, "Update cancelled"):
+                            result.result()
+                        self.assertIs(service._verified, verified)
+                        launch.assert_not_called()
+                    self.assertEqual(verified.path.read_bytes(), files[offer.url])
+                    process.wait.assert_not_called()
+
+    def test_verified_handoff_is_claimed_once_across_cancellation_tokens(self):
+        service, _, launcher, _ = self.service()
+        offer = self.check(service)
+        both_verified = Barrier(2)
+        real_verify = updates._verify_file
+        with tempfile.TemporaryDirectory() as folder:
+            verified = service.download(offer, folder, consent=True)
+
+            def verify(path, checked_offer, cancel):
+                real_verify(path, checked_offer, cancel)
+                both_verified.wait(timeout=10)
+
+            def launch():
+                return service.install(verified, consent=True, cancel=updates.UpdateCancellation())
+
+            with patch.object(updates, "_verify_file", side_effect=verify), \
+                    ThreadPoolExecutor(max_workers=2) as workers:
+                attempts = [workers.submit(launch) for _ in range(2)]
+                outcomes = []
+                for attempt in attempts:
+                    try:
+                        outcomes.append(attempt.result(timeout=15))
+                    except updates.UpdateError:
+                        outcomes.append(None)
+            self.assertEqual(outcomes.count(launcher.return_value), 1)
+            self.assertEqual(outcomes.count(None), 1)
+            launcher.assert_called_once_with(verified.path, offer)
 
     def test_revocation_before_check_never_opens_transport(self):
         service, transport, launcher, _ = self.service()

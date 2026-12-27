@@ -15,10 +15,18 @@ from shadowplayer_worker.app import desktop_shell, scope_preview, update_service
 from shadowplayer_worker.privacy import linux_storage
 
 
+class DialogClosedError(Exception):
+    pass
+
+
 class Scheduler:
     def __init__(self):
         self.pending = {}
         self.next_id = 0
+        self.exists = True
+
+    def winfo_exists(self):
+        return self.exists
 
     def after(self, _delay, callback):
         self.next_id += 1
@@ -134,6 +142,7 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
             linux_ensure_private_directory=linux_storage.ensure_private_directory,
             _ensure_platform_state_directory=scope_preview._ensure_platform_state_directory,
             update_state=state, root=root, messagebox=self.dialogs,
+            tk=SimpleNamespace(TclError=DialogClosedError),
             update_text=desktop_shell.update_text, update_failure_text=desktop_shell.update_failure_text,
             home_panel_mode=mode, home_storage_consent=storage, recent_learning_projects=[],
             language=SimpleNamespace(LANGUAGE_NAMES=languages, current=lambda: "en-US", select=Mock()),
@@ -256,6 +265,65 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
         self.assertFalse(self.work)
         self.service.check.assert_not_called()
         self.prompt.assert_not_called()
+
+    def assert_abandoned_remember_prompt(self, change, reply):
+        # OpenAI-Codex_SourceCode01: drive the real startup flow through both prompts.
+        self.prompt.reset_mock()
+        path = self.profile_path()
+        root, state, callbacks = self.start(path)
+        changed_state = []
+
+        def answer(*_args, **_kwargs):
+            if self.prompt.call_count == 1:
+                return True
+            self.assertIsNone(state.permission)
+            change(root, state)
+            changed_state.append((state.active, state.permission))
+            if isinstance(reply, DialogClosedError):
+                raise reply
+            return reply
+
+        self.prompt.side_effect = answer
+        root.step()
+        self.assertEqual(
+            [call.args[0] for call in self.prompt.call_args_list],
+            ["Software updates", "Remember automatic update checks"],
+        )
+        self.assertEqual(len(changed_state), 1)
+        self.assertIs(state.active, changed_state[0][0])
+        self.assertIs(state.permission, changed_state[0][1])
+        callbacks.writer.assert_not_called()
+        self.assertFalse(path.exists())
+        self.dialogs.showwarning.assert_not_called()
+        self.assertFalse(root.pending)
+        self.assertFalse(self.work)
+        self.service.check.assert_not_called()
+
+    def test_revoking_during_remember_prompt_ignores_either_reply(self):
+        for reply in (True, False):
+            with self.subTest(reply=reply):
+                self.assert_abandoned_remember_prompt(lambda _root, state: state.revoke(), reply)
+
+    def test_stopping_during_remember_prompt_ignores_either_reply(self):
+        for reply in (True, False):
+            with self.subTest(reply=reply):
+                self.assert_abandoned_remember_prompt(lambda _root, state: state.stop(), reply)
+
+    def test_permission_change_during_remember_prompt_does_not_write(self):
+        def change_permission(_root, state):
+            state.permission = False
+
+        for reply in (True, False):
+            with self.subTest(reply=reply):
+                self.assert_abandoned_remember_prompt(change_permission, reply)
+
+    def test_closed_remember_dialog_does_not_write_or_warn(self):
+        def close_root(root, _state):
+            root.exists = False
+
+        self.assert_abandoned_remember_prompt(close_root, True)
+        self.assert_abandoned_remember_prompt(close_root, False)
+        self.assert_abandoned_remember_prompt(close_root, DialogClosedError())
 
     def test_refusing_to_remember_never_starts_or_restores_permission(self):
         path = self.profile_path()

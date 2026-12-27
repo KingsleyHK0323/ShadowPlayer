@@ -6045,11 +6045,18 @@ def main(argv=None, *, _dpi_context_active=False):
         if not update_state.active or type(value) is not bool:
             return False
         if value is True and update_state.permission is None:
-            remember = messagebox.askyesno(
-                update_text("Remember automatic update checks", language.current()),
-                update_text("Allow and save automatic GitHub release checks for future launches on this device?", language.current()),
-                parent=root, default="no",
-            )
+            # OpenAI-Codex_SourceCode01: the modal can process shutdown or a Settings change.
+            try:
+                remember = messagebox.askyesno(
+                    update_text("Remember automatic update checks", language.current()),
+                    update_text("Allow and save automatic GitHub release checks for future launches on this device?", language.current()),
+                    parent=root, default="no",
+                )
+                if (not update_state.active or update_state.permission is not None
+                        or not root.winfo_exists()):
+                    return False
+            except tk.TclError:
+                return False
             value = remember is True
         saved = update_state.save(value, persist_update_permission)
         if not saved:

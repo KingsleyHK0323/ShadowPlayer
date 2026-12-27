@@ -324,18 +324,48 @@ def verify_workspace_keyboard_navigation(root, panel, first_root: Path, second_r
     wait_until(root, lambda: tree.focus() == first_iid and tree.selection() == (first_iid,)
                and panel.active_root == first_root, "workspace_tree_keyboard_up_failed")
 
+    # OpenAI-Codex_SourceCode03: let Tab reach the toggle and the report from the real tree focus.
     toggle = panel._details_toggle
-    click(toggle, root, "workspace_keyboard_details_toggle_unreachable")
     view = panel.details_text
-    require(view.winfo_viewable() and view.cget("state") == "disabled"
-            and view.tk_focusPrev() is toggle, "workspace_keyboard_details_previous_control_missing")
-    view.focus_set()
+    require(not panel._details_open and not view.winfo_viewable(),
+            "workspace_keyboard_details_initially_open")
+    visited = set()
+    for _ in walk_widgets(root):
+        focused = root.focus_get()
+        if focused is toggle:
+            break
+        require(focused is not None and focused.winfo_toplevel() is root and focused not in visited,
+                "workspace_keyboard_details_toggle_not_reached")
+        visited.add(focused)
+        focused.event_generate("<KeyPress-Tab>", when="tail")
+        wait_until(root, lambda: root.focus_get() is not focused, "workspace_keyboard_details_tab_stalled")
+    require(root.focus_get() is toggle, "workspace_keyboard_details_toggle_not_reached")
+
+    click(toggle, root, "workspace_keyboard_details_toggle_unreachable")
+    require(panel._details_open and view.winfo_viewable(), "workspace_keyboard_details_not_expanded")
+    require(str(view.cget("state")) == "disabled", "workspace_keyboard_details_not_read_only")
+    require(view.tk_focusPrev() is toggle, "workspace_keyboard_details_previous_control_missing")
+    require(toggle.tk_focusNext() is view, "workspace_keyboard_details_next_from_toggle_missing")
+    require(root.focus_get() is toggle, "workspace_keyboard_details_toggle_lost_focus")
+
+    toggle.event_generate("<KeyPress-Tab>", when="tail")
     wait_until(root, lambda: root.focus_get() is view, "workspace_keyboard_details_focus_missing")
     key = "ISO_Left_Tab" if view.tk.call("tk", "windowingsystem") == "x11" else "Tab"
     view.event_generate(f"<KeyPress-{key}>", state=0x1, when="tail")
     wait_until(root, lambda: root.focus_get() is toggle, "workspace_keyboard_details_reverse_tab_failed")
+
+    toggle.event_generate("<KeyPress-Tab>", when="tail")
+    wait_until(root, lambda: root.focus_get() is view, "workspace_keyboard_details_focus_missing")
+    following = view.tk_focusNext()
+    require(following is not None and following not in (toggle, view)
+            and following.winfo_toplevel() is root and following.winfo_viewable(),
+            "workspace_keyboard_details_following_control_missing")
+    view.event_generate("<KeyPress-Tab>", when="tail")
+    wait_until(root, lambda: root.focus_get() is following, "workspace_keyboard_details_forward_tab_failed")
+
     click(toggle, root, "workspace_keyboard_details_toggle_unreachable")
-    require(not view.winfo_viewable(), "workspace_keyboard_details_not_collapsed")
+    require(not panel._details_open and not view.winfo_viewable(),
+            "workspace_keyboard_details_not_collapsed")
 
 def open_row_form(root, panel, action: str):
     existing = {

@@ -51,22 +51,25 @@ class UpdateCancellation:
         return self._event.is_set()
 
     def set(self):
-        with self._lock:
-            self._event.set()
+        # OpenAI-Codex_SourceCode02: the UI must not wait on a worker transaction.
+        self._event.set()
 
     def perform(self, action):
-        """Serialize cancellation with a short publication or launch boundary."""
+        """Serialize worker actions. Slow actions must recheck before dispatch."""
         with self._lock:
-            if self._event.is_set():
-                raise UpdateError("Update cancelled.")
+            _require_active(self)
             return action()
+
+
+def _require_active(cancel):
+    if cancel():
+        raise UpdateError("Update cancelled.")
 
 
 def _while_active(cancel, action):
     if isinstance(cancel, UpdateCancellation):
         return cancel.perform(action)
-    if cancel():
-        raise UpdateError("Update cancelled.")
+    _require_active(cancel)
     return action()
 
 
@@ -143,8 +146,9 @@ class _Redirect(HTTPRedirectHandler):
 
 
 def _start_request(cancel, start, request):
-    """Claim this request as in flight before delegating outside the cancellation lock."""
+    """Serialize request admission without keeping the lock across the transport call."""
     authorized_start = _while_active(cancel, lambda: start)
+    _require_active(cancel)  # The admitted dispatch can finish after cancellation.
     return authorized_start(request)
 
 
@@ -568,10 +572,15 @@ def _launch_verified_installer(path, offer, cancel, consume, *, private_director
         # use a passed file handle. Waiting for it could block the app from closing.
         _unsafe_handoff()
     with protected as (safe_path, recheck):
+        argv = [*command, str(safe_path)]
+        start = subprocess.Popen
+
         def handoff():
             recheck()
             consume()
-            return subprocess.Popen([*command, str(safe_path)], shell=False, close_fds=True)
+            # Keep the file leases through the admitted native call.
+            _require_active(cancel)
+            return start(argv, shell=False, close_fds=True)
         return _while_active(cancel, handoff)
 
 
@@ -584,6 +593,7 @@ class UpdateService:
     def __init__(self, transport=None, launcher=None):
         self.transport = transport if transport is not None else HttpTransport()
         self.launcher = launcher if launcher is not None else launch_installer
+        self._install_claim_lock = Lock()
         self._offer = None
         self._verified = None
         self._private_directory = None
@@ -759,11 +769,13 @@ class UpdateService:
                     _unsafe_handoff()
                 if os.path.lexists(selected_destination):
                     raise UpdateError("The destination already exists.")
-                if private is not None and os.name == "nt":
-                    os.rename(temporary, destination)  # Windows rename refuses an existing file.
+                windows_rename = private is not None and os.name == "nt"
+                # Both publication methods refuse to overwrite an existing destination.
+                publish = os.rename if windows_rename else os.link
+                _require_active(cancel)
+                publish(temporary, destination)
+                if windows_rename:
                     temporary = None
-                else:
-                    os.link(temporary, destination)  # Exclusive publication without overwriting.
                 published = True
                 self._private_directory = (private, output_identity) if private is not None else None
                 self._linux_download_identity = linux_identity
@@ -803,12 +815,17 @@ class UpdateService:
                 _unsafe_handoff()
 
             def consume():
-                if (self._linux_download_identity is not None
-                        and _linux_download_identity(verified.path) != self._linux_download_identity):
+                linux_identity = self._linux_download_identity
+                if linux_identity is not None and _linux_download_identity(verified.path) != linux_identity:
                     _unsafe_handoff()
-                self._verified = None
-                self._private_directory = None
-                self._linux_download_identity = None
+                # The same verified object may be presented by concurrent callers.
+                with self._install_claim_lock:
+                    if verified is not self._verified:
+                        _fail()
+                    _require_active(cancel)
+                    self._verified = None
+                    self._private_directory = None
+                    self._linux_download_identity = None
 
             if self.launcher is launch_installer:
                 return _launch_verified_installer(
@@ -816,11 +833,13 @@ class UpdateService:
                     private_directory=self._private_directory,
                 )
             _verify_file(verified.path, verified.offer, cancel)
-            if cancel():
-                raise UpdateError("Update cancelled.")
+            _require_active(cancel)
+            launcher = self.launcher
+
             def launch():
                 consume()
-                return self.launcher(verified.path, verified.offer)
+                _require_active(cancel)
+                return launcher(verified.path, verified.offer)
             return _while_active(cancel, launch)
         except UpdateError:
             raise
