@@ -775,6 +775,8 @@ class LearningWorkspacePanel:
         self.selection_mode_var = tk.BooleanVar(value=False)
         self.action_hint_var = tk.StringVar(value="Add a root or select a file or folder to enable workspace actions.")
         self._zip_inspection = None
+        self._zip_inspection_active = False
+        self._zip_inspection_after = None
         self._import_context = None
         self._build(parent)
         self._watch_zip_inspection_context()
@@ -888,7 +890,7 @@ class LearningWorkspacePanel:
             ("Undo delete", self.undo_delete, lambda root, doc, selected: self._has_undo(root)),
             ("Recycle bin…", self.open_recycle_bin, lambda root, doc, selected: root is not None),
             ("Analyze data", self.analyze_workspace, lambda root, doc, selected: root is not None),
-            ("Inspect / verify", self.inspect_selected, lambda root, doc, selected: bool(selected and not selected[2])),
+            ("Inspect / verify", self.inspect_selected, lambda root, doc, selected: self._inspect_ready(selected)),
         ):
             host = toolbar if text in primary else self._extra_actions
             button = ttk.Button(host, text=text, command=command)
@@ -2973,6 +2975,59 @@ class LearningWorkspacePanel:
     def _invalidate_zip_inspection(self, *_args):
         self._zip_inspection = None
 
+    # OpenAI-Codex_SourceCode04: validity and worker ownership have separate lifetimes.
+    def _zip_inspection_busy(self):
+        if getattr(self, "_zip_inspection_active", False):
+            return True
+        from shadowplayer_worker.app import learning_read_ui
+
+        # A cancelled Tk wait can return while its reader still owns the shared slot.
+        return learning_read_ui.read_in_progress()
+
+    def _inspection_blocked(self):
+        if getattr(self, "_zip_inspection_active", False) or self.import_in_progress:
+            return True
+        from shadowplayer_worker.app.learning_import_ui import import_in_progress
+
+        if self._zip_inspection_busy() or import_in_progress():
+            self._schedule_inspect_refresh()
+            return True
+        return False
+
+    def _inspect_ready(self, selected):
+        return bool(selected and not selected[2] and not self._inspection_blocked())
+
+    def _refresh_inspect_button(self):
+        button = getattr(self, "action_buttons", {}).get("Inspect / verify")
+        if button is None:
+            return
+        try:
+            if self.shell.winfo_exists():
+                button.configure(state="normal" if self._inspect_ready(self._selected_view()) else "disabled")
+        except self.tk.TclError:
+            pass  # The owning panel may have closed during the ZIP wait.
+
+    def _schedule_inspect_refresh(self):
+        if (getattr(self, "_zip_inspection_after", None) is not None
+                or "Inspect / verify" not in getattr(self, "action_buttons", {})):
+            return
+        shell = self.shell
+        marker = object()
+
+        def refresh():
+            pending = self._zip_inspection_after
+            if pending is None or pending[1] is not marker:
+                return
+            self._zip_inspection_after = None
+            if self.shell is shell:
+                self._refresh_inspect_button()
+
+        try:
+            if shell.winfo_exists():
+                self._zip_inspection_after = (shell, marker, shell.after(100, refresh))
+        except self.tk.TclError:
+            pass  # No retry after the owner closes.
+
     def _watch_zip_inspection_context(self):
         window = self.shell.winfo_toplevel()
 
@@ -2996,6 +3051,14 @@ class LearningWorkspacePanel:
 
         def stop_watching(_event):
             self._invalidate_zip_inspection()
+            pending = getattr(self, "_zip_inspection_after", None)
+            self._zip_inspection_after = None
+            if pending is not None:
+                shell, _marker, timer = pending
+                try:
+                    shell.after_cancel(timer)
+                except self.tk.TclError:
+                    pass
             try:
                 if unmap_binding:
                     window.unbind("<Unmap>", unmap_binding)
@@ -3007,6 +3070,8 @@ class LearningWorkspacePanel:
         self.shell.bind("<Destroy>", stop_watching, add="+")
 
     def _inspect_zip(self, root, path):
+        if self._inspection_blocked():
+            return None
         from shadowplayer_worker.app.learning_read_ui import (
             ZipReadBusy, ZipReadCancelled, ZipReadFailed, read_zip_responsively,
         )
@@ -3019,9 +3084,10 @@ class LearningWorkspacePanel:
             return None
         ticket = object()
         self._zip_inspection = ticket
+        self._zip_inspection_active = True
 
         def current():
-            if (self._zip_inspection is not ticket or self.shell is not shell
+            if (self._zip_inspection is not ticket or self.shell is not shell or self.import_in_progress
                     or self.active_root != active_root or tuple(self.roots) != roots):
                 return False
             try:
@@ -3030,6 +3096,7 @@ class LearningWorkspacePanel:
                 return False
 
         try:
+            self._refresh_inspect_button()
             if not current():
                 return None
             report = read_zip_responsively(shell, workspace.check_file_integrity, root, path, current=current)
@@ -3047,8 +3114,13 @@ class LearningWorkspacePanel:
         finally:
             if self._zip_inspection is ticket:
                 self._invalidate_zip_inspection()
+            self._zip_inspection_active = False
+            self._refresh_inspect_button()
 
     def inspect_selected(self):
+        if self._inspection_blocked():
+            self._refresh_inspect_button()
+            return
         selected = self._selected_view()
         if selected is None or selected[2]:
             self._set_status("Select a JSON, JSONL, SQLite database, or learning ZIP to inspect.")
@@ -3907,6 +3979,8 @@ class LearningWorkspacePanel:
             ImportBusy, ImportCommittedWarning, import_in_progress, run_import_dialog,
         )
 
+        if self._zip_inspection_busy():
+            return False
         if self._import_blocked() or getattr(self, "_confirming_pending_changes", False):
             return False
         # The caller's Tk dialog can be gone while its cancelled preflight still owns the slot.

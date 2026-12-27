@@ -38,6 +38,17 @@ _SLOT_LOCK = Lock()
 _active_read = None
 
 
+# OpenAI-Codex_SourceCode04: observe the slot without waiting for a worker or its lock.
+def read_in_progress() -> bool:
+    """Report a reserved ZIP slot, treating an in-flight slot update as busy."""
+    if not _SLOT_LOCK.acquire(blocking=False):
+        return True
+    try:
+        return _active_read is not None
+    finally:
+        _SLOT_LOCK.release()
+
+
 class _ReadSlot:
     """The worker receives only this mailbox, a reader, and its arguments."""
 

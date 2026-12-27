@@ -1879,7 +1879,7 @@ def _check_shell_layout(root, labels, settings_label, *, locales_phase=None):
     _check_native_shell_contract(root)
     if configure_scale_evidence is None:
         raise ShellCheckFailure("SETTINGS_LAYOUT", "DPI_CONFIGURE_CASE_MISSING", root, target="TK_CONFIGURE")
-    print(f"SHELL_TK_CONFIGURE_SCALE_OK {_configure_scale_evidence}", flush=True)
+    print(f"SHELL_TK_CONFIGURE_SCALE_OK {configure_scale_evidence}", flush=True)
 
 
 # OpenAI-Codex_SourceCode03

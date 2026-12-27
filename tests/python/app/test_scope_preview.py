@@ -13394,6 +13394,7 @@ class OneDirectionActionCallbackTests(unittest.TestCase):
                     "monotonic": clock,
                     "_current_visual_source_is_current": Mock(return_value=True),
                     "check_location_preview": Mock(),
+                    "frame_search_picker": None,
                     "clear": Mock(),
                 }
                 exec(code, namespace)
@@ -14364,7 +14365,7 @@ class SelectedAreaFrameSearchTests(unittest.TestCase):
         main = next(node for node in ast.parse(inspect.getsource(scope_module)).body
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
         names = {
-            "_frame_search_selected_region", "_frame_search_live_binding",
+            "_frame_search_selected_region", "_valid_frame_search_region", "_frame_search_live_binding",
             "clear_frame_search", "_finish_frame_search", "start_frame_search",
             "poll_frame_search", "draw_frame_search_result", "update_screen_review_controls",
         }
@@ -14427,6 +14428,8 @@ class SelectedAreaFrameSearchTests(unittest.TestCase):
             frame_search_page_revision=6, frame_search_ui=visual_frame_search_ui,
             frame_search_generation=0, frame_search_token=None, frame_search_after=None,
             frame_search_frame=None, frame_search_selection=None, frame_search_snapshot=None,
+            frame_search_picker=None, _close_frame_search_picker=Mock(),
+            _frame_search_picker_available=Mock(return_value=True),
             frame_search_project=None, frame_search_model=None, frame_search_label=None,
             frame_search_outcome=None, frame_search_shutdown=False,
             frame_search_label_var=Mock(get=Mock(return_value=display_label)),
@@ -14444,7 +14447,7 @@ class SelectedAreaFrameSearchTests(unittest.TestCase):
         for control in ("screen_review_preview_button", "screen_review_consent_check",
                         "screen_review_run_button", "screen_review_clear_button",
                         "frame_search_run_button", "frame_search_area_button",
-                        "frame_search_cancel_button", "frame_search_clear_button"):
+                        "frame_search_picker_button", "frame_search_cancel_button", "frame_search_clear_button"):
             env[control] = Mock()
         exec(self.callbacks, env)
         env["show"] = env["draw_frame_search_result"]

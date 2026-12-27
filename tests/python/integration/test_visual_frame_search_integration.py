@@ -189,6 +189,53 @@ class _AfterRoot:
         return handle
 
 
+class _PickerHost:
+    def __init__(self, parent, **options):
+        self.parent = parent
+        self.destroyed = False
+
+    def grid(self, **options):
+        pass
+
+    def destroy(self):
+        self.destroyed = True
+
+    def winfo_exists(self):
+        return not self.destroyed
+
+
+class _PickerView:
+    """Replace the Tk thumbnail widget while keeping the production owner callbacks."""
+
+    def __init__(self, parent, *, translate, is_current, on_search, on_cancel):
+        self.parent = parent
+        self.is_current = is_current
+        self.on_search = on_search
+        self.on_cancel = on_cancel
+        self.masked_pixel = None
+        self.opened = False
+        self.image = None
+
+    def open(self, masked_frame, masks):
+        if self.is_current() is not True:
+            return False
+        self.image = masked_frame
+        self.masked_pixel = masked_frame.getpixel((2, 2))
+        self.opened = True
+        return True
+
+    def close(self):
+        self.opened = False
+
+    def submit(self, bounds):
+        self.close()
+        return self.on_search(bounds)
+
+    def cancel(self):
+        self.close()
+        self.on_cancel()
+
+
 def _nested_functions():
     source = (SOURCE_ROOT / "src" / "python" / "shadowplayer_worker" / "app" / "scope_preview.py").read_text(
         encoding="utf-8",
@@ -197,7 +244,10 @@ def _nested_functions():
     main = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "main")
     names = {
         "_visual_scope_is_current", "_screen_review_is_authorized",
-        "_frame_search_selected_region", "_frame_search_live_binding", "_cancel_frame_search_after",
+        "_frame_search_selected_region", "_valid_frame_search_region", "_frame_search_live_binding",
+        "_frame_search_picker_available", "_frame_search_picker_has_focus",
+        "_close_frame_search_picker", "_invalidate_frame_search_picker", "open_frame_search_picker",
+        "_cancel_frame_search_after",
         "_schedule_frame_search_idle", "_schedule_frame_search_poll",
         "poll_frame_search_idle", "clear_frame_search", "cancel_frame_search",
         "_finish_frame_search", "start_frame_search", "poll_frame_search",
@@ -225,6 +275,10 @@ def build_callbacks(image, project, model, rows, coordinator, *,
     photo = _Photo()
     vision_masks = list(masks)
     mask_mode = crop_mode = visual_region_mode = False
+    digit_strip_selection_mode = bar_measurement_mode = False
+    start = region_selection_token = None
+    practice_run = one_direction_action_panel = None
+    ai_worker_busy = ai_review_busy = historical_review_busy = False
     visual_project = VisualTeachingProject()
     visual_scope_mode = "one_shot_region" if target is None else "selected_window"
     visual_scope_generation = 4
@@ -245,6 +299,7 @@ def build_callbacks(image, project, model, rows, coordinator, *,
     frame_search_snapshot = None
     frame_search_frame = None
     frame_search_selection = None
+    frame_search_picker = None
     frame_search_project = None
     frame_search_model = None
     frame_search_label = None
@@ -266,11 +321,17 @@ def build_callbacks(image, project, model, rows, coordinator, *,
     frame_search_label_combo = _Widget()
     frame_search_run_button = _Widget()
     frame_search_area_button = _Widget()
+    frame_search_picker_button = _Widget()
+    frame_search_panel = _Widget()
     frame_search_cancel_button = _Widget()
     frame_search_clear_button = _Widget()
     frame_search_canvas_item = None
     canvas = _Canvas()
     root = _AfterRoot()
+    focused = True
+    root.focus_displayof = lambda: root if focused else None
+    root.winfo_toplevel = lambda: root
+    root.grab_current = lambda: None
     authorized = authorized_value
     rows_holder = [tuple(rows)]
     show_calls = [0]
@@ -314,6 +375,14 @@ def build_callbacks(image, project, model, rows, coordinator, *,
         nonlocal preview_running
         preview_running = value
 
+    def set_focus(value):
+        nonlocal focused
+        focused = value
+
+    def set_bar_selection(value):
+        nonlocal bar_measurement_mode
+        bar_measurement_mode = value
+
     def set_frame(value):
         nonlocal frame
         frame = value
@@ -349,6 +418,9 @@ def build_callbacks(image, project, model, rows, coordinator, *,
             coordinator=frame_search_coordinator, root=root,
             show_count=show_calls[0], mask_count=len(vision_masks),
             label_choices=dict(frame_search_label_choices),
+            picker=frame_search_picker[2] if frame_search_picker is not None else None,
+            picker_state=frame_search_picker_button.options["state"],
+            teaching_selection=visual_project.region_selection,
         )
 
     update_screen_review_controls()
@@ -361,6 +433,8 @@ def build_callbacks(image, project, model, rows, coordinator, *,
         set_preview=set_preview, set_frame=set_frame, set_masks=set_masks,
         set_selection=set_selection, set_label=set_label, set_rows=set_rows,
         select_area=select_area, refresh_controls=update_screen_review_controls,
+        open_picker=open_frame_search_picker, invalidate_picker=_invalidate_frame_search_picker,
+        set_focus=set_focus, set_bar_selection=set_bar_selection,
         inspect=inspect_state, root=root, status=status_set, photo=photo,
     )
 """
@@ -390,6 +464,9 @@ def _build_callbacks(image, project, model, coordinator, *, masker=None, **optio
         "_Widget": _Widget,
         "_Canvas": _Canvas,
         "_AfterRoot": _AfterRoot,
+        "_PickedFrameSearchArea": scope_module._PickedFrameSearchArea,
+        "SearchAreaPicker": _PickerView,
+        "tk": SimpleNamespace(TclError=RuntimeError), "ttk": SimpleNamespace(Frame=_PickerHost),
         "current_configured_secrets": lambda: (),
         "_contains_configured_secret": scope_module._contains_configured_secret,
         "format_teach_comparison_reason": lambda _reason: "unknown",
@@ -887,6 +964,122 @@ class VisualFrameSearchIntegrationTests(unittest.TestCase):
         finally:
             callbacks.clear("Test complete.")
             frame.close()
+
+    # OpenAI-Codex_SourceCode01: the owner's independent selection uses the real bounded worker.
+    def test_independent_picker_searches_once_without_replacing_the_teaching_area(self):
+        frame = self._frame()
+        frame.putpixel((2, 2), (255, 0, 255))
+        calls = []
+
+        def search(_image, _masks, _model, label_id, *, search_region, **_options):
+            calls.append(search_region)
+            return _synthetic_result(label_id=label_id, search_region=search_region)
+
+        coordinator = frame_search_ui.FrameSearchCoordinator(search=search)
+        callbacks, copies = _build_callbacks(
+            frame, self._project(), self.model, coordinator, masks=((0, 0, 8, 8),),
+        )
+        try:
+            original = callbacks.select_area((32, 20, 96, 84))
+            self.assertEqual(callbacks.inspect().picker_state, "normal")
+            self.assertIsNone(callbacks.inspect().picker)
+            self.assertTrue(callbacks.open_picker())
+            live = callbacks.inspect()
+            picker = live.picker
+            self.assertEqual(live.picker_state, "disabled")
+            self.assertTrue(picker.opened)
+            self.assertEqual(picker.masked_pixel, (0, 0, 0))
+            self.assertEqual(frame.getpixel((2, 2)), (255, 0, 255))
+            self.assertIs(picker.image, copies[0][2])
+            with self.assertRaises(ValueError):
+                picker.image.getpixel((2, 2))
+            self.assertEqual(calls, [])
+            self.assertFalse(coordinator.busy)
+            self.assertFalse(callbacks.start(picker_submission=(object(), (100, 48, 184, 128))))
+
+            bounds = (100, 48, 184, 128)
+            self.assertTrue(picker.submit(bounds))
+            self.assertTrue(picker.parent.destroyed)
+            started = callbacks.inspect()
+            self.assertIsNone(started.picker)
+            self.assertEqual(started.snapshot.search_region, bounds)
+            self.assertEqual(started.snapshot.selection_identity, id(started.bound_selection))
+            self.assertIs(started.teaching_selection, original)
+            self.assertFalse(picker.on_search(bounds))
+            self.assertTrue(_wait_for(lambda: not coordinator.busy))
+            callbacks.root.fire_next()
+            rendered = callbacks.inspect()
+            self.assertEqual(calls, [bounds])
+            self.assertEqual(rendered.outcome.completed_scales, 7)
+            expected_box = frame_search_ui.project_half_open_rect(
+                (110, 54, 174, 118), frame.size,
+                (0, 0, callbacks.photo.width(), callbacks.photo.height()),
+            )
+            self.assertEqual([coordinates for coordinates, _ in rendered.rectangles], [expected_box])
+            self.assertIs(rendered.teaching_selection, original)
+            self.assertEqual(len(copies), 2)
+        finally:
+            callbacks.clear("Test complete.")
+            frame.close()
+
+    def test_independent_picker_rejects_stale_scope_invalid_rectangles_and_cancel(self):
+        invalid_rectangles = (
+            [100, 48, 184, 128], (True, 48, 184, 128), (100.0, 48, 184, 128),
+            (100, 48, 110, 128), (100, 48, 270, 128), (10, 10, 40, 40),
+        )
+        for scenario in ("label", "source", "revocation", "frame", "mask", "project",
+                         "page", "focus", "gesture", "cancel", *invalid_rectangles):
+            with self.subTest(scenario=scenario):
+                frame = self._frame()
+                replacement = self._frame()
+                calls = []
+                coordinator = frame_search_ui.FrameSearchCoordinator(
+                    search=lambda *_args, **_kwargs: calls.append("worker called"),
+                )
+                callbacks, copies = _build_callbacks(
+                    frame, self._project(), self.model, coordinator, masks=((8, 8, 24, 24),),
+                )
+                try:
+                    self.assertTrue(callbacks.open_picker())
+                    state = callbacks.inspect()
+                    picker = state.picker
+                    if scenario == "label":
+                        callbacks.set_label("Label 2 · bars")
+                    elif scenario == "source":
+                        callbacks.set_source(object())
+                    elif scenario == "revocation":
+                        callbacks.set_authorized(False)
+                    elif scenario == "frame":
+                        callbacks.set_frame(replacement)
+                    elif scenario == "mask":
+                        callbacks.set_masks(((100, 50, 120, 70),))
+                    elif scenario == "project":
+                        callbacks.set_rows(((1, "Changed", object(), self.model,
+                                               tuple(self.model.examples),
+                                               self.model.normalized_region_anchor),))
+                    elif scenario == "page":
+                        callbacks.set_page("home")
+                    elif scenario == "focus":
+                        callbacks.set_focus(False)
+                    elif scenario == "gesture":
+                        callbacks.set_bar_selection(True)
+                    elif scenario == "cancel":
+                        picker.cancel()
+                    if isinstance(scenario, str):
+                        callbacks.invalidate_picker()
+                        self.assertFalse(picker.submit((100, 48, 184, 128)))
+                    else:
+                        self.assertFalse(picker.submit(scenario))
+                    self.assertIsNone(callbacks.inspect().picker)
+                    self.assertTrue(picker.parent.destroyed)
+                    self.assertFalse(coordinator.busy)
+                    self.assertEqual(calls, [])
+                    self.assertEqual(len(copies), 1)
+                    self.assertEqual(callbacks.inspect().rectangles, ())
+                finally:
+                    callbacks.clear("Test complete.")
+                    replacement.close()
+                    frame.close()
 
     def test_production_invalidation_hooks_clear_search_on_page_frame_scope_and_close(self):
         source = (SOURCE_ROOT / "src" / "python" / "shadowplayer_worker" / "app" / "scope_preview.py").read_text(

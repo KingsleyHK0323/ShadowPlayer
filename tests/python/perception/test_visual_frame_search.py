@@ -1,6 +1,7 @@
 """Offline synthetic tests for bounded visual-label search. OpenAI-Codex_beta35_frame_search."""
 
 from contextlib import closing, nullcontext
+from dataclasses import replace
 from pathlib import Path
 from random import Random
 import sys
@@ -584,6 +585,70 @@ class VisualFrameSearchTests(unittest.TestCase):
         transparent.close()
 
     # OpenAI-Codex_SourceCode03
+    # OpenAI-Codex_SourceCode04: cover sparse contrast and the real scoped search gates.
+    def test_scoped_sample_plan_shares_bounded_points_and_keeps_flat_texture_unsearchable(self):
+        model = self.model()
+        feature = next(row.feature for row in model.examples if row.label_id == 2)
+        sizes = ((48, 48), (56, 56), (64, 64), (72, 72), (80, 80))
+        plan = _frame_search._scoped_sample_plan((feature,), (64, 64), (89, 91), 4, sizes)
+        self.assertIsNotNone(plan)
+        templates, pairs, offsets = plan
+        self.assertEqual(len(templates[0]), 16)
+        self.assertGreaterEqual(len(pairs[0]), _frame_search.MIN_PAIRS)
+        self.assertLessEqual(len(pairs[0]), 10)
+        for first, second, sign in pairs[0]:
+            self.assertGreaterEqual(sign * (templates[0][first] - templates[0][second]), 18)
+        for size in sizes:
+            with self.subTest(size=size):
+                coarse, native = offsets[size]
+                self.assertEqual(len(set(coarse)), 16)
+                self.assertEqual(len(set(native)), 16)
+                self.assertEqual(coarse, _frame_search._coarse_sample_coords(native, 4, 89, 91))
+                self.assertTrue(all(0 <= x < (size[0] + 3) // 4 and 0 <= y < (size[1] + 3) // 4
+                                    for x, y in coarse))
+                self.assertTrue(all(0 <= x < size[0] and 0 <= y < size[1] for x, y in native))
+        flat = replace(feature, luma_grid=(128,) * len(feature.luma_grid))
+        self.assertIsNone(_frame_search._scoped_sample_plan((flat,), (64, 64), (89, 91), 4, sizes))
+        broad_edge = replace(feature, luma_grid=((32,) * 12 + (224,) * 12) * 16)
+        self.assertGreaterEqual(len(_frame_search._pairs(broad_edge, 64, 64)), _frame_search.MIN_PAIRS)
+        self.assertIsNone(_frame_search._scoped_sample_plan((broad_edge,), (64, 64), (89, 91), 4, sizes))
+
+    def test_selected_area_finds_thin_strokes_at_different_scales_and_positions(self):
+        model = self.model()
+        for size, position, area in (
+            (56, (114, 39), (113, 37, 170, 95)),
+            (64, (149, 71), (147, 70, 213, 135)),
+        ):
+            with self.subTest(size=size), closing(self.frame_with_icons(
+                (position,), icon_size=size, color=(25, 90, 220), kind="cross",
+            )) as frame:
+                result = search_visual_label(frame, (), model, 2, scope_current=True,
+                                             search_region=area, budget_ms=2500)
+            self.assertEqual(result.status, "supported", result.coverage.detail)
+            self.assertEqual(result.label_id, 2)
+            x, y = position
+            self.assertEqual(result.region, (x, y, x + size, y + size))
+            self.assertEqual(result.coverage.completed_scales, len(_frame_search.SCOPED_SEARCH_SCALES))
+            self.assertLessEqual(result.coverage.refined_positions_scored, _frame_search.MAX_FOOTPRINT_CANDIDATES)
+
+    def test_scoped_sparse_target_rejects_other_labels_masks_and_blank_areas(self):
+        model = self.model()
+        area = (147, 70, 213, 135)
+        with (
+            closing(self.frame_with_icons(((149, 71),))) as other_label,
+            closing(Image.new("RGB", (256, 160), (20, 20, 20))) as blank,
+        ):
+            with patch.object(_frame_search, "_scoped_sample_plan", side_effect=AssertionError("Masked sample plan")):
+                with self.assertRaises(PermissionError):
+                    search_visual_label(other_label, ((149, 71, 153, 75),), model, 2,
+                                        scope_current=True, search_region=area, budget_ms=2500)
+            for frame in (other_label, blank):
+                result = search_visual_label(frame, (), model, 2, scope_current=True,
+                                             search_region=area, budget_ms=2500)
+                self.assertNotIn(result.status, ("supported", "unchanged"))
+                self.assertIsNone(result.region)
+                self.assertIsNone(result.label_id)
+
     def test_selected_area_finds_a_56_pixel_icon_on_both_synthetic_backgrounds(self):
         width, height = 1280, 720
         anchor = (192 / width, 108 / height, 256 / width, 172 / height)

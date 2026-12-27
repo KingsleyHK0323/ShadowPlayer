@@ -4043,6 +4043,14 @@ def selection_outward(start, end, preview, source):
     return x, y, right, bottom
 
 
+@dataclass(frozen=True, slots=True)
+class _PickedFrameSearchArea:
+    bounds: tuple[int, int, int, int]
+    baseline: object
+    project: object
+    model: object
+
+
 class ScopeCheckLoop:
     """Keep one cancellable foreground-scope check scheduled at a time."""
 
@@ -5984,6 +5992,7 @@ def main(argv=None, *, _dpi_context_active=False):
     from shadowplayer_worker.teaching.visual_teaching_session import group_visual_examples
     from shadowplayer_worker.teaching.visual_teaching_session import validate_confirmed_label
     from shadowplayer_worker.app import visual_frame_search_ui as frame_search_ui
+    from shadowplayer_worker.app.search_area_picker import SearchAreaPicker
     from shadowplayer_worker.app.window_action_ui import OneDirectionActionPanel
     from shadowplayer_worker.devices.window_action import Direction, MAX_CAPTURE_AGE_SECONDS, WindowActionGate
     from shadowplayer_worker.practice.visual_play import main as create_embedded_play
@@ -6629,6 +6638,7 @@ def main(argv=None, *, _dpi_context_active=False):
     frame_search_snapshot = None
     frame_search_frame = None
     frame_search_selection = None
+    frame_search_picker = None
     frame_search_project = None
     frame_search_model = None
     frame_search_label = None
@@ -7300,6 +7310,11 @@ def main(argv=None, *, _dpi_context_active=False):
         text="Select a visible area on this paused frame to search only inside it.",
         wraplength=300, justify="left",
     ).pack(anchor="w", fill="x")
+    frame_search_picker_button = ttk.Button(
+        frame_search_area_actions, name="frame_search_choose_area", text="Choose another search area",
+        command=lambda: open_frame_search_picker(), state="disabled",
+    )
+    frame_search_picker_button.pack(anchor="w", pady=(3, 0))
     frame_search_secondary_actions = ttk.Frame(frame_search_panel, style="Panel.TFrame")
     frame_search_secondary_actions.grid(row=3, column=0, sticky="ew", padx=3, pady=(0, 2))
     frame_search_cancel_button = ttk.Button(
@@ -13039,21 +13054,45 @@ def main(argv=None, *, _dpi_context_active=False):
         selected_area = visual_project.region_selection
         if selected_area is None or selected_area.frame_size != frame.size:
             return None
-        bounds = selected_area.bounds
-        if (not isinstance(bounds, tuple) or len(bounds) != 4
-                or any(type(value) is not int for value in bounds)):
-            return None
-        left, top, right, bottom = bounds
-        width, height = frame.size
-        if not (0 <= left <= right - 16 and right <= width
-                and 0 <= top <= bottom - 16 and bottom <= height):
-            return None
-        if any(left < mask_right and mask_left < right and top < mask_bottom and mask_top < bottom
-               for mask_left, mask_top, mask_right, mask_bottom in vision_masks):
+        if not _valid_frame_search_region(selected_area.bounds):
             return None
         if not _visual_scope_is_current(require_region=True):
             return None
         return selected_area
+
+    def _valid_frame_search_region(bounds):
+        if (frame is None or type(bounds) is not tuple or len(bounds) != 4
+                or any(type(value) is not int for value in bounds)):
+            return False
+        left, top, right, bottom = bounds
+        width, height = frame.size
+        return (
+            0 <= left <= right - 16 and right <= width
+            and 0 <= top <= bottom - 16 and bottom <= height
+            and not any(
+                left < mask_right and mask_left < right and top < mask_bottom and mask_top < bottom
+                for mask_left, mask_top, mask_right, mask_bottom in vision_masks
+            )
+        )
+
+    def _frame_search_picker_available():
+        return (
+            not frame_search_shutdown and not preview_running and mask_mode is False
+            and not (crop_mode or visual_region_mode or digit_strip_selection_mode
+                     or bar_measurement_mode or start is not None or region_selection_token is not None)
+            and not (ai_worker_busy or ai_review_busy or historical_review_busy)
+            and (practice_run is None or not practice_run.is_active)
+            and (one_direction_action_panel is None or not one_direction_action_panel.state().pending)
+            and visual_project.recorder.state not in ("recording", "paused")
+        )
+
+    def _frame_search_picker_has_focus():
+        try:
+            focused = root.focus_displayof()
+            return (focused is not None and focused.winfo_toplevel() is root
+                    and root.grab_current() is None)
+        except (tk.TclError, KeyError):
+            return False
 
     def _frame_search_live_binding(expected=None, masked_frame=None, *, selected_area=None):
         if (active_page != "monitor" or preview_running
@@ -13066,7 +13105,13 @@ def main(argv=None, *, _dpi_context_active=False):
             selected_area = frame_search_selection
             if selected_area is None:
                 raise PermissionError("The retained search area changed")
-        if selected_area is not None and _frame_search_selected_region() is not selected_area:
+        picked = isinstance(selected_area, _PickedFrameSearchArea)
+        if picked:
+            if (id(frame) != selected_area.baseline.frame_identity
+                    or not _frame_search_picker_available() or not _frame_search_picker_has_focus()
+                    or not _valid_frame_search_region(selected_area.bounds)):
+                raise PermissionError("The retained search area changed")
+        elif selected_area is not None and _frame_search_selected_region() is not selected_area:
             raise PermissionError("The retained search area changed")
         rows = _screen_review_project_rows()
         if screen_review_catalog_signature(rows) != screen_review_project_signature:
@@ -13121,9 +13166,104 @@ def main(argv=None, *, _dpi_context_active=False):
             label_id=label_id,
             **region_binding,
         )
+        if picked and (
+                project is not selected_area.project or model is not selected_area.model
+                or replace(snapshot, frame_identity=id(frame), search_region=None,
+                           selection_identity=None) != selected_area.baseline):
+            raise PermissionError("The selected search area no longer belongs to this scope")
         if expected is not None:
             snapshot = replace(snapshot, frame_identity=expected.frame_identity)
         return snapshot, project, model, label_text, display_label
+
+    # OpenAI-Codex_SourceCode01: the independent picker owns only a masked thumbnail.
+    def _close_frame_search_picker():
+        nonlocal frame_search_picker
+        pending, frame_search_picker = frame_search_picker, None
+        if pending is not None:
+            _ticket, _current, picker_view, host, _baseline = pending
+            try:
+                picker_view.close()
+            except tk.TclError:
+                pass
+            finally:
+                try:
+                    host.destroy()
+                except tk.TclError:
+                    pass
+
+    def _invalidate_frame_search_picker():
+        if frame_search_picker is not None and frame_search_picker[1]() is not True:
+            _close_frame_search_picker()
+            frame_search_status.set(language.text("The frame or selection changed. Choose an area again."))
+            update_screen_review_controls()
+
+    def open_frame_search_picker():
+        nonlocal frame_search_picker
+        if (frame_search_picker is not None or frame_search_token is not None
+                or frame_search_coordinator.busy or not _frame_search_picker_available()
+                or not _frame_search_picker_has_focus()):
+            return False
+        ticket = object()
+        host = None
+        try:
+            baseline, project, model, _label, _display = _frame_search_live_binding()
+            clear_frame_search("")
+            generation = frame_search_generation
+
+            def current():
+                if (frame_search_picker is None or frame_search_picker[0] is not ticket
+                        or frame_search_generation != generation or frame_search_token is not None
+                        or frame_search_coordinator.busy or not _frame_search_picker_available()
+                        or not _frame_search_picker_has_focus()):
+                    return False
+                try:
+                    live, current_project, current_model, _label, _display = _frame_search_live_binding()
+                except Exception:
+                    return False
+                return live == baseline and current_project is project and current_model is model
+
+            def cancelled():
+                if frame_search_picker is not None and frame_search_picker[0] is ticket:
+                    if current():
+                        _close_frame_search_picker()
+                        frame_search_status.set(language.text("Search cancelled. No location is shown."))
+                        update_screen_review_controls()
+                    else:
+                        _invalidate_frame_search_picker()
+
+            host = ttk.Frame(frame_search_panel, name="frame_search_picker", style="Panel.TFrame")
+            picker_view = SearchAreaPicker(
+                host, translate=language.text, is_current=current,
+                on_search=lambda bounds: start_frame_search(picker_submission=(ticket, bounds)),
+                on_cancel=cancelled,
+            )
+            frame_search_picker = (ticket, current, picker_view, host, (baseline, project, model))
+            host.grid(row=5, column=0, sticky="ew", padx=3, pady=(3, 0))
+            if current() is not True:
+                raise PermissionError("The search picker scope changed")
+            masks = tuple(vision_masks)
+            masked_frame = apply_exclusion_masks(frame, masks)
+            try:
+                if current() is not True or picker_view.open(masked_frame, masks) is not True:
+                    raise PermissionError("The search picker could not open on this scope")
+            finally:
+                masked_frame.close()
+            if current() is not True:
+                raise PermissionError("The search picker scope changed")
+        except Exception:
+            if frame_search_picker is not None and frame_search_picker[0] is ticket:
+                _close_frame_search_picker()
+            elif host is not None:
+                try:
+                    if host.winfo_exists():
+                        host.destroy()
+                except tk.TclError:
+                    pass
+            frame_search_status.set(language.text("The frame or selection changed. Choose an area again."))
+            update_screen_review_controls()
+            return False
+        update_screen_review_controls()
+        return True
 
     def _cancel_frame_search_after():
         nonlocal frame_search_after
@@ -13190,6 +13330,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 frame_search_token != expected_token
                 or frame_search_generation != expected_generation):
             return False
+        _close_frame_search_picker()
         active_token = frame_search_token
         _cancel_frame_search_after()
         frame_search_generation += 1
@@ -13246,21 +13387,36 @@ def main(argv=None, *, _dpi_context_active=False):
             pass
         return True
 
-    def start_frame_search(*, selected_area=False):
+    def start_frame_search(*, selected_area=False, picker_submission=None):
         nonlocal frame_search_token, frame_search_generation
         nonlocal frame_search_snapshot, frame_search_frame, frame_search_selection
         nonlocal frame_search_project, frame_search_model, frame_search_label
         nonlocal frame_search_outcome
+        requested_area = None
+        if picker_submission is not None:
+            if (selected_area or type(picker_submission) is not tuple
+                    or len(picker_submission) != 2 or frame_search_picker is None):
+                return False
+            ticket, bounds = picker_submission
+            active_ticket, current, _view, _host, binding = frame_search_picker
+            if ticket is not active_ticket:
+                return False
+            if current() is not True or not _valid_frame_search_region(bounds):
+                clear_frame_search(language.text("The frame or selection changed. Choose an area again."))
+                return False
+            baseline, project, model = binding
+            requested_area = _PickedFrameSearchArea(bounds, baseline, project, model)
         if frame_search_shutdown or frame_search_coordinator.busy:
             frame_search_status.set(
                 "The previous bounded search is still stopping. No new search was started."
             )
             update_screen_review_controls()
             return False
+        # Closing the picker consumes its ticket before any image is passed to the worker.
         clear_frame_search("Preparing one local search on the current paused frame.")
         masked_frame = None
         try:
-            selection = _frame_search_selected_region() if selected_area else None
+            selection = _frame_search_selected_region() if selected_area else requested_area
             if selected_area and selection is None:
                 clear_frame_search(language.text(
                     "Select a visible area on this paused frame to search only inside it."
@@ -13311,7 +13467,7 @@ def main(argv=None, *, _dpi_context_active=False):
         frame_search_label = display_label
         frame_search_outcome = None
         template = (
-            "Searching for {0} in the selected area. No action will be sent." if selected_area
+            "Searching for {0} in the selected area. No action will be sent." if selection is not None
             else "Searching for {0} in this paused frame. No action will be sent."
         )
         frame_search_status.set(language.text(template).format(label_text))
@@ -13489,6 +13645,10 @@ def main(argv=None, *, _dpi_context_active=False):
         )
         frame_search_area_button.configure(
             state="normal" if search_ready and _frame_search_selected_region() is not None else "disabled",
+        )
+        frame_search_picker_button.configure(
+            state=("normal" if search_ready and frame_search_picker is None
+                   and _frame_search_picker_available() and _screen_review_is_authorized() else "disabled"),
         )
         frame_search_cancel_button.configure(
             state="normal" if frame_search_token is not None else "disabled",
@@ -16567,6 +16727,8 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         if not _current_visual_source_is_current(target, source_label):
             clear("ShadowPlayer lost foreground focus or the selected window changed; scope was cleared.")
+        elif frame_search_picker is not None:
+            _invalidate_frame_search_picker()
 
     def cancel_pending_region_selection():
         nonlocal region_selection_token, region_selection_cancel
@@ -23447,6 +23609,8 @@ def main(argv=None, *, _dpi_context_active=False):
             if not _current_visual_source_is_current(target, source_label):
                 clear("ShadowPlayer lost foreground focus or the selected source changed; scope was cleared.")
                 return
+        if frame_search_picker is not None:
+            _invalidate_frame_search_picker()
         check_location_preview()
         if (active_page == "monitor" and visual_scope_mode == "selected_window"
                 and not preview_running and target is not None and frame is not None
@@ -24042,7 +24206,7 @@ def main(argv=None, *, _dpi_context_active=False):
     # OpenAI-Codex_SourceCode01: keep Monitor toolbar focus inside its own viewport.
     for widget in (picker, *monitor_guide.focus_widgets, monitor_tools.toggle,
                    offset_x_box, offset_y_box, *monitor_tool_buttons, frame_search_area_button,
-                   *preview_toolbar.winfo_children(), *ai_toolbar_top.winfo_children(),
+                   frame_search_picker_button, *preview_toolbar.winfo_children(), *ai_toolbar_top.winfo_children(),
                    *ai_toolbar_bottom.winfo_children()):
         monitor_ui.bind_reveal(widget, monitor_scroll_canvas)
     canvas.bind("<ButtonPress-1>", begin)

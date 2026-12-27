@@ -1,0 +1,322 @@
+"""Headless picker geometry and widget-lifetime tests. OpenAI-Codex_SourceCode02."""
+
+from contextlib import closing
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+import weakref
+
+from PIL import Image, ImageDraw
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+
+from shadowplayer_worker.app import search_area_picker as picker_ui
+
+
+class _Widget:
+    """Minimal widget tree, focus-neutral bindings and a controllable after queue."""
+
+    def __init__(self, parent=None, **options):
+        self.master = parent
+        self.root = self if parent is None else parent.root
+        self.children = []
+        self.callbacks = {}
+        self.options = options
+        self.items = {}
+        self.visible = False
+        self.value = ""
+        self.destroyed = False
+        self.width = 220
+        if parent is None:
+            self.timers = {}
+            self.next_timer = 0
+        else:
+            parent.children.append(self)
+
+    def bind(self, sequence, callback):
+        self.callbacks[sequence] = callback
+
+    def emit(self, sequence, **options):
+        self.callbacks[sequence](SimpleNamespace(widget=self, **options))
+
+    def columnconfigure(self, *_args, **_options):
+        pass
+
+    def configure(self, **options):
+        self.options.update(options)
+
+    def grid(self, **_options):
+        self.visible = True
+
+    def grid_remove(self):
+        self.visible = False
+
+    def winfo_manager(self):
+        return "grid" if self.visible else ""
+
+    def winfo_width(self):
+        return self.width
+
+    def register(self, callback):
+        return callback
+
+    def create_image(self, *_bounds, **options):
+        item = len(self.items)
+        self.items[item] = options
+        return item
+
+    create_rectangle = create_image
+
+    def itemconfigure(self, item, **options):
+        self.items[item].update(options)
+
+    def coords(self, item, *bounds):
+        self.items[item]["bounds"] = bounds
+
+    def after(self, milliseconds, callback):
+        self.root.next_timer += 1
+        timer = self.root.next_timer
+        self.root.timers[timer] = (self, milliseconds, callback)
+        return timer
+
+    def after_cancel(self, timer):
+        owner, _, _ = self.root.timers.pop(timer)
+        if owner is not self:
+            raise AssertionError("The picker cancelled a different widget's timer")
+
+    def tick(self):
+        for timer in tuple(self.timers):
+            _, _, callback = self.timers.pop(timer)
+            callback()
+
+    def get(self):
+        return self.value
+
+    def insert(self, _index, text):
+        self.value += text
+
+    def delete(self, *_bounds):
+        self.value = ""
+
+    def destroy(self):
+        for child in tuple(self.children):
+            child.destroy()
+        self.destroyed = True
+        if "<Destroy>" in self.callbacks:
+            self.emit("<Destroy>")
+        self.callbacks.clear()
+        self.items.clear()
+        self.options.clear()
+        if self.master is not None:
+            self.master.children.remove(self)
+
+
+class _Photo:
+    pass
+
+
+def _find_button(widget, caption):
+    for child in widget.children:
+        if child.options.get("text") == caption and "command" in child.options:
+            return child.options["command"]
+        command = _find_button(child, caption)
+        if command is not None:
+            return command
+    return None
+
+
+class SearchAreaGeometryTests(unittest.TestCase):
+    def test_reverse_and_clipped_drag_projects_to_half_open_original_coordinates(self):
+        frame = (100, 60)
+        display = (8, 6)
+        expected = (12, 10, 88, 60)
+        self.assertEqual(picker_ui._drag_bounds((6, 5), (1, 1), display, frame), expected)
+        self.assertEqual(picker_ui._drag_bounds((1, 1), (6, 5), display, frame), expected)
+        self.assertEqual(picker_ui._drag_bounds((1, 1), (50, 20), display, frame), (12, 10, 100, 60))
+        self.assertIsNone(picker_ui._drag_bounds((1, 1), (1, 1), display, frame))
+        self.assertEqual(picker_ui._preview_size((1920, 1080), 145), (145, 81))
+        self.assertEqual(picker_ui._preview_size((32, 20), 600), (32, 20))
+
+    def test_selection_rejects_overlap_small_and_invalid_bounds_but_allows_touching_edges(self):
+        size = (90, 80)
+        masks = ((16, 0, 35, 30),)
+        self.assertTrue(picker_ui._searchable((0, 0, 16, 16), size, masks))
+        self.assertTrue(picker_ui._searchable((35, 0, 51, 16), size, masks))
+        for bounds in ((0, 0, 17, 16), (0, 0, 15, 16), (0, 0, 16, 15), (0, 0, 91, 20),
+                       (-1, 0, 17, 20), (False, 0, 16, 16), (0, 2, 20, 1), None):
+            with self.subTest(bounds=bounds):
+                self.assertFalse(picker_ui._searchable(bounds, size, masks))
+
+    def test_keyboard_coordinate_input_is_bounded_and_ascii(self):
+        for accepted in ("", "0", "8192"):
+            self.assertTrue(picker_ui._coordinate_text(accepted))
+        for rejected in ("10000", "-1", " 16", "１２", "1e3"):
+            self.assertFalse(picker_ui._coordinate_text(rejected))
+
+    def test_mask_is_covered_outward_at_both_thumbnail_sizes(self):
+        mask = (3, 4, 14, 13)
+        color = (240, 30, 15, 255)
+        with closing(Image.new("RGBA", (19, 17), color)) as source:
+            ImageDraw.Draw(source).rectangle((3, 4, 13, 12), fill="black")
+            with closing(picker_ui._masked_thumbnail(source, source.size, (8, 6), (mask,))) as bounded:
+                self.assertEqual(bounded.getpixel((0, 0)), color)
+                for y in range(1, 5):
+                    for x in range(1, 6):
+                        self.assertEqual(bounded.getpixel((x, y)), (0, 0, 0, 255))
+                with closing(picker_ui._masked_thumbnail(bounded, source.size, (5, 4), (mask,))) as narrow:
+                    for y in range(4):
+                        for x in range(4):
+                            self.assertEqual(narrow.getpixel((x, y)), (0, 0, 0, 255))
+
+
+class SearchAreaPickerTests(unittest.TestCase):
+    def setUp(self):
+        self.root = _Widget()
+        self.parent = _Widget(self.root)
+        self.current = Mock(return_value=True)
+        self.translated = []
+        self.uploads = []
+        self.searched = Mock(side_effect=self._resources_were_released)
+        self.cancelled = Mock(side_effect=self._resources_were_released)
+        self.picker = picker_ui.SearchAreaPicker(
+            self.parent, translate=self._translate, is_current=self.current,
+            on_search=self.searched, on_cancel=self.cancelled,
+        )
+        self.addCleanup(self.picker.close)
+        ttk = SimpleNamespace(Frame=_Widget, Label=_Widget, Button=_Widget, Entry=_Widget)
+        self.enterContext(patch.object(picker_ui, "ttk", ttk))
+        self.enterContext(patch.object(picker_ui, "Canvas", _Widget))
+        self.enterContext(patch.object(picker_ui, "ImageTk", SimpleNamespace(PhotoImage=self._photo)))
+
+    def _translate(self, key):
+        self.translated.append(key)
+        return key
+
+    def _photo(self, image, *, master):
+        self.assertFalse(master.destroyed)
+        self.uploads.append(image.size)
+        return _Photo()
+
+    def _resources_were_released(self, *_args):
+        self.assertIsNone(self.picker._view)
+        self.assertEqual(self.parent.children, [])
+        self.assertEqual(self.root.timers, {})
+
+    def _open(self, masks=()):
+        source = Image.new("RGB", (320, 180), "gray")
+        original = weakref.ref(source)
+        with closing(source):
+            self.assertIs(self.picker.open(source, masks), True)
+        del source
+        self.assertIsNone(original())
+        return self.picker._view
+
+    def _set_coordinates(self, view, values):
+        for entry, value in zip(view.entries, values, strict=True):
+            entry.delete(0, "end")
+            entry.insert(0, value)
+
+    def test_lazy_open_resize_reverse_drag_and_one_explicit_search(self):
+        self.assertEqual(self.parent.children, [])
+        view = self._open()
+        self.assertEqual(len(self.root.timers), 1)
+        self.assertEqual(self.uploads, [(220, 123)])
+        previous_photo = weakref.ref(view.photo)
+        view.canvas.emit("<Configure>", width=160)
+        self.assertEqual(self.uploads, [(220, 123), (160, 90)])
+        self.assertIsNone(previous_photo())
+        search = _find_button(view.panel, "Search here")
+        search()
+        view.canvas.emit("<ButtonPress-1>", x=30, y=30)
+        view.canvas.emit("<ButtonRelease-1>", x=30, y=30)
+        search()
+        view.canvas.emit("<ButtonPress-1>", x=30, y=30)
+        view.canvas.emit("<ButtonRelease-1>", x=10, y=15)
+        view.canvas.emit("<ButtonPress-1>", x=190, y=30)
+        view.canvas.emit("<ButtonRelease-1>", x=10, y=15)
+        search()
+        view.canvas.emit("<ButtonPress-1>", x=30, y=30)
+        view.canvas.emit("<B1-Motion>", x=10, y=15)
+        view.canvas.emit("<ButtonRelease-1>", x=10, y=15)
+        self.searched.assert_not_called()
+        self.assertEqual(view.canvas.items[view.outline]["bounds"], (10, 15, 30, 30))
+        final_photo = weakref.ref(view.photo)
+        search()
+        search()
+        self.assertIsNone(final_photo())
+        self.searched.assert_called_once_with((20, 30, 62, 62))
+        self.cancelled.assert_not_called()
+
+    def test_keyboard_coordinates_mask_refusal_and_cancel_clear_the_session(self):
+        masks = ((16, 0, 35, 30),)
+        view = self._open(masks)
+        self.assertFalse(view.details.visible)
+        _find_button(view.panel, "Coordinates")()
+        self.assertTrue(view.details.visible)
+        self.assertIn("Right and bottom edges are excluded. Frame size: {0} × {1}.", self.translated)
+        self.assertEqual(view.edges_label.options["text"], "Right and bottom edges are excluded. Frame size: 320 × 180.")
+        self.assertFalse(any("Escape" in sequence for sequence in self.parent.callbacks | view.panel.callbacks))
+        search = _find_button(view.panel, "Search here")
+        self._set_coordinates(view, ("0", "0", "17", "20"))
+        view.entries[-1].emit("<KeyRelease>")
+        self.assertEqual(view.canvas.items[view.outline]["state"], "normal")
+        search()
+        self.assertTrue(view.warning.visible)
+        self.searched.assert_not_called()
+        _find_button(view.panel, "Cancel")()
+        self.cancelled.assert_called_once_with()
+
+        view = self._open(masks)
+        self.assertEqual(tuple(entry.get() for entry in view.entries), ("", "", "", ""))
+        self._set_coordinates(view, ("0", "0", "16", "20"))
+        _find_button(view.panel, "Search here")()
+        self.searched.assert_called_once_with((0, 0, 16, 20))
+
+    def test_poll_and_immediate_submit_both_discard_a_stale_session(self):
+        view = self._open()
+        self.root.tick()
+        self.assertEqual(len(self.root.timers), 1)
+        self.current.return_value = 1
+        self.root.tick()
+        self.cancelled.assert_called_once_with()
+        self.assertIsNone(view.photo)
+
+        self.current.return_value = True
+        next_view = self._open()
+        self._set_coordinates(next_view, ("0", "0", "16", "20"))
+        self.current.side_effect = LookupError("expired")
+        _find_button(next_view.panel, "Search here")()
+        self.assertEqual(self.cancelled.call_count, 2)
+        self.searched.assert_not_called()
+        self._resources_were_released()
+
+    def test_failure_close_and_parent_destroy_never_invoke_a_callback(self):
+        self._open()
+        with closing(Image.new("RGB", (320, 180))) as source:
+            self.assertIs(self.picker.open(source, ((0, 0, 321, 20),)), False)
+            self._resources_were_released()
+            with patch.object(picker_ui.ImageTk, "PhotoImage", side_effect=picker_ui.TclError("image rejected")):
+                self.assertIs(self.picker.open(source, ()), False)
+            self._resources_were_released()
+            self.current.return_value = 1
+            self.assertIs(self.picker.open(source, ()), False)
+            self._resources_were_released()
+
+        self.current.return_value = True
+        self._open()
+        self.picker.close()
+        self.picker.close()
+        self._resources_were_released()
+        view = self._open()
+        photo = weakref.ref(view.photo)
+        self.parent.destroy()
+        self._resources_were_released()
+        self.assertIsNone(photo())
+        self.cancelled.assert_not_called()
+        self.searched.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

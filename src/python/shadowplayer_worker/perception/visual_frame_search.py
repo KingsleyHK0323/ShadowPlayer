@@ -98,9 +98,12 @@ def _intersection(a, b):
 
 def _pairs(feature, width, height):
     """Choose spatially spread ordinal comparisons from the taught luminance grid."""
-    points = []
-    for gx, gy in _feature_grid_points(width, height):
-        points.append(feature.luma_grid[gy * 24 + gx])
+    points = tuple(feature.luma_grid[gy * 24 + gx]
+                   for gx, gy in _feature_grid_points(width, height))
+    return _ordinal_pairs(points)
+
+
+def _ordinal_pairs(points):
     ranked = []
     for a in range(len(points)):
         for b in range(a + 1, len(points)):
@@ -121,12 +124,15 @@ def _pairs(feature, width, height):
     return tuple(chosen)
 
 
-def _feature_grid_points(width, height):
+def _luma_content(width, height):
     fit = min(24 / width, 16 / height)
     content_w = max(1, min(24, int(round(width * fit))))
     content_h = max(1, min(16, int(round(height * fit))))
-    left = (24 - content_w) // 2
-    top = (16 - content_h) // 2
+    return (24 - content_w) // 2, (16 - content_h) // 2, content_w, content_h
+
+
+def _feature_grid_points(width, height):
+    left, top, content_w, content_h = _luma_content(width, height)
     return tuple(
         (max(0, min(23, int(left + u * content_w))),
          max(0, min(15, int(top + v * content_h))))
@@ -135,25 +141,27 @@ def _feature_grid_points(width, height):
     )
 
 
-def _source_sample_coords(width, height):
-    fit = min(24 / width, 16 / height)
-    content_w = max(1, min(24, int(round(width * fit))))
-    content_h = max(1, min(16, int(round(height * fit))))
-    left = (24 - content_w) // 2
-    top = (16 - content_h) // 2
+def _source_sample_coords(width, height, *, points=None, reference_size=None):
+    left, top, content_w, content_h = _luma_content(*(reference_size or (width, height)))
     scale_x = content_w / width
     scale_y = content_h / height
-    points = []
-    for gx, gy in _feature_grid_points(width, height):
+    if points is None:
+        points = _feature_grid_points(width, height)
+    offsets = []
+    for gx, gy in points:
         x = round((gx + 0.5 - left) / scale_x - 0.5)
         y = round((gy + 0.5 - top) / scale_y - 0.5)
-        points.append((max(0, min(width - 1, x)), max(0, min(height - 1, y))))
-    return tuple(points)
+        offsets.append((max(0, min(width - 1, x)), max(0, min(height - 1, y))))
+    return tuple(offsets)
 
 
 def _feature_sample_coords(width, height, stride, frame_width=None, frame_height=None):
     frame_width = width if frame_width is None else frame_width
     frame_height = height if frame_height is None else frame_height
+    return _coarse_sample_coords(_source_sample_coords(width, height), stride, frame_width, frame_height)
+
+
+def _coarse_sample_coords(native, stride, frame_width, frame_height):
     coarse_width = (frame_width + stride - 1) // stride
     coarse_height = (frame_height + stride - 1) // stride
     return tuple((
@@ -161,11 +169,111 @@ def _feature_sample_coords(width, height, stride, frame_width=None, frame_height
                    round((x + 0.5) * coarse_width / frame_width - 0.5))),
         max(0, min(coarse_height - 1,
                    round((y + 0.5) * coarse_height / frame_height - 0.5))),
-    ) for x, y in _source_sample_coords(width, height))
+    ) for x, y in native)
 
 
 def _physical_sample_coords(width, height):
     return _source_sample_coords(width, height)
+
+
+# OpenAI-Codex_SourceCode04: use one contrast-guided layout across the selected area's search stages.
+def _scoped_sample_plan(features, anchor_size, scan_size, stride, patch_sizes):
+    """Keep the fixed grid when it already samples stable contrast in each prototype."""
+    if not patch_sizes:
+        return None
+    content = (
+        _luma_content(*anchor_size),
+        *(_luma_content(feature.aspect_ratio_milli, 1000) for feature in features),
+    )
+    # Restrict centres to shared content and keep a one-cell margin around the
+    # neighbour test so that letterbox padding cannot be mistaken for contrast.
+    left = max(x for x, _, _, _ in content)
+    top = max(y for _, y, _, _ in content)
+    right = min(x + w for x, _, w, _ in content)
+    bottom = min(y + h for _, y, _, h in content)
+    points = tuple((x, y) for y in range(top + 1, bottom - 1) for x in range(left + 1, right - 1))
+    if len(points) < 16:
+        return None
+
+    bright = dict.fromkeys(points, 0)
+    dark = dict.fromkeys(points, 0)
+    fixed = _feature_grid_points(*anchor_size)
+    fixed_reliable = True
+    for feature in features:
+        luma = feature.luma_grid
+        levels = {}
+        for x, y in points:
+            index = y * 24 + x
+            value = luma[index]
+            neighbours = (luma[index - 1], luma[index + 1], luma[index - 24], luma[index + 24])
+            levels[x, y] = max(value, min(neighbours)), min(value, max(neighbours))
+        floor = min(low for low, _ in levels.values())
+        ceiling = max(high for _, high in levels.values())
+        span = ceiling - floor
+        if span < 18:
+            return None
+        fixed_bright = fixed_dark = 0
+        for point, (low, high) in levels.items():
+            if 4 * (high - floor) >= 3 * span:
+                bright[point] += 100 * (high - floor) // span
+            if 4 * (ceiling - low) >= 3 * span:
+                dark[point] += 100 * (ceiling - low) // span
+        for point in fixed:
+            if point in levels:
+                low, high = levels[point]
+                fixed_bright += 4 * (high - floor) >= 3 * span
+                fixed_dark += 4 * (ceiling - low) >= 3 * span
+        fixed_reliable &= (
+            fixed_bright >= 2 and fixed_dark >= 2 and len(_pairs(feature, *anchor_size)) >= MIN_PAIRS
+        )
+    if fixed_reliable:
+        return None
+
+    chosen = []
+    offsets = {}
+    occupied = {size: (set(), set()) for size in patch_sizes}
+    for evidence in (bright, dark):
+        ranked = sorted((point for point in points if evidence[point]),
+                        key=lambda point: (-evidence[point], point[1], point[0]))
+        band = []
+        for separation in (3, 1):
+            for point in ranked:
+                if point in offsets or any(
+                    max(abs(point[0] - x), abs(point[1] - y)) < separation for x, y in band
+                ):
+                    continue
+                mapped = {}
+                for size, (used_native, used_coarse) in occupied.items():
+                    native, = _source_sample_coords(*size, points=(point,), reference_size=anchor_size)
+                    coarse, = _coarse_sample_coords((native,), stride, *scan_size)
+                    if (native in used_native or coarse in used_coarse
+                            or coarse[0] >= math.ceil(size[0] / stride)
+                            or coarse[1] >= math.ceil(size[1] / stride)):
+                        break
+                    mapped[size] = (coarse, native)
+                if len(mapped) != len(occupied):
+                    continue
+                for size, (coarse, native) in mapped.items():
+                    used_native, used_coarse = occupied[size]
+                    used_native.add(native)
+                    used_coarse.add(coarse)
+                offsets[point] = mapped
+                band.append(point)
+                if len(band) == 8:
+                    break
+            if len(band) == 8:
+                break
+        if len(band) != 8:
+            return None
+        chosen.extend(band)
+
+    templates = tuple(tuple(feature.luma_grid[y * 24 + x] for x, y in chosen) for feature in features)
+    pairs = tuple(_ordinal_pairs(template) for template in templates)
+    if any(len(prototype_pairs) < MIN_PAIRS for prototype_pairs in pairs):
+        return None
+    by_size = {size: tuple(zip(*(offsets[point][size] for point in chosen), strict=True))
+               for size in occupied}
+    return templates, pairs, by_size
 
 
 def _sample_correlation(values, template):
@@ -545,12 +653,9 @@ def search_visual_label(
         raise ValueError("The requested label has insufficient demonstrated support")
     distinct = tuple(dict.fromkeys(row.feature for row in target_rows))
     prototype_limit_hit = len(distinct) > MAX_PROTOTYPES
-    pairs_by_feature = tuple(
-        _pairs(feature, anchor_width, anchor_height)
-        for feature in distinct[:MAX_PROTOTYPES]
-    )
-    max_pair_count = max((len(pairs) for pairs in pairs_by_feature), default=1)
-    if any(len(pairs) < MIN_PAIRS for pairs in pairs_by_feature):
+    prototypes = distinct[:MAX_PROTOTYPES]
+    pairs_by_feature = tuple(_pairs(feature, anchor_width, anchor_height) for feature in prototypes)
+    if search_region is None and any(len(pairs) < MIN_PAIRS for pairs in pairs_by_feature):
         raise ValueError("The demonstrated label has too little searchable texture")
 
     start = _number(clock(), "clock", 0, 1e15)
@@ -604,8 +709,32 @@ def search_visual_label(
         )
 
     try:
+        scoped_samples = None
         if search_region is not None:
+            interruption = checkpoint()
+            if interruption:
+                return result(interruption, make_coverage(detail="interrupted before sample planning"),
+                              last_clock - start)
+            if not prototype_limit_hit:
+                patch_sizes = tuple(dict.fromkeys(
+                    (max(16, round(anchor_width * scale)), max(16, round(anchor_height * scale)))
+                    for scale in scale_factors
+                ))
+                fitting_sizes = tuple((w, h) for w, h in patch_sizes
+                                      if w <= width and h <= height and w * h <= MAX_PATCH_PIXELS)
+                scoped_samples = _scoped_sample_plan(
+                    prototypes, (anchor_width, anchor_height), (width, height), stride, fitting_sizes,
+                )
+                if scoped_samples is not None:
+                    scoped_templates, pairs_by_feature, scoped_offsets = scoped_samples
+            interruption = checkpoint()
+            if interruption:
+                return result(interruption, make_coverage(detail="interrupted during sample planning"),
+                              last_clock - start)
+            if any(len(pairs) < MIN_PAIRS for pairs in pairs_by_feature):
+                raise ValueError("The demonstrated label has too little searchable texture")
             search_frame = masked_frame.crop(search_region)
+        max_pair_count = max((len(pairs) for pairs in pairs_by_feature), default=1)
         source_rgba = search_frame.convert("RGBA")
         draw_source = ImageDraw.Draw(source_rgba)
         for mask in scan_masks:
@@ -761,16 +890,18 @@ def search_visual_label(
                     visible_pixels=visible_count,
                 )
                 return result("budget_exhausted", cov, last_clock - start)
-            coords = _feature_sample_coords(patch_w, patch_h, stride, width, height)
-            template_points = tuple(
-                tuple(feature.luma_grid[gy * 24 + gx]
-                      for gx, gy in _feature_grid_points(patch_w, patch_h))
-                for feature in distinct[:MAX_PROTOTYPES]
-            )
-            template_grids = tuple(
-                tuple(feature.luma_grid) for feature in distinct[:MAX_PROTOTYPES]
-            )
-            coarse_rank_coords = _physical_sample_coords(patch_w, patch_h)
+            if scoped_samples is not None:
+                coords, coarse_rank_coords = scoped_offsets[patch_w, patch_h]
+                template_points = scoped_templates
+            else:
+                coords = _feature_sample_coords(patch_w, patch_h, stride, width, height)
+                template_points = tuple(
+                    tuple(feature.luma_grid[gy * 24 + gx]
+                          for gx, gy in _feature_grid_points(patch_w, patch_h))
+                    for feature in prototypes
+                )
+                coarse_rank_coords = _physical_sample_coords(patch_w, patch_h)
+            template_grids = tuple(tuple(feature.luma_grid) for feature in prototypes)
             # ImageChops performs each candidate-field comparison in Pillow's C layer.
             from PIL import ImageChops
             coarse_width = (width + stride - 1) // stride
@@ -1108,7 +1239,6 @@ def search_visual_label(
                                 )
                                 return result("budget_exhausted", cov, last_clock - start)
 
-                sample_coords = _physical_sample_coords(patch_w, patch_h)
                 ranked_rough = []
                 for candidate in footprint_candidates:
                     interruption = checkpoint()
@@ -1128,7 +1258,7 @@ def search_visual_label(
                         x, y = candidate[0], candidate[1]
                         values = tuple(
                             pixel_bytes[(y + sy) * width + x + sx]
-                            for sx, sy in sample_coords
+                            for sx, sy in coarse_rank_coords
                         )
                         rough_scores[candidate] = max(
                             0.75 * _sample_correlation(values, template)

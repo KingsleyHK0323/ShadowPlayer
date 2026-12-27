@@ -3065,12 +3065,14 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         panel = self._root_tree_panel(root)
         panel.tk = FakeToolkit
         panel.shell = FakeWidget()
-        host = FakeWidget()
+        host = FakeDialog()
         host.master = None
         host.unbind = Mock()
         panel.shell.master = host
         panel.shell.winfo_toplevel = lambda: host
         panel.shell.winfo_viewable = panel.shell.winfo_exists
+        panel.shell.after = host.after
+        panel.shell.after_cancel = host.after_cancel
         panel.path_var = FakeVariable()
         panel.status_var = FakeVariable("Previous status")
         panel.details_var.set("Previous details")
@@ -3081,7 +3083,10 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         }
         panel.tree.selection_set("archive")
         panel.on_load_package = Mock(side_effect=AssertionError("Inspection must not load a model"))
+        inspect_button = FakeButton(command=panel.inspect_selected)
+        panel.action_buttons = {"Inspect / verify": inspect_button}
         panel._watch_zip_inspection_context()
+        panel._refresh_inspect_button()
         return panel
 
     def test_zip_inspection_publishes_the_checked_corrupt_snapshot_without_writing(self):
@@ -3125,6 +3130,102 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
             panel.on_load_package.assert_not_called()
             self.assertEqual(archive.read_bytes(), original)
             self.assertEqual(list(root.iterdir()), [archive])
+
+    # OpenAI-Codex_SourceCode04: nested Tk requests cannot displace an active inspection.
+    def test_zip_inspection_ignores_repeat_commands_and_blocks_import_until_the_report(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            archive = root / "archive.zip"
+            original = b"Broken archive used for an integrity report."
+            archive.write_bytes(original)
+            panel = self._zip_inspection_panel(root, archive)
+            button = panel.action_buttons["Inspect / verify"]
+
+            def read(parent, reader, *paths, current):
+                self.assertIs(parent, panel.shell)
+                self.assertIs(current(), True)
+                ticket = panel._zip_inspection
+                self.assertIsNotNone(ticket)
+                self.assertEqual(button.options["state"], "disabled")
+                self.assertFalse(panel._inspect_ready((root, archive, False)))
+                button.invoke()  # A command already queued may reach the handler.
+                self.assertIsNone(panel._inspect_zip(root, archive))
+                chooser = Mock(side_effect=AssertionError("Inspection must block import"))
+                self.assertFalse(panel._run_workspace_import(chooser))
+                chooser.assert_not_called()
+                self.assertIs(panel._zip_inspection, ticket)
+                self.assertIs(current(), True)
+                self.assertEqual(panel.status_var.get(), "Previous status")
+                return reader(*paths)
+
+            with (
+                patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", "en-US"),
+                patch.object(learning_read_ui, "read_zip_responsively", side_effect=read) as read_once,
+            ):
+                button.invoke()
+            read_once.assert_called_once()
+            self.assertEqual(button.options["state"], "normal")
+            self.assertIsNone(panel._zip_inspection)
+            self.assertIn("Format/schema check: invalid", panel.details_var.get())
+            self.assertEqual(panel.status_var.get(), "Inspected Learning ZIP without changing it.")
+            panel.on_load_package.assert_not_called()
+            self.assertEqual(archive.read_bytes(), original)
+
+    def test_cancelled_zip_keeps_inspect_disabled_until_reader_releases_its_slot(self):
+        root = Path("Folder")
+        panel = self._zip_inspection_panel(root, root / "archive.zip")
+        button = panel.action_buttons["Inspect / verify"]
+        host = panel.shell.master
+
+        def cancel_reader(*_args, current):
+            self.assertIs(current(), True)
+            read_in_progress.return_value = True
+            raise learning_read_ui.ZipReadCancelled
+
+        with (
+            patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", "en-US"),
+            patch.object(learning_read_ui, "read_in_progress", return_value=False) as read_in_progress,
+            patch.object(learning_read_ui, "read_zip_responsively", side_effect=cancel_reader) as read,
+        ):
+            button.invoke()
+            self.assertIsNone(panel._zip_inspection)
+            self.assertEqual(panel.status_var.get(), "ZIP inspection cancelled.")
+            self.assertEqual(button.options["state"], "disabled")
+            self.assertEqual(len(host.timers), 1)
+            button.invoke()
+            read.assert_called_once()
+            host.run_next_timer()
+            self.assertEqual(button.options["state"], "disabled")
+            self.assertEqual(len(host.timers), 1)
+            read_in_progress.return_value = False
+            host.run_next_timer()
+            self.assertEqual(button.options["state"], "normal")
+            self.assertEqual(host.timers, {})
+
+    def test_active_import_blocks_inspection_and_destroy_cancels_its_shared_slot_check(self):
+        from shadowplayer_worker.app import learning_import_ui
+
+        root = Path("Folder")
+        panel = self._zip_inspection_panel(root, root / "archive.zip")
+        button = panel.action_buttons["Inspect / verify"]
+        host = panel.shell.master
+        with (
+            patch.object(learning_import_ui, "import_in_progress", return_value=True),
+            patch.object(learning_read_ui, "read_zip_responsively") as read,
+        ):
+            button.invoke()
+            self.assertEqual(button.options["state"], "disabled")
+            self.assertIsNone(getattr(panel, "_zip_inspection", None))
+            self.assertEqual(panel.status_var.get(), "Previous status")
+            read.assert_not_called()
+            self.assertEqual(len(host.timers), 1)
+            _delay, late_callback = next(iter(host.timers.values()))
+            panel.shell.bindings["<Destroy>"](SimpleNamespace(widget=panel.shell))
+            panel.shell.destroy()
+            self.assertEqual(host.timers, {})
+            late_callback()
+            self.assertEqual(host.timers, {})
+            self.assertEqual(button.options["state"], "disabled")
 
     def test_zip_inspection_does_not_read_a_disconnected_root(self):
         root = Path("Folder")
@@ -3170,6 +3271,7 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                     self.assertEqual(panel.status_var.get(), expected)
                     self.assertEqual(panel.details_var.get(), "Previous details")
                     self.assertIsNone(panel._zip_inspection)
+                    self.assertEqual(panel.action_buttons["Inspect / verify"].options["state"], "normal")
                     inspect.assert_not_called()
                     panel.on_load_package.assert_not_called()
 
@@ -3217,12 +3319,15 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                         change(panel)
                         latest.extend((panel.status_var.get(), panel.details_var.get()))
                         self.assertIs(current(), False)
+                        panel.inspect_selected()
+                        self.assertEqual([panel.status_var.get(), panel.details_var.get()], latest)
                         if cancelled:
                             raise learning_read_ui.ZipReadCancelled
                         return {"late": True}
 
-                    with patch.object(learning_read_ui, "read_zip_responsively", side_effect=late_result):
+                    with patch.object(learning_read_ui, "read_zip_responsively", side_effect=late_result) as read:
                         panel.inspect_selected()
+                    read.assert_called_once()
                     self.assertEqual([panel.status_var.get(), panel.details_var.get()], latest)
                     self.assertIsNone(panel._zip_inspection)
                     panel.on_load_package.assert_not_called()

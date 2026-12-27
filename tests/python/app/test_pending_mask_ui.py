@@ -8,7 +8,7 @@ from threading import BoundedSemaphore
 from types import SimpleNamespace
 import tkinter as tk
 import unittest
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import ANY, MagicMock, Mock, call, patch
 
 from PIL import Image
 
@@ -527,26 +527,57 @@ class EmptyStateActionTests(unittest.TestCase):
         app["root"].after.assert_not_called()
 
     def test_learning_teach_action_reveals_only_the_current_pending_round(self):
-        for stale in (False, True):
-            with self.subTest(stale=stale):
+        cases = ((False, False, "FOCUSED"), (True, False, "STATE_CHANGED"), (False, True, "CANCELLED"))
+        for stale, cancelled, expected_outcome in cases:
+            with self.subTest(stale=stale, cancelled=cancelled):
                 app = self.supplementary_guidance_app()
                 root, workspace = app["root"], object()
                 link_focus, navigation_button, navigation_toggle, review_button = (
                     Mock(master=root) for _ in range(4)
                 )
                 review_button.master = Mock(master=root)
+                navigation_frame = Mock(master=root)
+                navigation_button.master = navigation_frame
+                root.nametowidget.side_effect = {".navigation": navigation_frame}.__getitem__
                 for widget in (link_focus, navigation_button, navigation_toggle, review_button):
                     widget.winfo_toplevel.return_value = root
                     widget.winfo_viewable.return_value = True
                     widget.winfo_exists.return_value = True
                 review_button.winfo_class.return_value = "TButton"
                 review_button.instate.return_value = True
-                root.bind.side_effect = lambda event, _callback, *, add: f"root-{event}"
+                # OpenAI-Codex_SourceCode03: verify the dedicated Tcl binding and its cleanup.
+                root_events = ("<Map>", "<FocusOut>", "<Unmap>", "<Destroy>")
+                focus_id = "registered-guide-focus"
+                focus_script = f'+if {{"[{focus_id} %W %d]" == "break"}} break\n'
+                add_omitted = object()
+
+                def bind(event, callback, *, add=add_omitted):
+                    if event == "<FocusIn>":
+                        root.register.assert_called_once()
+                        self.assertEqual(callback, focus_script)
+                        self.assertIs(add, add_omitted)
+                        return None
+                    self.assertIn(event, root_events)
+                    self.assertTrue(callable(callback))
+                    self.assertEqual(add, "+")
+                    return f"root-{event}"
+
+                root.register.return_value = focus_id
+                root.bind.side_effect = bind
+                unbind_order = Mock()
+                unbind_order.attach_mock(root.unbind, "root")
+                unbind_order.attach_mock(navigation_button.unbind, "navigation")
+                unbind_order.attach_mock(navigation_toggle.unbind, "toggle")
                 root.after_idle.return_value = "guide-idle"
                 root.after.return_value = "guide-expiry"
                 navigation_button.bind.return_value = "nav-escape"
                 navigation_toggle.bind.return_value = "toggle-escape"
                 root.focus_displayof.return_value = link_focus
+
+                def receive_review_focus():
+                    root.focus_displayof.return_value = review_button
+
+                review_button.focus_set.side_effect = receive_review_focus
                 tabs = Mock()
                 tabs.select.return_value = str(workspace)
 
@@ -569,26 +600,55 @@ class EmptyStateActionTests(unittest.TestCase):
                     button.invoke()
                     app["show_page"].assert_called_once_with("teach")
                     root.tk.call.assert_any_call("wm", "stackorder", ".")
+                    focus_callback = root.register.call_args.args[0]
+                    root.register.assert_called_once_with(focus_callback)
+                    self.assertEqual(focus_callback.__name__, "focus_entered")
+                    self.assertEqual(
+                        [bound.args[0] for bound in root.bind.call_args_list],
+                        [*root_events, "<FocusIn>"],
+                    )
+                    root.bind.assert_called_with("<FocusIn>", focus_script)
+                    navigation_button.bind.assert_called_once_with("<Escape>", ANY, add="+")
+                    navigation_toggle.bind.assert_called_once_with("<Escape>", ANY, add="+")
+                    focus_callback(".navigation", "NotifyNonlinearVirtual")
+                    root.nametowidget.assert_called_once_with(".navigation")
+                    self.assertEqual(root._shadowplayer_guide_outcome, "PENDING")
                     root.after_idle.assert_called_once()
                     root.after.assert_called_once()
                     self.assertEqual(root.after.call_args.args[0], 500)
                     review_button.focus_set.assert_not_called()
                     if stale:
                         app["frame_search_page_revision"] += 1
+                    elif cancelled:
+                        navigation_button.bind.call_args.args[1](None)
                     root.after_idle.call_args.args[0]()
-                if stale:
+                    # A queued native event after cleanup cannot replay the focus request.
+                    focus_callback(".navigation", "NotifyNonlinearVirtual")
+                    root.nametowidget.assert_called_once_with(".navigation")
+                    root.after_idle.assert_called_once()
+                if stale or cancelled:
                     app["reveal_teach_scroll_widget"].assert_not_called()
                     review_button.focus_set.assert_not_called()
                 else:
                     app["reveal_teach_scroll_widget"].assert_called_once()
                     self.assertIs(app["reveal_teach_scroll_widget"].call_args.args[0], review_button)
                     review_button.focus_set.assert_called_once_with()
-                root.after_cancel.assert_called_once_with("guide-expiry")
+                if cancelled:
+                    self.assertEqual(root.after_cancel.call_args_list, [call("guide-idle"), call("guide-expiry")])
+                else:
+                    root.after_cancel.assert_called_once_with("guide-expiry")
+                self.assertEqual(root._shadowplayer_guide_outcome, expected_outcome)
                 self.assertEqual(
-                    [item.args for item in root.unbind.call_args_list],
-                    [(event, f"root-{event}") for event in
-                     ("<Map>", "<FocusIn>", "<FocusOut>", "<Unmap>", "<Destroy>")],
+                    unbind_order.mock_calls,
+                    [
+                        *(call.root(event, f"root-{event}") for event in root_events),
+                        call.navigation("<Escape>", "nav-escape"),
+                        call.toggle("<Escape>", "toggle-escape"),
+                        call.root("<FocusIn>", focus_id),
+                    ],
                 )
+                for widget in (root, navigation_button, navigation_toggle):
+                    widget.unbind_all.assert_not_called()
                 navigation_button.unbind.assert_called_once_with("<Escape>", "nav-escape")
                 navigation_toggle.unbind.assert_called_once_with("<Escape>", "toggle-escape")
                 review_button.invoke.assert_not_called()

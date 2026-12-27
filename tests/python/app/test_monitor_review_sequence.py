@@ -2,6 +2,7 @@
 
 OpenAI-Codex_SourceCode01
 OpenAI-Codex_SourceCode03
+OpenAI-Codex_SourceCode02
 """
 
 from dataclasses import replace
@@ -12,12 +13,15 @@ from threading import Event, Lock
 from types import SimpleNamespace
 import tkinter as tk
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PIL import Image, ImageDraw
 
 from .test_pending_mask_ui import Value, install_callbacks
-from shadowplayer_worker.app import display_language, monitor_ui, scope_preview
+from .test_visual_frame_search_ui import _model as fitted_search_model
+from shadowplayer_worker.app import display_language, monitor_ui, scope_preview, search_area_picker
+from shadowplayer_worker.app import visual_frame_search_ui
+from shadowplayer_worker.devices.window_action import MAX_CAPTURE_AGE_SECONDS
 from shadowplayer_worker.app.preview_polling import discard_dimension_mismatch
 from shadowplayer_worker.app.visual_frame_search_ui import FrameSearchCoordinator
 from shadowplayer_worker.devices.human_input import format_quality_summary
@@ -67,7 +71,12 @@ _CALLBACKS = (
     "refresh_screen_review_choices", "refresh_frame_search_label_choices", "_screen_review_project_rows",
     "invalidate_screen_review", "clear_screen_review_appearance", "update_screen_review_controls",
     "clear_frame_search", "_cancel_frame_search_after", "draw_frame_search_result",
-    "_frame_search_selected_region", "_visual_scope_is_current",
+    "_frame_search_selected_region", "_visual_scope_is_current", "_screen_review_is_authorized",
+    "_valid_frame_search_region", "_frame_search_picker_available", "_frame_search_picker_has_focus",
+    "_frame_search_live_binding", "_close_frame_search_picker", "_invalidate_frame_search_picker",
+    "open_frame_search_picker", "start_frame_search", "current_configured_secrets",
+    "_schedule_frame_search_poll", "_schedule_frame_search_idle", "poll_frame_search",
+    "poll_frame_search_idle", "_finish_frame_search", "check", "check_location_preview",
 )
 
 
@@ -104,7 +113,8 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             session=scope_preview.AnalysisSession(), ai_review_epoch=ReviewEpoch(),
             historical_review_epoch=ReviewEpoch(), ai_send_gate=scope_preview.OneShotSendGate(),
             numeric_reading_session=NumericReadingSession(), location_session=LocationSession(),
-            frame_search_coordinator=FrameSearchCoordinator(),
+            frame_search_coordinator=FrameSearchCoordinator(), frame_search_ui=visual_frame_search_ui,
+            SearchAreaPicker=search_area_picker.SearchAreaPicker, MAX_CAPTURE_AGE_SECONDS=MAX_CAPTURE_AGE_SECONDS,
             bar_measurement_state=scope_preview.BarMeasurementReviewState(),
             bar_direction_tokens={"Left to right": "left_to_right"},
             bar_direction_edges={"left_to_right": ("left edge", "right edge")},
@@ -123,7 +133,7 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             visual_prediction_binding visual_evaluation_job visual_export_tree screen_review_plan
             screen_review_appearance_session screen_review_project_signature frame_search_snapshot
              frame_search_frame frame_search_selection frame_search_project frame_search_model frame_search_label
-             frame_search_outcome
+             frame_search_outcome frame_search_picker
             frame_search_token frame_search_after location_display one_direction_action_panel
             one_direction_keyboard_button practice_run practice_window practice_context practice_poll_after
             practice_poll_ticket bar_selection_start bar_selection_snapshot bar_selection_generation
@@ -143,7 +153,8 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             ai_worker_busy ai_review_busy historical_review_busy ai_reviewed comparison_busy
         """.split(), False))
         app.update(dict.fromkeys("""
-            visual_scope_revision location_revision frame_search_generation local_change_generation
+            visual_scope_revision location_revision frame_search_generation frame_search_page_revision
+            local_change_generation
             reading_baseline_revision historical_review_generation bar_measurement_generation
         """.split(), 0))
         for name in """
@@ -196,7 +207,7 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             learning_quality_label local_change_save_button local_change_compare_button
             local_change_clear_button local_change_details_button local_change_details_frame
              local_change_details_text frame_search_label_combo frame_search_run_button frame_search_area_button
-            frame_search_cancel_button frame_search_clear_button screen_review_preview_button
+            frame_search_panel frame_search_picker_button frame_search_cancel_button frame_search_clear_button screen_review_preview_button
             screen_review_consent_check screen_review_run_button screen_review_clear_button
             historical_request_button historical_adopt_button historical_reject_button
             historical_export_button visual_record_button visual_keyboard_focus_button
@@ -212,6 +223,8 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             app[name].selection.return_value = ()
             app[name].get_children.return_value = ()
         app["picker"].current.return_value = 0
+        app["root"].focus_displayof.return_value = SimpleNamespace(winfo_toplevel=lambda: app["root"])
+        app["root"].grab_current.return_value = None
         app["canvas"].winfo_width.return_value = 328
         app["canvas"].winfo_height.return_value = 188
         install_callbacks(app, _CALLBACKS)
@@ -283,6 +296,7 @@ class MonitorReviewSequenceTests(unittest.TestCase):
         app["update_screen_review_controls"]()
         self.assert_button("frame_search_run_button", "normal")
         self.assert_button("frame_search_area_button", "disabled")
+        self.assert_button("frame_search_picker_button", "normal")
 
         selected = app["visual_project"].select_region(SIZE, (10, 6, 34, 24), tuple(app["vision_masks"]))
         app["visual_region_frame_id"] = app["visual_frame_id"]
@@ -294,12 +308,152 @@ class MonitorReviewSequenceTests(unittest.TestCase):
         app["frame_search_selection"] = selected
         self.assertTrue(app["clear_frame_search"]())
         self.assertIsNone(app["frame_search_selection"])
+        self.assertIs(app["visual_project"].region_selection, selected)
         self.assert_button("frame_search_area_button", "normal")
 
         app["vision_masks"].append((30, 10, 37, 12))
         app["update_screen_review_controls"]()
         self.assertIsNone(app["_frame_search_selected_region"]())
         self.assert_button("frame_search_area_button", "disabled")
+
+    def select_picker_project(self):
+        app = self.app
+        self.assertIsNotNone(app["visual_project"].replace_examples(fitted_search_model().examples))
+        app["screen_review_project_signature"] = scope_preview.screen_review_catalog_signature(
+            app["_screen_review_project_rows"](),
+        )
+        app["screen_review_project_tree"].selection.return_value = ("1",)
+        app["frame_search_label_choices"].update({"Cross": (1, "cross"), "Bars": (2, "bars")})
+        app["frame_search_label_var"].set("Cross")
+
+    def open_picker(self):
+        # Keep the real picker and its owner callbacks. Replace only the Tk widget factories.
+        app = self.app
+        host = Mock(name="picker_host")
+        host.winfo_width.return_value = 180
+        app["ttk"] = SimpleNamespace(Frame=Mock(return_value=host))
+        panel = Mock(name="picker_view_panel")
+        buttons = Mock()
+        ttk = SimpleNamespace(Frame=Mock(side_effect=(panel, Mock(), Mock())), Label=Mock(),
+                              Entry=Mock(), Button=buttons)
+        with patch.multiple(search_area_picker, ttk=ttk, Canvas=Mock(),
+                            ImageTk=SimpleNamespace(PhotoImage=Mock())):
+            self.assertIs(app["open_frame_search_picker"](), True)
+        cancel = next(call.kwargs["command"] for call in buttons.call_args_list
+                      if call.kwargs["text"] == display_language.text("Cancel"))
+        return host, panel, cancel
+
+    def test_picker_button_requires_authorization_and_no_conflicting_operation(self):
+        app = self.app
+        self.select_picker_project()
+        refresh = app["update_screen_review_controls"]
+        refresh()
+        self.assertIs(app["_screen_review_is_authorized"](), True)
+        self.assert_button("frame_search_picker_button", "normal")
+
+        app["ttk"] = SimpleNamespace(Frame=Mock())
+        app["api"].foreground_pid.return_value = 0
+        refresh()
+        self.assertIs(app["_screen_review_is_authorized"](), False)
+        self.assert_button("frame_search_picker_button", "disabled")
+        self.assertIs(app["open_frame_search_picker"](), False)
+        app["api"].foreground_pid.return_value = getpid()
+
+        conflicts = {
+            "active_page": "ai_assist", "preview_running": True, "frame_search_shutdown": True,
+            "mask_mode": True, "crop_mode": True, "visual_region_mode": True,
+            "digit_strip_selection_mode": True, "bar_measurement_mode": True, "start": object(),
+            "region_selection_token": object(), "ai_worker_busy": True, "ai_review_busy": True,
+            "historical_review_busy": True, "practice_run": SimpleNamespace(is_active=True),
+            "one_direction_action_panel": SimpleNamespace(state=lambda: SimpleNamespace(pending=True)),
+            "frame_search_token": 3,
+        }
+        for name, value in conflicts.items():
+            with self.subTest(conflict=name), patch.dict(app, {name: value}):
+                refresh()
+                self.assert_button("frame_search_picker_button", "disabled")
+                self.assertIs(app["open_frame_search_picker"](), False)
+        refresh()
+        self.assert_button("frame_search_picker_button", "normal")
+        app["ttk"].Frame.assert_not_called()
+        app["api"].render.assert_not_called()
+
+    def test_picker_region_rejects_invalid_bounds_and_accepts_a_mask_edge(self):
+        validate = self.app["_valid_frame_search_region"]
+        self.assertIs(validate((3, 0, 19, 16)), True)
+        for bounds in ((2, 0, 18, 16), (3, 0, 18, 16), (3, 0, 19, 15), (3, 0, 65, 16),
+                       (False, 0, 19, 16), (3, 0, 19.0, 16), [3, 0, 19, 16]):
+            with self.subTest(bounds=bounds):
+                self.assertIs(validate(bounds), False)
+
+    def test_cancelled_picker_cannot_submit_into_a_new_session_or_replace_taught_region(self):
+        app = self.app
+        self.select_picker_project()
+        retained = app["frame"]
+        taught_bounds = (8, 5, 24, 21)  # The fitted fixture's anchor on the retained frame.
+        requested_bounds = (28, 7, 52, 24)
+        selected = app["visual_project"].select_region(SIZE, taught_bounds, tuple(app["vision_masks"]))
+        app["visual_region_frame_id"] = app["visual_frame_id"]
+        app["visual_region_generation"] = app["visual_scope_generation"]
+
+        host, panel, cancel = self.open_picker()
+        ticket = app["frame_search_picker"][0]
+        self.assert_button("frame_search_picker_button", "disabled")
+        self.assert_button("frame_search_area_button", "normal")
+        with patch.object(app["frame_search_coordinator"], "start", wraps=app["frame_search_coordinator"].start) as start:
+            cancel()
+            self.assertIsNone(app["frame_search_picker"])
+            host.destroy.assert_called_once_with()
+            panel.after_cancel.assert_called_once_with(panel.after.return_value)
+            panel.destroy.assert_called_once_with()
+            self.assertEqual(app["frame_search_status"].get(),
+                             display_language.text("Search cancelled. No location is shown."))
+            self.assertIsNone(app["frame_search_token"])
+            self.assertIsNone(app["frame_search_selection"])
+            self.assert_button("frame_search_picker_button", "normal")
+
+            new_host, _, _ = self.open_picker()
+            current_session = app["frame_search_picker"]
+            self.assertIsNot(current_session[0], ticket)
+            cancel()  # A queued callback from the destroyed picker is harmless.
+            self.assertIs(app["start_frame_search"](picker_submission=(ticket, requested_bounds)), False)
+            self.assertIs(app["frame_search_picker"], current_session)
+            new_host.destroy.assert_not_called()
+
+            self.assertTrue(app["clear_frame_search"]())
+            new_host.destroy.assert_called_once_with()
+            self.assertIs(app["_frame_search_selected_region"](), selected)
+            self.assertIs(app["frame"], retained)
+            self.assertEqual(app["vision_masks"], [OLD_MASK])
+            self.assert_button("frame_search_area_button", "normal")
+            start.assert_not_called()
+        app["api"].render.assert_not_called()
+
+    def test_source_check_and_focus_loss_discard_stale_picker_sessions(self):
+        app = self.app
+        self.select_picker_project()
+        retained = app["frame"]
+        for trigger in ("check", "handle_focus_loss"):
+            with self.subTest(trigger=trigger):
+                app["frame_search_label_var"].set("Cross")
+                app["root"].focus_displayof.return_value = SimpleNamespace(winfo_toplevel=lambda: app["root"])
+                host, panel, _ = self.open_picker()
+                ticket = app["frame_search_picker"][0]
+                if trigger == "check":
+                    app["frame_search_label_var"].set("Bars")
+                else:
+                    app["root"].focus_displayof.return_value = None
+                app[trigger]()
+                self.assertIsNone(app["frame_search_picker"])
+                host.destroy.assert_called_once_with()
+                panel.after_cancel.assert_called_once()
+                self.assertEqual(app["frame_search_status"].get(),
+                                 display_language.text("The frame or selection changed. Choose an area again."))
+                self.assertIs(app["start_frame_search"](picker_submission=(ticket, (10, 6, 34, 24))), False)
+                self.assertIsNone(app["frame_search_token"])
+                self.assertIs(app["frame"], retained)
+                self.assertIs(app["target"], self.target)
+        app["api"].render.assert_not_called()
 
     def test_mask_gesture_updates_bar_controls_without_restoring_prior_consent(self):
         app = self.app

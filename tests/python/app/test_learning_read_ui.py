@@ -216,6 +216,18 @@ class TestLearningReadUi(unittest.TestCase):
         self.assertEqual(set(self.window.commands), {"app_escape", "app_destroy"})
         self.assertTrue(all(strip.destroyed for strip in self.window.strips))
 
+    # OpenAI-Codex_SourceCode04: query the real slot without acquiring or cancelling a read.
+    def test_busy_query_does_not_wait_for_the_slot_lock(self):
+        self.assertIs(ui.read_in_progress(), False)
+        with patch.object(ui, "_SLOT_LOCK") as held_lock:
+            held_lock.acquire.return_value = False
+            self.assertIs(ui.read_in_progress(), True)
+            held_lock.acquire.assert_called_once_with(blocking=False)
+            held_lock.release.assert_not_called()
+        self.assertIs(ui.read_in_progress(), False)
+        self.assertIsNone(ui._active_read)
+        self.assertEqual(self.threads, [])
+
     def test_fast_result_is_returned_once_without_a_strip_or_event_wait(self):
         self.eager = True
         path = Path("synthetic.zip")
@@ -226,6 +238,7 @@ class TestLearningReadUi(unittest.TestCase):
         self.assertEqual(self.window.waits, 0)
         self.assertEqual(self.window.strips, [])
         self.assertIsNone(ui._active_read)
+        self.assertIs(ui.read_in_progress(), False)
         self.assert_clean()
 
     def test_slow_read_yields_to_events_and_releases_progress_in_each_language(self):
@@ -265,6 +278,7 @@ class TestLearningReadUi(unittest.TestCase):
         with self.assertRaises(ui.ZipReadCancelled):
             self.read(_read_payload)
         self.assertEqual(len(self.threads), 1)
+        self.assertIs(ui.read_in_progress(), True)
         self.assert_clean()
         with self.assertRaises(ui.ZipReadBusy):
             self.read()
@@ -272,6 +286,7 @@ class TestLearningReadUi(unittest.TestCase):
         self.threads[0].run()
         self.assertIsNone(_PAYLOADS[0]())
         self.assertIsNone(ui._active_read)
+        self.assertIs(ui.read_in_progress(), False)
         self.eager = True
         self.assertIs(self.read(), _RESULT)
         self.assertEqual(_READ_CALLS, [()])
@@ -340,12 +355,15 @@ class TestLearningReadUi(unittest.TestCase):
 
     def test_reentry_is_busy_even_if_worker_has_finished_before_waiter_resumes(self):
         def finish_then_reenter():
+            self.assertIs(ui.read_in_progress(), True)
             self.threads[-1].run()
+            self.assertIs(ui.read_in_progress(), True)
             with self.assertRaises(ui.ZipReadBusy):
                 self.read()
 
         self.window.after(10, finish_then_reenter)
         self.assertIs(self.read(), _RESULT)
+        self.assertIs(ui.read_in_progress(), False)
         self.assertEqual(len(self.threads), 1)
         self.assertEqual(_READ_CALLS, [()])
         self.assert_clean()
@@ -360,6 +378,7 @@ class TestLearningReadUi(unittest.TestCase):
                 self.assertIsNone(failure.exception.__context__)
                 self.assertIsNone(failure.exception.__cause__)
                 self.assertIsNone(ui._active_read)
+                self.assertIs(ui.read_in_progress(), False)
                 self.assert_clean()
         self.start_fails = False
         self.assertIs(self.read(), _RESULT)

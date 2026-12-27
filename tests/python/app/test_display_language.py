@@ -733,6 +733,58 @@ class DisplayLanguageCoreTests(unittest.TestCase):
                 )
 
 
+    def test_search_area_picker_localizes_labels_and_frame_dimensions(self):
+        # Check the fixed picker keys, including shared labels. OpenAI-Codex_SourceCode03
+        expected = {
+            "Choose another search area": ("選擇另一個搜尋範圍", "選擇另一個搜尋區域", "选择另一个搜索区域"),
+            "Drag over the preview to look here once. Your teaching area stays the same.": (
+                "在預覽上拖曳，僅在框內搜尋一次。教學範圍維持原樣。",
+                "在預覽上拖曳，僅在框內搜尋一次。教學區域維持原樣。",
+                "在预览上拖动，仅在框内搜索一次。教学区域保持不变。",
+            ),
+            "Search here": ("在此搜尋", "在此搜尋", "在此搜索"),
+            "Cancel": ("取消", "取消", "取消"),
+            "Coordinates": ("座標", "座標", "坐标"),
+            "Left": ("左", "左", "左"),
+            "Top": ("上", "上", "上"),
+            "Right": ("右", "右", "右"),
+            "Bottom": ("下", "下", "下"),
+            "Choose an area at least 16 pixels wide and high, outside the masks.": (
+                "請選擇寬和高各至少 16 像素且不與遮罩重疊的範圍。",
+                "請選擇寬和高各至少 16 像素且不與遮罩重疊的區域。",
+                "请选择宽和高各至少 16 像素且不与遮罩重叠的区域。",
+            ),
+            "The frame or selection changed. Choose an area again.": (
+                "影格或選取範圍已變更。請重新選擇搜尋範圍。",
+                "影格或選取區域已變更。請重新選擇搜尋區域。",
+                "帧或选区已更改。请重新选择搜索区域。",
+            ),
+            "Right and bottom edges are excluded. Frame size: {0} × {1}.": (
+                "右邊界及下邊界不計入範圍。影格大小為 {0} × {1}。",
+                "右邊界和下邊界不計入區域。影格大小為 {0} × {1}。",
+                "右边界和下边界不计入区域。帧大小为 {0} × {1}。",
+            ),
+        }
+        codes = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
+        for key, chinese in expected.items():
+            self.assertIn(key, language.MESSAGES)
+            for code, translated in zip(codes, (key, key, *chinese), strict=True):
+                with self.subTest(code=code, key=key):
+                    self.assertEqual(language.text(key, code), translated)
+
+        dimensions = "Right and bottom edges are excluded. Frame size: {0} × {1}."
+        rendered = (
+            "Right and bottom edges are excluded. Frame size: 1280 × 720.",
+            "Right and bottom edges are excluded. Frame size: 1280 × 720.",
+            "右邊界及下邊界不計入範圍。影格大小為 1280 × 720。",
+            "右邊界和下邊界不計入區域。影格大小為 1280 × 720。",
+            "右边界和下边界不计入区域。帧大小为 1280 × 720。",
+        )
+        for code, expected_text in zip(codes, rendered, strict=True):
+            with self.subTest(code=code):
+                self.assertEqual(language.text(dimensions, code).format(1280, 720), expected_text)
+
+
     def test_keyboard_teaching_strings_are_registered_and_interpolate_all_languages(self):
         from shadowplayer_worker.app.locale_teaching import MESSAGES as teaching_messages
 
