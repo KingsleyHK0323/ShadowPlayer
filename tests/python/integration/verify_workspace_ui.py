@@ -1074,6 +1074,15 @@ def verify_workspace_responsive_import(root, fixture_parent: Path) -> None:
         phase = "preflight"
         pending = None
         deadline = time.monotonic() + 3.0
+        waiting_for = "workspace_import_dialog_phase_timeout"
+        expected_summary = [
+            import_text("Destination: {0}", destination),
+            import_text("Items: {0} · Files: {1} · Bytes: {2}",
+                        len(sources), len(payloads), sum(map(len, payloads.values()))),
+            import_text("Sources stay in place. Existing items will not be overwritten."),
+            *(import_text("Source: {0}\nCopy to: {1}", source, destination / source.name)
+              for source in sources),
+        ]
 
         def plan_import(*args, **kwargs):
             require(get_ident() != main_thread, "workspace_import_preflight_on_tk_thread")
@@ -1092,75 +1101,110 @@ def verify_workspace_responsive_import(root, fixture_parent: Path) -> None:
                     "workspace_import_unapproved_or_duplicate_commit")
             commit_ready.set()
             require(release_commit.wait(2.0), "workspace_import_commit_heartbeat_missing")
+            if phase != "copied":
+                raise workspace.WorkspaceConflict("The hosted copy check stopped before releasing the copy.")
             return real_commit(plan)
 
+        def review_ready(dialog, summary, scrollbar, cancel):
+            # OpenAI-Codex_SourceCode02: Tk can map the summary after enabling the review button.
+            nonlocal waiting_for
+            require(str(summary.cget("state")) == "disabled", "workspace_import_review_summary_editable")
+            require(bool(summary.cget("yscrollcommand")), "workspace_import_review_scroll_not_connected")
+            sections = summary.get("1.0", "end-1c").split("\n\n")
+            require(sections[:1] == expected_summary[:1], "workspace_import_review_destination_mismatch")
+            require(sections[1:2] == expected_summary[1:2], "workspace_import_review_counts_mismatch")
+            require(sections[2:3] == expected_summary[2:3], "workspace_import_review_notice_mismatch")
+            require(sections[3:] == expected_summary[3:], "workspace_import_review_sources_mismatch")
+            if not summary.winfo_viewable():
+                waiting_for = "workspace_import_review_summary_not_visible"
+            elif not scrollbar.winfo_viewable():
+                waiting_for = "workspace_import_review_scroll_not_visible"
+            elif dialog.focus_get() is not cancel:
+                waiting_for = "workspace_import_review_cancel_focus_missing"
+            else:
+                return True
+            return False
+
         def drive():
-            nonlocal pending, phase, callback_failure
+            nonlocal pending, phase, callback_failure, waiting_for
             pending = None
             try:
-                require(time.monotonic() < deadline, "workspace_import_dialog_phase_timeout")
+                require(time.monotonic() < deadline, waiting_for)
                 dialog = dialog_window()
-                if dialog is not None and dialog.winfo_viewable():
+                if dialog is None or not dialog.winfo_viewable():
+                    waiting_for = "workspace_import_dialog_not_visible"
+                else:
                     body = dialog.children["body"]
                     actions = body.children["actions"]
                     confirm, cancel = actions.children["confirm"], actions.children["cancel"]
                     status, progress = body.children["status"], body.children["progress"]
-                    if (phase == "preflight" and plan_ready.is_set() and progress.winfo_viewable()
-                            and dialog.focus_get() is cancel):
-                        require(str(status.cget("text")) == import_text("Checking items to import…")
-                                and not plan_finished.is_set() and not commit_ready.is_set()
-                                and confirm.instate(("disabled",)) and cancel.instate(("!disabled",))
-                                and str(cancel.cget("default")) == "active"
-                                and dialog.grab_current() is dialog,
-                                "workspace_import_preflight_controls_invalid")
-                        if not approve:
-                            phase = "cancelled"
-                            cancel.event_generate("<KeyPress-Escape>", when="tail")
+                    if phase == "preflight":
+                        if not plan_ready.is_set():
+                            waiting_for = "workspace_import_preflight_worker_not_ready"
+                        elif not progress.winfo_viewable():
+                            waiting_for = "workspace_import_preflight_progress_not_visible"
+                        elif dialog.focus_get() is not cancel:
+                            waiting_for = "workspace_import_preflight_cancel_focus_missing"
+                        else:
+                            require(str(status.cget("text")) == import_text("Checking items to import…"),
+                                    "workspace_import_preflight_status_mismatch")
+                            require(not plan_finished.is_set() and not commit_ready.is_set(),
+                                    "workspace_import_preflight_worker_released_early")
+                            require(confirm.instate(("disabled",)) and cancel.instate(("!disabled",))
+                                    and str(cancel.cget("default")) == "active",
+                                    "workspace_import_preflight_controls_invalid")
+                            require(dialog.grab_current() is dialog, "workspace_import_preflight_grab_missing")
+                            if not approve:
+                                phase = "cancelled"
+                                cancel.event_generate("<KeyPress-Escape>", when="tail")
+                                return
+                            phase = "review"
+                            waiting_for = "workspace_import_review_confirm_not_ready"
+                            release_plan.set()
+                    elif phase == "review":
+                        require(not commit_ready.is_set(), "workspace_import_review_copy_started_early")
+                        if not confirm.winfo_viewable() or not confirm.instate(("!disabled",)):
+                            waiting_for = "workspace_import_review_confirm_not_ready"
+                        elif review_ready(dialog, body.children["summary"], body.children["summary_scroll"], cancel):
+                            require(str(status.cget("text")) == import_text("Review the copies before importing."),
+                                    "workspace_import_review_status_mismatch")
+                            require(not snapshot(destination), "workspace_import_review_destination_changed")
+                            require(steps() == before, "workspace_import_review_steps_changed")
+                            phase = "commit"
+                            waiting_for = "workspace_import_commit_worker_not_ready"
+                            confirm.invoke()
+                    elif phase == "commit":
+                        if not commit_ready.is_set():
+                            waiting_for = "workspace_import_commit_worker_not_ready"
+                        elif not progress.winfo_viewable():
+                            waiting_for = "workspace_import_copy_progress_not_visible"
+                        else:
+                            require(str(status.cget("text")) == import_text("Copying reviewed items…"),
+                                    "workspace_import_copy_status_mismatch")
+                            require(confirm.instate(("disabled",)) and cancel.instate(("disabled",)),
+                                    "workspace_import_copy_controls_invalid")
+                            require(panel.import_in_progress, "workspace_import_copy_context_missing")
+                            require(not snapshot(destination), "workspace_import_copy_destination_changed")
+                            require(steps() == before, "workspace_import_copy_steps_changed")
+                            close = dialog.protocol("WM_DELETE_WINDOW")
+                            require(bool(close), "workspace_import_copy_close_handler_missing")
+                            dialog.tk.call(close)
+                            require(dialog_window() is dialog and panel.import_in_progress
+                                    and not release_commit.is_set(), "workspace_import_closed_during_copy")
+                            phase = "copied"
+                            release_commit.set()
                             return
-                        phase = "review"
-                        release_plan.set()
-                    elif (phase == "review" and confirm.winfo_viewable()
-                          and confirm.instate(("!disabled",))):
-                        summary = body.children["summary"]
-                        expected_summary = [
-                            import_text("Destination: {0}", destination),
-                            import_text("Items: {0} · Files: {1} · Bytes: {2}",
-                                        len(sources), len(payloads), sum(map(len, payloads.values()))),
-                            import_text("Sources stay in place. Existing items will not be overwritten."),
-                        ]
-                        expected_summary.extend(import_text("Source: {0}\nCopy to: {1}", source,
-                                                            destination / source.name)
-                                                for source in sources)
-                        require(summary.winfo_viewable() and str(summary.cget("state")) == "disabled"
-                                and bool(summary.cget("yscrollcommand"))
-                                and body.children["summary_scroll"].winfo_viewable()
-                                and summary.get("1.0", "end-1c") == "\n\n".join(expected_summary)
-                                and dialog.focus_get() is cancel and not commit_ready.is_set()
-                                and not snapshot(destination) and steps() == before,
-                                "workspace_import_review_mismatch")
-                        phase = "commit"
-                        confirm.invoke()
-                    elif phase == "commit" and commit_ready.is_set() and progress.winfo_viewable():
-                        require(str(status.cget("text")) == import_text("Copying reviewed items…")
-                                and confirm.instate(("disabled",)) and cancel.instate(("disabled",))
-                                and panel.import_in_progress and not snapshot(destination)
-                                and steps() == before, "workspace_import_copy_controls_invalid")
-                        close = dialog.protocol("WM_DELETE_WINDOW")
-                        require(bool(close), "workspace_import_copy_close_handler_missing")
-                        dialog.tk.call(close)
-                        require(dialog_window() is dialog and panel.import_in_progress
-                                and not release_commit.is_set(), "workspace_import_closed_during_copy")
-                        phase = "copied"
-                        release_commit.set()
-                        return
                 pending = owner.after(10, drive)
             except Exception as error:
                 callback_failure = error
                 release_plan.set()
                 release_commit.set()
-                dialog = dialog_window()
-                if dialog is not None:
-                    dialog.destroy()
+                try:
+                    dialog = dialog_window()
+                    if dialog is not None:
+                        dialog.destroy()
+                except tk.TclError:
+                    pass  # An already destroyed dialog cannot supersede the driver failure.
 
         try:
             with (
@@ -1190,14 +1234,16 @@ def verify_workspace_responsive_import(root, fixture_parent: Path) -> None:
                             == import_text("Another learning import is in progress. Wait for it to finish."),
                             "workspace_import_retry_changed_state")
         finally:
-            if pending is not None:
-                owner.after_cancel(pending)
             release_plan.set()
             release_commit.set()
-            wait_until(root, lambda: learning_import_ui.import_in_progress() is False,
-                       "workspace_import_worker_not_released")
-        if callback_failure is not None:
-            raise callback_failure
+            try:
+                if pending is not None:
+                    owner.after_cancel(pending)
+                wait_until(root, lambda: learning_import_ui.import_in_progress() is False,
+                           "workspace_import_worker_not_released")
+            finally:
+                if callback_failure is not None:
+                    raise callback_failure
         require(dialog_window() is None and not panel.import_in_progress and result is approve
                 and len(pause_calls) == initial_pauses + 1,
                 "workspace_import_outcome_mismatch")

@@ -1,11 +1,12 @@
 """Offline checks for one-request local historical wait choices. OpenAI-Codex."""
+# Signature: OpenAI-Codex_SourceCode02
 
 import hashlib
 import json
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
@@ -425,11 +426,22 @@ class HistoricalLocalWaitTests(unittest.TestCase):
 
     def test_real_ollama_verifier_accepts_multiple_capabilities_with_extended_wait(self):
         cases = (
-            (("completion", "tools"), None),
-            (("tools",), HistoricalReviewFailureCode.PRE_SEND_MODEL_REJECTED),
-            (("completion", "tools", "tools"), HistoricalReviewFailureCode.PRE_SEND_MODEL_REJECTED),
+            (("completion", "tools"), None, None),
+            (
+                ("tools",),
+                HistoricalReviewFailureCode.PRE_SEND_MODEL_REQUIRED_CAPABILITY_MISSING,
+                "The selected local model does not support a required capability for this request. "
+                "No chat request was sent.",
+            ),
+            (
+                ("completion", "tools", "tools"),
+                HistoricalReviewFailureCode.PRE_SEND_MODEL_METADATA_INVALID,
+                "The local endpoint returned invalid or unsupported model metadata, or exceeded a response limit. "
+                "No chat request was sent.",
+            ),
         )
-        for capabilities, expected_error in cases:
+        private_detail = "synthetic-private-show-detail"
+        for capabilities, expected_error, expected_message in cases:
             proof_capabilities = capabilities if expected_error is None else ("completion",)
             state = _state(proof_capabilities=proof_capabilities)
             metadata_calls = []
@@ -454,10 +466,10 @@ class HistoricalLocalWaitTests(unittest.TestCase):
                         json.loads(body.decode("utf-8")),
                         {"model": identity.name},
                     )
-                    return json.dumps(
-                        {"capabilities": list(capabilities)},
-                        separators=(",", ":"),
-                    ).encode("utf-8")
+                    payload = {"capabilities": list(capabilities)}
+                    if expected_error is not None:
+                        payload["ignored_info"] = private_detail
+                    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
                 raise AssertionError("Unexpected metadata route")
 
             state["client"]._local_verifier = OllamaLocalClient(
@@ -522,6 +534,8 @@ class HistoricalLocalWaitTests(unittest.TestCase):
                     )
                 ))
 
+            authorizer = Mock(side_effect=authorize)
+
             def inspect_once():
                 return state["client"].inspect(
                     None, state["context"], confirmed=True,
@@ -530,7 +544,7 @@ class HistoricalLocalWaitTests(unittest.TestCase):
                     preflight_is_current=current,
                     local_expected_identity=identity,
                     local_expected_endpoint=state["proof"].endpoint,
-                    authorize_send=authorize,
+                    authorize_send=authorizer,
                     historical_wait_selection=active,
                 )
 
@@ -538,6 +552,7 @@ class HistoricalLocalWaitTests(unittest.TestCase):
                 if expected_error is None:
                     result = inspect_once()
                     self.assertEqual(result.suggestion.action, "left")
+                    authorizer.assert_called_once_with()
                     self.assertTrue(mailbox.send_authorized)
                     self.assertFalse(state["permit"].authorize_once(
                         state["snapshot"], state["epoch"], state["config"],
@@ -553,6 +568,12 @@ class HistoricalLocalWaitTests(unittest.TestCase):
                     with self.assertRaises(HistoricalReviewFailure) as raised:
                         inspect_once()
                     self.assertIs(raised.exception.code, expected_error)
+                    message = str(raised.exception)
+                    self.assertEqual(message, expected_message)
+                    self.assertTrue(raised.exception.__suppress_context__)
+                    for private in (private_detail, identity.name, identity.digest, state["proof"].endpoint):
+                        self.assertNotIn(private, message)
+                    authorizer.assert_not_called()
                     self.assertFalse(mailbox.send_authorized)
                     self.assertEqual(sent, [])
                 self.assertEqual(

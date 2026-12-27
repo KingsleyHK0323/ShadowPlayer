@@ -990,10 +990,27 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertFalse(any(path.name.startswith(".shadowplayer-transfer-") for path in self.root.iterdir()))
 
     def test_tree_context_menu_targets_clicked_row_and_reuses_visible_actions(self):
+        from tkinter import TclError
+
+        # OpenAI-Codex_SourceCode04: mirror the menu events without creating a Tk root.
         class FakeTree:
             def __init__(self):
                 self.selected = ("old-row",)
                 self.focused = None
+                self.children = {}
+                self.idle_callbacks = {}
+
+            def after_idle(self, callback):
+                token = object()
+                self.idle_callbacks[token] = callback
+                return token
+
+            def after_cancel(self, token):
+                del self.idle_callbacks[token]
+
+            def run_next_idle(self):
+                token = next(iter(self.idle_callbacks))
+                self.idle_callbacks.pop(token)()
 
             def identify_row(self, _y):
                 return "clicked-row"
@@ -1022,11 +1039,20 @@ class LearningWorkspaceTests(unittest.TestCase):
                 self.invoked += 1
 
         class FakeMenu:
-            def __init__(self, _parent, tearoff):
+            def __init__(self, parent, tearoff):
+                self.parent = parent
+                self.name = f"menu-{id(self)}"
+                parent.children[self.name] = self
                 self.tearoff = tearoff
                 self.items = []
+                self.bindings = {}
                 self.popup = None
                 self.released = False
+                self.mapped = False
+                self.destroyed = False
+
+            def bind(self, sequence, callback, *, add=None):
+                self.bindings[sequence] = callback
 
             def add_command(self, **kwargs):
                 self.items.append(kwargs)
@@ -1036,9 +1062,33 @@ class LearningWorkspaceTests(unittest.TestCase):
 
             def tk_popup(self, x, y):
                 self.popup = (x, y)
+                self.mapped = True
 
             def grab_release(self):
                 self.released = True
+
+            def winfo_ismapped(self):
+                if self.destroyed:
+                    raise TclError("Menu was destroyed")
+                return self.mapped
+
+            def choose(self, item):
+                if not self.winfo_ismapped():
+                    raise TclError("Menu was not posted")
+                if item["state"] == "disabled":
+                    return
+                self.mapped = False
+                self.bindings["<Unmap>"](SimpleNamespace(widget=self))
+                item["command"]()
+
+            def destroy(self):
+                if self.destroyed:
+                    raise TclError("Menu was already destroyed")
+                self.destroyed = True
+                self.mapped = False
+                del self.parent.children[self.name]
+                self.bindings["<Destroy>"](SimpleNamespace(widget=self))
+                self.bindings.clear()
 
         tree = FakeTree()
         menu_instances = []
@@ -1054,7 +1104,13 @@ class LearningWorkspaceTests(unittest.TestCase):
         panel.selection_mode_var = SimpleNamespace(get=lambda: False)
         panel.action_buttons = buttons
         panel.context_menu = None
-        panel.tk = SimpleNamespace(Menu=lambda parent, tearoff: menu_instances.append(FakeMenu(parent, tearoff)) or menu_instances[-1])
+
+        def create_menu(parent, tearoff):
+            menu = FakeMenu(parent, tearoff)
+            menu_instances.append(menu)
+            return menu
+
+        panel.tk = SimpleNamespace(Menu=create_menu, TclError=TclError)
         selected_at_update = []
         panel._tree_selection_changed = lambda: selected_at_update.append(tree.selection())
 
@@ -1068,10 +1124,27 @@ class LearningWorkspaceTests(unittest.TestCase):
         menu = menu_instances[0]
         self.assertEqual(menu.popup, (340, 520))
         self.assertTrue(menu.released)
+        self.assertTrue(menu.winfo_ismapped())
+        self.assertIs(panel.context_menu, menu)
         open_item = next(item for item in menu.items if item and item["label"] == "Open selected")
         self.assertEqual(open_item["state"], "disabled")
+        menu.choose(open_item)
+        self.assertEqual(buttons["Open selected"].invoked, 0)
+        self.assertTrue(menu.winfo_ismapped())
         delete_item = next(item for item in menu.items if item and item["label"] == "Delete to recovery…")
-        self.assertIs(delete_item["command"].__self__, buttons["Delete to recovery…"])
+        self.assertEqual(delete_item["state"], "normal")
+        menu.choose(delete_item)  # Tk unmaps the menu before dispatching the chosen command.
+        self.assertEqual([label for label, button in buttons.items() if button.invoked],
+                         ["Delete to recovery…"])
+        self.assertEqual(buttons["Delete to recovery…"].invoked, 1)
+        self.assertEqual(tree.selection(), ("clicked-row",))
+        self.assertEqual(tree.focused, "clicked-row")
+        self.assertEqual(selected_at_update, [("clicked-row",)])
+        self.assertEqual(len(tree.idle_callbacks), 1)
+        tree.run_next_idle()
+        self.assertFalse(tree.children)
+        self.assertIsNone(panel.context_menu)
+        self.assertTrue(menu.destroyed)
         delete_item["command"]()
         self.assertEqual(buttons["Delete to recovery…"].invoked, 1)
 
