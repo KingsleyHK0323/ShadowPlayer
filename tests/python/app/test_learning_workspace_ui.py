@@ -8,6 +8,7 @@ OpenAI-Codex_SourceCode05
 
 from __future__ import annotations
 
+import ast
 import os
 from pathlib import Path
 import sys
@@ -2025,6 +2026,21 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         self.assertEqual(panel.tree.selection(), (first,))
         self.assertEqual(panel.checked_paths, checked_before)
         self.assertEqual(panel._set_status.call_count, 2)
+
+    # OpenAI-Codex_SourceCode03
+    def test_details_wrapper_is_explicitly_excluded_from_native_focus_order(self):
+        source = Path(workspace_ui.__file__).read_text(encoding="utf-8")
+        panel = next(node for node in ast.parse(source).body
+                     if isinstance(node, ast.ClassDef) and node.name == "LearningWorkspacePanel")
+        build = next(node for node in panel.body
+                     if isinstance(node, ast.FunctionDef) and node.name == "_build")
+        wrapper = next(node.value for node in build.body
+                       if isinstance(node, ast.Assign)
+                       and any(isinstance(target, ast.Name) and target.id == "details_frame"
+                               for target in node.targets))
+        self.assertIsInstance(wrapper, ast.Call)
+        takefocus = next(option.value for option in wrapper.keywords if option.arg == "takefocus")
+        self.assertIs(ast.literal_eval(takefocus), False)
 
     def test_read_only_details_tab_supports_x11_and_windows_traversal(self):
         panel = workspace_ui.LearningWorkspacePanel.__new__(workspace_ui.LearningWorkspacePanel)

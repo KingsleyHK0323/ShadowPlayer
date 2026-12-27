@@ -593,6 +593,92 @@ class TrainingLayoutTests(unittest.TestCase):
                 self.assertEqual(training_ui.training_text(completion, code), completion_copy)
                 self.assertEqual(language.text(completion, code), completion_copy)
 
+    def test_unsaved_learning_close_copy_in_all_five_languages(self):
+        # OpenAI-Codex_SourceCode02
+        from string import Formatter
+
+        from shadowplayer_worker.app import display_language as language
+
+        sources = (
+            "Unsaved learning data",
+            "Closing ShadowPlayer will discard the following data.",
+            "Samples in the unsaved demonstration — {0}",
+            "This demonstration is not trained yet. Return to Teach to review it.",
+            "The saved ZIP does not include the current Temporal model.",
+            "The saved ZIP does not include the current round status or AI annotation modes.",
+            "A Teach round is waiting for review.",
+            "A Teach round is still in progress.",
+            "ShadowPlayer could not verify whether the current learning data was saved.",
+            "Choose Cancel to keep working or OK to discard and close.",
+        )
+        expected = {
+            "en-GB": sources,
+            "en-US": sources,
+            "zh-HK": (
+                "未儲存的學習資料",
+                "關閉 ShadowPlayer 將捨棄以下資料。",
+                "未儲存示範的樣本數 — {0}",
+                "此示範尚未用於訓練。請返回「示範教學」覆核。",
+                "已儲存的 ZIP 不包含目前的 Temporal 模型。",
+                "已儲存的 ZIP 不包含目前的回合狀態或 AI 標註模式。",
+                "有一個示範教學回合等待覆核。",
+                "有一個示範教學回合仍在進行中。",
+                "ShadowPlayer 未能核實目前的學習資料是否已儲存。",
+                "選擇「取消」以繼續操作，或選擇「確定」以捨棄資料並關閉。",
+            ),
+            "zh-TW": (
+                "未儲存的學習資料",
+                "關閉 ShadowPlayer 將捨棄以下資料。",
+                "未儲存示範的樣本數 — {0}",
+                "此示範尚未用於訓練。請返回「示範教學」審閱。",
+                "已儲存的 ZIP 不包含目前的 Temporal 模型。",
+                "已儲存的 ZIP 不包含目前的回合狀態或 AI 標註模式。",
+                "有一個示範教學回合等待審閱。",
+                "有一個示範教學回合仍在進行中。",
+                "ShadowPlayer 無法確認目前的學習資料是否已儲存。",
+                "選擇「取消」以繼續操作，或選擇「確定」以捨棄資料並關閉。",
+            ),
+            "zh-CN": (
+                "未保存的学习数据",
+                "关闭 ShadowPlayer 将丢弃以下数据。",
+                "未保存示范的样本数 — {0}",
+                "此示范尚未用于训练。请返回“示范教学”复核。",
+                "已保存的 ZIP 不包含当前的 Temporal 模型。",
+                "已保存的 ZIP 不包含当前的回合状态或 AI 标注模式。",
+                "有一个示范教学回合等待复核。",
+                "有一个示范教学回合仍在进行中。",
+                "ShadowPlayer 无法验证当前的学习数据是否已保存。",
+                "选择“取消”以继续操作，或选择“确定”以丢弃数据并关闭。",
+            ),
+        }
+        buttons = {
+            "en-GB": ("Cancel", "OK"),
+            "en-US": ("Cancel", "OK"),
+            "zh-HK": ("取消", "確定"),
+            "zh-TW": ("取消", "確定"),
+            "zh-CN": ("取消", "确定"),
+        }
+        self.assertTrue(all(source in language.MESSAGES for source in sources))
+        formatter = Formatter()
+        for code, expected_lines in expected.items():
+            with self.subTest(language=code):
+                translated = tuple(language.text(source, code) for source in sources)
+                self.assertEqual(translated, expected_lines)
+                for index, template in enumerate(translated):
+                    placeholders = [
+                        (name, spec, conversion)
+                        for _text, name, spec, conversion in formatter.parse(template)
+                        if name is not None
+                    ]
+                    self.assertEqual(placeholders, [("0", "", None)] if index == 2 else [])
+                for count in (1, 12):
+                    body = "\n".join(line.format(count) for line in translated[1:])
+                    self.assertEqual(body, "\n".join(expected_lines[1:]).replace("{0}", str(count)))
+                cancel, ok = buttons[code]
+                self.assertEqual(language.text("Cancel", code), cancel)
+                self.assertIn(cancel, translated[-1])
+                self.assertIn(ok, translated[-1])
+
     def test_variable_refresh_keeps_english_source_and_disposes_trace(self):
         from shadowplayer_worker.app import display_language as language
 

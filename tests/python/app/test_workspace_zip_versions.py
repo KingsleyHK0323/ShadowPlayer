@@ -14,7 +14,7 @@ from zipfile import ZipFile
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
-from shadowplayer_worker.app import display_language, learning_read_ui, scope_preview
+from shadowplayer_worker.app import display_language, learning_close, learning_read_ui, scope_preview
 from shadowplayer_worker.app.learning_workspace_ui import LearningWorkspacePanel
 from shadowplayer_worker.learning import learning_package as package
 from shadowplayer_worker.learning.learning_review import examples_from_rows
@@ -35,7 +35,7 @@ class WorkspaceZipVersionTests(unittest.TestCase):
             "guard_learning_change", "guard_learning_zip_load", "read_selected_learning_zip",
             "prepare_learning_file_dialog", "_prepare_visual_import",
             "_prepare_visual_project_import", "review_examples_for_candidate",
-            "replace_learning_model", "apply_learning_candidate", "load_model",
+            "current_learning_fingerprint", "replace_learning_model", "apply_learning_candidate", "load_model",
         )
         cls.callbacks = compile(ast.Module(body=[functions[name] for name in names], type_ignores=[]),
                                 str(source), "exec")
@@ -98,12 +98,32 @@ class WorkspaceZipVersionTests(unittest.TestCase):
                     self._check_workspace_open(root, path, version,
                                                continuous_rows if version == 3 else discrete_rows)
 
-    def _check_workspace_open(self, root, path, version, expected_rows):
+    def test_rejected_and_failed_workspace_zip_loads_keep_the_old_export_baseline(self):
+        with TemporaryDirectory() as directory, patch.object(display_language, "current", return_value="en-US"):
+            root = Path(directory).resolve()
+            paths, discrete_rows, _continuous_rows = self._write_fixtures(root)
+            for failure in ("stale", "install"):
+                with self.subTest(failure=failure):
+                    self._check_workspace_open(root, paths[8], 8, discrete_rows, failure=failure)
+
+    def _check_workspace_open(self, root, path, version, expected_rows, *, failure=None):
         original = path.read_bytes()
         digest = sha256(original).hexdigest()
         with ZipFile(BytesIO(original)) as archive:
             members = {item.filename: archive.read(item) for item in archive.infolist()}
         current = (object(), (object(),))
+        previous_model = package.PlayStyle()
+        for timestamp, dx, dy, action in expected_rows:
+            previous_model.record(timestamp, dx, dy + 1, action)
+        self.assertTrue(previous_model.train())
+        saved_examples = examples_from_rows(previous_model.recorded_samples(), "manual_pointer")
+        current_examples = (replace(saved_examples[0], round_completed=True), *saved_examples[1:])
+        previous_saved = learning_close.learning_fingerprint(
+            previous_model, saved_examples, None,
+            snapshot_rows=scope_preview.learning_model_row_snapshot, digest=scope_preview.typed_export_state_digest,
+        )
+        history = learning_close.LearningSaveHistory()
+        history.observe_load(previous_saved)
         strategy = Mock()
         strategy.get.return_value = "PlayStyle"
         consent = Mock()
@@ -120,13 +140,30 @@ class WorkspaceZipVersionTests(unittest.TestCase):
                    preview_running=True, learning_change_busy=[False], learning_zip_load_active=[False],
                    stop_active_teach_supplement=Mock(return_value=True), invalidate_comparison_view=Mock(),
                    learning_replacement_snapshot=lambda: current, current_configured_secrets=lambda: (),
-                   install_prepared_learning_state=Mock(), refresh_committed_learning_state=Mock(return_value=True),
+                   model=previous_model, review_examples=current_examples, temporal_policy=None,
+                   learning_fingerprint=learning_close.learning_fingerprint, learning_save_history=history,
+                   unverifiable_learning_fingerprint=object(), refresh_committed_learning_state=Mock(return_value=True),
                    record_recent_project=Mock(), update_ai_buttons=Mock(),
                    SOURCE_CATEGORIES=package.SOURCE_CATEGORIES, examples_from_rows=examples_from_rows,
                    group_visual_examples=group_visual_examples, VisualTeachingProject=VisualTeachingProject,
                    filedialog=SimpleNamespace(askopenfilename=Mock(side_effect=AssertionError("Unexpected chooser"))),
                    start_monitoring=Mock(side_effect=AssertionError("Unexpected capture")))
         decisions = iter((False, True))
+
+        def install_learning_state(_base, *, replacement_model, replacement_temporal, replacement_examples,
+                                   source, category, projects, clear_scope):
+            if failure == "install":
+                raise OSError("Synthetic controller rejected replacement")
+            env.update(model=replacement_model, temporal_policy=replacement_temporal,
+                       review_examples=replacement_examples, model_source=source, model_source_category=category)
+
+        def assert_old_baseline():
+            self.assertIs(env["model"], previous_model)
+            self.assertEqual(env["review_examples"], current_examples)
+            self.assertIsNone(env["temporal_policy"])
+            strategy.set.assert_not_called()
+            self.assertEqual(history.missing(env["current_learning_fingerprint"]()), ("review",))
+            self.assertEqual(history.missing(previous_saved), ())
 
         def review(tk, ttk, parent, title, summary, *, hash_details, current=None):
             self.assertEqual((tk, ttk, parent), (env["tk"], env["ttk"], env["root"]))
@@ -141,6 +178,7 @@ class WorkspaceZipVersionTests(unittest.TestCase):
             self.assertFalse(consent.get())
             env["install_prepared_learning_state"].assert_not_called()
             env["record_recent_project"].assert_not_called()
+            assert_old_baseline()
             self.assertIn(path.name, summary)
             self.assertIn(f"ZIP format: v{version} · {len(original):,} bytes", summary)
             self.assertIn("will not switch it", summary)
@@ -163,7 +201,10 @@ class WorkspaceZipVersionTests(unittest.TestCase):
                 f"{name}: {len(data):,} bytes · SHA-256 {sha256(data).hexdigest()}"
                 for name, data in members.items()
             ])
-            return next(decisions)
+            decision = next(decisions)
+            if decision and failure == "stale":
+                env["learning_replacement_snapshot"] = lambda: (object(), current[1])
+            return decision
 
         def stop_teaching(_message):
             consent.get.return_value = False
@@ -178,7 +219,8 @@ class WorkspaceZipVersionTests(unittest.TestCase):
             self.assertIs(current(), True)
             return result
 
-        env.update(confirm_scrolled_preview=Mock(side_effect=review),
+        env.update(install_prepared_learning_state=Mock(side_effect=install_learning_state),
+                   confirm_scrolled_preview=Mock(side_effect=review),
                    learning_zip_context_guard=Mock(return_value=lambda: env["learning_zip_load_active"][0]),
                    read_zip_responsively=Mock(side_effect=read_responsively),
                    ZipReadBusy=learning_read_ui.ZipReadBusy,
@@ -204,12 +246,28 @@ class WorkspaceZipVersionTests(unittest.TestCase):
         env["status"].set.assert_called_with("Learning ZIP load cancelled. The current learning data was kept.")
         env["install_prepared_learning_state"].assert_not_called()
         env["record_recent_project"].assert_not_called()
+        assert_old_baseline()
         self.assertEqual(sha256(path.read_bytes()).hexdigest(), digest)
 
         panel.open_selected()
         self.assertEqual(env["read_zip_responsively"].call_count, 2)
         self.assertEqual(env["_load_local_learning_review"].call_count, 2)
         self.assertFalse(env["learning_zip_load_active"][0])
+        if failure is not None:
+            if failure == "stale":
+                env["install_prepared_learning_state"].assert_not_called()
+                env["status"].set.assert_called_with("The learning data changed during review. Open the ZIP again.")
+            else:
+                env["install_prepared_learning_state"].assert_called_once()
+                env["status"].set.assert_called_with(
+                    "The learning package was not installed. Synthetic controller rejected replacement"
+                )
+            env["refresh_committed_learning_state"].assert_not_called()
+            env["record_recent_project"].assert_not_called()
+            env["start_monitoring"].assert_not_called()
+            self.assertEqual(sha256(path.read_bytes()).hexdigest(), digest)
+            assert_old_baseline()
+            return
         env["install_prepared_learning_state"].assert_called_once()
         base, = env["install_prepared_learning_state"].call_args.args
         self.assertIs(base, current)
@@ -222,6 +280,14 @@ class WorkspaceZipVersionTests(unittest.TestCase):
         self.assertTrue(all(project.region_selection is None for project in projects))
         if version == 8:
             self.assertIs(installed["replacement_examples"][0].round_completed, True)
+        self.assertIs(env["model"], installed["replacement_model"])
+        active_fingerprint = env["current_learning_fingerprint"]()
+        self.assertIsInstance(active_fingerprint, learning_close.LearningFingerprint)
+        self.assertEqual(active_fingerprint.count, len(expected_rows))
+        self.assertIs(active_fingerprint.ready, True)
+        self.assertEqual(active_fingerprint.review is not None, version == 8)
+        self.assertEqual(history.missing(active_fingerprint), ())
+        self.assertEqual(history.missing(previous_saved), ("samples",))
         env["record_recent_project"].assert_called_once_with(path, 12, reviewed_import=True)
         strategy.set.assert_not_called()
         env["start_monitoring"].assert_not_called()

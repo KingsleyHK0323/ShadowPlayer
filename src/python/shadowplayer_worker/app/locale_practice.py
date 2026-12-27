@@ -749,6 +749,61 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "本次示範教學回合記錄第一個樣本時，會取代目前記憶體中的 {0} 個樣本和模型。若要保留，請先匯出學習 ZIP。",
         "本次示范教学回合记录第一个样本时，将替换当前内存中的 {0} 个样本和模型。如需保留，请先导出学习 ZIP。",
     ),
+    # OpenAI-Codex_SourceCode02: translate each unsaved-learning prompt line before formatting.
+    "Closing ShadowPlayer will discard the following data.": (
+        "Closing ShadowPlayer will discard the following data.",
+        "關閉 ShadowPlayer 將捨棄以下資料。",
+        "關閉 ShadowPlayer 將捨棄以下資料。",
+        "关闭 ShadowPlayer 将丢弃以下数据。",
+    ),
+    "Samples in the unsaved demonstration — {0}": (
+        "Samples in the unsaved demonstration — {0}",
+        "未儲存示範的樣本數 — {0}",
+        "未儲存示範的樣本數 — {0}",
+        "未保存示范的样本数 — {0}",
+    ),
+    "This demonstration is not trained yet. Return to Teach to review it.": (
+        "This demonstration is not trained yet. Return to Teach to review it.",
+        "此示範尚未用於訓練。請返回「示範教學」覆核。",
+        "此示範尚未用於訓練。請返回「示範教學」審閱。",
+        "此示范尚未用于训练。请返回“示范教学”复核。",
+    ),
+    "The saved ZIP does not include the current Temporal model.": (
+        "The saved ZIP does not include the current Temporal model.",
+        "已儲存的 ZIP 不包含目前的 Temporal 模型。",
+        "已儲存的 ZIP 不包含目前的 Temporal 模型。",
+        "已保存的 ZIP 不包含当前的 Temporal 模型。",
+    ),
+    "The saved ZIP does not include the current round status or AI annotation modes.": (
+        "The saved ZIP does not include the current round status or AI annotation modes.",
+        "已儲存的 ZIP 不包含目前的回合狀態或 AI 標註模式。",
+        "已儲存的 ZIP 不包含目前的回合狀態或 AI 標註模式。",
+        "已保存的 ZIP 不包含当前的回合状态或 AI 标注模式。",
+    ),
+    "A Teach round is waiting for review.": (
+        "A Teach round is waiting for review.",
+        "有一個示範教學回合等待覆核。",
+        "有一個示範教學回合等待審閱。",
+        "有一个示范教学回合等待复核。",
+    ),
+    "A Teach round is still in progress.": (
+        "A Teach round is still in progress.",
+        "有一個示範教學回合仍在進行中。",
+        "有一個示範教學回合仍在進行中。",
+        "有一个示范教学回合仍在进行中。",
+    ),
+    "ShadowPlayer could not verify whether the current learning data was saved.": (
+        "ShadowPlayer could not verify whether the current learning data was saved.",
+        "ShadowPlayer 未能核實目前的學習資料是否已儲存。",
+        "ShadowPlayer 無法確認目前的學習資料是否已儲存。",
+        "ShadowPlayer 无法验证当前的学习数据是否已保存。",
+    ),
+    "Choose Cancel to keep working or OK to discard and close.": (
+        "Choose Cancel to keep working or OK to discard and close.",
+        "選擇「取消」以繼續操作，或選擇「確定」以捨棄資料並關閉。",
+        "選擇「取消」以繼續操作，或選擇「確定」以捨棄資料並關閉。",
+        "选择“取消”以继续操作，或选择“确定”以丢弃数据并关闭。",
+    ),
     "Teach round cancelled. The current demonstration and model were kept.": (
         "Teach round cancelled. The current demonstration and model were kept.",
         "示範教學回合已取消。已保留目前示範及模型。",

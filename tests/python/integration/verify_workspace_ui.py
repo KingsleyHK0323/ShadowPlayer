@@ -344,7 +344,10 @@ def verify_workspace_keyboard_navigation(root, panel, first_root: Path, second_r
     click(toggle, root, "workspace_keyboard_details_toggle_unreachable")
     require(panel._details_open and view.winfo_viewable(), "workspace_keyboard_details_not_expanded")
     require(str(view.cget("state")) == "disabled", "workspace_keyboard_details_not_read_only")
-    require(view.tk_focusPrev() is toggle, "workspace_keyboard_details_previous_control_missing")
+    # OpenAI-Codex_SourceCode03: report an unintended wrapper stop separately.
+    previous = view.tk_focusPrev()
+    require(previous is not panel._details_frame, "workspace_keyboard_details_wrapper_took_focus")
+    require(previous is toggle, "workspace_keyboard_details_previous_control_missing")
     require(toggle.tk_focusNext() is view, "workspace_keyboard_details_next_from_toggle_missing")
     require(root.focus_get() is toggle, "workspace_keyboard_details_toggle_lost_focus")
 

@@ -852,7 +852,9 @@ class LearningWorkspacePanel:
             self._details_toggle, lambda: "Hide details" if self._details_open else "Show details",
         )
         self._details_toggle.grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 2))
-        details_frame = ttk.Frame(tree_frame, style="Panel.TFrame")
+        # OpenAI-Codex_SourceCode03: the recursive FocusIn binding must not make this
+        # wrapper a Tab stop between the toggle and the focusable report.
+        details_frame = ttk.Frame(tree_frame, style="Panel.TFrame", takefocus=False)
         self._details_frame = details_frame
         details_frame.grid(row=5, column=0, columnspan=2, sticky="nsew", pady=(0, 3))
         details_frame.rowconfigure(0, weight=1)

@@ -5717,6 +5717,7 @@ def main(argv=None, *, _dpi_context_active=False):
     from shadowplayer_worker.app import monitor_ui  # OpenAI-Codex_SourceCode01
     from shadowplayer_worker.app.display_choices import bind_display_choices
     from shadowplayer_worker.app.digit_strip_ui import DigitFrame, DigitStripPanel
+    from shadowplayer_worker.app.learning_close import LearningSaveHistory, learning_fingerprint
     from shadowplayer_worker.app.learning_read_ui import (
         ZipReadBusy, ZipReadCancelled, ZipReadFailed, read_zip_responsively,
     )
@@ -7394,6 +7395,19 @@ def main(argv=None, *, _dpi_context_active=False):
     temporal_policy = None
     temporal_runtime_policy = None
     review_examples = ()
+    learning_save_history = LearningSaveHistory()
+    unverifiable_learning_fingerprint = object()
+    close_confirmation_active = [False]
+
+    def current_learning_fingerprint():
+        try:
+            return learning_fingerprint(
+                model, review_examples, temporal_policy,
+                snapshot_rows=learning_model_row_snapshot, digest=typed_export_state_digest,
+            )
+        except (AttributeError, MemoryError, OverflowError, RuntimeError, TypeError, ValueError):
+            return unverifiable_learning_fingerprint
+
     teach_round_revision = 0
     teach_round_serial = 0
     teach_round_active = False
@@ -17509,35 +17523,99 @@ def main(argv=None, *, _dpi_context_active=False):
         return True
 
     # OpenAI-Codex_SourceCode01
-    def revoke_notice_acceptance():
+    def learning_close_state():
+        fingerprint = current_learning_fingerprint()
+        if fingerprint is unverifiable_learning_fingerprint:
+            missing = ("unverified",)
+            # Recheck live revisions and recording progress even when a digest is unavailable.
+            fallback = (
+                id(model), getattr(model, "sample_count", None),
+                getattr(model, "latest_timestamp", None), id(review_examples), id(temporal_policy),
+            )
+        else:
+            missing = learning_save_history.missing(fingerprint)
+            fallback = ()
+        round_state = (
+            teach_round_revision, teach_round_serial, teach_round_active_id,
+            id(pending_teach_outcome), fallback,
+        )
+        return (fingerprint, missing, pending_teach_outcome is not None,
+                teach_round_active, round_state)
+
+    def learning_close_warning(learning_state):
+        fingerprint, missing, pending, active, _round_state = learning_state
+        if not (missing or pending or active):
+            return None
+        translate = language.text
+        lines = [translate("Closing ShadowPlayer will discard the following data.")]
+        if "samples" in missing:
+            lines.append(translate("Samples in the unsaved demonstration — {0}").format(fingerprint.count))
+            if not fingerprint.ready:
+                lines.append(translate("This demonstration is not trained yet. Return to Teach to review it."))
+        if "temporal" in missing:
+            lines.append(translate("The saved ZIP does not include the current Temporal model."))
+        if "review" in missing:
+            lines.append(translate("The saved ZIP does not include the current round status or AI annotation modes."))
+        if pending:
+            lines.append(translate("A Teach round is waiting for review."))
+        if active:
+            lines.append(translate("A Teach round is still in progress."))
+        if "unverified" in missing:
+            lines.append(translate("ShadowPlayer could not verify whether the current learning data was saved."))
+        lines.append(translate("Choose Cancel to keep working or OK to discard and close."))
+        return "\n".join(lines)
+
+    def request_app_close(*, withdraw_notice=False):
+        if close_confirmation_active[0] or frame_search_shutdown:
+            return
         page_revision = frame_search_page_revision
         workspace = workspace_panel
 
         def is_current():
-            try:
-                return (not frame_search_shutdown and frame_search_page_revision == page_revision
-                        and workspace_panel is workspace and bool(root.winfo_exists()))
-            except tk.TclError:
-                return False
+            return (not frame_search_shutdown and frame_search_page_revision == page_revision
+                    and workspace_panel is workspace and bool(root.winfo_exists()))
 
-        if not is_current():
+        close_confirmation_active[0] = True
+        try:
+            if not is_current():
+                return
+            if withdraw_notice:
+                confirmed = messagebox.askyesno(
+                    "Withdraw notice acceptance",
+                    "Invalidate the remembered notice version and close ShadowPlayer? This does not remove projects or preferences. The notice will be shown again next time.",
+                    parent=root, default="no",
+                )
+                if confirmed is not True or not is_current():
+                    return
+
+            expected = learning_close_state()
+            warning = learning_close_warning(expected)
+            if warning is not None:
+                confirmed = native_messagebox.askokcancel(
+                    language.text("Unsaved learning data"), warning, parent=root, default="cancel",
+                )
+                if confirmed is not True or not is_current() or learning_close_state() != expected:
+                    return
+            if (workspace.confirm_pending_close() is not True or not is_current()
+                    or learning_close_state() != expected):
+                return
+            if (withdraw_notice and not linux_storage_disabled
+                    and invalidate_notice_decision(notice_path) is not True):
+                messagebox.showerror(
+                    "Notice decision unchanged",
+                    "The local decision could not be invalidated safely. ShadowPlayer will stay open.",
+                    parent=root,
+                )
+                return
+        except tk.TclError:
+            # The owner can disappear while a native confirmation is open.
             return
-        confirmed = messagebox.askyesno(
-            "Withdraw notice acceptance",
-            "Invalidate the remembered notice version and close ShadowPlayer? This does not remove projects or preferences. The notice will be shown again next time.",
-            parent=root, default="no",
-        )
-        if (confirmed is not True or not is_current()
-                or workspace.confirm_pending_close() is not True or not is_current()):
-            return
-        if not linux_storage_disabled and invalidate_notice_decision(notice_path) is not True:
-            messagebox.showerror(
-                "Notice decision unchanged",
-                "The local decision could not be invalidated safely. ShadowPlayer will stay open.",
-                parent=root,
-            )
-            return
+        finally:
+            close_confirmation_active[0] = False
         close_app(skip_unsaved=True)
+
+    def revoke_notice_acceptance():
+        request_app_close(withdraw_notice=True)
 
     def open_about(parent=None):
         return open_about_dialog(parent or root, tk, ttk, open_external, revoke_notice_acceptance)
@@ -17971,6 +18049,10 @@ def main(argv=None, *, _dpi_context_active=False):
             replacement_examples=examples, source=source, category=category,
             projects=projects, clear_scope=True,
         )
+        if replacement_model is not None:
+            fingerprint = current_learning_fingerprint()
+            if fingerprint is not unverifiable_learning_fingerprint:
+                learning_save_history.observe_load(fingerprint)
 
     @guard_learning_change
     def apply_learning_candidate(review, path, base, *, current=None):
@@ -22804,6 +22886,12 @@ def main(argv=None, *, _dpi_context_active=False):
         if package_state_current:
             if include_play_style:
                 model_source = str(package_path)
+                fingerprint = current_learning_fingerprint()
+                if fingerprint is not None and fingerprint is not unverifiable_learning_fingerprint:
+                    learning_save_history.observe_export(
+                        fingerprint, include_review=include_review,
+                        include_temporal=selected_temporal_policy is not None,
+                    )
             record_recent_project(package_path, package_sample_count)
         elif package_verified:
             if failure_status is None:
@@ -23254,9 +23342,8 @@ def main(argv=None, *, _dpi_context_active=False):
         finally:
             teach_scroll_resizing[0] = False
 
-    def reveal_teach_scroll_focus(event):
+    def reveal_teach_scroll_widget(focused, *, current=None):
         try:
-            focused = event.widget
             if focused.winfo_class() == "Canvas":
                 # The Teach canvas is inside a separate frame that draws the focus ring.
                 focused = focused.master
@@ -23279,9 +23366,40 @@ def main(argv=None, *, _dpi_context_active=False):
             if horizontal is not None or vertical is not None:
                 # Settle the inner window's coordinates before measuring it in the outer page.
                 teach_scroll_canvas.update_idletasks()
-            teach_page_viewport.reveal(focused)
+            if current is None or current():
+                teach_page_viewport.reveal(focused)
         except (AttributeError, tk.TclError, TypeError, ValueError):
             return
+
+    def reveal_teach_scroll_focus(event):
+        reveal_teach_scroll_widget(event.widget)
+
+    # OpenAI-Codex_SourceCode01: a repeated Start can keep the same Tk focus.
+    def schedule_teach_round_reveal(board, round_is_current):
+        page_revision = frame_search_page_revision
+
+        def current():
+            return (active_page == "teach" and not frame_search_shutdown
+                    and frame_search_page_revision == page_revision and round_is_current()
+                    and board.winfo_viewable() == 1 and root.focus_get() is board)
+
+        def reveal():
+            try:
+                if not current():
+                    return
+                teach_scroll_canvas.update_idletasks()
+                if current():
+                    update_teach_scroll_region()
+                    reveal_teach_scroll_widget(board, current=current)
+            except (KeyError, tk.TclError):
+                return
+
+        if active_page == "teach" and not frame_search_shutdown:
+            try:
+                # Run outside the current command or layout handler, then settle pending geometry.
+                root.after(0, reveal)
+            except tk.TclError:
+                return
 
     def bind_teach_scroll_focus_widgets(widget):
         try:
@@ -23295,6 +23413,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 pass
             bind_teach_scroll_focus_widgets(child)
 
+    teach_options["on_teach_round_started"] = schedule_teach_round_reveal
     teach_controller = create_embedded_play(
         teach_scroll_content, model, **teach_options,
     )
@@ -23457,7 +23576,10 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def close_app(skip_unsaved=False):
         nonlocal comparison_poll_after, frame_search_shutdown
-        if not skip_unsaved and not workspace_panel.confirm_pending_changes():
+        if not skip_unsaved:
+            request_app_close()
+            return
+        if frame_search_shutdown:
             return
         frame_search_shutdown = True
         update_state.stop()

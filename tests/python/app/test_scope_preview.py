@@ -3806,6 +3806,52 @@ class ScopeTests(unittest.TestCase):
                         env["replace_learning_model"].assert_not_called()
                         env["record_recent_project"].assert_not_called()
 
+    def test_learning_close_history_observes_only_a_successfully_installed_zip_model(self):
+        module = ast.parse(inspect.getsource(scope_module.main))
+        callback = next(node for node in ast.walk(module)
+                        if isinstance(node, ast.FunctionDef) and node.name == "replace_learning_model")
+        code = compile(ast.Module(body=[callback], type_ignores=[]), "<ZIP model replacement>", "exec")
+        for scenario in ("model", "visual only", "failed installation", "unverifiable model"):
+            with self.subTest(scenario=scenario):
+                calls = []
+                model = None if scenario == "visual only" else PlayStyle()
+                candidate = SimpleNamespace(
+                    play_style=model, temporal_policy=None, visual_examples=(),
+                    provenance=SimpleNamespace(source_category="unknown"),
+                )
+                checkpoint, unknown = object(), object()
+
+                def install(*_args, **_kwargs):
+                    calls.append("install")
+                    if scenario == "failed installation":
+                        raise ValueError("synthetic installation failure")
+
+                def fingerprint():
+                    calls.append("snapshot")
+                    return unknown if scenario == "unverifiable model" else checkpoint
+
+                history = Mock()
+                namespace = dict(
+                    Path=Path, SOURCE_CATEGORIES=("unknown",),
+                    review_examples_for_candidate=Mock(return_value=()),
+                    install_prepared_learning_state=Mock(side_effect=install),
+                    current_learning_fingerprint=fingerprint, unverifiable_learning_fingerprint=unknown,
+                    learning_save_history=history,
+                )
+                exec(code, namespace)
+                replace_model = namespace["replace_learning_model"]
+                if scenario == "failed installation":
+                    with self.assertRaisesRegex(ValueError, "synthetic installation failure"):
+                        replace_model(candidate, "sample.zip", object())
+                else:
+                    replace_model(candidate, "sample.zip", object())
+                if scenario == "model":
+                    history.observe_load.assert_called_once_with(checkpoint)
+                else:
+                    history.observe_load.assert_not_called()
+                self.assertEqual(calls, ["install"] if scenario in ("visual only", "failed installation")
+                                 else ["install", "snapshot"])
+
     def test_zip_preview_omits_path_like_labels_and_redacts_the_filename(self):
         labels = tuple(SimpleNamespace(confirmed_label=label) for label in
                        ("Menu", "/synthetic/private/file", r"C:\synthetic\private\file"))
@@ -4834,7 +4880,8 @@ class ScopeTests(unittest.TestCase):
             assignment("feature_shell_padding"), assignment("teach_viewport_width"),
             assignment("teach_scroll_canvas"), assignment("teach_page_viewport"),
             assignment("teach_page_viewport.minimum_width"),
-            definitions["reveal_teach_scroll_focus"], definitions["bind_teach_scroll_focus_widgets"],
+            definitions["reveal_teach_scroll_widget"], definitions["reveal_teach_scroll_focus"],
+            definitions["bind_teach_scroll_focus_widgets"],
         ]
         exec(compile(ast.Module(body=setup, type_ignores=[]), str(source), "exec"), env)
         make_canvas.assert_called_once_with(host, width=540, height=360,
@@ -4905,6 +4952,69 @@ class ScopeTests(unittest.TestCase):
 
         inner.update_idletasks.assert_called_once()
         board.focus_set.assert_not_called()
+
+        # The observed Windows layout clips 102 px of the board and 105 px of its focus ring.
+        configure_view(inner, location=(0, 0), size=(672, 360), bounds=(0, 0, 672, 1100))
+        configure_view(outer.canvas, location=(0, 0), size=(800, 480), bounds=(0, 0, 800, 900))
+        ring.winfo_rootx.return_value, ring.winfo_rooty.return_value = 20, 159
+        inner.yview_moveto.reset_mock()
+        inner.update_idletasks.side_effect = lambda: setattr(ring.winfo_rooty, "return_value", 54)
+        env["reveal_teach_scroll_widget"](board)
+        inner.yview_moveto.assert_called_once_with(105 / 1100)
+        board.focus_set.assert_not_called()
+
+    def test_teach_start_reveal_defers_layout_and_rejects_stale_round_or_focus(self):
+        # OpenAI-Codex_SourceCode01: run the real deferred callback with no FocusIn event.
+        main = ast.parse(inspect.getsource(scope_module.main)).body[0]
+        callback = next(node for node in main.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "schedule_teach_round_reveal")
+        code = compile(ast.Module(body=[callback], type_ignores=[]), "<Teach reveal>", "exec")
+        for scenario in ("same round", "stopped", "lost focus", "hidden", "left and returned",
+                         "shutdown", "stopped during layout"):
+            with self.subTest(scenario=scenario):
+                board = Mock(winfo_viewable=Mock(return_value=1))
+                root = Mock(focus_get=Mock(return_value=board))
+                viewport = Mock()
+                current_round = Mock(return_value=True)
+                env = dict(
+                    root=root, active_page="teach", frame_search_page_revision=5,
+                    frame_search_shutdown=False, tk=SimpleNamespace(TclError=RuntimeError),
+                    teach_scroll_canvas=viewport, update_teach_scroll_region=Mock(),
+                    reveal_teach_scroll_widget=Mock(),
+                )
+                exec(code, env)
+                env["schedule_teach_round_reveal"](board, current_round)
+                root.after.assert_called_once()
+                delay, reveal = root.after.call_args.args
+                self.assertEqual(delay, 0)
+                env["reveal_teach_scroll_widget"].assert_not_called()
+                if scenario == "stopped":
+                    current_round.return_value = False
+                elif scenario == "lost focus":
+                    root.focus_get.return_value = object()
+                elif scenario == "hidden":
+                    board.winfo_viewable.return_value = 0
+                elif scenario == "left and returned":
+                    env["frame_search_page_revision"] += 2
+                elif scenario == "shutdown":
+                    env["frame_search_shutdown"] = True
+                elif scenario == "stopped during layout":
+                    viewport.update_idletasks.side_effect = lambda: setattr(current_round, "return_value", False)
+                reveal()
+                if scenario == "same round":
+                    viewport.update_idletasks.assert_called_once_with()
+                    env["update_teach_scroll_region"].assert_called_once_with()
+                    env["reveal_teach_scroll_widget"].assert_called_once()
+                    self.assertEqual(env["reveal_teach_scroll_widget"].call_args.args, (board,))
+                    current = env["reveal_teach_scroll_widget"].call_args.kwargs["current"]
+                    self.assertTrue(current())
+                    root.focus_get.return_value = object()
+                    self.assertFalse(current())
+                else:
+                    env["update_teach_scroll_region"].assert_not_called()
+                    env["reveal_teach_scroll_widget"].assert_not_called()
+                board.focus_set.assert_not_called()
+                board.focus_force.assert_not_called()
 
     def test_imitate_restores_large_scroll_offsets_after_layout_and_outer_rechecks_focus(self):
         # OpenAI-Codex_SourceCode03: model a late ancestor event and both real viewport paths.
@@ -5608,6 +5718,20 @@ class ScopeTests(unittest.TestCase):
                                     for target in node.targets)]
         self.assertEqual(len(gate_calls), 1)
         self.assertEqual(len(gate_assignments), 1)
+        model_gate = next(node for node in state_gate.body
+                          if isinstance(node, ast.If) and isinstance(node.test, ast.Name)
+                          and node.test.id == "include_play_style")
+        history_call = next(
+            node for node in ast.walk(model_gate)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "observe_export"
+        )
+        self.assertEqual(ast.unparse(history_call.args[0]), "fingerprint")
+        self.assertEqual({keyword.arg: ast.unparse(keyword.value) for keyword in history_call.keywords},
+                         {"include_review": "include_review",
+                          "include_temporal": "selected_temporal_policy is not None"})
+        self.assertEqual(sum(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                             and node.func.attr == "observe_export" for node in ast.walk(exporter)), 1)
 
         capture = nested["capture_export_context"]
         gated_review = next(
@@ -8080,13 +8204,149 @@ class ScopeTests(unittest.TestCase):
             self.assertIn("xscrollcommand=horizontal.set", source)
             self.assertIn("yscrollcommand=vertical.set", source)
 
-    def test_notice_withdrawal_keeps_drafts_until_a_current_withdrawal_succeeds(self):
+    def _bind_app_close(self, namespace, *, real_close=False):
+        # OpenAI-Codex_SourceCode01: bind the real callbacks without starting Tk.
         module = ast.parse(inspect.getsource(scope_module.main))
-        callback = next(node for node in ast.walk(module)
-                        if isinstance(node, ast.FunctionDef) and node.name == "revoke_notice_acceptance")
-        code = compile(ast.Module(body=[callback], type_ignores=[]), "<notice withdrawal callback>", "exec")
-        for scenario in ("cancel", "truthy", "stale prompt", "workspace cancel", "stale workspace",
-                         "storage failed", "success"):
+        main = next(node for node in module.body if isinstance(node, ast.FunctionDef))
+        functions = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
+        names = [
+            "current_learning_fingerprint", "learning_close_state", "learning_close_warning",
+            "request_app_close", "revoke_notice_acceptance",
+        ]
+        if real_close:
+            names.append("close_app")
+        factory = ast.parse(
+            "def bind_app_close():\n"
+            "    frame_search_shutdown = False\n"
+            "    comparison_poll_after = None\n"
+            "    return close_app, revoke_notice_acceptance\n"
+        ).body[0]
+        factory.body[-1:-1] = [functions[name] for name in names]
+        code = compile(ast.fix_missing_locations(ast.Module(body=[factory], type_ignores=[])),
+                       "<learning close callbacks>", "exec")
+        exec(code, namespace)
+        return namespace["bind_app_close"]()
+
+    def test_main_close_discloses_only_unsaved_or_in_progress_learning(self):
+        from shadowplayer_worker.app.learning_close import LearningSaveHistory, learning_fingerprint
+
+        prefix = "Closing ShadowPlayer will discard the following data."
+        footer = "Choose Cancel to keep working or OK to discard and close."
+        untrained = (
+            "Samples in the unsaved demonstration — 1",
+            "This demonstration is not trained yet. Return to Teach to review it.",
+        )
+        cases = {
+            "empty": (),
+            "unsaved cancel": untrained,
+            "unsaved close": untrained,
+            "stale learning": untrained,
+            "stale workspace": untrained,
+            "reentrant close": untrained,
+            "loaded": (),
+            "exported": (),
+            "partial export": ("The saved ZIP does not include the current round status or AI annotation modes.",),
+            "pending": ("A Teach round is waiting for review.",),
+            "active": ("A Teach round is still in progress.",),
+            "unverified": ("ShadowPlayer could not verify whether the current learning data was saved.",),
+        }
+        for scenario, details in cases.items():
+            with self.subTest(scenario=scenario):
+                model = PlayStyle()
+                history = LearningSaveHistory()
+                reviewed = ()
+                if scenario in ("loaded", "exported", "partial export", "pending"):
+                    for index in range(12):
+                        model.record(index / 30, index, 25, -1 if index % 2 else 1)
+                    self.assertTrue(model.train())
+                    reviewed = examples_from_rows(
+                        model.trained_samples(), "manual_keyboard", round_completed=True,
+                    )
+                    checkpoint = learning_fingerprint(
+                        model, reviewed, None, snapshot_rows=learning_model_row_snapshot,
+                        digest=scope_module.typed_export_state_digest,
+                    )
+                    if scenario in ("exported", "partial export"):
+                        history.observe_export(
+                            checkpoint, include_review=scenario == "exported", include_temporal=False,
+                        )
+                    else:
+                        history.observe_load(checkpoint)
+                elif details and scenario not in ("active", "unverified"):
+                    model.record(0, 0, 25, -1)
+
+                root = SimpleNamespace(winfo_exists=lambda: 1, destroy=Mock())
+                workspace = Mock(confirm_pending_close=Mock(return_value=True))
+                prompt = Mock(return_value=True)
+                translate = Mock(side_effect=lambda key: key)
+                namespace = dict(
+                    root=root, tk=SimpleNamespace(TclError=RuntimeError),
+                    model=model, review_examples=reviewed, temporal_policy=None, teach_round_revision=0,
+                    teach_round_serial=1, teach_round_active=scenario == "active",
+                    teach_round_active_id=1 if scenario == "active" else None,
+                    pending_teach_outcome=object() if scenario == "pending" else None,
+                    learning_save_history=history, unverifiable_learning_fingerprint=object(),
+                    learning_fingerprint=learning_fingerprint,
+                    learning_model_row_snapshot=learning_model_row_snapshot,
+                    typed_export_state_digest=scope_module.typed_export_state_digest,
+                    frame_search_page_revision=0, workspace_panel=workspace,
+                    close_confirmation_active=[False], native_messagebox=SimpleNamespace(askokcancel=prompt),
+                    language=SimpleNamespace(text=translate), update_state=Mock(),
+                    clear_frame_search=Mock(), clear_visual_evaluation=Mock(), clear_source_policy=Mock(),
+                    clear_historical_session=Mock(), stop_active_practice=Mock(), close_teach_round_dialog=Mock(),
+                    invalidate_comparison_view=Mock(), scope_check_loop=Mock(), clear=Mock(),
+                    teach_controller=None, imitate_controller=None, numeric_reading_opt_in=Mock(),
+                    numeric_review_trace=object(), scene_category_history_opt_in=Mock(),
+                    scene_category_history_trace=object(), vision_scope_reviewed=Mock(), vision_review_trace=object(),
+                )
+                if scenario == "unverified":
+                    namespace["learning_fingerprint"] = Mock(side_effect=ValueError("unverified synthetic state"))
+                close, _withdraw = self._bind_app_close(namespace, real_close=True)
+
+                def confirm_learning(*_args, **_kwargs):
+                    if scenario == "stale learning":
+                        model.record(1, 10, 25, 1)
+                    if scenario == "reentrant close":
+                        close()
+                    return scenario not in ("unsaved cancel", "reentrant close")
+
+                def confirm_workspace():
+                    if scenario == "stale workspace":
+                        model.record(1, 10, 25, 1)
+                    return True
+
+                prompt.side_effect = confirm_learning
+                workspace.confirm_pending_close.side_effect = confirm_workspace
+                close()
+                if details:
+                    prompt.assert_called_once_with(
+                        "Unsaved learning data", "\n".join((prefix, *details, footer)),
+                        parent=root, default="cancel",
+                    )
+                    if details == untrained:
+                        self.assertIn("Samples in the unsaved demonstration — {0}",
+                                      [call.args[0] for call in translate.call_args_list])
+                else:
+                    prompt.assert_not_called()
+                workspace.confirm_pending_changes.assert_not_called()
+                if scenario in ("unsaved cancel", "stale learning", "reentrant close"):
+                    workspace.confirm_pending_close.assert_not_called()
+                else:
+                    workspace.confirm_pending_close.assert_called_once_with()
+                if scenario in ("unsaved cancel", "stale learning", "stale workspace", "reentrant close"):
+                    root.destroy.assert_not_called()
+                    namespace["update_state"].stop.assert_not_called()
+                    namespace["clear"].assert_not_called()
+                else:
+                    root.destroy.assert_called_once_with()
+                    namespace["update_state"].stop.assert_called_once_with()
+                self.assertEqual(namespace["close_confirmation_active"], [False])
+
+    def test_notice_withdrawal_keeps_drafts_until_a_current_withdrawal_succeeds(self):
+        from shadowplayer_worker.app.learning_close import LearningSaveHistory, learning_fingerprint
+
+        for scenario in ("cancel", "truthy", "stale prompt", "learning cancel", "stale learning",
+                         "workspace cancel", "stale workspace", "storage failed", "success"):
             with self.subTest(scenario=scenario):
                 calls = []
                 draft = "unsaved synthetic draft"
@@ -8094,14 +8354,26 @@ class ScopeTests(unittest.TestCase):
                 workspace.draft_text = draft
                 root = SimpleNamespace(winfo_exists=lambda: 1)
                 notice_path = object()
+                model = PlayStyle()
+                if scenario in ("learning cancel", "stale learning"):
+                    model.record(0, 0, 25, -1)
                 namespace = {
                     "frame_search_page_revision": 4,
-                    "frame_search_shutdown": False,
                     "linux_storage_disabled": False,
                     "root": root,
                     "tk": SimpleNamespace(TclError=RuntimeError),
                     "workspace_panel": workspace,
                     "notice_path": notice_path,
+                    "close_confirmation_active": [False],
+                    "model": model, "review_examples": (), "temporal_policy": None,
+                    "teach_round_revision": 0, "teach_round_serial": 0, "teach_round_active": False,
+                    "teach_round_active_id": None, "pending_teach_outcome": None,
+                    "learning_save_history": LearningSaveHistory(),
+                    "unverifiable_learning_fingerprint": object(),
+                    "learning_fingerprint": learning_fingerprint,
+                    "learning_model_row_snapshot": learning_model_row_snapshot,
+                    "typed_export_state_digest": scope_module.typed_export_state_digest,
+                    "language": SimpleNamespace(text=lambda key: key),
                 }
 
                 def confirm_notice(*_args, **_kwargs):
@@ -8109,6 +8381,12 @@ class ScopeTests(unittest.TestCase):
                     if scenario == "stale prompt":
                         namespace["frame_search_page_revision"] += 1
                     return {"cancel": False, "truthy": 1}.get(scenario, True)
+
+                def confirm_learning(*_args, **_kwargs):
+                    calls.append("learning")
+                    if scenario == "stale learning":
+                        model.record(1, 10, 25, 1)
+                    return scenario != "learning cancel"
 
                 def confirm_workspace():
                     calls.append("workspace")
@@ -8124,11 +8402,12 @@ class ScopeTests(unittest.TestCase):
                 workspace.confirm_pending_close.side_effect = confirm_workspace
                 namespace.update(
                     messagebox=SimpleNamespace(askyesno=Mock(side_effect=confirm_notice), showerror=Mock()),
+                    native_messagebox=SimpleNamespace(askokcancel=Mock(side_effect=confirm_learning)),
                     invalidate_notice_decision=Mock(side_effect=invalidate),
                     close_app=Mock(side_effect=lambda **_kwargs: calls.append("close")),
                 )
-                exec(code, namespace)
-                namespace["revoke_notice_acceptance"]()
+                _close, withdraw = self._bind_app_close(namespace)
+                withdraw()
                 self.assertEqual(namespace["messagebox"].askyesno.call_args.kwargs,
                                  {"parent": root, "default": "no"})
                 workspace.confirm_pending_changes.assert_not_called()
@@ -8136,6 +8415,12 @@ class ScopeTests(unittest.TestCase):
                 if scenario in ("cancel", "truthy", "stale prompt"):
                     self.assertEqual(calls, ["notice"])
                     workspace.confirm_pending_close.assert_not_called()
+                elif scenario in ("learning cancel", "stale learning"):
+                    self.assertEqual(calls, ["notice", "learning"])
+                    workspace.confirm_pending_close.assert_not_called()
+                    self.assertEqual(namespace["native_messagebox"].askokcancel.call_args.kwargs,
+                                     {"parent": root, "default": "cancel"})
+                    self.assertEqual(model.sample_count, 1 if scenario == "learning cancel" else 2)
                 elif scenario in ("workspace cancel", "stale workspace"):
                     self.assertEqual(calls, ["notice", "workspace"])
                 else:

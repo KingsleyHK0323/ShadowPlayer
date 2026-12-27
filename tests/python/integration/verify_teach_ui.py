@@ -724,6 +724,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
         "save_dialog_calls": 0,
         "load_dialog_calls": 0,
         "confirmation_titles": [],
+        "close_prompt_phases": [],
         "export_preview_seen": False,
         "export_rows": None,
         "export_sha256": None,
@@ -882,9 +883,13 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                 state["linux_canvas_requests"] += 1
             if self._result is not None:
                 return False
-            self._result = (
-                self._generation, _synthetic_frame(), clock.monotonic(), None,
-            )
+            if state["replacement_frames_left"] == 0:
+                # Accept the request without exposing a frame until the fixture releases it.
+                self._result = (self._generation, None, None, None)
+            else:
+                self._result = (
+                    self._generation, _synthetic_frame(), clock.monotonic(), None,
+                )
             state["capture_requests"] += 1
             return True
 
@@ -893,10 +898,13 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
             budget = state["replacement_frames_left"]
             if self._result is None or budget == 0:
                 return None
+            result = self._result
+            if result[2] is None:
+                _check(budget == 1, "CAPTURE", "DEFERRED_REPLACEMENT_FRAME_NOT_RELEASED")
+                result = (result[0], _synthetic_frame(), clock.monotonic(), None)
             if budget is not None:
                 state["replacement_frames_left"] = budget - 1
-                state["replacement_frame_at"] = self._result[2]
-            result = self._result
+                state["replacement_frame_at"] = result[2]
             self._result = None
             return result
 
@@ -1149,6 +1157,24 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
         _check(isinstance(command, str) and bool(command), stage, "CLOSE_PROTOCOL_MISSING")
         root.tk.call(command)
 
+    # OpenAI-Codex_SourceCode05: drive the registered close callback with owned Tk roots only.
+    def _check_cancelled_close(root, phase):
+        _check(state["failure"] is None and state["close_prompt_phases"] == [phase]
+               and state["active_root"] is root and root not in state["destroyed_roots"]
+               and root.winfo_exists() == 1 and root.winfo_viewable() == 1,
+               "SHUTDOWN", "CANCELLED_CLOSE_DID_NOT_KEEP_MAIN_WINDOW")
+        _require_active_navigation(root, "Teach", "SHUTDOWN", "CANCELLED_CLOSE_TEACH_PAGE")
+        _check(state["notice_acceptances"] == [(True, False)]
+               and state["notice_decisions"] == [(True, False)]
+               and not notice_path.exists() and not preferences_path.exists(),
+               "SHUTDOWN", "CANCELLED_CLOSE_CHANGED_NOTICE_OR_PREFERENCES")
+
+    def _check_completed_close(root, expected_prompts):
+        _check(state["failure"] is None and state["close_prompt_phases"] == expected_prompts
+               and root in state["destroyed_roots"],
+               "SHUTDOWN", "CONFIRMED_CLOSE_DID_NOT_DESTROY_MAIN_WINDOW")
+
+
     def _teaching_policy() :
         controller = state["controllers"].get("Teach")
         _check(controller is not None, "TEACH", "TEACH_CONTROLLER_MISSING")
@@ -1277,7 +1303,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                == (state["trained_prediction"], "supported"),
                "CLEAR", "PENDING_REPLACEMENT_CHANGED_OLD_MODEL")
 
-    def _start_teach_replacement(root, controller):
+    def _start_teach_replacement(root, controller, *, focused_canvas=None):
         teach_page = _page(root, "Teach · Signal Catch", "CLEAR")
         _check_preserved_teach_model(controller)
         start_button = _page_button(
@@ -1285,6 +1311,8 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
         )
         title = "Replace Signal Catch demonstration"
         prior_prompts = state["confirmation_titles"].count(title)
+        if focused_canvas is not None:
+            _check(root.focus_get() is focused_canvas, "CLEAR", "REPLACEMENT_DID_NOT_KEEP_CANVAS_FOCUS")
         start_button.invoke()
         root.update_idletasks()
         _check(state["failure"] is None, "CLEAR", "REPLACEMENT_CONFIRMATION_FAILED")
@@ -1292,6 +1320,8 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                "CLEAR", "REPLACEMENT_CONFIRMATION_NOT_SHOWN")
         canvas = _canvas_for_page(teach_page, controller, "CLEAR")
         _check(root.focus_get() is canvas, "CLEAR", "NEW_TEACH_ROUND_DID_NOT_FOCUS_CANVAS")
+        if focused_canvas is not None:
+            _check(canvas is focused_canvas, "CLEAR", "REPLACEMENT_CHANGED_FOCUSED_CANVAS")
         _check_preserved_teach_model(controller)
         return canvas
 
@@ -1976,19 +2006,35 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                 close.invoke()
                 _check(review.winfo_exists() == 0, stage, "PENDING_CLOSE_DID_NOT_DISMISS")
                 _check_review_model()
-                root.tk.call("tk", "scaling", state["review_base_scaling"])
-                desktop_theme.apply_desktop_theme(root, locale=state["review_locale"])
-                state["phase"] = "review_close"
-                _close_root(root, "SHUTDOWN")
-                return True
+                state["phase"] = "review_main_close"
+                return False
             compare_button = _button(review, "Compare with existing model…", stage, "OPEN_COMPARISON")
             _tab_in_review(review, compare_button)
-            _check(_reachable_in_root(review, compare_button),
-                   stage, "COMPARISON_BUTTON_NOT_REACHED_BY_TAB")
+            _check(_reachable_in_root(review, compare_button), stage, "COMPARISON_BUTTON_NOT_REACHED_BY_TAB")
             state["review_compare_opener"] = compare_button
             compare_button.invoke()
             state["comparison_dialog"] = _review_window(review, "Compare pending Teach round")
             state["phase"] = "review_compare"
+        elif phase == "review_main_close":
+            if not state["close_prompt_phases"]:
+                state["phase"] = "review_close_cancel"
+                _close_root(root, "SHUTDOWN")
+                _check_cancelled_close(root, "review_close_cancel")
+                _check_review_model()
+                state["review_fitted"] = False
+                state["phase"] = "review_open"
+                return False
+            _check_cancelled_close(root, "review_close_cancel")
+            _check_review_model()
+            root.tk.call("tk", "scaling", state["review_base_scaling"])
+            desktop_theme.apply_desktop_theme(root, locale=state["review_locale"])
+            state["phase"] = "review_close"
+            _close_root(root, "SHUTDOWN")
+            _check_completed_close(root, ["review_close_cancel", "review_close"])
+            _check(_read_reload_zip() == review_fixture[0]
+                   and set(isolated_root.iterdir()) == state["review_outputs"],
+                   "SHUTDOWN", "REVIEW_CLOSE_CHANGED_FILES")
+            return True
         elif phase == "review_compare":
             review, comparison = state["review_dialog"], state["comparison_dialog"]
             if not comparison.winfo_viewable():
@@ -2208,7 +2254,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                     controller = state["controllers"].get("Teach")
                     state["replacement_frames_left"] = 0
                     state["replacement_capture_count"] = state["capture_requests"]
-                    _start_teach_replacement(root, controller)
+                    state["replacement_canvas"] = _start_teach_replacement(root, controller)
                     state["phase"] = "first_stop_pending"
                 elif phase == "first_stop_pending":
                     controller = state["controllers"].get("Teach")
@@ -2226,21 +2272,28 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                     _check(state["capture_requests"] == state["replacement_capture_count"]
                            and _embedded_status_text(root, controller, "CLEAR") == "Stopped",
                            "CLEAR", "PENDING_TEACH_SESSION_RESUMED")
-                    canvas = _start_teach_replacement(root, controller)
-                    if linux:
-                        _verify_linux_canvas_view(root, canvas, "CLEAR")
-                    state["replacement_canvas"] = canvas
-                    state["replacement_key_at"] = clock.value
-                    _send_teach_key(root, canvas, "Left", True)
-                    _check(state["failure"] is None, "CLEAR", "REPLACEMENT_KEY_CALLBACK_FAILED")
+                    _require_active_navigation(root, "Teach", "CLEAR", "REPLACEMENT_TEACH_PAGE")
+                    _start_teach_replacement(root, controller, focused_canvas=state["replacement_canvas"])
+                    # OpenAI-Codex_SourceCode05: allow the app's own idle layout and reveal to finish.
+                    state["replacement_layout_settled"] = False
                     state["phase"] = "first_replace_visible"
+                    root.after_idle(state.__setitem__, "replacement_layout_settled", True)
                 elif phase == "first_replace_visible":
-                    # OpenAI-Codex_SourceCode05: let Tk deliver the normal focus reveal
-                    # while holding the first capture response in the synthetic worker.
-                    _check_focused_canvas_is_visible(root, state["replacement_canvas"], "CLEAR")
+                    _check(state["replacement_layout_settled"] is True,
+                           "CLEAR", "REPLACEMENT_LAYOUT_NOT_SETTLED")
+                    canvas = state["replacement_canvas"]
+                    _check_focused_canvas_is_visible(root, canvas, "CLEAR")
                     _check_preserved_teach_model(state["controllers"].get("Teach"))
                     _check(state["replacement_frames_left"] == 0,
                            "CLEAR", "REPLACEMENT_FRAME_WAS_NOT_HELD")
+                    if linux:
+                        _verify_linux_canvas_view(root, canvas, "CLEAR")
+                        _check_focused_canvas_is_visible(root, canvas, "CLEAR")
+                    before_key = clock.value
+                    _send_teach_key(root, canvas, "Left", True)
+                    _check(state["failure"] is None and clock.value > before_key,
+                           "CLEAR", "REPLACEMENT_KEY_CALLBACK_FAILED")
+                    state["replacement_key_at"] = clock.value
                     state["replacement_frames_left"] = 1
                     state["phase"] = "first_replace_wait"
                 elif phase == "first_replace_wait":
@@ -2284,9 +2337,31 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                         archive_bytes = zip_path.read_bytes()
                         _check(hashlib.sha256(archive_bytes).hexdigest() == state["export_sha256"],
                                "CLEAR", "EXPORTED_ZIP_CHANGED_AFTER_CLEAR")
-                        state["phase"] = "first_close"
+                        state["replacement_close_model"] = scope_preview.learning_model_row_snapshot(policy)
+                        state["replacement_close_outputs"] = set(isolated_root.iterdir())
+                        state["phase"] = "first_close_cancel"
                         _close_root(root, "SHUTDOWN")
-                        return
+                        _check_cancelled_close(root, "first_close_cancel")
+                        state["phase"] = "first_close_discard"
+                elif phase == "first_close_discard":
+                    _check_cancelled_close(root, "first_close_cancel")
+                    controller = state["controllers"].get("Teach")
+                    policy = state["model_before_restart"]
+                    _check(controller is not None and controller.policy is policy
+                           and scope_preview.learning_model_row_snapshot(policy) == state["replacement_close_model"]
+                           and state["capture_requests"] == state["replacement_capture_count"]
+                           and _embedded_status_text(root, controller, "CLEAR") == "Stopped",
+                           "SHUTDOWN", "CANCELLED_CLOSE_CHANGED_REPLACEMENT_MODEL")
+                    _check(_read_reload_zip() == state["export_bytes"]
+                           and set(isolated_root.iterdir()) == state["replacement_close_outputs"],
+                           "SHUTDOWN", "CANCELLED_CLOSE_CHANGED_EXPORTED_FILES")
+                    state["phase"] = "first_close"
+                    _close_root(root, "SHUTDOWN")
+                    _check_completed_close(root, ["first_close_cancel", "first_close"])
+                    _check(_read_reload_zip() == state["export_bytes"]
+                           and set(isolated_root.iterdir()) == state["replacement_close_outputs"],
+                           "SHUTDOWN", "CONFIRMED_CLOSE_CHANGED_EXPORTED_FILES")
+                    return
                 else:
                     raise _CheckFailure("DRIVER", "UNKNOWN_FIRST_LAUNCH_PHASE",
                                         sys._getframe().f_lineno)
@@ -2387,6 +2462,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                                "PREFERENCES", "PREFERENCES_WRITTEN_WITHOUT_CONSENT")
                         state["phase"] = "second_close"
                         _close_root(root, "SHUTDOWN")
+                        _check_completed_close(root, ["first_close_cancel", "first_close"])
                         return
                     if state["imitation_steps"] > 2_000:
                         raise _CheckFailure("RELOAD_IMITATE", "RELOADED_ACTION_NOT_OBSERVED",
@@ -2454,6 +2530,29 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
         return original_mainloop(root, n)
 
     def _askokcancel(title, message, **kwargs):
+        phase = state["phase"]
+        if phase in ("first_close_cancel", "first_close", "review_close_cancel", "review_close"):
+            first_round = phase in ("first_close_cancel", "first_close")
+            cancel_phase = "first_close_cancel" if first_round else "review_close_cancel"
+            expected_prior = [] if phase == cancel_phase else [cancel_phase]
+            details = (
+                ("Samples in the unsaved demonstration — 1",
+                 "This demonstration is not trained yet. Return to Teach to review it.")
+                if first_round else ("A Teach round is waiting for review.",)
+            )
+            expected_body = "\n".join((
+                "Closing ShadowPlayer will discard the following data.",
+                *details,
+                "Choose Cancel to keep working or OK to discard and close.",
+            ))
+            _check(state["close_prompt_phases"] == expected_prior
+                   and title == "Unsaved learning data" and message == expected_body
+                   and kwargs.get("parent") is state["active_root"]
+                   and kwargs.get("default") == "cancel",
+                   "SHUTDOWN", "UNSAVED_CLOSE_PROMPT_CONTRACT_MISMATCH")
+            state["close_prompt_phases"].append(phase)
+            return phase != cancel_phase
+        _check(phase != "second_close", "SHUTDOWN", "UNCHANGED_LOADED_MODEL_PROMPTED_ON_CLOSE")
         if review_fixture is not None:
             _check(title == "Start a supplementary Teach round"
                    and state["phase"] == "review_start_focus"
@@ -2479,6 +2578,12 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
         ), "CLEAR", "REPLACEMENT_CONFIRMATION_TEXT_MISMATCH")
         state["confirmation_titles"].append(title)
         return True
+
+    def _deny_unexpected_messagebox(*_args, **_kwargs):
+        failure = _CheckFailure("CONFIRMATION", "UNEXPECTED_NATIVE_MESSAGEBOX", sys._getframe(1).f_lineno)
+        _remember_failure(state, failure)
+        raise failure
+
 
     def _deny_browser_open(*_args, **_kwargs):
         _remember_failure(
@@ -2579,6 +2684,9 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
             patch.object(desktop_shell.DesktopShell, "__init__", new=_record_desktop_shell),
             patch.object(tk.Tk, "mainloop", _controlled_mainloop),
             patch.object(messagebox, "askokcancel", side_effect=_askokcancel),
+            *(patch.object(messagebox, method, side_effect=_deny_unexpected_messagebox)
+              for method in ("askyesno", "askyesnocancel", "askquestion", "askretrycancel",
+                             "showinfo", "showwarning", "showerror")),
             patch.object(filedialog, "asksaveasfilename", side_effect=_save_dialog),
             patch.object(filedialog, "askopenfilename", side_effect=_load_dialog),
             patch.object(scope_preview.webbrowser, "open", side_effect=_deny_browser_open),

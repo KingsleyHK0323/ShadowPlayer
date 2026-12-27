@@ -1106,7 +1106,7 @@ class TeachCommitTests(unittest.TestCase):
             "canvas_has_focus", "current_continuous_values", "current_teach_state",
             "current_teach_control", "sync_teach_input", "publish_quality", "stop",
             "tick", "start", "begin_supplement_capture", "await_supplement_source",
-            "start_supplement_round", "record_supplement_key", "key_down", "key_up",
+            "start_supplement_round", "notify_teach_round_started", "record_supplement_key", "key_down", "key_up",
         )
         callbacks = {node.name: node for node in main.body if isinstance(node, ast.FunctionDef)}
         factory = ast.parse(
@@ -1164,6 +1164,7 @@ class TeachCommitTests(unittest.TestCase):
             standalone=False, controller=None, messagebox=Mock(), policy=policy,
             policy_changed=Mock(), quality_changed=Mock(), demonstration_changed=Mock(),
             supplement_finished=Mock(), round_stopped=None, quality_status=Mock(),
+            on_teach_round_started=Mock(),
             status=Mock(), input_status=Mock(), results=Mock(), scores={}, draw=Mock(), print=Mock(),
             keys=set(), keyboard_keys=set(), tk=SimpleNamespace(TclError=RuntimeError),
             training_text=lambda message: message, format_quality_summary=format_quality_summary,
@@ -1202,6 +1203,46 @@ class TeachCommitTests(unittest.TestCase):
         env["policy_changed"].assert_not_called()
         env["quality_changed"].assert_not_called()
         env["demonstration_changed"].assert_not_called()
+
+    def test_started_teach_canvas_is_bound_to_the_exact_round_even_with_existing_focus(self):
+        # OpenAI-Codex_SourceCode01: cover ordinary, recording and waiting supplement starts.
+        for supplement, source in (
+            (False, devices.SOURCE_KEYBOARD), (True, devices.SOURCE_KEYBOARD),
+            (True, devices.SOURCE_SHARED_POINTER),
+        ):
+            with self.subTest(supplement=supplement, source=source):
+                driver, env, _clock, _backend, old_data = self._make_teach((source,))
+                canvas = env["canvas"]
+                env["root"].focus_get.return_value = canvas
+                started = env["on_teach_round_started"]
+                self._start(driver, supplement=supplement)
+                started.assert_called_once()
+                reported_board, first_current = started.call_args.args
+                self.assertIs(reported_board, canvas)
+                self.assertIs(first_current(), True)
+                if source == devices.SOURCE_SHARED_POINTER:
+                    self.assertIsNone(driver.game())
+                else:
+                    self.assertIsNotNone(driver.game())
+                env["capture_worker"].request.assert_not_called()
+
+                driver.stop("Stopped")
+                self.assertIs(first_current(), False)
+                self.assertIs(env["root"].focus_get(), canvas)
+                self._start(driver, supplement=supplement)
+                self.assertEqual(started.call_count, 2)
+                reported_board, second_current = started.call_args.args
+                self.assertIs(reported_board, canvas)
+                self.assertIs(first_current(), False)
+                self.assertIs(second_current(), True)
+                self._assert_original_demonstration(env, old_data)
+
+    def test_cancelled_teach_start_does_not_schedule_canvas_reveal(self):
+        driver, env, _clock, _backend, old_data = self._make_teach((devices.SOURCE_KEYBOARD,), consent=False)
+        self._start(driver)
+        env["on_teach_round_started"].assert_not_called()
+        self.assertIsNone(driver.game())
+        self._assert_original_demonstration(env, old_data)
 
     def test_no_available_input_or_no_consent_preserves_the_original_demonstration(self):
         for sources, consent, focused, should_poll in (

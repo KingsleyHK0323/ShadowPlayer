@@ -1160,7 +1160,8 @@ class Round:
 
 def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
          quality_changed=None, demonstration_changed=None, supplement_finished=None,
-         navigate_to_page=None, round_stopped=None, canvas_capture=None):
+         navigate_to_page=None, round_stopped=None, canvas_capture=None,
+         on_teach_round_started=None):
     import tkinter as tk
     from tkinter import messagebox, ttk
     from shadowplayer_worker.app.locale_practice import JOYSTICK_AXIS_GUIDANCE
@@ -2025,6 +2026,11 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         draw()
         pending = root.after(25, tick)
 
+    # OpenAI-Codex_SourceCode01: hand off the canvas with a guard tied to this round.
+    def notify_teach_round_started(is_current):
+        if embedded_mode == "Teach" and callable(on_teach_round_started):
+            on_teach_round_started(canvas, is_current)
+
     def start(mode):
         nonlocal game, previous, pending, session, latest_device_control, last_device_poll_at
         if supplement_round is not None:
@@ -2079,6 +2085,8 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         draw()
         previous = time.monotonic()
         pending = root.after(35, tick)
+        if mode == "Teach":
+            notify_teach_round_started(lambda started=game: game is started)
 
     def begin_supplement_capture():
         nonlocal game, previous, pending, session
@@ -2215,15 +2223,17 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         _control, available_sources, _active = current_teach_state()
         if available_sources:
             try:
-                if begin_supplement_capture():
-                    return True
+                started = begin_supplement_capture()
             except Exception as error:
                 stop("Supplement stopped after invalid capture setup.",
                      supplement_reason="invalid")
                 print(f"Signal Catch supplement start failed: {error}", file=sys.stderr)
                 return True
-            stop("Supplement input source is unavailable.",
-                 supplement_reason="unavailable")
+            if started:
+                notify_teach_round_started(lambda: supplement_round is candidate)
+            else:
+                stop("Supplement input source is unavailable.",
+                     supplement_reason="unavailable")
             return True
 
         status.set(
@@ -2238,6 +2248,7 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
             status.set("The supplement could not wait for an input source.")
             print(f"Signal Catch supplement wait could not start: {error}", file=sys.stderr)
             return False
+        notify_teach_round_started(lambda: supplement_round is candidate)
         return True
 
     def close():
