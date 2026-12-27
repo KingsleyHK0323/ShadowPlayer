@@ -7801,6 +7801,7 @@ def main(argv=None, *, _dpi_context_active=False):
             update_review_selection_controls(),
         ),
     )
+    # OpenAI-Codex_SourceCode03: pass the live runtime policy and Linux work-area API.
     workspace_panel = LearningWorkspacePanel(
         learning_content, tk, ttk, messagebox, filedialog, simpledialog,
         lambda selected_path: load_model(selected_path),
@@ -7809,6 +7810,8 @@ def main(argv=None, *, _dpi_context_active=False):
         get_temporal_model=lambda: temporal_policy,
         get_active_strategy=lambda: imitation_strategy.get(),
         before_file_dialog=lambda: prepare_learning_file_dialog(),
+        linux_api=linux_api,
+        get_temporal_runtime_policy=lambda: temporal_runtime_policy,
     )
     visual_data_content.columnconfigure(0, weight=1)
     visual_data_content.rowconfigure(2, weight=1)
@@ -17673,8 +17676,11 @@ def main(argv=None, *, _dpi_context_active=False):
         workspace = workspace_panel
 
         def is_current():
+            # OpenAI-Codex_SourceCode03: leave an active workspace import in control of its transaction.
             return (not frame_search_shutdown and frame_search_page_revision == page_revision
-                    and workspace_panel is workspace and bool(root.winfo_exists()))
+                    and workspace is not None and workspace_panel is workspace
+                    and getattr(workspace, "import_in_progress", False) is not True
+                    and bool(root.winfo_exists()))
 
         close_confirmation_active[0] = True
         try:
@@ -17692,13 +17698,17 @@ def main(argv=None, *, _dpi_context_active=False):
             expected = learning_close_state()
             warning = learning_close_warning(expected)
             if warning is not None:
+                if not is_current():
+                    return
                 confirmed = native_messagebox.askokcancel(
                     language.text("Unsaved learning data"), warning, parent=root, default="cancel",
                 )
                 if confirmed is not True or not is_current() or learning_close_state() != expected:
                     return
-            if (workspace.confirm_pending_close() is not True or not is_current()
+            if (not is_current() or workspace.confirm_pending_close() is not True or not is_current()
                     or learning_close_state() != expected):
+                return
+            if not is_current():
                 return
             if (withdraw_notice and not linux_storage_disabled
                     and invalidate_notice_decision(notice_path) is not True):

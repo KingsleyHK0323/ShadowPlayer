@@ -1,0 +1,466 @@
+"""Exercise import scheduling and committed outcomes without a display. OpenAI-Codex_SourceCode04."""
+
+from concurrent.futures import Future, wait
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Event, current_thread, main_thread
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from shadowplayer_worker.app import learning_import_ui as imports
+from shadowplayer_worker.workspace.learning_workspace import (
+    TransferItemPlan,
+    WorkspaceConflict,
+    WorkspaceError,
+    WorkspaceTransferPlan,
+)
+
+
+def _plan(count=2):
+    destination = Path.cwd() / "Workspace" / "Learning"
+    sources = Path.cwd() / "Sources"
+    items = tuple(
+        TransferItemPlan(sources / f"Example {index}.json", f"Example {index}.json", False, ())
+        for index in range(count)
+    )
+    return WorkspaceTransferPlan(destination.parent, destination, items, count, count * 8)
+
+
+@dataclass(frozen=True)
+class _ReviewedPlan(WorkspaceTransferPlan):
+    root_identity: tuple[int, ...]
+    destination_identity: tuple[int, ...]
+
+
+def _reviewed(plan: WorkspaceTransferPlan) -> _ReviewedPlan:
+    return _ReviewedPlan(
+        plan.root, plan.destination, plan.items, plan.total_files, plan.total_bytes,
+        (1, 2), (1, 3),
+    )
+
+
+class _DialogDouble:
+    def __init__(self, exercise):
+        self.exercise = exercise
+        self.closed = self.cancelled = self.approved = False
+        self.phase = None
+
+    def progress_phase(self, status, *, cancellable=False):
+        self.phase = status
+        self.exercise.events.append((status, cancellable))
+
+    def review(self, plan):
+        self.phase = "review"
+        self.exercise.events.append(("review", plan))
+
+    def wait(self, ready, *, current=None, interval=imports._POLL_MS):
+        action = self.exercise.wait_actions.get(self.phase)
+        if action is not None:
+            action(self)
+        if self.closed or self.cancelled:
+            return False
+        if self.phase == "review":
+            self.approved = True
+        future = getattr(ready, "__self__", None)
+        if isinstance(future, Future):
+            if not wait((future,), timeout=3).done:
+                raise AssertionError("Synthetic worker did not finish")
+        for _ in range(10):
+            if current is not None:
+                imports._require_context(current)
+            if ready():
+                return True
+            self.exercise.events.append(("yield", interval))
+        raise AssertionError("Synthetic publish did not finish")
+
+    def close(self):
+        self.closed = True
+        self.exercise.events.append("closed")
+
+
+class _Exercise:
+    def __init__(self, case):
+        self.case = case
+        self.plan = _plan()
+        self.targets = tuple(self.plan.destination / item.name for item in self.plan.items)
+        self.current_value = True
+        self.events = []
+        self.wait_actions = {}
+        self.parent = object()
+
+    def run(self, **overrides):
+        options = dict(preflight=self.preflight, confirm_context=self.confirm, commit=self.commit,
+                       on_committed=self.committed, scan=self.scan, publish=self.publish,
+                       current=self.current)
+        options.update(overrides)
+        with patch.object(imports, "_ImportDialog", side_effect=lambda _parent: _DialogDouble(self)):
+            return imports.run_import_dialog(self.parent, **options)
+
+    def current(self):
+        self.case.assertIs(current_thread(), main_thread())
+        return self.current_value
+
+    def preflight(self):
+        self.case.assertIsNot(current_thread(), main_thread())
+        self.case.assertTrue(current_thread().daemon)
+        self.events.append("preflight")
+        return self.plan
+
+    def confirm(self, plan):
+        self.case.assertIs(current_thread(), main_thread())
+        self.case.assertIs(plan, self.plan)
+        self.events.append("confirm")
+        return True
+
+    def commit(self, plan):
+        self.case.assertIsNot(current_thread(), main_thread())
+        self.case.assertFalse(current_thread().daemon)
+        self.case.assertIs(plan, self.plan)
+        self.events.append("commit")
+        return self.targets
+
+    def committed(self, plan, targets):
+        self.case.assertIs(current_thread(), main_thread())
+        self.case.assertIs(plan, self.plan)
+        self.case.assertEqual(targets, self.targets)
+        self.events.append("step")
+
+    def scan(self):
+        self.case.assertIsNot(current_thread(), main_thread())
+        self.events.append("scan")
+        return (("files", self.targets), ("folders", ()))
+
+    def publish(self, result):
+        self.case.assertIs(current_thread(), main_thread())
+        self.case.assertEqual(result[0], ("files", self.targets))
+        self.events.append("publish")
+
+        def batches():
+            for group, _paths in result:
+                self.case.assertIs(current_thread(), main_thread())
+                self.events.append(group)
+                yield
+
+        return batches()
+
+
+class ImportDialogTests(unittest.TestCase):
+    def setUp(self):
+        localization = patch.object(imports, "text", side_effect=lambda key, *args: key.format(*args))
+        localization.start()
+        self.addCleanup(localization.stop)
+
+    def test_success_commits_once_off_tk_and_publishes_bounded_batches(self):
+        exercise = _Exercise(self)
+        self.assertEqual(exercise.run(), exercise.targets)
+        self.assertEqual(exercise.events, [
+            ("Checking items to import…", True), "preflight", ("review", exercise.plan), "confirm",
+            ("Copying reviewed items…", False), "commit", "step",
+            ("Refreshing the workspace…", False), "scan", "publish",
+            "files", ("yield", imports._BATCH_MS), "folders", ("yield", imports._BATCH_MS), "closed",
+        ])
+        self.assertEqual(_Exercise(self).run(), exercise.targets)
+
+    def test_reviewed_plan_subclass_reaches_confirmation_and_commit(self):
+        exercise = _Exercise(self)
+        exercise.plan = _reviewed(exercise.plan)
+
+        self.assertEqual(exercise.run(), exercise.targets)
+        reviewed, = (entry[1] for entry in exercise.events if isinstance(entry, tuple) and entry[0] == "review")
+        self.assertIs(reviewed, exercise.plan)
+        self.assertEqual(exercise.events.count("confirm"), 1)
+        self.assertEqual(exercise.events.count("commit"), 1)
+        self.assertEqual(exercise.events.count("step"), 1)
+
+    def test_preflight_rejects_non_plans_and_empty_plans_before_review(self):
+        exercise = _Exercise(self)
+        lookalike = SimpleNamespace(**vars(exercise.plan))
+        empty = _plan(0)
+
+        for invalid in (lookalike, empty, _reviewed(empty)):
+            with self.subTest(plan=type(invalid).__name__):
+                exercise = _Exercise(self)
+                with self.assertRaisesRegex(WorkspaceError, "No valid items are available to import"):
+                    exercise.run(preflight=lambda: invalid)
+                self.assertEqual(exercise.events, [("Checking items to import…", True), "closed"])
+
+    def test_cancelled_preflight_discards_the_result_but_retains_the_worker_slot(self):
+        self.assertIs(imports.import_in_progress(), False)
+        exercise = _Exercise(self)
+        started, finish = Event(), Event()
+        worker = []
+
+        def preflight():
+            worker.append(current_thread())
+            started.set()
+            if not finish.wait(3):
+                raise AssertionError("Synthetic preflight was not released")
+            return exercise.preflight()
+
+        def cancel(dialog):
+            self.assertTrue(started.wait(3))
+            self.assertIs(imports.import_in_progress(), True)
+            dialog.cancelled = True
+
+        exercise.wait_actions["Checking items to import…"] = cancel
+        try:
+            self.assertIsNone(exercise.run(preflight=preflight))
+            self.assertIs(imports.import_in_progress(), True)
+            with self.assertRaises(imports.ImportBusy):
+                _Exercise(self).run()
+            self.assertIs(imports.import_in_progress(), True)
+        finally:
+            finish.set()
+            if worker:
+                worker[0].join(3)
+        self.assertTrue(worker)
+        self.assertFalse(worker[0].is_alive())
+        self.assertIs(imports.import_in_progress(), False)
+        self.assertNotIn(("review", exercise.plan), exercise.events)
+        self.assertNotIn("commit", exercise.events)
+        self.assertEqual(_Exercise(self).run(), exercise.targets)
+        self.assertIs(imports.import_in_progress(), False)
+
+    def test_review_cancel_and_ineligible_confirmation_never_commit(self):
+        exercise = _Exercise(self)
+        exercise.wait_actions["review"] = lambda dialog: setattr(dialog, "cancelled", True)
+        self.assertIsNone(exercise.run())
+        self.assertNotIn("confirm", exercise.events)
+        self.assertNotIn("commit", exercise.events)
+
+        for decision in (False, 1, None):
+            with self.subTest(decision=decision):
+                exercise = _Exercise(self)
+                with self.assertRaises(WorkspaceConflict):
+                    exercise.run(confirm_context=lambda _plan: decision)
+                self.assertNotIn("commit", exercise.events)
+
+        exercise = _Exercise(self)
+
+        def change_context(plan):
+            self.assertTrue(exercise.confirm(plan))
+            exercise.current_value = False
+            return True
+
+        with self.assertRaises(WorkspaceConflict):
+            exercise.run(confirm_context=change_context)
+        self.assertNotIn("commit", exercise.events)
+
+    def test_worker_errors_preserve_the_original_diagnostic_and_unlock_the_slot(self):
+        for phase, error in (
+            ("preflight", WorkspaceConflict("Source changed")),
+            ("commit", WorkspaceConflict("Check the destination because rollback was incomplete")),
+            ("commit", FileExistsError("Destination already exists")),
+        ):
+            with self.subTest(phase=phase, error=error):
+                exercise = _Exercise(self)
+
+                def fail(*_args):
+                    raise error
+
+                with self.assertRaises(type(error)) as caught:
+                    exercise.run(**{phase: fail})
+                self.assertIs(caught.exception, error)
+                self.assertNotIn("step", exercise.events)
+                self.assertNotIn("scan", exercise.events)
+        retry = _Exercise(self)
+        self.assertEqual(retry.run(), retry.targets)
+
+    def test_closed_or_failed_tk_wait_delivers_the_commit_and_attempts_the_step_once(self):
+        for closed in (True, False):
+            with self.subTest(closed=closed):
+                exercise = _Exercise(self)
+                release = Event()
+
+                def delayed_commit(plan):
+                    if not release.wait(3):
+                        raise AssertionError("Synthetic commit was not released")
+                    return exercise.commit(plan)
+
+                def interrupt_wait(dialog):
+                    try:
+                        with self.assertRaises(imports.ImportBusy):
+                            _Exercise(self).run()
+                        if closed:
+                            dialog.closed = True
+                        else:
+                            raise imports.tk.TclError("Synthetic Tk wait failure")
+                    finally:
+                        release.set()
+
+                exercise.wait_actions["Copying reviewed items…"] = interrupt_wait
+                with self.assertRaises(imports.ImportCommittedWarning) as caught:
+                    exercise.run(commit=delayed_commit)
+                self.assertEqual(caught.exception.targets, exercise.targets)
+                self.assertIn("copies are saved", str(caught.exception))
+                self.assertEqual(exercise.events.count("commit"), 1)
+                self.assertEqual(exercise.events.count("step"), 1)
+                self.assertNotIn("scan", exercise.events)
+
+    def test_failed_commit_after_tk_closes_preserves_the_worker_error(self):
+        exercise = _Exercise(self)
+        failure = WorkspaceConflict("Synthetic rollback incomplete")
+        exercise.wait_actions["Copying reviewed items…"] = lambda dialog: setattr(dialog, "closed", True)
+
+        def commit(_plan):
+            raise failure
+
+        with self.assertRaises(WorkspaceConflict) as caught:
+            exercise.run(commit=commit)
+        self.assertIs(caught.exception, failure)
+        self.assertNotIn("step", exercise.events)
+        self.assertNotIn("scan", exercise.events)
+
+    def test_thread_start_failure_leaves_the_slot_available(self):
+        exercise = _Exercise(self)
+        with patch.object(imports.Thread, "start", side_effect=RuntimeError("Cannot start worker")):
+            with self.assertRaisesRegex(RuntimeError, "Cannot start worker"):
+                exercise.run()
+        self.assertNotIn("commit", exercise.events)
+        retry = _Exercise(self)
+        self.assertEqual(retry.run(), retry.targets)
+
+    def test_context_changes_and_post_commit_errors_preserve_saved_targets(self):
+        for phase in ("step", "scan", "publish", "batch", "stale"):
+            with self.subTest(phase=phase):
+                exercise = _Exercise(self)
+
+                def committed(plan, targets):
+                    exercise.committed(plan, targets)
+                    if phase == "step":
+                        raise ValueError("Synthetic history failure")
+                    if phase == "stale":
+                        exercise.current_value = False
+
+                def scan():
+                    result = exercise.scan()
+                    if phase == "scan":
+                        raise OSError("Synthetic scan failure")
+                    return result
+
+                def publish(result):
+                    self.assertEqual(result[0], ("files", exercise.targets))
+                    if phase == "publish":
+                        raise ValueError("Synthetic publish setup failure")
+
+                    def batches():
+                        exercise.events.append("first batch")
+                        exercise.current_value = False
+                        yield
+                        self.fail("A stale tree was published")
+                    return batches()
+
+                with self.assertRaises(imports.ImportCommittedWarning) as caught:
+                    exercise.run(on_committed=committed, scan=scan, publish=publish)
+                self.assertEqual(caught.exception.targets, exercise.targets)
+                self.assertEqual(exercise.events.count("step"), 1)
+                if phase in ("step", "stale"):
+                    self.assertNotIn("scan", exercise.events)
+                if phase == "batch":
+                    self.assertIn("first batch", exercise.events)
+
+    def test_invalid_commit_results_never_record_a_step_or_report_success(self):
+        exercise = _Exercise(self)
+        for invalid in ((), (exercise.plan.destination,), list(exercise.targets)):
+            with self.subTest(result=invalid):
+                with self.assertRaisesRegex(WorkspaceError, "result could not be verified"):
+                    exercise.run(commit=lambda _plan: invalid)
+        self.assertNotIn("step", exercise.events)
+        self.assertNotIn("scan", exercise.events)
+
+    def test_review_lists_every_item_and_the_copy_destination(self):
+        plan = _plan(100)
+        preview = imports._preview(plan)
+        self.assertIn(f"Destination: {plan.destination}", preview)
+        self.assertIn("Items: 100 · Files: 100 · Bytes: 800", preview)
+        self.assertIn("Sources stay in place. Existing items will not be overwritten.", preview)
+        for item in plan.items:
+            self.assertIn(f"Source: {item.source}\nCopy to: {plan.destination / item.name}", preview)
+
+
+class _Signal:
+    def __init__(self, *, master, value):
+        self.value = value
+
+    def set(self, value):
+        self.value = value
+
+
+class _Owner:
+    def __init__(self):
+        self.timers = {}
+        self.sequence = 0
+        self.delays = []
+        self.before_poll = None
+
+    def after(self, delay, callback):
+        self.delays.append(delay)
+        self.sequence += 1
+        self.timers[self.sequence] = callback
+        return self.sequence
+
+    def after_cancel(self, token):
+        self.timers.pop(token, None)
+
+    def wait_variable(self, signal):
+        if self.before_poll is not None:
+            self.before_poll()
+        for _ in range(10):
+            if signal.value:
+                return
+            callback = self.timers.pop(next(iter(self.timers)))
+            callback()
+        raise AssertionError("Synthetic Tk wait did not finish")
+
+
+class TkWaitTests(unittest.TestCase):
+    def setUp(self):
+        self.owner = _Owner()
+        self.dialog = object.__new__(imports._ImportDialog)
+        self.dialog.owner = self.owner
+        self.dialog.window = object()
+        self.dialog.closed = self.dialog.cancelled = False
+        self.dialog.can_cancel = True
+        self.dialog._signal = None
+        boolean_var = patch.object(imports.tk, "BooleanVar", _Signal)
+        boolean_var.start()
+        self.addCleanup(boolean_var.stop)
+
+    def test_batches_are_scheduled_and_errors_leave_no_pending_callback(self):
+        results = iter((False, False, True))
+        self.assertTrue(self.dialog.wait(lambda: next(results), interval=imports._BATCH_MS))
+        self.assertEqual(self.owner.delays, [0, imports._BATCH_MS, imports._BATCH_MS])
+        self.assertFalse(self.owner.timers)
+        failure = RuntimeError("Synthetic batch failure")
+
+        def fail():
+            raise failure
+
+        with self.assertRaises(RuntimeError) as caught:
+            self.dialog.wait(fail)
+        self.assertIs(caught.exception, failure)
+        self.assertFalse(self.owner.timers)
+        self.assertIsNone(self.dialog._signal)
+
+    def test_escape_and_destroy_stop_waits_but_esc_cannot_cancel_a_commit(self):
+        self.dialog.can_cancel = False
+        self.owner.before_poll = self.dialog._cancel
+        self.assertTrue(self.dialog.wait(lambda: True))
+        self.assertFalse(self.dialog.cancelled)
+
+        self.dialog.can_cancel = True
+        self.assertFalse(self.dialog.wait(lambda: self.fail("Cancelled work was polled")))
+        self.assertFalse(self.owner.timers)
+        self.dialog.cancelled = False
+
+        self.owner.before_poll = lambda: self.dialog._on_destroy(SimpleNamespace(widget=object()))
+        self.assertTrue(self.dialog.wait(lambda: True))
+        self.owner.before_poll = lambda: self.dialog._on_destroy(SimpleNamespace(widget=self.dialog.window))
+        self.assertFalse(self.dialog.wait(lambda: self.fail("Closed dialog was polled")))
+        self.assertTrue(self.dialog.closed)
+        self.assertFalse(self.owner.timers)
+
+
+if __name__ == "__main__":
+    unittest.main()

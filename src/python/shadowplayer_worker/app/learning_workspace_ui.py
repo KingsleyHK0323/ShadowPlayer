@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
+from itertools import islice
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -489,6 +492,121 @@ from shadowplayer_worker.workspace import learning_workspace as workspace
 from shadowplayer_worker.workspace.learning_workspace_drop import NativeFileDropTarget
 
 
+# OpenAI-Codex_SourceCode02: Workers receive only paths, view options, and reviewed plans.
+@dataclass(frozen=True)
+class _ReviewedWorkspaceImport(workspace.WorkspaceTransferPlan):
+    root_identity: tuple[int, ...]
+    destination_identity: tuple[int, ...]
+
+
+def _plan_workspace_import(root, destination, sources, roots):
+    from shadowplayer_worker.workspace import learning_workspace_store as store
+
+    if root not in roots:
+        raise workspace.WorkspaceConflict("The selected game folder is no longer connected")
+    other_roots = tuple(other for other in roots if other != root)
+    if (store.register_game_root(root, registered=other_roots) != root
+            or any(workspace.normalize_root(other) != other for other in other_roots)
+            or workspace.resolve_in_root(root, destination) != destination):
+        raise workspace.WorkspaceConflict("The selected import destination changed.")
+    root_identity = workspace._transaction_directory(root)
+    destination_identity = workspace._transaction_directory(destination)
+    for raw_source in sources:
+        source = workspace._external_source(raw_source)
+        for other in other_roots:
+            if (workspace._inside(other, source)
+                    or (source.is_dir() and workspace._inside(source, other))):
+                raise workspace.WorkspaceError(
+                    "Transfers from or containing another open game folder are blocked. "
+                    "Choose a file outside all other open games or close that game first."
+                )
+
+    plan = workspace.plan_import_entries(root, sources, destination)
+    if (plan.root != root or plan.destination != destination
+            or workspace._transaction_directory(root) != root_identity
+            or workspace._transaction_directory(destination) != destination_identity):
+        raise workspace.WorkspaceConflict("The selected import destination changed.")
+    return _ReviewedWorkspaceImport(
+        plan.root, plan.destination, plan.items, plan.total_files, plan.total_bytes,
+        root_identity, destination_identity,
+    )
+
+
+def _commit_workspace_import(root, destination, sources, roots, reviewed):
+    if _plan_workspace_import(root, destination, sources, roots) != reviewed:
+        raise workspace.WorkspaceConflict("The import preview changed. Review the current items again.")
+    return workspace.execute_import_plan(reviewed)
+
+
+def _scan_workspace_tree(roots, options, *, required_root=None):
+    query, filter_kind, sort_by = options
+    scanned = []
+    for root in roots:
+        try:
+            listing = workspace.scan_workspace(
+                root, query=query, filter_kind=filter_kind, sort_by=sort_by, limit=5_000,
+            )
+        except (OSError, ValueError):
+            if root == required_root:
+                raise
+            scanned.append((root, None, ()))
+            continue
+        grouped = {}
+        for entry in listing.entries:
+            parent = PurePosixPath(entry.relative).parent.as_posix()
+            grouped.setdefault("" if parent == "." else parent, []).append(entry)
+        ordered = []
+        pending = deque([""])
+        while pending:
+            parent = pending.popleft()
+            for entry in workspace.sort_entries(tuple(grouped.get(parent, ())), sort_by):
+                ordered.append((parent, entry))
+                if entry.is_directory:
+                    pending.append(entry.relative)
+        scanned.append((root, listing, tuple(ordered)))
+    return tuple(scanned)
+
+
+def _import_text(key, *args):
+    from shadowplayer_worker.app.locale_import import text
+
+    return text(key, *args)
+
+
+class _WorkspaceImportContext:
+    def __init__(self, owner):
+        self.shell = owner.shell
+        self.tree = owner.tree
+        self.notebook = owner.editor_tabs
+        self.root = owner.active_root
+        self.roots = tuple(owner.roots)
+        self.destination = owner._target_folder()
+        self.tab = self.notebook.select()
+        self.views = owner._selected_views()
+        self.pane = owner._visible_pane
+        self.options = owner._tree_scan_options()
+        self.selection_mode = owner.selection_mode_var.get()
+        self.locale_serial = language.selection_serial()
+        self.scan_notice = ""
+        self.invalid = False
+
+    def current(self, owner):
+        if (self.invalid or self.shell is not owner.shell or self.tree is not owner.tree
+                or self.notebook is not owner.editor_tabs or self.root != owner.active_root
+                or self.roots != tuple(owner.roots) or self.locale_serial != language.selection_serial()):
+            self.invalid = True
+            return False
+        try:
+            valid = (bool(self.shell.winfo_viewable()) and self.options == owner._tree_scan_options()
+                     and self.selection_mode == owner.selection_mode_var.get()
+                     and self.views == owner._selected_views() and self.tab == self.notebook.select()
+                     and self.pane == owner._visible_pane and self.destination == owner._target_folder())
+        except owner.tk.TclError:
+            valid = False
+        self.invalid = not valid
+        return valid
+
+
 class _DraftConfirmation:
     """Keep one in-memory approval scope across nested modal event loops."""
 
@@ -601,7 +719,8 @@ class LearningWorkspacePanel:
     def __init__(
         self, parent, tk, ttk, messagebox, filedialog, simpledialog, on_load_package,
         *, get_model=None, get_model_source=None, get_temporal_model=None,
-        get_active_strategy=None, before_file_dialog=None,
+        get_active_strategy=None, before_file_dialog=None, linux_api=None,
+        get_temporal_runtime_policy=None,
     ):
         self.tk = tk
         self.ttk = ttk
@@ -613,7 +732,9 @@ class LearningWorkspacePanel:
         self.get_model = get_model
         self.get_model_source = get_model_source
         self.get_temporal_model = get_temporal_model
+        self.get_temporal_runtime_policy = get_temporal_runtime_policy
         self.get_active_strategy = get_active_strategy
+        self._linux_work_area_api = linux_api
         self.roots = []
         self.game_ids_by_root = {}
         self.active_root = None
@@ -647,6 +768,7 @@ class LearningWorkspacePanel:
         self.selection_mode_var = tk.BooleanVar(value=False)
         self.action_hint_var = tk.StringVar(value="Add a root or select a file or folder to enable workspace actions.")
         self._zip_inspection = None
+        self._import_context = None
         self._build(parent)
         self._watch_zip_inspection_context()
         self.tree._shadowplayer_refresh_choice_labels = self._refresh_workspace_locale
@@ -936,6 +1058,8 @@ class LearningWorkspacePanel:
             self._editor_frame.grid(row=0, column=1, columnspan=1, sticky="nsew")
 
     def _show_workspace_pane(self, pane, *, focus=False):
+        if self._import_blocked():
+            return
         if pane not in ("tree", "editor"):
             raise ValueError("Unknown workspace pane")
         self._visible_pane = pane
@@ -973,7 +1097,7 @@ class LearningWorkspacePanel:
         return self._post_context_menu(
             self.tree.winfo_rootx() + x,
             self.tree.winfo_rooty() + y + height // 2,
-            keyboard_iid=iid,
+            target_iid=iid,
         )
 
     def _show_empty_editor(self):
@@ -1087,6 +1211,8 @@ class LearningWorkspacePanel:
         return tuple(self.path_by_iid[iid] for iid in iids if iid in self.path_by_iid)
 
     def _toggle_selection_mode(self):
+        if self._import_blocked():
+            return
         if self.selection_mode_var.get():
             self._set_status("Select items mode is on. Use row checkboxes or Toggle selected row; batch actions stay within one root.")
         else:
@@ -1096,6 +1222,8 @@ class LearningWorkspacePanel:
         self._update_controls()
 
     def _toggle_tree_checkbox(self, event):
+        if self._import_blocked():
+            return "break"
         if not self.selection_mode_var.get():
             return None
         iid = self.tree.identify_row(event.y)
@@ -1116,6 +1244,8 @@ class LearningWorkspacePanel:
         return "break"
 
     def toggle_selected_for_batch(self):
+        if self._import_blocked():
+            return
         if not self.selection_mode_var.get():
             self._set_status("Turn on Select items before toggling a checkbox.")
             return
@@ -1175,6 +1305,10 @@ class LearningWorkspacePanel:
         return selected
 
     def _set_active_root(self, root):
+        context = getattr(self, "_import_context", None)
+        if context is not None and root != context.root:
+            context.invalid = True
+            return
         if root != getattr(self, "active_root", None):
             self._invalidate_zip_inspection()
         self.active_root = root
@@ -1282,22 +1416,6 @@ class LearningWorkspacePanel:
                     "Close the overlapping workspace first."
                 )
 
-    def _assert_import_sources_are_not_other_games(self, root, sources):
-        if isinstance(sources, (str, os.PathLike)):
-            sources = (sources,)
-        canonical_root = workspace.normalize_root(root)
-        for raw_source in sources:
-            source = workspace._external_source(raw_source)
-            for other in self.roots:
-                if other == canonical_root:
-                    continue
-                if (workspace._inside(other, source)
-                        or (source.is_dir() and workspace._inside(source, other))):
-                    raise workspace.WorkspaceError(
-                        "Transfers from or containing another open game folder are blocked. "
-                        "Choose a file outside all other open games or close that game first."
-                    )
-
     def _assert_transfer_context(self, root, folder, selected=None):
         canonical = workspace.normalize_root(root)
         if canonical not in self.roots or self.active_root != canonical:
@@ -1350,6 +1468,10 @@ class LearningWorkspacePanel:
                 )
 
     def _tree_selection_changed(self, _event=None):
+        context = getattr(self, "_import_context", None)
+        if context is not None:
+            context.current(self)
+            return
         views = self._selected_views()
         selected = views[0] if views else None
         if selected is None:
@@ -1386,6 +1508,8 @@ class LearningWorkspacePanel:
             ))
 
     def _context_menu_allowed(self):
+        if self._import_blocked():
+            return False
         if not self.selection_mode_var.get():
             return True
         self._set_status(
@@ -1397,12 +1521,15 @@ class LearningWorkspacePanel:
         if not self._context_menu_allowed():
             return "break"
         iid = self.tree.identify_row(event.y)
+        selected = self.tree.selection()
         if not iid:
-            selected = self.tree.selection()
             if selected:
                 self.tree.selection_remove(*selected)
             self._tree_selection_changed()
             return "break"
+
+        if len(selected) > 1 and iid in selected:
+            return self._post_context_menu(event.x_root, event.y_root, target_iid=iid)
 
         self.tree.selection_set(iid)
         self.tree.focus(iid)
@@ -1412,16 +1539,29 @@ class LearningWorkspacePanel:
 
         return self._post_context_menu(event.x_root, event.y_root)
 
-    def _post_context_menu(self, x_root, y_root, *, keyboard_iid=None):
+    # OpenAI-Codex_SourceCode02: Both deferred menu paths keep the selection until a command is chosen.
+    def _post_context_menu(self, x_root, y_root, *, target_iid=None):
         target = None
-        if keyboard_iid is not None:
-            target = self.path_by_iid.get(keyboard_iid)
-            if target is None:
+        if target_iid is not None:
+            target = self.path_by_iid.get(target_iid)
+            if target is None or not self.tree.exists(target_iid):
                 return "break"
         selection = self.tree.selection() if target is not None else ()
+        focus = self.tree.focus() if target is not None else None
+        active_root = self.active_root if target is not None else None
         has_doc = target is not None and self._current_state() is not None
         menu = self.tk.Menu(self.tree, tearoff=0)
         self.context_menu = menu
+        if target is not None:
+            def expire_after_unmap(_event):
+                def expire():
+                    if self.context_menu is menu:
+                        self.context_menu = None
+
+                # Tk can unpost a menu immediately before calling its selected command.
+                self.tree.after_idle(expire)
+
+            menu.bind("<Unmap>", expire_after_unmap, add="+")
         groups = (
             ("Open selected",),
             ("New JSON/JSONL…", "New folder…"),
@@ -1439,30 +1579,44 @@ class LearningWorkspacePanel:
                     state = button.cget("state")
                 else:
                     state = "normal" if self.buttons[button](target[0], has_doc, target) else "disabled"
-                    command = lambda button=button: self._invoke_keyboard_context_action(
-                        menu, button, keyboard_iid, target, selection,
+                    command = lambda button=button: self._invoke_deferred_context_action(
+                        menu, button, target_iid, target, selection, focus, active_root,
                     )
                 menu.add_command(label=label, command=command, state=state)
-        menu.tk_popup(x_root, y_root)
-        menu.grab_release()
+        try:
+            menu.tk_popup(x_root, y_root)
+        finally:
+            menu.grab_release()
         return "break"
 
-    def _invoke_keyboard_context_action(self, menu, button, iid, target, selection):
-        if (self.context_menu is not menu or self.selection_mode_var.get()
-                or self.tree.focus() != iid or self.tree.selection() != selection
-                or self.path_by_iid.get(iid) is not target or not self.tree.exists(iid)):
+    def _invoke_deferred_context_action(self, menu, button, iid, target, selection, focus, active_root):
+        def current():
+            return (self.context_menu is menu and not self.import_in_progress
+                    and not self.selection_mode_var.get() and self.active_root == active_root
+                    and self.tree.focus() == focus and self.tree.selection() == selection
+                    and self.path_by_iid.get(iid) is target and self.tree.exists(iid))
+
+        if not current() or not self.buttons[button](target[0], self._current_state() is not None, target):
             return
-        if not self.buttons[button](target[0], self._current_state() is not None, target):
+        if not current():
             return
-        # A chosen context action is for this row. Posting or dismissing the menu
-        # leaves the existing range untouched, including when the focus is outside it.
+        self.context_menu = None
         self.tree.selection_set(iid)
+        self.tree.focus(iid)
         self._tree_selection_changed()
         if (self.tree.selection() == (iid,) and self.path_by_iid.get(iid) == target
-                and self.active_root == target[0] and not self.selection_mode_var.get()):
+                and self.tree.focus() == iid and self.active_root == target[0]
+                and not self.import_in_progress and not self.selection_mode_var.get()):
             button.invoke()
 
     def _editor_tab_changed(self, _event=None):
+        context = getattr(self, "_import_context", None)
+        if context is not None:
+            if self.editor_tabs.select() != context.tab:
+                context.invalid = True
+                if context.tab in self.editor_tabs.tabs():
+                    self.editor_tabs.select(context.tab)
+            return
         self._invalidate_zip_inspection()
         shell = _workspace_shell(self.editor_tabs)
         if shell is not None:
@@ -1532,6 +1686,14 @@ class LearningWorkspacePanel:
         return self.states_by_tab.get(selected)
 
     def _update_controls(self):
+        if getattr(self, "_import_context", None) is not None:
+            for button in getattr(self, "buttons", {}):
+                button.configure(state="disabled")
+            for name in ("batch_button", "toggle_row_button"):
+                button = getattr(self, name, None)
+                if button is not None:
+                    button.configure(state="disabled")
+            return
         root_path = self.active_root
         state = self._current_state()
         has_doc = state is not None
@@ -1720,9 +1882,10 @@ class LearningWorkspacePanel:
             return _workspace_label("Unreadable root", code)
         return language.text("Selected root", code)
 
-    def _refresh_root_scan_labels(self, code=None):
-        for root_key, iid in self.root_iid_by_path.items():
-            self.tree.item(iid, values=("", self._root_scan_label(root_key, code), "", ""))
+    def _refresh_root_scan_labels(self, code=None, *, update_rows=True):
+        if update_rows:
+            for root_key, iid in self.root_iid_by_path.items():
+                self.tree.item(iid, values=("", self._root_scan_label(root_key, code), "", ""))
 
         detail_key = "This workspace folder could not be read. Refresh to try again."
         selected = self._selected_view()
@@ -1746,69 +1909,144 @@ class LearningWorkspacePanel:
             self.tree.item(iid, values=(checked, _workspace_item_kind(kind, code), size, modified))
         self._refresh_localized_details(code)
 
-    def refresh_tree(self, select_root=None):
-        self._invalidate_zip_inspection()
-        selected_before = {
-            view for iid in self.tree.selection()
-            if (view := self.path_by_iid.get(iid)) is not None
-            and (select_root is None or view[0] == select_root)
-        }
-        focused_before = self.path_by_iid.get(self.tree.focus())
-        if focused_before is not None and select_root is not None and focused_before[0] != select_root:
-            focused_before = None
-        self.tree.delete(*self.tree.get_children(""))
-        self.path_by_iid.clear()
-        self.kind_by_iid.clear()
-        self._unavailable_tree_dates.clear()
-        self.root_iid_by_path.clear()
-        self._unreadable_root_keys.intersection_update(self._key(root) for root in self.roots)
-        query = self.query_var.get()
+    def _tree_scan_options(self):
         filter_kind = {
             "All files": "all", "JSON": "json", "JSONL": "jsonl",
             "Learning ZIP": "zip", "SQLite database": "sqlite", "Folders": "folders",
         }.get(self.filter_var.get(), "all")
-        sort_by = self.sort_var.get().casefold()
-        roots_to_scan = self.roots
-        if self.scope_var.get() == "Current root" and self.active_root in self.roots:
-            roots_to_scan = [self.active_root]
-        skipped = 0
-        skipped_sensitive = 0
-        truncated_roots = []
-        for index, root in enumerate(self.roots):
-            root_iid = f"root:{index}"
-            root_key = self._key(root)
-            self.root_iid_by_path[root_key] = root_iid
-            self.path_by_iid[root_iid] = (root, root, True)
-            self.kind_by_iid[root_iid] = "root"
-            root_label = self._root_display_label(root)
-            self.tree.insert("", "end", iid=root_iid, text=root_label,
-                             values=("", self._root_scan_label(root_key), "", ""), open=True)
-            if root not in roots_to_scan:
-                continue
-            try:
-                listing = workspace.scan_workspace(
-                    root, query=query, filter_kind=filter_kind, sort_by=sort_by, limit=5_000,
-                )
-            except (OSError, ValueError):
-                self._unreadable_root_keys.add(root_key)
-                continue
-            self._unreadable_root_keys.discard(root_key)
-            skipped += listing.skipped_links
-            skipped_sensitive += listing.skipped_sensitive
-            if listing.truncated:
-                truncated_roots.append(root.name)
-            grouped = {}
-            for entry in listing.entries:
-                parent = PurePosixPath(entry.relative).parent.as_posix()
-                parent = "" if parent == "." else parent
-                grouped.setdefault(parent, []).append(entry)
+        return (self.query_var.get(), filter_kind, self.sort_var.get().casefold(), self.scope_var.get())
 
-            pending = deque([("", root_iid)])
-            while pending:
-                parent_relative, parent_iid = pending.popleft()
-                children = workspace.sort_entries(tuple(grouped.get(parent_relative, ())), sort_by)
-                for entry in children:
-                    iid = f"{index}|{entry.relative}"
+    @staticmethod
+    def _roots_to_scan(roots, active_root, scope):
+        return (active_root,) if scope == "Current root" and active_root in roots else roots
+
+    def _next_tree_prefix(self):
+        self._tree_publications = getattr(self, "_tree_publications", 0) + 1
+        return f"refresh-{self._tree_publications}:"
+
+    def refresh_tree(self, select_root=None):
+        if self._import_blocked():
+            return
+        self._invalidate_zip_inspection()
+        roots = tuple(self.roots)
+        query, filter_kind, sort_by, scope = self._tree_scan_options()
+        scan = _scan_workspace_tree(
+            self._roots_to_scan(roots, self.active_root, scope), (query, filter_kind, sort_by),
+        )
+        prefix = self._next_tree_prefix() if getattr(self, "_tree_publications", 0) else ""
+        for _ in self._render_workspace_tree(roots, scan, select_root, prefix=prefix):
+            pass
+
+    # OpenAI-Codex_SourceCode02: A destroyed Tk widget can leave an idle script in Tcl's queue.
+    def _discard_detached_rows(self, tree, rows):
+        batch = tuple(islice(rows, 64))
+        if not batch or not tree.winfo_exists():
+            return
+
+        pending = None
+        binding = None
+        stopped = False
+
+        def finish(*, destroying=False):
+            nonlocal pending, stopped
+            if stopped:
+                return
+            stopped = True
+            token, pending = pending, None
+            if token is not None:
+                try:
+                    tree.after_cancel(token)
+                except self.tk.TclError:
+                    pass
+            if binding is not None and not destroying:
+                try:
+                    tree.unbind("<Destroy>", binding)
+                except self.tk.TclError:
+                    pass
+
+        def on_destroy(event):
+            if event.widget is tree:
+                finish(destroying=True)
+
+        def remove_batch():
+            nonlocal batch, pending
+            pending = None
+            if stopped:
+                return
+            try:
+                if not tree.winfo_exists():
+                    finish(destroying=True)
+                    return
+                tree.delete(*batch)
+                if stopped:
+                    return
+                batch = tuple(islice(rows, 64))
+                if batch:
+                    pending = tree.after_idle(remove_batch)
+                else:
+                    finish()
+            except self.tk.TclError:
+                finish()
+
+        try:
+            binding = tree.bind("<Destroy>", on_destroy, add="+")
+            pending = tree.after_idle(remove_batch)
+        except self.tk.TclError:
+            finish()
+
+    def _render_workspace_tree(self, roots, scan, select_root, *, prefix, import_context=None):
+        tree = self.tree
+        selected_before = {
+            view for iid in tree.selection()
+            if (view := self.path_by_iid.get(iid)) is not None
+            and (select_root is None or view[0] == select_root)
+        }
+        focused_before = self.path_by_iid.get(tree.focus())
+        if focused_before is not None and select_root is not None and focused_before[0] != select_root:
+            focused_before = None
+        detached = import_context is not None
+        old_rows = iter(reversed(tuple(self.path_by_iid)))
+        if not detached:
+            tree.delete(*tree.get_children(""))
+
+        paths, kinds, root_iids = {}, {}, {}
+        unavailable_dates = set()
+        unreadable = self._unreadable_root_keys.intersection(self._key(root) for root in roots)
+        scanned = {root: (listing, entries) for root, listing, entries in scan}
+        skipped = skipped_sensitive = rows_in_batch = 0
+        truncated_roots = []
+        installed = False
+        try:
+            for index, root in enumerate(roots):
+                root_iid = f"{prefix}root:{index}"
+                root_key = self._key(root)
+                listing, entries = scanned.get(root, (None, ()))
+                if root in scanned:
+                    if listing is None:
+                        unreadable.add(root_key)
+                    else:
+                        unreadable.discard(root_key)
+                        skipped += listing.skipped_links
+                        skipped_sensitive += listing.skipped_sensitive
+                        if listing.truncated:
+                            truncated_roots.append(root.name)
+                root_label = (_workspace_label("Unreadable root") if root_key in unreadable
+                              else language.text("Selected root"))
+                tree.insert("", "end", iid=root_iid, text=self._root_display_label(root),
+                            values=("", root_label, "", ""), open=True)
+                root_iids[root_key] = root_iid
+                paths[root_iid] = (root, root, True)
+                kinds[root_iid] = "root"
+                if detached:
+                    tree.detach(root_iid)
+                rows_in_batch += 1
+                if detached and rows_in_batch == 64:
+                    rows_in_batch = 0
+                    yield
+
+                for parent, entry in entries:
+                    iid = f"{prefix}{index}|{entry.relative}"
+                    parent_iid = f"{prefix}{index}|{parent}" if parent else root_iid
                     kind = "Folder" if entry.is_directory else (
                         "Learning ZIP" if entry.path.suffix.casefold() == ".zip"
                         else entry.path.suffix.lstrip(".").upper() or "File"
@@ -1817,17 +2055,69 @@ class LearningWorkspacePanel:
                     try:
                         modified = datetime.fromtimestamp(entry.modified_ns / 1_000_000_000).astimezone().strftime("%Y-%m-%d %H:%M")
                     except (OSError, OverflowError, ValueError):
-                        self._unavailable_tree_dates.add(iid)
+                        unavailable_dates.add(iid)
                         modified = language.text("Unavailable")
-                    checked_key = (os.path.normcase(str(root)), os.path.normcase(str(entry.path)))
-                    checked = "[x]" if checked_key in self.checked_paths else "[ ]"
-                    self.tree.insert(parent_iid, "end", iid=iid, text=entry.path.name,
-                                     values=(checked, _workspace_item_kind(kind), size, modified))
-                    self.path_by_iid[iid] = (root, entry.path, entry.is_directory)
-                    self.kind_by_iid[iid] = kind
-                    if entry.is_directory:
-                        pending.append((entry.relative, iid))
+                    checked = "[x]" if (root_key, self._key(entry.path)) in self.checked_paths else "[ ]"
+                    tree.insert(parent_iid, "end", iid=iid, text=entry.path.name,
+                                values=(checked, _workspace_item_kind(kind), size, modified))
+                    paths[iid] = (root, entry.path, entry.is_directory)
+                    kinds[iid] = kind
+                    rows_in_batch += 1
+                    if detached and rows_in_batch == 64:
+                        rows_in_batch = 0
+                        yield
 
+            if detached:
+                if not import_context.current(self):
+                    raise workspace.WorkspaceConflict("The workspace view changed during import.")
+                # Expose all of the prepared rows together. A stale scan never replaces the live tree.
+                tree.set_children("", *root_iids.values())
+                installed = True
+            self.path_by_iid = paths
+            self.kind_by_iid = kinds
+            self._unavailable_tree_dates = unavailable_dates
+            self.root_iid_by_path = root_iids
+            self._unreadable_root_keys = unreadable
+            self._restore_tree_selection(selected_before, focused_before, select_root)
+            if detached:
+                # Only the publisher's own selection restoration is accepted as part of this import.
+                import_context.views = self._selected_views()
+            self._refresh_root_scan_labels(update_rows=False)
+            if truncated_roots or skipped or skipped_sensitive:
+                details = []
+                if skipped:
+                    details.append(language.text(
+                        "Skipped {0} inaccessible or linked entries"
+                    ).format(skipped))
+                if skipped_sensitive:
+                    details.append(language.text(
+                        "Skipped {0} protected secret or credential paths"
+                    ).format(skipped_sensitive))
+                if truncated_roots:
+                    details.append(language.text("Scan limit reached for {0}").format(", ".join(truncated_roots)))
+                scan_notice = "; ".join(details) + "."
+                if detached:
+                    import_context.scan_notice = scan_notice
+                else:
+                    self._set_status(scan_notice)
+            if not detached and hasattr(self, "toggle_row_button"):
+                state = "normal" if self.selection_mode_var.get() and tree.selection() else "disabled"
+                self.toggle_row_button.configure(state=state)
+            self._update_controls()
+            if detached:
+                yield
+                while batch := tuple(islice(old_rows, 64)):
+                    tree.delete(*batch)
+                    yield
+        finally:
+            if detached:
+                remaining = old_rows if installed else iter(reversed(tuple(paths)))
+                try:
+                    self._discard_detached_rows(tree, remaining)
+                except self.tk.TclError:
+                    pass
+
+    def _restore_tree_selection(self, selected_before, focused_before, select_root):
         selected_iids = []
         focused_iid = None
         for iid, view in self.path_by_iid.items():
@@ -1845,24 +2135,6 @@ class LearningWorkspacePanel:
         if focused_iid is not None:
             self.tree.focus(focused_iid)
             self.tree.see(focused_iid)
-        self._refresh_root_scan_labels()
-        if truncated_roots or skipped or skipped_sensitive:
-            details = []
-            if skipped:
-                details.append(language.text(
-                    "Skipped {0} inaccessible or linked entries"
-                ).format(skipped))
-            if skipped_sensitive:
-                details.append(language.text(
-                    "Skipped {0} protected secret or credential paths"
-                ).format(skipped_sensitive))
-            if truncated_roots:
-                details.append(language.text("Scan limit reached for {0}").format(", ".join(truncated_roots)))
-            self._set_status("; ".join(details) + ".")
-        if hasattr(self, "toggle_row_button"):
-            state = "normal" if self.selection_mode_var.get() and self.tree.selection() else "disabled"
-            self.toggle_row_button.configure(state=state)
-        self._update_controls()
 
     def _selected_path(self):
         selected = self._selected_view()
@@ -1871,6 +2143,8 @@ class LearningWorkspacePanel:
         return selected
 
     def open_selected(self):
+        if self._import_blocked():
+            return
         try:
             root, path, is_directory = self._selected_path()
             if is_directory:
@@ -2139,7 +2413,9 @@ class LearningWorkspacePanel:
     def _parent(self):
         return self.shell.winfo_toplevel()
 
-    def _before_file_dialog(self):
+    def _before_file_dialog(self, *, import_context=None):
+        if self._import_blocked(allowed=import_context):
+            return False
         callback = getattr(self, "before_file_dialog", None)
         if callback is None:
             return True
@@ -2161,7 +2437,7 @@ class LearningWorkspacePanel:
         )
 
     def _run_draft_action(self, action):
-        if self._confirming_pending_changes:
+        if self._import_blocked() or self._confirming_pending_changes:
             return False
         self._confirming_pending_changes = True
         try:
@@ -2339,6 +2615,33 @@ class LearningWorkspacePanel:
             if issues else "Formatted in the editor buffer; Save to write the file."
         )
 
+    def _open_workspace_dialog(self, title):
+        from shadowplayer_worker.app.window_placement import configure_settings_dialog
+
+        parent = self._parent()
+        dialog = self.tk.Toplevel(parent)
+        dialog.title(title)
+        dialog.transient(parent)
+        dialog.resizable(True, True)
+        configure_settings_dialog(parent, dialog, linux_api=getattr(self, "_linux_work_area_api", None))
+
+        def close_dialog(_event):
+            dialog.destroy()
+            return "break"
+
+        dialog.bind("<Escape>", close_dialog, add="+")
+        return dialog
+
+    def _workspace_dialog_button(self, parent, label, command):
+        button = self.ttk.Button(parent, command=command)
+
+        def refresh(code):
+            button.configure(text=language.text(label, code))
+
+        button._shadowplayer_refresh_choice_labels = refresh
+        refresh(language.current())
+        return button
+
     def compare_current(self):
         state = self._current_state()
         if state is None:
@@ -2356,11 +2659,11 @@ class LearningWorkspacePanel:
         if not diff:
             self.messagebox.showinfo("Compare draft", "The current editor buffer matches its saved version.", parent=self._parent())
             return
-        dialog = self.tk.Toplevel(self._parent())
-        dialog.title("Draft differences — current file to editor")
-        dialog.transient(self._parent())
-        dialog.geometry("900x600")
-        view = self.tk.Text(dialog, wrap="none", font="TkFixedFont", undo=False)
+        title = "Draft differences — current file to editor"
+        dialog = self._open_workspace_dialog(language.text(title))
+        dialog._shadowplayer_refresh_choice_labels = lambda code: dialog.title(language.text(title, code))
+        view = self.tk.Text(dialog, width=1, height=1, wrap="none", font="TkFixedFont",
+                            undo=False, takefocus=True)
         scroll_y = self.ttk.Scrollbar(dialog, orient="vertical", command=view.yview)
         scroll_x = self.ttk.Scrollbar(dialog, orient="horizontal", command=view.xview)
         view.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
@@ -2371,8 +2674,8 @@ class LearningWorkspacePanel:
         dialog.columnconfigure(0, weight=1)
         view.insert("1.0", diff)
         view.configure(state="disabled")
-        ttk = self.ttk
-        ttk.Button(dialog, text="Close", command=dialog.destroy).grid(row=2, column=1, sticky="e", padx=6, pady=6)
+        close = self._workspace_dialog_button(dialog, "Close", dialog.destroy)
+        close.grid(row=2, column=0, columnspan=2, sticky="e", padx=8, pady=6)
 
     def _invalidate_zip_inspection(self, *_args):
         self._zip_inspection = None
@@ -2383,9 +2686,12 @@ class LearningWorkspacePanel:
         def ancestor_unmapped(event):
             # Hiding a page or notebook tab can unmap an ancestor of the panel.
             widget = self.shell
-            while widget is not None and self._zip_inspection is not None:
+            context = getattr(self, "_import_context", None)
+            while widget is not None and (self._zip_inspection is not None or context is not None):
                 if event.widget is widget:
                     self._invalidate_zip_inspection()
+                    if context is not None:
+                        context.invalid = True
                     return
                 widget = widget.master
 
@@ -2641,25 +2947,31 @@ class LearningWorkspacePanel:
 
     def _active_model_message(self):
         model = self.get_model() if self.get_model is not None else None
-        if model is None or not getattr(model, "sample_count", 0):
+        strategy = self.get_active_strategy() if self.get_active_strategy is not None else "PlayStyle"
+        temporal_selected = strategy == "Temporal"
+        sample_count = getattr(model, "sample_count", 0)
+        if not sample_count and not temporal_selected:
             return ("Active model: none · Train a varied in-app Teach sample set or load a validated learning ZIP.",)
-        readiness = "ready" if getattr(model, "ready", False) else "not trained / insufficient action diversity"
+        playstyle_ready = getattr(model, "ready", False) is True
+        readiness = "ready" if playstyle_ready else "not trained / insufficient action diversity"
         source = self.get_model_source() if self.get_model_source is not None else None
         source_label = Path(source).name if source else ("in-memory Teach session",)
-        samples = (
-            model.trained_samples() if getattr(model, "ready", False)
-            else model.recorded_samples()
-        )
+        samples = ()
+        if sample_count:
+            samples = model.trained_samples() if playstyle_ready else model.recorded_samples()
         action_summary = workspace.summarize_model_actions(samples)
         actions = action_summary["action_counts"]
         temporal_model = self.get_temporal_model() if self.get_temporal_model is not None else None
-        strategy = self.get_active_strategy() if self.get_active_strategy is not None else "PlayStyle"
-        if strategy == "Temporal" and temporal_model is None:
-            algorithm = ("unavailable (Temporal is selected; no fallback is used)",)
+        if temporal_selected:
+            runtime_getter = getattr(self, "get_temporal_runtime_policy", None)
+            if runtime_getter is None or runtime_getter() is None:
+                readiness = "Unavailable"
+                algorithm = ("unavailable (Temporal is selected; no fallback is used)",)
+            else:
+                readiness = "ready"
+                algorithm = workspace.model_algorithm(model, samples, temporal_model)
         else:
-            algorithm = workspace.model_algorithm(
-                model, samples, temporal_model if strategy == "Temporal" else None,
-            )
+            algorithm = workspace.model_algorithm(model, samples, None)
         optional_temporal = ""
         if temporal_model is not None and strategy != "Temporal":
             temporal_name = temporal_model.to_dict().get("algorithm", "unknown")
@@ -2674,7 +2986,7 @@ class LearningWorkspacePanel:
         return (
             "Active strategy: {0} · algorithm {1} · {2} samples · {3} · source {4} · left/neutral/right "
             "{5}/{6}/{7}{8}{9} · sample times are relative elapsed seconds; no wall-clock timestamp is stored.",
-            strategy, algorithm, model.sample_count, (readiness,), source_label,
+            strategy, algorithm, sample_count, (readiness,), source_label,
             actions[-1], actions[0], actions[1], continuous, optional_temporal,
         )
 
@@ -3136,28 +3448,27 @@ class LearningWorkspacePanel:
             self._set_status("Select a workspace root first.")
             return
         root = self.active_root
-        dialog = self.tk.Toplevel(self._parent())
         title = ("Recycle bin — {0}", root.name)
-        dialog.title(_workspace_message(title))
-        dialog.transient(self._parent())
-        dialog.geometry("760x420")
+        dialog = self._open_workspace_dialog(_workspace_message(title))
         dialog.columnconfigure(0, weight=1)
-        dialog.rowconfigure(0, weight=1)
+        dialog.rowconfigure(1, weight=1)
         columns = ("kind", "deleted")
-        tree = self.ttk.Treeview(dialog, columns=columns, show=("tree", "headings"), selectmode="browse")
+        tree = self.ttk.Treeview(dialog, columns=columns, show=("tree", "headings"),
+                                 selectmode="browse", height=1)
         headings = (("#0", "Original path"), ("kind", "Item"), ("deleted", "Moved to recovery"))
         tree.column("#0", width=390, stretch=True)
         tree.column("kind", width=100, stretch=False)
         tree.column("deleted", width=190, stretch=False)
-        tree.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
-        scroll = self.ttk.Scrollbar(dialog, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=scroll.set)
-        scroll.grid(row=0, column=1, sticky="ns", pady=8)
+        tree.grid(row=1, column=0, sticky="nsew", padx=8, pady=4)
+        scroll_y = self.ttk.Scrollbar(dialog, orient="vertical", command=tree.yview)
+        scroll_x = self.ttk.Scrollbar(dialog, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
+        scroll_y.grid(row=1, column=1, sticky="ns", pady=4)
+        scroll_x.grid(row=2, column=0, sticky="ew", padx=8)
         feedback_message = ("Items are recoverable. This view has no permanent-delete action.",)
         feedback = self.tk.StringVar()
-        self.ttk.Label(dialog, textvariable=feedback, wraplength=700, justify="left").grid(
-            row=1, column=0, columnspan=2, sticky="ew", padx=8,
-        )
+        feedback_label = _fit_label(self.ttk.Label(dialog, textvariable=feedback, wraplength=240, justify="left"))
+        feedback_label.grid(row=3, column=0, columnspan=2, sticky="ew", padx=8)
         items_by_id = {}
         dates_by_id = {}
 
@@ -3224,9 +3535,10 @@ class LearningWorkspacePanel:
             set_feedback("Restored {0}; no existing path was overwritten.", restored)
 
         actions = self.ttk.Frame(dialog, style="Panel.TFrame")
-        actions.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=8)
-        self.ttk.Button(actions, text="Restore selected", command=restore_selected).pack(side="left")
-        self.ttk.Button(actions, text="Close", command=dialog.destroy).pack(side="right")
+        actions.grid(row=0, column=0, columnspan=2, sticky="ew", padx=8, pady=8)
+        restore = self._workspace_dialog_button(actions, "Restore selected", restore_selected)
+        close = self._workspace_dialog_button(actions, "Close", dialog.destroy)
+        _wrap_controls(actions, (restore, close))
         tree._shadowplayer_refresh_choice_labels = refresh_locale
         refresh_items()
         refresh_locale(language.current())
@@ -3278,124 +3590,217 @@ class LearningWorkspacePanel:
         except (OSError, ValueError) as error:
             self._set_status(str(error))
 
-    def import_file_dialog(self):
+    @property
+    def import_in_progress(self):
+        """Allow the app to reject close requests before opening other confirmations."""
+        return getattr(self, "_import_context", None) is not None
+
+    def _import_blocked(self, allowed=None):
+        active = getattr(self, "_import_context", None)
+        if active is None or active is allowed:
+            return False
+        self._import_status("Another learning import is in progress. Wait for it to finish.")
+        return True
+
+    def _import_status(self, key, *args, scan_notice=""):
         try:
-            root, folder = self.active_root, self._target_folder()
-            if root is None or folder is None:
-                raise workspace.WorkspaceError("Select a workspace root first")
-            if not self._before_file_dialog():
-                return
-            source = self.filedialog.askopenfilename(
-                parent=self._parent(), title="Import a copy into the selected workspace",
-                filetypes=(
-                    ("Learning data and package files", "*.json *.jsonl *.sqlite3 *.zip"),
-                    ("All files", "*.*"),
+            result = _import_text(key, *args)
+            self._set_status(f"{result} {scan_notice}" if scan_notice else result)
+        except self.tk.TclError:
+            pass  # A completed copy stays complete even if its owner has closed.
+
+    def _run_workspace_import(self, choose_sources, *, dropped=False):
+        from shadowplayer_worker.app.learning_import_ui import (
+            ImportBusy, ImportCommittedWarning, import_in_progress, run_import_dialog,
+        )
+
+        if self._import_blocked() or getattr(self, "_confirming_pending_changes", False):
+            return False
+        # The caller's Tk dialog can be gone while its cancelled preflight still owns the slot.
+        if import_in_progress():
+            self._import_status("Another learning import is in progress. Wait for it to finish.")
+            return False
+        if self.active_root is None or self._target_folder() is None:
+            self._import_status("Select a workspace root first.")
+            return False
+
+        context = _WorkspaceImportContext(self)
+        if context.root not in context.roots or not context.current(self):
+            self._import_status("The workspace view changed during import.")
+            return False
+        self._import_context = context
+        traces = []
+        publication = None
+        committed_targets = ()
+
+        def invalidate(*_args):
+            context.invalid = True
+
+        def current():
+            return self._import_context is context and context.current(self)
+
+        def confirm_context(plan):
+            if not current() or plan.root != context.root or plan.destination != context.destination:
+                raise workspace.WorkspaceConflict("The workspace view changed during import.")
+            return True
+
+        def on_committed(plan, targets):
+            nonlocal committed_targets
+            if committed_targets:
+                raise workspace.WorkspaceConflict("The import Step was already recorded.")
+            committed_targets = targets
+            changes = tuple(
+                (self._step_path(plan.root, item.source), target.relative_to(plan.root).as_posix())
+                for item, target in zip(plan.items, targets, strict=True)
+            )
+            recorded_target = targets[0] if len(targets) == 1 and not dropped else plan.destination
+            if self._record_paths_step(
+                "import_items", plan.root, changes, count=len(targets),
+                target=recorded_target.relative_to(plan.root).as_posix(),
+            ) is None:
+                self._pending_step_warning = None
+                raise workspace.WorkspaceError("The import Step could not be recorded.")
+
+        def report_saved_warning(targets):
+            self._pending_step_warning = None
+            self._import_status("Imported {0} item(s). Copies are saved. Review Steps and refresh the workspace.",
+                                len(targets))
+
+        def publish(result):
+            nonlocal publication
+            if not current():
+                raise workspace.WorkspaceConflict("The workspace view changed during import.")
+            publication = self._render_workspace_tree(
+                context.roots, result, context.root,
+                prefix=self._next_tree_prefix(), import_context=context,
+            )
+            return publication
+
+        try:
+            for option in (self.query_var, self.filter_var, self.sort_var,
+                           self.scope_var, self.selection_mode_var):
+                traces.append((option, option.trace_add("write", invalidate)))
+            self._invalidate_zip_inspection()
+            self._update_controls()
+            if not self._before_file_dialog(import_context=context):
+                return False
+            if not current():
+                self._import_status("The workspace view changed during import.")
+                return False
+            if import_in_progress():
+                raise ImportBusy
+            sources = tuple(choose_sources())
+            if not sources:
+                self._import_status("Import cancelled; sources and workspace files were unchanged.")
+                return False
+            if not current():
+                self._import_status("The workspace view changed during import.")
+                return False
+            arguments = (context.root, context.destination, sources, context.roots)
+            query, filter_kind, sort_by, scope = context.options
+            targets = run_import_dialog(
+                self._parent(),
+                preflight=partial(_plan_workspace_import, *arguments),
+                confirm_context=confirm_context,
+                commit=partial(_commit_workspace_import, *arguments),
+                on_committed=on_committed,
+                scan=partial(
+                    _scan_workspace_tree, self._roots_to_scan(context.roots, context.root, scope),
+                    (query, filter_kind, sort_by), required_root=context.root,
                 ),
+                publish=publish,
+                current=current,
             )
-            if not source:
-                return
-            self._assert_import_sources_are_not_other_games(root, (source,))
-            plan = workspace.plan_import_entries(root, (source,), folder)
-            target_preview = plan.destination / plan.items[0].name
-            if not self.messagebox.askyesno(
-                "Confirm import",
-                f"Copy a JSON, JSONL, validated SQLite database, or learning ZIP from:\n{source}\n\n"
-                f"Into:\n{target_preview}\n\nExisting files are never overwritten.",
-                parent=self._parent(),
-            ):
-                self._set_status("Import cancelled; the source and workspace were unchanged.")
-                return
-            self._assert_transfer_context(root, folder)
-            self._assert_import_sources_are_not_other_games(root, (source,))
-            if workspace.plan_import_entries(root, (source,), folder) != plan:
-                raise workspace.WorkspaceConflict("The import preview changed; review the current item again")
-            target = workspace.execute_import_plan(plan)[0]
-            source_path = plan.items[0].source
-            self._record_paths_step(
-                "import_items", root,
-                ((self._step_path(root, source_path), target.relative_to(root).as_posix()),),
-                target=target.relative_to(root).as_posix(), count=1,
+            if targets is None:
+                if committed_targets:
+                    report_saved_warning(committed_targets)
+                    return True
+                key = ("Import cancelled; sources and workspace files were unchanged." if current()
+                       else "The workspace view changed during import.")
+                self._import_status(key)
+                return False
+            committed_targets = targets
+            self._import_status(
+                "Imported {0} item(s) into {1}; sources remain in place.",
+                len(targets), context.destination, scan_notice=context.scan_notice,
             )
-            self.refresh_tree()
-            self._set_status(f"Imported a copy to {target}.")
-        except (OSError, ValueError) as error:
-            self._set_status(str(error))
+            return True
+        except ImportBusy:
+            self._import_status("Another learning import is in progress. Wait for it to finish.")
+            return False
+        except ImportCommittedWarning as warning:
+            committed_targets = warning.targets
+            report_saved_warning(committed_targets)
+            return True
+        except Exception as error:
+            if committed_targets:
+                report_saved_warning(committed_targets)
+                return True
+            if isinstance(error, self.tk.TclError):
+                return False
+            if not isinstance(error, (OSError, TypeError, ValueError)):
+                raise
+            detail = str(error)
+            if detail == "The workspace view changed during import.":
+                self._import_status(detail)
+            else:
+                if detail in (
+                    "The selected game folder is no longer connected",
+                    "The selected import destination changed.",
+                    "The import preview changed. Review the current items again.",
+                    "Transfers from or containing another open game folder are blocked. "
+                    "Choose a file outside all other open games or close that game first.",
+                ):
+                    detail = _import_text(detail)
+                else:
+                    detail = _workspace_error_text(detail)
+                self._import_status("Import could not be completed. {0}", detail)
+            return False
+        finally:
+            try:
+                if publication is not None:
+                    publication.close()
+            except Exception:
+                if committed_targets:
+                    report_saved_warning(committed_targets)
+            finally:
+                for option, trace in traces:
+                    try:
+                        option.trace_remove("write", trace)
+                    except self.tk.TclError:
+                        pass
+                self._import_context = None
+                try:
+                    if context.shell.winfo_exists():
+                        self._update_controls()
+                except self.tk.TclError:
+                    pass
+                except Exception:
+                    if committed_targets:
+                        report_saved_warning(committed_targets)
+
+    def import_file_dialog(self):
+        self._run_workspace_import(lambda: self.filedialog.askopenfilenames(
+            parent=self._parent(),
+            title=_import_text("Import copies into the selected workspace"),
+            filetypes=(
+                (_import_text("Learning data and package files"), "*.json *.jsonl *.sqlite3 *.zip"),
+                (_import_text("All files"), "*.*"),
+            ),
+        ))
 
     def import_folder_dialog(self):
-        try:
-            root, folder = self.active_root, self._target_folder()
-            if root is None or folder is None:
-                raise workspace.WorkspaceError("Select a workspace root first")
-            if not self._before_file_dialog():
-                return
-            source = self.filedialog.askdirectory(parent=self._parent(), title="Choose a folder to copy", mustexist=True)
-            if not source:
-                return
-            self._assert_import_sources_are_not_other_games(root, (source,))
-            plan = workspace.plan_import_entries(root, (source,), folder)
-            target_preview = plan.destination / plan.items[0].name
-            if not self.messagebox.askyesno(
-                "Confirm folder import", f"Copy folder from:\n{source}\n\nInto:\n{folder}\n\nDestination:\n{target_preview}\n\nExisting items are never overwritten.",
-                parent=self._parent(),
-            ):
-                self._set_status("Folder import cancelled; the source and workspace were unchanged.")
-                return
-            self._assert_transfer_context(root, folder)
-            self._assert_import_sources_are_not_other_games(root, (source,))
-            if workspace.plan_import_entries(root, (source,), folder) != plan:
-                raise workspace.WorkspaceConflict("The folder import preview changed; review it again")
-            target = workspace.execute_import_plan(plan)[0]
-            self._record_paths_step(
-                "import_items", root,
-                ((self._step_path(root, plan.items[0].source), target.relative_to(root).as_posix()),),
-                target=target.relative_to(root).as_posix(), count=1,
+        def choose():
+            source = self.filedialog.askdirectory(
+                parent=self._parent(), title=_import_text("Choose a folder to copy"), mustexist=True,
             )
-            self.refresh_tree()
-            self._set_status(f"Imported folder copy to {target}.")
-        except (OSError, ValueError) as error:
-            self._set_status(str(error))
+            return (source,) if source else ()
+        self._run_workspace_import(choose)
 
     def handle_drop(self, paths):
-        """Preview and copy native Explorer drops into the selected workspace folder."""
-        try:
-            root = self.active_root
-            folder = self._target_folder()
-            if root is None or folder is None:
-                raise workspace.WorkspaceError("Select an explicitly chosen workspace root before dropping files")
-            self._assert_import_sources_are_not_other_games(root, paths)
-            plan = workspace.plan_import_entries(root, paths, folder)
-            targets = "\n".join(str(plan.destination / item.name) for item in plan.items[:8])
-            if len(plan.items) > 8:
-                targets += f"\n…and {len(plan.items) - 8} more item(s)"
-            approved = self.messagebox.askyesno(
-                "Copy local files into workspace?",
-                f"Copy {len(plan.items)} local item(s) into:\n{plan.destination}\n\n{targets}\n\nOnly UTF-8 JSON/JSONL and validated ShadowPlayer learning ZIPs are accepted. Folder imports reject secrets, links, unsupported files, and conflicts. Sources are never moved. A failed batch is rolled back.",
-                parent=self._parent(),
-            )
-            if not approved:
-                self._set_status("Drop cancelled; sources and workspace files were unchanged.")
-                return False
-            self._assert_transfer_context(root, folder)
-            self._assert_import_sources_are_not_other_games(root, paths)
-            if workspace.plan_import_entries(root, paths, folder) != plan:
-                raise workspace.WorkspaceConflict("The drop preview changed; review the current items again")
-            imported = workspace.execute_import_plan(plan)
-            changes = tuple(
-                (self._step_path(root, item.source), target.relative_to(root).as_posix())
-                for item, target in zip(plan.items, imported)
-            )
-            self._record_paths_step(
-                "import_items", root, changes,
-                target=folder.relative_to(root).as_posix(), count=len(imported),
-            )
-            self.refresh_tree(select_root=root)
-            self._set_status(language.text(
-                "Copied {0} dropped item(s) into {1}; source files remain in place."
-            ).format(len(imported), plan.destination))
-            return True
-        except (OSError, ValueError, TypeError) as error:
-            self._set_status(f"Drop rejected; no workspace files were changed. {error}")
-            return False
+        """Return success only once the approved native drop has committed."""
+        return self._run_workspace_import(lambda: paths, dropped=True)
+
 
     def export_file_dialog(self):
         try:

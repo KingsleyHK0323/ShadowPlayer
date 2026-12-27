@@ -876,7 +876,13 @@ def _check_hosted_direction():
         direction_probe_windows.run_windows_direction_probe(direction_probe.run_direction_probe)
     except direction_probe_windows.DirectionProbeFailure as failure:
         phase = failure.args[0] if len(failure.args) == 1 else None
-        if phase not in ("setup", "ownership", "focus", "visibility", "dispatch", "receipt", "shutdown"):
+        # OpenAI-Codex_SourceCode04: only forward named receiver and ownership checkpoints.
+        if phase not in (
+            "setup", "child_startup", "child_stdio", "child_win32", "child_register", "child_create",
+            "child_show", "child_queue", "child_input", "child_lifecycle", "child_protocol", "child_teardown",
+            "handshake", "pid_hwnd", "identity", "rediscovery", "focus", "visibility", "dispatch", "receipt",
+            "shutdown",
+        ):
             phase = "setup"
         raise _InputCheckFailure(
             f"direction_probe_{phase}", "win32_probe_failed", sys._getframe().f_lineno,
@@ -912,3 +918,4 @@ if __name__ == "__main__":
 
 # Signature: OpenAI-Codex_SourceCode02
 # Signature: OpenAI-Codex_SourceCode05
+# Signature: OpenAI-Codex_SourceCode04

@@ -56,6 +56,7 @@ FONT_POINTS = MappingProxyType({
 
 FONT_FAMILIES = MappingProxyType({
     "default": ("Segoe UI", "Noto Sans", "DejaVu Sans", "Arial"),
+    "zh-HK": ("Noto Sans CJK HK", "Noto Sans HK"),
     "zh-Hant": ("Microsoft JhengHei UI", "Noto Sans CJK TC", "Noto Sans TC", "Microsoft JhengHei"),
     "zh-Hans": ("Microsoft YaHei UI", "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei"),
     "ja": ("Yu Gothic UI", "Noto Sans CJK JP", "Noto Sans JP", "Meiryo"),
@@ -84,7 +85,9 @@ def _select_font_family(root, locale, available):
     key = "zh-Hant" if tag in ("zh-hant", "zh-tw", "zh-hk", "zh-mo") else (
         "zh-Hans" if tag in ("zh", "zh-hans", "zh-cn", "zh-sg") else tag.split("-")[0]
     )
-    for name in FONT_FAMILIES.get(key, ()) + FONT_FAMILIES["default"]:
+    # OpenAI-Codex_SourceCode04: Prefer installed Hong Kong families before the Traditional Chinese fallback.
+    regional = FONT_FAMILIES["zh-HK"] if tag == "zh-hk" else ()
+    for name in regional + FONT_FAMILIES.get(key, ()) + FONT_FAMILIES["default"]:
         if name.casefold() in available:
             return available[name.casefold()]
     return tkfont.nametofont("TkDefaultFont", root=root).actual("family")

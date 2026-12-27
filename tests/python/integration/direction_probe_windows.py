@@ -32,6 +32,43 @@ _KEY_DOWN = 0x0100
 _KEY_UP = 0x0101
 _DOWN_FLAGS = 1 | (0x4B << 16) | (1 << 24)
 _UP_FLAGS = _DOWN_FLAGS | (1 << 30) | (1 << 31)
+_WM_CLOSE = 0x0010
+_WM_QUIT = 0x0012
+_WINDOW_DESTRUCTION = frozenset({0x0002, 0x0082})  # WM_DESTROY, WM_NCDESTROY
+_PASSIVE_NOTICES = frozenset({
+    0x0000,  # WM_NULL
+    0x0015,  # WM_SYSCOLORCHANGE
+    0x001A,  # WM_SETTINGCHANGE
+    0x001D,  # WM_FONTCHANGE
+    0x001E,  # WM_TIMECHANGE
+    0x007E,  # WM_DISPLAYCHANGE
+    0x031A,  # WM_THEMECHANGED
+    0x031E,  # WM_DWMCOMPOSITIONCHANGED
+    0x0320,  # WM_DWMCOLORIZATIONCOLORCHANGED
+})
+# Private child exit codes. Never forward the exit number or any native error text.
+_RECEIVER_EXIT_PHASES = {
+    31: "child_startup",
+    32: "child_stdio",
+    33: "child_win32",
+    34: "child_register",
+    35: "child_create",
+    36: "child_show",
+    37: "child_queue",
+    38: "child_input",
+    39: "child_lifecycle",
+    40: "child_protocol",
+    41: "child_teardown",
+}
+_RECEIVER_PHASE_EXITS = {phase: code for code, phase in _RECEIVER_EXIT_PHASES.items()}
+
+
+class DirectionProbeFailure(Exception):
+    """Carry a fixed phase for the hosted verifier."""
+
+
+class _PipeClosed(RuntimeError):
+    """The private pipe no longer has a readable peer."""
 
 
 def _require_hosted():
@@ -72,13 +109,15 @@ class _PipeLines:
         if b"\n" not in self._buffer:
             available = wt.DWORD()
             if not self._peek(self._handle, None, 0, None, ct.byref(available), None):
-                raise RuntimeError("Direction pipe closed")
+                if ct.get_last_error() in (109, 232, 233):  # Broken, closing, or disconnected pipe.
+                    raise _PipeClosed()
+                raise RuntimeError("Direction pipe could not be inspected")
             if available.value:
                 if len(self._buffer) + available.value > _PIPE_LIMIT:
                     raise RuntimeError("Direction pipe overflow")
                 chunk = os.read(self._stream.fileno(), available.value)
                 if not chunk:
-                    raise RuntimeError("Direction pipe closed")
+                    raise _PipeClosed()
                 self._buffer.extend(chunk)
         end = self._buffer.find(b"\n")
         if end < 0:
@@ -103,14 +142,27 @@ def _await_line(lines, deadline):
     raise TimeoutError("Direction pipe deadline expired")
 
 
-def _receive_left():
-    _require_hosted()
-    import msvcrt
+def _read_receiver(child, lines, deadline, phase, *, closed_phase=None):
+    try:
+        return _await_line(lines, deadline)
+    except _PipeClosed:
+        try:
+            code = child.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise DirectionProbeFailure(phase) from None
+        raise DirectionProbeFailure(_RECEIVER_EXIT_PHASES.get(code, closed_phase or phase)) from None
 
-    msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
-    msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
-    commands = _PipeLines(sys.stdin.buffer)
-    output = sys.stdout.buffer
+
+def _other_receiver_input(message):
+    return (
+        0x00A0 <= message <= 0x00AD  # Non-client mouse input.
+        or 0x0200 <= message <= 0x020E  # Client mouse input.
+        or 0x0240 <= message <= 0x024F  # Touch and pointer input.
+        or message in (0x00FF, 0x0119, 0x011A, 0x0319)  # Raw input, gestures, and AppCommand.
+    )
+
+
+def _receive_left(commands, output):
     user = ct.WinDLL("user32", use_last_error=True)
     window_proc_type = ct.WINFUNCTYPE(ct.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 
@@ -151,55 +203,70 @@ def _receive_left():
                    wt.HMODULE, wt.LPCWSTR)
     events = []
     armed = False
-    invalid = False
+    violation = None
+    closing = False
 
     @window_proc_type
     def receive(handle, message, key, flags):
-        nonlocal invalid
+        nonlocal violation
         if 0x0100 <= message <= 0x0109:
             if not armed or key != _LEFT:
-                invalid = True
+                violation = violation or "child_input"
             elif (message == _KEY_DOWN and not events
                   and flags & 0xFFFFFFFF == _DOWN_FLAGS and foreground() == handle):
                 events.append("down")
             elif message == _KEY_UP and events == ["down"] and flags & 0xFFFFFFFF == _UP_FLAGS:
                 events.append("up")
             else:
-                invalid = True
+                violation = violation or "child_input"
             return 0
-        if message == 0x0010:  # WM_CLOSE is unexpected during the probe.
-            invalid = True
+        if _other_receiver_input(message):
+            violation = violation or "child_input"
             return 0
+        if message == _WM_CLOSE:
+            violation = violation or "child_lifecycle"
+            return 0
+        if message in _WINDOW_DESTRUCTION and not closing:
+            violation = violation or "child_lifecycle"
         return default(handle, message, key, flags)
 
     instance = module(None)
     window_class = WindowClass(0, receive, 0, 0, instance, None, None, 6, None, _WINDOW_CLASS)
     if not instance or not register(ct.byref(window_class)):
-        raise RuntimeError("Direction receiver registration failed")
+        raise DirectionProbeFailure("child_register")
     handle = create(
         0, _WINDOW_CLASS, _WINDOW_TITLE, 0x00C00000, 352, 96, 192, 144,
         None, None, instance, None,
     )
     if not handle:
-        raise RuntimeError("Direction receiver creation failed")
+        raise DirectionProbeFailure("child_create")
 
     def drain_window_messages():
         for _ in range(128):
             message = Message()
-            if not peek(ct.byref(message), None, 0, 0, 1):  # PM_REMOVE
-                if invalid:
-                    raise RuntimeError("Unexpected direction receiver input")
+            queued = peek(ct.byref(message), None, 0, 0, 1)  # PM_REMOVE; also dispatches sent messages.
+            if violation is not None:
+                raise DirectionProbeFailure(violation)
+            if not queued:
                 return
-            if message.hwnd != handle:
-                raise RuntimeError("Unexpected direction receiver message")
-            dispatch(ct.byref(message))
-        raise RuntimeError("Direction receiver message limit exceeded")
+            if message.message == _WM_QUIT:
+                raise DirectionProbeFailure("child_lifecycle")
+            if message.hwnd == handle:
+                dispatch(ct.byref(message))
+                if violation is not None:
+                    raise DirectionProbeFailure(violation)
+            elif message.message not in _PASSIVE_NOTICES:
+                raise DirectionProbeFailure("child_queue")
+            # A passive notification for another HWND or this thread needs no dispatch.
+        raise DirectionProbeFailure("child_queue")
 
+    probe_finished = False
     try:
         # Keep the real handoff to the child exclusively in the production adapter.
         # SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE.
         if not show(handle, None, 0, 0, 0, 0, 0x57) or foreground() == handle:
-            raise RuntimeError("Direction receiver could not be shown without focus")
+            raise DirectionProbeFailure("child_show")
+        drain_window_messages()
         _send(output, f"WINDOW {handle}".encode("ascii"))
         deadline = time.monotonic() + _RECEIVER_LIMIT
         finish_at = None
@@ -218,25 +285,47 @@ def _receive_left():
                     elif events == ["down", "up"]:
                         _send(output, b"PAIR")
                     else:
-                        raise RuntimeError("Incomplete direction tap")
+                        raise DirectionProbeFailure("child_input")
                 elif command == b"FINISH" and armed and events == ["down", "up"] and finish_at is None:
                     finish_at = time.monotonic() + 0.15
                 else:
-                    raise RuntimeError("Unexpected direction probe command")
+                    raise DirectionProbeFailure("child_protocol")
             if finish_at is not None and time.monotonic() >= finish_at:
                 drain_window_messages()
                 break
             time.sleep(_POLL_INTERVAL)
         else:
-            raise TimeoutError("Direction receiver deadline expired")
+            raise DirectionProbeFailure("child_protocol")
+        probe_finished = True
+    except _PipeClosed:
+        raise DirectionProbeFailure("child_protocol") from None
     finally:
-        if not destroy(handle):
-            raise RuntimeError("Direction receiver did not close")
+        closing = True
+        if not destroy(handle) and probe_finished:
+            raise DirectionProbeFailure("child_teardown")
+    if violation is not None:
+        raise DirectionProbeFailure(violation)
     _send(output, b"DONE")
 
 
-class DirectionProbeFailure(Exception):
-    """Carry a fixed phase for the hosted verifier."""
+def _receiver_main():
+    phase = "child_startup"
+    try:
+        _require_hosted()
+        phase = "child_stdio"
+        import msvcrt
+
+        msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+        msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+        commands = _PipeLines(sys.stdin.buffer)
+        output = sys.stdout.buffer
+        phase = "child_win32"
+        _receive_left(commands, output)
+    except DirectionProbeFailure as failure:
+        return _RECEIVER_PHASE_EXITS.get(failure.args[0], _RECEIVER_PHASE_EXITS[phase])
+    except Exception:
+        return _RECEIVER_PHASE_EXITS[phase]
+    return 0
 
 
 def _window_checks(api):
@@ -298,19 +387,26 @@ def _probe_process(root, api, windows, parent, child, run_direction_probe):
     from shadowplayer_worker.devices.window_action_win32 import Win32WindowActionAdapter
 
     _get_ancestor, owner, rect, uncovered = windows
-    if child.stdin is None or child.stdout is None:
-        raise DirectionProbeFailure("setup")
-    incoming = _PipeLines(child.stdout)
-    deadline = time.monotonic() + 9.0
-    phase = "ownership"
+    phase = "child_startup"
     try:
-        hello = _await_line(incoming, min(deadline, time.monotonic() + 5.0))
-        match = re.fullmatch(rb"WINDOW ([1-9][0-9]{0,19})", hello)
-        if match is None or child.poll() is not None:
+        if child.stdin is None or child.stdout is None:
             raise DirectionProbeFailure(phase)
+        incoming = _PipeLines(child.stdout)
+        deadline = time.monotonic() + 9.0
+        phase = "handshake"
+        hello = _read_receiver(child, incoming, min(deadline, time.monotonic() + 5.0), phase,
+                               closed_phase="child_startup")
+        code = child.poll()
+        if code is not None:
+            raise DirectionProbeFailure(_RECEIVER_EXIT_PHASES.get(code, "child_startup"))
+        match = re.fullmatch(rb"WINDOW ([1-9][0-9]{0,19})", hello)
+        if match is None:
+            raise DirectionProbeFailure(phase)
+        phase = "pid_hwnd"
         handle = int(match[1])
         if handle > (1 << (8 * ct.sizeof(wt.HWND))) - 1 or owner(handle) != child.pid:
             raise DirectionProbeFailure(phase)
+        phase = "identity"
         target = WindowIdentitySnapshot.from_selected_target(api.identify(handle))
         if (target.handle != handle or target.pid != child.pid
                 or target.kind != _WINDOW_CLASS or target.title != _WINDOW_TITLE):
@@ -328,7 +424,7 @@ def _probe_process(root, api, windows, parent, child, run_direction_probe):
             if time.monotonic() >= deadline:
                 raise TimeoutError("Direction probe deadline expired")
             _send(child.stdin, command)
-            return _await_line(incoming, min(deadline, time.monotonic() + 1.0))
+            return _read_receiver(child, incoming, min(deadline, time.monotonic() + 1.0), phase)
 
         def read_events():
             result = exchange(b"CHECK")
@@ -357,9 +453,12 @@ def _probe_process(root, api, windows, parent, child, run_direction_probe):
         phase = "focus"
         if owner(parent) != os.getpid() or api.GetForegroundWindow() != parent:
             raise DirectionProbeFailure(phase)
-        phase = "ownership"
-        if (assert_owned() is not True or rect(handle) != target_bounds
-                or _overlaps(rect(parent), target_bounds) or not uncovered(handle, target_bounds)):
+        phase = "rediscovery"
+        if assert_owned() is not True:
+            raise DirectionProbeFailure(_RECEIVER_EXIT_PHASES.get(child.poll(), phase))
+        phase = "visibility"
+        if (rect(handle) != target_bounds or _overlaps(rect(parent), target_bounds)
+                or not uncovered(handle, target_bounds)):
             raise DirectionProbeFailure(phase)
 
         phase = "dispatch"
@@ -367,17 +466,35 @@ def _probe_process(root, api, windows, parent, child, run_direction_probe):
             adapter=Win32WindowActionAdapter(api), target=target, child_pid=child.pid,
             assert_owned=assert_owned, read_events=read_events,
         )
+        phase = "rediscovery"
+        if assert_owned() is not True:
+            raise DirectionProbeFailure(_RECEIVER_EXIT_PHASES.get(child.poll(), phase))
         phase = "receipt"
-        if (assert_owned() is not True or api.GetForegroundWindow() != handle
-                or read_events() != ("down", "up") or exchange(b"FINISH") != b"DONE"):
+        if (api.GetForegroundWindow() != handle or read_events() != ("down", "up")
+                or exchange(b"FINISH") != b"DONE"):
             raise DirectionProbeFailure(phase)
         phase = "shutdown"
-        if child.wait(timeout=1.0) != 0 or child.stdout.read(1) != b"":
-            raise DirectionProbeFailure(phase)
+        code = child.wait(timeout=1.0)
+        if code != 0 or child.stdout.read(1) != b"":
+            raise DirectionProbeFailure(_RECEIVER_EXIT_PHASES.get(code, phase))
     except DirectionProbeFailure:
         raise
     except Exception:
-        raise DirectionProbeFailure(phase) from None
+        raise DirectionProbeFailure(_RECEIVER_EXIT_PHASES.get(child.poll(), phase)) from None
+
+
+def _close_child(child):
+    try:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=1.0)
+    finally:
+        try:
+            if child.stdin is not None:
+                child.stdin.close()
+        finally:
+            if child.stdout is not None:
+                child.stdout.close()
 
 
 def run_windows_direction_probe(run_direction_probe):
@@ -391,6 +508,7 @@ def run_windows_direction_probe(run_direction_probe):
         if not active:
             raise DirectionProbeFailure("setup")
         root = tk.Tk()
+        probe_finished = False
         try:
             root.geometry("172x108+48+96")
             root.update()
@@ -402,33 +520,37 @@ def run_windows_direction_probe(run_direction_probe):
             root.focus_force()
             if api.GetForegroundWindow() != parent:
                 raise DirectionProbeFailure("focus")
-            environment = {name: os.environ[name] for name in (*_HOSTED, "SystemRoot", "GITHUB_WORKSPACE")}
-            child = subprocess.Popen(
-                [sys.executable, "-I", "-B", str(Path(__file__).resolve(strict=True))],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                bufsize=0, shell=False, close_fds=True, env=environment,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
+            try:
+                environment = {name: os.environ[name] for name in (*_HOSTED, "SystemRoot", "GITHUB_WORKSPACE")}
+                child = subprocess.Popen(
+                    [sys.executable, "-I", "-B", str(Path(__file__).resolve(strict=True))],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    bufsize=0, text=False, shell=False, close_fds=True, env=environment,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            except (KeyError, OSError, ValueError):
+                raise DirectionProbeFailure("child_startup") from None
+            child_finished = False
             try:
                 _probe_process(root, api, windows, parent, child, run_direction_probe)
+                child_finished = True
             finally:
                 try:
-                    if child.poll() is None:
-                        child.kill()
-                        child.wait(timeout=1.0)
+                    _close_child(child)
                 except (OSError, subprocess.TimeoutExpired):
-                    raise DirectionProbeFailure("shutdown") from None
-                finally:
-                    if child.stdin is not None:
-                        child.stdin.close()
-                    if child.stdout is not None:
-                        child.stdout.close()
+                    if child_finished:
+                        raise DirectionProbeFailure("shutdown") from None
+            probe_finished = True
         finally:
-            root.destroy()
+            try:
+                root.destroy()
+            except tk.TclError:
+                if probe_finished:
+                    raise DirectionProbeFailure("shutdown") from None
 
 
 if __name__ == "__main__":
-    try:
-        _receive_left()
-    except Exception:
-        raise SystemExit(1) from None
+    raise SystemExit(_receiver_main())
+
+
+# Signature: OpenAI-Codex_SourceCode04

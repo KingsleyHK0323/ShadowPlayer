@@ -281,7 +281,10 @@ class DesktopThemeFontTests(unittest.TestCase):
         other_root = Mock()
         fallback = Mock()
         fallback.actual.return_value = "Tk Default Family"
+        regional_families = ("Noto Sans CJK TC", "noto sans CJK hk", "Noto Sans HK", "Courier New")
         cases = (
+            (root, "zh-HK", 96.0, regional_families, "noto sans CJK hk", "Courier New", (12, 8)),
+            (root, "zh-TW", 96.0, regional_families, "Noto Sans CJK TC", "Courier New", (12, 8)),
             (
                 root, "zh-HK", 96.0,
                 ("Courier New", "Noto Sans CJK TC", "microsoft jhenghei ui",
@@ -322,6 +325,48 @@ class DesktopThemeFontTests(unittest.TestCase):
                     self.assertEqual(style.lookup("TButton", "padding"), padding)
             named_font.assert_called_once_with("TkDefaultFont", root=other_root)
             fallback.actual.assert_called_once_with("family")
+
+    def test_regional_family_order_uses_only_installed_families(self):
+        root = Mock()
+        common = ("Arial", "Noto Sans", "Noto Sans CJK SC", "Noto Sans CJK TC",
+                  "Microsoft JhengHei UI", "Microsoft YaHei UI")
+        with_hk = common + ("nOtO SaNs HK", "Noto Sans CJK HK")
+        cases = (
+            ("ZH_hK", with_hk, "Noto Sans CJK HK"),
+            ("zh-hk", common + ("nOtO SaNs HK",), "nOtO SaNs HK"),
+            ("zh_HK", common, "Microsoft JhengHei UI"),
+            ("zh-HK", ("Arial", "Noto Sans TC", "Noto Sans CJK TC"), "Noto Sans CJK TC"),
+            ("zh-HK", ("Arial", "Noto Sans"), "Noto Sans"),
+            ("zh-TW", with_hk, "Microsoft JhengHei UI"),
+            ("zh-CN", with_hk, "Microsoft YaHei UI"),
+            ("en-US", with_hk, "Noto Sans"),
+            ("en-GB", with_hk, "Noto Sans"),
+        )
+        for locale, installed, expected in cases:
+            with (
+                self.subTest(locale=locale, installed=installed),
+                patch.object(desktop_theme.tkfont, "families", return_value=installed) as families,
+                patch.object(desktop_theme.tkfont, "nametofont") as named_font,
+            ):
+                self.assertEqual(desktop_theme.font_family_for_locale(root, locale), expected)
+                families.assert_called_once_with(root)
+                named_font.assert_not_called()
+
+    def test_empty_family_list_uses_tk_default_in_all_display_languages(self):
+        root = Mock()
+        fallback = Mock()
+        fallback.actual.return_value = "Default With Original Case"
+        for locale in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            with (
+                self.subTest(locale=locale),
+                patch.object(desktop_theme.tkfont, "families", return_value=()) as families,
+                patch.object(desktop_theme.tkfont, "nametofont", return_value=fallback) as named_font,
+            ):
+                fallback.actual.reset_mock()
+                self.assertEqual(desktop_theme.font_family_for_locale(root, locale), "Default With Original Case")
+                families.assert_called_once_with(root)
+                named_font.assert_called_once_with("TkDefaultFont", root=root)
+                fallback.actual.assert_called_once_with("family")
 
     def test_standalone_family_lookup_retains_default_order_and_tk_fallback(self):
         root = Mock()

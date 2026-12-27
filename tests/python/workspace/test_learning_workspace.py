@@ -1305,25 +1305,91 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertEqual(len(messages), 1)
         self.assertIn("checked rows", messages[0])
 
+    def _headless_import_panel(self, messages):
+        from tkinter import TclError
+
+        def option(value):
+            return SimpleNamespace(
+                get=lambda: value, trace_add=Mock(return_value="import-context-trace"),
+                trace_remove=Mock(),
+            )
+
+        panel = object.__new__(LearningWorkspacePanel)
+        panel.active_root = self.root
+        panel.roots = [self.root]
+        panel.shell = SimpleNamespace(winfo_viewable=lambda: True, winfo_exists=lambda: True)
+        panel.tree = SimpleNamespace(selection=lambda: ())
+        panel.editor_tabs = SimpleNamespace(select=lambda: "")
+        panel.path_by_iid = {}
+        panel.states_by_tab = {}
+        panel.database_panels = {}
+        panel.step_views = {}
+        panel._visible_pane = "tree"
+        panel.tk = SimpleNamespace(TclError=TclError)
+        panel.query_var = option("")
+        panel.filter_var = option("All files")
+        panel.sort_var = option("Name")
+        panel.scope_var = option("Current root")
+        panel.selection_mode_var = option(False)
+        panel.action_hint_var = Mock()
+        panel.messagebox = SimpleNamespace(
+            askyesno=Mock(side_effect=AssertionError("Import bypassed the shared dialog")),
+        )
+        panel._record_paths_step = Mock(side_effect=AssertionError("Cancelled import wrote a Step"))
+        panel._parent = lambda: None
+        panel._set_status = messages.append
+        return panel
+
+    def _cancel_after_real_import_preflight(self, source_hashes):
+        # OpenAI-Codex_SourceCode05: the dialog double exercises the real plan before cancelling.
+        def cancel(parent, *, preflight, confirm_context, commit, on_committed, scan, publish, current):
+            self.assertIsNone(parent)
+            self.assertIs(current(), True)
+            plan = preflight()
+            self.assertIsInstance(plan, workspace_api.WorkspaceTransferPlan)
+            self.assertEqual(plan.root, self.root)
+            self.assertEqual(plan.destination, self.root)
+            self.assertEqual(tuple(item.source for item in plan.items), tuple(source_hashes))
+            self.assertEqual(plan.total_files, len(source_hashes))
+            self.assertEqual(plan.total_bytes, sum(path.stat().st_size for path in source_hashes))
+            self.assertEqual(
+                {item.source: item.files[0].snapshot.sha256 for item in plan.items},
+                source_hashes,
+            )
+            self.assertIs(current(), True)
+            self.assertEqual(tuple(self.root.iterdir()), ())
+            return None
+
+        return cancel
+
     def test_manual_import_cancel_preserves_source_and_destination_hashes(self):
         source = self.base / "manual.json"
         source.write_bytes(b'{"manual":true}')
         source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
         messages = []
         events = []
-        panel = object.__new__(LearningWorkspacePanel)
-        panel.active_root = self.root
-        panel.roots = []
-        panel._target_folder = lambda: self.root
+        panel = self._headless_import_panel(messages)
         panel.before_file_dialog = lambda: events.append("pause")
         panel.filedialog = SimpleNamespace(
-            askopenfilename=lambda **kwargs: events.append("dialog") or str(source)
+            askopenfilenames=lambda **kwargs: events.append("dialog") or (str(source),)
         )
-        panel.messagebox = SimpleNamespace(askyesno=lambda *args, **kwargs: False)
-        panel._parent = lambda: None
-        panel._set_status = messages.append
 
-        panel.import_file_dialog()
+        with (
+            patch(
+                "shadowplayer_worker.app.learning_import_ui.run_import_dialog",
+                side_effect=self._cancel_after_real_import_preflight({source: source_hash}),
+            ) as dialog,
+            patch.object(
+                workspace_api, "execute_import_plan", autospec=True,
+                side_effect=AssertionError("Cancelled import attempted to write"),
+            ) as commit,
+        ):
+            panel.import_file_dialog()
+
+        dialog.assert_called_once()
+        commit.assert_not_called()
+        panel._record_paths_step.assert_not_called()
+        panel.messagebox.askyesno.assert_not_called()
 
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), source_hash)
         self.assertEqual(tuple(self.root.iterdir()), ())
@@ -1351,23 +1417,57 @@ class LearningWorkspaceTests(unittest.TestCase):
         panel = next(node for node in tree.body
                      if isinstance(node, ast.ClassDef) and node.name == "LearningWorkspacePanel")
         methods = {node.name: node for node in panel.body if isinstance(node, ast.FunctionDef)}
+        def method_calls(method, names):
+            return [
+                node for node in ast.walk(method)
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in names
+            ]
+
+        chooser_names = ("askopenfilename", "askopenfilenames", "askdirectory", "asksaveasfilename")
+        shared = methods["_run_workspace_import"]
+        pause = next(
+            node for node in ast.walk(shared)
+            if isinstance(node, ast.If) and isinstance(node.test, ast.UnaryOp)
+            and isinstance(node.test.op, ast.Not)
+            and node.test.operand in method_calls(node.test, ("_before_file_dialog",))
+        )
+        self.assertTrue(any(
+            isinstance(statement, ast.Return) and isinstance(statement.value, ast.Constant)
+            and statement.value.value is False for statement in pause.body
+        ))
+        choose_sources = next(
+            node for node in ast.walk(shared)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "choose_sources"
+        )
+        self.assertLess(pause.lineno, choose_sources.lineno)
+
+        for name, expected in (
+            ("import_file_dialog", "askopenfilenames"),
+            ("import_folder_dialog", "askdirectory"),
+        ):
+            with self.subTest(method=name):
+                method = methods[name]
+                choosers = method_calls(method, chooser_names)
+                self.assertEqual([call.func.attr for call in choosers], [expected])
+                delegation, = method_calls(method, ("_run_workspace_import",))
+                callback = delegation.args[0]
+                if isinstance(callback, ast.Name):
+                    callback = next(
+                        node for node in method.body
+                        if isinstance(node, ast.FunctionDef) and node.name == callback.id
+                    )
+                self.assertIn(choosers[0], tuple(ast.walk(callback)))
+
         for name in (
             "add_root_dialog", "move_selected", "export_selected",
-            "import_file_dialog", "import_folder_dialog",
             "export_file_dialog", "export_folder_dialog",
         ):
             with self.subTest(method=name):
                 method = methods[name]
-                preflight = min(
-                    node.lineno for node in ast.walk(method)
-                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "_before_file_dialog"
-                )
-                chooser = min(
-                    node.lineno for node in ast.walk(method)
-                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                    and node.func.attr in ("askopenfilename", "askdirectory", "asksaveasfilename")
-                )
+                preflight = min(call.lineno for call in method_calls(method, ("_before_file_dialog",)))
+                chooser = min(call.lineno for call in method_calls(method, chooser_names))
                 self.assertLess(preflight, chooser)
 
     def test_drop_cancel_preserves_all_source_hashes_and_workspace(self):
@@ -1380,15 +1480,24 @@ class LearningWorkspaceTests(unittest.TestCase):
             source_hashes[source] = hashlib.sha256(payload).hexdigest()
 
         messages = []
-        panel = object.__new__(LearningWorkspacePanel)
-        panel.active_root = self.root
-        panel.roots = []
-        panel._target_folder = lambda: self.root
-        panel.messagebox = SimpleNamespace(askyesno=lambda *args, **kwargs: False)
-        panel._parent = lambda: None
-        panel._set_status = messages.append
+        panel = self._headless_import_panel(messages)
 
-        self.assertFalse(panel.handle_drop(tuple(sources)))
+        with (
+            patch(
+                "shadowplayer_worker.app.learning_import_ui.run_import_dialog",
+                side_effect=self._cancel_after_real_import_preflight(source_hashes),
+            ) as dialog,
+            patch.object(
+                workspace_api, "execute_import_plan", autospec=True,
+                side_effect=AssertionError("Cancelled import attempted to write"),
+            ) as commit,
+        ):
+            self.assertFalse(panel.handle_drop(tuple(sources)))
+
+        dialog.assert_called_once()
+        commit.assert_not_called()
+        panel._record_paths_step.assert_not_called()
+        panel.messagebox.askyesno.assert_not_called()
         self.assertEqual(
             {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in sources},
             source_hashes,

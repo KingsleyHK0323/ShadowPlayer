@@ -79,14 +79,18 @@ class _ZipReloadProbe:
         self._closed = Event()
         self._reads = 0
         self._previews = 0
+        self._preview_built = False
         self._result = None
         self._failure_code = None
         self._heartbeat_seen = False
 
-    def _reject(self, code):
+    def _note_failure(self, code):
         with self._lock:
             if self._failure_code is None:
                 self._failure_code = code
+
+    def _reject(self, code):
+        self._note_failure(code)
         raise ValueError(code)
 
     def read(self, path):
@@ -105,7 +109,11 @@ class _ZipReloadProbe:
             self._reject("ZIP_READ_HEARTBEAT_TIMEOUT")
         if self._closed.is_set():
             self._reject("ZIP_READ_PROBE_CLOSED")
-        result = self._read_project(path)
+        try:
+            result = self._read_project(path)
+        except Exception:
+            self._note_failure("ZIP_READ_PROJECT_FAILED")
+            raise
         with self._lock:
             self._result = result
         return result
@@ -119,7 +127,14 @@ class _ZipReloadProbe:
                          and self._result is not None and review is self._result)
         if not self._heartbeat_seen or not same_read:
             self._reject("ZIP_PREVIEW_NOT_FROM_SINGLE_READ")
-        return self._build_preview(review, *args, **kwargs)
+        try:
+            preview = self._build_preview(review, *args, **kwargs)
+        except Exception:
+            self._note_failure("ZIP_PREVIEW_BUILD_FAILED")
+            raise
+        with self._lock:
+            self._preview_built = True
+        return preview
 
     def heartbeat(self, preview_exists):
         _check(get_ident() == self._ui_thread, "RELOAD", "ZIP_HEARTBEAT_OFF_UI_THREAD")
@@ -129,13 +144,40 @@ class _ZipReloadProbe:
             self._heartbeat_seen = True
             self._release.set()
 
+    def diagnostic_code(self, decision, *, timed_out, chooser_calls, dialog_phase):
+        """Identify the first missing checkpoint without exposing any fixture data."""
+        with self._lock:
+            if self._failure_code is not None:
+                detail = self._failure_code
+            elif chooser_calls == 0:
+                detail = "CHOOSER_NOT_USED"
+            elif chooser_calls != 1:
+                detail = "CHOOSER_COUNT"
+            elif not self._entered.is_set():
+                detail = "READ_NOT_ENTERED"
+            elif not self._heartbeat_seen:
+                detail = "HEARTBEAT_MISSING"
+            elif self._result is None:
+                detail = "READ_PENDING"
+            elif self._previews == 0:
+                detail = "PREVIEW_NOT_STARTED"
+            elif not self._preview_built:
+                detail = "PREVIEW_NOT_BUILT"
+            else:
+                detail = dialog_phase
+        action = "CANCEL" if decision == "cancel" else "CONFIRM"
+        outcome = "WAIT" if timed_out else "RETURN"
+        return f"RELOAD_{action}_{outcome}_{detail}"
+
     def require_review(self):
         with self._lock:
             failure_code = self._failure_code
             observed_once = self._reads == 1 and self._previews == 1 and self._result is not None
+            preview_built = self._preview_built
         _check(failure_code is None, "RELOAD", failure_code or "ZIP_READ_FAILED")
         _check(self._heartbeat_seen, "RELOAD", "ZIP_READ_HEARTBEAT_NOT_OBSERVED")
         _check(observed_once, "RELOAD", "ZIP_SINGLE_READ_PREVIEW_NOT_OBSERVED")
+        _check(preview_built, "RELOAD", "ZIP_PREVIEW_BUILD_NOT_OBSERVED")
 
     def close(self):
         self._closed.set()
@@ -1568,24 +1610,38 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                 scope_preview.learning_zip_import_preview,
             )
         review_timer = None
+        review_active = False
         reviewed_hashes = ()
         preview_timeout = f"{stage}_PREVIEW_TIMEOUT"
         wait_code = preview_timeout
+        dialog_phase = "DIALOG_NOT_SEEN"
 
-        def retry_review(code):
-            nonlocal review_timer, wait_code
+        def reload_diagnostic(timed_out):
+            return read_probe.diagnostic_code(
+                decision, timed_out=timed_out,
+                chooser_calls=state[dialog_counter] - dialogs_before,
+                dialog_phase=dialog_phase,
+            )
+
+        def retry_review(code, phase):
+            nonlocal review_timer, wait_code, dialog_phase
             wait_code = code
+            dialog_phase = phase
             review_timer = root.after(POLL_INTERVAL_MS, review_when_ready)
 
         def review_when_ready():
             nonlocal review_timer, reviewed_hashes, dismissed
             review_timer = None
+            if not review_active:
+                return
             try:
                 if state["failure"] is not None:
                     _destroy_after_failure(root)
                     return
                 _check(state["active_root"] is root, stage, f"{stage}_PREVIEW_ROOT_CHANGED")
-                _check(time.monotonic() < review_deadline, stage, wait_code)
+                if time.monotonic() >= review_deadline:
+                    code = wait_code if read_probe is None else reload_diagnostic(timed_out=True)
+                    _check(False, stage, code)
                 previews = [
                     widget for widget in root.winfo_children()
                     if widget not in existing_children and isinstance(widget, tk.Toplevel)
@@ -1596,17 +1652,23 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                 if read_probe is not None:
                     read_probe.heartbeat(bool(previews))
                 dialog = previews[0] if previews else None
-                if dialog is None or not dialog.winfo_viewable() or root.grab_current() is not dialog:
-                    retry_review(preview_timeout)
+                if dialog is None:
+                    retry_review(preview_timeout, "DIALOG_NOT_SEEN")
+                    return
+                if not dialog.winfo_viewable():
+                    retry_review(preview_timeout, "DIALOG_NOT_MAPPED")
+                    return
+                if root.grab_current() is not dialog:
+                    retry_review(preview_timeout, "DIALOG_GRAB_MISSING")
                     return
 
                 controls = _zip_preview_controls(dialog, stage)
                 for code, button in controls.items():
                     if button.winfo_ismapped() != 1 or button.winfo_viewable() != 1:
-                        retry_review(code + "_MAP_TIMEOUT")
+                        retry_review(code + "_MAP_TIMEOUT", code + "_NOT_MAPPED")
                         return
                 if dialog.focus_get() is not controls["PREVIEW_CANCEL"]:
-                    retry_review("PREVIEW_CANCEL_FOCUS_TIMEOUT")
+                    retry_review("PREVIEW_CANCEL_FOCUS_TIMEOUT", "CANCEL_FOCUS_MISSING")
                     return
 
                 reviewed_hashes = _review_zip_dialog(
@@ -1639,16 +1701,21 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                 read_hooks.enter_context(patch.object(scope_preview, "learning_zip_import_preview",
                                                       new=read_probe.preview))
                 read_hooks.callback(read_probe.close)
-            review_timer = root.after(0, review_when_ready)
+            # OpenAI-Codex_SourceCode01: an obsolete callback must not observe a later modal.
+            review_active = True
             try:
+                review_timer = root.after(0, review_when_ready)
                 button.invoke()
             finally:
+                review_active = False
                 if review_timer is not None:
                     try:
                         root.after_cancel(review_timer)
                     except tk.TclError:
                         pass
         if read_probe is not None and state["failure"] is None:
+            if not dismissed or state[dialog_counter] != dialogs_before + 1:
+                _check(False, stage, reload_diagnostic(timed_out=False))
             read_probe.require_review()
         _check(state["failure"] is None, stage, f"{stage}_CALLBACK_FAILED")
         _check(state[dialog_counter] == dialogs_before + 1, stage,

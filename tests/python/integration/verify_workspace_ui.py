@@ -508,6 +508,174 @@ def rows_in_steps_view(view) -> tuple[tuple, ...]:
     )
 
 
+def verify_narrow_workspace_dialog(
+    root, panel, action, title, *, content_class, action_labels, inspect_content,
+) -> None:
+    """Use the real dialog and leave it from its content with Escape."""
+    existing = set(root.winfo_children())
+    button = panel.action_buttons[action]
+    reveal_actions = not button.winfo_viewable()
+    if reveal_actions:
+        click(panel._more_actions_button, root, "workspace_narrow_actions_unreachable")
+
+    def opened():
+        return [
+            widget for widget in root.winfo_children()
+            if widget not in existing and widget.winfo_class() == "Toplevel"
+            and widget.title() == title
+        ]
+
+    try:
+        click(button, root, "workspace_narrow_dialog_button_unreachable")
+        wait_until(root, lambda: len(opened()) == 1 and opened()[0].winfo_viewable(),
+                   "workspace_narrow_dialog_not_visible")
+        dialog = opened()[0]
+        dialog.geometry("352x336+24+36")
+        wait_until(root, lambda: (dialog.winfo_width(), dialog.winfo_height()) == (352, 336),
+                   "workspace_narrow_dialog_geometry_mismatch")
+        controls = [
+            find_button(dialog, label, stage="workspace_narrow_dialog_action")
+            for label in action_labels
+        ]
+        for control in controls:
+            x, y = control.winfo_rootx(), control.winfo_rooty()
+            width, height = control.winfo_width(), control.winfo_height()
+            require(control.instate(("!disabled",)) and width > 1 and height > 1
+                    and 0 <= x and 0 <= y and x + width <= dialog.winfo_screenwidth()
+                    and y + height <= dialog.winfo_screenheight(),
+                    "workspace_narrow_dialog_action_unreachable")
+            ancestor = control.master
+            while ancestor is not None:
+                left, top = ancestor.winfo_rootx(), ancestor.winfo_rooty()
+                require(ancestor.winfo_viewable() and left <= x and top <= y
+                        and x + width <= left + ancestor.winfo_width()
+                        and y + height <= top + ancestor.winfo_height(),
+                        "workspace_narrow_dialog_action_clipped")
+                if ancestor is dialog:
+                    break
+                ancestor = ancestor.master
+            require(ancestor is dialog, "workspace_narrow_dialog_action_outside_owner")
+
+        content = [
+            widget for widget in walk_widgets(dialog)
+            if widget.winfo_class() == content_class and widget.winfo_viewable()
+            and widget.winfo_toplevel() is dialog
+        ]
+        require(len(content) == 1, "workspace_narrow_dialog_content_missing")
+        view = content[0]
+        inspect_content(view)
+        view.focus_force()
+        wait_until(root, lambda: root.focus_get() is view, "workspace_narrow_dialog_keyboard_focus")
+        view.event_generate("<KeyPress-Escape>", when="tail")
+        wait_until(root, lambda: not dialog.winfo_exists(), "workspace_narrow_dialog_escape_failed")
+        require(root.winfo_viewable(), "workspace_narrow_dialog_closed_owner")
+    finally:
+        for dialog in opened():
+            dialog.destroy()
+        if reveal_actions and panel._extra_actions.winfo_viewable():
+            panel._more_actions_button.invoke()
+            pump(root)
+
+
+def verify_narrow_draft_compare(root, panel, state, path, draft, history, game_id) -> None:
+    before = path.read_bytes()
+    steps = tuple(history.for_game(game_id))
+
+    def inspect_diff(view):
+        lines = view.get("1.0", "end-1c").splitlines()
+        require(str(view.cget("state")) == "disabled"
+                and lines[:2] == [f"--- disk/{path.name}", f"+++ draft/{path.name}"]
+                and f"+{draft.rstrip()}" in lines,
+                "workspace_narrow_compare_draft_mismatch")
+
+    verify_narrow_workspace_dialog(
+        root, panel, "Compare draft", "Draft differences — current file to editor",
+        content_class="Text", action_labels=("Close",), inspect_content=inspect_diff,
+    )
+    require(panel._current_state() is state and panel._is_dirty(state)
+            and panel._editor_text(state) == draft and path.read_bytes() == before
+            and tuple(history.for_game(game_id)) == steps, "workspace_narrow_compare_draft_changed")
+
+
+def verify_multiselect_context_dismissal(root, panel, game_root, paths, history, game_id) -> None:
+    # OpenAI-Codex_SourceCode05: use Tk's nonblocking X11 menu path on the hosted display.
+    if sys.platform != "linux" or root.tk.call("tk", "windowingsystem") != "x11":
+        return
+    tree = panel.tree
+    if not tree.winfo_viewable():
+        click(panel._tree_view_button, root, "workspace_context_tree_unreachable")
+    iids = []
+    for path in paths:
+        matches = [iid for iid, view in panel.path_by_iid.items() if view == (game_root, path, False)]
+        require(len(matches) == 1, "workspace_context_fixture_row_missing")
+        iids.append(matches[0])
+
+    pointer_row, focused_row = iids
+    tree.selection_set(*iids)
+    tree.focus(focused_row)
+    for iid in iids:
+        tree.see(iid)
+    tree.focus_force()
+    wait_until(root, lambda: root.focus_get() is tree, "workspace_context_tree_focus_missing")
+    selected = tree.selection()
+    require(set(selected) == set(iids) and tree.focus() == focused_row
+            and not panel.selection_mode_var.get() and panel.active_root == game_root,
+            "workspace_context_multiselect_missing")
+
+    def unchanged():
+        return (tree.selection() == selected and tree.focus() == focused_row
+                and panel.active_root == game_root)
+
+    before = (panel.editor_tabs.tabs(), panel.editor_tabs.select(), tuple(history.for_game(game_id)))
+    hashes = tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in paths)
+    bounds = tree.bbox(pointer_row, "#0")
+    require(bool(bounds), "workspace_context_pointer_row_not_visible")
+    left, top, width, height = bounds
+    x = max(0, left) + 4
+    y = top + height // 2
+    require(left <= x < left + width and x < tree.winfo_width() and 0 <= y < tree.winfo_height()
+            and tree.identify_row(y) == pointer_row, "workspace_context_pointer_row_clipped")
+
+    invocations = (
+        ("<Button-3>", {"x": x, "y": y, "rootx": tree.winfo_rootx() + x, "rooty": tree.winfo_rooty() + y}),
+        ("<Shift-KeyPress-F10>", {}),
+    )
+    with patch.object(
+        panel, "_invoke_deferred_context_action",
+        side_effect=VerificationFailure("workspace_context_action_dispatched"),
+    ) as dispatch:
+        for sequence, options in invocations:
+            menu = None
+
+            def is_posted():
+                candidate = getattr(panel, "context_menu", None)
+                return candidate is not None and candidate.winfo_ismapped()
+
+            try:
+                tree.event_generate(sequence, when="tail", **options)
+                wait_until(root, is_posted, "workspace_context_menu_not_posted")
+                menu = panel.context_menu
+                require(unchanged() and menu.winfo_parent() == str(tree),
+                        "workspace_context_menu_changed_selection")
+                wait_until(root, lambda: root.focus_get() is menu, "workspace_context_menu_focus_missing")
+                menu.event_generate("<KeyPress-Escape>", when="tail")
+                wait_until(
+                    root, lambda: not menu.winfo_ismapped() and panel.context_menu is None
+                    and root.focus_get() is tree, "workspace_context_escape_did_not_restore_focus",
+                )
+                require(unchanged() and dispatch.call_count == 0
+                        and (panel.editor_tabs.tabs(), panel.editor_tabs.select(), tuple(history.for_game(game_id)))
+                        == before, "workspace_context_dismissal_changed_workspace")
+            finally:
+                cleanup = menu if menu is not None else getattr(panel, "context_menu", None)
+                if cleanup is not None and cleanup.winfo_exists():
+                    if cleanup.winfo_ismapped():
+                        cleanup.tk.call("tk::MenuUnpost", str(cleanup))
+                    cleanup.destroy()
+    require(tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in paths) == hashes,
+            "workspace_context_dismissal_changed_file_bytes")
+
+
 def verify_folder_recovery(root, panel, dialogs, game_root, game_id, history) -> None:
     """Exercise both destructive prompts against files owned by the hosted fixture."""
     from shadowplayer_worker.workspace import learning_workspace
@@ -570,6 +738,19 @@ def verify_folder_recovery(root, panel, dialogs, game_root, game_id, history) ->
         and len(new_items) == 1 and new_items[0]["relative_path"] == folder.name,
         "recovery_acceptance_not_saved_or_recorded",
     )
+
+    def inspect_recovery(tree):
+        require(folder.name in tuple(tree.item(iid, "text") for iid in tree.get_children("")),
+                "workspace_narrow_recycle_item_missing")
+
+    verify_narrow_workspace_dialog(
+        root, panel, "Recycle bin…", f"Recycle bin — {game_root.name}",
+        content_class="Treeview", action_labels=("Restore selected", "Close"),
+        inspect_content=inspect_recovery,
+    )
+    require(not folder.exists() and tuple(history.for_game(game_id)) == steps_before + new_steps
+            and workspace.list_recoverable_deletions(game_root) == recovery_after,
+            "workspace_narrow_recycle_close_changed_data")
 
     click(panel.action_buttons["Undo delete"], root, "recovery_undo_button_unreachable")
     require(
@@ -687,6 +868,281 @@ def verify_workspace_zip_inspection(root, host, fixture_parent: Path) -> None:
             and panel.tree.selection() == (iid,) and panel.active_root == game_root
             and panel.step_history is None, "workspace_zip_inspection_changed_model_or_workspace")
     dialogs.check_consumed()
+
+
+def verify_workspace_responsive_import(root, fixture_parent: Path) -> None:
+    """Verify the shared import dialog with an actual Tk main thread and file workers."""
+    # OpenAI-Codex_SourceCode05
+    from threading import Event, get_ident
+    import tkinter as tk
+    from tkinter import ttk
+
+    from shadowplayer_worker.app import learning_import_ui, learning_workspace_ui
+    from shadowplayer_worker.app.locale_import import text as import_text
+    from shadowplayer_worker.workspace import learning_workspace as workspace
+    from shadowplayer_worker.workspace.learning_workspace_store import game_identity
+
+    fixture = fixture_parent.resolve(strict=True) / "responsive-import"
+    fixture.mkdir()
+    source_root = fixture / "sources"
+    source_root.mkdir()
+    (source_root / "examples").mkdir()
+    payloads = {
+        "sample.json": b'{"sample":1}\n',
+        "rows.jsonl": b'{"sample":2}\n',
+        "examples/extra.json": b'{"sample":3}\n',
+    }
+    for relative, payload in payloads.items():
+        with (source_root / relative).open("xb") as stream:
+            stream.write(payload)
+
+    game_root = fixture / "workspace"
+    game_root.mkdir()
+    cancelled_folder = game_root / "cancelled"
+    approved_folder = game_root / "approved"
+    for folder in (cancelled_folder, approved_folder):
+        folder.mkdir()
+    sources = tuple(source_root / name for name in ("sample.json", "rows.jsonl", "examples"))
+    expected_tree = {
+        "examples": None,
+        **{relative: hashlib.sha256(payload).hexdigest() for relative, payload in payloads.items()},
+    }
+
+    def snapshot(folder):
+        entries = {}
+        for path in folder.rglob("*"):
+            require(not path.is_symlink(), "workspace_import_fixture_link")
+            relative = path.relative_to(folder).as_posix()
+            entries[relative] = None if path.is_dir() else hashlib.sha256(path.read_bytes()).hexdigest()
+        return entries
+
+    owner = tk.Toplevel(root)
+    owner.title("ShadowPlayer synthetic import acceptance")
+    owner.geometry(f"{min(900, root.winfo_screenwidth() - 40)}x"
+                   f"{min(640, root.winfo_screenheight() - 80)}+18+18")
+    host = ttk.Frame(owner)
+    host.pack(fill="both", expand=True)
+    dialogs = ControlledDialogs()
+    panel = None
+    main_thread = get_ident()
+    game_id = game_identity(game_root)
+    real_plan = workspace.plan_import_entries
+    real_commit = workspace.execute_import_plan
+
+    pause_calls = []
+
+    def pause_before_dialog():
+        pause_calls.append(True)
+        return True
+
+    def forbid_package_load(_path):
+        raise VerificationFailure("workspace_import_called_package_load")
+
+    def steps():
+        return () if panel.step_history is None else tuple(panel.step_history.for_game(game_id))
+
+    def dialog_window():
+        window = owner.children.get("learning_import_dialog")
+        return window if window is not None and window.winfo_exists() else None
+
+    def select_destination(folder):
+        matches = [iid for iid, view in panel.path_by_iid.items() if view == (game_root, folder, True)]
+        require(len(matches) == 1, "workspace_import_destination_row_missing")
+        iid = matches[0]
+        panel.tree.see(iid)
+        panel.tree.selection_set(iid)
+        panel.tree.event_generate("<<TreeviewSelect>>")
+        pump(root)
+        require(panel.tree.winfo_viewable() and bool(panel.tree.bbox(iid))
+                and panel._target_folder() == folder, "workspace_import_destination_not_selected")
+
+    def run_attempt(destination, *, approve):
+        select_destination(destination)
+        before = steps()
+        initial_pauses = len(pause_calls)
+        plan_ready, release_plan, plan_finished = Event(), Event(), Event()
+        commit_ready, release_commit = Event(), Event()
+        callback_failure = None
+        phase = "preflight"
+        pending = None
+        deadline = time.monotonic() + 3.0
+
+        def plan_import(*args, **kwargs):
+            require(get_ident() != main_thread, "workspace_import_preflight_on_tk_thread")
+            plan = real_plan(*args, **kwargs)
+            if not plan_ready.is_set():
+                plan_ready.set()
+                try:
+                    require(release_plan.wait(2.0), "workspace_import_preflight_heartbeat_missing")
+                finally:
+                    plan_finished.set()
+            return plan
+
+        def commit_import(plan):
+            require(get_ident() != main_thread, "workspace_import_commit_on_tk_thread")
+            require(approve and plan.destination == destination and not commit_ready.is_set(),
+                    "workspace_import_unapproved_or_duplicate_commit")
+            commit_ready.set()
+            require(release_commit.wait(2.0), "workspace_import_commit_heartbeat_missing")
+            return real_commit(plan)
+
+        def drive():
+            nonlocal pending, phase, callback_failure
+            pending = None
+            try:
+                require(time.monotonic() < deadline, "workspace_import_dialog_phase_timeout")
+                dialog = dialog_window()
+                if dialog is not None and dialog.winfo_viewable():
+                    body = dialog.children["body"]
+                    actions = body.children["actions"]
+                    confirm, cancel = actions.children["confirm"], actions.children["cancel"]
+                    status, progress = body.children["status"], body.children["progress"]
+                    if (phase == "preflight" and plan_ready.is_set() and progress.winfo_viewable()
+                            and dialog.focus_get() is cancel):
+                        require(str(status.cget("text")) == import_text("Checking items to import…")
+                                and not plan_finished.is_set() and not commit_ready.is_set()
+                                and confirm.instate(("disabled",)) and cancel.instate(("!disabled",))
+                                and str(cancel.cget("default")) == "active"
+                                and dialog.grab_current() is dialog,
+                                "workspace_import_preflight_controls_invalid")
+                        if not approve:
+                            phase = "cancelled"
+                            cancel.event_generate("<KeyPress-Escape>", when="tail")
+                            return
+                        phase = "review"
+                        release_plan.set()
+                    elif (phase == "review" and confirm.winfo_viewable()
+                          and confirm.instate(("!disabled",))):
+                        summary = body.children["summary"]
+                        expected_summary = [
+                            import_text("Destination: {0}", destination),
+                            import_text("Items: {0} · Files: {1} · Bytes: {2}",
+                                        len(sources), len(payloads), sum(map(len, payloads.values()))),
+                            import_text("Sources stay in place. Existing items will not be overwritten."),
+                        ]
+                        expected_summary.extend(import_text("Source: {0}\nCopy to: {1}", source,
+                                                            destination / source.name)
+                                                for source in sources)
+                        require(summary.winfo_viewable() and str(summary.cget("state")) == "disabled"
+                                and bool(summary.cget("yscrollcommand"))
+                                and body.children["summary_scroll"].winfo_viewable()
+                                and summary.get("1.0", "end-1c") == "\n\n".join(expected_summary)
+                                and dialog.focus_get() is cancel and not commit_ready.is_set()
+                                and not snapshot(destination) and steps() == before,
+                                "workspace_import_review_mismatch")
+                        phase = "commit"
+                        confirm.invoke()
+                    elif phase == "commit" and commit_ready.is_set() and progress.winfo_viewable():
+                        require(str(status.cget("text")) == import_text("Copying reviewed items…")
+                                and confirm.instate(("disabled",)) and cancel.instate(("disabled",))
+                                and panel.import_in_progress and not snapshot(destination)
+                                and steps() == before, "workspace_import_copy_controls_invalid")
+                        close = dialog.protocol("WM_DELETE_WINDOW")
+                        require(bool(close), "workspace_import_copy_close_handler_missing")
+                        dialog.tk.call(close)
+                        require(dialog_window() is dialog and panel.import_in_progress
+                                and not release_commit.is_set(), "workspace_import_closed_during_copy")
+                        phase = "copied"
+                        release_commit.set()
+                        return
+                pending = owner.after(10, drive)
+            except Exception as error:
+                callback_failure = error
+                release_plan.set()
+                release_commit.set()
+                dialog = dialog_window()
+                if dialog is not None:
+                    dialog.destroy()
+
+        try:
+            with (
+                patch.object(workspace, "plan_import_entries", new=plan_import),
+                patch.object(workspace, "execute_import_plan", new=commit_import),
+            ):
+                pending = owner.after(0, drive)
+                result = panel.handle_drop(sources)
+                cancelled_while_held = plan_ready.is_set() and not plan_finished.is_set()
+                outcome_status = panel.status_var.get()
+                if not approve and callback_failure is None:
+                    require(result is False and cancelled_while_held
+                            and learning_import_ui.import_in_progress() is True
+                            and not panel.import_in_progress and dialog_window() is None,
+                            "workspace_import_retry_slot_not_held")
+                    pause_count = len(pause_calls)
+                    with patch.object(
+                        dialogs, "askopenfilenames", create=True,
+                        side_effect=VerificationFailure("workspace_import_retry_opened_chooser"),
+                    ) as chooser:
+                        panel.import_file_dialog()
+                    require(chooser.call_count == 0 and len(pause_calls) == pause_count
+                            and learning_import_ui.import_in_progress() is True and not commit_ready.is_set()
+                            and dialog_window() is None and steps() == before
+                            and not snapshot(destination) and snapshot(source_root) == expected_tree
+                            and panel.status_var.get()
+                            == import_text("Another learning import is in progress. Wait for it to finish."),
+                            "workspace_import_retry_changed_state")
+        finally:
+            if pending is not None:
+                owner.after_cancel(pending)
+            release_plan.set()
+            release_commit.set()
+            wait_until(root, lambda: learning_import_ui.import_in_progress() is False,
+                       "workspace_import_worker_not_released")
+        if callback_failure is not None:
+            raise callback_failure
+        require(dialog_window() is None and not panel.import_in_progress and result is approve
+                and len(pause_calls) == initial_pauses + 1,
+                "workspace_import_outcome_mismatch")
+        if approve:
+            new_steps = steps()[len(before):]
+            require(phase == "copied" and commit_ready.is_set() and len(new_steps) == 1
+                    and new_steps[0].action == "import_items" and new_steps[0].scope == "saved"
+                    and new_steps[0].target == destination.relative_to(game_root).as_posix()
+                    and new_steps[0].count == len(sources), "workspace_import_step_mismatch")
+        else:
+            require(phase == "cancelled" and cancelled_while_held and not commit_ready.is_set()
+                    and not snapshot(destination) and steps() == before
+                    and outcome_status
+                    == import_text("Import cancelled; sources and workspace files were unchanged."),
+                    "workspace_import_escape_changed_data_or_steps")
+
+    try:
+        with patch.object(learning_workspace_ui, "NativeFileDropTarget", NoNativeDropTarget):
+            panel = learning_workspace_ui.LearningWorkspacePanel(
+                host, tk, ttk, dialogs, dialogs, dialogs, forbid_package_load,
+                before_file_dialog=pause_before_dialog,
+            )
+        pump(root)
+        owner.focus_force()
+
+        def owner_has_focus():
+            focused = owner.focus_displayof()
+            return focused is not None and focused.winfo_toplevel() is owner
+
+        wait_until(root, owner_has_focus, "workspace_import_host_focus_missing")
+        dialogs.expect_directory("Select a local game or learning-data folder", str(game_root))
+        click(find_button(panel.path_entry.master, "Add game folder…", stage="workspace_import_add_root"),
+              root, "workspace_import_add_root_unreachable")
+        if not panel.tree.winfo_viewable():
+            click(panel._tree_view_button, root, "workspace_import_tree_unreachable")
+
+        run_attempt(cancelled_folder, approve=False)
+        run_attempt(approved_folder, approve=True)
+        require(snapshot(source_root) == expected_tree and snapshot(approved_folder) == expected_tree
+                and not snapshot(cancelled_folder), "workspace_import_copied_or_source_hashes_mismatch")
+        published = {view[1] for view in panel.path_by_iid.values() if view[0] == game_root}
+        require(panel.active_root == game_root and panel._target_folder() == approved_folder
+                and panel._selected_views() == ((game_root, approved_folder, True),)
+                and {approved_folder / relative for relative in expected_tree} <= published
+                and not any(cancelled_folder in path.parents for path in published)
+                and panel.status_var.get() == import_text(
+                    "Imported {0} item(s) into {1}; sources remain in place.", len(sources), approved_folder,
+                ), "workspace_import_tree_publication_mismatch")
+        dialogs.check_consumed()
+    finally:
+        if panel is not None:
+            panel.file_drop_target.detach()
+        owner.destroy()
 
 
 def run_hosted_ui_acceptance(runner_temp: str) -> None:
@@ -828,6 +1284,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             require(panel._editor_text(state_a) == first_text
                     and panel._is_dirty(state_a) and file_a.read_bytes() == b"",
                     "workspace_pane_switch_lost_draft")
+            verify_narrow_draft_compare(root, panel, state_a, file_a, first_text, history, game_a)
         finally:
             root.geometry(original_geometry)
             pump(root, 50)
@@ -1460,6 +1917,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             "reconnected_game_data_crossed_roots",
         )
         verify_folder_recovery(root, panel, dialogs, root_a, game_a, fresh_history)
+        verify_multiselect_context_dismissal(root, panel, root_a, (file_a, file_json), fresh_history, game_a)
         require(
             not (
                 dialogs.directories or dialogs.strings or dialogs.open_files
@@ -1474,6 +1932,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         panel.shell.destroy()
         root.update_idletasks()
         verify_workspace_zip_inspection(root, host, base)
+        verify_workspace_responsive_import(root, base)
         if callback_errors:
             raise VerificationFailure("tk_callback_exception", callback_errors[0][1])
     finally:
@@ -1507,6 +1966,7 @@ def main() -> int:
     print("WORKSPACE_UI_CHECK:sqlite_crud_cancel_failure_paging_reload")
     print("WORKSPACE_UI_CHECK:unicode_workspace_session_reopen_persistence")
     print("WORKSPACE_ZIP_INSPECT_OK synthetic=1 readonly=1")
+    print("WORKSPACE_UI_CHECK:background_import_cancel_and_commit")
     print("WORKSPACE_UI_OK")
     return 0
 

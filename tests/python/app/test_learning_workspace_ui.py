@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import os
 from pathlib import Path
+import re
 import sys
 import sqlite3
 import tempfile
@@ -117,6 +118,9 @@ class FakeWidget:
         return None
 
     def geometry(self, *_args):
+        return None
+
+    def resizable(self, *_args):
         return None
 
 
@@ -245,6 +249,78 @@ class FakeTree(FakeWidget):
 
     def see(self, _iid):
         return None
+
+
+class FakeImportTree(FakeTree):
+    def __init__(self):
+        super().__init__()
+        self.parents = {}
+        self.deleted_batch_sizes = []
+        self.idle_callbacks = {}
+        self.idle_serial = 0
+        self.cancelled_idle = []
+        self.destroy_bindings = {}
+        self.destroy_serial = 0
+
+    def insert(self, parent, index, *, iid, **kwargs):
+        self.parents[iid] = parent
+        super().insert(parent, index, iid=iid, **kwargs)
+
+    def detach(self, iid):
+        self.parents[iid] = None
+
+    def set_children(self, parent, *iids):
+        for child in self.get_children(parent):
+            self.detach(child)
+        for iid in iids:
+            self.parents[iid] = parent
+
+    def get_children(self, item=""):
+        return tuple(iid for iid, parent in self.parents.items() if parent == item)
+
+    def delete(self, *items):
+        self.deleted_batch_sizes.append(len(items))
+        pending = list(items)
+        for item in pending:
+            pending.extend(self.get_children(item))
+        for item in pending:
+            self.parents.pop(item, None)
+        super().delete(*pending)
+
+    def bind(self, sequence, callback, add=None):
+        if sequence != "<Destroy>":
+            return super().bind(sequence, callback, add)
+        self.destroy_serial += 1
+        binding = f"destroy-{self.destroy_serial}"
+        self.destroy_bindings[binding] = callback
+        return binding
+
+    def unbind(self, sequence, binding):
+        assert sequence == "<Destroy>"
+        del self.destroy_bindings[binding]
+
+    def destroy(self):
+        super().destroy()
+        for callback in tuple(self.destroy_bindings.values()):
+            callback(SimpleNamespace(widget=self))
+        self.destroy_bindings.clear()
+
+    def after_idle(self, callback):
+        self.idle_serial += 1
+        token = f"idle-{self.idle_serial}"
+        self.idle_callbacks[token] = callback
+        return token
+
+    def after_cancel(self, token):
+        self.cancelled_idle.append(token)
+        del self.idle_callbacks[token]
+
+    def run_next_idle(self):
+        self.idle_callbacks.pop(next(iter(self.idle_callbacks)))()
+
+    def run_idle_callbacks(self):
+        while self.idle_callbacks:
+            self.run_next_idle()
 
 
 class FakeNotebook(FakeWidget):
@@ -1925,6 +2001,418 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         panel._update_controls = lambda: None
         return panel
 
+    # OpenAI-Codex_SourceCode02
+    def _import_panel(self, root, pause):
+        panel = self._root_tree_panel(root)
+        panel.tree = FakeImportTree()
+        panel.shell = FakeWidget()
+        panel.shell.winfo_viewable = panel.shell.winfo_exists
+        panel.editor_tabs = FakeNotebook()
+        panel.tk = FakeToolkit
+        panel._visible_pane = "tree"
+        panel._parent = lambda: panel.shell
+        panel.status_var = FakeVariable()
+        panel.before_file_dialog = pause
+        panel._record_paths_step = Mock(return_value=object())
+        return panel
+
+    @staticmethod
+    def _complete_workspace_import(_parent, **operation):
+        plan = operation["preflight"]()
+        assert operation["confirm_context"](plan) is True
+        targets = operation["commit"](plan)
+        operation["on_committed"](plan, targets)
+        for _ in operation["publish"](operation["scan"]()):
+            pass
+        return targets
+
+    def test_workspace_file_folder_and_drop_use_one_approved_transaction_each(self):
+        from shadowplayer_worker.app import learning_import_ui, locale_import
+
+        for entry in ("files", "folder", "drop"):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                root = base / "game"
+                root.mkdir()
+                first = base / "first.json"
+                second = base / "second.jsonl"
+                first.write_bytes(b'{"one":1}')
+                second.write_bytes(b'{"two":2}\n')
+                folder = base / "folder"
+                folder.mkdir()
+                (folder / "child.json").write_bytes(b'{"child":3}')
+                paused = Mock(return_value=True)
+                panel = self._import_panel(root, paused)
+                panel.refresh_tree(select_root=root)
+                panel.filedialog = SimpleNamespace(
+                    askopenfilenames=Mock(return_value=(str(first), str(second))),
+                    askdirectory=Mock(return_value=str(folder)),
+                )
+                with (
+                    patch.object(learning_import_ui, "run_import_dialog",
+                                 side_effect=self._complete_workspace_import) as run,
+                    patch.object(locale_import, "text", side_effect=lambda key, *args: key.format(*args)),
+                    patch.object(workspace, "execute_import_plan", wraps=workspace.execute_import_plan) as commit,
+                ):
+                    if entry == "files":
+                        panel.import_file_dialog()
+                        panel.filedialog.askopenfilenames.assert_called_once()
+                    elif entry == "folder":
+                        panel.import_folder_dialog()
+                        panel.filedialog.askdirectory.assert_called_once()
+                    else:
+                        self.assertIs(panel.handle_drop((first, second)), True)
+
+                paused.assert_called_once()
+                run.assert_called_once()
+                commit.assert_called_once()
+                callbacks = run.call_args.kwargs
+                self.assertIs(callbacks["preflight"].func, workspace_ui._plan_workspace_import)
+                self.assertIs(callbacks["commit"].func, workspace_ui._commit_workspace_import)
+                self.assertIs(callbacks["scan"].func, workspace_ui._scan_workspace_tree)
+                self.assertEqual(callbacks["preflight"].args[-1], (root,))
+                self.assertIs(type(callbacks["preflight"].args[2]), tuple)
+                count = 1 if entry == "folder" else 2
+                target = "folder" if entry == "folder" else "."
+                paths = (folder,) if entry == "folder" else (first, second)
+                panel._record_paths_step.assert_called_once_with(
+                    "import_items", root, tuple((str(path), path.name) for path in paths),
+                    count=count, target=target,
+                )
+                if entry == "folder":
+                    self.assertEqual((root / "folder" / "child.json").read_bytes(), b'{"child":3}')
+                else:
+                    self.assertEqual((root / first.name).read_bytes(), first.read_bytes())
+                    self.assertEqual((root / second.name).read_bytes(), second.read_bytes())
+                self.assertEqual(panel._selected_views(), ((root, root, True),))
+                self.assertIsNone(panel._import_context)
+
+    # OpenAI-Codex_SourceCode02
+    def test_workspace_import_success_keeps_the_limited_scan_notice(self):
+        from shadowplayer_worker.app import learning_import_ui
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = base / "synthetic-game"
+            root.mkdir()
+            source = base / "sample.json"
+            source.write_bytes(b"{}")
+            panel = self._import_panel(root, Mock(return_value=True))
+            limited = workspace.WorkspaceListing((), skipped_links=2, skipped_sensitive=1, truncated=True)
+            with (
+                patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", "en-US"),
+                patch.object(learning_import_ui, "run_import_dialog",
+                             side_effect=self._complete_workspace_import),
+                patch.object(workspace, "scan_workspace", return_value=limited) as scan,
+            ):
+                self.assertIs(panel.handle_drop((source,)), True)
+
+            scan.assert_called_once_with(root, query="", filter_kind="all", sort_by="name", limit=5_000)
+            panel._record_paths_step.assert_called_once()
+            self.assertEqual((root / source.name).read_bytes(), b"{}")
+            self.assertEqual(
+                panel.status_var.get(),
+                f"Imported 1 item(s) into {root}; sources remain in place. "
+                "Skipped 2 inaccessible or linked entries; "
+                "Skipped 1 protected secret or credential paths; "
+                "Scan limit reached for synthetic-game.",
+            )
+
+    def test_workspace_import_retry_waits_for_cancelled_preflight_without_opening_picker(self):
+        from threading import Lock
+
+        from shadowplayer_worker.app import learning_import_ui, locale_import
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = base / "game"
+            root.mkdir()
+            source = base / "sample.json"
+            source.write_bytes(b"{}")
+            pause = Mock(return_value=True)
+            panel = self._import_panel(root, pause)
+            chooser = Mock(return_value=(str(source),))
+            panel.filedialog = SimpleNamespace(askopenfilenames=chooser)
+            simulated_slot = Lock()
+
+            def cancel_dialog(_parent, **_operation):
+                self.assertTrue(simulated_slot.acquire(blocking=False))
+                return None
+
+            with (
+                patch.object(learning_import_ui, "import_in_progress", side_effect=simulated_slot.locked),
+                patch.object(learning_import_ui, "run_import_dialog", side_effect=cancel_dialog) as run,
+                patch.object(locale_import, "text", side_effect=lambda key, *args: key.format(*args)),
+            ):
+                panel.import_file_dialog()
+                self.assertFalse(panel.import_in_progress)
+                self.assertTrue(simulated_slot.locked())
+                self.assertIn("cancelled", panel.status_var.get())
+
+                panel.import_file_dialog()
+                chooser.assert_called_once()
+                pause.assert_called_once()
+                run.assert_called_once()
+                self.assertEqual(
+                    panel.status_var.get(), "Another learning import is in progress. Wait for it to finish.",
+                )
+
+                simulated_slot.release()
+                chooser.return_value = ()
+                panel.import_file_dialog()
+                self.assertEqual(chooser.call_count, 2)
+                self.assertEqual(pause.call_count, 2)
+                run.assert_called_once()
+
+            panel._record_paths_step.assert_not_called()
+            self.assertEqual(tuple(root.iterdir()), ())
+
+    def test_workspace_import_cancel_source_change_and_other_root_do_not_write(self):
+        from shadowplayer_worker.app import learning_import_ui, locale_import
+
+        for outcome in ("cancel", "source change", "other root"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                root, other = base / "game", base / "other-game"
+                root.mkdir()
+                other.mkdir()
+                source = (other if outcome == "other root" else base) / "file.json"
+                original = b'{"value":1}'
+                source.write_bytes(original)
+                panel = self._import_panel(root, Mock(return_value=True))
+                panel.roots.append(other)
+
+                def drive(_parent, **operation):
+                    reviewed = operation["preflight"]()
+                    if outcome == "cancel":
+                        return None
+                    self.assertTrue(operation["confirm_context"](reviewed))
+                    source.write_bytes(b'{"value":2}')
+                    return operation["commit"](reviewed)
+
+                with (
+                    patch.object(learning_import_ui, "run_import_dialog", side_effect=drive),
+                    patch.object(locale_import, "text", side_effect=lambda key, *args: key.format(*args)),
+                    patch.object(workspace, "execute_import_plan", wraps=workspace.execute_import_plan) as commit,
+                ):
+                    self.assertIs(panel.handle_drop((source,)), False)
+
+                commit.assert_not_called()
+                panel._record_paths_step.assert_not_called()
+                self.assertEqual(tuple(root.iterdir()), ())
+                expected = b'{"value":2}' if outcome == "source change" else original
+                self.assertEqual(source.read_bytes(), expected)
+                self.assertIn({
+                    "cancel": "cancelled", "source change": "preview changed", "other root": "another open game",
+                }[outcome], panel.status_var.get())
+
+    def test_workspace_import_rejects_replaced_destination_with_the_same_path(self):
+        from shadowplayer_worker.app import learning_import_ui, locale_import
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = base / "game"
+            folder = root / "destination"
+            folder.mkdir(parents=True)
+            source = base / "sample.json"
+            source.write_bytes(b"{}")
+            panel = self._import_panel(root, Mock(return_value=True))
+            panel.refresh_tree(select_root=root)
+            panel.tree.selection_set("0|destination")
+
+            def drive(_parent, **operation):
+                reviewed = operation["preflight"]()
+                self.assertTrue(operation["confirm_context"](reviewed))
+                folder.rename(root / "prior-destination")
+                folder.mkdir()
+                self.assertTrue(operation["current"]())
+                return operation["commit"](reviewed)
+
+            with (
+                patch.object(learning_import_ui, "run_import_dialog", side_effect=drive),
+                patch.object(locale_import, "text", side_effect=lambda key, *args: key.format(*args)),
+                patch.object(workspace, "execute_import_plan", wraps=workspace.execute_import_plan) as commit,
+            ):
+                self.assertIs(panel.handle_drop((source,)), False)
+
+            commit.assert_not_called()
+            panel._record_paths_step.assert_not_called()
+            self.assertEqual(tuple(folder.iterdir()), ())
+            self.assertEqual(tuple((root / "prior-destination").iterdir()), ())
+            self.assertIn("preview changed", panel.status_var.get())
+
+    def test_workspace_import_blocks_reentry_close_and_changed_confirmation_context(self):
+        from shadowplayer_worker.app import learning_import_ui, locale_import
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = base / "game"
+            root.mkdir()
+            source = base / "sample.json"
+            source.write_bytes(b"{}")
+            paused = Mock(return_value=True)
+            panel = self._import_panel(root, paused)
+
+            def drive(_parent, **operation):
+                reviewed = operation["preflight"]()
+                self.assertTrue(panel.import_in_progress)
+                self.assertIs(panel.handle_drop((source,)), False)
+                self.assertIs(panel.confirm_pending_changes(), False)
+                self.assertIs(panel.confirm_pending_close(), False)
+                panel.close_root()
+                self.assertEqual(panel.roots, [root])
+                self.assertIs(operation["current"](), True)
+                panel.query_var.set("changed")
+                panel.query_var.set("")
+                self.assertIs(operation["current"](), False)
+                with self.assertRaises(workspace.WorkspaceConflict):
+                    operation["confirm_context"](reviewed)
+                return None
+
+            with (
+                patch.object(learning_import_ui, "run_import_dialog", side_effect=drive) as run,
+                patch.object(locale_import, "text", side_effect=lambda key, *args: key.format(*args)),
+            ):
+                self.assertIs(panel.handle_drop((source,)), False)
+
+            paused.assert_called_once()
+            run.assert_called_once()
+            panel._record_paths_step.assert_not_called()
+            self.assertEqual(tuple(root.iterdir()), ())
+            self.assertIn("view changed", panel.status_var.get())
+            self.assertFalse(panel.query_var.traces)
+            self.assertFalse(panel.import_in_progress)
+
+    def test_workspace_import_reports_committed_step_and_refresh_failures_as_success(self):
+        from shadowplayer_worker.app import learning_import_ui, locale_import
+
+        class SavedWarning(ValueError):
+            def __init__(self, targets):
+                self.targets = targets
+
+        for failure in ("Step", "scan", "publish", "stale view"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                root = base / "game"
+                root.mkdir()
+                source = base / "sample.json"
+                source.write_bytes(b"{}")
+                panel = self._import_panel(root, Mock(return_value=True))
+                if failure == "Step":
+                    panel._record_paths_step.return_value = None
+
+                def drive(_parent, **operation):
+                    reviewed = operation["preflight"]()
+                    self.assertTrue(operation["confirm_context"](reviewed))
+                    targets = operation["commit"](reviewed)
+                    try:
+                        if failure == "stale view":
+                            panel.scope_var.set("All open roots")
+                            self.assertIs(operation["current"](), False)
+                        operation["on_committed"](reviewed, targets)
+                        if failure == "scan":
+                            with patch.object(workspace, "scan_workspace", side_effect=OSError("scan failed")):
+                                operation["scan"]()
+                        else:
+                            scanned = operation["scan"]()
+                            if failure == "publish":
+                                with patch.object(panel.tree, "set_children", side_effect=RuntimeError("publish failed")):
+                                    for _ in operation["publish"](scanned):
+                                        pass
+                            else:
+                                operation["publish"](scanned)
+                    except (RuntimeError, OSError, ValueError):
+                        raise SavedWarning(targets) from None
+                    self.fail("The simulated post-commit failure did not occur")
+
+                with (
+                    patch.object(learning_import_ui, "ImportCommittedWarning", SavedWarning),
+                    patch.object(learning_import_ui, "run_import_dialog", side_effect=drive),
+                    patch.object(locale_import, "text", side_effect=lambda key, *args: key.format(*args)),
+                    patch.object(workspace, "execute_import_plan", wraps=workspace.execute_import_plan) as commit,
+                ):
+                    self.assertIs(panel.handle_drop((source,)), True)
+
+                commit.assert_called_once()
+                panel._record_paths_step.assert_called_once()
+                self.assertEqual((root / source.name).read_bytes(), b"{}")
+                self.assertIn("Copies are saved. Review Steps", panel.status_var.get())
+                self.assertEqual(panel.tree.get_children(""), ())
+
+    def test_import_tree_prepares_bounded_hidden_rows_and_discards_stale_view(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            panel = self._import_panel(root, Mock(return_value=True))
+            panel.refresh_tree(select_root=root)
+            tree = panel.tree
+            context = workspace_ui._WorkspaceImportContext(panel)
+            panel._import_context = context
+            entries = tuple(
+                ("", workspace.WorkspaceEntry(f"{index}.json", root / f"{index}.json", False, 2, 0))
+                for index in range(130)
+            )
+            listing = workspace.WorkspaceListing((), 0, False)
+            scan = ((root, listing, entries),)
+            iterator = panel._render_workspace_tree(
+                (root,), scan, root, prefix="candidate:", import_context=context,
+            )
+
+            next(iterator)
+            self.assertEqual(len(tree.rows), 65)
+            self.assertEqual(tree.get_children(""), ("root:0",))
+            self.assertEqual(tree.selection(), ("root:0",))
+            panel.query_var.set("stale")
+            with self.assertRaises(workspace.WorkspaceConflict):
+                for _ in iterator:
+                    pass
+            tree.run_idle_callbacks()
+            self.assertEqual(tuple(tree.rows), ("root:0",))
+            self.assertEqual(panel.path_by_iid, {"root:0": (root, root, True)})
+            self.assertLessEqual(max(tree.deleted_batch_sizes), 64)
+            self.assertFalse(tree.idle_callbacks)
+            self.assertFalse(tree.destroy_bindings)
+
+    def test_destroy_cancels_pending_detached_cleanup_without_requeueing(self):
+        for first_batch_completed in (False, True):
+            with self.subTest(first_batch_completed=first_batch_completed):
+                panel = self._import_panel(Path("synthetic-root"), Mock())
+                tree = panel.tree
+                rows = tuple(f"detached-{index}" for index in range(130))
+                for iid in rows:
+                    tree.insert("", "end", iid=iid)
+                    tree.detach(iid)
+                panel._discard_detached_rows(tree, iter(rows))
+                teardown, = tree.destroy_bindings.values()
+                teardown(SimpleNamespace(widget=FakeWidget()))
+                self.assertEqual(tree.cancelled_idle, [])
+                if first_batch_completed:
+                    tree.run_next_idle()
+
+                (token, callback), = tree.idle_callbacks.items()
+                tree.destroy()
+                self.assertEqual(tree.cancelled_idle, [token])
+                self.assertFalse(tree.idle_callbacks)
+                self.assertFalse(tree.destroy_bindings)
+                callback()  # A callback already delivered during teardown must remain inert.
+                self.assertEqual(tree.deleted_batch_sizes, [64] if first_batch_completed else [])
+                self.assertFalse(tree.idle_callbacks)
+
+    def test_destroy_during_detached_cleanup_does_not_queue_another_batch(self):
+        panel = self._import_panel(Path("synthetic-root"), Mock())
+        tree = panel.tree
+
+        def delete_and_destroy(*items):
+            self.assertEqual(len(items), 64)
+            tree.destroy()
+
+        with patch.object(tree, "delete", side_effect=delete_and_destroy) as delete:
+            panel._discard_detached_rows(tree, iter(str(index) for index in range(65)))
+            tree.run_next_idle()
+
+        delete.assert_called_once()
+        self.assertFalse(tree.idle_callbacks)
+        self.assertFalse(tree.destroy_bindings)
+
     def test_refresh_keeps_focused_row_and_selection_by_path_when_iids_shift(self):
         with tempfile.TemporaryDirectory() as directory:
             parent = Path(directory).resolve()
@@ -2026,6 +2514,80 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         self.assertEqual(panel.tree.selection(), (first,))
         self.assertEqual(panel.checked_paths, checked_before)
         self.assertEqual(panel._set_status.call_count, 2)
+
+    # OpenAI-Codex_SourceCode02
+    def test_right_click_on_selected_range_preserves_it_until_a_current_command(self):
+        root = Path("synthetic-game")
+        panel = self._root_tree_panel(root)
+        panel._current_state = Mock(return_value=None)
+        panel._tree_selection_changed = Mock()
+        selected = ("one", "two")
+        for iid in selected:
+            panel.tree.insert("", "end", iid=iid)
+            panel.path_by_iid[iid] = (root, root / f"{iid}.json", False)
+        panel.tree.selection_set(*selected)
+        panel.tree.focus("two")
+        panel.tree.identify_row = Mock(return_value="one")
+        idle = []
+        panel.tree.after_idle = idle.append
+        menus = [Mock(), Mock(), Mock()]
+        panel.tk = SimpleNamespace(Menu=Mock(side_effect=menus))
+        labels = (
+            "Open selected", "New JSON/JSONL…", "New folder…", "Rename…", "Move…",
+            "Import file…", "Import folder…", "Export file…", "Export folder…",
+            "Delete to recovery…", "Undo delete",
+        )
+        panel.action_buttons = {label: Mock() for label in labels}
+        panel.buttons = {button: Mock(return_value=True) for button in panel.action_buttons.values()}
+        open_button = panel.action_buttons["Open selected"]
+        clicked = SimpleNamespace(y=9, x_root=25, y_root=32)
+
+        self.assertEqual(panel._show_context_menu(clicked), "break")
+        self.assertEqual(panel.tree.selection(), selected)
+        self.assertEqual(panel.tree.focus(), "two")
+        panel._tree_selection_changed.assert_not_called()
+        self.assertEqual(menus[0].bind.call_args.args[0], "<Unmap>")
+        menus[0].bind.call_args.args[1](SimpleNamespace(widget=menus[0]))
+        idle.pop(0)()
+        dismissed_command = menus[0].add_command.call_args_list[0].kwargs["command"]
+        dismissed_command()
+        open_button.invoke.assert_not_called()
+        self.assertEqual(panel.tree.selection(), selected)
+        self.assertEqual(panel.tree.focus(), "two")
+
+        self.assertEqual(panel._show_context_menu(clicked), "break")
+        command = menus[1].add_command.call_args_list[0].kwargs["command"]
+        panel.tree.focus("one")
+        command()
+        panel.tree.focus("two")
+        panel.tree.selection_set("two")
+        command()
+        open_button.invoke.assert_not_called()
+        panel.tree.selection_set(*selected)
+        menus[1].bind.call_args.args[1](SimpleNamespace(widget=menus[1]))
+        command()  # Native menus can unpost immediately before invoking the chosen command.
+        idle.pop(0)()
+        open_button.invoke.assert_called_once()
+        panel._tree_selection_changed.assert_called_once_with()
+        self.assertEqual(panel.tree.selection(), ("one",))
+        self.assertEqual(panel.tree.focus(), "one")
+        command()
+        open_button.invoke.assert_called_once()
+
+        panel.tree.insert("", "end", iid="outside")
+        panel.path_by_iid["outside"] = (root, root / "outside.json", False)
+        panel.tree.selection_set(*selected)
+        panel.tree.identify_row.return_value = "outside"
+        self.assertEqual(panel._show_context_menu(clicked), "break")
+        self.assertEqual(panel.tree.selection(), ("outside",))
+        self.assertEqual(panel.tree.focus(), "outside")
+        self.assertEqual(menus[2].add_command.call_args_list[0].kwargs["command"], open_button.invoke)
+
+        panel.tree.selection_set(*selected)
+        panel.tree.identify_row.return_value = ""
+        self.assertEqual(panel._show_context_menu(clicked), "break")
+        self.assertEqual(panel.tree.selection(), ())
+        self.assertEqual(panel.tk.Menu.call_count, 3)
 
     # OpenAI-Codex_SourceCode03
     def test_details_wrapper_is_explicitly_excluded_from_native_focus_order(self):
@@ -2201,6 +2763,149 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                     self.assertEqual(tree.selection(), ("recovery-1",))
             listing.assert_not_called()
             restore.assert_not_called()
+
+    def test_workspace_dialogs_fit_verified_work_area_and_stack_translated_actions(self):
+        from shadowplayer_worker.app import window_placement
+
+        class SizedDialog(FakeDialog):
+            def __init__(self, parent):
+                super().__init__()
+                self.tk = parent.tk
+
+            def geometry(self, value):
+                self.placement = value
+
+            def minsize(self, width, height):
+                self.minimum = width, height
+
+        root = Path("synthetic-game")
+        parent = FakeWidget()
+        parent.tk = SimpleNamespace(call=lambda *args: "win32" if args[0] == "tk" else "8.6.14")
+        panel = self._root_tree_panel(root)
+        panel._parent = lambda: parent
+        panel._current_state = lambda: {"document": SimpleNamespace(root=root, path=root / "draft.json")}
+        panel._editor_text = lambda _state: '{"draft":true}'
+        panel._record_paths_step = Mock()
+        panel.refresh_tree = Mock()
+        dialogs, lists, labels, frames, buttons, scrollbars = [], [], [], [], [], []
+
+        def make(factory, collection):
+            def create(*args, **kwargs):
+                item = factory(*args, **kwargs)
+                collection.append(item)
+                return item
+            return create
+
+        panel.tk = SimpleNamespace(Toplevel=make(SizedDialog, dialogs), Text=FakeText, StringVar=FakeVariable)
+        panel.ttk = SimpleNamespace(
+            Treeview=make(FakeTree, lists), Label=make(FakeWidget, labels), Frame=make(FakeWidget, frames),
+            Button=make(FakeButton, buttons), Scrollbar=make(FakeWidget, scrollbars),
+        )
+        item = {
+            "relative_path": "draft.json", "bucket_id": "synthetic",
+            "is_directory": False, "deleted_ns": 1,
+        }
+        codes = (
+            ("en-US", "Close", "Restore selected"), ("en-GB", "Close", "Restore selected"),
+            ("zh-HK", "關閉", "還原所選項目"), ("zh-TW", "關閉", "還原所選項目"),
+            ("zh-CN", "关闭", "还原所选项目"),
+        )
+        area = (-1000, 30, -600, 480)
+        with (
+            patch.object(window_placement, "sys", SimpleNamespace(platform="win32")),
+            patch.object(window_placement, "_windows_settings_work_area", return_value=(area, (16, 30))),
+            patch.object(workspace, "open_document", return_value=SimpleNamespace(text="{}")),
+            patch.object(workspace, "list_recoverable_deletions", return_value=(item,)),
+            patch.object(workspace, "restore_recoverable_item", return_value=root / "draft.json") as restore,
+        ):
+            for code, close_text, restore_text in codes:
+                with self.subTest(code=code), patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", code):
+                    panel.compare_current()
+                    panel.open_recycle_bin()
+                    compare, recycle = dialogs[-2:]
+                    compare_close, restore_button, recycle_close = buttons[-3:]
+                    for dialog in (compare, recycle):
+                        match = re.fullmatch(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", dialog.placement)
+                        self.assertIsNotNone(match)
+                        width, height, x, y = map(int, match.groups())
+                        self.assertLessEqual(area[0], x)
+                        self.assertLessEqual(area[1], y)
+                        self.assertLessEqual(x + width + 16, area[2])
+                        self.assertLessEqual(y + height + 30, area[3])
+                        self.assertEqual(dialog.minimum, (320, 320))
+                    self.assertEqual(compare_close.options["text"], close_text)
+                    self.assertEqual(restore_button.options["text"], restore_text)
+                    self.assertEqual(recycle_close.options["text"], close_text)
+                    actions = frames[-1]
+                    actions.winfo_width = lambda: 220
+                    restore_button.winfo_reqwidth = lambda: 150
+                    recycle_close.winfo_reqwidth = lambda: 110
+                    actions.bindings["<Configure>"](SimpleNamespace())
+                    self.assertEqual((restore_button.grid_options["row"], recycle_close.grid_options["row"]), (0, 1))
+                    self.assertLess(actions.grid_options["row"], scrollbars[-1].grid_options["row"])
+                    self.assertIn("xscrollcommand", lists[-1].options)
+                    labels[-1].bindings["<Configure>"](SimpleNamespace(width=200))
+                    self.assertEqual(labels[-1].options["wraplength"], 196)
+                    self.assertEqual(compare.bindings["<Escape>"](SimpleNamespace()), "break")
+                    self.assertTrue(compare.destroyed)
+
+            restore.assert_not_called()
+            lists[-1].selection_set("recovery-0")
+            buttons[-2].invoke()
+            restore.assert_called_once_with(root, "synthetic", "draft.json")
+            panel._record_paths_step.assert_called_once()
+            buttons[-1].invoke()
+            self.assertTrue(dialogs[-1].destroyed)
+
+    def test_workspace_dialog_borrows_existing_linux_geometry_provider(self):
+        from shadowplayer_worker.app import window_placement
+
+        panel = self._root_tree_panel(Path("synthetic-game"))
+        panel.tk = SimpleNamespace(Toplevel=Mock(return_value=FakeDialog()))
+        parent = FakeWidget()
+        panel._parent = lambda: parent
+        adapter = object()
+        panel._linux_work_area_api = adapter
+        with patch.object(window_placement, "configure_settings_dialog") as configure:
+            dialog = panel._open_workspace_dialog("Synthetic dialog")
+        configure.assert_called_once_with(parent, dialog, linux_api=adapter)
+
+    def test_workspace_model_readiness_follows_the_selected_runtime_strategy(self):
+        panel = self._root_tree_panel(Path("synthetic-game"))
+        model = SimpleNamespace(sample_count=2, ready=True)
+        samples = ((0.0, None, None, -0.5), (1.0, None, None, 1))
+        model.trained_samples = lambda: samples
+        model.recorded_samples = lambda: samples
+        panel.get_model = lambda: model
+        panel.get_model_source = lambda: "path/to/synthetic.zip"
+        panel.get_temporal_model = lambda: SimpleNamespace(to_dict=lambda: {"algorithm": "test-temporal"})
+        panel.get_temporal_runtime_policy = lambda: None
+        panel.get_active_strategy = lambda: "Temporal"
+
+        for code, state in (("en-US", "Unavailable"), ("en-GB", "Unavailable"),
+                            ("zh-HK", "不可用"), ("zh-TW", "不可用"), ("zh-CN", "不可用")):
+            with self.subTest(code=code), patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", code):
+                message = panel._active_model_message()
+                self.assertEqual(message[2], ("unavailable (Temporal is selected; no fallback is used)",))
+                self.assertEqual(message[4], ("Unavailable",))
+                description = panel._active_model_description()
+                self.assertIn(f" · {state} · ", description)
+                self.assertIn("synthetic.zip", description)
+
+        with patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", "en-US"):
+            model.ready = False
+            panel.get_temporal_runtime_policy = lambda: object()
+            temporal = panel._active_model_description()
+            self.assertIn("+test-temporal", temporal)
+            self.assertIn("2 samples · ready · source synthetic.zip", temporal)
+            self.assertIn("left/neutral/right 1/0/1", temporal)
+            panel.get_active_strategy = lambda: "PlayStyle"
+            self.assertIn("2 samples · not trained / insufficient action diversity",
+                          panel._active_model_description())
+            panel.get_active_strategy = lambda: "Temporal"
+            panel.get_model = lambda: None
+            panel.get_temporal_runtime_policy = lambda: None
+            self.assertIn("0 samples · Unavailable", panel._active_model_description())
 
     def _zip_inspection_panel(self, root, archive):
         panel = self._root_tree_panel(root)

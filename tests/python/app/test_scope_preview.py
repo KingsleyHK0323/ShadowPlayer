@@ -3133,6 +3133,59 @@ class ScopeTests(unittest.TestCase):
             self.assertNotIn("navigate_to_page", options)
             self.assertIn(ast.unparse(options[None]), expected)
 
+    def test_learning_workspace_receives_live_temporal_and_platform_dependencies(self):
+        # OpenAI-Codex_SourceCode03
+        source = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(source.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        bindings = [
+            (index, node) for index, node in enumerate(main.body)
+            if isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "LearningWorkspacePanel"
+        ]
+        self.assertEqual(len(bindings), 1)
+        panel_index, binding = bindings[0]
+        initialized = {
+            target.id for node in main.body[:panel_index] if isinstance(node, ast.Assign)
+            for target in node.targets if isinstance(target, ast.Name)
+        }
+        self.assertTrue({"linux_api", "temporal_runtime_policy"}.issubset(initialized))
+        construct_workspace = compile(ast.Module(body=[binding], type_ignores=[]), str(source), "exec")
+
+        for linux_api in (None, object()):
+            with self.subTest(has_linux_api=linux_api is not None):
+                panel = Mock()
+                strategy = Mock()
+                strategy.get.return_value = "Temporal"
+                metadata = object()
+                namespace = {
+                    "LearningWorkspacePanel": panel,
+                    "learning_content": object(),
+                    "tk": object(),
+                    "ttk": object(),
+                    "messagebox": object(),
+                    "filedialog": object(),
+                    "simpledialog": object(),
+                    "linux_api": linux_api,
+                    "imitation_strategy": strategy,
+                    "temporal_policy": metadata,
+                    "temporal_runtime_policy": None,
+                }
+                exec(construct_workspace, namespace)
+                panel.assert_called_once()
+                options = panel.call_args.kwargs
+                self.assertIs(options["linux_api"], linux_api)
+                self.assertIs(options["get_temporal_model"](), metadata)
+                runtime_policy = options["get_temporal_runtime_policy"]
+                self.assertIsNone(runtime_policy())
+                for current in (object(), object(), None):
+                    namespace["temporal_runtime_policy"] = current
+                    self.assertIs(runtime_policy(), current)
+                    self.assertEqual(options["get_active_strategy"](), "Temporal")
+                strategy.set.assert_not_called()
+
     def test_home_review_zip_button_selects_workspace_only_after_navigation(self):
         # OpenAI-Codex_SourceCode03: exercise the production Home commands and guarded route.
         source = Path(scope_module.__file__)
@@ -8423,6 +8476,7 @@ class ScopeTests(unittest.TestCase):
         return namespace["bind_app_close"]()
 
     def test_main_close_discloses_only_unsaved_or_in_progress_learning(self):
+        # OpenAI-Codex_SourceCode03: an import blocks closing before any draft is touched.
         from shadowplayer_worker.app.learning_close import LearningSaveHistory, learning_fingerprint
         from shadowplayer_worker.app.visual_close import VisualSaveHistory, VisualSaveSnapshot
 
@@ -8454,6 +8508,10 @@ class ScopeTests(unittest.TestCase):
             "stale learning": untrained,
             "stale workspace": untrained,
             "reentrant close": untrained,
+            "import active": (),
+            "import starts during learning confirmation": untrained,
+            "import starts during workspace confirmation": (),
+            "workspace not initialized": (),
             "loaded": (),
             "exported": (),
             "partial export": ("The saved ZIP does not include the current round status or AI annotation modes.",),
@@ -8483,7 +8541,8 @@ class ScopeTests(unittest.TestCase):
                         )
                     else:
                         history.observe_load(checkpoint)
-                elif details and scenario not in ("active", "unverified") and not scenario.startswith("visual "):
+                elif (scenario in ("import active", "workspace not initialized")
+                      or (details and scenario not in ("active", "unverified") and not scenario.startswith("visual "))):
                     model.record(0, 0, 25, -1)
 
                 project = VisualTeachingProject()
@@ -8505,6 +8564,8 @@ class ScopeTests(unittest.TestCase):
 
                 root = SimpleNamespace(winfo_exists=lambda: 1, destroy=Mock())
                 workspace = Mock(confirm_pending_close=Mock(return_value=True))
+                if scenario.startswith("import "):
+                    workspace.import_in_progress = scenario == "import active"
                 prompt = Mock(return_value=True)
                 translate = Mock(side_effect=lambda key: key)
                 namespace = dict(
@@ -8517,7 +8578,8 @@ class ScopeTests(unittest.TestCase):
                     learning_fingerprint=learning_fingerprint,
                     learning_model_row_snapshot=learning_model_row_snapshot,
                     typed_export_state_digest=scope_module.typed_export_state_digest,
-                    frame_search_page_revision=0, workspace_panel=workspace,
+                    frame_search_page_revision=0,
+                    workspace_panel=None if scenario == "workspace not initialized" else workspace,
                     close_confirmation_active=[False], native_messagebox=SimpleNamespace(askokcancel=prompt),
                     language=SimpleNamespace(text=translate), update_state=Mock(),
                     visual_projects=projects, visual_save_history=visual_history,
@@ -8535,6 +8597,8 @@ class ScopeTests(unittest.TestCase):
                 def confirm_learning(*_args, **_kwargs):
                     if scenario == "stale learning":
                         model.record(1, 10, 25, 1)
+                    if scenario == "import starts during learning confirmation":
+                        workspace.import_in_progress = True
                     if scenario in ("visual changed", "visual unknown changed"):
                         project.replace_examples(self._visual_checkpoint_rows("Edited"))
                     if scenario == "visual unknown replaced":
@@ -8550,6 +8614,8 @@ class ScopeTests(unittest.TestCase):
                         model.record(1, 10, 25, 1)
                     if scenario == "visual workspace changed":
                         project.replace_examples(self._visual_checkpoint_rows("Edited"))
+                    if scenario == "import starts during workspace confirmation":
+                        workspace.import_in_progress = True
                     return True
 
                 prompt.side_effect = confirm_learning
@@ -8569,12 +8635,14 @@ class ScopeTests(unittest.TestCase):
                 denied_before_workspace = (
                     "unsaved cancel", "stale learning", "reentrant close", "visual cancel",
                     "visual changed", "visual unknown changed", "visual unknown replaced",
+                    "import active", "import starts during learning confirmation", "workspace not initialized",
                 )
                 if scenario in denied_before_workspace:
                     workspace.confirm_pending_close.assert_not_called()
                 else:
                     workspace.confirm_pending_close.assert_called_once_with()
-                if scenario in (*denied_before_workspace, "stale workspace", "visual workspace changed"):
+                if scenario in (*denied_before_workspace, "stale workspace", "visual workspace changed",
+                                "import starts during workspace confirmation"):
                     root.destroy.assert_not_called()
                     namespace["update_state"].stop.assert_not_called()
                     namespace["clear"].assert_not_called()
@@ -8588,16 +8656,20 @@ class ScopeTests(unittest.TestCase):
 
         for scenario in ("cancel", "truthy", "stale prompt", "learning cancel", "stale learning",
                          "visual cancel", "stale visual", "workspace cancel", "stale workspace",
+                         "import active", "import starts during notice", "import starts during learning",
+                         "import starts during workspace", "workspace replaced during notice",
                          "storage failed", "success"):
             with self.subTest(scenario=scenario):
                 calls = []
                 draft = "unsaved synthetic draft"
                 workspace = Mock()
                 workspace.draft_text = draft
+                if scenario.startswith("import "):
+                    workspace.import_in_progress = scenario == "import active"
                 root = SimpleNamespace(winfo_exists=lambda: 1)
                 notice_path = object()
                 model = PlayStyle()
-                if scenario in ("learning cancel", "stale learning"):
+                if scenario in ("learning cancel", "stale learning", "import active", "import starts during learning"):
                     model.record(0, 0, 25, -1)
                 visual = VisualTeachingProject()
                 visual_projects = {}
@@ -8628,6 +8700,10 @@ class ScopeTests(unittest.TestCase):
                     calls.append("notice")
                     if scenario == "stale prompt":
                         namespace["frame_search_page_revision"] += 1
+                    if scenario == "import starts during notice":
+                        workspace.import_in_progress = True
+                    if scenario == "workspace replaced during notice":
+                        namespace["workspace_panel"] = Mock(import_in_progress=False)
                     return {"cancel": False, "truthy": 1}.get(scenario, True)
 
                 def confirm_learning(*_args, **_kwargs):
@@ -8636,12 +8712,16 @@ class ScopeTests(unittest.TestCase):
                         model.record(1, 10, 25, 1)
                     if scenario == "stale visual":
                         visual.replace_examples(self._visual_checkpoint_rows("Edited"))
+                    if scenario == "import starts during learning":
+                        workspace.import_in_progress = True
                     return scenario not in ("learning cancel", "visual cancel")
 
                 def confirm_workspace():
                     calls.append("workspace")
                     if scenario == "stale workspace":
                         namespace["frame_search_page_revision"] += 1
+                    if scenario == "import starts during workspace":
+                        workspace.import_in_progress = True
                     return scenario != "workspace cancel"
 
                 def invalidate(_path):
@@ -8658,19 +8738,27 @@ class ScopeTests(unittest.TestCase):
                 )
                 _close, withdraw = self._bind_app_close(namespace)
                 withdraw()
-                self.assertEqual(namespace["messagebox"].askyesno.call_args.kwargs,
-                                 {"parent": root, "default": "no"})
+                if scenario == "import active":
+                    namespace["messagebox"].askyesno.assert_not_called()
+                else:
+                    self.assertEqual(namespace["messagebox"].askyesno.call_args.kwargs,
+                                     {"parent": root, "default": "no"})
                 workspace.confirm_pending_changes.assert_not_called()
                 self.assertEqual(workspace.draft_text, draft)
-                if scenario in ("cancel", "truthy", "stale prompt"):
+                if scenario == "import active":
+                    self.assertEqual(calls, [])
+                    namespace["native_messagebox"].askokcancel.assert_not_called()
+                    workspace.confirm_pending_close.assert_not_called()
+                elif scenario in ("cancel", "truthy", "stale prompt", "import starts during notice",
+                                  "workspace replaced during notice"):
                     self.assertEqual(calls, ["notice"])
                     workspace.confirm_pending_close.assert_not_called()
-                elif scenario in ("learning cancel", "stale learning"):
+                elif scenario in ("learning cancel", "stale learning", "import starts during learning"):
                     self.assertEqual(calls, ["notice", "learning"])
                     workspace.confirm_pending_close.assert_not_called()
                     self.assertEqual(namespace["native_messagebox"].askokcancel.call_args.kwargs,
                                      {"parent": root, "default": "cancel"})
-                    self.assertEqual(model.sample_count, 1 if scenario == "learning cancel" else 2)
+                    self.assertEqual(model.sample_count, 2 if scenario == "stale learning" else 1)
                 elif scenario in ("visual cancel", "stale visual"):
                     self.assertEqual(calls, ["notice", "learning"])
                     workspace.confirm_pending_close.assert_not_called()
@@ -8681,7 +8769,7 @@ class ScopeTests(unittest.TestCase):
                     self.assertEqual(visual.examples, self._visual_checkpoint_rows(
                         "Menu" if scenario == "visual cancel" else "Edited",
                     ))
-                elif scenario in ("workspace cancel", "stale workspace"):
+                elif scenario in ("workspace cancel", "stale workspace", "import starts during workspace"):
                     self.assertEqual(calls, ["notice", "workspace"])
                 else:
                     expected = ["notice", "workspace", "disk"]
@@ -8700,6 +8788,7 @@ class ScopeTests(unittest.TestCase):
                     namespace["messagebox"].showerror.assert_not_called()
                 if scenario not in ("storage failed", "success"):
                     namespace["invalidate_notice_decision"].assert_not_called()
+                self.assertEqual(namespace["close_confirmation_active"], [False])
 
     def test_ai_request_review_callbacks_fail_closed_and_send_once(self):
         # Exercise the real callback with an in-memory scheduler and transport.
