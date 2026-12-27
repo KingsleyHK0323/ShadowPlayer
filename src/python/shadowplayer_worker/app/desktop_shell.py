@@ -14,7 +14,14 @@ from shadowplayer_worker.privacy import privacy_notice
 
 # Signature: OpenAI-Codex_SourceCode05
 # Signature: OpenAI-Codex_SourceCode04
+# Signature: OpenAI-Codex_SourceCode03
 
+_NAVIGATION_FOCUS_KEYS = ("Up", "Down", "Home", "End")
+_TK_LOCK_MASK = 0x0002
+_TK_ADDITIONAL_LOCK_MASKS = {
+    "win32": 0x0008 | 0x0020,  # Tk uses Mod1 for Num Lock and Mod3 for Scroll Lock.
+    "x11": 0x0010,  # The default XKB map uses Mod2 for Num Lock.
+}
 _BUTTON_METRIC_TEXT = "MMMMMMMMMMMMMMMM"
 _SIDEBAR_PAD_X = (8, 4)
 _SIDEBAR_PADDING = 8
@@ -254,6 +261,8 @@ class DesktopShell:
             )
             button.pack(fill="x", pady=2)
             self.nav_buttons[page] = button
+            for key in _NAVIGATION_FOCUS_KEYS:
+                button.bind(f"<KeyPress-{key}>", self._move_navigation_focus, add="+")
             if page in navigation_icons.PATHS:
                 self._nav_icon_pages[button] = page
             self.localize(button, label, self._language)
@@ -520,6 +529,49 @@ class DesktopShell:
         # Keep keyboard activation on navigation, including the initial page.
         focus_target = self.nav_buttons[page] if self._nav_visible else self._nav_toggle
         focus_target.focus_set()
+
+    def _move_navigation_focus(self, event):
+        """Move focus among page buttons and let the existing FocusIn handler reveal it."""
+        if not self._nav_visible or event.keysym not in _NAVIGATION_FOCUS_KEYS:
+            return None
+        widget = event.widget
+        try:
+            if event.state & ~_TK_LOCK_MASK:
+                windowing_system = self.root.tk.call("tk", "windowingsystem")
+                lock_mask = _TK_LOCK_MASK | _TK_ADDITIONAL_LOCK_MASKS.get(windowing_system, 0)
+                if event.state & ~lock_mask:
+                    return None
+            if (
+                self.root.focus_get() is not widget
+                or widget.winfo_toplevel() is not self.root
+                or self.root.grab_current() is not None
+            ):
+                return None
+            buttons = [
+                button for button in self.nav_buttons.values()
+                if button.winfo_viewable() and not button.instate(("disabled",))
+            ]
+            if widget not in buttons:
+                return None
+            canvas = self._nav_canvas
+            left, top = canvas.winfo_rootx(), canvas.winfo_rooty()
+            x, y = widget.winfo_rootx(), widget.winfo_rooty()
+            if (
+                x + widget.winfo_width() <= left or x >= left + canvas.winfo_width()
+                or y + widget.winfo_height() <= top or y >= top + canvas.winfo_height()
+            ):
+                return None
+            if event.keysym == "Home":
+                index = 0
+            elif event.keysym == "End":
+                index = len(buttons) - 1
+            else:
+                index = buttons.index(widget) + (-1 if event.keysym == "Up" else 1)
+            if 0 <= index < len(buttons) and buttons[index] is not widget:
+                buttons[index].focus_set()
+        except (KeyError, tk.TclError):
+            return None
+        return "break"
 
     def _on_focus(self, event):
         widget = event.widget

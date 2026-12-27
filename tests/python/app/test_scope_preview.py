@@ -3144,6 +3144,10 @@ class ScopeTests(unittest.TestCase):
                      and isinstance(node.iter, ast.Tuple)
                      and any(ast.unparse(item.elts[0]) == "'3. Review & Export ZIP'"
                              for item in node.iter.elts if isinstance(item, ast.Tuple)))
+        # OpenAI-Codex_SourceCode05: include the separately constructed Teach link in the real bindings.
+        teach_link = next(node for node in main.body if isinstance(node, ast.Assign)
+                          and any(isinstance(target, ast.Name) and target.id == "home_teach_link"
+                                  for target in node.targets))
         workspace = "workspace-frame"
         tabs = Mock()
         current_tab = ["visual-teaching-projects"]
@@ -3155,10 +3159,22 @@ class ScopeTests(unittest.TestCase):
 
         tabs.select.side_effect = select
         navigate = Mock()
-        env = dict(active_page="home", show_page=navigate, learning_tabs=tabs,
-                   learning_content=workspace)
-        exec(compile(ast.Module(body=[route], type_ignores=[]), str(source), "exec"), env)
-        commands = dict(eval(compile(ast.Expression(steps.iter), str(source), "eval"), env))
+        localize = Mock()
+        button = Mock(side_effect=lambda _parent, *, command: SimpleNamespace(invoke=command, pack=Mock()))
+        env = dict(
+            active_page="home", show_page=navigate, learning_tabs=tabs, learning_content=workspace,
+            home_learning_card=object(), ttk=SimpleNamespace(Button=button),
+            desktop_shell=SimpleNamespace(localize=localize),
+            language=SimpleNamespace(current=lambda: "en-US"),
+        )
+        bindings = ast.Module(body=[route, teach_link, steps], type_ignores=[])
+        exec(compile(bindings, str(source), "exec"), env)
+        navigate.assert_not_called()
+        self.assertEqual(
+            [entry.args[1] for entry in localize.call_args_list],
+            ["1. Teach", "2. Imitate", "3. Review & Export ZIP"],
+        )
+        commands = {entry.args[1]: entry.args[0].invoke for entry in localize.call_args_list}
         teach, imitate = commands["1. Teach"], commands["2. Imitate"]
         review = commands["3. Review & Export ZIP"]
         teach()

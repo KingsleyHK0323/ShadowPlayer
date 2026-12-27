@@ -388,12 +388,63 @@ def reveal(root, widget, *, focus=False, target="CONTROL"):
             raise ShellCheckFailure(stage, code, root, target=target, geometry=bounds)
 
 
+# OpenAI-Codex_SourceCode02
+def _check_home_navigation_keys(root, nav):
+    """Move focus through the owned sidebar while Home stays selected."""
+    stage = "SHELL_NAVIGATION"
+    pages = tuple(nav)  # _navigation_pages preserves APP_PAGE_IDS order.
+    home = nav["home"]
+
+    def require_focused_page(page):
+        control = nav[page]
+        if root.focus_get() is not control or control.winfo_toplevel() is not root:
+            raise ShellCheckFailure(stage, "NAV_KEY_FOCUS_MISMATCH", root)
+        ancestor = control.master
+        while ancestor is not None:
+            inset = _canvas_inset(ancestor) if ancestor.winfo_class() == "Canvas" else 0
+            if not _inside(control, ancestor, inset=inset):
+                raise ShellCheckFailure(stage, "NAV_KEY_FOCUS_CLIPPED", root)
+            ancestor = ancestor.master
+        selected = tuple(key for key, item in nav.items() if str(item.cget("style")) == SELECTED_STYLE)
+        if selected != ("home",):
+            raise ShellCheckFailure(stage, "NAV_KEY_CHANGED_PAGE", root)
+        return control
+
+    previous_focus = root.focus_get()
+    if previous_focus is None or previous_focus.winfo_toplevel() is not root:
+        root.focus_force()  # Activate only the hosted test's own Tk toplevel.
+    home.focus_set()
+    _layout_update(root)
+    focused = require_focused_page("home")
+
+    # Tk reports Num Lock as Mod1 on Windows and as Mod2 on the hosted X11 keymap.
+    windowing_system = root.tk.call("tk", "windowingsystem")
+    num_lock_state = {"win32": 0x0008, "x11": 0x0010}.get(windowing_system)
+    if num_lock_state is None:
+        raise ShellCheckFailure(stage, "NAV_KEY_WINDOWING_SYSTEM_UNSUPPORTED", root)
+
+    steps = [("Down", page) for page in pages[1:-2]]
+    steps.extend((("End", pages[-1]), ("Up", pages[-2]), ("Home", pages[0])))
+    for index, (key, page) in enumerate(steps):
+        # The first Down uses the ordinary arrow keysym with a synthetic lock mask.
+        state = num_lock_state if index == 0 else 0
+        focused.event_generate(f"<KeyPress-{key}>", when="tail", state=state)
+        _layout_update(root)
+        focused = require_focused_page(page)
+
+    if (previous_focus is not None and previous_focus is not home
+            and previous_focus.winfo_toplevel() is root and previous_focus.winfo_viewable()):
+        previous_focus.focus_set()
+        _layout_update(root)
+
+
 def check_home_steps(root, labels, step_labels=HOME_STEPS):
     nav = _navigation_pages(root, labels)
     open_navigation(root, nav["home"])
     reveal(root, nav["home"], target="HOME_NAV")
     nav["home"].invoke()
     root.update()
+    _check_home_navigation_keys(root, nav)
     for step, destination, target_code in zip(
         step_labels, ("teach", "imitate", "learning_data"),
         ("HOME_TEACH", "HOME_IMITATE", "HOME_LEARNING_DATA"), strict=True,

@@ -3,8 +3,9 @@
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
@@ -228,6 +229,7 @@ class DesktopShellGeometryTests(unittest.TestCase):
                 text=shell_text("Expand navigation", "zh-TW"),
             )
 
+    # OpenAI-Codex_SourceCode03
     def test_sidebar_navigation_buttons_use_the_sizing_probes_natural_width(self):
         labels = {
             "home": "Home", "monitor": "Game Monitor", "teach": "Teach", "imitate": "Imitate",
@@ -246,9 +248,16 @@ class DesktopShellGeometryTests(unittest.TestCase):
                            Label=Mock(), Scrollbar=Mock()),
             patch.object(desktop_shell.tk, "Canvas", Mock()),
         ):
-            shell = desktop_shell.DesktopShell(Mock(), labels, on_page=Mock(),
+            root = Mock()
+            shell = desktop_shell.DesktopShell(root, labels, on_page=Mock(),
                                                on_settings=Mock(), on_profile=Mock())
 
+        key_bindings = [
+            call(f"<KeyPress-{key}>", shell._move_navigation_focus, add="+")
+            for key in ("Up", "Down", "Home", "End")
+        ]
+        self.assertEqual([binding.args[0] for binding in root.bind.call_args_list],
+                         ["<FocusIn>", "<Configure>"])
         probe, probe_options = controls[desktop_shell._BUTTON_METRIC_TEXT]
         self.assertIs(probe, shell._button_sizing_probe)
         self.assertEqual(probe_options["width"], 0)
@@ -258,12 +267,15 @@ class DesktopShellGeometryTests(unittest.TestCase):
                 self.assertIs(button, shell.nav_buttons[page])
                 self.assertEqual(options["width"], probe_options["width"])
                 button.pack.assert_called_once_with(fill="x", pady=2)
+                self.assertEqual(button.bind.call_args_list, key_bindings)
         settings, settings_options = controls["Settings"]
         self.assertEqual(settings_options["width"], probe_options["width"])
         settings.pack.assert_called_once_with(fill="x", pady=(8, 2))
         profile, profile_options = controls["KingsleyHK0323  ↗"]
         self.assertEqual(profile_options["width"], probe_options["width"])
         profile.pack.assert_called_once_with(fill="x", pady=2)
+        for widget in (settings, profile, probe):
+            widget.bind.assert_not_called()
 
     # OpenAI-Codex_SourceCode01
     def test_only_root_and_shell_configures_refresh_theme_before_navigation(self):
@@ -747,6 +759,152 @@ class DesktopShellGeometryTests(unittest.TestCase):
         shell._sync_navigation_scroll(None)
         canvas.configure.assert_called_with(scrollregion=(0, 0, 200, 610))
         self.assertEqual(canvas.yview_moveto.call_count, 2)
+
+    def _sidebar_keyboard_fixture(self, windowing_system="unknown"):
+        shell = object.__new__(desktop_shell.DesktopShell)
+        shell.root = Mock()
+        shell.root.tk.call.return_value = windowing_system
+        shell.root.grab_current.return_value = None
+        shell._nav_visible = True
+        shell._active = "home"
+        shell._nav_canvas = Mock()
+        shell._nav_canvas.winfo_rootx.return_value = 10
+        shell._nav_canvas.winfo_rooty.return_value = 20
+        shell._nav_canvas.winfo_width.return_value = 96
+        shell._nav_canvas.winfo_height.return_value = 72
+        shell.nav_buttons = {}
+        for index, page in enumerate(("home", "monitor", "teach", "imitate", "ai_assist", "learning_data")):
+            button = Mock()
+            button.winfo_toplevel.return_value = shell.root
+            button.winfo_viewable.return_value = True
+            button.instate.return_value = False
+            button.winfo_rootx.return_value = 14
+            button.winfo_rooty.return_value = 24 + 24 * index
+            button.winfo_width.return_value = 88
+            button.winfo_height.return_value = 20
+            shell.nav_buttons[page] = button
+        return shell
+
+    def test_sidebar_arrow_and_endpoint_keys_focus_available_pages_without_invoking(self):
+        shell = self._sidebar_keyboard_fixture()
+        buttons = shell.nav_buttons
+        buttons["monitor"].winfo_viewable.return_value = False
+        buttons["imitate"].instate.return_value = True
+        cases = (
+            ("home", "Down", 0, "teach"),
+            ("teach", "Up", 0, "home"),
+            ("teach", "Down", 0, "ai_assist"),
+            ("teach", "Home", 0x0002, "home"),
+            ("teach", "End", 0, "learning_data"),
+            ("home", "Up", 0, None),
+            ("home", "Home", 0, None),
+        )
+        for source, key, state, expected in cases:
+            with self.subTest(source=source, key=key):
+                for button in buttons.values():
+                    button.focus_set.reset_mock()
+                shell.root.focus_get.return_value = buttons[source]
+                event = SimpleNamespace(widget=buttons[source], keysym=key, state=state)
+                self.assertEqual(shell._move_navigation_focus(event), "break")
+                for page, button in buttons.items():
+                    if page == expected:
+                        button.focus_set.assert_called_once_with()
+                    else:
+                        button.focus_set.assert_not_called()
+                    button.invoke.assert_not_called()
+                self.assertEqual(shell._active, "home")
+        buttons["imitate"].instate.assert_called_with(("disabled",))
+
+        # The last button is a valid source once normal FocusIn scrolling reveals it.
+        buttons["learning_data"].winfo_rooty.return_value = 56
+        shell.root.focus_get.return_value = buttons["learning_data"]
+        event = SimpleNamespace(widget=buttons["learning_data"], keysym="Down", state=0)
+        self.assertEqual(shell._move_navigation_focus(event), "break")
+        for button in buttons.values():
+            button.focus_set.assert_not_called()
+
+    def test_sidebar_keys_distinguish_platform_lock_bits_from_modifiers(self):
+        for windowing_system, lock_states, rejected_states in (
+            ("win32", (0x0008, 0x000A, 0x0020, 0x002A), (0x0010, 0x000B, 0x20008)),
+            ("x11", (0x0010, 0x0012), (0x0008, 0x0018, 0x0020, 0x0011)),
+            ("unknown", (0x0002,), (0x0008, 0x0010, 0x0020)),
+        ):
+            shell = self._sidebar_keyboard_fixture(windowing_system)
+            source = shell.nav_buttons["home"]
+            target = shell.nav_buttons["monitor"]
+            shell.root.focus_get.return_value = source
+            for state in lock_states:
+                with self.subTest(windowing_system=windowing_system, lock_state=state):
+                    target.focus_set.reset_mock()
+                    self.assertEqual(shell._move_navigation_focus(
+                        SimpleNamespace(widget=source, keysym="Down", state=state),
+                    ), "break")
+                    target.focus_set.assert_called_once_with()
+            target.focus_set.reset_mock()
+            for state in (*rejected_states, 0x0004, 0x0040, 0x0100):
+                with self.subTest(windowing_system=windowing_system, modifier_state=state):
+                    self.assertIsNone(shell._move_navigation_focus(
+                        SimpleNamespace(widget=source, keysym="Down", state=state),
+                    ))
+                    target.focus_set.assert_not_called()
+            shell.root.tk.call.assert_called_with("tk", "windowingsystem")
+            self.assertEqual(shell._active, "home")
+            for button in shell.nav_buttons.values():
+                button.invoke.assert_not_called()
+
+    def test_sidebar_key_ignores_modified_events_hidden_sources_grabs_and_other_focus(self):
+        cases = (
+            "collapsed", "unmapped", "disabled", "vertically_clipped", "horizontally_clipped",
+            "other_focus", "foreign_toplevel", "grab", "grab_error", "unregistered_widget",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                shell = self._sidebar_keyboard_fixture()
+                source = shell.nav_buttons["home"]
+                shell.root.focus_get.return_value = source
+                if case == "collapsed":
+                    shell._nav_visible = False
+                elif case == "unmapped":
+                    source.winfo_viewable.return_value = False
+                elif case == "disabled":
+                    source.instate.return_value = True
+                elif case == "vertically_clipped":
+                    source.winfo_rooty.return_value = 0
+                elif case == "horizontally_clipped":
+                    source.winfo_rootx.return_value = 106
+                elif case == "other_focus":
+                    shell.root.focus_get.return_value = Mock()
+                elif case == "foreign_toplevel":
+                    source.winfo_toplevel.return_value = Mock()
+                elif case == "grab":
+                    shell.root.grab_current.return_value = Mock()
+                elif case == "grab_error":
+                    shell.root.grab_current.side_effect = desktop_shell.tk.TclError
+                elif case == "unregistered_widget":
+                    source = Mock()
+                    source.winfo_toplevel.return_value = shell.root
+                    shell.root.focus_get.return_value = source
+                self.assertIsNone(shell._move_navigation_focus(
+                    SimpleNamespace(widget=source, keysym="End", state=0),
+                ))
+                for button in shell.nav_buttons.values():
+                    button.focus_set.assert_not_called()
+                    button.invoke.assert_not_called()
+
+        shell = self._sidebar_keyboard_fixture()
+        source = shell.nav_buttons["home"]
+        shell.root.focus_get.return_value = source
+        for key, state in (
+            ("Up", 0x0001), ("Down", 0x0004), ("End", 0x0008),
+            ("End", 0x0010), ("Home", 0x20000), ("Tab", 0), ("Escape", 0), ("space", 0),
+        ):
+            with self.subTest(key=key, state=state):
+                self.assertIsNone(shell._move_navigation_focus(
+                    SimpleNamespace(widget=source, keysym=key, state=state),
+                ))
+        for button in shell.nav_buttons.values():
+            button.focus_set.assert_not_called()
+            button.invoke.assert_not_called()
 
     def test_home_onboarding_names_the_actual_teach_button_in_each_language(self):
         from shadowplayer_worker.app.training_ui import training_text

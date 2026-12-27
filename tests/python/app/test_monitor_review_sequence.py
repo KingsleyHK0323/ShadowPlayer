@@ -320,6 +320,58 @@ class MonitorReviewSequenceTests(unittest.TestCase):
         self.assertEqual(app["numeric_history_text"].get(), "")
         app["api"].render.assert_not_called()
 
+    def test_intersecting_mask_clears_measurement_and_refuses_resampling(self):
+        app = self.app
+        state = app["bar_measurement_state"]
+        self.calibrate_paused_frame()
+        calibration_frame = state.calibration_token
+        self.assertIs(state.calibration.roles_confirmed, True)
+
+        self.deliver_preview(24)
+        self.measure_pixels(24)
+        measured_frame = state.measurement_token
+        self.assertIs(app["target"], self.target)
+        self.assertEqual(measured_frame.scope_key, calibration_frame.scope_key)
+        self.assertGreater(measured_frame.frame_id, calibration_frame.frame_id)
+        self.assertGreater(measured_frame.captured_at_ms, calibration_frame.captured_at_ms)
+        self.assertNotEqual(measured_frame.image_identity, calibration_frame.image_identity)
+        self.assertIn("60.00%", app["bar_measurement_status"].get())
+
+        scope_generation = app["visual_scope_generation"]
+        self.assertEqual(app["frame"].getpixel((21, 11)), (235, 32, 20))
+        app["begin_mask_selection"]()
+        app["begin"](SimpleNamespace(x=20, y=10))
+        app["finish"](SimpleNamespace(x=24, y=14))
+
+        self.assertIs(app["target"], self.target)
+        self.assertEqual(app["visual_scope_generation"], scope_generation + 1)
+        self.assertEqual(app["visual_frame_id"], measured_frame.frame_id)
+        self.assertEqual(app["vision_masks"], [OLD_MASK, (20, 10, 24, 14)])
+        self.assertEqual(app["frame"].getpixel((21, 11)), (0, 0, 0))
+        self.assertIsNone(state.calibration)
+        self.assertIsNone(state.measurement)
+        self.assertIsNone(state.measurement_token)
+        self.assertNotIn("60.00%", app["bar_measurement_status"].get())
+        self.assert_button("bar_measure_button", "disabled")
+
+        # The user reapplies the same rectangle on the paused, masked snapshot.
+        app["set_bar_measurement_form"](BAR, "left_to_right")
+        app["apply_bar_measurement_rectangle"]()
+        self.assertEqual(state.region, BAR)
+        self.assert_button("bar_sample_button", "normal")
+        app["sample_current_bar"]()
+        self.assertIn("the bar rectangle touches an exclusion mask",
+                      app["bar_measurement_status"].get())
+        self.assertIsNone(state.sample)
+        self.assertIsNone(state.sample_token)
+        self.assertIsNone(state.calibration)
+        self.assertIsNone(state.measurement)
+        self.assertIsNone(state.measurement_token)
+        self.assertIs(app["bar_roles_confirmed"].get(), False)
+        self.assert_button("bar_calibrate_button", "disabled")
+        self.assert_button("bar_measure_button", "disabled")
+        app["api"].render.assert_not_called()
+
     def test_new_frame_source_confirmation_and_revocation_do_not_reuse_an_estimate(self):
         app = self.app
         self.calibrate_paused_frame()

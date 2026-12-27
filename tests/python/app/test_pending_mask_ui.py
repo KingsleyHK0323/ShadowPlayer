@@ -7,7 +7,7 @@ import sys
 from threading import BoundedSemaphore
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from PIL import Image
 
@@ -551,12 +551,16 @@ class EmptyStateActionTests(unittest.TestCase):
 
     def empty_ai_monitor_app(self, *, collapsed=False):
         # OpenAI-Codex_SourceCode05: model the shell handoff without opening or selecting a window.
-        root = Mock()
+        root = MagicMock(name="tk_root")
+        # A Tk path is stable even when a widget method returns the root as its owner.
+        root.__str__.return_value = "."
         root.winfo_viewable.return_value = True
         root.grab_current.return_value = None
-        root.tk.call.return_value = (str(root),)
+        root.tk.call.return_value = (".",)
         root.tk.splitlist.side_effect = tuple
-        initial_focus, monitor_nav, nav_toggle = (Mock(), Mock(), Mock())
+        initial_focus = Mock(name="ai_monitor_action")
+        monitor_nav = Mock(name="monitor_navigation")
+        nav_toggle = Mock(name="navigation_toggle")
         for control in (initial_focus, monitor_nav, nav_toggle):
             control.winfo_viewable.return_value = True
             control.winfo_toplevel.return_value = root
@@ -591,6 +595,8 @@ class EmptyStateActionTests(unittest.TestCase):
     def assert_ai_monitor_jump_only_focuses(self, app):
         app["monitor_tools"].toggle.invoke.assert_not_called()
         app["root"].after_idle.assert_not_called()
+        self.assertEqual([entry.args for entry in app["root"].tk.call.call_args_list],
+                         [("wm", "stackorder", "."), ("wm", "stackorder", ".")])
         app["root"].after.assert_not_called()
         app["root"].update.assert_not_called()
         app["picker"].focus_force.assert_not_called()
@@ -631,8 +637,26 @@ class EmptyStateActionTests(unittest.TestCase):
         self.assert_ai_monitor_jump_only_focuses(app)
 
     def test_ai_monitor_action_preserves_focus_for_changed_or_ineligible_scope(self):
-        for reason in ("source_before", "source_after", "focus_before", "focus_after",
-                       "grab", "dialog", "revision", "page", "unmapped", "layout_focus", "selection", "shutdown"):
+        # Focus queries, stack checks, selection reads, state checks and idle layouts.
+        checkpoints = {
+            "source_before": (0, 0, 0, 0, 0),
+            "focus_before": (1, 0, 0, 0, 0),
+            "selection_before": (1, 1, 1, 0, 0),
+            "source_after": (1, 1, 1, 0, 0),
+            "focus_after": (2, 2, 1, 0, 0),
+            "foreign_focus": (2, 1, 1, 0, 0),
+            "grab": (1, 1, 1, 0, 0),
+            "dialog": (2, 2, 1, 0, 0),
+            "revision": (1, 1, 1, 0, 0),
+            "page": (1, 1, 1, 0, 0),
+            "unmapped": (2, 2, 1, 0, 1),
+            "layout_focus": (2, 1, 1, 0, 1),
+            "layout_revision": (2, 2, 1, 0, 1),
+            "selection": (2, 2, 2, 1, 0),
+            "unavailable": (2, 2, 1, 1, 0),
+            "shutdown": (1, 1, 1, 0, 0),
+        }
+        for reason, expected in checkpoints.items():
             with self.subTest(reason=reason):
                 app, button = self.empty_ai_monitor_app()
                 picker, root = app["picker"], app["root"]
@@ -640,6 +664,8 @@ class EmptyStateActionTests(unittest.TestCase):
                     app["target"] = object()
                 elif reason == "focus_before":
                     root.focus_displayof.return_value = None
+                elif reason == "selection_before":
+                    picker.current.return_value = 0
                 else:
                     normal_switch = app["show_page"].side_effect
 
@@ -647,36 +673,55 @@ class EmptyStateActionTests(unittest.TestCase):
                         normal_switch(page)
                         if reason == "source_after":
                             app["visual_scope_mode"] = "one_shot_region"
-                        elif reason == "focus_after":
-                            other_control = Mock()
-                            other_control.winfo_toplevel.return_value = root
+                        elif reason in ("focus_after", "foreign_focus"):
+                            other_control = Mock(name="other_control")
+                            other_control.winfo_viewable.return_value = True
+                            other_control.winfo_toplevel.return_value = (
+                                root if reason == "focus_after" else object()
+                            )
                             root.focus_displayof.return_value = other_control
                         elif reason == "grab":
                             root.grab_current.return_value = object()
                         elif reason == "dialog":
-                            root.tk.call.return_value = (str(root), ".other")
+                            root.tk.call.return_value = (".", ".other")
                         elif reason == "revision":
                             app["frame_search_page_revision"] += 1
                         elif reason == "page":
                             app["active_page"] = "teach"
                         elif reason == "unmapped":
                             picker.winfo_viewable.return_value = False
-                        elif reason == "layout_focus":
+                        elif reason in ("layout_focus", "layout_revision"):
                             picker.winfo_viewable.return_value = False
 
                             def finish_layout():
                                 picker.winfo_viewable.return_value = True
-                                root.focus_displayof.return_value = None
+                                if reason == "layout_focus":
+                                    root.focus_displayof.return_value = None
+                                else:
+                                    app["frame_search_page_revision"] += 1
 
                             root.update_idletasks.side_effect = finish_layout
                         elif reason == "selection":
                             picker.current.return_value = 0
+                        elif reason == "unavailable":
+                            picker.instate.return_value = False
                         elif reason == "shutdown":
                             app["frame_search_shutdown"] = True
 
                     app["show_page"].side_effect = switch_page
                 button.invoke()
                 app["show_page"].assert_called_once_with("monitor")
+                self.assertEqual((
+                    root.focus_displayof.call_count, root.tk.call.call_count, picker.current.call_count,
+                    picker.instate.call_count, root.update_idletasks.call_count,
+                ), expected)
+                picker.focus_force.assert_not_called()
+                picker.set.assert_not_called()
+                picker.event_generate.assert_not_called()
+                app["confirm_monitor_window"].assert_not_called()
+                app["start_monitoring"].assert_not_called()
+                app["inspect_with_ai"].assert_not_called()
+                root.update.assert_not_called()
                 picker.focus_set.assert_not_called()
                 app["monitor_tools"].toggle.invoke.assert_not_called()
                 root.after_idle.assert_not_called()
@@ -692,7 +737,7 @@ class EmptyStateActionTests(unittest.TestCase):
             frame=object(), photo=None, source_rect=(0, 0, 480, 300), source_size=(480, 300),
             source_label="Synthetic local source", mask_mode=True, vision_masks=((1, 1, 2, 2),),
             vision_scope_reviewed=Value(False), root=Mock(), mask_cancel_button=Mock(),
-            cancel_mask_selection=Mock(),
+            cancel_mask_selection=Mock(), picker=Mock(),
         )
         app["show_page"] = Mock(side_effect=lambda page: app.update(active_page=page))
         app["mask_cancel_button"].winfo_viewable.return_value = 1
@@ -707,6 +752,8 @@ class EmptyStateActionTests(unittest.TestCase):
         self.assertIsNotNone(button.pack_options)
         button.invoke()
         app["show_page"].assert_called_once_with("monitor")
+        app["picker"].focus_set.assert_not_called()
+        app["root"].update_idletasks.assert_not_called()
         tools.toggle.invoke.assert_called_once_with()
         idle = app["root"].after_idle.call_args.args[0]
         app["mask_cancel_button"].focus_set.assert_not_called()
@@ -729,7 +776,7 @@ class EmptyStateActionTests(unittest.TestCase):
         app = dict(
             vars(scope_preview), active_page="ai_assist", ai_content=object(),
             frame=SimpleNamespace(width=640, height=400), status=Mock(),
-            mask_mode=False, monitor_tools=Mock(), root=Mock(),
+            mask_mode=False, monitor_tools=Mock(), root=Mock(), picker=Mock(),
         )
         app["show_page"] = Mock(side_effect=lambda page: app.update(active_page=page, frame=None))
         install_callbacks(app, ("open_monitor_from_ai_scope",))
@@ -742,6 +789,8 @@ class EmptyStateActionTests(unittest.TestCase):
         self.assertIn(text, display_language.MESSAGES)
         app["monitor_tools"].toggle.invoke.assert_not_called()
         app["root"].after_idle.assert_not_called()
+        app["picker"].focus_set.assert_not_called()
+        app["root"].update_idletasks.assert_not_called()
         self.assertIsNone(app["frame"])
 
     def optional_mask_app(self):
