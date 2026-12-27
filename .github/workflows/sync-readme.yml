@@ -65,6 +65,16 @@ jobs:
               exit 1
               ;;
           esac
+          if [[ "$RUNNER_TEMP" != /* || "$RUNNER_TEMP" == / || ! -d "$RUNNER_TEMP" ||
+                -L "$RUNNER_TEMP" || ! -O "$RUNNER_TEMP" ||
+                "$(realpath -e -- "$RUNNER_TEMP")" != "$RUNNER_TEMP" ]]; then
+            echo '::error::The GitHub runner temporary directory is unsafe.'
+            exit 1
+          fi
+          if [[ ! "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ || ! "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]; then
+            echo '::error::The GitHub run identity is invalid.'
+            exit 1
+          fi
           SRC="$GITHUB_WORKSPACE/source"
           OUT="$RUNNER_TEMP/shadowplayer-readme-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           DRAFT="$RUNNER_TEMP/release-draft.md"
@@ -88,6 +98,8 @@ jobs:
             echo '::error::The Source_Code checkout did not resolve to a full commit id.'
             exit 1
           fi
+          # OpenAI-Codex_GitHubREPOManager02: release_data.py requires an existing empty output root.
+          mkdir -m 700 -- "$OUT"
           printf 'SRC=%s\nOUT=%s\nDRAFT=%s\nPATCH=%s\nSOURCE_BASE_SHA=%s\n' "$SRC" "$OUT" "$DRAFT" "$PATCH" "$base_sha" >> "$GITHUB_ENV"
           printf 'base_sha=%s\n' "$base_sha" >> "$GITHUB_OUTPUT"
           printf 'Source_Code commit: %s\n' "$base_sha"
