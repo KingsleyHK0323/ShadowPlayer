@@ -3262,29 +3262,9 @@ def confirm_scrolled_preview(tk, ttk, parent, title, text, *, hash_details=None,
     from shadowplayer_worker.app.review_layout import bind_review_text_tab
 
     dialog = tk.Toplevel(parent)
-    dialog.title(title)
-    dialog.transient(parent)
-    width = min(760, max(1, dialog.winfo_screenwidth() - 32))
-    height = min(620, max(1, dialog.winfo_screenheight() - 64))
-    dialog.geometry(f"{width}x{height}")
-    dialog.minsize(min(520, width), min(360, height))
-    dialog.columnconfigure(0, weight=1)
-    dialog.rowconfigure(0, weight=1)
-    body = ttk.Frame(dialog, padding=10)
-    body.grid(row=0, column=0, sticky="nsew")
-    body.columnconfigure(0, weight=1)
-    body.rowconfigure(0, weight=1)
-    preview = tk.Text(body, wrap="word", width=88, height=30, takefocus=True)
-    scrollbar = ttk.Scrollbar(body, orient="vertical", command=preview.yview)
-    preview.configure(yscrollcommand=scrollbar.set)
-    preview.grid(row=0, column=0, sticky="nsew")
-    scrollbar.grid(row=0, column=1, sticky="ns")
-    preview.insert("1.0", text)
-    preview.configure(state="disabled")
-    # OpenAI-Codex_SourceCode01: keep Tab traversal within the confirmation dialog.
-    bind_review_text_tab(preview)
     answer = [False]
     focus_check = None
+    closing = False
 
     def dialog_has_focus():
         try:
@@ -3293,81 +3273,122 @@ def confirm_scrolled_preview(tk, ttk, parent, title, text, *, hash_details=None,
         except (tk.TclError, KeyError):
             return False
 
-    def cancel_focus_check(event=None):
+    def cancel_focus_check():
         nonlocal focus_check
-        if event is not None and event.widget is not dialog:
-            return
-        if focus_check is not None:
-            try:
-                parent.after_cancel(focus_check)
-            except tk.TclError:
-                pass
-            focus_check = None
+        pending, focus_check = focus_check, None
+        if pending is not None:
+            dialog.after_cancel(pending)
+
+    def note_destroy(event):
+        nonlocal closing
+        if event.widget is dialog:
+            closing = True
+            cancel_focus_check()
 
     def cancel():
-        cancel_focus_check()
-        dialog.destroy()
+        nonlocal closing
+        if closing:
+            return
+        closing = True
+        try:
+            cancel_focus_check()
+        finally:
+            # Tk destroys this dialog's commands and releases its grab.
+            dialog.destroy()
 
     def accept():
-        answer[0] = current is None or (dialog_has_focus() and current() is True)
-        cancel()
+        if closing:
+            return
+        try:
+            confirmed = current is None or (dialog_has_focus() and current() is True)
+            if not closing:
+                answer[0] = confirmed
+        finally:
+            cancel()
 
     def check_focus():
         nonlocal focus_check
         focus_check = None
-        if not dialog_has_focus():
+        if not closing and not dialog_has_focus():
             cancel()
 
     def schedule_focus_check(_event):
         nonlocal focus_check
-        if focus_check is None:
-            focus_check = parent.after_idle(check_focus)
+        if not closing and focus_check is None:
+            focus_check = dialog.after_idle(check_focus)
 
-    if current is not None:
-        # OpenAI-Codex_SourceCode01: internal Tab changes can also generate FocusOut.
-        dialog.bind("<FocusOut>", schedule_focus_check, add="+")
-        dialog.bind("<Destroy>", cancel_focus_check, add="+")
+    # OpenAI-Codex_SourceCode01: tear down the dialog even when construction or waiting fails.
+    try:
+        dialog.bind("<Destroy>", note_destroy, add="+")
+        dialog.title(title)
+        dialog.transient(parent)
+        width = min(760, max(1, dialog.winfo_screenwidth() - 32))
+        height = min(620, max(1, dialog.winfo_screenheight() - 64))
+        dialog.geometry(f"{width}x{height}")
+        dialog.minsize(min(520, width), min(360, height))
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(0, weight=1)
+        body = ttk.Frame(dialog, padding=10)
+        body.grid(row=0, column=0, sticky="nsew")
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+        preview = tk.Text(body, wrap="word", width=88, height=30, takefocus=True)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=preview.yview)
+        preview.configure(yscrollcommand=scrollbar.set)
+        preview.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        preview.insert("1.0", text)
+        preview.configure(state="disabled")
+        # OpenAI-Codex_SourceCode01: keep Tab traversal within the confirmation dialog.
+        bind_review_text_tab(preview)
 
-    if hash_details is not None:
-        expanded = [False]
-        detail = tk.Text(body, wrap="word", height=5, takefocus=True)
-        detail.insert("1.0", hash_details)
-        detail.configure(state="disabled")
-        bind_review_text_tab(detail)
-        detail.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
-        detail_scroll = ttk.Scrollbar(body, orient="vertical", command=detail.yview)
-        detail.configure(yscrollcommand=detail_scroll.set)
-        detail_scroll.grid(row=2, column=1, sticky="ns", pady=(4, 0))
-        detail.grid_configure(columnspan=1)
-        detail.grid_remove()
-        detail_scroll.grid_remove()
+        if current is not None:
+            # Internal Tab changes can also generate FocusOut.
+            dialog.bind("<FocusOut>", schedule_focus_check, add="+")
+        if hash_details is not None:
+            expanded = [False]
+            detail = tk.Text(body, wrap="word", height=5, takefocus=True)
+            detail.insert("1.0", hash_details)
+            detail.configure(state="disabled")
+            bind_review_text_tab(detail)
+            detail.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+            detail_scroll = ttk.Scrollbar(body, orient="vertical", command=detail.yview)
+            detail.configure(yscrollcommand=detail_scroll.set)
+            detail_scroll.grid(row=2, column=1, sticky="ns", pady=(4, 0))
+            detail.grid_configure(columnspan=1)
+            detail.grid_remove()
+            detail_scroll.grid_remove()
 
-        def toggle_details():
-            expanded[0] = not expanded[0]
-            if expanded[0]:
-                detail.grid()
-                detail_scroll.grid()
-            else:
-                detail.grid_remove()
-                detail_scroll.grid_remove()
-            toggle.configure(text=zip_preview_label(
-                "Hide SHA-256 details" if expanded[0] else "Show SHA-256 details"
-            ))
+            def toggle_details():
+                if closing:
+                    return
+                expanded[0] = not expanded[0]
+                if expanded[0]:
+                    detail.grid()
+                    detail_scroll.grid()
+                else:
+                    detail.grid_remove()
+                    detail_scroll.grid_remove()
+                toggle.configure(text=zip_preview_label(
+                    "Hide SHA-256 details" if expanded[0] else "Show SHA-256 details"
+                ))
 
-        toggle = ttk.Button(body, text=zip_preview_label("Show SHA-256 details"),
-                            command=toggle_details, takefocus=True)
-        toggle.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+            toggle = ttk.Button(body, text=zip_preview_label("Show SHA-256 details"),
+                                command=toggle_details, takefocus=True)
+            toggle.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
-    buttons = ttk.Frame(body)
-    buttons.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-    cancel_button = ttk.Button(buttons, text="Cancel", command=cancel, default="active")
-    cancel_button.pack(side="right")
-    ttk.Button(buttons, text="Confirm", command=accept).pack(side="right", padx=(0, 6))
-    dialog.protocol("WM_DELETE_WINDOW", cancel)
-    dialog.bind("<Escape>", lambda _event: cancel())
-    dialog.grab_set()
-    cancel_button.focus_set()
-    dialog.wait_window()
+        buttons = ttk.Frame(body)
+        buttons.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        cancel_button = ttk.Button(buttons, text="Cancel", command=cancel, default="active")
+        cancel_button.pack(side="right")
+        ttk.Button(buttons, text="Confirm", command=accept).pack(side="right", padx=(0, 6))
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+        dialog.bind("<Escape>", lambda _event: cancel())
+        dialog.grab_set()
+        cancel_button.focus_set()
+        dialog.wait_window()
+    finally:
+        cancel()
     return answer[0]
 
 
@@ -6176,7 +6197,7 @@ def main(argv=None, *, _dpi_context_active=False):
     home_primary_action_text = tk.StringVar(master=root, value="Try Signal Catch")
     home_monitor_button = ttk.Button(
         home_body, text="Try Signal Catch", textvariable=home_primary_action_text,
-        style="Accent.TButton", command=lambda: show_page("teach"),
+        style="Accent.TButton", command=lambda: follow_training_guide("home", "teach"),
     )
     home_monitor_button.pack(anchor="w", pady=(0, 20))
     home_capability_card = ttk.Frame(home_body, style="Raised.TFrame", padding=12)
@@ -6199,12 +6220,12 @@ def main(argv=None, *, _dpi_context_active=False):
         wraplength=650, justify="left",
     )
     home_learning_intro.pack(anchor="w", pady=(4, 6))
-    home_teach_link = ttk.Button(home_learning_card, command=lambda: show_page("teach"))
+    home_teach_link = ttk.Button(home_learning_card, command=lambda: follow_training_guide("home", "teach"))
     for label, button in (
         ("1. Teach", home_teach_link),
         ("2. Imitate", ttk.Button(home_learning_card, command=lambda: show_page("imitate"))),
         ("3. Review & Export ZIP", ttk.Button(
-            home_learning_card, command=lambda: open_learning_workspace_from("home"),
+            home_learning_card, command=lambda: follow_training_guide("home", "learning_data"),
         )),
     ):
         button.pack(fill="x", pady=2)
@@ -6464,6 +6485,7 @@ def main(argv=None, *, _dpi_context_active=False):
     frame_search_after = None
     frame_search_snapshot = None
     frame_search_frame = None
+    frame_search_selection = None
     frame_search_project = None
     frame_search_model = None
     frame_search_label = None
@@ -7123,8 +7145,20 @@ def main(argv=None, *, _dpi_context_active=False):
         command=lambda: start_frame_search(), state="disabled",
     )
     frame_search_run_button.pack(side="left", padx=(0, 5))
+    frame_search_area_actions = ttk.Frame(frame_search_panel, style="Panel.TFrame")
+    frame_search_area_actions.grid(row=2, column=0, sticky="ew", padx=3, pady=(0, 3))
+    frame_search_area_button = ttk.Button(
+        frame_search_area_actions, name="frame_search_selected_area", text="Search selected area",
+        command=lambda: start_frame_search(selected_area=True), state="disabled",
+    )
+    frame_search_area_button.pack(anchor="w")
+    ttk.Label(
+        frame_search_area_actions,
+        text="Select a visible area on this paused frame to search only inside it.",
+        wraplength=300, justify="left",
+    ).pack(anchor="w", fill="x")
     frame_search_secondary_actions = ttk.Frame(frame_search_panel, style="Panel.TFrame")
-    frame_search_secondary_actions.grid(row=2, column=0, sticky="ew", padx=3, pady=(0, 2))
+    frame_search_secondary_actions.grid(row=3, column=0, sticky="ew", padx=3, pady=(0, 2))
     frame_search_cancel_button = ttk.Button(
         frame_search_secondary_actions, text="Cancel search",
         command=lambda: cancel_frame_search(), state="disabled",
@@ -7138,7 +7172,7 @@ def main(argv=None, *, _dpi_context_active=False):
     ttk.Label(
         frame_search_panel, textvariable=frame_search_status,
         wraplength=700, justify="left",
-    ).grid(row=3, column=0, sticky="ew", padx=3, pady=(1, 0))
+    ).grid(row=4, column=0, sticky="ew", padx=3, pady=(1, 0))
 
     ttk.Label(right, text="CONTROL / LEARNING LOG", style="Section.TLabel").pack(anchor="w")
     ttk.Label(right, text="Live status and review activity", style="Muted.TLabel").pack(anchor="w", pady=(2, 7))
@@ -7552,7 +7586,8 @@ def main(argv=None, *, _dpi_context_active=False):
               justify="left").pack(anchor="w", pady=(5, 10))
     learning_open_teach_button = ttk.Button(
         learning_content, name="learning_open_teach", text="Open Teach",
-        command=lambda: open_teach_from_learning(), takefocus=True,
+        command=lambda: follow_training_guide("learning_data", "teach", navigate=open_teach_from_learning),
+        takefocus=True,
     )
     learning_quality_summary = tk.StringVar(value=format_quality_summary(None))
     learning_quality_label = ttk.Label(
@@ -7645,7 +7680,7 @@ def main(argv=None, *, _dpi_context_active=False):
     learning_actions = ttk.Frame(learning_content, style="Panel.TFrame")
     learning_actions.pack(fill="x", pady=(0, 4))
     learning_load_button = ttk.Button(
-        learning_actions, text="Load local learning ZIP…", command=lambda: load_model(),
+        learning_actions, name="learning_load_zip", text="Load local learning ZIP…", command=lambda: load_model(),
     )
     learning_export_button = ttk.Button(
         learning_actions, text="Export selected…", style="Accent.TButton",
@@ -12851,13 +12886,45 @@ def main(argv=None, *, _dpi_context_active=False):
         from shadowplayer_worker.perception import visual_screen_review
         return visual_screen_review
 
-    def _frame_search_live_binding(expected=None, masked_frame=None):
+    # OpenAI-Codex_SourceCode01: scope a search to the exact selection on the paused frame.
+    def _frame_search_selected_region():
+        if (active_page != "monitor" or preview_running or frame is None or photo is None
+                or visual_frame_captured_at_ms is None
+                or mask_mode is not False or crop_mode or visual_region_mode
+                or visual_region_frame_id != visual_frame_id):
+            return None
+        selected_area = visual_project.region_selection
+        if selected_area is None or selected_area.frame_size != frame.size:
+            return None
+        bounds = selected_area.bounds
+        if (not isinstance(bounds, tuple) or len(bounds) != 4
+                or any(type(value) is not int for value in bounds)):
+            return None
+        left, top, right, bottom = bounds
+        width, height = frame.size
+        if not (0 <= left <= right - 16 and right <= width
+                and 0 <= top <= bottom - 16 and bottom <= height):
+            return None
+        if any(left < mask_right and mask_left < right and top < mask_bottom and mask_top < bottom
+               for mask_left, mask_top, mask_right, mask_bottom in vision_masks):
+            return None
+        if not _visual_scope_is_current(require_region=True):
+            return None
+        return selected_area
+
+    def _frame_search_live_binding(expected=None, masked_frame=None, *, selected_area=None):
         if (active_page != "monitor" or preview_running
                 or not _screen_review_is_authorized() or frame is None
                 or visual_frame_captured_at_ms is None):
             raise PermissionError("A paused authorized frame is required")
         if expected is not None and frame is not frame_search_frame:
             raise PermissionError("The retained frame changed")
+        if expected is not None and expected.search_region is not None:
+            selected_area = frame_search_selection
+            if selected_area is None:
+                raise PermissionError("The retained search area changed")
+        if selected_area is not None and _frame_search_selected_region() is not selected_area:
+            raise PermissionError("The retained search area changed")
         rows = _screen_review_project_rows()
         if screen_review_catalog_signature(rows) != screen_review_project_signature:
             raise PermissionError("The visual project data changed")
@@ -12890,6 +12957,12 @@ def main(argv=None, *, _dpi_context_active=False):
         identity_frame = masked_frame if masked_frame is not None else frame
         if source is None or identity_frame is None:
             raise PermissionError("The authorized source is unavailable")
+        region_binding = {}
+        if selected_area is not None:
+            region_binding = {
+                "search_region": selected_area.bounds,
+                "selection_identity": id(selected_area),
+            }
         snapshot = frame_search_ui.make_frame_search_snapshot(
             source_generation=visual_scope_generation,
             source=source,
@@ -12903,6 +12976,7 @@ def main(argv=None, *, _dpi_context_active=False):
             project=project,
             model=model,
             label_id=label_id,
+            **region_binding,
         )
         if expected is not None:
             snapshot = replace(snapshot, frame_identity=expected.frame_identity)
@@ -12966,7 +13040,7 @@ def main(argv=None, *, _dpi_context_active=False):
     def clear_frame_search(message="Search result cleared.", *, expected_token=None,
                            expected_generation=None):
         nonlocal frame_search_token, frame_search_generation
-        nonlocal frame_search_snapshot, frame_search_frame
+        nonlocal frame_search_snapshot, frame_search_frame, frame_search_selection
         nonlocal frame_search_project, frame_search_model, frame_search_label
         nonlocal frame_search_outcome
         if expected_token is not None and (
@@ -12986,6 +13060,7 @@ def main(argv=None, *, _dpi_context_active=False):
             pass
         frame_search_snapshot = None
         frame_search_frame = None
+        frame_search_selection = None
         frame_search_project = None
         frame_search_model = None
         frame_search_label = None
@@ -13028,9 +13103,9 @@ def main(argv=None, *, _dpi_context_active=False):
             pass
         return True
 
-    def start_frame_search():
+    def start_frame_search(*, selected_area=False):
         nonlocal frame_search_token, frame_search_generation
-        nonlocal frame_search_snapshot, frame_search_frame
+        nonlocal frame_search_snapshot, frame_search_frame, frame_search_selection
         nonlocal frame_search_project, frame_search_model, frame_search_label
         nonlocal frame_search_outcome
         if frame_search_shutdown or frame_search_coordinator.busy:
@@ -13042,12 +13117,18 @@ def main(argv=None, *, _dpi_context_active=False):
         clear_frame_search("Preparing one local search on the current paused frame.")
         masked_frame = None
         try:
+            selection = _frame_search_selected_region() if selected_area else None
+            if selected_area and selection is None:
+                clear_frame_search(language.text(
+                    "Select a visible area on this paused frame to search only inside it."
+                ))
+                return False
             preflight, preflight_project, preflight_model, preflight_text, preflight_display = (
-                _frame_search_live_binding()
+                _frame_search_live_binding(selected_area=selection)
             )
             masked_frame = apply_exclusion_masks(frame, tuple(vision_masks))
             snapshot, project, model, label_text, display_label = _frame_search_live_binding(
-                masked_frame=masked_frame,
+                masked_frame=masked_frame, selected_area=selection,
             )
             if (replace(preflight, frame_identity=snapshot.frame_identity) != snapshot
                     or preflight_project is not project or preflight_model is not model
@@ -13081,19 +13162,22 @@ def main(argv=None, *, _dpi_context_active=False):
         generation = frame_search_generation
         frame_search_snapshot = snapshot
         frame_search_frame = frame
+        frame_search_selection = selection
         frame_search_project = project
         frame_search_model = model
         frame_search_label = display_label
         frame_search_outcome = None
-        frame_search_status.set(
-            f"Searching for {display_label} in this paused frame. No action will be sent."
+        template = (
+            "Searching for {0} in the selected area. No action will be sent." if selected_area
+            else "Searching for {0} in this paused frame. No action will be sent."
         )
+        frame_search_status.set(language.text(template).format(label_text))
         update_screen_review_controls()
         return _schedule_frame_search_poll(token, generation)
 
     def poll_frame_search(token, generation, ticket):
         nonlocal frame_search_after, frame_search_outcome
-        nonlocal frame_search_snapshot, frame_search_frame
+        nonlocal frame_search_snapshot, frame_search_frame, frame_search_selection
         nonlocal frame_search_project, frame_search_model, frame_search_label
         if (token != frame_search_token or generation != frame_search_generation
                 or frame_search_after is None or frame_search_after[0] is not ticket):
@@ -13123,10 +13207,13 @@ def main(argv=None, *, _dpi_context_active=False):
             if _finish_frame_search(token, generation):
                 frame_search_snapshot = None
                 frame_search_frame = None
+                frame_search_selection = None
                 frame_search_project = None
                 frame_search_model = None
                 frame_search_label = None
-                frame_search_status.set(frame_search_ui.format_outcome_details(outcome))
+                frame_search_status.set(frame_search_ui.format_outcome_details(
+                    outcome, translate=language.text, search_region=expected.search_region,
+                ))
             return False
         try:
             latest, latest_project, latest_model, _latest_text, latest_display = (
@@ -13147,18 +13234,24 @@ def main(argv=None, *, _dpi_context_active=False):
         if outcome.status in ("supported", "unchanged") and outcome.region is not None:
             frame_search_outcome = outcome
             left, top, right, bottom = outcome.region
-            frame_search_status.set(
-                f"{label_text} is located in frame pixels {left}, {top}, {right}, {bottom}. "
-                f"{frame_search_ui.format_outcome_details(outcome)}"
+            location = language.text(
+                "{0} is located in frame pixels {1}, {2}, {3}, {4}."
+            ).format(label_text, left, top, right, bottom)
+            details = frame_search_ui.format_outcome_details(
+                outcome, translate=language.text, search_region=expected.search_region,
             )
+            frame_search_status.set(f"{location} {details}")
             show()
         else:
             frame_search_snapshot = None
             frame_search_frame = None
+            frame_search_selection = None
             frame_search_project = None
             frame_search_model = None
             frame_search_label = None
-            frame_search_status.set(frame_search_ui.format_outcome_details(outcome))
+            frame_search_status.set(frame_search_ui.format_outcome_details(
+                outcome, translate=language.text, search_region=expected.search_region,
+            ))
         update_screen_review_controls()
         return False
 
@@ -13250,6 +13343,9 @@ def main(argv=None, *, _dpi_context_active=False):
         )
         frame_search_run_button.configure(
             state="normal" if search_ready else "disabled",
+        )
+        frame_search_area_button.configure(
+            state="normal" if search_ready and _frame_search_selected_region() is not None else "disabled",
         )
         frame_search_cancel_button.configure(
             state="normal" if frame_search_token is not None else "disabled",
@@ -14261,6 +14357,8 @@ def main(argv=None, *, _dpi_context_active=False):
         narrow_gesture_snapshot = None
         fixed_crop_snapshot = None
         visual_region_mode = True
+        if frame_search_selection is not None:
+            clear_frame_search("Search cleared because the frame, scope, selection or authorization changed.")
         invalidate_analysis()
         canvas.focus_set()
         status.set(
@@ -17280,7 +17378,7 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         heading, copy, show_capability, show_learning = content
         if section == "overview":
-            home_monitor_button.configure(command=lambda: show_page("teach"))
+            home_monitor_button.configure(command=lambda: follow_training_guide("home", "teach"))
             home_primary_action_text.set("Try Signal Catch")
         else:
             home_monitor_button.configure(command=lambda: show_page("monitor"))
@@ -17566,6 +17664,114 @@ def main(argv=None, *, _dpi_context_active=False):
             open_learning_workspace_from(source_page)
         else:
             show_page(page)
+
+    def training_guide_focus_target(page):
+        if page == "learning_data":
+            if learning_tabs.select() == str(learning_content) and unavailable_temporal_guidance():
+                return learning_load_button
+            return None
+        if page != "teach" or teach_round_active or teach_round_busy:
+            return None
+        if pending_teach_outcome is not None:
+            return teach_supplement_review_button
+        sample_count = getattr(model, "sample_count", 0)
+        if sample_count:
+            if (not model.ready and sample_count < PlayStyle.CAPACITY
+                    and callable(getattr(teach_controller, "start_supplement", None))):
+                return teach_supplement_start_button
+            return None
+
+        # The embedded Teach controller owns this existing localized Tk button.
+        from shadowplayer_worker.app.training_ui import training_text
+
+        view = getattr(teach_controller, "widget", None)
+        if view is None:
+            return None
+        caption = training_text("Start Teach", language.current())
+        pending = [view]
+        start_button = None
+        while pending:
+            widget = pending.pop()
+            if widget.winfo_class() == "Button" and str(widget.cget("text")) == caption:
+                if start_button is not None:
+                    return None
+                start_button = widget
+            pending.extend(widget.winfo_children())
+        return start_button
+
+    def follow_training_guide(source_page, page, *, navigate=None):
+        """Navigate first and reveal only the current, enabled next action."""
+        if active_page != source_page:
+            return
+
+        def owned_focus():
+            try:
+                if frame_search_shutdown or not root.winfo_viewable() or root.grab_current() is not None:
+                    return None
+                focused = root.focus_displayof()
+                if focused is not None and focused.winfo_toplevel() is root and focused.winfo_viewable():
+                    return focused
+            except (KeyError, tk.TclError):
+                pass
+            return None
+
+        eligible_page = page in ("teach", "learning_data")
+        had_owned_focus = eligible_page and owned_focus() is not None
+        revision = frame_search_page_revision
+        if navigate is None:
+            navigate_from_training_guide(source_page, page)
+        else:
+            navigate()
+        if not had_owned_focus or active_page != page or frame_search_page_revision != revision + 1:
+            return
+
+        # OpenAI-Codex_SourceCode01: only replace the focus assigned by this page transition.
+        anchor = desktop_shell.nav_buttons[page] if desktop_shell._nav_visible else desktop_shell._nav_toggle
+        expected_model, expected_pending, expected_runtime = model, pending_teach_outcome, temporal_runtime_policy
+
+        def focus_state():
+            return (
+                teach_round_revision, teach_round_serial, teach_round_active, teach_round_busy,
+                getattr(model, "sample_count", 0), getattr(model, "ready", False),
+                imitation_strategy.get(), language.current(),
+                learning_tabs.select() if page == "learning_data" else None,
+            )
+
+        def target_is_available(target):
+            return (
+                target.winfo_toplevel() is root and target.winfo_viewable()
+                and (target.instate(("!disabled",)) if target.winfo_class() == "TButton"
+                     else str(target.cget("state")) == "normal")
+            )
+
+        try:
+            expected_state = focus_state()
+            target = training_guide_focus_target(page)
+            if target is None:
+                return
+
+            def current():
+                return (active_page == page and frame_search_page_revision == revision + 1
+                        and owned_focus() is anchor and model is expected_model
+                        and pending_teach_outcome is expected_pending and temporal_runtime_policy is expected_runtime
+                        and focus_state() == expected_state and target_is_available(target))
+
+            def reveal_action():
+                try:
+                    if not current():
+                        return
+                    if page == "teach":
+                        reveal_teach_scroll_widget(target, current=current)
+                    else:
+                        desktop_shell._scroll_pages[page].reveal(target)
+                    if current():
+                        target.focus_set()
+                except (KeyError, tk.TclError):
+                    return
+
+            root.after_idle(reveal_action)
+        except (KeyError, tk.TclError):
+            return
 
     def record_recent_project(path, sample_count, *, reviewed_import=False):
         nonlocal recent_learning_projects
@@ -19525,6 +19731,11 @@ def main(argv=None, *, _dpi_context_active=False):
                     or project is not frame_search_project or model is not frame_search_model
                     or display_label != frame_search_label or photo is None):
                 raise PermissionError("The displayed frame search result is stale")
+            if expected.search_region is not None:
+                left, top, right, bottom = expected.search_region
+                x0, y0, x1, y1 = outcome.region
+                if not (left <= x0 < x1 <= right and top <= y0 < y1 <= bottom):
+                    raise PermissionError("The displayed result leaves the selected search area")
             displayed_rect = (0, 0, photo.width(), photo.height())
             projected = frame_search_ui.project_half_open_rect(
                 outcome.region, expected.frame_size, displayed_rect,
@@ -20170,6 +20381,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 )
                 clear_visual_prediction("Unknown — preview a label or add confirmed examples for this region.")
                 show()
+                update_screen_review_controls()
                 status.set("Visual region selected from the already retained, masked image. Grant teaching consent separately.")
                 return
             if target is not None and not target_identity_matches(
@@ -23587,12 +23799,12 @@ def main(argv=None, *, _dpi_context_active=False):
     supplement_actions = ttk.Frame(teach_supplement_panel, style="Panel.TFrame")
     supplement_actions.pack(fill="x")
     teach_supplement_start_button = ttk.Button(
-        supplement_actions, text="Start supplementary Teach…",
+        supplement_actions, name="teach_supplement_start", text="Start supplementary Teach…",
         command=lambda: start_teach_supplement(), state="disabled",
     )
     teach_supplement_start_button.pack(side="left", padx=(0, 5))
     teach_supplement_review_button = ttk.Button(
-        supplement_actions, text="Review pending round…",
+        supplement_actions, name="teach_supplement_review", text="Review pending round…",
         command=lambda: show_teach_supplement_review(), state="disabled",
     )
     teach_supplement_review_button.pack(side="left", padx=5)
@@ -23622,6 +23834,7 @@ def main(argv=None, *, _dpi_context_active=False):
     imitate_options.update(
         _embedded_canvas_capture_options(sys.platform, api, enabled=linux_canvas_available),
     )
+    imitate_options["navigate_to_page"] = lambda page: follow_training_guide("imitate", page)
     imitate_controller = create_embedded_play(imitate_game_host, model, **imitate_options)
     bind_imitate_game_focus_widgets(
         imitate_game_host, callback=schedule_imitate_focus_reveal,
@@ -23665,7 +23878,7 @@ def main(argv=None, *, _dpi_context_active=False):
     picker.bind("<<ComboboxSelected>>", lambda _: clear("Select Allow selected window to preview it."))
     # OpenAI-Codex_SourceCode01: keep Monitor toolbar focus inside its own viewport.
     for widget in (picker, *monitor_guide.focus_widgets, monitor_tools.toggle,
-                   offset_x_box, offset_y_box, *monitor_tool_buttons,
+                   offset_x_box, offset_y_box, *monitor_tool_buttons, frame_search_area_button,
                    *preview_toolbar.winfo_children(), *ai_toolbar_top.winfo_children(),
                    *ai_toolbar_bottom.winfo_children()):
         monitor_ui.bind_reveal(widget, monitor_scroll_canvas)

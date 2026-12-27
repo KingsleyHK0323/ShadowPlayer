@@ -1,6 +1,7 @@
 """Exercise ZIP read lifecycle without a display or real workers. OpenAI-Codex_SourceCode02."""
 
 from pathlib import Path
+from threading import current_thread, main_thread
 import unittest
 from unittest.mock import patch
 from weakref import ref
@@ -35,7 +36,7 @@ def _read_payload():
 class _FakeVariable:
     def __init__(self, master):
         self.written = False
-        master.variables.append(self)
+        master.variables.append(ref(self, lambda _variable: master.variable_releases.append(current_thread())))
 
     def set(self, value):
         self.written = value is True
@@ -50,6 +51,7 @@ class _FakeWindow:
         self.original_bindings = {"<Escape>": "app_escape\n", "<Destroy>": "app_destroy\n"}
         self.bindings = self.original_bindings.copy()
         self.variables = []
+        self.variable_releases = []
         self.waits = 0
         self.alive = True
         self.other_widget = object()
@@ -94,7 +96,7 @@ class _FakeWindow:
                 break
 
     def app_escape(self):
-        self.escape_saw_cancel.append(self.variables[-1].written)
+        self.escape_saw_cancel.append(self.variables[-1]().written)
         return "break"
 
     def after(self, delay, action):
@@ -362,6 +364,56 @@ class TestLearningReadUi(unittest.TestCase):
         self.start_fails = False
         self.assertIs(self.read(), _RESULT)
         self.assert_clean()
+
+    def test_finished_wait_disposes_variable_on_main_thread_even_with_retained_poll(self):
+        # OpenAI-Codex_SourceCode02: A retained callback makes the leak test independent of GC timing.
+        for outcome in ("complete", "cancel", "destroy", "timeout", "worker failure", "wait failure"):
+            with self.subTest(outcome=outcome):
+                self.window = _FakeWindow()
+                retained = []
+
+                def retain_poll_and_finish():
+                    (_due, callback), = self.window.pending.values()
+                    retained.append(callback)
+                    if outcome in ("complete", "worker failure"):
+                        self.threads[-1].run()
+                    elif outcome == "cancel":
+                        self.window.fire("<Escape>")
+                    elif outcome == "destroy":
+                        self.window.fire("<Destroy>")
+                        self.window.alive = False
+                    elif outcome == "wait failure":
+                        raise ui.tk.TclError("Synthetic private Tcl detail")
+
+                self.window.after(10, retain_poll_and_finish)
+                with patch.object(ui, "_TIMEOUT_SECONDS", 0.4):
+                    if outcome == "complete":
+                        self.assertIs(self.read(), _RESULT)
+                    elif outcome in ("cancel", "destroy"):
+                        with self.assertRaisesRegex(ui.ZipReadCancelled, r"^ZIP read cancelled\.$"):
+                            self.read()
+                    else:
+                        message = (r"^ZIP verification timed out\.$" if outcome == "timeout"
+                                   else r"^ZIP verification failed\.$")
+                        reader = _failing_reader if outcome == "worker failure" else _record_read
+                        with self.assertRaisesRegex(ui.ZipReadFailed, message):
+                            self.read(reader)
+
+                self.assert_clean()
+                variable_ref, = self.window.variables
+                self.assertIsNone(variable_ref())
+                self.assertEqual(self.window.variable_releases, [main_thread()])
+
+                callback = retained.pop()
+                callback_ref = ref(callback)
+                callback()  # An already queued callback cannot re-arm after teardown.
+                self.assertFalse(self.window.pending)
+                del callback
+                self.assertIsNone(callback_ref())
+                if not self.threads[-1].ran:
+                    self.assertIsNotNone(ui._active_read)
+                    self.threads[-1].run()
+                self.assertIsNone(ui._active_read)
 
     def test_wrong_thread_non_data_and_non_module_reader_cannot_start_work(self):
         with patch.object(ui, "current_thread", return_value=object()):

@@ -22,6 +22,7 @@ from __future__ import annotations
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from functools import wraps
 from io import BytesIO, StringIO
+import gc
 import hashlib
 import os
 from pathlib import Path
@@ -65,13 +66,14 @@ def _check(condition: bool, stage: str, code: str) -> None:
         raise _CheckFailure(stage, code, sys._getframe(1).f_lineno)
 
 
-# OpenAI-Codex_SourceCode05: instrument the real ZIP reader without giving its worker Tk state.
+# OpenAI-Codex_SourceCode05: observe file I/O and validation without giving the worker Tk state.
 class _ZipReloadProbe:
-    def __init__(self, path, deadline, read_project, build_preview):
+    def __init__(self, path, deadline, read_project, read_archive, build_preview):
         self._path = path
         self._deadline = deadline
         self._ui_thread = get_ident()
         self._read_project = read_project
+        self._read_archive = read_archive
         self._build_preview = build_preview
         self._lock = Lock()
         self._entered = Event()
@@ -80,6 +82,9 @@ class _ZipReloadProbe:
         self._reads = 0
         self._previews = 0
         self._preview_built = False
+        self._reader_thread = None
+        self._archive_started = False
+        self._archive_complete = False
         self._result = None
         self._failure_code = None
         self._heartbeat_seen = False
@@ -109,14 +114,37 @@ class _ZipReloadProbe:
             self._reject("ZIP_READ_HEARTBEAT_TIMEOUT")
         if self._closed.is_set():
             self._reject("ZIP_READ_PROBE_CLOSED")
+        with self._lock:
+            self._reader_thread = get_ident()
         try:
             result = self._read_project(path)
         except Exception:
             self._note_failure("ZIP_READ_PROJECT_FAILED")
             raise
         with self._lock:
-            self._result = result
-        return result
+            if self._archive_complete:
+                self._result = result
+                return result
+        self._reject("ZIP_ARCHIVE_READ_NOT_OBSERVED")
+
+    def read_archive(self, path):
+        if get_ident() != self._reader_thread:
+            self._reject("ZIP_ARCHIVE_READ_OUTSIDE_WORKER")
+        if Path(path) != self._path:
+            self._reject("ZIP_ARCHIVE_READ_PATH_MISMATCH")
+        with self._lock:
+            first_archive_read = not self._archive_started
+            self._archive_started = True
+        if not first_archive_read:
+            self._reject("ZIP_ARCHIVE_READ_MORE_THAN_ONCE")
+        try:
+            data = self._read_archive(path)
+        except Exception:
+            self._note_failure("ZIP_ARCHIVE_READ_FAILED")
+            raise
+        with self._lock:
+            self._archive_complete = True
+        return data
 
     def preview(self, review, *args, **kwargs):
         if get_ident() != self._ui_thread:
@@ -157,8 +185,14 @@ class _ZipReloadProbe:
                 detail = "READ_NOT_ENTERED"
             elif not self._heartbeat_seen:
                 detail = "HEARTBEAT_MISSING"
+            elif self._reader_thread is None:
+                detail = "WORKER_NOT_RESUMED"
+            elif not self._archive_started:
+                detail = "ARCHIVE_READ_NOT_ENTERED"
+            elif not self._archive_complete:
+                detail = "ARCHIVE_READ_PENDING"
             elif self._result is None:
-                detail = "READ_PENDING"
+                detail = "VALIDATION_PENDING"
             elif self._previews == 0:
                 detail = "PREVIEW_NOT_STARTED"
             elif not self._preview_built:
@@ -1560,9 +1594,12 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
         if not root_has_focus() and time.monotonic() < deadline:
             ready = tk.BooleanVar(master=root, value=False)
             timer = None
+            observing = True
 
             def observe_focus():
                 nonlocal timer
+                if not observing:
+                    return
                 timer = None
                 if (state["failure"] is None and root_is_current()
                         and time.monotonic() < deadline and not root_has_focus()):
@@ -1571,7 +1608,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                     ready.set(True)
 
             def stop_on_destroy(event):
-                if event.widget is root:
+                if observing and event.widget is root:
                     ready.set(True)
 
             binding = root.bind("<Destroy>", stop_on_destroy, add="+")
@@ -1579,6 +1616,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                 timer = root.after(0, observe_focus)
                 root.wait_variable(ready)
             finally:
+                observing = False
                 if timer is not None:
                     try:
                         root.after_cancel(timer)
@@ -1588,6 +1626,8 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                     root.unbind("<Destroy>", binding)
                 except tk.TclError:
                     pass
+                # The timer callback closes over itself and the Tk variable.
+                del observe_focus
         _check(state["failure"] is None, stage, "RELOAD_ROOT_CALLBACK_FAILED")
         _check(root_is_current(), stage, "RELOAD_ROOT_CHANGED_BEFORE_READ")
         _check(time.monotonic() < deadline and root_has_focus(), stage, "RELOAD_ROOT_FOCUS_TIMEOUT")
@@ -1607,6 +1647,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                    "RELOAD", "ZIP_SOURCE_OUTSIDE_RUNNER_TEMP")
             read_probe = _ZipReloadProbe(
                 zip_path, review_deadline, learning_package.load_learning_project_review,
+                learning_package._read_learning_project_file,
                 scope_preview.learning_zip_import_preview,
             )
         review_timer = None
@@ -1698,6 +1739,8 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                        "RELOAD", "ZIP_LOAD_CONTROL_CHANGED_WHILE_WAITING")
                 read_hooks.enter_context(patch.object(learning_package, "load_learning_project_review",
                                                       new=read_probe.read))
+                read_hooks.enter_context(patch.object(learning_package, "_read_learning_project_file",
+                                                      new=read_probe.read_archive))
                 read_hooks.enter_context(patch.object(scope_preview, "learning_zip_import_preview",
                                                       new=read_probe.preview))
                 read_hooks.callback(read_probe.close)
@@ -1713,6 +1756,8 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                         root.after_cancel(review_timer)
                     except tk.TclError:
                         pass
+                # Break the two callbacks' cycle after disarming and removing the timer.
+                del review_when_ready
         if read_probe is not None and state["failure"] is None:
             if not dismissed or state[dialog_counter] != dialogs_before + 1:
                 _check(False, stage, reload_diagnostic(timed_out=False))
@@ -2884,9 +2929,16 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                 _check(scope_preview.load_app_preferences(preferences_path).get("storage_consent") is False,
                        "PREFERENCES", "RESTART_PREFERENCE_STORAGE_NOT_DISABLED")
 
-                state["launch_number"] = 2
                 try:
                     with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                        # The hosted launches share an interpreter. Collect retired Tk cycles
+                        # on their owner after the first close and before the next app starts.
+                        _check(time.monotonic() < state["overall_deadline"],
+                               "SHUTDOWN", "RESTART_CLEANUP_TIMEOUT")
+                        gc.collect()
+                        _check(time.monotonic() < state["overall_deadline"],
+                               "SHUTDOWN", "RESTART_CLEANUP_TIMEOUT")
+                        state["launch_number"] = 2
                         app_result = scope_preview.main([])
                 except SystemExit as error:
                     raise _CheckFailure(

@@ -2,6 +2,7 @@
 
 from contextlib import closing, nullcontext
 from pathlib import Path
+from random import Random
 import sys
 import unittest
 import warnings
@@ -141,6 +142,11 @@ class VisualFrameSearchTests(unittest.TestCase):
         result = self.run_search(frame)
         self.assertEqual(result.status, "unchanged")
         self.assertEqual(result.region, (32, 20, 96, 84))
+        self.assertIsNone(result.coverage.search_region)
+        self.assertEqual(result.coverage.scale_factors, (1.0, 0.9, 1.1, 0.75, 1.25))
+        self.assertEqual(result.coverage.planned_scales, 5)
+        self.assertEqual(result.coverage.completed_scales, 5)
+        self.assertEqual(result.coverage.total_pixels, 256 * 160)
         frame.close()
 
     def test_four_corners_and_adjacent_position_are_searchable(self):
@@ -576,6 +582,154 @@ class VisualFrameSearchTests(unittest.TestCase):
         self.assertIsNone(result.region)
         self.assertEqual(result.coverage.transparent_pixels, 64 * 64)
         transparent.close()
+
+    # OpenAI-Codex_SourceCode03
+    def test_selected_area_finds_a_56_pixel_icon_on_both_synthetic_backgrounds(self):
+        width, height = 1280, 720
+        anchor = (192 / width, 108 / height, 256 / width, 172 / height)
+        model = self.model(anchor=anchor)
+        # This area contains the pasted icon and keeps the set of valid rectangles
+        # across all seven scales below the unchanged native candidate cap.
+        area = (844, 387, 932, 475)
+        with closing(Image.new("RGB", (width, height))) as background, closing(self.icon(size=56)) as icon:
+            draw = ImageDraw.Draw(background)
+            for x in range(width):
+                fraction = x / (width - 1)
+                color = tuple(round(low + (high - low) * fraction)
+                              for low, high in zip((24, 32, 48), (136, 152, 168)))
+                draw.line((x, 0, x, height - 1), fill=color)
+            for y in range(0, height, 96):
+                for x in range(0, width, 96):
+                    draw.rectangle((x, y, x + 72, y + 72), outline=(12, 18, 26), width=2)
+            for index, x in enumerate(range(12, width, 160)):
+                draw.rectangle((x, 10, x + 32 + index % 4 * 16, 17), fill=(30, 210, 220))
+            for cluttered in (False, True):
+                with self.subTest(cluttered=cluttered), closing(background.copy()) as frame:
+                    if cluttered:
+                        rng = Random(119)
+                        draw = ImageDraw.Draw(frame)
+                        for index in range(120):
+                            x, y = rng.randrange(width), rng.randrange(height)
+                            size, gray = rng.randint(20, 72), rng.randint(20, 225)
+                            shape = draw.ellipse if index % 2 == 0 else draw.rectangle
+                            shape((x, y, x + size - 1, y + size - 1), fill=(gray, gray, gray))
+                    frame.paste(icon, (860, 403))
+                    frame_crops = []
+                    crop = Image.Image.crop
+
+                    def trace_source_crop(image, box=None):
+                        if image is frame:
+                            frame_crops.append(box)
+                        return crop(image, box)
+
+                    with patch.object(Image.Image, "crop", trace_source_crop):
+                        result = self.run_search(frame, model, search_region=area, budget_ms=2500)
+                    self.assertEqual(frame_crops, [area])
+                    self.assertEqual(result.status, "supported", result.coverage.detail)
+                    self.assertEqual(result.label_id, 1)
+                    self.assertTrue(all(abs(actual - expected) <= 2
+                                        for actual, expected in zip(result.region, (860, 403, 916, 459))))
+                    self.assertEqual(result.coverage.search_region, area)
+                    self.assertEqual((result.coverage.frame_width, result.coverage.frame_height), (width, height))
+                    self.assertEqual(result.coverage.total_pixels, 88 * 88)
+                    self.assertEqual(result.coverage.visible_pixels, 88 * 88)
+                    self.assertEqual(result.coverage.scale_factors, (1.0, 0.9, 1.1, 0.75, 1.25, 0.875, 1.125))
+                    self.assertEqual(result.coverage.planned_scales, 7)
+                    self.assertEqual(result.coverage.completed_scales, 7)
+                    self.assertTrue(result.coverage.coarse_grid_exhaustive)
+                    self.assertFalse(result.coverage.every_pixel_checked)
+                    self.assertLessEqual(result.coverage.refined_positions_scored,
+                                         _frame_search.MAX_FOOTPRINT_CANDIDATES)
+                    self.assertLessEqual(result.coverage.descriptor_checks, _frame_search.MAX_DESCRIPTOR_CHECKS)
+
+    def test_selected_area_finds_64_and_72_pixel_targets_touching_frame_edges(self):
+        area = (168, 72, 256, 160)
+        model = self.model()
+        for size in (64, 72):
+            position = (256 - size, 160 - size)
+            with self.subTest(size=size), closing(self.frame_with_icons((position,), icon_size=size)) as frame:
+                with closing(self.icon()) as original_icon:
+                    frame.paste(original_icon, (32, 20))
+                result = self.run_search(frame, model, search_region=area, budget_ms=2500)
+
+            self.assertEqual(result.status, "supported", result.coverage.detail)
+            self.assertTrue(all(abs(actual - expected) <= 2
+                                for actual, expected in zip(result.region, (*position, 256, 160))))
+            left, top, right, bottom = result.region
+            self.assertTrue(area[0] <= left < right <= area[2] and area[1] <= top < bottom <= area[3])
+
+    def test_selected_area_distinguishes_one_target_from_two(self):
+        with closing(self.frame_with_icons(((32, 20), (96, 32), (168, 32)))) as frame:
+            anchored = self.run_search(frame, search_region=(24, 12, 104, 92), budget_ms=2500)
+            ambiguous = self.run_search(frame, search_region=(92, 28, 236, 100), budget_ms=2500)
+
+        self.assertEqual(anchored.status, "unchanged")
+        self.assertEqual(anchored.region, (32, 20, 96, 84))
+        self.assertEqual(ambiguous.status, "ambiguous")
+        self.assertIsNone(ambiguous.region)
+        self.assertIsNone(ambiguous.label_id)
+        self.assertLess(ambiguous.coverage.completed_scales, ambiguous.coverage.planned_scales)
+        self.assertFalse(ambiguous.coverage.coarse_grid_exhaustive)
+
+    def test_selected_area_rejects_invalid_rectangles_and_either_mask_intersection(self):
+        area = (108, 36, 180, 108)
+        anchor = (32, 20, 96, 84)
+        model = self.model()
+        with closing(self.frame_with_icons(((112, 40),))) as frame:
+            for invalid in ([108, 36, 180, 108], (True, 36, 180, 108), (108.0, 36, 180, 108),
+                            (-1, 36, 180, 108), (108, 36, 257, 108), (108, 36, 108, 108),
+                            (108, 36, 123, 108), (108, 36, 180, 51)):
+                with self.subTest(region=invalid), self.assertRaises(ValueError):
+                    self.run_search(frame, model, search_region=invalid, budget_ms=2500)
+            with self.assertRaises(ValueError):
+                self.run_search(frame, model, search_region=area, original_region=area, budget_ms=2500)
+            with self.assertRaises(PermissionError):
+                search_visual_label(frame, (), model, 1, scope_current=False, search_region=area)
+            for mask in ((112, 40, 176, 104), (32, 20, 40, 28)):
+                with self.subTest(mask=mask), self.assertRaises(PermissionError):
+                    search_visual_label(frame, (mask,), model, 1, scope_current=True,
+                                        original_region=anchor, search_region=area)
+            adjacent = search_visual_label(frame, ((180, 36, 184, 40),), model, 1, scope_current=True,
+                                           original_region=anchor, search_region=area)
+
+        self.assertEqual(adjacent.status, "supported", adjacent.coverage.detail)
+        self.assertEqual(adjacent.coverage.masked_pixels, 0)
+
+    def test_selected_area_without_a_fitting_scale_counts_only_its_own_pixels(self):
+        area = (220, 128, 236, 144)
+        with closing(Image.new("RGBA", (256, 160), (255, 0, 255, 0))) as frame:
+            ImageDraw.Draw(frame).rectangle((220, 128, 227, 143), fill=(50, 50, 50, 255))
+            result = self.run_search(frame, search_region=area, budget_ms=2500)
+
+        self.assertEqual(result.status, "unknown")
+        self.assertIsNone(result.region)
+        self.assertEqual(result.coverage.search_region, area)
+        self.assertEqual(result.coverage.total_pixels, 256)
+        self.assertEqual(result.coverage.transparent_pixels, 128)
+        self.assertEqual(result.coverage.visible_pixels, 128)
+        self.assertEqual(result.coverage.coarse_positions_scored, 0)
+        self.assertEqual(result.coverage.refined_positions_scored, 0)
+        self.assertEqual(result.coverage.descriptor_checks, 0)
+        self.assertEqual(result.coverage.planned_scales, 7)
+        self.assertEqual(result.coverage.completed_scales, 7)
+        self.assertEqual(result.coverage.detail, "no search scale fits the selected area")
+
+    def test_selected_area_cancellation_and_time_limit_return_no_box(self):
+        area = (96, 32, 176, 112)
+        with closing(self.frame_with_icons(((104, 40),))) as frame:
+            cancelled = self.run_search(frame, search_region=area, cancelled=lambda: True, budget_ms=2500)
+            ticks = iter((10.0, 12.5))
+            expired = self.run_search(frame, search_region=area, clock=lambda: next(ticks), budget_ms=2500)
+
+        self.assertEqual(cancelled.status, "cancelled")
+        self.assertEqual(expired.status, "budget_exhausted")
+        self.assertEqual(expired.elapsed_ms, 2500)
+        for result in (cancelled, expired):
+            self.assertIsNone(result.region)
+            self.assertEqual(result.coverage.search_region, area)
+            self.assertEqual(result.coverage.planned_scales, 7)
+            self.assertEqual(result.coverage.completed_scales, 0)
+            self.assertFalse(result.coverage.coarse_grid_exhaustive)
 
     def test_stale_bounds_cancellation_budget_and_untrained_label_fail_closed(self):
         frame = self.frame_with_icons(((96, 40),))

@@ -3095,11 +3095,11 @@ class ScopeTests(unittest.TestCase):
         ]
         self.assertEqual(len(buttons), 1)
         command = next(keyword.value for keyword in buttons[0].keywords if keyword.arg == "command")
-        show_page = Mock()
-        callback = eval(compile(ast.Expression(command), str(source), "eval"), {"show_page": show_page})
-        show_page.assert_not_called()
+        follow_guide = Mock()
+        callback = eval(compile(ast.Expression(command), str(source), "eval"), {"follow_training_guide": follow_guide})
+        follow_guide.assert_not_called()
         callback()
-        show_page.assert_called_once_with("teach")
+        follow_guide.assert_called_once_with("home", "teach")
         calls = [node for node in ast.walk(module) if isinstance(node, ast.Call)
                  and isinstance(node.func, ast.Name) and node.func.id == "create_embedded_play"]
         self.assertEqual(len(calls), 2)
@@ -3128,6 +3128,8 @@ class ScopeTests(unittest.TestCase):
                         and keyword.value.id == name for keyword in call.keywords)
             ]
             self.assertEqual(len(matching), 1)
+        self.assertIn("imitate_options['navigate_to_page'] = lambda page: follow_training_guide('imitate', page)",
+                      ast.unparse(module))
         for call in calls:
             options = {keyword.arg: keyword.value for keyword in call.keywords}
             self.assertNotIn("navigate_to_page", options)
@@ -3249,8 +3251,9 @@ class ScopeTests(unittest.TestCase):
         source = Path(scope_module.__file__)
         main = next(node for node in ast.parse(source.read_text(encoding="utf-8")).body
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
-        route = next(node for node in main.body if isinstance(node, ast.FunctionDef)
-                     and node.name == "open_learning_workspace_from")
+        route_callbacks = [node for node in main.body if isinstance(node, ast.FunctionDef)
+                           and node.name in ("open_learning_workspace_from", "navigate_from_training_guide",
+                                             "follow_training_guide")]
         steps = next(node for node in main.body if isinstance(node, ast.For)
                      and isinstance(node.iter, ast.Tuple)
                      and any(ast.unparse(item.elts[0]) == "'3. Review & Export ZIP'"
@@ -3276,9 +3279,11 @@ class ScopeTests(unittest.TestCase):
             active_page="home", show_page=navigate, learning_tabs=tabs, learning_content=workspace,
             home_learning_card=object(), ttk=SimpleNamespace(Button=button),
             desktop_shell=SimpleNamespace(localize=localize),
-            language=SimpleNamespace(current=lambda: "en-US"),
+            language=SimpleNamespace(current=lambda: "en-US"), frame_search_page_revision=0,
+            frame_search_shutdown=False, root=Mock(),
         )
-        bindings = ast.Module(body=[route, teach_link, steps], type_ignores=[])
+        env["root"].winfo_viewable.return_value = False
+        bindings = ast.Module(body=[*route_callbacks, teach_link, steps], type_ignores=[])
         exec(compile(bindings, str(source), "exec"), env)
         navigate.assert_not_called()
         self.assertEqual(
@@ -3315,6 +3320,104 @@ class ScopeTests(unittest.TestCase):
         review()
         navigate.assert_not_called()
         tabs.select.assert_not_called()
+
+    # OpenAI-Codex_SourceCode01: exercise the navigation handoff with Tk stand-ins.
+    def test_training_guide_reveals_only_a_current_enabled_control(self):
+        import tkinter as tk
+        from shadowplayer_worker.app.training_ui import training_text
+
+        path = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(path.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = {"training_guide_focus_target", "follow_training_guide", "unavailable_temporal_guidance"}
+        callbacks = [node for node in main.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        compiled = compile(ast.Module(body=callbacks, type_ignores=[]), str(path), "exec")
+        for count, ready, case, expected in (
+            (0, False, "empty", "start"), (1, False, "short", "supplement"),
+            (11, False, "collapsed", "supplement"), (12, False, "one action", "supplement"),
+            (12, True, "ready", None), (0, False, "pending", "review"),
+            (12, True, "temporal", "load"), (12, True, "restored", None),
+            (11, False, "cancel", None), (11, False, "no focus", None),
+            (11, False, "changed focus", None), (11, False, "changed generation", None),
+            (11, False, "changed pending", None), (11, False, "disabled", None),
+            (11, False, "reveal moves focus", None), (12, True, "wrong tab", None),
+            (11, False, "new grab", None),
+        ):
+            with self.subTest(case=case):
+                root, tabs, reveal, viewport = Mock(), Mock(), Mock(), Mock()
+                root.grab_current.return_value = None
+                tabs.select.return_value = "workspace"
+
+                def widget(kind="TButton"):
+                    return Mock(winfo_class=Mock(return_value=kind), winfo_toplevel=Mock(return_value=root),
+                                winfo_children=Mock(return_value=()), instate=Mock(return_value=True))
+
+                buttons = {name: widget("Button" if name == "start" else "TButton")
+                           for name in ("start", "supplement", "review", "load")}
+                buttons["start"].cget.side_effect = {
+                    "text": training_text("Start Teach", "zh-HK"), "state": "normal",
+                }.__getitem__
+                nav, toggle, view = widget(), widget(), widget("Frame")
+                view.winfo_children.return_value = (buttons["start"],)
+                root.focus_displayof.return_value = None if case == "no focus" else widget()
+                temporal = case in ("temporal", "restored", "wrong tab")
+                page = "learning_data" if temporal else "teach"
+                strategy = Mock(get=Mock(return_value="Temporal" if temporal else "PlayStyle"))
+                model = SimpleNamespace(sample_count=count, ready=ready)
+                env = dict(
+                    root=root, tk=tk, frame_search_shutdown=False, frame_search_page_revision=4,
+                    active_page="imitate", model=model, PlayStyle=PlayStyle, imitation_strategy=strategy,
+                    temporal_runtime_policy=object() if case == "restored" else None,
+                    desktop_shell=SimpleNamespace(nav_buttons={page: nav}, _nav_toggle=toggle,
+                                                  _nav_visible=case != "collapsed", _scroll_pages={page: viewport}),
+                    learning_tabs=tabs, learning_content="workspace", learning_load_button=buttons["load"],
+                    teach_round_active=False, teach_round_busy=False, teach_round_revision=1, teach_round_serial=1,
+                    pending_teach_outcome=object() if case == "pending" else None,
+                    teach_controller=SimpleNamespace(widget=view, start_supplement=Mock()),
+                    teach_supplement_start_button=buttons["supplement"], teach_supplement_review_button=buttons["review"],
+                    language=SimpleNamespace(current=lambda: "zh-HK"), reveal_teach_scroll_widget=reveal,
+                )
+
+                def navigate(_source, destination):
+                    if case != "cancel":
+                        env.update(active_page=destination, frame_search_page_revision=5)
+                        root.focus_displayof.return_value = toggle if case == "collapsed" else nav
+
+                env["navigate_from_training_guide"] = Mock(side_effect=navigate)
+                exec(compiled, env)
+                env["follow_training_guide"]("imitate", page)
+                env["navigate_from_training_guide"].assert_called_once_with("imitate", page)
+                if case == "changed focus":
+                    root.focus_displayof.return_value = widget()
+                elif case == "changed generation":
+                    env["frame_search_page_revision"] += 2
+                elif case == "changed pending":
+                    env["pending_teach_outcome"] = object()
+                elif case == "disabled":
+                    buttons["supplement"].instate.return_value = False
+                elif case == "reveal moves focus":
+                    reveal.side_effect = lambda *_a, **_kw: setattr(root.focus_displayof, "return_value", widget())
+                elif case == "wrong tab":
+                    tabs.select.return_value = "visual-projects"
+                elif case == "new grab":
+                    root.grab_current.return_value = object()
+
+                if case in ("cancel", "no focus"):
+                    root.after_idle.assert_not_called()
+                if root.after_idle.called:
+                    root.after_idle.assert_called_once()
+                    root.after_idle.call_args.args[0]()
+                for name, button in buttons.items():
+                    self.assertEqual(button.focus_set.call_count, int(name == expected))
+                    button.invoke.assert_not_called()
+                if expected == "load":
+                    viewport.reveal.assert_called_once_with(buttons["load"])
+                elif expected is not None:
+                    self.assertIs(reveal.call_args.args[0], buttons[expected])
+                elif case != "reveal moves focus":
+                    reveal.assert_not_called()
+                    viewport.reveal.assert_not_called()
+                strategy.set.assert_not_called()
 
     def test_playstyle_imitation_guidance_distinguishes_empty_partial_and_ready(self):
         # OpenAI-Codex_SourceCode01
@@ -4821,9 +4924,10 @@ class ScopeTests(unittest.TestCase):
         )
         self.assertEqual(next(item.value.id for item in button_call.keywords
                               if item.arg == "textvariable"), "home_primary_action_text")
-        button, action_text, navigate = Mock(), Mock(), Mock()
+        button, action_text, navigate, follow_guide = Mock(), Mock(), Mock(), Mock()
         env = dict(
             home_monitor_button=button, home_primary_action_text=action_text, show_page=navigate,
+            follow_training_guide=follow_guide,
             home_section_heading=Mock(), home_section_copy=Mock(), home_section_buttons={},
             home_capability_card=Mock(), home_learning_card=Mock(),
         )
@@ -4843,13 +4947,20 @@ class ScopeTests(unittest.TestCase):
                     ("scope", monitor_label, "monitor"), ("overview", try_label, "teach"),
                 ):
                     navigate.reset_mock()
+                    follow_guide.reset_mock()
                     select_section(section)
                     action_source = action_text.set.call_args.args[0]
                     self.assertEqual(display_language.text(action_source, code), expected)
                     self.assertNotIn("text", button.configure.call_args.kwargs)
                     navigate.assert_not_called()
+                    follow_guide.assert_not_called()
                     button.configure.call_args.kwargs["command"]()
-                    navigate.assert_called_once_with(page)
+                    if page == "teach":
+                        follow_guide.assert_called_once_with("home", "teach")
+                        navigate.assert_not_called()
+                    else:
+                        navigate.assert_called_once_with(page)
+                        follow_guide.assert_not_called()
         action_text.reset_mock()
         select_section("invalid")
         action_text.set.assert_not_called()
@@ -14044,6 +14155,348 @@ class LinuxTkRegistrationDiagnosticTests(unittest.TestCase):
         window.update_idletasks.side_effect = RuntimeError("synthetic")
         self.assertFalse(adapter.register_tk_window(window, "ShadowPlayer"))
         self.assertEqual(adapter.last_registration_reason, "registration_error")
+
+
+@unittest.skipIf(Image is None, "Image checks require Pillow")
+class SelectedAreaFrameSearchTests(unittest.TestCase):
+    # OpenAI-Codex_SourceCode01: exercise the real Monitor callbacks without a Tk display.
+    @classmethod
+    def setUpClass(cls):
+        main = next(node for node in ast.parse(inspect.getsource(scope_module)).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = {
+            "_frame_search_selected_region", "_frame_search_live_binding",
+            "clear_frame_search", "_finish_frame_search", "start_frame_search",
+            "poll_frame_search", "draw_frame_search_result", "update_screen_review_controls",
+        }
+        callbacks = [node for node in main.body
+                     if isinstance(node, ast.FunctionDef) and node.name in names]
+        if {node.name for node in callbacks} != names:
+            raise AssertionError("A Monitor search callback is missing")
+        for node in callbacks:
+            node.body = [
+                ast.copy_location(ast.Global(names=statement.names), statement)
+                if isinstance(statement, ast.Nonlocal) else statement
+                for statement in node.body
+            ]
+        cls.callbacks = compile(
+            ast.Module(body=callbacks, type_ignores=[]), "<monitor search callbacks>", "exec",
+        )
+
+    def fixture(self):
+        from shadowplayer_worker.app import visual_frame_search_ui
+        from shadowplayer_worker.teaching.visual_teaching import (
+            VisualExample, VisualTeachingModel, extract_masked_region_feature,
+        )
+        from shadowplayer_worker.teaching.visual_teaching_session import (
+            select_unmasked_visual_region,
+        )
+
+        frame = Image.new("RGB", (160, 120), (24, 24, 24))
+        self.addCleanup(frame.close)
+        selected_area = select_unmasked_visual_region(frame.size, (48, 32, 104, 88))
+        taught_area = select_unmasked_visual_region(frame.size, (24, 24, 88, 88))
+        features = []
+        for stripe in ((4, 28, 60, 36), (28, 4, 36, 60)):
+            with Image.new("RGB", (64, 64), (24, 24, 24)) as sample:
+                sample.paste((220, 220, 220), stripe)
+                features.append(extract_masked_region_feature(sample, mask_applied=True))
+        model = VisualTeachingModel.fit((
+            VisualExample(1, features[0], 1, "訊號 α", 0, 1, None,
+                          taught_area.normalized_region, "no_action"),
+            VisualExample(2, features[0], 1, "訊號 α", 50, 1, None,
+                          taught_area.normalized_region, "no_action"),
+            VisualExample(3, features[1], 2, "Meter", 0, 2, None,
+                          taught_area.normalized_region, "no_action"),
+            VisualExample(4, features[1], 2, "Meter", 50, 2, None,
+                          taught_area.normalized_region, "no_action"),
+        ))
+        project = SimpleNamespace(region_selection=selected_area)
+        rows = ((1, "Synthetic", project, model, model.examples, taught_area.normalized_region),)
+        display_label = "Label 1 · 訊號 α"
+        env = dict(vars(scope_module))
+        env.update(
+            active_page="monitor", preview_running=False, crop_mode=False, mask_mode=False,
+            visual_region_mode=False, frame=frame, target=object(), source_label="synthetic",
+            photo=SimpleNamespace(width=lambda: 80, height=lambda: 60),
+            canvas=Mock(), vision_masks=[(104, 32, 116, 48)],
+            _screen_review_is_authorized=Mock(return_value=True),
+            _visual_scope_is_current=Mock(return_value=True),
+            current_configured_secrets=lambda: (),
+            visual_project=project, visual_frame_id=5, visual_region_frame_id=5,
+            visual_frame_captured_at_ms=400, visual_scope_generation=7, visual_scope_revision=2,
+            frame_search_page_revision=6, frame_search_ui=visual_frame_search_ui,
+            frame_search_generation=0, frame_search_token=None, frame_search_after=None,
+            frame_search_frame=None, frame_search_selection=None, frame_search_snapshot=None,
+            frame_search_project=None, frame_search_model=None, frame_search_label=None,
+            frame_search_outcome=None, frame_search_shutdown=False,
+            frame_search_label_var=Mock(get=Mock(return_value=display_label)),
+            frame_search_label_choices={display_label: (1, "訊號 α")},
+            _screen_review_project_rows=lambda: rows,
+            screen_review_project_signature=scope_module.screen_review_catalog_signature(rows),
+            screen_review_project_tree=Mock(selection=Mock(return_value=("1",))),
+            screen_review_plan=None, screen_review_snapshots=(),
+            screen_review_result_tree=Mock(get_children=Mock(return_value=())),
+            frame_search_coordinator=Mock(busy=False, start=Mock(return_value=11)),
+            frame_search_status=Mock(), _cancel_frame_search_after=Mock(),
+            _schedule_frame_search_idle=Mock(), _schedule_frame_search_poll=Mock(return_value=True),
+            language=SimpleNamespace(text=Mock(side_effect=lambda template: f"Test {template}")),
+        )
+        for control in ("screen_review_preview_button", "screen_review_consent_check",
+                        "screen_review_run_button", "screen_review_clear_button",
+                        "frame_search_run_button", "frame_search_area_button",
+                        "frame_search_cancel_button", "frame_search_clear_button"):
+            env[control] = Mock()
+        exec(self.callbacks, env)
+        env["show"] = env["draw_frame_search_result"]
+        return env
+
+    def test_selected_area_uses_original_frame_pixels_and_translates_fixed_templates(self):
+        env = self.fixture()
+        env["update_screen_review_controls"]()
+        env["frame_search_area_button"].configure.assert_called_once_with(state="normal")
+        self.assertTrue(env["start_frame_search"](selected_area=True))
+        snapshot = env["frame_search_snapshot"]
+        area = env["visual_project"].region_selection
+        self.assertIs(env["frame_search_selection"], area)
+        self.assertEqual(snapshot.search_region, (48, 32, 104, 88))
+        self.assertEqual(snapshot.selection_identity, id(area))
+        self.assertEqual(snapshot.frame_size, (160, 120))
+        self.assertIs(env["frame_search_coordinator"].start.call_args.args[0], snapshot)
+        env["frame_search_status"].set.assert_called_with(
+            "Test Searching for 訊號 α in the selected area. No action will be sent."
+        )
+
+        update = env["frame_search_ui"].FrameSearchOutcome(
+            "supported", "sanitized", (56, 40, 100, 80), 2, 0.013, 0.1, 140, 7, 7,
+        )
+        ticket = object()
+        env["frame_search_after"] = (ticket, None)
+        env["frame_search_coordinator"].poll.return_value = SimpleNamespace(
+            state="complete", outcome=update,
+        )
+        self.assertFalse(env["poll_frame_search"](11, env["frame_search_generation"], ticket))
+        self.assertIs(env["frame_search_outcome"], update)
+        env["canvas"].create_rectangle.assert_called_once_with(
+            28, 20, 50, 40, outline="#FFE28A", width=3, tags=("frame-search-result",),
+        )
+        env["language"].text.assert_any_call("{0} is located in frame pixels {1}, {2}, {3}, {4}.")
+        env["language"].text.assert_any_call("Selected area only.")
+        self.assertIn(
+            "Test 訊號 α is located in frame pixels 56, 40, 100, 80.",
+            env["frame_search_status"].set.call_args.args[0],
+        )
+        env["canvas"].reset_mock()
+        env["frame_search_outcome"] = replace(update, region=(47, 40, 100, 80))
+        self.assertFalse(env["draw_frame_search_result"]())
+        env["canvas"].create_rectangle.assert_not_called()
+        self.assertIsNone(env["frame_search_selection"])
+
+    def test_invalid_area_never_reaches_worker_and_full_frame_is_independent(self):
+        for condition in ("missing", "old_frame", "changed_geometry", "too_small",
+                          "out_of_bounds", "not_integer", "masked", "selecting",
+                          "capture_running", "unverified_scope"):
+            with self.subTest(condition=condition):
+                env = self.fixture()
+                area = env["visual_project"].region_selection
+                if condition == "missing":
+                    env["visual_project"].region_selection = None
+                elif condition == "old_frame":
+                    env["visual_region_frame_id"] = 4
+                elif condition == "changed_geometry":
+                    env["visual_project"].region_selection = replace(area, frame_size=(161, 120))
+                elif condition == "too_small":
+                    env["visual_project"].region_selection = replace(area, bounds=(48, 32, 63, 88))
+                elif condition == "out_of_bounds":
+                    env["visual_project"].region_selection = replace(area, bounds=(48, 32, 161, 88))
+                elif condition == "not_integer":
+                    env["visual_project"].region_selection = replace(area, bounds=(False, 32, 104, 88))
+                elif condition == "masked":
+                    env["vision_masks"] = [(103, 32, 116, 48)]
+                elif condition == "selecting":
+                    env["visual_region_mode"] = True
+                elif condition == "capture_running":
+                    env["preview_running"] = True
+                elif condition == "unverified_scope":
+                    env["_visual_scope_is_current"].return_value = False
+                env["update_screen_review_controls"]()
+                env["frame_search_area_button"].configure.assert_called_with(state="disabled")
+                env["apply_exclusion_masks"] = Mock(wraps=env["apply_exclusion_masks"])
+                self.assertFalse(env["start_frame_search"](selected_area=True))
+                env["frame_search_coordinator"].start.assert_not_called()
+                env["apply_exclusion_masks"].assert_not_called()
+
+        env = self.fixture()
+        env["visual_project"].region_selection = None
+        env["update_screen_review_controls"]()
+        env["frame_search_run_button"].configure.assert_called_once_with(state="normal")
+        self.assertTrue(env["start_frame_search"]())
+        self.assertIsNone(env["frame_search_snapshot"].search_region)
+        self.assertIsNone(env["frame_search_snapshot"].selection_identity)
+        env["language"].text.assert_any_call(
+            "Searching for {0} in this paused frame. No action will be sent."
+        )
+
+    def test_late_results_are_rejected_after_reselection_or_scope_changes(self):
+        for changed in ("identical_reselection", "mask", "new_frame", "page", "project", "revocation"):
+            with self.subTest(changed=changed):
+                env = self.fixture()
+                self.assertTrue(env["start_frame_search"](selected_area=True))
+                area = env["visual_project"].region_selection
+                if changed == "identical_reselection":
+                    env["visual_project"].region_selection = replace(area)
+                elif changed == "mask":
+                    env["vision_masks"] = [(103, 32, 116, 48)]
+                elif changed == "new_frame":
+                    env["visual_frame_id"] += 1
+                elif changed == "page":
+                    env["active_page"] = "learning"
+                elif changed == "project":
+                    env["screen_review_project_tree"].selection.return_value = ("2",)
+                elif changed == "revocation":
+                    env["_screen_review_is_authorized"].return_value = False
+                ticket = object()
+                env["frame_search_after"] = (ticket, None)
+                self.assertFalse(env["poll_frame_search"](11, env["frame_search_generation"], ticket))
+                env["frame_search_coordinator"].poll.assert_not_called()
+                env["frame_search_coordinator"].cancel.assert_called_with(11)
+                self.assertIsNone(env["frame_search_outcome"])
+                self.assertIsNone(env["frame_search_selection"])
+                env["canvas"].create_rectangle.assert_not_called()
+
+
+class ZipPreviewLifecycleTests(unittest.TestCase):
+    # OpenAI-Codex_SourceCode01: check the modal's ownership without starting Tk.
+    @staticmethod
+    def fixture():
+        dialog = Mock()
+        dialog.winfo_screenwidth.return_value = 1024
+        dialog.winfo_screenheight.return_value = 768
+        dialog.after_idle.return_value = "preview-idle"
+        dialog.focus_displayof.return_value.winfo_toplevel.return_value = dialog
+        parent = Mock()
+        summary, detail = Mock(), Mock()
+        toggle, cancel, confirm = Mock(), Mock(), Mock()
+        tk = SimpleNamespace(Toplevel=Mock(return_value=dialog),
+                             Text=Mock(side_effect=(summary, detail)), TclError=RuntimeError)
+        ttk = SimpleNamespace(Frame=Mock(), Scrollbar=Mock(),
+                              Button=Mock(side_effect=(toggle, cancel, confirm)))
+        return tk, ttk, parent, dialog, detail, cancel
+
+    @staticmethod
+    def bindings(dialog):
+        return dict(call.args for call in dialog.bind.call_args_list)
+
+    def test_zip_preview_setup_or_grab_error_closes_only_its_window(self):
+        for operation in ("geometry", "grab_set"):
+            with self.subTest(operation=operation):
+                tk, ttk, parent, dialog, _detail, _cancel = self.fixture()
+                getattr(dialog, operation).side_effect = tk.TclError("synthetic setup failure")
+                with self.assertRaisesRegex(tk.TclError, "^synthetic setup failure$"):
+                    scope_module.confirm_scrolled_preview(tk, ttk, parent, "Review ZIP", "Summary")
+                dialog.destroy.assert_called_once_with()
+                self.assertEqual(dialog.grab_set.call_count, int(operation == "grab_set"))
+                dialog.wait_window.assert_not_called()
+                parent.destroy.assert_not_called()
+                parent.grab_release.assert_not_called()
+
+    def test_zip_preview_wait_error_cancels_its_idle_and_preserves_the_original_error(self):
+        tk, ttk, parent, dialog, _detail, _cancel = self.fixture()
+        eligible = Mock(return_value=True)
+        event = SimpleNamespace(widget=dialog)
+
+        def wait_failed():
+            self.bindings(dialog)["<FocusOut>"](event)
+            raise RuntimeError("synthetic wait failure")
+
+        def destroy_dialog():
+            self.bindings(dialog)["<FocusOut>"](event)
+            self.bindings(dialog)["<Destroy>"](event)
+
+        dialog.wait_window.side_effect = wait_failed
+        dialog.destroy.side_effect = destroy_dialog
+        with self.assertRaisesRegex(RuntimeError, "^synthetic wait failure$"):
+            scope_module.confirm_scrolled_preview(
+                tk, ttk, parent, "Review ZIP", "Summary", hash_details="SHA", current=eligible,
+            )
+        dialog.grab_set.assert_called_once_with()
+        dialog.after_idle.assert_called_once()
+        dialog.after_cancel.assert_called_once_with("preview-idle")
+        dialog.destroy.assert_called_once_with()
+        parent.after_idle.assert_not_called()
+        parent.destroy.assert_not_called()
+        parent.grab_release.assert_not_called()
+        eligible.assert_not_called()
+
+    def test_cancelled_zip_preview_ignores_already_queued_callbacks(self):
+        tk, ttk, parent, dialog, detail, _cancel = self.fixture()
+        eligible = Mock(return_value=True)
+        event = SimpleNamespace(widget=dialog)
+        pending_callbacks = []
+
+        def cancel_in_wait():
+            handlers = self.bindings(dialog)
+            handlers["<FocusOut>"](event)
+            check_focus = dialog.after_idle.call_args.args[0]
+            handlers["<Destroy>"](SimpleNamespace(widget=detail))
+            dialog.after_cancel.assert_not_called()
+            toggle, cancel, confirm = [call.kwargs["command"] for call in ttk.Button.call_args_list]
+            cancel()
+            pending_callbacks.extend((check_focus, toggle, confirm, cancel,
+                                      lambda: handlers["<FocusOut>"](event),
+                                      lambda: handlers["<Escape>"](event)))
+
+        dialog.wait_window.side_effect = cancel_in_wait
+        self.assertFalse(scope_module.confirm_scrolled_preview(
+            tk, ttk, parent, "Review ZIP", "Summary", hash_details="SHA", current=eligible,
+        ))
+        for callback in pending_callbacks:
+            callback()
+        eligible.assert_not_called()
+        dialog.focus_displayof.assert_not_called()
+        dialog.after_idle.assert_called_once()
+        dialog.after_cancel.assert_called_once_with("preview-idle")
+        dialog.destroy.assert_called_once_with()
+        detail.grid.assert_called_once()
+
+    def test_zip_preview_confirmation_requires_focus_and_current_state_at_accept(self):
+        for case in ("valid", "expired", "lost_focus", "cancel_during_check", "check_raises"):
+            with self.subTest(case=case):
+                tk, ttk, parent, dialog, _detail, _cancel = self.fixture()
+                eligible = Mock(return_value=case != "expired")
+                if case == "lost_focus":
+                    dialog.focus_displayof.return_value.winfo_toplevel.return_value = parent
+                elif case == "check_raises":
+                    eligible.side_effect = RuntimeError("synthetic current-check failure")
+
+                def confirm_in_wait():
+                    _toggle, cancel, confirm = [
+                        call.kwargs["command"] for call in ttk.Button.call_args_list
+                    ]
+                    if case == "cancel_during_check":
+                        def cancel_during_check():
+                            cancel()
+                            return True
+
+                        eligible.side_effect = cancel_during_check
+                    if case == "check_raises":
+                        with self.assertRaisesRegex(RuntimeError, "^synthetic current-check failure$"):
+                            confirm()
+                    else:
+                        confirm()
+
+                dialog.wait_window.side_effect = confirm_in_wait
+                self.assertIs(
+                    scope_module.confirm_scrolled_preview(
+                        tk, ttk, parent, "Review ZIP", "Summary", hash_details="SHA", current=eligible,
+                    ),
+                    case == "valid",
+                )
+                dialog.destroy.assert_called_once_with()
+                if case == "lost_focus":
+                    eligible.assert_not_called()
+                else:
+                    eligible.assert_called_once_with()
 
 
 if __name__ == "__main__":

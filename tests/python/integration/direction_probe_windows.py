@@ -8,8 +8,9 @@ from __future__ import annotations
 import ctypes as ct
 from ctypes import wintypes as wt
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -86,6 +87,72 @@ def _bind(library, name, result, *arguments):
     call = getattr(library, name)
     call.restype, call.argtypes = result, arguments
     return call
+
+
+# OpenAI-Codex_SourceCode04: launch the running base image directly to keep PID ownership exact.
+def _checked_receiver_path(image_name, base_executable, base_prefix, *, drive_type, lstat):
+    image = PureWindowsPath(image_name)
+    expected = PureWindowsPath(base_prefix) / "python.exe"
+    if (not re.fullmatch(r"[A-Za-z]:\\", image.anchor)
+            or image != expected or image != PureWindowsPath(base_executable)
+            or any(part.endswith((".", " ")) or any(char in part for char in ':*?"<>|\x00')
+                   for part in image.parts[1:])):
+        raise ValueError("The receiver interpreter is not the running base Python")
+    if drive_type(image.anchor) != 3:  # DRIVE_FIXED
+        raise ValueError("The receiver interpreter is not on a fixed local drive")
+
+    for path in (image, *image.parents):
+        info = lstat(path)
+        expected_type = stat.S_IFREG if path == image else stat.S_IFDIR
+        if (stat.S_IFMT(info.st_mode) != expected_type
+                or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError("The receiver interpreter path is not a plain local file")
+    return str(image)
+
+
+def _receiver_python():
+    version = sys.version_info
+    if (sys.implementation.name != "cpython" or (version.major, version.minor, version.micro) != (3, 14, 11)
+            or version.releaselevel != "final" or ct.sizeof(ct.c_void_p) != 8):
+        raise ValueError("The pinned receiver interpreter is unavailable")
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    current_process = _bind(kernel, "GetCurrentProcess", wt.HANDLE)
+    machine_types = _bind(
+        kernel, "IsWow64Process2", wt.BOOL, wt.HANDLE,
+        ct.POINTER(wt.USHORT), ct.POINTER(wt.USHORT),
+    )
+    process_machine, native_machine = wt.USHORT(), wt.USHORT()
+    if (not machine_types(current_process(), ct.byref(process_machine), ct.byref(native_machine))
+            or (process_machine.value, native_machine.value) != (0, 0x8664)):  # Native AMD64.
+        raise ValueError("The pinned receiver interpreter is not native x64")
+
+    image_name = _bind(
+        kernel, "GetModuleFileNameW", wt.DWORD, wt.HMODULE, wt.LPWSTR, wt.DWORD,
+    )
+    buffer = ct.create_unicode_buffer(32768)
+    length = image_name(None, buffer, len(buffer))
+    if not 0 < length < len(buffer):
+        raise ValueError("The running interpreter path is unavailable")
+    drive_type = _bind(kernel, "GetDriveTypeW", wt.UINT, wt.LPCWSTR)
+    return _checked_receiver_path(
+        buffer.value, sys._base_executable, sys.base_prefix,
+        drive_type=drive_type, lstat=lambda path: Path(path).lstat(),
+    )
+
+
+def _start_receiver():
+    try:
+        python = _receiver_python()
+        receiver = str(Path(__file__).resolve(strict=True))
+        environment = {name: os.environ[name] for name in (*_HOSTED, "SystemRoot", "GITHUB_WORKSPACE")}
+        return subprocess.Popen(
+            [python, "-I", "-B", receiver], executable=python,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            bufsize=0, text=False, shell=False, close_fds=True, env=environment,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        raise DirectionProbeFailure("child_startup") from None
 
 
 def _pipe_reader():
@@ -382,11 +449,33 @@ def _overlaps(first, second):
             and max(first[1], second[1]) < min(first[3], second[3]))
 
 
+def _receiver_handle(hello, child_pid, get_ancestor, owner):
+    match = re.fullmatch(rb"WINDOW ([1-9][0-9]{0,19})", hello)
+    if match is None:
+        raise DirectionProbeFailure("handshake")
+    handle = int(match[1])
+    if handle > (1 << (8 * ct.sizeof(wt.HWND))) - 1:
+        raise DirectionProbeFailure("identity")
+    try:
+        root = get_ancestor(handle, 2)  # GA_ROOT
+    except (OSError, ValueError):
+        raise DirectionProbeFailure("identity") from None
+    if root != handle:
+        raise DirectionProbeFailure("identity")
+    try:
+        actual_pid = owner(handle)
+    except (OSError, ValueError):
+        raise DirectionProbeFailure("pid_hwnd") from None
+    if actual_pid != child_pid:
+        raise DirectionProbeFailure("pid_hwnd")
+    return handle
+
+
 def _probe_process(root, api, windows, parent, child, run_direction_probe):
     from shadowplayer_worker.devices.window_action import WindowIdentitySnapshot
     from shadowplayer_worker.devices.window_action_win32 import Win32WindowActionAdapter
 
-    _get_ancestor, owner, rect, uncovered = windows
+    get_ancestor, owner, rect, uncovered = windows
     phase = "child_startup"
     try:
         if child.stdin is None or child.stdout is None:
@@ -399,13 +488,7 @@ def _probe_process(root, api, windows, parent, child, run_direction_probe):
         code = child.poll()
         if code is not None:
             raise DirectionProbeFailure(_RECEIVER_EXIT_PHASES.get(code, "child_startup"))
-        match = re.fullmatch(rb"WINDOW ([1-9][0-9]{0,19})", hello)
-        if match is None:
-            raise DirectionProbeFailure(phase)
-        phase = "pid_hwnd"
-        handle = int(match[1])
-        if handle > (1 << (8 * ct.sizeof(wt.HWND))) - 1 or owner(handle) != child.pid:
-            raise DirectionProbeFailure(phase)
+        handle = _receiver_handle(hello, child.pid, get_ancestor, owner)
         phase = "identity"
         target = WindowIdentitySnapshot.from_selected_target(api.identify(handle))
         if (target.handle != handle or target.pid != child.pid
@@ -520,16 +603,7 @@ def run_windows_direction_probe(run_direction_probe):
             root.focus_force()
             if api.GetForegroundWindow() != parent:
                 raise DirectionProbeFailure("focus")
-            try:
-                environment = {name: os.environ[name] for name in (*_HOSTED, "SystemRoot", "GITHUB_WORKSPACE")}
-                child = subprocess.Popen(
-                    [sys.executable, "-I", "-B", str(Path(__file__).resolve(strict=True))],
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    bufsize=0, text=False, shell=False, close_fds=True, env=environment,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
-            except (KeyError, OSError, ValueError):
-                raise DirectionProbeFailure("child_startup") from None
+            child = _start_receiver()
             child_finished = False
             try:
                 _probe_process(root, api, windows, parent, child, run_direction_probe)

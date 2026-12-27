@@ -506,7 +506,7 @@ class TkWaitTests(unittest.TestCase):
         self.dialog = object.__new__(imports._ImportDialog)
         self.dialog.owner = self.owner
         self.dialog.window = object()
-        self.dialog.closed = self.dialog.cancelled = False
+        self.dialog.closed = self.dialog.cancelled = self.dialog.approved = False
         self.dialog.can_cancel = True
         self.dialog._signal = None
         boolean_var = patch.object(imports.tk, "BooleanVar", _Signal)
@@ -526,6 +526,104 @@ class TkWaitTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as caught:
             self.dialog.wait(fail)
         self.assertIs(caught.exception, failure)
+        self.assertFalse(self.owner.timers)
+        self.assertIsNone(self.dialog._signal)
+
+    def test_two_approvals_between_polls_complete_the_review_once(self):
+        # OpenAI-Codex_SourceCode02: Queue the button event after the first readiness poll.
+        readiness = []
+        context_checks = []
+
+        def ready():
+            readiness.append(self.dialog.approved)
+            return self.dialog.approved
+
+        def current():
+            context_checks.append(self.dialog.approved)
+            return True
+
+        def click():
+            self.assertEqual(readiness, [False])
+            self.dialog._approve()
+            self.dialog._approve()
+
+        self.owner.before_poll = lambda: self.owner.after(0, click)
+        self.assertTrue(self.dialog.wait(ready, current=current))
+        self.assertEqual(readiness, [False, True])
+        self.assertEqual(context_checks, [False, True])
+        self.assertFalse(self.owner.timers)
+        self.assertIsNone(self.dialog._signal)
+
+    def test_cancel_or_destroy_between_approval_and_poll_still_stops_immediately(self):
+        for close in (False, True):
+            with self.subTest(close=close):
+                self.dialog.closed = self.dialog.cancelled = self.dialog.approved = False
+                readiness = []
+
+                def ready():
+                    readiness.append(self.dialog.approved)
+                    return self.dialog.approved
+
+                def click_then_stop():
+                    self.assertEqual(readiness, [False])
+                    self.dialog._approve()
+                    if close:
+                        self.dialog._on_destroy(SimpleNamespace(widget=self.dialog.window))
+                    else:
+                        self.assertEqual(self.dialog._cancel(), "break")
+
+                self.owner.before_poll = lambda: self.owner.after(0, click_then_stop)
+                self.assertFalse(self.dialog.wait(ready))
+                self.assertEqual(readiness, [False])
+                self.assertIs(self.dialog.closed, close)
+                self.assertIs(self.dialog.cancelled, not close)
+                self.assertFalse(self.owner.timers)
+                self.assertIsNone(self.dialog._signal)
+
+    def test_context_expiring_after_approval_is_rechecked_before_completion(self):
+        readiness = []
+        context_checks = []
+        current_value = True
+
+        def ready():
+            readiness.append(self.dialog.approved)
+            return self.dialog.approved
+
+        def current():
+            context_checks.append(current_value)
+            return current_value
+
+        def click_then_expire():
+            nonlocal current_value
+            self.assertEqual(readiness, [False])
+            self.dialog._approve()
+            current_value = False
+
+        self.owner.before_poll = lambda: self.owner.after(0, click_then_expire)
+        with self.assertRaises(WorkspaceConflict):
+            self.dialog.wait(ready, current=current)
+        self.assertEqual(readiness, [False])
+        self.assertEqual(context_checks, [True, False])
+        self.assertFalse(self.owner.timers)
+        self.assertIsNone(self.dialog._signal)
+
+    def test_stray_approval_does_not_end_a_pending_worker_wait(self):
+        pending = Future()
+        polls = []
+
+        def ready():
+            polls.append(pending.done())
+            return pending.done()
+
+        def click():
+            self.assertEqual(polls, [False])
+            self.dialog._approve()
+            self.owner.after(0, lambda: pending.set_result("finished"))
+
+        self.owner.before_poll = lambda: self.owner.after(0, click)
+        self.assertTrue(self.dialog.wait(ready))
+        self.assertEqual(polls, [False, False, True])
+        self.assertEqual(pending.result(), "finished")
         self.assertFalse(self.owner.timers)
         self.assertIsNone(self.dialog._signal)
 

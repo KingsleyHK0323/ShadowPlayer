@@ -515,8 +515,11 @@ def _require_empty_state_action_focus(root, control, name):
 
 def _check_empty_state_actions(root, labels):
     """Use the shared startup route while there is no capture scope or demonstration."""
+    from unittest.mock import patch
+
     from shadowplayer_worker.app import display_language, monitor_ui
     from shadowplayer_worker.app.training_ui import training_text
+    from shadowplayer_worker.practice.visual_play import EmbeddedPlayController
 
     nav = _navigation_pages(root, labels)
     code = display_language.current()
@@ -581,10 +584,41 @@ def _check_empty_state_actions(root, labels):
     _focus_empty_state_action(root, "historical_configure_ai", "Configure AI…")
     # Start the next Tab walk from the selected page's navigation button.
     reveal(root, nav["learning_data"], focus=True, target="LEARNING_NAV")
-    teach_action = _focus_empty_state_action(root, "learning_open_teach", "Open Teach")
-    teach_action.invoke()
-    root.update()
-    require_page("teach", "learning_open_teach")
+    target = "learning_open_teach"
+    teach_action = _focus_empty_state_action(root, target, "Open Teach")
+    no_samples = "No samples are stored. Start Teach to record a new in-app Signal Catch demonstration."
+    summaries = [
+        item for item in teach_action.master.winfo_children()
+        if item.winfo_class() == "TLabel" and item.winfo_viewable() == 1 and displayed_text(item) == no_samples
+    ]
+    if len(summaries) != 1:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_EMPTY_SUMMARY_MISSING", root, target=target)
+    dialogs_before_guide = {item for item in root.winfo_children() if item.winfo_toplevel() is item}
+
+    # OpenAI-Codex_SourceCode02: observe the application's idle focus handoff without activating Teach.
+    with patch.object(EmbeddedPlayController, "start", autospec=True, return_value=False) as start_round:
+        teach_action.invoke()
+        root.update()  # The normal page transition and its after-idle handoff must both settle.
+        if start_round.call_count:
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_STARTED_ROUND", root, target=target)
+    require_page("teach", target)
+
+    try:
+        start_teach = button(root, training_text("Start Teach", code), allow_wrap=True)
+    except AssertionError:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_START_NOT_UNIQUE", root, target=target) from None
+    if (start_teach.winfo_class() != "Button" or start_teach.winfo_toplevel() is not root
+            or str(start_teach.cget("state")) != "normal"):
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_START_NOT_AVAILABLE", root, target=target)
+    _require_empty_state_action_focus(root, start_teach, target)
+    if {item for item in root.winfo_children() if item.winfo_toplevel() is item} != dialogs_before_guide:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_OPENED_DIALOG", root, target=target)
+    if displayed_text(summaries[0]) != no_samples:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_CHANGED_LEARNING_DATA", root, target=target)
+    if (picker.current() != -1 or picker.get() != ""
+            or any(not control.instate(("disabled",)) for control in (start_preview, pause_preview, stop_preview))
+            or any(preview[0].type(item) == "image" for item in preview[0].find_all())):
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "TEACH_GUIDE_CHANGED_CAPTURE_SCOPE", root, target=target)
 
     idle_caption = training_text("Ready to choose a Teach round on the in-app canvas.", code)
     idle_labels = [item for item in widgets(root) if item.winfo_class() in ("Label", "TLabel")

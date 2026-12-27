@@ -1,6 +1,7 @@
 """Offline checks for the hosted ZIP preview failure codes.
 
 OpenAI-Codex_SourceCode01
+OpenAI-Codex_SourceCode05
 """
 
 from pathlib import Path
@@ -16,12 +17,17 @@ import verify_teach_ui as driver
 
 
 class ZipPreviewDiagnosticsTests(unittest.TestCase):
-    def make_probe(self, read_project=None, build_preview=None):
+    def make_probe(self, read_project=None, build_preview=None, *, read_archive=None):
         path = Path("synthetic-learning.zip")
         review = object()
+
+        def project_from_archive(selected_path):
+            probe.read_archive(selected_path)
+            return review if read_project is None else read_project(selected_path)
+
         probe = driver._ZipReloadProbe(
-            path, time.monotonic() + 60.0,
-            read_project or (lambda _path: review),
+            path, time.monotonic() + 60.0, project_from_archive,
+            read_archive or (lambda _path: b"synthetic archive"),
             build_preview or (lambda _review: ("summary", "details")),
         )
         return path, review, probe
@@ -39,6 +45,9 @@ class ZipPreviewDiagnosticsTests(unittest.TestCase):
 
     def test_reader_heartbeat_preview_build_and_dialog_progress(self):
         ui_thread = driver.get_ident()
+        path = Path("synthetic-learning.zip")
+        archive = b"synthetic archive"
+        review = object()
         steps = []
 
         def code():
@@ -50,9 +59,17 @@ class ZipPreviewDiagnosticsTests(unittest.TestCase):
             steps.append(code())
             with patch.object(driver, "get_ident", return_value=ui_thread):
                 probe.heartbeat(False)
+            steps.append(code())
             return True
 
-        def read_project(_path):
+        def read_archive(selected_path):
+            self.assertEqual(selected_path, path)
+            steps.append(code())
+            return archive
+
+        def read_project(selected_path):
+            steps.append(code())
+            self.assertIs(probe.read_archive(selected_path), archive)
             steps.append(code())
             return review
 
@@ -60,7 +77,9 @@ class ZipPreviewDiagnosticsTests(unittest.TestCase):
             steps.append(code())
             return ("summary", "details")
 
-        path, review, probe = self.make_probe(read_project, build_preview)
+        probe = driver._ZipReloadProbe(
+            path, time.monotonic() + 60.0, read_project, read_archive, build_preview,
+        )
         with patch.object(driver, "get_ident", return_value=ui_thread + 1):
             with patch.object(probe._release, "wait", side_effect=release_reader):
                 self.assertIs(probe.read(path), review)
@@ -70,7 +89,10 @@ class ZipPreviewDiagnosticsTests(unittest.TestCase):
 
         self.assertEqual(steps, [
             "RELOAD_CONFIRM_WAIT_HEARTBEAT_MISSING",
-            "RELOAD_CONFIRM_WAIT_READ_PENDING",
+            "RELOAD_CONFIRM_WAIT_WORKER_NOT_RESUMED",
+            "RELOAD_CONFIRM_WAIT_ARCHIVE_READ_NOT_ENTERED",
+            "RELOAD_CONFIRM_WAIT_ARCHIVE_READ_PENDING",
+            "RELOAD_CONFIRM_WAIT_VALIDATION_PENDING",
             "RELOAD_CONFIRM_WAIT_PREVIEW_NOT_STARTED",
             "RELOAD_CONFIRM_WAIT_PREVIEW_NOT_BUILT",
         ])
@@ -100,15 +122,60 @@ class ZipPreviewDiagnosticsTests(unittest.TestCase):
                 )
                 self.assertEqual(diagnostic, f"RELOAD_CONFIRM_{outcome}_ZIP_READER_ON_UI_THREAD")
 
+    def test_reader_requires_exactly_one_real_archive_callback_for_a_result(self):
+        path = Path("synthetic-learning.zip")
+        review = object()
+        ui_thread = driver.get_ident()
+        for archive_reads, failure in (
+            (0, "ZIP_ARCHIVE_READ_NOT_OBSERVED"),
+            (2, "ZIP_ARCHIVE_READ_MORE_THAN_ONCE"),
+        ):
+            with self.subTest(archive_reads=archive_reads):
+                file_reads = []
+
+                def read_archive(selected_path):
+                    file_reads.append(selected_path)
+                    return b"synthetic archive"
+
+                def read_project(selected_path):
+                    for _ in range(archive_reads):
+                        probe.read_archive(selected_path)
+                    return review
+
+                probe = driver._ZipReloadProbe(
+                    path, time.monotonic() + 60.0, read_project, read_archive,
+                    lambda _review: ("summary", "details"),
+                )
+
+                def release_reader(_timeout):
+                    with patch.object(driver, "get_ident", return_value=ui_thread):
+                        probe.heartbeat(False)
+                    return True
+
+                with patch.object(driver, "get_ident", return_value=ui_thread + 1):
+                    with patch.object(probe._release, "wait", side_effect=release_reader):
+                        with self.assertRaisesRegex(ValueError, failure):
+                            probe.read(path)
+
+                self.assertEqual(file_reads, [path] if archive_reads else [])
+                diagnostic = probe.diagnostic_code(
+                    "confirm", timed_out=False, chooser_calls=1, dialog_phase="DIALOG_NOT_SEEN",
+                )
+                self.assertEqual(diagnostic, f"RELOAD_CONFIRM_RETURN_{failure}")
+                self.assertIsNotNone(re.fullmatch(r"[A-Z_]{1,64}", diagnostic))
+
     def test_reader_and_preview_errors_use_fixed_codes_without_exception_text(self):
         def fail(_value):
             raise OSError("fixture-specific text")
 
         ui_thread = driver.get_ident()
-        for failure in ("ZIP_READ_PROJECT_FAILED", "ZIP_PREVIEW_BUILD_FAILED"):
+        for failure in (
+            "ZIP_ARCHIVE_READ_FAILED", "ZIP_READ_PROJECT_FAILED", "ZIP_PREVIEW_BUILD_FAILED",
+        ):
             with self.subTest(failure=failure):
                 path, review, probe = self.make_probe(
                     read_project=fail if failure == "ZIP_READ_PROJECT_FAILED" else None,
+                    read_archive=fail if failure == "ZIP_ARCHIVE_READ_FAILED" else None,
                     build_preview=fail if failure == "ZIP_PREVIEW_BUILD_FAILED" else None,
                 )
 
@@ -119,7 +186,7 @@ class ZipPreviewDiagnosticsTests(unittest.TestCase):
 
                 with patch.object(driver, "get_ident", return_value=ui_thread + 1):
                     with patch.object(probe._release, "wait", side_effect=release_reader):
-                        if failure == "ZIP_READ_PROJECT_FAILED":
+                        if failure != "ZIP_PREVIEW_BUILD_FAILED":
                             with self.assertRaises(OSError):
                                 probe.read(path)
                         else:

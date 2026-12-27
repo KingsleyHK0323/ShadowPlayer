@@ -30,6 +30,7 @@ MAX_PROTOTYPES = 8
 MAX_DESCRIPTOR_CHECKS = 320
 SCALES = (0.75, 0.9, 1.0, 1.1, 1.25)
 SEARCH_SCALES = (1.0, 0.9, 1.1, 0.75, 1.25)
+SCOPED_SEARCH_SCALES = (*SEARCH_SCALES, 0.875, 1.125)
 GRID_STRIDE = 4
 PAIR_THRESHOLD = 0.78
 MIN_PAIRS = 6
@@ -56,6 +57,7 @@ class VisualSearchCoverage:
     coarse_grid_exhaustive: bool
     every_pixel_checked: bool
     detail: str
+    search_region: Rect | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,18 +439,28 @@ def _spatially_diverse_candidates(ranked, patch_width, patch_height, limit):
     return tuple(selected)
 
 
+def _offset_rect(rect, x, y):
+    left, top, right, bottom = rect
+    return left + x, top + y, right + x, bottom + y
+
+
 def _coverage(size, masks_pixels, transparent_pixels, counters, completed, *, detail,
-              visible_pixels=None, coarse_complete=False):
+              visible_pixels=None, coarse_complete=False, scale_factors=SEARCH_SCALES,
+              search_region=None):
     width, height = size
     coarse, refined, checks, stride = counters
-    total = width * height
+    if search_region is None:
+        total = width * height
+    else:
+        left, top, right, bottom = search_region
+        total = (right - left) * (bottom - top)
     masked = _review._union_area(masks_pixels)
     visible = (max(0, total - masked - transparent_pixels) if visible_pixels is None
                else max(0, min(total - masked, visible_pixels)))
     return VisualSearchCoverage(
         width, height, total, masked, transparent_pixels, visible,
-        len(SEARCH_SCALES), completed, coarse, refined, checks, stride, SEARCH_SCALES,
-        coarse_complete, False, detail,
+        len(scale_factors), completed, coarse, refined, checks, stride, scale_factors,
+        coarse_complete, False, detail, search_region,
     )
 
 
@@ -460,6 +472,7 @@ def search_visual_label(
     *,
     scope_current,
     original_region=None,
+    search_region: Rect | None = None,
     cancelled=None,
     budget_ms=2500,
     clock=time.monotonic,
@@ -468,8 +481,9 @@ def search_visual_label(
 
     The caller attests that the frame belongs to its current authorized paused
     scope and that ``masks`` have already been painted. This function independently
-    blacks out masks and transparent pixels before any search sampling. Bounds use
-    half-open pixel coordinates. Results never include pixels or actions.
+    blacks out masks and transparent pixels before any search sampling. An optional
+    search region limits sampling to that unmasked part of the frame. Bounds and
+    results use absolute half-open frame coordinates. Results contain no pixels or actions.
     """
     from PIL import Image, ImageDraw
 
@@ -483,7 +497,8 @@ def search_visual_label(
         raise ValueError("clock and cancelled must be callable")
     if not isinstance(masked_frame, Image.Image):
         raise ValueError("masked_frame must be a Pillow image")
-    width, height = masked_frame.size
+    frame_size = masked_frame.size
+    width, height = frame_size
     if (type(width) is not int or type(height) is not int or width < 1 or height < 1
             or width > _review.MAX_FRAME_DIMENSION or height > _review.MAX_FRAME_DIMENSION
             or width * height > _review.MAX_FRAME_PIXELS):
@@ -502,6 +517,28 @@ def search_visual_label(
         raise ValueError("original_region exceeds supported patch bounds")
     if any(_intersection(origin, mask) for mask in normalized_masks):
         raise PermissionError("The original region intersects an exclusion mask")
+    anchor_width, anchor_height = origin[2] - origin[0], origin[3] - origin[1]
+    scan_origin = origin
+    scan_masks = normalized_masks
+    scale_factors = SEARCH_SCALES
+    if search_region is not None:
+        # OpenAI-Codex_SourceCode03: keep the taught size in full-frame pixels.
+        if type(search_region) is not tuple:
+            raise ValueError("search_region must be a half-open rectangle tuple")
+        search_region = _rect(search_region, "search_region", width, height)
+        left, top, right, bottom = search_region
+        width, height = right - left, bottom - top
+        if min(width, height) < _teaching.MIN_REGION_DIMENSION:
+            raise ValueError("search_region must be at least 16 by 16 pixels")
+        if any(_intersection(search_region, mask) for mask in normalized_masks):
+            raise PermissionError("The search region intersects an exclusion mask")
+        scan_masks = ()
+        scale_factors = SCOPED_SEARCH_SCALES
+        if left <= origin[0] and top <= origin[1] and origin[2] <= right and origin[3] <= bottom:
+            scan_origin = _offset_rect(origin, -left, -top)
+        else:
+            scan_origin = None
+
     examples = model.examples
     target_rows = [row for row in examples if row.label_id == label_id]
     if len(target_rows) < _teaching.MIN_PREDICTION_SUPPORT:
@@ -509,7 +546,7 @@ def search_visual_label(
     distinct = tuple(dict.fromkeys(row.feature for row in target_rows))
     prototype_limit_hit = len(distinct) > MAX_PROTOTYPES
     pairs_by_feature = tuple(
-        _pairs(feature, origin[2] - origin[0], origin[3] - origin[1])
+        _pairs(feature, anchor_width, anchor_height)
         for feature in distinct[:MAX_PROTOTYPES]
     )
     max_pair_count = max((len(pairs) for pairs in pairs_by_feature), default=1)
@@ -520,7 +557,7 @@ def search_visual_label(
     last_clock = start
     frame_stride = (GRID_STRIDE if width * height <= 1_000_000
                     else max(1, math.ceil(math.sqrt(width * height / 1_000_000))))
-    patch_stride = max(1, min(origin[2] - origin[0], origin[3] - origin[1]) // 8)
+    patch_stride = max(1, min(anchor_width, anchor_height) // 8)
     counters = [0, 0, 0, max(1, min(GRID_STRIDE, frame_stride, patch_stride))]
     stride = counters[3]
     candidates = []
@@ -530,6 +567,14 @@ def search_visual_label(
     source_rgba = visible_rgb = black = None
     pixel_bytes = None
     visible_count = None
+    search_frame = masked_frame
+
+    def make_coverage(*, detail, visible_pixels=None, coarse_complete=False):
+        return _coverage(
+            frame_size, scan_masks, transparent_pixels, counters, completed,
+            detail=detail, visible_pixels=visible_pixels, coarse_complete=coarse_complete,
+            scale_factors=scale_factors, search_region=search_region,
+        )
 
     def checkpoint():
         nonlocal last_clock
@@ -547,6 +592,8 @@ def search_visual_label(
         if status not in ("supported", "unchanged"):
             region = None
             prediction = None
+        elif search_region is not None:
+            region = _offset_rect(region, search_region[0], search_region[1])
         return VisualSearchResult(
             status, region,
             prediction.label_id if prediction is not None else None,
@@ -557,19 +604,24 @@ def search_visual_label(
         )
 
     try:
-        source_rgba = masked_frame.convert("RGBA")
+        if search_region is not None:
+            search_frame = masked_frame.crop(search_region)
+        source_rgba = search_frame.convert("RGBA")
         draw_source = ImageDraw.Draw(source_rgba)
-        for mask in normalized_masks:
+        for mask in scan_masks:
             draw_source.rectangle((mask[0], mask[1], mask[2] - 1, mask[3] - 1),
                                   fill=(0, 0, 0, 255))
-        if masked_frame.mode in ("RGBA", "LA"):
+        if search_frame.mode in ("RGBA", "LA"):
             alpha = source_rgba.getchannel("A")
             alpha_histogram = alpha.histogram()
             transparent_pixels = sum(alpha_histogram[:255])
             opaque = alpha.point(lambda value: 255 if value == 255 else 0)
             if opaque.getbbox() is None:
-                coverage = _coverage((width, height), normalized_masks, transparent_pixels,
-                                     counters, 0, detail="no opaque pixels")
+                coverage = make_coverage(detail="no opaque pixels")
+                if search_region is not None:
+                    interruption = checkpoint()
+                    if interruption:
+                        return result(interruption, coverage, last_clock - start)
                 return result("unknown", coverage, 0)
         black = Image.new("RGBA", (width, height), (0, 0, 0, 255))
         visible_rgb = Image.alpha_composite(black, source_rgba).convert("RGB")
@@ -585,7 +637,7 @@ def search_visual_label(
                 hidden.close()
         valid_pixels = Image.new("L", (width, height), 255)
         valid_draw = ImageDraw.Draw(valid_pixels)
-        for mask in normalized_masks:
+        for mask in scan_masks:
             valid_draw.rectangle((mask[0], mask[1], mask[2] - 1, mask[3] - 1), fill=0)
         if opaque is not None:
             hidden = opaque.point(lambda value: 255 - value)
@@ -598,23 +650,26 @@ def search_visual_label(
 
         interruption = checkpoint()
         if interruption:
-            cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                            counters, 0, detail="cancelled during bounded image preparation",
-                            visible_pixels=visible_count)
+            cov = make_coverage(
+                detail="cancelled during bounded image preparation",
+                visible_pixels=visible_count,
+            )
             return result(interruption, cov, last_clock - start)
         if prototype_limit_hit:
-            cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                            counters, 0, detail="more than eight distinct taught appearances",
-                            visible_pixels=visible_count)
+            cov = make_coverage(
+                detail="more than eight distinct taught appearances",
+                visible_pixels=visible_count,
+            )
             return result("budget_exhausted", cov, last_clock - start)
 
         # A separate model instance owns the observation clock, preserving the caller's model.
         isolated = _teaching.VisualTeachingModel.fit(examples)
         interruption = checkpoint()
         if interruption:
-            cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                            counters, 0, detail="cancelled during model isolation",
-                            visible_pixels=visible_count)
+            cov = make_coverage(
+                detail="cancelled during model isolation",
+                visible_pixels=visible_count,
+            )
             return result(interruption, cov, last_clock - start)
         supported = []
         conflicts = []
@@ -689,23 +744,22 @@ def search_visual_label(
             quick_grid_checks += 1
             return False, refined_target_possible[candidate]
 
-        for scale_index, scale in enumerate(SEARCH_SCALES):
+        for scale in scale_factors:
             interruption = checkpoint()
             if interruption:
-                cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                                counters, completed, detail="partial bounded scale scan")
+                cov = make_coverage(detail="partial bounded scale scan")
                 return result(interruption, cov, last_clock - start)
-            patch_w = max(16, round((origin[2] - origin[0]) * scale))
-            patch_h = max(16, round((origin[3] - origin[1]) * scale))
+            patch_w = max(16, round(anchor_width * scale))
+            patch_h = max(16, round(anchor_height * scale))
             refine_radius = max(stride, min(8, min(patch_w, patch_h) // 8))
             if patch_w > width or patch_h > height:
                 completed += 1
                 continue
             if patch_w * patch_h > MAX_PATCH_PIXELS:
-                cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                                counters, completed,
-                                detail="a valid scale exceeds the bounded patch-pixel limit",
-                                visible_pixels=visible_count)
+                cov = make_coverage(
+                    detail="a valid scale exceeds the bounded patch-pixel limit",
+                    visible_pixels=visible_count,
+                )
                 return result("budget_exhausted", cov, last_clock - start)
             coords = _feature_sample_coords(patch_w, patch_h, stride, width, height)
             template_points = tuple(
@@ -741,10 +795,10 @@ def search_visual_label(
                             for a, b, sign in prototype_pairs:
                                 interruption = checkpoint()
                                 if interruption:
-                                    cov = _coverage((width, height), normalized_masks,
-                                                    transparent_pixels, counters, completed,
-                                                    detail="partial bounded pair-map scan",
-                                                    visible_pixels=visible_count)
+                                    cov = make_coverage(
+                                        detail="partial bounded pair-map scan",
+                                        visible_pixels=visible_count,
+                                    )
                                     return result(interruption, cov, last_clock - start)
                                 first_offset = coords[a]
                                 second_offset = coords[b]
@@ -813,7 +867,7 @@ def search_visual_label(
                             rect = (x, y, x + patch_w, y + patch_h)
                             if (rect not in candidate_rects
                                     and not any(_intersection(rect, mask)
-                                                for mask in normalized_masks)):
+                                                for mask in scan_masks)):
                                 candidate_rects.add(rect)
                                 seed_values = [
                                     pixel_bytes[(y + sy) * width + x + sx]
@@ -829,10 +883,10 @@ def search_visual_label(
                                 )
                                 scale_candidates.append((rank_score, rect))
                                 if len(scale_candidates) > MAX_CANDIDATES:
-                                    cov = _coverage((width, height), normalized_masks,
-                                                    transparent_pixels, counters, completed,
-                                                    detail="candidate density exceeded bound",
-                                                    visible_pixels=visible_count)
+                                    cov = make_coverage(
+                                        detail="candidate density exceeded bound",
+                                        visible_pixels=visible_count,
+                                    )
                                     return result("budget_exhausted", cov, last_clock - start)
                             cursor += 1
                     if len(scale_candidates) < MIN_COARSE_SEEDS_FOR_FALLBACK:
@@ -855,17 +909,17 @@ def search_visual_label(
                                     break
                                 interruption = checkpoint()
                                 if interruption:
-                                    cov = _coverage((width, height), normalized_masks,
-                                                    transparent_pixels, counters, completed,
-                                                    detail="partial lower-threshold coarse fallback",
-                                                    visible_pixels=visible_count)
+                                    cov = make_coverage(
+                                        detail="partial lower-threshold coarse fallback",
+                                        visible_pixels=visible_count,
+                                    )
                                     return result(interruption, cov, last_clock - start)
                                 scanned += 1
                                 if scanned > MAX_FALLBACK_SCANNED_POSITIONS:
-                                    cov = _coverage((width, height), normalized_masks,
-                                                    transparent_pixels, counters, completed,
-                                                    detail="lower-threshold coarse fallback exceeded bound",
-                                                    visible_pixels=visible_count)
+                                    cov = make_coverage(
+                                        detail="lower-threshold coarse fallback exceeded bound",
+                                        visible_pixels=visible_count,
+                                    )
                                     return result("budget_exhausted", cov, last_clock - start)
                                 coarse_x, coarse_y = cursor % valid_columns, cursor // valid_columns
                                 x = round(coarse_x * width / coarse_width)
@@ -877,7 +931,7 @@ def search_visual_label(
                                 rect = (x, y, x + patch_w, y + patch_h)
                                 if (rect not in candidate_rects
                                         and not any(_intersection(rect, mask)
-                                                    for mask in normalized_masks)):
+                                                    for mask in scan_masks)):
                                     candidate_rects.add(rect)
                                     seed_values = [
                                         pixel_bytes[(y + sy) * width + x + sx]
@@ -894,16 +948,16 @@ def search_visual_label(
                                     scale_candidates.append((rank_score, rect))
                                     fallback_added += 1
                                     if len(scale_candidates) > MAX_CANDIDATES:
-                                        cov = _coverage((width, height), normalized_masks,
-                                                        transparent_pixels, counters, completed,
-                                                        detail="coarse fallback candidate density exceeded bound",
-                                                        visible_pixels=visible_count)
+                                        cov = make_coverage(
+                                            detail="coarse fallback candidate density exceeded bound",
+                                            visible_pixels=visible_count,
+                                        )
                                         return result("budget_exhausted", cov, last_clock - start)
                                 if fallback_added >= MAX_CANDIDATES:
-                                    cov = _coverage((width, height), normalized_masks,
-                                                    transparent_pixels, counters, completed,
-                                                    detail="coarse fallback candidate cap reached",
-                                                    visible_pixels=visible_count)
+                                    cov = make_coverage(
+                                        detail="coarse fallback candidate cap reached",
+                                        visible_pixels=visible_count,
+                                    )
                                     return result("budget_exhausted", cov, last_clock - start)
                                 cursor += 1
                 finally:
@@ -920,12 +974,10 @@ def search_visual_label(
                     and opaque_bounds[3] - opaque_bounds[1] == patch_h
                     and opaque_bounds not in candidate_rects
                     and not any(_intersection(opaque_bounds, mask)
-                                for mask in normalized_masks)):
+                                for mask in scan_masks)):
                 interruption = checkpoint()
                 if interruption:
-                    cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                                    counters, completed,
-                                    detail="interrupted before opaque-bound candidate")
+                    cov = make_coverage(detail="interrupted before opaque-bound candidate")
                     return result(interruption, cov, last_clock - start)
                 alpha_crop = opaque.crop(opaque_bounds)
                 try:
@@ -947,10 +999,10 @@ def search_visual_label(
                     candidate_rects.add(opaque_bounds)
                     geometry_rect = opaque_bounds
             if len(scale_candidates) > MAX_CANDIDATES:
-                cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                                counters, completed,
-                                detail="candidate density exceeded bound after opaque-bound check",
-                                visible_pixels=visible_count)
+                cov = make_coverage(
+                    detail="candidate density exceeded bound after opaque-bound check",
+                    visible_pixels=visible_count,
+                )
                 return result("budget_exhausted", cov, last_clock - start)
 
             # Connected coarse seeds share one target-sized local-search footprint.
@@ -963,16 +1015,14 @@ def search_visual_label(
                 for footprint in footprints[:MAX_FOOTPRINTS]:
                     interruption = checkpoint()
                     if interruption:
-                        cov = _coverage(
-                            (width, height), normalized_masks, transparent_pixels,
-                            counters, completed,
+                        cov = make_coverage(
                             detail="partial coarse-seed verification",
                             visible_pixels=visible_count,
                         )
                         return result(interruption, cov, last_clock - start)
                     local_score, seed_candidate = footprint[0]
                     if any(_intersection(seed_candidate, mask)
-                           for mask in normalized_masks):
+                           for mask in scan_masks):
                         continue
                     if opaque is not None:
                         if seed_candidate not in alpha_validity:
@@ -987,9 +1037,7 @@ def search_visual_label(
                             continue
                     quick_bound, target_possible = precheck_candidate(seed_candidate)
                     if quick_bound:
-                        cov = _coverage(
-                            (width, height), normalized_masks, transparent_pixels,
-                            counters, completed,
+                        cov = make_coverage(
                             detail="24x16 luminance re-rank bound reached during coarse-seed verification",
                             visible_pixels=visible_count,
                         )
@@ -998,18 +1046,14 @@ def search_visual_label(
                         continue
                     verification = verify_candidate(seed_candidate, local_score)
                     if verification == "descriptor verification bound reached":
-                        cov = _coverage(
-                            (width, height), normalized_masks, transparent_pixels,
-                            counters, completed,
+                        cov = make_coverage(
                             detail=verification + " during coarse-seed verification",
                             visible_pixels=visible_count,
                         )
                         return result("budget_exhausted", cov, last_clock - start)
                     if verification == "ambiguous":
                         interruption = checkpoint()
-                        cov = _coverage(
-                            (width, height), normalized_masks, transparent_pixels,
-                            counters, completed,
+                        cov = make_coverage(
                             detail="two independently supported locations from coarse seeds; remaining scan not completed",
                             visible_pixels=visible_count,
                         )
@@ -1024,15 +1068,16 @@ def search_visual_label(
                     break
                 interruption = checkpoint()
                 if interruption:
-                    cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                                    counters, completed, detail="partial spatial footprint scan",
-                                    visible_pixels=visible_count)
+                    cov = make_coverage(
+                        detail="partial spatial footprint scan",
+                        visible_pixels=visible_count,
+                    )
                     return result(interruption, cov, last_clock - start)
                 if len(footprint) > MAX_FOOTPRINT_SEEDS:
-                    cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                                    counters, completed,
-                                    detail=f"seeds in one footprint exceeded bound ({len(footprint)})",
-                                    visible_pixels=visible_count)
+                    cov = make_coverage(
+                        detail=f"seeds in one footprint exceeded bound ({len(footprint)})",
+                        visible_pixels=visible_count,
+                    )
                     return result("budget_exhausted", cov, last_clock - start)
                 footprint_candidates = set()
                 for _, seed_rect in footprint:
@@ -1042,7 +1087,7 @@ def search_visual_label(
                             candidate = (x, y, x + patch_w, y + patch_h)
                             if (x < 0 or y < 0 or candidate[2] > width or candidate[3] > height
                                     or any(_intersection(candidate, mask)
-                                           for mask in normalized_masks)):
+                                           for mask in scan_masks)):
                                 continue
                             if opaque is not None:
                                 if candidate not in alpha_validity:
@@ -1057,10 +1102,10 @@ def search_visual_label(
                                     continue
                             footprint_candidates.add(candidate)
                             if len(footprint_candidates) > MAX_FOOTPRINT_CANDIDATES:
-                                cov = _coverage((width, height), normalized_masks,
-                                                transparent_pixels, counters, completed,
-                                                detail="candidate positions in one footprint exceeded bound",
-                                                visible_pixels=visible_count)
+                                cov = make_coverage(
+                                    detail="candidate positions in one footprint exceeded bound",
+                                    visible_pixels=visible_count,
+                                )
                                 return result("budget_exhausted", cov, last_clock - start)
 
                 sample_coords = _physical_sample_coords(patch_w, patch_h)
@@ -1068,17 +1113,17 @@ def search_visual_label(
                 for candidate in footprint_candidates:
                     interruption = checkpoint()
                     if interruption:
-                        cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                                        counters, completed,
-                                        detail="partial cheap-score pass in footprint",
-                                        visible_pixels=visible_count)
+                        cov = make_coverage(
+                            detail="partial cheap-score pass in footprint",
+                            visible_pixels=visible_count,
+                        )
                         return result(interruption, cov, last_clock - start)
                     if candidate not in rough_scores:
                         if len(rough_scores) >= MAX_FOOTPRINT_CANDIDATES:
-                            cov = _coverage((width, height), normalized_masks,
-                                            transparent_pixels, counters, completed,
-                                            detail="bounded native-score count exceeded",
-                                            visible_pixels=visible_count)
+                            cov = make_coverage(
+                                detail="bounded native-score count exceeded",
+                                visible_pixels=visible_count,
+                            )
                             return result("budget_exhausted", cov, last_clock - start)
                         x, y = candidate[0], candidate[1]
                         values = tuple(
@@ -1118,17 +1163,17 @@ def search_visual_label(
                 for _, candidate in preselected:
                     interruption = checkpoint()
                     if interruption:
-                        cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                                        counters, completed,
-                                        detail="partial 24x16 luminance re-rank",
-                                        visible_pixels=visible_count)
+                        cov = make_coverage(
+                            detail="partial 24x16 luminance re-rank",
+                            visible_pixels=visible_count,
+                        )
                         return result(interruption, cov, last_clock - start)
                     quick_bound, target_possible = precheck_candidate(candidate)
                     if quick_bound:
-                        cov = _coverage((width, height), normalized_masks,
-                                        transparent_pixels, counters, completed,
-                                        detail="24x16 luminance re-rank bound reached",
-                                        visible_pixels=visible_count)
+                        cov = make_coverage(
+                            detail="24x16 luminance re-rank bound reached",
+                            visible_pixels=visible_count,
+                        )
                         return result("budget_exhausted", cov, last_clock - start)
                     if target_possible:
                         ranked_local.append((refined_scores[candidate], candidate))
@@ -1141,22 +1186,21 @@ def search_visual_label(
                 for local_score, candidate in shortlisted:
                     interruption = checkpoint()
                     if interruption:
-                        cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                                        counters, completed, detail="partial descriptor verification",
-                                        visible_pixels=visible_count)
+                        cov = make_coverage(
+                            detail="partial descriptor verification",
+                            visible_pixels=visible_count,
+                        )
                         return result(interruption, cov, last_clock - start)
                     verification = verify_candidate(candidate, local_score)
                     if verification == "descriptor verification bound reached":
-                        cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                                        counters, completed,
-                                        detail="descriptor verification bound reached",
-                                        visible_pixels=visible_count)
+                        cov = make_coverage(
+                            detail="descriptor verification bound reached",
+                            visible_pixels=visible_count,
+                        )
                         return result("budget_exhausted", cov, last_clock - start)
                     if verification == "ambiguous":
                         interruption = checkpoint()
-                        cov = _coverage(
-                            (width, height), normalized_masks, transparent_pixels,
-                            counters, completed,
+                        cov = make_coverage(
                             detail="two independently supported locations; remaining scales not scanned",
                             visible_pixels=visible_count,
                         )
@@ -1167,9 +1211,7 @@ def search_visual_label(
                             cov, last_clock - start,
                         )
             if footprint_overflow:
-                cov = _coverage(
-                    (width, height), normalized_masks, transparent_pixels,
-                    counters, completed,
+                cov = make_coverage(
                     detail=(f"spatial footprint bound reached ({MAX_FOOTPRINTS}); "
                             f"{len(footprints) - MAX_FOOTPRINTS} footprints remain unscanned"),
                     visible_pixels=visible_count,
@@ -1179,27 +1221,28 @@ def search_visual_label(
         counters[2] = descriptor_checks
         interruption = checkpoint()
         if interruption:
-            cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                            counters, completed, detail="partial original-region verification",
-                            visible_pixels=visible_count)
+            cov = make_coverage(
+                detail="partial original-region verification",
+                visible_pixels=visible_count,
+            )
             return result(interruption, cov, last_clock - start)
-        origin_is_opaque = True
-        if opaque is not None:
-            origin_alpha = opaque.crop(origin)
+        origin_is_opaque = scan_origin is not None
+        if origin_is_opaque and opaque is not None:
+            origin_alpha = opaque.crop(scan_origin)
             try:
                 origin_is_opaque = origin_alpha.getextrema() == (255, 255)
             finally:
                 origin_alpha.close()
         if origin_is_opaque:
             if descriptor_checks >= MAX_DESCRIPTOR_CHECKS:
-                cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                                counters, completed,
-                                detail="descriptor verification bound reached at original region",
-                                visible_pixels=visible_count)
+                cov = make_coverage(
+                    detail="descriptor verification bound reached at original region",
+                    visible_pixels=visible_count,
+                )
                 return result("budget_exhausted", cov, last_clock - start)
             descriptor_checks += 1
             counters[2] = descriptor_checks
-            origin_crop = masked_frame.crop(origin)
+            origin_crop = search_frame.crop(scan_origin)
             try:
                 origin_feature = _teaching.extract_masked_region_feature(
                     origin_crop, mask_applied=True,
@@ -1217,21 +1260,31 @@ def search_visual_label(
                 )
                 if (origin_prediction.status == "conflict"
                         and origin_distance <= _teaching.SUPPORT_RADIUS):
-                    conflicts.append((1.0, origin, origin_prediction))
+                    conflicts.append((1.0, scan_origin, origin_prediction))
                 elif (origin_prediction.status == "supported"
                       and origin_prediction.label_id == label_id):
-                    supported.append((1.0, origin, origin_prediction))
+                    supported.append((1.0, scan_origin, origin_prediction))
                 elif (origin_prediction.status == "supported"
                       and origin_distance <= _teaching.SUPPORT_RADIUS):
-                    conflicts.append((1.0, origin, origin_prediction))
-        cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                        counters, completed, detail="5 scales; exhaustive stride lattice, local refinement; not every pixel",
-                        visible_pixels=visible_count, coarse_complete=True)
+                    conflicts.append((1.0, scan_origin, origin_prediction))
+        if search_region is not None and counters[0] == 0:
+            coverage_detail = "no search scale fits the selected area"
+        else:
+            coverage_detail = (
+                f"{len(scale_factors)} scales; exhaustive stride lattice, local refinement; not every pixel"
+            )
+        cov = make_coverage(
+            detail=coverage_detail,
+            visible_pixels=visible_count,
+            coarse_complete=True,
+        )
         interruption = checkpoint()
         if interruption:
-            cov = _coverage((width, height), normalized_masks, transparent_pixels,
-                            counters, completed, detail="scan completed but final budget check failed",
-                            visible_pixels=visible_count, coarse_complete=True)
+            cov = make_coverage(
+                detail="scan completed but final budget check failed",
+                visible_pixels=visible_count,
+                coarse_complete=True,
+            )
             return result(interruption, cov, last_clock - start)
         elapsed = last_clock - start
         if completed == 0:
@@ -1251,7 +1304,7 @@ def search_visual_label(
         if not unique:
             return result("unknown", cov, elapsed)
         _, region, prediction = unique[0]
-        status = "unchanged" if region == origin else "supported"
+        status = "unchanged" if region == scan_origin else "supported"
         return result(status, cov, elapsed, region=region, prediction=prediction)
     finally:
         pixel_bytes = None
@@ -1259,6 +1312,8 @@ def search_visual_label(
                       opaque, alpha, valid_pixels):
             if image is not None:
                 image.close()
+        if search_frame is not masked_frame:
+            search_frame.close()
 
 
 def _near_rect(first, second, radius):

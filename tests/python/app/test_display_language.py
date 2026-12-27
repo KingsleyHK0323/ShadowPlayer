@@ -620,6 +620,94 @@ class DisplayLanguageCoreTests(unittest.TestCase):
         rendered = english.format(*arguments)
         self.assertEqual(language.text(rendered, "zh-HK"), translations[1].format(*arguments))
 
+    def test_visual_frame_search_localizes_distinct_outcomes_and_preserves_arguments(self):
+        # Keep these in sync with the frame search UI's fixed keys. OpenAI-Codex_SourceCode05
+        outcomes = (
+            "One taught label was found away from its taught position.",
+            "The selected label remains supported at its taught position.",
+            "No location met the selected label's support checks.",
+            "Taught labels disagree at a possible location. No box is shown.",
+            "More than one possible location was found. No box is shown.",
+            "The current frame or exclusion masks do not permit this search.",
+            "Search cancelled. No location is shown.",
+            "The bounded search did not finish. No location is shown.",
+            "Search could not be completed. No location is shown.",
+            "The frame or selection changed. The old result was cleared.",
+        )
+        controls_and_feedback = (
+            "Search taught labels on this frame",
+            "Choose one fitted project and one label. Search uses only this paused, "
+            "authorized frame with its current masks. It does not capture another frame, "
+            "send an image to AI, send input, or change the model.",
+            "Choose one fitted project and a taught label, then search a paused frame.",
+            "Target label",
+            "Search on this frame",
+            "Search selected area",
+            "Select a visible area on this paused frame to search only inside it.",
+            "Cancel search",
+            "Clear result",
+            "Search result cleared.",
+            "Choose a taught label, then press Search on this frame.",
+            "A label is unavailable because it matches a configured sensitive value.",
+            "This project has no label with enough reviewed examples for search.",
+            "Select exactly one fitted project to choose a taught label for this frame.",
+            "Project or label choices changed. Choose a label again.",
+            "Target label changed. Search the current frame again.",
+            "Preparing one local search on the current paused frame.",
+            "The previous bounded search is still stopping. No new search was started.",
+            "Search could not be checked safely. No location is shown.",
+            "Search could not start because the frame, project, label or authorization changed. "
+            "No location is shown.",
+            "Search stopped because its temporary frame could not be released.",
+            "The frame, project, label or authorization changed. The search result was cleared.",
+            "Search result cleared because the frame or selection is no longer current.",
+            "Selected area only.",
+            "The search limit was reached. Select a smaller area and search again.",
+        )
+        label = "Red {0} · 紅色"
+        coordinates = "{0} is located in frame pixels {1}, {2}, {3}, {4}."
+        templates = {
+            "Label {0} · {1}": (9, label),
+            "Searching for {0} in this paused frame. No action will be sent.": (label,),
+            "Searching for {0} in the selected area. No action will be sent.": (label,),
+            coordinates: (label, 13, 27, 61, 89),
+            "Support from {0} examples. Feature distance {1} and margin {2} "
+            "are model measures, not probabilities.": (9, "0.013", "0.241"),
+            "Completed {0} of {1} search scales.": (3, 7),
+            "Search coverage completed {0} of {1} scales.": (3, 7),
+        }
+        expected_coordinates = {
+            "en-GB": f"{label} is located in frame pixels 13, 27, 61, 89.",
+            "en-US": f"{label} is located in frame pixels 13, 27, 61, 89.",
+            "zh-HK": f"{label} 位於影格像素座標 13, 27, 61, 89。",
+            "zh-TW": f"{label} 位於影格像素座標 13, 27, 61, 89。",
+            "zh-CN": f"{label} 位于帧像素坐标 13, 27, 61, 89。",
+        }
+        for code in language.LANGUAGE_NAMES:
+            with self.subTest(code=code):
+                translated_outcomes = {language.text(key, code) for key in outcomes}
+                self.assertEqual(len(translated_outcomes), len(outcomes))
+                for key in (*outcomes, *controls_and_feedback, *templates):
+                    with self.subTest(key=key):
+                        self.assertIn(key, language.MESSAGES)
+                        translated = language.text(key, code)
+                        if code.startswith("zh-"):
+                            self.assertNotEqual(translated, key)
+                            self.assertRegex(translated, r"[\u4e00-\u9fff]")
+                        self.assertEqual(
+                            language._placeholder_signature(translated),
+                            language._placeholder_signature(key),
+                        )
+                for key, arguments in templates.items():
+                    rendered = language.text(key, code).format(*arguments)
+                    for value in arguments:
+                        self.assertEqual(rendered.count(str(value)), 1)
+                self.assertEqual(
+                    language.text(coordinates, code).format(*templates[coordinates]),
+                    expected_coordinates[code],
+                )
+
+
     def test_keyboard_teaching_strings_are_registered_and_interpolate_all_languages(self):
         from shadowplayer_worker.app.locale_teaching import MESSAGES as teaching_messages
 

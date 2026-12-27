@@ -1,10 +1,12 @@
 """Offline checks of the hosted direction probe contract. OpenAI-Codex_SourceCode01."""
 
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import stat
 import sys
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 INTEGRATION = Path(__file__).resolve().parent
@@ -12,12 +14,187 @@ sys.path.insert(0, str(INTEGRATION))
 sys.path.insert(0, str(INTEGRATION.parents[2] / "src" / "python"))
 
 import direction_probe as probe
+import direction_probe_windows as windows_probe
 from shadowplayer_worker.devices.window_action import (
     MAX_CAPTURE_AGE_SECONDS,
     Direction,
     WindowIdentitySnapshot,
 )
 from shadowplayer_worker.devices.window_geometry import MonitorGeometry, make_window_geometry
+
+
+# OpenAI-Codex_SourceCode04: exercise launcher and HWND evidence without native calls.
+class WindowsReceiverTests(unittest.TestCase):
+    base_prefix = r"C:\hostedtoolcache\Python\3.14.11\x64"
+    base_python = base_prefix + r"\python.exe"
+    venv_python = r"C:\runner\venv\Scripts\python.exe"
+
+    def setUp(self):
+        self.drive_type = Mock(return_value=3)
+        self.lstat = Mock(side_effect=self.plain_path)
+
+    @staticmethod
+    def plain_path(path):
+        mode = stat.S_IFREG if path.name == "python.exe" else stat.S_IFDIR
+        return SimpleNamespace(st_mode=mode, st_file_attributes=0)
+
+    def checked_path(self, image, executable=None, prefix=None):
+        return windows_probe._checked_receiver_path(
+            image, self.base_python if executable is None else executable,
+            self.base_prefix if prefix is None else prefix,
+            drive_type=self.drive_type, lstat=self.lstat,
+        )
+
+    def test_only_the_running_base_image_on_a_fixed_local_drive_is_accepted(self):
+        self.assertEqual(self.checked_path(self.base_python, self.base_python.lower()), self.base_python)
+        self.drive_type.assert_called_once_with("C:\\")
+        image = PureWindowsPath(self.base_python)
+        self.assertEqual([entry.args[0] for entry in self.lstat.call_args_list], [image, *image.parents])
+
+        self.drive_type.reset_mock()
+        self.lstat.reset_mock()
+        for image, executable, prefix in (
+            (self.venv_python, self.base_python, self.base_prefix),
+            (self.base_python, self.venv_python, self.base_prefix),
+            (self.base_python, self.base_python, r"C:\runner\venv"),
+            (r"python.exe", r"python.exe", "."),
+            (r"C:python.exe", r"C:python.exe", "C:"),
+            (r"\\server\share\python.exe", r"\\server\share\python.exe", r"\\server\share"),
+            (r"\\?\C:\base\python.exe", r"\\?\C:\base\python.exe", r"\\?\C:\base"),
+            (r"C:\alias.\python.exe", r"C:\alias.\python.exe", r"C:\alias."),
+        ):
+            with self.subTest(image=image), self.assertRaises(ValueError):
+                self.checked_path(image, executable, prefix)
+        self.drive_type.assert_not_called()
+        self.lstat.assert_not_called()
+
+        for drive_type in (0, 2, 4):
+            with self.subTest(drive_type=drive_type), self.assertRaises(ValueError):
+                self.drive_type.return_value = drive_type
+                self.checked_path(self.base_python)
+        self.lstat.assert_not_called()
+
+    def test_directory_alias_and_non_plain_executable_are_rejected(self):
+        image = PureWindowsPath(self.base_python)
+        for path, mode, attributes in (
+            (image, stat.S_IFDIR, 0),
+            (image, stat.S_IFREG, stat.FILE_ATTRIBUTE_REPARSE_POINT),
+            (image.parent, stat.S_IFDIR, stat.FILE_ATTRIBUTE_REPARSE_POINT),
+        ):
+            def fake_lstat(candidate):
+                if candidate == path:
+                    return SimpleNamespace(st_mode=mode, st_file_attributes=attributes)
+                return self.plain_path(candidate)
+
+            with self.subTest(path=path, attributes=attributes), self.assertRaises(ValueError):
+                self.lstat.side_effect = fake_lstat
+                self.checked_path(self.base_python)
+
+    def test_wrong_interpreter_version_is_rejected_before_native_calls(self):
+        version = SimpleNamespace(major=3, minor=14, micro=10, releaselevel="final")
+        with (
+            patch.object(windows_probe.sys, "version_info", version),
+            patch.object(windows_probe.ct, "WinDLL", create=True) as native,
+            self.assertRaises(ValueError),
+        ):
+            windows_probe._receiver_python()
+        native.assert_not_called()
+
+    def test_native_module_name_and_machine_evidence_precede_path_validation(self):
+        ct, wt = windows_probe.ct, windows_probe.wt
+        version = SimpleNamespace(major=3, minor=14, micro=11, releaselevel="final")
+
+        def machine_types(process, process_machine, native_machine):
+            self.assertEqual(process, 42)
+            ct.cast(process_machine, ct.POINTER(wt.USHORT)).contents.value = 0
+            ct.cast(native_machine, ct.POINTER(wt.USHORT)).contents.value = machine
+            return True
+
+        def module_name(handle, buffer, length):
+            self.assertIsNone(handle)
+            self.assertEqual(length, len(buffer))
+            buffer.value = self.base_python
+            return length if truncated else len(self.base_python)
+
+        calls = {
+            "GetCurrentProcess": lambda: 42,
+            "IsWow64Process2": machine_types,
+            "GetModuleFileNameW": module_name,
+            "GetDriveTypeW": self.drive_type,
+        }
+        for machine, truncated, accepted in ((0x8664, False, True), (0x8664, True, False), (0xAA64, False, False)):
+            with (
+                self.subTest(machine=machine, truncated=truncated),
+                patch.object(windows_probe.sys, "version_info", version),
+                patch.object(windows_probe.sys, "_base_executable", self.base_python),
+                patch.object(windows_probe.sys, "base_prefix", self.base_prefix),
+                patch.object(ct, "WinDLL", create=True) as native,
+                patch.object(windows_probe, "_bind", side_effect=lambda _dll, name, *_: calls[name]),
+                patch.object(windows_probe, "_checked_receiver_path", return_value=self.base_python) as checked,
+            ):
+                if accepted:
+                    self.assertEqual(windows_probe._receiver_python(), self.base_python)
+                    checked.assert_called_once()
+                    self.assertEqual(checked.call_args.args, (self.base_python, self.base_python, self.base_prefix))
+                    self.assertIs(checked.call_args.kwargs["drive_type"], self.drive_type)
+                    self.assertTrue(callable(checked.call_args.kwargs["lstat"]))
+                else:
+                    with self.assertRaises(ValueError):
+                        windows_probe._receiver_python()
+                    checked.assert_not_called()
+            native.assert_called_once_with("kernel32", use_last_error=True)
+
+    def test_receiver_launch_uses_verified_base_image_and_unchanged_isolation(self):
+        required = dict(windows_probe._HOSTED, SystemRoot=r"C:\Windows", GITHUB_WORKSPACE=r"D:\checkout")
+        environment = dict(required, SHADOWPLAYER_PYTHON=self.venv_python, PATH="untrusted")
+        with (
+            patch.dict(windows_probe.os.environ, environment, clear=True),
+            patch.object(windows_probe.sys, "executable", self.venv_python),
+            patch.object(windows_probe, "_receiver_python", return_value=self.base_python) as verified,
+            patch.object(windows_probe.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True),
+            patch.object(windows_probe.subprocess, "Popen") as launch,
+        ):
+            self.assertIs(windows_probe._start_receiver(), launch.return_value)
+        verified.assert_called_once_with()
+        launch.assert_called_once_with(
+            [self.base_python, "-I", "-B", str((INTEGRATION / "direction_probe_windows.py").resolve())],
+            executable=self.base_python, stdin=windows_probe.subprocess.PIPE,
+            stdout=windows_probe.subprocess.PIPE, stderr=windows_probe.subprocess.DEVNULL,
+            bufsize=0, text=False, shell=False, close_fds=True, env=required,
+            creationflags=0x08000000,
+        )
+
+    def test_unverified_base_image_never_launches_or_leaks_the_failure(self):
+        with (
+            patch.object(windows_probe, "_receiver_python", side_effect=OSError("private interpreter path")),
+            patch.object(windows_probe.subprocess, "Popen") as launch,
+            self.assertRaisesRegex(windows_probe.DirectionProbeFailure, "^child_startup$"),
+        ):
+            windows_probe._start_receiver()
+        launch.assert_not_called()
+
+    def test_receipt_requires_a_root_hwnd_with_exact_child_pid(self):
+        for line, root, pid, failure in (
+            (b"WINDOW 0500", 500, 420, "handshake"),
+            (b"WINDOW 18446744073709551616", 500, 420, "identity"),
+            (b"WINDOW 500", 501, 420, "identity"),
+            (b"WINDOW 500", None, 420, "identity"),
+            (b"WINDOW 500", 500, 421, "pid_hwnd"),
+            (b"WINDOW 500", 500, 0, "pid_hwnd"),
+        ):
+            ancestor = Mock(return_value=root)
+            owner = Mock(return_value=pid)
+            with self.subTest(line=line, root=root, pid=pid):
+                with self.assertRaisesRegex(windows_probe.DirectionProbeFailure, f"^{failure}$"):
+                    windows_probe._receiver_handle(line, 420, ancestor, owner)
+                if failure in ("handshake", "identity"):
+                    owner.assert_not_called()
+                else:
+                    owner.assert_called_once_with(500)
+        ancestor, owner = Mock(return_value=500), Mock(return_value=420)
+        self.assertEqual(windows_probe._receiver_handle(b"WINDOW 500", 420, ancestor, owner), 500)
+        ancestor.assert_called_once_with(500, 2)
+        owner.assert_called_once_with(500)
 
 
 class _Fixture:

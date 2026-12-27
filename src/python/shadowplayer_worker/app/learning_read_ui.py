@@ -214,14 +214,22 @@ def _wait_for_read(parent, window, slot, reader, args, current):
     except Exception:
         finish("failed")
     finally:
-        cancel_poll()
-        for remove in reversed(removers):
-            remove()
-        if strip is not None:
-            try:
-                strip.destroy()
-            except tk.TclError:
-                pass
+        if status is None:
+            status = "failed"  # An interrupted wait must not re-arm a late callback.
+        try:
+            cancel_poll()
+            for remove in reversed(removers):
+                remove()
+            if strip is not None:
+                try:
+                    strip.destroy()
+                except tk.TclError:
+                    pass
+        finally:
+            # OpenAI-Codex_SourceCode02: Break the poll closure's self-reference and release
+            # the Tcl variable here on the UI thread, even if a callback or traceback survives.
+            poll = None
+            done = None
 
     if status == "cancelled" or not _is_current(parent, current):
         raise ZipReadCancelled("ZIP read cancelled.")

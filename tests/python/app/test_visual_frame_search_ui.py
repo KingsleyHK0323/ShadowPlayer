@@ -92,7 +92,8 @@ def _model():
     return _teaching.VisualTeachingModel.fit(rows)
 
 
-def _snapshot(frame, project, model, *, masks=(), label_id=1, page_revision=4):
+def _snapshot(frame, project, model, *, masks=(), label_id=1, page_revision=4,
+              search_region=None, selection_identity=None):
     return _frame_search_ui.make_frame_search_snapshot(
         source_generation=12,
         source=object(),
@@ -106,20 +107,39 @@ def _snapshot(frame, project, model, *, masks=(), label_id=1, page_revision=4):
         project=project,
         model=model,
         label_id=label_id,
+        search_region=search_region,
+        selection_identity=selection_identity,
     )
+
+
+_SELECTED_REGION = (100, 40, 200, 140)
+_FULL_SCALES = (1.0, 0.9, 1.1, 0.75, 1.25)
+_SELECTED_SCALES = (1.0, 0.9, 1.1, 0.75, 1.25, 0.875, 1.125)
 
 
 def _result(status="supported", region=(110, 54, 174, 118), *, label_id=1,
             support_count=2, distance=0.04, margin=0.12, planned_scales=5,
-            completed_scales=5, coarse_grid_exhaustive=True, elapsed_ms=18):
+            completed_scales=5, coarse_grid_exhaustive=True, elapsed_ms=18,
+            search_region=None, scales=_FULL_SCALES):
+    coverage_options = {}
+    area = 40_960
+    if search_region is not None:
+        left, top, right, bottom = search_region
+        area = (right - left) * (bottom - top)
+        coverage_options["search_region"] = search_region
     coverage = _frame_search.VisualSearchCoverage(
-        256, 160, 40_960, 0, 0, 40_960, planned_scales, completed_scales,
-        320, 140, 3, 4, (1.0, 0.9, 1.1, 0.75, 1.25),
-        coarse_grid_exhaustive, False, "synthetic test coverage",
+        256, 160, area, 0, 0, area, planned_scales, completed_scales,
+        320, 140, 3, 4, scales, coarse_grid_exhaustive, False, "synthetic test coverage",
+        **coverage_options,
     )
     return _frame_search.VisualSearchResult(
         status, region, label_id, support_count, distance, margin, coverage, elapsed_ms,
     )
+
+
+def _selected_result(status="supported"):
+    return _result(status, search_region=_SELECTED_REGION, scales=_SELECTED_SCALES,
+                   planned_scales=7, completed_scales=7)
 
 
 def _wait_until(predicate, timeout=2.0):
@@ -132,12 +152,13 @@ def _wait_until(predicate, timeout=2.0):
 
 
 class VisualFrameSearchUiTests(unittest.TestCase):
-    def make_request(self, *, masks=(), page_revision=4):
+    def make_request(self, *, masks=(), page_revision=4, search_region=None, selection_identity=None):
         frame = _FakeImage()
         project = _MainThreadProject(threading.get_ident())
         model = _model()
         snapshot = _snapshot(
             frame, project, model, masks=masks, page_revision=page_revision,
+            search_region=search_region, selection_identity=selection_identity,
         )
         return frame, project, model, snapshot
 
@@ -219,6 +240,7 @@ class VisualFrameSearchUiTests(unittest.TestCase):
                 model_snapshot is model, label_id, kwargs["scope_current"],
                 kwargs["original_region"], kwargs["budget_ms"],
                 any(value is project for value in (image, model_snapshot, kwargs)),
+                "search_region" in kwargs,
             ))
             finished.set()
             return _result()
@@ -238,7 +260,7 @@ class VisualFrameSearchUiTests(unittest.TestCase):
         self.assertTrue(close)
         self.assertNotEqual(observations[0][0], owner)
         self.assertEqual(observations[0][1:], (
-            False, (), False, 1, True, (32, 20, 96, 84), 2500, False,
+            False, (), False, 1, True, (32, 20, 96, 84), 2500, False, False,
         ))
         self.assertEqual(project.widget_methods_called, 0)
         self.assertFalse(hasattr(update.outcome, "image"))
@@ -251,6 +273,92 @@ class VisualFrameSearchUiTests(unittest.TestCase):
             _frame_search_ui.format_outcome_details(update.outcome).count("Search coverage"),
             1,
         )
+
+    def test_selected_snapshot_rejects_invalid_geometry_identity_and_masks(self):
+        frame, project, model, base = self.make_request()
+        self.assertIsNone(base.search_region)
+        self.assertIsNone(base.selection_identity)
+        for region, identity, masks in (
+            (None, 1, ()),
+            (_SELECTED_REGION, None, ()),
+            (_SELECTED_REGION, 0, ()),
+            (_SELECTED_REGION, True, ()),
+            (list(_SELECTED_REGION), 1, ()),
+            ((False, 40, 200, 140), 1, ()),
+            ((100.0, 40, 200, 140), 1, ()),
+            ((100, 40, 115, 140), 1, ()),
+            ((100, 40, 257, 140), 1, ()),
+            (_SELECTED_REGION, 1, ((120, 50, 121, 51),)),
+            (_SELECTED_REGION, 1, ((33, 21, 34, 22),)),
+        ):
+            with self.subTest(region=region, identity=identity, masks=masks), self.assertRaises(ValueError):
+                _snapshot(frame, project, model, masks=masks, search_region=region,
+                          selection_identity=identity)
+
+    def test_selected_worker_keeps_absolute_coordinates_and_reselection_is_stale(self):
+        frame, project, model, snapshot = self.make_request(
+            search_region=_SELECTED_REGION, selection_identity=10,
+            masks=((200, 40, 210, 60),),  # Touching a half-open edge is permitted.
+        )
+        calls = []
+
+        def scoped_search(image, masks, _model, label, **kwargs):
+            calls.append((image.size, masks, label, kwargs))
+            return _selected_result()
+
+        coordinator = _frame_search_ui.FrameSearchCoordinator(search=scoped_search)
+        token = coordinator.start(snapshot, frame, project, model)
+        self.assertTrue(_wait_until(lambda: not coordinator.busy))
+        outcome = coordinator.poll(token, snapshot).outcome
+        self.assertEqual((outcome.status, outcome.region), ("supported", (110, 54, 174, 118)))
+        self.assertEqual((outcome.completed_scales, outcome.planned_scales), (7, 7))
+        (frame_size, masks, label, options), = calls
+        self.assertEqual((frame_size, masks, label), (snapshot.frame_size, snapshot.masks, snapshot.label_id))
+        self.assertEqual(options["search_region"], _SELECTED_REGION)
+        self.assertEqual(options["original_region"], snapshot.anchor_region)
+        self.assertEqual(options["budget_ms"], 2500)
+        self.assertEqual(len(frame.copy_calls), 1)
+        self.assertEqual(len(frame.close_calls), 1)
+        self.assertEqual(project.widget_methods_called, 0)
+
+        for changed in (
+            replace(snapshot, selection_identity=11),
+            replace(snapshot, search_region=(100, 41, 200, 140)),
+            replace(snapshot, search_region=None, selection_identity=None),
+        ):
+            with self.subTest(changed=changed):
+                token = coordinator.start(snapshot, frame, project, model)
+                self.assertTrue(_wait_until(lambda: not coordinator.busy))
+                update = coordinator.poll(token, changed)
+                self.assertEqual(update.state, "stale")
+                self.assertIsNone(update.outcome.region)
+                self.assertIsNone(coordinator.poll(token, snapshot))
+                self.assertIsNone(coordinator.visible_result.region)
+
+    def test_selected_result_rejects_wrong_scope_scales_and_boxes(self):
+        _, _, _, snapshot = self.make_request(search_region=_SELECTED_REGION, selection_identity=10)
+        valid = _selected_result()
+        coverage = valid.coverage
+        cases = (
+            ("error", replace(valid, coverage=replace(coverage, search_region=None))),
+            ("error", replace(valid, coverage=replace(coverage, search_region=(99, 40, 199, 140)))),
+            ("error", replace(valid, coverage=replace(coverage, scale_factors=_FULL_SCALES))),
+            ("error", replace(valid, coverage=replace(coverage, planned_scales=8))),
+            ("error", replace(valid, coverage=replace(coverage, total_pixels=40_960))),
+            ("error", replace(valid, region=(99, 54, 174, 118))),
+            ("budget_exhausted", replace(valid, coverage=replace(coverage, completed_scales=6))),
+            ("ambiguous", replace(valid, status="ambiguous")),
+        )
+        for expected_status, result in cases:
+            with self.subTest(status=expected_status, result=result):
+                outcome = _frame_search_ui._sanitize_search_result(result, snapshot, 2500)
+                self.assertEqual(outcome.status, expected_status)
+                self.assertIsNone(outcome.region)
+
+        _, _, _, full = self.make_request()
+        outcome = _frame_search_ui._sanitize_search_result(valid, full, 2500)
+        self.assertEqual(outcome.status, "error")
+        self.assertIsNone(outcome.region)
 
     def test_default_worker_calls_the_real_search_on_a_synthetic_masked_frame(self):
         if Image is None:
@@ -665,6 +773,57 @@ class VisualFrameSearchUiTests(unittest.TestCase):
         self.assertIsNone(coordinator.visible_result)
         self.assertEqual(coordinator.poll(token, snapshot).state, "complete")
 
+    def test_formatter_translates_fixed_templates_then_formats_display_values(self):
+        messages = _frame_search_ui._STATUS_MESSAGES
+        translated = {message: f"［{index}］" for index, message in enumerate(messages.values())}
+        translated.update({
+            "Selected area only.": "僅限選取區域。",
+            "Support from {0} examples. Feature distance {1} and margin {2} are model measures, not probabilities.":
+                "有 {0} 個例子支持。距離 {1}，差距 {2}。",
+            "Completed {0} of {1} search scales.": "完成 {0}／{1} 個搜尋尺度。",
+            "Search coverage completed {0} of {1} scales.": "搜尋涵蓋 {0}／{1} 個尺度。",
+            "The search limit was reached. Select a smaller area and search again.": "請縮小範圍再搜尋。",
+        })
+        for status, message in messages.items():
+            with self.subTest(status=status):
+                outcome = _frame_search_ui._outcome(
+                    status, region=(110, 54, 174, 118) if status in ("supported", "unchanged") else None,
+                    support_count=2 if status in ("supported", "unchanged") else 0,
+                    distance=0.0419 if status in ("supported", "unchanged") else None,
+                    margin=0.12 if status in ("supported", "unchanged") else None,
+                    completed_scales=7 if status in ("supported", "unchanged") else 2, planned_scales=7,
+                )
+                outcome = replace(outcome, message="private path and user label")
+                rendered = _frame_search_ui.format_outcome_details(
+                    outcome, translate=translated.__getitem__, search_region=_SELECTED_REGION,
+                )
+                self.assertTrue(rendered.startswith("僅限選取區域。 " + translated[message]))
+                self.assertNotIn("private", rendered)
+                self.assertNotIn(message, rendered)
+                if status in ("supported", "unchanged"):
+                    self.assertIn("有 2 個例子支持。距離 0.042，差距 0.120。", rendered)
+                    self.assertIn("搜尋涵蓋 7／7 個尺度。", rendered)
+                else:
+                    self.assertIn("完成 2／7 個搜尋尺度。", rendered)
+                self.assertEqual(rendered.count("請縮小範圍再搜尋。"), int(status == "budget_exhausted"))
+
+        full_frame = _frame_search_ui._outcome("budget_exhausted", completed_scales=2, planned_scales=5)
+        self.assertEqual(_frame_search_ui.format_outcome_details(full_frame), full_frame.message)
+        self.assertNotIn("Selected area only.", _frame_search_ui.format_outcome_details(full_frame))
+
+    def test_translated_full_frame_budget_adds_only_the_recovery_hint(self):
+        outcome = _frame_search_ui._outcome("budget_exhausted", completed_scales=2, planned_scales=5)
+        translations = {
+            _frame_search_ui._STATUS_MESSAGES["budget_exhausted"]: "搜尋未完成。",
+            "Completed {0} of {1} search scales.": "完成 {0}／{1} 個搜尋尺度。",
+            "The search limit was reached. Select a smaller area and search again.": "請縮小範圍再搜尋。",
+        }
+        self.assertEqual(
+            _frame_search_ui.format_outcome_details(outcome, translate=translations.__getitem__),
+            "搜尋未完成。 完成 2／5 個搜尋尺度。 請縮小範圍再搜尋。",
+        )
+        self.assertEqual(_frame_search_ui.format_outcome_details(outcome), outcome.message)
+
     def test_budget_and_status_copy_are_bounded(self):
         with self.assertRaises(ValueError):
             _frame_search_ui.FrameSearchCoordinator(budget_ms=2501)
@@ -682,3 +841,4 @@ class VisualFrameSearchUiTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect
+# Signature: OpenAI-Codex_SourceCode04

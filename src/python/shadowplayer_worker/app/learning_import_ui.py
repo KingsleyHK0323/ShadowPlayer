@@ -193,8 +193,8 @@ class _ImportDialog:
         return "break"
 
     def _approve(self):
+        # OpenAI-Codex_SourceCode02: Let the poll recheck context and complete the review wait.
         self.approved = True
-        self._wake()
 
     def progress_phase(self, status, *, cancellable=False):
         self.can_cancel = cancellable

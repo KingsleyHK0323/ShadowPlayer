@@ -18,6 +18,7 @@ Rect = tuple[int, int, int, int]
 _MAX_GENERATION = 2_147_483_647
 _MAX_BUDGET_MS = 2_500
 _MAX_DISPLAY_COORDINATE = 1_000_000
+_SELECTED_SEARCH_SCALES = (1.0, 0.9, 1.1, 0.75, 1.25, 0.875, 1.125)
 _SUCCESS_STATUSES = frozenset({"supported", "unchanged"})
 _SEARCH_STATUSES = frozenset({
     "supported", "unchanged", "unknown", "conflict", "ambiguous",
@@ -142,6 +143,8 @@ class FrameSearchSnapshot:
     model_revision: str = field(repr=False)
     label_id: int
     anchor_region: Rect = field(repr=False)
+    search_region: Rect | None = field(default=None, repr=False)
+    selection_identity: int | None = field(default=None, repr=False)
 
     def __post_init__(self):
         _integer(self.source_generation, "source_generation")
@@ -170,6 +173,19 @@ class FrameSearchSnapshot:
             self, "anchor_region",
             _rect(self.anchor_region, "anchor_region", frame_size),
         )
+        if (self.search_region is None) != (self.selection_identity is None):
+            raise ValueError("A selected search region and its identity must be provided together")
+        if self.search_region is not None:
+            _integer(self.selection_identity, "selection_identity", 1, 9_223_372_036_854_775_807)
+            if type(self.search_region) is not tuple:
+                raise ValueError("search_region must be an immutable rectangle")
+            region = _rect(self.search_region, "search_region", frame_size)
+            if min(region[2] - region[0], region[3] - region[1]) < _teaching.MIN_REGION_DIMENSION:
+                raise ValueError("The selected search region is too small")
+            if any(_screen_review._intersects(region, mask) for mask in masks):
+                raise ValueError("The selected search region intersects an exclusion mask")
+            if any(_screen_review._intersects(self.anchor_region, mask) for mask in masks):
+                raise ValueError("The taught region intersects an exclusion mask")
 
     def __repr__(self):
         return "FrameSearchSnapshot(<ephemeral frame and project binding>)"
@@ -189,6 +205,8 @@ def make_frame_search_snapshot(
     project,
     model,
     label_id,
+    search_region: Rect | None = None,
+    selection_identity: int | None = None,
 ) -> FrameSearchSnapshot:
     """Bind one caller-authorized masked frame to one fitted project and label."""
     if source is None or project is None:
@@ -222,6 +240,8 @@ def make_frame_search_snapshot(
         model_revision=_screen_review._model_revision(examples),
         label_id=label_id,
         anchor_region=anchor,
+        search_region=search_region,
+        selection_identity=selection_identity,
     )
 
 
@@ -297,16 +317,29 @@ class FrameSearchBusyError(RuntimeError):
     """Raised when the previous bounded search has not stopped."""
 
 
+def _message(key, translate, *values):
+    template = key if translate is None else translate(key)
+    return template.format(*values) if values else template
+
+
+def _outcome_message(status, support_count, distance, margin, completed, planned, *, translate=None):
+    message = _message(_STATUS_MESSAGES[status], translate)
+    if status in _SUCCESS_STATUSES:
+        return message + " " + _message(
+            "Support from {0} examples. Feature distance {1} and margin {2} "
+            "are model measures, not probabilities.",
+            translate, support_count, f"{distance:.3f}", f"{margin:.3f}",
+        )
+    if planned:
+        message += " " + _message(
+            "Completed {0} of {1} search scales.", translate, completed, planned,
+        )
+    return message
+
+
 def _outcome(status, *, region=None, support_count=0, distance=None, margin=None,
              elapsed_ms=0, completed_scales=0, planned_scales=0):
-    message = _STATUS_MESSAGES[status]
-    if status in _SUCCESS_STATUSES:
-        message += (
-            f" Support from {support_count} examples. Feature distance "
-            f"{distance:.3f} and margin {margin:.3f} are model measures, not probabilities."
-        )
-    elif planned_scales:
-        message += f" Completed {completed_scales} of {planned_scales} search scales."
+    message = _outcome_message(status, support_count, distance, margin, completed_scales, planned_scales)
     return FrameSearchOutcome(
         status, message, region, support_count, distance, margin,
         elapsed_ms, completed_scales, planned_scales,
@@ -321,7 +354,29 @@ def _sanitize_search_result(result, snapshot, budget_ms):
         if (coverage.frame_width != snapshot.frame_size[0]
                 or coverage.frame_height != snapshot.frame_size[1]):
             return _outcome("error")
+        expected_region = snapshot.search_region
+        reported_region = getattr(coverage, "search_region", None)
+        if reported_region is not None and (
+            type(reported_region) is not tuple
+            or any(type(edge) is not int for edge in reported_region)
+        ):
+            return _outcome("error")
+        if reported_region != expected_region:
+            return _outcome("error")
+        expected_scales = _frame_search.SEARCH_SCALES
+        if expected_region is not None:
+            expected_scales = _SELECTED_SEARCH_SCALES
+            left, top, right, bottom = expected_region
+            area = (right - left) * (bottom - top)
+            if type(coverage.total_pixels) is not int or coverage.total_pixels != area:
+                return _outcome("error")
+        scale_factors = coverage.scale_factors
+        if (type(scale_factors) is not tuple or any(type(scale) is not float for scale in scale_factors)
+                or scale_factors != expected_scales):
+            return _outcome("error")
         planned = _integer(coverage.planned_scales, "planned_scales", 0, 32)
+        if planned != len(expected_scales):
+            return _outcome("error")
         completed = _integer(coverage.completed_scales, "completed_scales", 0, 32)
         elapsed = _integer(result.elapsed_ms, "elapsed_ms", 0, budget_ms + 100)
         if completed > planned:
@@ -349,6 +404,10 @@ def _sanitize_search_result(result, snapshot, budget_ms):
         region = _rect(result.region, "search result region", snapshot.frame_size)
         if ((result.status == "unchanged" and region != snapshot.anchor_region)
                 or (result.status == "supported" and region == snapshot.anchor_region)):
+            return _outcome("error")
+        if expected_region is not None and not (
+            left <= region[0] and top <= region[1] and region[2] <= right and region[3] <= bottom
+        ):
             return _outcome("error")
         if any(_screen_review._intersects(region, mask) for mask in snapshot.masks):
             return _outcome("error")
@@ -510,12 +569,16 @@ class FrameSearchCoordinator:
                 outcome = _outcome("cancelled")
             else:
                 model_snapshot = _teaching.VisualTeachingModel.fit(state.examples)
+                options = {}
+                if state.snapshot.search_region is not None:
+                    options["search_region"] = state.snapshot.search_region
                 result = self._search(
                     frame_copy, state.snapshot.masks, model_snapshot,
                     state.snapshot.label_id, scope_current=True,
                     original_region=state.snapshot.anchor_region,
                     cancelled=state.cancelled.is_set,
                     budget_ms=self._budget_ms,
+                    **options,
                 )
                 outcome = _sanitize_search_result(result, state.snapshot, self._budget_ms)
         except PermissionError:
@@ -605,16 +668,33 @@ class FrameSearchCoordinator:
             return state is not None
 
 
-def format_outcome_details(outcome: FrameSearchOutcome) -> str:
-    """Return a short explanation without exposing image data or exception text."""
+# OpenAI-Codex_SourceCode04: Translate only owned templates, never an outcome or exception string.
+def format_outcome_details(
+    outcome: FrameSearchOutcome, *, translate=None, search_region: Rect | None = None,
+) -> str:
+    """Format fixed status and coverage text with an optional template translator."""
     if not isinstance(outcome, FrameSearchOutcome):
         raise ValueError("outcome must be a sanitized FrameSearchOutcome")
-    if outcome.status in _SUCCESS_STATUSES:
-        return (
-            f"{outcome.message} Search coverage completed {outcome.completed_scales} "
-            f"of {outcome.planned_scales} scales."
+    base_message = _STATUS_MESSAGES[outcome.status]
+    if translate is None and search_region is None and outcome.message == base_message:
+        message = base_message
+    else:
+        message = _outcome_message(
+            outcome.status, outcome.support_count, outcome.feature_distance, outcome.feature_margin,
+            outcome.completed_scales, outcome.planned_scales, translate=translate,
         )
-    return outcome.message
+    if outcome.status in _SUCCESS_STATUSES:
+        message += " " + _message(
+            "Search coverage completed {0} of {1} scales.", translate,
+            outcome.completed_scales, outcome.planned_scales,
+        )
+    if search_region is not None:
+        message = _message("Selected area only.", translate) + " " + message
+    if outcome.status == "budget_exhausted" and (translate is not None or search_region is not None):
+        message += " " + _message(
+            "The search limit was reached. Select a smaller area and search again.", translate,
+        )
+    return message
 
 
 __all__ = [
