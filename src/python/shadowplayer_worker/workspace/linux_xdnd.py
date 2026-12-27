@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import re
 import sys
+from time import monotonic
 from urllib.parse import unquote, urlsplit
 
 
@@ -12,6 +14,7 @@ _MAX_URI_LIST_BYTES = 1024 * 1024
 _MAX_URI_COUNT = 128
 _MAX_URI_LENGTH = 16 * 1024
 _XDND_VERSION = 5
+_SELECTION_TIMEOUT_SECONDS = 5
 
 
 def file_uri_list_to_paths(payload: bytes) -> tuple[PurePosixPath, ...]:
@@ -53,6 +56,13 @@ def file_uri_list_to_paths(payload: bytes) -> tuple[PurePosixPath, ...]:
     return tuple(paths)
 
 
+@dataclass(frozen=True)
+class _DropRequest:
+    source: int
+    timestamp: int
+    selection_deadline: float
+
+
 class _XdndProtocol:
     """Small state machine for the Xdnd v3+ copy and URI-list contract."""
 
@@ -69,23 +79,28 @@ class _XdndProtocol:
         self.convert_selection = convert_selection
         self.dispatch_paths = dispatch_paths
         self.report_error = report_error
+        self._request = None
+        self._dispatching = False
+        self._closed = False
+        self._reset_hover()
+
+    @property
+    def busy(self):
+        return self._request is not None
+
+    def _reset_hover(self):
         self.source = None
-        self.version = None
         self._supports_uri_list = False
         self._offered_actions = ()
         self._position_accepted = False
-        self._waiting_for_selection = False
+        self._position_timestamp = 0
+        self._hover_blocked = False
 
-    def _reset(self):
-        self.source = None
-        self.version = None
-        self._supports_uri_list = False
-        self._offered_actions = ()
-        self._position_accepted = False
-        self._waiting_for_selection = False
-
+    # OpenAI-Codex_SourceCode02: Tk can dispatch another drag during import confirmation.
     def enter(self, source, version, offered_types, offered_actions=()):
-        self._reset()
+        if self._closed or (self.busy and source == self._request.source):
+            return False
+        self._reset_hover()
         if (type(source) is not int or source <= 0 or type(version) is not int
                 or version < 3 or type(offered_types) not in (tuple, list)
                 or type(offered_actions) not in (tuple, list)):
@@ -94,71 +109,108 @@ class _XdndProtocol:
                 or any(type(atom) is not int or atom < 0 for atom in offered_actions)):
             return False
         self.source = source
-        self.version = min(version, _XDND_VERSION)
+        self._hover_blocked = self.busy
         self._supports_uri_list = self.uri_list_atom in offered_types
         self._offered_actions = tuple(offered_actions)
-        return self._supports_uri_list
+        return not self._hover_blocked and self._supports_uri_list
 
-    def position(self, source, action):
-        if self.source is None or source != self.source or self._waiting_for_selection:
+    def position(self, source, action, *, timestamp=0):
+        if self._closed or self.source is None or source != self.source:
             return False
         copy_available = action == self.copy_action_atom or self.copy_action_atom in self._offered_actions
-        accepted = self._supports_uri_list and copy_available
+        accepted = not self._hover_blocked and self._supports_uri_list and copy_available
         self._position_accepted = accepted
+        if accepted and type(timestamp) is int and 0 < timestamp <= 0xffffffff:
+            self._position_timestamp = timestamp
         self.send_message(
-            self.source, self.xdnd_status,
+            source, self.xdnd_status,
             (self.target_window, int(accepted), 0, 0,
              self.copy_action_atom if accepted else 0),
         )
         return accepted
 
     def leave(self, source):
-        if self.source == source and not self._waiting_for_selection:
-            self._reset()
+        if self.source == source:
+            self._reset_hover()
 
     def drop(self, source, timestamp):
-        if (self.source is None or source != self.source or not self._position_accepted
-                or self._waiting_for_selection):
+        if self._closed or self.source is None or source != self.source:
             return False
-        if type(timestamp) is not int or timestamp < 0:
-            self._finish(False)
+        if self._hover_blocked:
+            self._reset_hover()
+            self._send_finished(source, False)
             return False
-        self._waiting_for_selection = True
+        if not self._position_accepted:
+            return False
+        if type(timestamp) is int and timestamp == 0:
+            timestamp = self._position_timestamp
+        self._reset_hover()
+        if type(timestamp) is not int or not 0 < timestamp <= 0xffffffff:
+            self._send_finished(source, False)
+            return False
+        request = _DropRequest(source, timestamp, monotonic() + _SELECTION_TIMEOUT_SECONDS)
+        self._request = request
         try:
             self.convert_selection(
                 self.xdnd_selection, self.uri_list_atom, self.xdnd_selection, timestamp,
             )
         except Exception:
-            self._finish(False)
+            self._finish(request, False)
             return False
+        return self._request is request
+
+    def expects_selection(self, selection, target, property_atom, timestamp):
+        request = self._request
+        return (request is not None and not self._dispatching
+                and selection == self.xdnd_selection and target == self.uri_list_atom
+                and property_atom in (0, self.xdnd_selection) and timestamp == request.timestamp)
+
+    def selection_notify(self, selection, target, property_atom, payload, *, timestamp):
+        if not self.expects_selection(selection, target, property_atom, timestamp):
+            return False
+        request = self._request
+        accepted = False
+        self._dispatching = True
+        try:
+            try:
+                if property_atom == 0:
+                    raise ValueError("The X11 source did not provide a selection")
+                accepted = self.dispatch_paths(file_uri_list_to_paths(payload)) is True
+            except Exception:
+                if self._request is request and self.report_error is not None:
+                    self.report_error("The X11 drop was rejected; no workspace files were changed.")
+        finally:
+            self._dispatching = False
+            completed = self._finish(request, accepted)
+        return completed and accepted
+
+    def expire_selection(self):
+        request = self._request
+        if request is not None and not self._dispatching and monotonic() >= request.selection_deadline:
+            self._finish(request, False)
+
+    def close(self):
+        self._closed = True
+        self._reset_hover()
+        request = self._request
+        if request is not None:
+            self._finish(request, False)
+
+    def _finish(self, request, accepted):
+        if self._request is not request:
+            return False
+        # Consume the reply before writing it so close and duplicate events
+        # cannot send a second result for this request.
+        self._request = None
+        self._send_finished(request.source, accepted)
         return True
 
-    def selection_notify(self, selection, target, property_atom, payload):
-        if not self._waiting_for_selection:
-            return False
-        success = False
-        if (selection == self.xdnd_selection and target == self.uri_list_atom
-                and property_atom == self.xdnd_selection and type(payload) is bytes):
-            try:
-                success = self.dispatch_paths(file_uri_list_to_paths(payload)) is True
-            except (OSError, TypeError, ValueError):
-                success = False
-                if self.report_error is not None:
-                    self.report_error("The X11 drop was rejected; no workspace files were changed.")
-        elif self.report_error is not None:
-            self.report_error("The X11 drop was rejected; no workspace files were changed.")
-        self._finish(success)
-        return success
-
-    def _finish(self, success):
-        source = self.source
-        if source is not None:
-            self.send_message(
-                source, self.xdnd_finished,
-                (self.target_window, int(bool(success)),
-                 self.copy_action_atom if success else 0, 0, 0),
-            )
-        self._reset()
+    def _send_finished(self, source, accepted):
+        self.send_message(
+            source, self.xdnd_finished,
+            (self.target_window, int(accepted),
+             self.copy_action_atom if accepted else 0, 0, 0),
+        )
 
 
 class _X11Backend:
@@ -209,7 +261,7 @@ class _X11Backend:
 
     def send_message(self, recipient, client_type, data):
         message = self.protocol.event.ClientMessage(
-            window=self.window_id, client_type=client_type, data=(32, list(data)),
+            window=recipient, client_type=client_type, data=(32, list(data)),
         )
         target = self.display.create_resource_object("window", recipient)
         target.send_event(message, event_mask=0, propagate=False)
@@ -318,7 +370,7 @@ class LinuxXdndTarget:
             items = tuple(values)
         except TypeError:
             return None
-        if len(items) != 5 or any(type(item) is not int or item < 0 for item in items):
+        if len(items) != 5 or any(type(item) is not int or not 0 <= item <= 0xffffffff for item in items):
             return None
         return items
 
@@ -330,6 +382,9 @@ class LinuxXdndTarget:
         if client_type == self._atoms["XdndEnter"]:
             source, flags = values[0], values[1]
             version = (flags >> 24) & 0xff
+            if source == 0 or version < 3 or self._state.busy:
+                self._state.enter(source, version, ())
+                return
             if flags & 1:
                 offered = self.backend.type_list(source, self._atoms["XdndTypeList"])
             else:
@@ -337,7 +392,7 @@ class LinuxXdndTarget:
             actions = self.backend.type_list(source, self._atoms["XdndActionList"])
             self._state.enter(source, version, offered, actions)
         elif client_type == self._atoms["XdndPosition"]:
-            self._state.position(values[0], values[4])
+            self._state.position(values[0], values[4], timestamp=values[3])
         elif client_type == self._atoms["XdndLeave"]:
             self._state.leave(values[0])
         elif client_type == self._atoms["XdndDrop"]:
@@ -347,35 +402,44 @@ class LinuxXdndTarget:
         selection = int(event.selection)
         target = int(event.target)
         property_atom = int(event.property or 0)
+        timestamp = int(event.time)
+        if not self._state.expects_selection(selection, target, property_atom, timestamp):
+            return
         payload = None
         if property_atom:
-            payload = self.backend.selection_payload(
-                property_atom, self._atoms["text/uri-list"],
-            )
-        self._state.selection_notify(selection, target, property_atom, payload)
+            try:
+                payload = self.backend.selection_payload(property_atom, self._atoms["text/uri-list"])
+            except Exception:
+                pass
+        self._state.selection_notify(selection, target, property_atom, payload, timestamp=timestamp)
 
     def poll(self):
         if self._closed:
             return
+        self._state.expire_selection()
         for _ in range(64):
-            if not self.backend.pending_events():
+            if self._closed or not self.backend.pending_events():
                 break
             event = self.backend.next_event()
             if event.type == self.backend.X.ClientMessage:
-                if int(getattr(event, "window", 0)) == self.backend.window_id:
+                window = getattr(event, "window", 0)
+                if int(getattr(window, "id", window)) == self.backend.window_id:
                     self._client_message(event)
-            elif (event.type == self.backend.X.SelectionNotify
-                    and int(getattr(event, "requestor", 0)) == self.backend.window_id):
-                self._selection_notify(event)
+            elif event.type == self.backend.X.SelectionNotify:
+                requestor = getattr(event, "requestor", 0)
+                if int(getattr(requestor, "id", requestor)) == self.backend.window_id:
+                    self._selection_notify(event)
 
     def close(self):
         if self._closed:
             return
         self._closed = True
         state = getattr(self, "_state", None)
-        if state is not None:
-            state._reset()
-        self.backend.close()
+        try:
+            if state is not None:
+                state.close()
+        finally:
+            self.backend.close()
 
 
 # Signature: OpenAI-Codex_LinuxData

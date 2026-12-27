@@ -14,6 +14,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
 from shadowplayer_worker.app import display_language, scope_preview
+from shadowplayer_worker.app.desktop_shell import shell_text
 from shadowplayer_worker.perception.scope_reading import prepare_masked_png
 from shadowplayer_worker.providers.ai_assist import ProviderError
 from shadowplayer_worker.providers.ai_request_preview import REVIEW_ERROR, RequestReviewError, ReviewEpoch
@@ -445,9 +446,13 @@ class EmptyStateActionTests(unittest.TestCase):
             PlayStyle=PlayStyle, MAX_TEACH_ROUND_REVISION=MAX_REVISION,
             teach_round_active=False, teach_round_busy=False, teach_round_serial=0,
             teach_controller=SimpleNamespace(start_supplement=Mock()),
-            language=display_language, shell_text=lambda text, _code: text,
+            imitation_strategy=Value("PlayStyle"), temporal_runtime_policy=None,
+            imitation_strategy_status=Value(""), language=display_language, shell_text=shell_text,
         )
-        install_callbacks(app, ("supplementary_teach_guidance", "refresh_home_onboarding"))
+        install_callbacks(app, (
+            "supplementary_teach_guidance", "pending_teach_guidance", "unavailable_temporal_guidance",
+            "current_imitation_guidance", "refresh_imitation_guidance", "refresh_home_onboarding",
+        ))
         return app
 
     def test_learning_teach_action_handles_zero_short_and_ready_models_and_uses_draft_guard(self):
@@ -474,12 +479,28 @@ class EmptyStateActionTests(unittest.TestCase):
         app["cancel_visual_mouse_click"].assert_not_called()
         self.assertEqual(app["active_page"], "learning_data")
 
+        guarded_show_page = app["show_page"]
         app["show_page"] = Mock()
         button.invoke()
         app["show_page"].assert_called_once_with("teach")
         app["model"] = SimpleNamespace(sample_count=12, ready=True)
         app["refresh_learning_summary"]()
         self.assertIsNone(button.pack_options)
+        button.invoke()
+        app["show_page"].assert_called_once_with("teach")
+
+        app["pending_teach_outcome"] = object()
+        app["imitation_strategy"].set("Temporal")
+        app["refresh_learning_summary"]()
+        self.assertEqual(button.pack_options["before"], app["learning_quality_label"])
+        app["show_page"] = guarded_show_page
+        app["workspace_panel"].confirm_pending_changes.reset_mock()
+        button.invoke()
+        app["workspace_panel"].confirm_pending_changes.assert_called_once_with()
+        app["cancel_visual_mouse_click"].assert_not_called()
+        self.assertEqual(app["active_page"], "learning_data")
+
+        app["show_page"] = Mock()
         button.invoke()
         app["show_page"].assert_called_once_with("teach")
 
@@ -507,6 +528,7 @@ class EmptyStateActionTests(unittest.TestCase):
         for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
             app["language"] = SimpleNamespace(
                 current=lambda: code, text=lambda message: display_language.text(message, code),
+                lines=lambda message: display_language.lines(message, code),
             )
             for count, pending, controller, action in outcomes:
                 with self.subTest(language=code, count=count, pending=pending is not None, action=action):
@@ -533,6 +555,7 @@ class EmptyStateActionTests(unittest.TestCase):
                     self.assertIs(app["model"], model)
                     self.assertIs(app["pending_teach_outcome"], pending)
 
+        app["language"] = SimpleNamespace(current=lambda: "en-US")
         for model, prefix in (
             (None, "Complete a Teach round first."),
             (SimpleNamespace(sample_count=0, ready=False), "Complete a Teach round first."),
@@ -548,6 +571,103 @@ class EmptyStateActionTests(unittest.TestCase):
         available.start_supplement.assert_not_called()
         app["show_page"].assert_not_called()
 
+
+    def test_empty_pending_round_and_unavailable_temporal_have_consistent_guidance(self):
+        # OpenAI-Codex_SourceCode03: execute the three production callbacks against the same state.
+        app = self.supplementary_guidance_app()
+        app.update(
+            learning_summary=Value(""), learning_quality_summary=Value(""), learning_quality_label=object(),
+            model_source=Path("synthetic") / "keep-examples.zip",
+            format_quality_summary=Mock(), workspace_panel=None,
+            home_step_hint=Value(""), home_teach_link=object(),
+            numeric_selection_epoch=[0], export_review_epoch=[0], export_review_provenance=Value(False),
+        )
+        for name in ("home_learning_intro", "home_step_guidance", "learning_open_teach_button"):
+            app[name] = self.Button(None, name=name, text="", command=Mock(), takefocus=False)
+        install_callbacks(app, ("refresh_learning_summary", "export_strategy_changed"))
+        pending_text = ("Open Teach and choose Review pending round… to inspect the pending round. "
+                        "Your existing examples are kept.")
+        unavailable_text = ("Temporal remains selected but is unavailable. Imitate is disabled until a "
+                            "compatible temporal model is loaded; no PlayStyle fallback is used.")
+        empty = SimpleNamespace(sample_count=0, ready=False)
+        partial = SimpleNamespace(sample_count=11, ready=False)
+        ready = SimpleNamespace(sample_count=12, ready=True)
+        pending = object()
+        source_template = "Model source: {0} ({1} samples)."
+        privacy_text = (
+            "Fields: elapsed_seconds, dx, dy, action. The package contains numeric demonstrations "
+            "and local model data; it contains no screenshots, API keys, device identifiers, or operation log."
+        )
+        cases = (
+            ("PlayStyle", empty, pending, (pending_text,)),
+            ("Temporal", empty, None, (unavailable_text,)),
+            ("Temporal", empty, pending, (pending_text, unavailable_text)),
+            ("Temporal", partial, None, (unavailable_text,)),
+            ("Temporal", partial, pending, (pending_text, unavailable_text)),
+            ("Temporal", ready, None, (unavailable_text,)),
+            ("Temporal", ready, pending, (unavailable_text,)),
+        )
+        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            app["language"] = SimpleNamespace(
+                current=lambda: code, text=lambda text: display_language.text(text, code),
+                lines=lambda text: display_language.lines(text, code),
+            )
+            for strategy, model, outcome, messages in cases:
+                with self.subTest(language=code, strategy=strategy, samples=model.sample_count,
+                                  pending=outcome is not None):
+                    app.update(model=model, pending_teach_outcome=outcome)
+                    app["imitation_strategy"].set(strategy)
+                    app["home_learning_intro"].pack()
+                    app["home_step_guidance"].pack()
+                    app["export_strategy_changed"]()
+                    app["refresh_home_onboarding"]()
+                    app["refresh_imitation_guidance"]()
+                    localized = "\n".join(display_language.text(text, code) for text in messages)
+                    self.assertEqual(app["home_step_hint"].get(), localized)
+                    # Single messages are translated by the widget mirror; combined messages
+                    # are localized line by line by the production callback.
+                    imitation = app["imitation_strategy_status"].get()
+                    self.assertEqual(imitation, messages[0] if len(messages) == 1 else localized)
+                    self.assertEqual(display_language.lines(imitation, code), localized)
+                    self.assertIsNone(app["home_learning_intro"].pack_options)
+                    self.assertIsNone(app["home_step_guidance"].pack_options)
+                    self.assertIs(app["model"], model)
+                    self.assertIs(app["pending_teach_outcome"], outcome)
+                    self.assertEqual(app["imitation_strategy"].get(), strategy)
+                    learning = app["learning_summary"].get()
+                    if strategy == "Temporal":
+                        expected = [display_language.text(unavailable_text, code),
+                                    display_language.text(source_template, code).format(
+                                        "keep-examples.zip", model.sample_count,
+                                    ),
+                                    display_language.text(privacy_text, code)]
+                        if outcome is not None:
+                            expected.insert(0, display_language.text(pending_text, code))
+                        self.assertEqual(learning.splitlines(), expected)
+                        self.assertNotIn("ready to imitate", learning)
+                    else:
+                        self.assertEqual(learning, pending_text)
+                        self.assertEqual(display_language.text(learning, code), localized.splitlines()[0])
+                    if outcome is not None or not model.ready:
+                        self.assertIsNotNone(app["learning_open_teach_button"].pack_options)
+                    else:
+                        self.assertIsNone(app["learning_open_teach_button"].pack_options)
+
+            app.update(model=ready, pending_teach_outcome=None, temporal_runtime_policy=object())
+            app["export_strategy_changed"]()
+            eligible = app["learning_summary"].get()
+            self.assertIn("12 samples · ready to imitate", eligible)
+            self.assertIn("keep-examples.zip. Screenshots are not stored.", eligible)
+            app.update(temporal_runtime_policy=None, model_source=None)
+            app["export_strategy_changed"]()
+            self.assertIn(display_language.text(source_template, code).format(
+                display_language.text("in-memory Teach session", code), ready.sample_count,
+            ), app["learning_summary"].get())
+            app["imitation_strategy"].set("PlayStyle")
+            app["export_strategy_changed"]()
+            self.assertIn("12 samples · ready to imitate", app["learning_summary"].get())
+            app["model_source"] = Path("synthetic") / "keep-examples.zip"
+        app["teach_controller"].start_supplement.assert_not_called()
 
     def empty_ai_monitor_app(self, *, collapsed=False):
         # OpenAI-Codex_SourceCode05: model the shell handoff without opening or selecting a window.

@@ -10472,23 +10472,41 @@ def main(argv=None, *, _dpi_context_active=False):
         refresh_learning_summary()
 
     def refresh_learning_summary():
+        # OpenAI-Codex_SourceCode03: report the selected strategy independently of stored PlayStyle rows.
         sample_count = model.sample_count if model is not None else 0
         ready = model is not None and model.ready
-        if ready:
+        unavailable = unavailable_temporal_guidance()
+        review_pending = bool(unavailable) and pending_teach_outcome is not None
+        if ready and not review_pending:
             learning_open_teach_button.pack_forget()
         elif not learning_open_teach_button.winfo_manager():
             learning_open_teach_button.pack(before=learning_quality_label, anchor="w", pady=(0, 8))
-        source = Path(model_source).name if model_source and Path(model_source).name else "in-memory session"
+        source = Path(model_source).name if model_source else ""
         learning_quality_summary.set(
             format_quality_summary(getattr(model, "teach_quality", None))
         )
-        if sample_count == 0:
+        if unavailable:
+            summary = [
+                language.text(unavailable),
+                language.text("Model source: {0} ({1} samples).").format(
+                    source or language.text("in-memory Teach session"), sample_count,
+                ),
+                language.text(
+                    "Fields: elapsed_seconds, dx, dy, action. The package contains numeric demonstrations "
+                    "and local model data; it contains no screenshots, API keys, device identifiers, or operation log."
+                ),
+            ]
+            if review_pending:
+                summary.insert(0, language.text(supplementary_teach_guidance()))
+            learning_summary.set("\n".join(summary))
+        elif sample_count == 0:
             learning_summary.set(
                 pending_teach_guidance()
                 or "No samples are stored. Start Teach to record a new in-app Signal Catch demonstration."
             )
         else:
             readiness = "ready to imitate" if ready else "not ready to imitate (needs at least 12 samples and two actions)"
+            source = source or "in-memory session"
             summary = f"{sample_count} samples · {readiness} · Source: {source}. Screenshots are not stored."
             if not ready:
                 summary += "\n" + language.text(supplementary_teach_guidance())
@@ -17348,7 +17366,8 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def open_teach_from_learning():
         if (active_page == "learning_data" and learning_tabs.select() == str(learning_content)
-                and (model is None or not model.ready)):
+                and (model is None or not model.ready
+                     or (pending_teach_outcome is not None and unavailable_temporal_guidance()))):
             show_page("teach")
 
     def open_historical_ai_configuration():
@@ -18084,8 +18103,7 @@ def main(argv=None, *, _dpi_context_active=False):
             if language_changed:
                 if active_page == "imitate":
                     refresh_imitation_guidance()
-                elif (active_page == "learning_data" and model is not None
-                      and model.sample_count and not model.ready):
+                elif active_page == "learning_data":
                     refresh_learning_summary()
             dialog.destroy()
 
@@ -23575,6 +23593,7 @@ def main(argv=None, *, _dpi_context_active=False):
         numeric_selection_epoch[0] += 1
         if export_review_provenance.get():
             export_review_epoch[0] += 1
+        refresh_learning_summary()
 
     imitation_strategy.trace_add("write", export_strategy_changed)
     imitation_strategy.trace_add("write", source_policy_strategy_changed)

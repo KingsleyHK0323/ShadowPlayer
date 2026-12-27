@@ -164,11 +164,42 @@ try {
     }
 
     $output = @()
+    $inputsStdout = @()
+    $inputsStderr = @()
     $testExitCode = 1
     try {
-        $output = @(& $python -I -B $testPath 2>&1)
-        $testExitCode = $LASTEXITCODE
-        if ($null -eq $testExitCode) { $testExitCode = 1 }
+        if ($Kind -ceq 'inputs') {
+            # OpenAI-Codex_GitHubREPOManager01
+            # Keep the direction receipt separate from native stderr.
+            $startInfo = [Diagnostics.ProcessStartInfo]::new()
+            $startInfo.FileName = $python
+            $startInfo.UseShellExecute = $false
+            $startInfo.RedirectStandardOutput = $true
+            $startInfo.RedirectStandardError = $true
+            foreach ($argument in @('-I', '-B', $testPath)) {
+                $startInfo.ArgumentList.Add($argument)
+            }
+            $testProcess = [Diagnostics.Process]::Start($startInfo)
+            try {
+                $stdoutTask = $testProcess.StandardOutput.ReadToEndAsync()
+                $stderrTask = $testProcess.StandardError.ReadToEndAsync()
+                $testProcess.WaitForExit()
+                $testExitCode = $testProcess.ExitCode
+                $inputsStdout = @($stdoutTask.GetAwaiter().GetResult() -split '\r?\n')
+                $inputsStderr = @($stderrTask.GetAwaiter().GetResult() -split '\r?\n')
+                $output = $inputsStdout + $inputsStderr
+            } finally {
+                try {
+                    if (-not $testProcess.HasExited) { $testProcess.Kill($true) }
+                } finally {
+                    $testProcess.Dispose()
+                }
+            }
+        } else {
+            $output = @(& $python -I -B $testPath 2>&1)
+            $testExitCode = $LASTEXITCODE
+            if ($null -eq $testExitCode) { $testExitCode = 1 }
+        }
     } catch {
         $testExitCode = 1
     }
@@ -284,6 +315,26 @@ try {
     }
 
     $safeSuccessLines = @("$($spec.SuccessMarker) file=$scriptBase")
+    if ($Kind -ceq 'inputs') {
+        $directionMarker = 'DIRECTION_PROBE_OK action=LEFT received=1'
+        $directionPrefix = 'DIRECTION_PROBE_OK'
+        $stderrReceipts = @($inputsStderr | Where-Object {
+            ([string]$_).TrimStart().StartsWith($directionPrefix, [StringComparison]::Ordinal)
+        })
+        if ($stderrReceipts.Count -ne 0) {
+            Stop-HostedUiCheck -Stage 'direction_probe' -Code 'unexpected_stderr'
+        }
+        $stdoutReceipts = @($inputsStdout | Where-Object {
+            ([string]$_).TrimStart().StartsWith($directionPrefix, [StringComparison]::Ordinal)
+        })
+        if ($stdoutReceipts.Count -ne 1) {
+            Stop-HostedUiCheck -Stage 'direction_probe' -Code 'unexpected_count'
+        }
+        if ([string]$stdoutReceipts[0] -cne $directionMarker) {
+            Stop-HostedUiCheck -Stage 'direction_probe' -Code 'invalid_format'
+        }
+        $safeSuccessLines += $directionMarker
+    }
     if ($Kind -ceq 'app_shell') {
         # OpenAI-Codex_SourceCode02: publish only one bounded timing record from a successful shell run.
         $timingLines = @($output | Where-Object {

@@ -3402,7 +3402,8 @@ class ScopeTests(unittest.TestCase):
                 self.assertIn(training_text("Start supplementary Teach…", code),
                               display_language.text(partial_hint, code))
                 app["language"] = SimpleNamespace(
-                    current=lambda: code, lines=lambda value: display_language.lines(value, code),
+                    current=lambda: code, text=lambda value: display_language.text(value, code),
+                    lines=lambda value: display_language.lines(value, code),
                 )
                 app["refresh_home_onboarding"]()
                 app["refresh_imitation_guidance"]()
@@ -3412,7 +3413,8 @@ class ScopeTests(unittest.TestCase):
                 ))
                 home_hint.set.assert_called_with(expected)
                 guide.set.assert_called_with(expected)
-                learning_summary.set.assert_called_with(pending_hint)
+                # The first two summary lines retain pending review and explain the selected strategy.
+                self.assertEqual(learning_summary.set.call_args.args[0].splitlines()[:2], expected.splitlines())
 
         app["language"] = display_language
         strategy.get.return_value = "PlayStyle"
@@ -4915,6 +4917,7 @@ class ScopeTests(unittest.TestCase):
 
         cases = (
             ("locale saved", True, False, True, True, True, True),
+            ("locale saved with ready model", True, False, True, True, True, True),
             ("locale saved on imitate", True, False, True, True, True, True),
             ("locale save unavailable", True, False, True, False, True, True),
             ("consent revoked", True, True, False, True, False, False),
@@ -4945,7 +4948,12 @@ class ScopeTests(unittest.TestCase):
 
                 disk = Mock(side_effect=persist)
                 root = object()
-                active_page = {"locale saved": "learning_data", "locale saved on imitate": "imitate"}.get(name, "home")
+                active_page = {
+                    "locale saved": "learning_data",
+                    "locale saved with ready model": "learning_data",
+                    "locale saved on imitate": "imitate",
+                }.get(name, "home")
+                model_ready = name == "locale saved with ready model"
                 env = dict(
                     persisted_language=None,
                     _display_language_code_for_name=scope_module._display_language_code_for_name,
@@ -4968,7 +4976,8 @@ class ScopeTests(unittest.TestCase):
                     imitate_layout=Mock(), reflow_imitate_layout=Mock(),
                     refresh_monitor_presentation=Mock(), show_home_panel=Mock(),
                     active_page=active_page, refresh_imitation_guidance=Mock(),
-                    model=SimpleNamespace(sample_count=11, ready=False), refresh_learning_summary=Mock(),
+                    model=SimpleNamespace(sample_count=12 if model_ready else 11, ready=model_ready),
+                    refresh_learning_summary=Mock(),
                 )
                 exec(compiled, env)
                 env["make_save_settings"]()()

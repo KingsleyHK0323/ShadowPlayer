@@ -450,6 +450,31 @@ def main(argv=None) -> int:
         stage = "simulated_linux_touchpad_teach"
         _check_simulated_touchpad_shared_canvas_labels(canvas)
 
+        # OpenAI-Codex_SourceCode03: isolate the native probe from the simulated device matrix.
+        stage = "direction_probe"
+        integration_directory = source_root / "tests" / "python" / "integration"
+        probe_modules = ("direction_probe", "direction_probe_x11")
+        if (Path(__file__).resolve(strict=True).parent != integration_directory
+                or integration_directory.resolve(strict=True) != integration_directory
+                or any(name in sys.modules for name in probe_modules)):
+            raise RuntimeError("The hosted direction probe directory is unavailable.")
+        for name in probe_modules:
+            source = integration_directory / f"{name}.py"
+            if not source.is_file() or source.resolve(strict=True) != source:
+                raise RuntimeError("A hosted direction probe module is unavailable.")
+        sys.path.insert(0, str(integration_directory))
+        try:
+            from direction_probe import run_direction_probe
+            from direction_probe_x11 import DirectionProbeX11Error, run_x11_direction_probe
+        finally:
+            sys.path.pop(0)
+        try:
+            run_x11_direction_probe(root, run_direction_probe)
+        except DirectionProbeX11Error as failure:
+            stage = failure.stage
+            raise
+
+        print("DIRECTION_PROBE_OK action=LEFT received=1")
         print("SHADOWPLAYER_LINUX_TOUCHPAD_TEACH_OK mode=simulated path=shared_canvas_pointer")
         print("SHADOWPLAYER_LINUX_TEACH_DEVICE_MATRIX_OK "
               "mode=simulated joystick=10 touchscreen=1 stylus=1")

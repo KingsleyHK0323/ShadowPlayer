@@ -840,9 +840,57 @@ def _unexpected_messagebox(*_args, **_kwargs):
     raise AssertionError("The hosted input settings flow opened an unexpected dialog")
 
 
+def _check_hosted_direction():
+    # OpenAI-Codex_SourceCode05: keep isolated-mode imports in the verified checkout.
+    import stat
+
+    try:
+        checkout = Path(os.environ["GITHUB_WORKSPACE"]).resolve(strict=True)
+        integration = checkout / "tests" / "python" / "integration"
+        if (Path(__file__).resolve(strict=True) != integration / "verify_inputs_ui.py"
+                or integration.resolve(strict=True) != integration):
+            raise RuntimeError("Invalid hosted integration directory")
+        for name in ("direction_probe", "direction_probe_windows"):
+            helper = integration / f"{name}.py"
+            metadata = helper.stat(follow_symlinks=False)
+            if (not stat.S_ISREG(metadata.st_mode)
+                    or metadata.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or helper.resolve(strict=True) != helper or name in sys.modules):
+                raise RuntimeError("Invalid hosted direction helper")
+
+        sys.path.insert(0, str(integration))
+        try:
+            import direction_probe
+            import direction_probe_windows
+        finally:
+            sys.path.remove(str(integration))
+        if (Path(direction_probe.__file__) != integration / "direction_probe.py"
+                or Path(direction_probe_windows.__file__) != integration / "direction_probe_windows.py"):
+            raise RuntimeError("Unexpected hosted direction helper")
+    except Exception:
+        raise _InputCheckFailure(
+            "direction_probe", "setup_failed", sys._getframe().f_lineno,
+        ) from None
+
+    try:
+        direction_probe_windows.run_windows_direction_probe(direction_probe.run_direction_probe)
+    except direction_probe_windows.DirectionProbeFailure as failure:
+        phase = failure.args[0] if len(failure.args) == 1 else None
+        if phase not in ("setup", "ownership", "focus", "visibility", "dispatch", "receipt", "shutdown"):
+            phase = "setup"
+        raise _InputCheckFailure(
+            f"direction_probe_{phase}", "win32_probe_failed", sys._getframe().f_lineno,
+        ) from None
+    except Exception:
+        raise _InputCheckFailure(
+            "direction_probe", "win32_probe_failed", sys._getframe().f_lineno,
+        ) from None
+
+
 def _main() -> int:
     try:
         python_version, tk_version = _run_hosted_ui_check()
+        _check_hosted_direction()
     except _InputCheckFailure as failure:
         print(f"INPUTS_UI_FAIL stage={failure.stage} code={failure.code} line={failure.line}", file=sys.stderr)
         return 1
@@ -850,6 +898,7 @@ def _main() -> int:
         code, line = _failure_details(type(error), error.__traceback__)
         print(f"INPUTS_UI_FAIL stage=harness code={code} line={line}", file=sys.stderr)
         return 1
+    print("DIRECTION_PROBE_OK action=LEFT received=1")
     print(f"PYTHON_TK={python_version},{tk_version}")
     print("INPUTS_UI_CHECK stage=simulated_teach "
           f"code=joystick10_pointer4_shared_mouse_touchpad line={sys._getframe().f_lineno}")

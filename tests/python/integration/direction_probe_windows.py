@@ -1,0 +1,434 @@
+"""Hosted-only Win32 receiver for a single production LEFT tap.
+
+OpenAI-Codex_SourceCode05
+"""
+
+from __future__ import annotations
+
+import ctypes as ct
+from ctypes import wintypes as wt
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+
+_HOSTED = {
+    "GITHUB_ACTIONS": "true",
+    "GITHUB_REPOSITORY": "KingsleyHK0323/ShadowPlayer",
+    "GITHUB_REF": "refs/heads/Source_Code",
+    "RUNNER_ENVIRONMENT": "github-hosted",
+    "SHADOWPLAYER_HOSTED_UI": "1",
+}
+_WINDOW_CLASS = "ShadowPlayerHostedLeftReceiver"
+_WINDOW_TITLE = "ShadowPlayer Hosted Left Receiver"
+_POLL_INTERVAL = 0.01
+_RECEIVER_LIMIT = 14.0
+_PIPE_LIMIT = 64
+_LEFT = 0x25
+_KEY_DOWN = 0x0100
+_KEY_UP = 0x0101
+_DOWN_FLAGS = 1 | (0x4B << 16) | (1 << 24)
+_UP_FLAGS = _DOWN_FLAGS | (1 << 30) | (1 << 31)
+
+
+def _require_hosted():
+    if (sys.platform != "win32" or not sys.flags.isolated
+            or not sys.dont_write_bytecode or len(sys.argv) != 1
+            or any(os.environ.get(key) != value for key, value in _HOSTED.items())):
+        raise RuntimeError("Hosted Windows direction probe is unavailable")
+    checkout = Path(os.environ["GITHUB_WORKSPACE"]).resolve(strict=True)
+    expected = checkout / "tests" / "python" / "integration" / "direction_probe_windows.py"
+    if Path(__file__).resolve(strict=True) != expected or expected.resolve(strict=True) != expected:
+        raise RuntimeError("Hosted Windows direction probe checkout is invalid")
+
+
+def _bind(library, name, result, *arguments):
+    call = getattr(library, name)
+    call.restype, call.argtypes = result, arguments
+    return call
+
+
+def _pipe_reader():
+    return _bind(
+        ct.WinDLL("kernel32", use_last_error=True), "PeekNamedPipe", wt.BOOL,
+        wt.HANDLE, wt.LPVOID, wt.DWORD, ct.POINTER(wt.DWORD),
+        ct.POINTER(wt.DWORD), ct.POINTER(wt.DWORD),
+    )
+
+
+class _PipeLines:
+    def __init__(self, stream):
+        import msvcrt
+
+        self._stream = stream
+        self._handle = msvcrt.get_osfhandle(stream.fileno())
+        self._peek = _pipe_reader()
+        self._buffer = bytearray()
+
+    def poll(self):
+        if b"\n" not in self._buffer:
+            available = wt.DWORD()
+            if not self._peek(self._handle, None, 0, None, ct.byref(available), None):
+                raise RuntimeError("Direction pipe closed")
+            if available.value:
+                if len(self._buffer) + available.value > _PIPE_LIMIT:
+                    raise RuntimeError("Direction pipe overflow")
+                chunk = os.read(self._stream.fileno(), available.value)
+                if not chunk:
+                    raise RuntimeError("Direction pipe closed")
+                self._buffer.extend(chunk)
+        end = self._buffer.find(b"\n")
+        if end < 0:
+            return None
+        line = bytes(self._buffer[:end])
+        del self._buffer[:end + 1]
+        return line
+
+
+def _send(stream, line):
+    if stream.write(line + b"\n") != len(line) + 1:
+        raise RuntimeError("Direction pipe write failed")
+    stream.flush()
+
+
+def _await_line(lines, deadline):
+    while time.monotonic() < deadline:
+        line = lines.poll()
+        if line is not None:
+            return line
+        time.sleep(_POLL_INTERVAL)
+    raise TimeoutError("Direction pipe deadline expired")
+
+
+def _receive_left():
+    _require_hosted()
+    import msvcrt
+
+    msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+    msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+    commands = _PipeLines(sys.stdin.buffer)
+    output = sys.stdout.buffer
+    user = ct.WinDLL("user32", use_last_error=True)
+    window_proc_type = ct.WINFUNCTYPE(ct.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+    class WindowClass(ct.Structure):
+        _fields_ = (
+            ("style", wt.UINT), ("wndproc", window_proc_type),
+            ("class_extra", ct.c_int), ("window_extra", ct.c_int),
+            ("instance", wt.HINSTANCE), ("icon", wt.HICON), ("cursor", wt.HANDLE),
+            ("background", wt.HBRUSH), ("menu", wt.LPCWSTR), ("name", wt.LPCWSTR),
+        )
+
+    class Message(ct.Structure):
+        _fields_ = (
+            ("hwnd", wt.HWND), ("message", wt.UINT), ("wParam", wt.WPARAM),
+            ("lParam", wt.LPARAM), ("time", wt.DWORD), ("point", wt.POINT),
+            ("private", wt.DWORD),
+        )
+
+    register = _bind(user, "RegisterClassW", wt.WORD, ct.POINTER(WindowClass))
+    create = _bind(
+        user, "CreateWindowExW", wt.HWND, wt.DWORD, wt.LPCWSTR, wt.LPCWSTR,
+        wt.DWORD, ct.c_int, ct.c_int, ct.c_int, ct.c_int, wt.HWND, wt.HMENU,
+        wt.HINSTANCE, wt.LPVOID,
+    )
+    show = _bind(
+        user, "SetWindowPos", wt.BOOL, wt.HWND, wt.HWND, ct.c_int, ct.c_int,
+        ct.c_int, ct.c_int, wt.UINT,
+    )
+    destroy = _bind(user, "DestroyWindow", wt.BOOL, wt.HWND)
+    foreground = _bind(user, "GetForegroundWindow", wt.HWND)
+    default = _bind(
+        user, "DefWindowProcW", ct.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM,
+    )
+    peek = _bind(user, "PeekMessageW", wt.BOOL, ct.POINTER(Message), wt.HWND,
+                 wt.UINT, wt.UINT, wt.UINT)
+    dispatch = _bind(user, "DispatchMessageW", ct.c_ssize_t, ct.POINTER(Message))
+    module = _bind(ct.WinDLL("kernel32", use_last_error=True), "GetModuleHandleW",
+                   wt.HMODULE, wt.LPCWSTR)
+    events = []
+    armed = False
+    invalid = False
+
+    @window_proc_type
+    def receive(handle, message, key, flags):
+        nonlocal invalid
+        if 0x0100 <= message <= 0x0109:
+            if not armed or key != _LEFT:
+                invalid = True
+            elif (message == _KEY_DOWN and not events
+                  and flags & 0xFFFFFFFF == _DOWN_FLAGS and foreground() == handle):
+                events.append("down")
+            elif message == _KEY_UP and events == ["down"] and flags & 0xFFFFFFFF == _UP_FLAGS:
+                events.append("up")
+            else:
+                invalid = True
+            return 0
+        if message == 0x0010:  # WM_CLOSE is unexpected during the probe.
+            invalid = True
+            return 0
+        return default(handle, message, key, flags)
+
+    instance = module(None)
+    window_class = WindowClass(0, receive, 0, 0, instance, None, None, 6, None, _WINDOW_CLASS)
+    if not instance or not register(ct.byref(window_class)):
+        raise RuntimeError("Direction receiver registration failed")
+    handle = create(
+        0, _WINDOW_CLASS, _WINDOW_TITLE, 0x00C00000, 352, 96, 192, 144,
+        None, None, instance, None,
+    )
+    if not handle:
+        raise RuntimeError("Direction receiver creation failed")
+
+    def drain_window_messages():
+        for _ in range(128):
+            message = Message()
+            if not peek(ct.byref(message), None, 0, 0, 1):  # PM_REMOVE
+                if invalid:
+                    raise RuntimeError("Unexpected direction receiver input")
+                return
+            if message.hwnd != handle:
+                raise RuntimeError("Unexpected direction receiver message")
+            dispatch(ct.byref(message))
+        raise RuntimeError("Direction receiver message limit exceeded")
+
+    try:
+        # Keep the real handoff to the child exclusively in the production adapter.
+        # SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE.
+        if not show(handle, None, 0, 0, 0, 0, 0x57) or foreground() == handle:
+            raise RuntimeError("Direction receiver could not be shown without focus")
+        _send(output, f"WINDOW {handle}".encode("ascii"))
+        deadline = time.monotonic() + _RECEIVER_LIMIT
+        finish_at = None
+        while time.monotonic() < deadline:
+            drain_window_messages()
+            command = commands.poll()
+            if command is not None:
+                # Consume posted messages already queued before the pipe checkpoint.
+                drain_window_messages()
+                if command == b"ARM" and not armed and not events and foreground() != handle:
+                    armed = True
+                    _send(output, b"ARMED")
+                elif command == b"CHECK" and armed and finish_at is None:
+                    if not events:
+                        _send(output, b"EMPTY")
+                    elif events == ["down", "up"]:
+                        _send(output, b"PAIR")
+                    else:
+                        raise RuntimeError("Incomplete direction tap")
+                elif command == b"FINISH" and armed and events == ["down", "up"] and finish_at is None:
+                    finish_at = time.monotonic() + 0.15
+                else:
+                    raise RuntimeError("Unexpected direction probe command")
+            if finish_at is not None and time.monotonic() >= finish_at:
+                drain_window_messages()
+                break
+            time.sleep(_POLL_INTERVAL)
+        else:
+            raise TimeoutError("Direction receiver deadline expired")
+    finally:
+        if not destroy(handle):
+            raise RuntimeError("Direction receiver did not close")
+    _send(output, b"DONE")
+
+
+class DirectionProbeFailure(Exception):
+    """Carry a fixed phase for the hosted verifier."""
+
+
+def _window_checks(api):
+    user = ct.WinDLL("user32", use_last_error=True)
+    get_ancestor = _bind(user, "GetAncestor", wt.HWND, wt.HWND, wt.UINT)
+    get_rect = _bind(user, "GetWindowRect", wt.BOOL, wt.HWND, ct.POINTER(wt.RECT))
+    enum_proc = ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    enum_windows = _bind(user, "EnumWindows", wt.BOOL, enum_proc, wt.LPARAM)
+
+    def owner(handle):
+        pid = wt.DWORD()
+        thread = api.GetWindowThreadProcessId(handle, ct.byref(pid))
+        if not thread or get_ancestor(handle, 2) != handle:  # GA_ROOT
+            return 0
+        return pid.value
+
+    def rect(handle):
+        bounds = wt.RECT()
+        if not get_rect(handle, ct.byref(bounds)):
+            raise RuntimeError("Window bounds unavailable")
+        if bounds.left >= bounds.right or bounds.top >= bounds.bottom:
+            raise RuntimeError("Window bounds are empty")
+        return bounds.left, bounds.top, bounds.right, bounds.bottom
+
+    def uncovered(handle, target_bounds):
+        remaining = 256
+        clear = False
+
+        @enum_proc
+        def inspect(other, _parameter):
+            nonlocal remaining, clear
+            remaining -= 1
+            if remaining < 0:
+                return False
+            if other == handle:
+                clear = True
+                return False
+            try:
+                return (
+                    not api.IsWindowVisible(other) or api.IsIconic(other)
+                    or not _overlaps(rect(other), target_bounds)
+                )
+            except Exception:
+                return False
+
+        enum_windows(inspect, 0)
+        return clear
+
+    return get_ancestor, owner, rect, uncovered
+
+
+def _overlaps(first, second):
+    return (max(first[0], second[0]) < min(first[2], second[2])
+            and max(first[1], second[1]) < min(first[3], second[3]))
+
+
+def _probe_process(root, api, windows, parent, child, run_direction_probe):
+    from shadowplayer_worker.devices.window_action import WindowIdentitySnapshot
+    from shadowplayer_worker.devices.window_action_win32 import Win32WindowActionAdapter
+
+    _get_ancestor, owner, rect, uncovered = windows
+    if child.stdin is None or child.stdout is None:
+        raise DirectionProbeFailure("setup")
+    incoming = _PipeLines(child.stdout)
+    deadline = time.monotonic() + 9.0
+    phase = "ownership"
+    try:
+        hello = _await_line(incoming, min(deadline, time.monotonic() + 5.0))
+        match = re.fullmatch(rb"WINDOW ([1-9][0-9]{0,19})", hello)
+        if match is None or child.poll() is not None:
+            raise DirectionProbeFailure(phase)
+        handle = int(match[1])
+        if handle > (1 << (8 * ct.sizeof(wt.HWND))) - 1 or owner(handle) != child.pid:
+            raise DirectionProbeFailure(phase)
+        target = WindowIdentitySnapshot.from_selected_target(api.identify(handle))
+        if (target.handle != handle or target.pid != child.pid
+                or target.kind != _WINDOW_CLASS or target.title != _WINDOW_TITLE):
+            raise DirectionProbeFailure(phase)
+
+        def assert_owned():
+            if child.poll() is not None or owner(handle) != child.pid:
+                return False
+            current = api.identify(handle)
+            return (current is not None
+                    and WindowIdentitySnapshot.from_selected_target(current) == target
+                    and child.poll() is None and owner(handle) == child.pid)
+
+        def exchange(command):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Direction probe deadline expired")
+            _send(child.stdin, command)
+            return _await_line(incoming, min(deadline, time.monotonic() + 1.0))
+
+        def read_events():
+            result = exchange(b"CHECK")
+            if result == b"EMPTY":
+                return ()
+            if result == b"PAIR":
+                return "down", "up"
+            raise DirectionProbeFailure("receipt")
+
+        phase = "focus"
+        if (owner(parent) != os.getpid() or api.GetForegroundWindow() != parent
+                or not root.winfo_viewable()):
+            raise DirectionProbeFailure(phase)
+        phase = "visibility"
+        target_bounds = rect(handle)
+        monitor = target.geometry.monitor_bounds
+        if (not api.IsWindowVisible(handle) or api.IsIconic(handle)
+                or _overlaps(rect(parent), target_bounds)
+                or not (monitor[0] <= target_bounds[0] < target_bounds[2] <= monitor[2]
+                        and monitor[1] <= target_bounds[1] < target_bounds[3] <= monitor[3])
+                or not uncovered(handle, target_bounds)):
+            raise DirectionProbeFailure(phase)
+        phase = "receipt"
+        if exchange(b"ARM") != b"ARMED" or read_events() != ():
+            raise DirectionProbeFailure(phase)
+        phase = "focus"
+        if owner(parent) != os.getpid() or api.GetForegroundWindow() != parent:
+            raise DirectionProbeFailure(phase)
+        phase = "ownership"
+        if (assert_owned() is not True or rect(handle) != target_bounds
+                or _overlaps(rect(parent), target_bounds) or not uncovered(handle, target_bounds)):
+            raise DirectionProbeFailure(phase)
+
+        phase = "dispatch"
+        run_direction_probe(
+            adapter=Win32WindowActionAdapter(api), target=target, child_pid=child.pid,
+            assert_owned=assert_owned, read_events=read_events,
+        )
+        phase = "receipt"
+        if (assert_owned() is not True or api.GetForegroundWindow() != handle
+                or read_events() != ("down", "up") or exchange(b"FINISH") != b"DONE"):
+            raise DirectionProbeFailure(phase)
+        phase = "shutdown"
+        if child.wait(timeout=1.0) != 0 or child.stdout.read(1) != b"":
+            raise DirectionProbeFailure(phase)
+    except DirectionProbeFailure:
+        raise
+    except Exception:
+        raise DirectionProbeFailure(phase) from None
+
+
+def run_windows_direction_probe(run_direction_probe):
+    """Run outside the existing synthetic inputs and their mock context."""
+    _require_hosted()
+    import tkinter as tk
+    from shadowplayer_worker.app.scope_preview import Windows, thread_dpi_awareness_context
+
+    api = Windows()
+    with thread_dpi_awareness_context(api.SetThreadDpiAwarenessContext) as active:
+        if not active:
+            raise DirectionProbeFailure("setup")
+        root = tk.Tk()
+        try:
+            root.geometry("172x108+48+96")
+            root.update()
+            windows = _window_checks(api)
+            get_ancestor, owner, _rect, _uncovered = windows
+            parent = get_ancestor(root.winfo_id(), 2)
+            if not parent or owner(parent) != os.getpid() or not root.winfo_viewable():
+                raise DirectionProbeFailure("focus")
+            root.focus_force()
+            if api.GetForegroundWindow() != parent:
+                raise DirectionProbeFailure("focus")
+            environment = {name: os.environ[name] for name in (*_HOSTED, "SystemRoot", "GITHUB_WORKSPACE")}
+            child = subprocess.Popen(
+                [sys.executable, "-I", "-B", str(Path(__file__).resolve(strict=True))],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                bufsize=0, shell=False, close_fds=True, env=environment,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            try:
+                _probe_process(root, api, windows, parent, child, run_direction_probe)
+            finally:
+                try:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=1.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    raise DirectionProbeFailure("shutdown") from None
+                finally:
+                    if child.stdin is not None:
+                        child.stdin.close()
+                    if child.stdout is not None:
+                        child.stdout.close()
+        finally:
+            root.destroy()
+
+
+if __name__ == "__main__":
+    try:
+        _receive_left()
+    except Exception:
+        raise SystemExit(1) from None

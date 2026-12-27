@@ -90,6 +90,9 @@ jobs:
             'packaging/windows/beta/installer/Test-InstalledCandidate.ps1',
             'tests/python/integration/verify_workspace_ui.py',
             'tests/python/integration/verify_inputs_ui.py',
+            # OpenAI-Codex_GitHubREPOManager01
+            'tests/python/integration/direction_probe.py',
+            'tests/python/integration/direction_probe_windows.py',
             'tests/python/integration/verify_app_shell_ui.py',
             'tests/python/integration/verify_language_ui.py',
             'tests/python/integration/verify_teach_ui.py',

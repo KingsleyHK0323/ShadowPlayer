@@ -65,6 +65,9 @@ jobs:
             packaging/windows/beta/requirements-build.txt
             tests/python/integration/verify_linux_capture.py
             tests/python/integration/verify_linux_inputs.py
+            # OpenAI-Codex_GitHubREPOManager01
+            tests/python/integration/direction_probe.py
+            tests/python/integration/direction_probe_x11.py
             tests/python/integration/verify_linux_shell.py
             tests/python/integration/verify_teach_ui.py
             tests/python/integration/verify_workspace_ui.py

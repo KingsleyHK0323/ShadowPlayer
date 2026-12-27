@@ -156,10 +156,12 @@ class NativeFileDropTarget:
             return
         self._linux_after = None
         try:
-            self.linux_api.poll()
+            # Keep rejecting overlapping drags while Tk is waiting for confirmation.
             self._linux_after = self.widget.after(25, self._poll_linux)
+            self.linux_api.poll()
         except Exception:
-            self._disable_linux()
+            if self.linux_api is not None:
+                self._disable_linux()
 
     def _disable_linux(self):
         api, self.linux_api = self.linux_api, None
@@ -186,14 +188,10 @@ class NativeFileDropTarget:
 
     def dispatch(self, paths):
         try:
-            result = self.on_paths(normalize_drop_paths(paths, platform=self.platform))
-            return result is not False
-        except Exception as error:
+            return self.on_paths(normalize_drop_paths(paths, platform=self.platform)) is True
+        except Exception:
             if self.on_error is not None:
-                if self.platform.startswith("linux"):
-                    self.on_error("Drop rejected; no workspace files were changed.")
-                else:
-                    self.on_error(f"Drop rejected; no workspace files were changed. {error}")
+                self.on_error("Drop rejected; no workspace files were changed.")
             return False
 
     def report_error(self, error):
@@ -227,6 +225,8 @@ class _WindowsDropApi:
 
     WM_DROPFILES = 0x0233
     SUBCLASS_ID = 0x53504C59
+    _MAX_DROP_FILES = 128
+    _MAX_PATH_UNITS = 32767
 
     def __init__(self):
         if sys.platform != "win32":
@@ -260,6 +260,22 @@ class _WindowsDropApi:
         self.comctl.DefSubclassProc.restype = ctypes.c_ssize_t
         self._callbacks = {}
 
+    def _read_drop(self, drop_handle) -> tuple[str, ...]:
+        query = self.shell.DragQueryFileW
+        count = query(drop_handle, 0xFFFFFFFF, None, 0)
+        if not 0 < count <= self._MAX_DROP_FILES:
+            raise ValueError("Explorer drop has an invalid file count")
+        paths = []
+        for index in range(count):
+            length = query(drop_handle, index, None, 0)
+            if not 0 < length <= self._MAX_PATH_UNITS:
+                raise ValueError("Explorer drop has an invalid path length")
+            buffer = self.ctypes.create_unicode_buffer(length + 1)
+            if query(drop_handle, index, buffer, length + 1) != length or not buffer.value:
+                raise ValueError("Explorer drop could not read a complete path")
+            paths.append(buffer.value)
+        return tuple(paths)
+
     def register(self, hwnd, dispatch, on_error=None):
         ctypes = self.ctypes
         wintypes = self.wintypes
@@ -268,23 +284,27 @@ class _WindowsDropApi:
             ctypes.c_size_t, ctypes.c_ssize_t, ctypes.c_size_t, ctypes.c_size_t,
         )
 
+        dispatching = False
+
+        # OpenAI-Codex_SourceCode02: Release HDROP before any callback can run Tk.
         def procedure(window, message, wparam, lparam, subclass_id, _reference):
+            nonlocal dispatching
             if message == self.WM_DROPFILES:
                 drop_handle = wintypes.HANDLE(wparam)
                 try:
-                    count = self.shell.DragQueryFileW(drop_handle, 0xFFFFFFFF, None, 0)
-                    paths = []
-                    for index in range(count):
-                        length = self.shell.DragQueryFileW(drop_handle, index, None, 0)
-                        buffer = ctypes.create_unicode_buffer(length + 1)
-                        self.shell.DragQueryFileW(drop_handle, index, buffer, length + 1)
-                        paths.append(buffer.value)
-                    dispatch(paths)
-                except Exception as error:
+                    try:
+                        paths = () if dispatching else self._read_drop(drop_handle)
+                    finally:
+                        self.shell.DragFinish(drop_handle)
+                    if paths:
+                        dispatching = True
+                        try:
+                            dispatch(paths)
+                        finally:
+                            dispatching = False
+                except Exception:
                     if on_error is not None:
-                        on_error(error)
-                finally:
-                    self.shell.DragFinish(drop_handle)
+                        on_error("Explorer file drop could not be processed.")
                 return 0
             return self.comctl.DefSubclassProc(window, message, wparam, lparam)
 

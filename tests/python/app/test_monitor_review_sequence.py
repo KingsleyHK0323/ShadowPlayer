@@ -1,6 +1,7 @@
 """Exercise the Monitor's masked bar-review sequence with synthetic frames.
 
 OpenAI-Codex_SourceCode01
+OpenAI-Codex_SourceCode03
 """
 
 from dataclasses import replace
@@ -47,7 +48,9 @@ _CALLBACKS = (
     "poll_preview", "pause_monitoring", "stop_monitoring", "discard_preview_results",
     "confirm_monitor_window", "allow", "handle_focus_loss", "clear",
     "optional_mask_scope_ready", "update_ai_scope_summary", "update_ai_buttons", "update_export_button",
-    "refresh_learning_summary", "refresh_monitor_presentation", "update_monitor_buttons", "show",
+    "supplementary_teach_guidance", "pending_teach_guidance", "unavailable_temporal_guidance",
+    "refresh_learning_summary",
+    "refresh_monitor_presentation", "update_monitor_buttons", "show",
     "clear_reading_baseline", "clear_numeric_confirmation", "clear_numeric_reading",
     "refresh_numeric_confirmation_button", "clear_scene_history", "invalidate_analysis",
     "clear_historical_candidate", "_cancel_historical_work", "update_historical_controls",
@@ -106,6 +109,7 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             bar_direction_edges={"left_to_right": ("left edge", "right edge")},
             sample_bar=sample_bar, calibrate_bar=calibrate, measure_bar=measure,
             format_quality_summary=format_quality_summary, Queue=Queue,
+            imitation_strategy=Value("PlayStyle"), temporal_runtime_policy=None,
         )
         self.addCleanup(self.close_retained_frame)
         self.addCleanup(app["frame_search_coordinator"].cancel)
@@ -129,7 +133,7 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             historical_review_plan historical_review_suggestion historical_comparison_result
             historical_comparison_dataset historical_comparison_examples historical_comparison_model
             historical_comparison_examples_digest historical_comparison_model_digest historical_comparison_holdout
-            historical_review_busy_kind model model_source workspace_panel
+            historical_review_busy_kind model model_source workspace_panel pending_teach_outcome
         """.split()))
         app.update(dict.fromkeys("""
             crop_mode mask_mode visual_region_mode digit_strip_selection_mode visual_keyboard_focus
