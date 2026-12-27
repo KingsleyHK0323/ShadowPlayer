@@ -351,6 +351,7 @@ class InstalledLinuxWindowTests(unittest.TestCase):
                 self.assertEqual(handled, [1])
                 self.assertEqual(stderr.getvalue(), "")
 
+    # OpenAI-Codex_SourceCode04
     def test_home_outer_resize_alone_does_not_prove_control_response(self):
         process, window = Mock(pid=777), Mock()
         process.poll.return_value = None
@@ -360,25 +361,41 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         self.connection.next_event = Mock(side_effect=events.popleft)
         window.configure.side_effect = lambda *, width, onerror: events.append(configure_notification(901, width))
 
-        def layout():
+        clock = HomeClock()
+        image = (1,)
+        widths = []
+
+        def layout(process, image, connection, root, window_id, *, X, Xatom, client_list_atom):
             width = window.configure.call_args.kwargs["width"] if window.configure.called else 1400
+            widths.append(width)
             return window, ((width, 800), leaves)
 
         with (
-            patch.object(verifier, "time", HomeClock()),
+            patch.object(verifier, "time", clock),
             patch.object(verifier, "_start_installed_app", return_value=process),
             patch.object(verifier, "_wait_installed_client", return_value=(901, window)),
-            patch.object(verifier, "_read_home", side_effect=layout),
+            patch.object(verifier, "_read_home", autospec=True, side_effect=layout) as read_home,
             patch.object(verifier, "_request_close") as close,
             patch.object(verifier, "_stop_direct_process") as stop,
         ):
             with self.assertRaisesRegex(verifier.AcceptanceFailure, "^home_resize_no_control_response$"):
                 verifier._check_installed_home(
-                    Path("ShadowPlayer"), environment={}, image=(1,), connection=self.connection,
+                    Path("ShadowPlayer"), environment={}, image=image, connection=self.connection,
                     root=self.root, X=X, Xatom=Xatom, xevent=None, client_list_atom=CLIENT_LIST,
                 )
-            close.assert_not_called()
-            stop.assert_called_once_with(process)
+
+        window.configure.assert_called_once_with(width=1240, onerror=ANY)
+        self.connection.next_event.assert_called_once_with()
+        self.assertEqual(widths[:2], [1400, 1400])
+        self.assertTrue(widths[2:])
+        self.assertTrue(all(width == 1240 for width in widths[2:]))
+        self.assertEqual(read_home.call_args_list, [
+            call(process, image, self.connection, self.root, 901, X=X, Xatom=Xatom,
+                 client_list_atom=CLIENT_LIST),
+        ] * len(widths))
+        self.assertAlmostEqual(clock.now, 6.1)
+        close.assert_not_called()
+        stop.assert_called_once_with(process)
 
 
     def test_resize_rejects_stale_synthetic_and_foreign_notifications(self):
