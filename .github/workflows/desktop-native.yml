@@ -1,0 +1,248 @@
+# Authored by: OpenAI-Codex_native111_platform
+name: Native desktop acceptance
+
+on:
+  push:
+    branches: [Source_Code]
+    paths:
+      - '.github/desktop/**'
+      - '.github/workflows/desktop-native.yml'
+      - 'src/rust/desktop/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+  CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+  CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+
+jobs:
+  plan:
+    if: ${{ github.repository == 'KingsleyHK0323/ShadowPlayer' && !github.event.repository.private && github.ref == 'refs/heads/Source_Code' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify hosted checkout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64') { throw 'A GitHub-hosted x64 runner is required.' }
+          $sha = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sha -cne $env:GITHUB_SHA -or $sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Checkout SHA mismatch.' }
+          Write-Output "Source commit: $sha"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value @("CARGO_HOME=$env:RUNNER_TEMP/shadowplayer-cargo-home", "CARGO_TARGET_DIR=$env:RUNNER_TEMP/shadowplayer-desktop-target")
+      - name: Select lock acquisition or locked acceptance
+        id: plan
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = 'src/rust/desktop/Cargo.toml'
+          $lock = 'src/rust/desktop/Cargo.lock'
+          if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+            if (Test-Path -LiteralPath 'src/rust/desktop') { throw 'Incomplete desktop source directory.' }
+            'mode=lock' >> $env:GITHUB_OUTPUT
+          } else {
+            if (-not (Test-Path -LiteralPath $lock -PathType Leaf)) { throw 'Committed Cargo.lock is required.' }
+            $actual = (Get-Content -LiteralPath $manifest -Raw).Replace("`r`n", "`n")
+            $approved = (Get-Content -LiteralPath '.github/desktop/Cargo.toml' -Raw).Replace("`r`n", "`n")
+            if ($actual -cne $approved) { throw 'Desktop manifest differs from the approved blueprint.' }
+            'mode=native' >> $env:GITHUB_OUTPUT
+          }
+
+  lock:
+    needs: plan
+    if: ${{ needs.plan.outputs.mode == 'lock' && github.repository == 'KingsleyHK0323/ShadowPlayer' && !github.event.repository.private && github.ref == 'refs/heads/Source_Code' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify hosted checkout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64') { throw 'A GitHub-hosted x64 runner is required.' }
+          $sha = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sha -cne $env:GITHUB_SHA -or $sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Checkout SHA mismatch.' }
+          Write-Output "Source commit: $sha"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value @("CARGO_HOME=$env:RUNNER_TEMP/shadowplayer-cargo-home", "CARGO_TARGET_DIR=$env:RUNNER_TEMP/shadowplayer-desktop-target")
+      - name: Verify preinstalled Rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installed = & rustup toolchain list
+          if ($LASTEXITCODE -ne 0 -or -not ($installed -match '^stable-')) { throw 'Preinstalled stable Rust is required.' }
+          $version = (& rustc --version)
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^rustc (\d+\.\d+\.\d+) ') { throw 'Cannot identify stable rustc.' }
+          if ([version]$Matches[1] -lt [version]'1.95.0') { throw 'Rust 1.95 or newer is required.' }
+          & cargo --version
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo is unavailable.' }
+          Write-Output $version
+      - name: Generate and validate lockfile in an isolated directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'shadowplayer-lock-source'
+          if (Test-Path -LiteralPath $dir) { throw 'Lock workspace must be new.' }
+          New-Item -ItemType Directory -Path (Join-Path $dir 'src') -Force | Out-Null
+          Copy-Item -LiteralPath '.github/desktop/Cargo.toml' -Destination (Join-Path $dir 'Cargo.toml')
+          [IO.File]::WriteAllText((Join-Path $dir 'src/main.rs'), '')
+          Set-Location -LiteralPath $dir
+          & cargo generate-lockfile
+          if ($LASTEXITCODE -ne 0) { throw 'Lockfile generation failed.' }
+          function Assert-Lock([string]$Path) {
+            if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'Cargo.lock is required.' }
+            $text = Get-Content -LiteralPath $Path -Raw
+            $packages = [regex]::Matches($text, '(?ms)^\[\[package\]\]\r?\n(.*?)(?=^\[\[package\]\]|\z)')
+            if ($packages.Count -lt 2) { throw 'Lockfile package list is invalid.' }
+            $rootCount = 0
+            foreach ($package in $packages) {
+              $body = $package.Groups[1].Value
+              $sources = [regex]::Matches($body, '(?m)^source = "([^"]+)"\r?$')
+              $checksums = [regex]::Matches($body, '(?m)^checksum = "([0-9a-f]{64})"\r?$')
+              if ($sources.Count -eq 0) {
+                if ($body -notmatch '(?m)^name = "shadowplayer-desktop"\r?$' -or $body -notmatch '(?m)^version = "1\.1\.1"\r?$' -or $checksums.Count -ne 0) { throw 'Unexpected local package.' }
+                $rootCount++
+              } elseif ($sources.Count -ne 1 -or $sources[0].Groups[1].Value -cne 'registry+https://github.com/rust-lang/crates.io-index' -or $checksums.Count -ne 1) {
+                throw 'Only checksummed crates.io packages are permitted.'
+              }
+            }
+            if ($rootCount -ne 1) { throw 'Exactly one desktop package is required.' }
+            $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+            Write-Output "Cargo.lock SHA256: $hash"
+          }
+          Assert-Lock (Join-Path $dir 'Cargo.lock')
+      - name: Upload lockfile only
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: shadowplayer-desktop-lock-${{ github.sha }}
+          path: ${{ runner.temp }}/shadowplayer-lock-source/Cargo.lock
+          if-no-files-found: error
+          retention-days: 7
+
+  native:
+    needs: plan
+    if: ${{ needs.plan.outputs.mode == 'native' && github.repository == 'KingsleyHK0323/ShadowPlayer' && !github.event.repository.private && github.ref == 'refs/heads/Source_Code' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify hosted checkout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64') { throw 'A GitHub-hosted x64 runner is required.' }
+          $sha = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sha -cne $env:GITHUB_SHA -or $sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Checkout SHA mismatch.' }
+          Write-Output "Source commit: $sha"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value @("CARGO_HOME=$env:RUNNER_TEMP/shadowplayer-cargo-home", "CARGO_TARGET_DIR=$env:RUNNER_TEMP/shadowplayer-desktop-target")
+      - name: Verify preinstalled Rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installed = & rustup toolchain list
+          if ($LASTEXITCODE -ne 0 -or -not ($installed -match '^stable-')) { throw 'Preinstalled stable Rust is required.' }
+          $version = (& rustc --version)
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^rustc (\d+\.\d+\.\d+) ') { throw 'Cannot identify stable rustc.' }
+          if ([version]$Matches[1] -lt [version]'1.95.0') { throw 'Rust 1.95 or newer is required.' }
+          & cargo --version
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo is unavailable.' }
+          Write-Output $version
+      - name: Validate committed manifest and lockfile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $actual = (Get-Content -LiteralPath 'src/rust/desktop/Cargo.toml' -Raw).Replace("`r`n", "`n")
+          $approved = (Get-Content -LiteralPath '.github/desktop/Cargo.toml' -Raw).Replace("`r`n", "`n")
+          if ($actual -cne $approved) { throw 'Desktop manifest differs from the approved blueprint.' }
+          function Assert-Lock([string]$Path) {
+            if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'Cargo.lock is required.' }
+            $text = Get-Content -LiteralPath $Path -Raw
+            $packages = [regex]::Matches($text, '(?ms)^\[\[package\]\]\r?\n(.*?)(?=^\[\[package\]\]|\z)')
+            if ($packages.Count -lt 2) { throw 'Lockfile package list is invalid.' }
+            $rootCount = 0
+            foreach ($package in $packages) {
+              $body = $package.Groups[1].Value
+              $sources = [regex]::Matches($body, '(?m)^source = "([^"]+)"\r?$')
+              $checksums = [regex]::Matches($body, '(?m)^checksum = "([0-9a-f]{64})"\r?$')
+              if ($sources.Count -eq 0) {
+                if ($body -notmatch '(?m)^name = "shadowplayer-desktop"\r?$' -or $body -notmatch '(?m)^version = "1\.1\.1"\r?$' -or $checksums.Count -ne 0) { throw 'Unexpected local package.' }
+                $rootCount++
+              } elseif ($sources.Count -ne 1 -or $sources[0].Groups[1].Value -cne 'registry+https://github.com/rust-lang/crates.io-index' -or $checksums.Count -ne 1) {
+                throw 'Only checksummed crates.io packages are permitted.'
+              }
+            }
+            if ($rootCount -ne 1) { throw 'Exactly one desktop package is required.' }
+            $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+            Write-Output "Cargo.lock SHA256: $hash"
+          }
+          Assert-Lock 'src/rust/desktop/Cargo.lock'
+          foreach ($dir in @('.', 'src', 'src/rust', 'src/rust/desktop')) {
+            foreach ($name in @('.cargo/config', '.cargo/config.toml')) {
+              if (Test-Path -LiteralPath (Join-Path $dir $name)) { throw 'Repository Cargo configuration is not permitted.' }
+            }
+          }
+      - name: Install Ubuntu display runtime
+        if: ${{ runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 libfontconfig1
+      - name: Fetch locked crates
+        working-directory: src/rust/desktop
+        shell: pwsh
+        run: |
+          & cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Locked fetch failed.' }
+      - name: Test and build release offline
+        working-directory: src/rust/desktop
+        shell: pwsh
+        run: |
+          & cargo test --release --locked --offline
+          if ($LASTEXITCODE -ne 0) { throw 'Release tests failed.' }
+          & cargo build --release --locked --offline
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
+      - name: Check and smoke-test on Linux
+        if: ${{ runner.os == 'Linux' }}
+        shell: bash
+        env:
+          SLINT_BACKEND: winit-software
+        run: |
+          set -euo pipefail
+          binary="$CARGO_TARGET_DIR/release/shadowplayer-desktop"
+          timeout 60s "$binary" --self-check
+          xvfb-run -a -s '-screen 0 1280x800x24' timeout 60s "$binary" --smoke-test
+      - name: Check and smoke-test on Windows
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        env:
+          SLINT_BACKEND: winit-software
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binary = Join-Path $env:CARGO_TARGET_DIR 'release/shadowplayer-desktop.exe'
+          foreach ($argument in @('--self-check', '--smoke-test')) {
+            $process = Start-Process -FilePath $binary -ArgumentList $argument -PassThru -NoNewWindow
+            if (-not $process.WaitForExit(60000)) {
+              $process.Kill()
+              throw "Desktop $argument timed out."
+            }
+            if ($process.ExitCode -ne 0) { throw "Desktop $argument failed: $($process.ExitCode)" }
+          }
