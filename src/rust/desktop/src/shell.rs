@@ -10,6 +10,7 @@
 //! OpenAI-Codex_MonitorStatus
 //! OpenAI-Codex_WorkspaceLifecycle
 //! OpenAI-Codex_DirectionRevocation
+//! OpenAI-Codex_InputFlow
 
 use crate::cadence::Rates;
 use crate::messages::tr;
@@ -41,6 +42,7 @@ struct Shell {
     pointer: i32,
     last_input: Option<bool>,
     analog_at: Option<Instant>,
+    analog: Option<f64>,
     input_observed: bool,
     unsupported: bool,
     smoke: bool,
@@ -123,6 +125,15 @@ fn analog_expired(at: Option<Instant>, now: Instant) -> bool {
     at.is_some_and(|at| now.saturating_duration_since(at) > Duration::from_millis(100))
 }
 
+// Controller bindings occupy bits 4 through 13; the first four are manual sources.
+fn controller_selected(selected: i32) -> bool {
+    selected & 0x3ff0 != 0
+}
+
+fn input_overlap(keyboard: i32, pointer: i32, analog: Option<f64>) -> bool {
+    (keyboard != 0 || pointer != 0) && analog.is_some_and(|value| value != 0.0)
+}
+
 // A release is evidence only when this source was previously held.
 fn accepts_direction_input(dir: i32, previous: i32, allowed: bool, active: bool) -> bool {
     allowed && active && (-1..=1).contains(&dir) && (dir != 0 || previous != 0)
@@ -180,6 +191,7 @@ impl Shell {
             pointer: 0,
             last_input: None,
             analog_at: None,
+            analog: None,
             input_observed: false,
             unsupported: false,
             smoke,
@@ -222,7 +234,7 @@ impl Shell {
         let busy = self.training.busy()
             || (!self.smoke
                 && (self.workspace.busy() || self.monitor.busy()
-                    || self.profile.busy() || self.devices.busy()));
+                    || self.profile.busy() || self.devices.blocks_controls()));
         ui.global::<Desk>().set_busy(busy);
     }
 
@@ -231,6 +243,7 @@ impl Shell {
         self.pointer = 0;
         self.last_input = None;
         self.analog_at = None;
+        self.analog = None;
         self.input_observed = false;
         self.practice.set_input(0);
     }
@@ -244,12 +257,50 @@ impl Shell {
     }
 
     fn apply_input(&mut self, changed_keyboard: bool) {
-        self.analog_at = None;
+        if input_overlap(self.keyboard, self.pointer, self.analog) {
+            self.practice.set_input(0);
+            return;
+        }
         // Keep the source of the effective input, including a verified release.
         match manual_choice(self.keyboard, self.pointer, self.last_input, changed_keyboard) {
             Some((value, keyboard)) => self.practice.set_manual_input(value, keyboard),
             None => self.practice.set_input(0),
         }
+    }
+
+    fn observe_controller(&mut self, value: f64, started: Instant) -> bool {
+        self.analog = Some(value);
+        self.analog_at = Some(started);
+        if input_overlap(self.keyboard, self.pointer, self.analog) {
+            self.practice.set_input(0);
+            return false;
+        }
+        self.observe_input();
+        // A neutral controller must not replace a held manual input.
+        if self.keyboard == 0 && self.pointer == 0 {
+            self.practice.set_analog(value);
+        }
+        true
+    }
+
+    fn pause_input(&mut self, ui: &DeskWindow, overlap: bool) {
+        self.clear_input();
+        self.practice.pause(true);
+        if !self.smoke { self.devices.stop(ui); }
+        if overlap {
+            say(ui, "Manual and controller directions overlap. Practice paused. Release the controls, then resume.",
+                "Manual and controller directions overlap. Practice paused. Release the controls, then resume.",
+                "手動與控制器方向輸入重疊。練習已暫停。請放開控制後繼續。",
+                "手動與控制器方向輸入重疊。練習已暫停。請放開控制後繼續。",
+                "手动与控制器方向输入重叠。练习已暂停。请松开控制后继续。");
+        } else {
+            say(ui, "Controller input failed or expired. Practice paused. Check the binding, then resume.",
+                "Controller input failed or expired. Practice paused. Check the binding, then resume.",
+                "控制器輸入失敗或已逾期。練習已暫停。請檢查綁定後繼續。",
+                "控制器輸入失敗或已逾期。練習已暫停。請檢查綁定後繼續。",
+                "控制器输入失败或已过期。练习已暂停。请检查绑定后继续。");
+        }
+        self.sync_practice(ui);
     }
 
     fn manual_direction(&mut self, dir: i32, keyboard: bool, selected: i32, active: bool) -> bool {
@@ -648,8 +699,16 @@ impl Shell {
                 let Some(dir) = direction(value) else { return };
                 let keyboard = op == "move";
                 let view = self.practice.snapshot();
-                self.manual_direction(dir, keyboard, desk.get_selected_devices(),
-                    desk.get_page() == 2 && view.running && !view.paused);
+                let active = desk.get_page() == 2 && view.running && !view.paused;
+                if active && analog_expired(self.analog_at, Instant::now()) {
+                    self.pause_input(ui, false);
+                    return;
+                }
+                if self.manual_direction(dir, keyboard, desk.get_selected_devices(), active)
+                    && input_overlap(self.keyboard, self.pointer, self.analog)
+                {
+                    self.pause_input(ui, true);
+                }
             }
             "train" if desk.get_page() == 2 && !self.smoke => {
                 if desk.get_busy() || self.training_id.is_some() || self.training.busy()
@@ -741,26 +800,21 @@ impl Shell {
             self.workspace.tick(ui);
             self.profile.tick(ui);
             self.devices.tick(ui);
-            if let Some(input) = self.devices.take_input() {
-                let view = self.practice.snapshot();
-                if desk.get_page() == 2 && view.running && !view.paused
-                    && self.keyboard == 0 && self.pointer == 0 && input.is_finite()
-                    && (-1.0..=1.0).contains(&input)
-                {
-                    // Some(0.0) is an observed neutral value, including for a fresh session.
-                    self.observe_input();
-                    self.practice.set_analog(input);
-                    self.analog_at = Some(Instant::now());
+            let observation = self.devices.take_observation();
+            let polling_failed = self.devices.polling_failed(desk.get_selected_devices());
+            let view = self.practice.snapshot();
+            if desk.get_page() == 2 && view.running && !view.paused {
+                let now = Instant::now();
+                let invalid = observation.is_some_and(|(value, started)|
+                    !value.is_finite() || !(-1.0..=1.0).contains(&value)
+                        || analog_expired(Some(started), now));
+                if polling_failed || invalid || analog_expired(self.analog_at, now) {
+                    self.pause_input(ui, false);
+                } else if let Some((value, started)) = observation {
+                    if !self.observe_controller(value, started) {
+                        self.pause_input(ui, true);
+                    }
                 }
-            }
-            if analog_expired(self.analog_at, Instant::now()) {
-                self.clear_input();
-                self.practice.pause(true);
-                self.devices.stop(ui);
-                say(ui, "Controller input expired. Practice paused.",
-                    "Controller input expired. Practice paused.",
-                    "控制器輸入已逾期，練習已暫停。", "控制器輸入已逾期，練習已暫停。", "控制器输入已过期，练习已暂停。");
-                self.sync_practice(ui);
             }
             self.receive_model(ui);
             if let Some(reply) = self.training.poll() {
@@ -791,7 +845,10 @@ impl Shell {
         self.reap_training();
         let view = self.practice.snapshot();
         if matches!(desk.get_page(), 2 | 3) && view.running && !view.paused {
-            if advance_practice(desk.get_page() == 3, self.input_observed) {
+            // Do not attribute manual input while a selected controller has no observation.
+            let controller_ready = desk.get_page() != 2
+                || !controller_selected(desk.get_selected_devices()) || self.analog_at.is_some();
+            if controller_ready && advance_practice(desk.get_page() == 3, self.input_observed) {
                 self.practice.tick(elapsed);
             }
             let next = self.practice.snapshot();
@@ -1288,6 +1345,69 @@ mod tests {
         shell.clear_input();
         assert!(!shell.input_observed);
         assert!(!shell.manual_direction(1, true, 3, false));
+    }
+
+    #[test]
+    fn controller_overlap_excludes_neutral_and_keeps_manual_sources() {
+        for value in [None, Some(0.0), Some(-0.0)] {
+            assert!(!super::input_overlap(1, 0, value));
+            assert!(!super::input_overlap(0, -1, value));
+        }
+        for value in [Some(-0.5), Some(0.5)] {
+            assert!(super::input_overlap(1, 0, value));
+            assert!(super::input_overlap(0, -1, value));
+            assert!(!super::input_overlap(0, 0, value));
+        }
+        assert!(!super::controller_selected(0b1111));
+        assert!(super::controller_selected(1 << 4));
+        assert!(super::controller_selected(1 << 13));
+
+        let mut shell = super::Shell::new(true);
+        assert!(shell.practice.start(false));
+        let started = Instant::now();
+        assert!(shell.observe_controller(0.0, started));
+        assert!(shell.manual_direction(1, true, 1 | (1 << 4), true));
+        assert!(!super::input_overlap(shell.keyboard, shell.pointer, shell.analog));
+        assert!(shell.observe_controller(0.0, started));
+        shell.practice.tick(16);
+        assert!(!shell.observe_controller(-0.5, started));
+        assert_eq!(shell.analog_at, Some(started));
+        shell.clear_input();
+        assert_eq!(shell.analog, None);
+        assert_eq!(shell.analog_at, None);
+        assert!(!shell.input_observed);
+    }
+
+    #[test]
+    fn neutral_controller_and_manual_samples_keep_distinct_types_and_sources() {
+        let mut shell = super::Shell::new(true);
+        assert!(shell.practice.start(false));
+        let started = Instant::now();
+        for index in 0..12 {
+            if index % 2 == 0 {
+                assert!(shell.observe_controller(0.0, started));
+            } else {
+                assert!(shell.manual_direction(1, true, 1 | (1 << 4), true));
+                assert!(shell.observe_controller(0.0, started));
+            }
+            shell.practice.tick(16);
+            if index % 2 == 1 {
+                assert!(shell.manual_direction(0, true, 1 | (1 << 4), true));
+            }
+        }
+        let rows = shell.practice.rows();
+        let sources = shell.practice.training_sources(&rows).unwrap();
+        for index in 0..12 {
+            let action = &rows[index][3];
+            if index % 2 == 0 {
+                assert!(action.is_f64());
+                assert_eq!(action.as_f64(), Some(0.0));
+                assert_eq!(sources[index], "manual_game_controller");
+            } else {
+                assert_eq!(action.as_i64(), Some(1));
+                assert_eq!(sources[index], "manual_keyboard");
+            }
+        }
     }
 
     #[test]

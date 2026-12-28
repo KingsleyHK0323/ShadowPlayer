@@ -1008,25 +1008,42 @@ export component WorkspacePage inherits Rectangle {
                         color: #eef5fa;
                         font-size: 17px;
                         font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    if Desk.dirty || Desk.record-dirty || Desk.recovery-active || root.pending-game-form : Text {
+                        text: Desk.tx("Unsubmitted changes do not appear in completed steps.", "Unsubmitted changes do not appear in completed steps.", "未提交的變更不會列入已完成步驟。", "未提交的變更不會列入已完成步驟。", "未提交的更改不会列入已完成步骤。");
+                        color: #ffce8d;
+                        font-size: 14px;
+                        wrap: word-wrap;
                     }
                     if Desk.steps.length == 0 : Text {
                         text: Desk.tx("No completed steps yet.", "No completed steps yet.", "尚未有已完成的步驟。", "尚未有已完成的步驟。", "尚无已完成的步骤。");
                         color: #a8bbc5;
                         font-size: 14px;
+                        wrap: word-wrap;
                     }
+                    if Desk.steps.length > 0 : Text {
+                        text: Desk.tx("Newest first", "Newest first", "最新的在最前", "最新的在最前", "最新的在最前");
+                        color: #a8bbc5;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                    // The host supplies each complete, numbered, multiline step.
                     for step[index] in Desk.steps : Rectangle {
-                        height: step-text.preferred-height + 16px;
+                        height: max(44px, step-text.preferred-height + 16px);
                         background: #111a20;
                         border-color: #26323b;
                         border-width: 1px;
                         border-radius: 5px;
                         step-text := Text {
                             x: 10px;
+                            y: 8px;
                             width: parent.width - 20px;
-                            text: "\{index + 1} · \{step}";
+                            text: Desk.steps[Desk.steps.length - 1 - index];
                             color: #eef5fa;
                             font-size: 14px;
-                            wrap: word-wrap;
+                            vertical-alignment: top;
+                            wrap: char-wrap;
                         }
                     }
                 }

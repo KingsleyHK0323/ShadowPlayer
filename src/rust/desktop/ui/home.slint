@@ -84,43 +84,40 @@ component HomeStep inherits Rectangle {
     in property <string> destination;
     in property <bool> available: true;
     in property <bool> primary: false;
+    property <bool> stacked: self.width < 560px;
     background: #141c22;
     border-width: 1px;
     border-color: #26323b;
     border-radius: 6px;
-    preferred-height: body.preferred-height + 16px;
-    body := HorizontalLayout {
+    preferred-height: max(step-description.y + step-description.preferred-height, open-button.y + open-button.height) + 8px;
+    step-heading := Text {
         x: 12px;
         y: 8px;
-        width: parent.width - 24px;
-        height: self.preferred-height;
-        spacing: 12px;
-        VerticalLayout {
-            horizontal-stretch: 1;
-            spacing: 3px;
-            Text {
-                text: root.heading;
-                color: #8eeaf1;
-                font-size: 17px;
-                font-weight: 600;
-                wrap: word-wrap;
-            }
-            Text {
-                text: root.description;
-                color: #a8bbc5;
-                font-size: 14px;
-                wrap: word-wrap;
-            }
-        }
-        DeskButton {
-            min-width: 144px;
-            preferred-width: 176px;
-            max-width: 220px;
-            caption: root.button-caption;
-            enabled: root.available;
-            primary: root.primary;
-            activated => { Desk.action("page", root.destination); }
-        }
+        width: root.stacked ? parent.width - 24px : parent.width - 220px;
+        text: root.heading;
+        color: #8eeaf1;
+        font-size: 17px;
+        font-weight: 600;
+        wrap: word-wrap;
+    }
+    open-button := DeskButton {
+        x: root.stacked ? 12px : parent.width - 188px;
+        y: root.stacked ? step-heading.y + step-heading.preferred-height + 6px : 8px;
+        width: root.stacked ? min(220px, parent.width - 24px) : 176px;
+        height: 44px;
+        caption: root.button-caption;
+        enabled: root.available;
+        primary: root.primary;
+        activated => { Desk.action("page", root.destination); }
+    }
+    step-description := Text {
+        x: 12px;
+        y: root.stacked ? open-button.y + open-button.height + 6px : step-heading.y + step-heading.preferred-height + 3px;
+        width: root.stacked ? parent.width - 24px : parent.width - 220px;
+        text: root.description;
+        color: #a8bbc5;
+        font-size: 14px;
+        wrap: word-wrap;
     }
 }
 
@@ -133,14 +130,6 @@ export component HomePage inherits Rectangle {
         width: parent.width - 24px;
         height: self.preferred-height;
         spacing: 8px;
-        // An available update is reviewed in Settings without starting a download.
-        if Desk.has-update : HomeStep {
-            heading: Desk.tx("Update available", "Update available", "有新版", "有新版", "有新版本");
-            description: Desk.tx("Open Settings to review the version and source.", "Open Settings to review the version and source.", "前往設定查看版本與來源。", "前往設定查看版本與來源。", "前往设置查看版本和来源。");
-            button-caption: Desk.tx("Review in Settings", "Review in Settings", "前往設定查看", "前往設定查看", "前往设置查看");
-            destination: "6";
-            primary: true;
-        }
         Text {
             text: Desk.tx("Quick start · about 5 minutes", "Quick start · about 5 minutes", "快速體驗 · 約五分鐘", "快速體驗 · 約五分鐘", "快速体验 · 约五分钟");
             color: #eef5fa;
@@ -156,30 +145,47 @@ export component HomePage inherits Rectangle {
         }
         HomeStep {
             heading: Desk.tx("1 · Teach", "1 · Teach", "1 · 示範教學", "1 · 示範教學", "1 · 示范教学");
-            description: Desk.tx("Choose Teach, Tab to the play area, then hold Left and Right in turn.", "Choose Teach, Tab to the play area, then hold Left and Right in turn.", "選擇示範，按 Tab 聚焦遊戲區，再輪流按住左右方向鍵。", "選擇示範，按 Tab 聚焦遊戲區，再輪流按住左右方向鍵。", "选择示范，按 Tab 聚焦游戏区，再轮流按住左右方向键。");
+            description: Desk.tx("Choose inputs in Teach. With Keyboard selected, start teaching, hold Left and Right in turn, then stop.", "Choose inputs in Teach. With Keyboard selected, start teaching, hold Left and Right in turn, then stop.", "在示範頁選擇輸入裝置。選取鍵盤後開始示範，輪流按住左右方向鍵，再停止。", "在示範頁選擇輸入裝置。選取鍵盤後開始示範，輪流按住左右方向鍵，再停止。", "在示范页选择输入设备。选中键盘后开始示范，轮流按住左右方向键，再停止。");
             button-caption: Desk.tx("Open Teach", "Open Teach", "開啟示範教學", "開啟示範教學", "打开示范教学");
             destination: "2";
-            primary: !Desk.trained;
+            primary: !Desk.trained && Desk.samples < 12;
+        }
+        if Desk.samples > 0 : Text {
+            text: Desk.tx("Current samples stay until the first valid input of a new teaching session replaces them.", "Current samples stay until the first valid input of a new teaching session replaces them.", "目前樣本會保留至新一輪示範的首次有效輸入，屆時才會取代。", "目前樣本會保留至新一輪示範的首次有效輸入，屆時才會取代。", "当前样本会保留至新一轮示范的首次有效输入，届时才会替换。");
+            color: #ffce8d;
+            font-size: 14px;
+            wrap: word-wrap;
         }
         HomeStep {
             heading: Desk.tx("2 · Train and imitate", "2 · Train and imitate", "2 · 訓練與模仿", "2 · 訓練與模仿", "2 · 训练与模仿");
             description: Desk.trained
-                ? Desk.tx("Training is ready. Open Imitate to compare the model.", "Training is ready. Open Imitate to compare the model.", "訓練已就緒。開啟模仿以比較模型。", "訓練已就緒。開啟模仿以比較模型。", "训练已就绪。打开模仿以比较模型。")
-                : Desk.tx("Collect at least 12 samples, then Stop and Train. Samples: \{Desk.samples}.", "Collect at least 12 samples, then Stop and Train. Samples: \{Desk.samples}.", "收集至少 12 筆樣本，再停止並訓練。目前：\{Desk.samples} 筆。", "收集至少 12 筆樣本，再停止並訓練。目前：\{Desk.samples} 筆。", "收集至少 12 个样本，再停止并训练。当前：\{Desk.samples} 个。");
-            button-caption: Desk.tx("Open Imitate", "Open Imitate", "開啟模仿", "開啟模仿", "打开模仿");
-            destination: "3";
-            available: Desk.trained;
-            primary: Desk.trained;
+                ? Desk.tx("Model ready. Open Imitate and start it to compare. Samples: \{Desk.samples}.", "Model ready. Open Imitate and start it to compare. Samples: \{Desk.samples}.", "模型已就緒。開啟模仿並按開始以比較。樣本：\{Desk.samples} 筆。", "模型已就緒。開啟模仿並按開始以比較。樣本：\{Desk.samples} 筆。", "模型已就绪。打开模仿并开始比较。样本：\{Desk.samples} 个。")
+                : Desk.samples >= 12
+                    ? Desk.tx("Enough samples. Return to Teach, stop if needed, then Train. Samples: \{Desk.samples}.", "Enough samples. Return to Teach, stop if needed, then Train. Samples: \{Desk.samples}.", "樣本已足夠。返回示範頁，必要時先停止，再訓練。樣本：\{Desk.samples} 筆。", "樣本已足夠。返回示範頁，必要時先停止，再訓練。樣本：\{Desk.samples} 筆。", "样本已足够。返回示范页，必要时先停止，再训练。样本：\{Desk.samples} 个。")
+                    : Desk.tx("Collect at least 12 samples in Teach, then Stop and Train. Samples: \{Desk.samples} / 12.", "Collect at least 12 samples in Teach, then Stop and Train. Samples: \{Desk.samples} / 12.", "在示範頁收集至少 12 筆樣本，再停止並訓練。樣本：\{Desk.samples} / 12。", "在示範頁收集至少 12 筆樣本，再停止並訓練。樣本：\{Desk.samples} / 12。", "在示范页收集至少 12 个样本，再停止并训练。样本：\{Desk.samples} / 12。");
+            button-caption: Desk.trained
+                ? Desk.tx("Open Imitate", "Open Imitate", "開啟模仿", "開啟模仿", "打开模仿")
+                : Desk.tx("Return to Teach", "Return to Teach", "返回示範教學", "返回示範教學", "返回示范教学");
+            destination: Desk.trained ? "3" : "2";
+            primary: Desk.trained || Desk.samples >= 12;
         }
         HomeStep {
             heading: Desk.tx("3 · Learning data", "3 · Learning data", "3 · 學習資料", "3 · 學習資料", "3 · 学习数据");
-            description: Desk.tx("Review learning data and export to a new ZIP.", "Review learning data and export to a new ZIP.", "檢視學習資料並匯出至新的 ZIP。", "檢視學習資料並匯出至新的 ZIP。", "查看学习数据并导出到新的 ZIP。");
+            description: Desk.trained
+                ? Desk.tx("Review learning data and export the trained model to a new ZIP.", "Review learning data and export the trained model to a new ZIP.", "檢視學習資料，並將已訓練模型匯出至新的 ZIP。", "檢視學習資料，並將已訓練模型匯出至新的 ZIP。", "查看学习数据，并将已训练模型导出到新的 ZIP。")
+                : Desk.tx("Review existing files in the workspace. Train a model before exporting it.", "Review existing files in the workspace. Train a model before exporting it.", "可在工作區檢視現有檔案。匯出模型前請先訓練。", "可在工作區檢視現有檔案。匯出模型前請先訓練。", "可在工作区查看现有文件。导出模型前请先训练。");
             button-caption: Desk.tx("Open Learning data", "Open Learning data", "開啟學習資料", "開啟學習資料", "打开学习数据");
             destination: "5";
         }
+        if Desk.has-update : HomeStep {
+            heading: Desk.tx("Update available", "Update available", "有新版", "有新版", "有新版本");
+            description: Desk.tx("Open Settings to review the version and source.", "Open Settings to review the version and source.", "前往設定查看版本與來源。", "前往設定查看版本與來源。", "前往设置查看版本和来源。");
+            button-caption: Desk.tx("Review in Settings", "Review in Settings", "前往設定查看", "前往設定查看", "前往设置查看");
+            destination: "6";
+        }
         Rectangle { height: 1px; background: #26323b; }
         Text {
-            text: Desk.tx("For other windows, review capture permissions in Game Monitor. Opening it grants no access.", "For other windows, review capture permissions in Game Monitor. Opening it grants no access.", "如需其他視窗，請在遊戲監控檢視擷取權限。開啟頁面不會授權。", "如需其他視窗，請在遊戲監控檢視擷取權限。開啟頁面不會授權。", "如需其他窗口，请在游戏监控查看采集权限。打开页面不会授权。");
+            text: Desk.tx("For other windows, review capture permissions in Game Monitor. Opening it grants no access.", "For other windows, review capture permissions in Game Monitor. Opening it grants no access.", "如需其他視窗，請在遊戲監察檢視擷取權限。開啟頁面不會授權。", "如需其他視窗，請在遊戲監控檢視擷取權限。開啟頁面不會授權。", "如需其他窗口，请在游戏监控查看采集权限。打开页面不会授权。");
             color: #a8bbc5;
             font-size: 14px;
             wrap: word-wrap;
@@ -193,7 +199,7 @@ export component HomePage inherits Rectangle {
                                     Desk.tx("Show details", "Show details", "顯示詳情", "顯示詳情", "显示详情");
             activated => { Desk.action("details", ""); }
         }
-        if Desk.details: Text {
+        if Desk.details : Text {
             text: Desk.info;
             color: #a8bbc5;
             wrap: word-wrap;

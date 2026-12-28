@@ -1,6 +1,7 @@
 // OpenAI-Codex_BindingUI
 // OpenAI-Codex_Design02
 // OpenAI-Codex_DesignFix02
+// OpenAI-Codex_PracticeStart
 import { Desk } from "state.slint";
 import { ScrollView } from "std-widgets.slint";
 
@@ -11,6 +12,7 @@ component DeskButton inherits FocusScope {
     callback invoke();
     min-height: 52px;
     min-width: 80px;
+    enabled: root.available;
     accessible-role: button;
     accessible-label: root.label;
     property <bool> focused: root.has-focus;
@@ -38,7 +40,7 @@ component DeskButton inherits FocusScope {
     }
     key-pressed(event) => {
         if (root.available && (event.text == " " || event.text == Key.Return)) {
-            root.invoke();
+            if (!event.repeat) { root.invoke(); }
             return accept;
         }
         return reject;
@@ -122,8 +124,8 @@ component HoldPointer inherits FocusScope {
     }
     key-pressed(event) => {
         if (root.available && root.keyboard-available) {
-            if (event.text == " ") { root.space-held = true; return accept; }
-            if (event.text == Key.Return) { root.enter-held = true; return accept; }
+            if (event.text == " ") { if (!event.repeat) { root.space-held = true; } return accept; }
+            if (event.text == Key.Return) { if (!event.repeat) { root.enter-held = true; } return accept; }
         }
         return reject;
     }
@@ -139,9 +141,13 @@ component DeviceToggle inherits FocusScope {
     in property <bool> checked;
     in property <bool> available: true;
     callback toggle();
+    enabled: root.available;
     min-height: 52px;
     accessible-role: button;
     accessible-label: root.label;
+    accessible-description: root.checked
+        ? Desk.tx("Selected", "Selected", "已選取", "已選取", "已选择")
+        : Desk.tx("Not selected", "Not selected", "未選取", "未選取", "未选择");
     Rectangle {
         background: hit.pressed ? #31515a : hit.has-hover ? #223b43 : #182229;
         border-width: root.has-focus ? 2px : 1px;
@@ -179,7 +185,7 @@ component DeviceToggle inherits FocusScope {
     }
     key-pressed(event) => {
         if (root.available && (event.text == " " || event.text == Key.Return)) {
-            root.toggle();
+            if (!event.repeat) { root.toggle(); }
             return accept;
         }
         return reject;
@@ -409,8 +415,8 @@ export component PracticePage inherits Rectangle {
         && (!root.zero-max || root.one-way);
     // The wire format still requires a centre for one-way axes.
     property <int> submitted-center: root.one-way
-        ? floor((root.low.to-float() + root.high.to-float()) / 2) as int
-        : round(root.center.to-float()) as int;
+        ? floor((root.low.to-float() + root.high.to-float()) / 2)
+        : round(root.center.to-float());
     property <bool> binding-ready: root.active-device >= 4 && root.active-device <= 13
         && root.selected(root.active-device) && root.slot >= 0 && root.slot <= 15
         && ((root.binding-kind == 0 && root.axis >= 0 && root.axis <= 5 && root.calibration-ready)
@@ -587,163 +593,231 @@ export component PracticePage inherits Rectangle {
         root.publish-input();
     }
     changed input-enabled => { if (!root.input-enabled) { root.release-input(); } }
-    changed teaching => { root.release-input(); }
+    changed teaching => { root.release-input(); root.inputs-open = false; }
+    property <bool> operation-active: Desk.running || Desk.paused;
+    changed operation-active => {
+        if (root.operation-active) { root.inputs-open = false; root.release-input(); }
+    }
+    function begin-teaching() {
+        if (root.selected-draft || Desk.busy || Desk.confirming || Desk.running || Desk.paused) { return; }
+        root.inputs-open = false;
+        root.advanced-open = false;
+        root.release-input();
+        Desk.action("teach", "");
+        if (root.selected(0) && !Desk.confirming) { arena-focus.focus(); }
+    }
+    function toggle-pause() {
+        let was-paused = Desk.paused;
+        root.release-input();
+        Desk.action("pause", "");
+        if (was-paused && root.teaching && root.selected(0) && !Desk.confirming) { arena-focus.focus(); }
+    }
+    // The play area stays in view while secondary device settings scroll.
     VerticalLayout {
-        padding: 16px;
-        spacing: 12px;
+        padding: 6px;
+        spacing: 4px;
         HorizontalLayout {
-            spacing: 12px;
+            spacing: 8px;
             Text {
-            text: root.teaching
-                ? Desk.tx("Teach · Signal Catch", "Teach · Signal Catch", "示範 · Signal Catch", "示範 · Signal Catch", "示范 · Signal Catch")
-                : Desk.tx("Imitate · Signal Catch", "Imitate · Signal Catch", "模仿 · Signal Catch", "模仿 · Signal Catch", "模仿 · Signal Catch");
-            color: #eef5fa;
-            font-size: 24px;
-            font-weight: 700;
-            wrap: word-wrap;
+                text: root.teaching
+                    ? Desk.tx("Teach · Signal Catch", "Teach · Signal Catch", "示範 · Signal Catch", "示範 · Signal Catch", "示范 · Signal Catch")
+                    : Desk.tx("Imitate · Signal Catch", "Imitate · Signal Catch", "模仿 · Signal Catch", "模仿 · Signal Catch", "模仿 · Signal Catch");
+                color: #eef5fa;
+                font-size: 22px;
+                font-weight: 700;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: root.teaching
+                    ? (Desk.samples >= 12
+                        ? (!Desk.running && !Desk.paused
+                            ? Desk.tx("Samples \{Desk.samples} · Ready to train", "Samples \{Desk.samples} · Ready to train", "樣本 \{Desk.samples} · 可訓練", "樣本 \{Desk.samples} · 可訓練", "样本 \{Desk.samples} · 可训练")
+                            : Desk.tx("Samples \{Desk.samples}", "Samples \{Desk.samples}", "樣本 \{Desk.samples}", "樣本 \{Desk.samples}", "样本 \{Desk.samples}"))
+                        : Desk.tx("Samples \{Desk.samples} / 12", "Samples \{Desk.samples} / 12", "樣本 \{Desk.samples} / 12", "樣本 \{Desk.samples} / 12", "样本 \{Desk.samples} / 12"))
+                    : Desk.tx("Hits \{Desk.hits} · Rounds \{Desk.rounds}", "Hits \{Desk.hits} · Rounds \{Desk.rounds}", "命中 \{Desk.hits} · 回合 \{Desk.rounds}", "命中 \{Desk.hits} · 回合 \{Desk.rounds}", "命中 \{Desk.hits} · 回合 \{Desk.rounds}");
+                color: #a8bbc5;
+                font-size: 15px;
+                font-weight: 600;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            if root.teaching && !Desk.running && !Desk.paused : DeskButton {
+                primary: true;
+                label: Desk.tx("Start teaching", "Start teaching", "開始示範", "開始示範", "开始示范");
+                available: !root.selected-draft && !Desk.busy && !Desk.confirming;
+                invoke => { root.begin-teaching(); }
+            }
+            if root.teaching && !Desk.running && !Desk.paused : DeskButton {
+                label: Desk.tx("Train", "Train", "訓練", "訓練", "训练");
+                available: Desk.samples >= 12 && !root.selected-draft && !Desk.busy && !Desk.confirming;
+                invoke => { root.release-input(); Desk.action("train", ""); }
+            }
+            if root.teaching && Desk.trained && !Desk.running && !Desk.paused : DeskButton {
+                label: Desk.tx("Open Imitate", "Open Imitate", "開啟模仿", "開啟模仿", "打开模仿");
+                available: !Desk.busy && !Desk.confirming;
+                invoke => { root.release-input(); Desk.action("page", "3"); }
+            }
+            if !root.teaching && !Desk.running && !Desk.paused && Desk.trained : DeskButton {
+                primary: true;
+                label: Desk.tx("Start imitation", "Start imitation", "開始模仿", "開始模仿", "开始模仿");
+                available: !root.selected-draft && !Desk.busy && !Desk.confirming;
+                invoke => { root.release-input(); Desk.action("imitate", ""); }
+            }
+            if !root.teaching && !Desk.trained && !Desk.running && !Desk.paused : DeskButton {
+                primary: true;
+                label: Desk.tx("Open Teach", "Open Teach", "開啟示範", "開啟示範", "打开示范");
+                available: !Desk.busy && !Desk.confirming;
+                invoke => { root.release-input(); Desk.action("page", "2"); }
             }
             DeskButton {
                 label: Desk.tx("Stop", "Stop", "停止", "停止", "停止");
                 invoke => { root.release-input(); Desk.action("stop", ""); }
             }
+            if Desk.running || Desk.paused : DeskButton {
+                label: Desk.paused
+                    ? Desk.tx("Resume", "Resume", "繼續", "繼續", "继续")
+                    : Desk.tx("Pause", "Pause", "暫停", "暫停", "暂停");
+                available: !Desk.busy && !Desk.confirming;
+                invoke => { root.toggle-pause(); }
+            }
+        if root.input-enabled && (root.selected(0) || root.selected(1) || root.selected(2) || root.selected(3)) : HorizontalLayout {
+            spacing: 8px;
+            HoldPointer {
+                label: Desk.tx("Hold left", "Hold left", "按住向左", "按住向左", "按住向左");
+                direction: "-1";
+                available: root.input-enabled;
+                pointer-available: root.pointer-enabled;
+                keyboard-available: root.keyboard-enabled;
+                active: root.button-left || root.button-key-left;
+                start(direction) => { root.button-held(direction, true); }
+                stop(direction) => { root.button-held(direction, false); }
+                key-start(direction) => { root.button-key-held(direction, true); }
+                key-stop(direction) => { root.button-key-held(direction, false); }
+            }
+            HoldPointer {
+                label: Desk.tx("Hold right", "Hold right", "按住向右", "按住向右", "按住向右");
+                direction: "1";
+                available: root.input-enabled;
+                pointer-available: root.pointer-enabled;
+                keyboard-available: root.keyboard-enabled;
+                active: root.button-right || root.button-key-right;
+                start(direction) => { root.button-held(direction, true); }
+                stop(direction) => { root.button-held(direction, false); }
+                key-start(direction) => { root.button-key-held(direction, true); }
+                key-stop(direction) => { root.button-key-held(direction, false); }
+            }
+        }
         }
         Text {
-            text: Desk.paused
-                ? Desk.tx("Paused", "Paused", "已暫停", "已暫停", "已暂停")
-                : root.inputs-open && Desk.running
-                    ? Desk.tx("Controls suspended while input devices are open", "Controls suspended while input devices are open", "輸入裝置面板開啟時控制已暫停", "輸入裝置面板開啟時控制已暫停", "输入设备面板打开时控制已暂停")
-                    : Desk.running
-                        ? Desk.tx("Running", "Running", "進行中", "進行中", "进行中")
-                        : Desk.trained
-                            ? Desk.tx("Training ready", "Training ready", "訓練已就緒", "訓練已就緒", "训练已就绪")
-                            : Desk.tx("Not trained", "Not trained", "尚未訓練", "尚未訓練", "尚未训练");
-            color: Desk.paused || (root.inputs-open && Desk.running) ? #ffce8d : #a8bbc5;
-            font-size: 15px;
-            font-weight: 600;
+            text: Desk.paused ? Desk.tx("Paused", "Paused", "已暫停", "已暫停", "已暂停")
+                : root.keyboard-enabled ? Desk.tx("Hold Left or Right in the play area.", "Hold Left or Right in the play area.", "在遊戲區按住左右方向鍵。", "在遊戲區按住左右方向鍵。", "在游戏区按住左右方向键。")
+                : Desk.running ? Desk.tx("Running · Stop at any time", "Running · Stop at any time", "進行中 · 可隨時停止", "進行中 · 可隨時停止", "进行中 · 可随时停止")
+                : root.teaching ? Desk.tx("Collect at least 12 samples, then Stop and Train.", "Collect at least 12 samples, then Stop and Train.", "收集至少 12 筆樣本後，按停止，再按訓練。", "收集至少 12 筆樣本後，按停止，再按訓練。", "收集至少 12 条样本后，按停止，再按训练。")
+                : Desk.trained ? Desk.tx("Start imitation when ready.", "Start imitation when ready.", "準備好後開始模仿。", "準備好後開始模仿。", "准备好后开始模仿。")
+                : Desk.tx("Open Teach to train a model first.", "Open Teach to train a model first.", "請先到示範頁訓練模型。", "請先到示範頁訓練模型。", "请先到示范页训练模型。");
+            color: Desk.paused ? #ffce8d : #a8bbc5;
+            font-size: 14px;
             wrap: word-wrap;
         }
+        arena-focus := FocusScope {
+            accessible-label: Desk.tx("Signal Catch play area", "Signal Catch play area", "Signal Catch 遊戲區", "Signal Catch 遊戲區", "Signal Catch 游戏区");
+            accessible-role: text;
+            height: root.inputs-open ? 48px : max(40px, min(min(root.width * 0.50, 400px), max(40px, root.height - (root.width < 600px ? 192px : 160px))));
+            changed has-focus => {
+                if (!arena-focus.has-focus) { root.clear-arena-input(); }
+            }
+            key-pressed(event) => {
+                if (event.text == Key.LeftArrow || event.text == Key.RightArrow) {
+                    if (root.input-enabled && root.selected(0)) {
+                        if (!event.repeat) { root.key-held(event.text == Key.LeftArrow ? "-1" : "1", true); }
+                    }
+                    return accept;
+                }
+                return reject;
+            }
+            key-released(event) => {
+                if (event.text == Key.LeftArrow || event.text == Key.RightArrow) {
+                    root.key-held(event.text == Key.LeftArrow ? "-1" : "1", false);
+                    return accept;
+                }
+                return reject;
+            }
+            Rectangle {
+                background: #111b22;
+                border-color: arena-focus.has-focus ? #8eeaf1 : #26323b;
+                border-width: 1px;
+                border-radius: 6px;
+            }
+            field := Rectangle {
+                width: min(parent.width - 8px, (parent.height - 8px) * 1.6);
+                height: self.width / 1.6;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: #0c151c;
+                border-color: #26323b;
+                border-width: 1px;
+                for i in 5 : Rectangle {
+                    x: 0px;
+                    y: field.height * (i + 1) / 6;
+                    width: field.width;
+                    height: 1px;
+                    background: #1d3039;
+                }
+                Rectangle {
+                    width: field.width * 0.035;
+                    height: self.width;
+                    border-radius: self.width / 2;
+                    background: #ffce8d;
+                    x: max(0px, min(field.width - self.width, field.width * Desk.object-x - self.width / 2));
+                    y: max(0px, min(field.height - self.height, field.height * Desk.object-y - self.height / 2));
+                }
+                Rectangle {
+                    width: field.width * 0.20;
+                    height: max(5px, field.height * 0.028);
+                    border-radius: 3px;
+                    background: #8eeaf1;
+                    x: max(0px, min(field.width - self.width, field.width * Desk.player-x - self.width / 2));
+                    y: field.height * 0.89;
+                }
+                field-touch := TouchArea {
+                    enabled: root.input-enabled && (root.selected(1) || root.selected(2) || root.selected(3));
+                    changed pressed => {
+                        if (field-touch.pressed) {
+                            arena-focus.focus();
+                            root.set-canvas(field-touch.mouse-x < field.width / 2 ? "-1" : "1");
+                        } else {
+                            root.set-canvas("0");
+                        }
+                    }
+                    moved => {
+                        if (field-touch.pressed) {
+                            root.set-canvas(field-touch.mouse-x < field.width / 2 ? "-1" : "1");
+                        }
+                    }
+                }
+            }
+        }
         ScrollView {
+            vertical-stretch: 1;
+            min-height: 32px;
             VerticalLayout {
                 width: root.width - 32px;
                 spacing: 12px;
-                Text {
-                    text: root.teaching
-                        ? Desk.tx("Move the paddle to catch the signal. Collect 12 actions before training.", "Move the paddle to catch the signal. Collect 12 actions before training.", "移動托板接住訊號。訓練前請收集 12 筆操作。", "移動托板接住訊號。訓練前請收集 12 筆操作。", "移动托板接住信号。训练前请收集 12 条操作。")
-                        : Desk.tx("Compare the trained policy with the signal. Stop at any time.", "Compare the trained policy with the signal. Stop at any time.", "比較已訓練策略與訊號。可隨時停止。", "比較已訓練策略與訊號。可隨時停止。", "比较已训练策略与信号。可随时停止。");
-                    color: #a8bbc5;
+                if root.teaching && Desk.samples > 0 && !Desk.running && !Desk.paused : Text {
+                    text: Desk.tx("New teaching replaces current samples only after the first valid input.", "New teaching replaces current samples only after the first valid input.", "新示範會在首次有效輸入後才取代目前樣本。", "新示範會在首次有效輸入後才取代目前樣本。", "新示范会在首次有效输入后才替换当前样本。");
+                    color: #ffce8d;
                     font-size: 14px;
                     wrap: word-wrap;
                 }
-                if root.teaching && root.selected(0) : Text {
-                    text: Desk.tx("Tab to the play area, then hold Left or Right.", "Tab to the play area, then hold Left or Right.", "按 Tab 聚焦遊戲區，再按住左右方向鍵。", "按 Tab 聚焦遊戲區，再按住左右方向鍵。", "按 Tab 聚焦游戏区，再按住左右方向键。");
+                if root.keyboard-enabled : Text {
+                    text: Desk.tx("Hold Left or Right in the play area.", "Hold Left or Right in the play area.", "在遊戲區按住左右方向鍵。", "在遊戲區按住左右方向鍵。", "在游戏区按住左右方向键。");
                     color: #a8bbc5;
                     font-size: 14px;
                     wrap: word-wrap;
-                }
-                arena-focus := FocusScope {
-                    accessible-label: Desk.tx("Signal Catch play area", "Signal Catch play area", "Signal Catch 遊戲區", "Signal Catch 遊戲區", "Signal Catch 游戏区");
-                    accessible-role: text;
-                    height: min(max(root.width * 0.50, 180px), 400px);
-                    changed has-focus => {
-                        if (!arena-focus.has-focus) { root.clear-arena-input(); }
-                    }
-                    key-pressed(event) => {
-                        if (event.text == Key.LeftArrow || event.text == Key.RightArrow) {
-                            if (root.input-enabled && root.selected(0)) {
-                                root.key-held(event.text == Key.LeftArrow ? "-1" : "1", true);
-                            }
-                            return accept;
-                        }
-                        return reject;
-                    }
-                    key-released(event) => {
-                        if (event.text == Key.LeftArrow || event.text == Key.RightArrow) {
-                            root.key-held(event.text == Key.LeftArrow ? "-1" : "1", false);
-                            return accept;
-                        }
-                        return reject;
-                    }
-                    Rectangle {
-                        background: #111b22;
-                        border-color: arena-focus.has-focus ? #8eeaf1 : #26323b;
-                        border-width: 1px;
-                        border-radius: 6px;
-                    }
-                    field := Rectangle {
-                        width: min(parent.width - 8px, (parent.height - 8px) * 1.6);
-                        height: self.width / 1.6;
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        background: #0c151c;
-                        border-color: #26323b;
-                        border-width: 1px;
-                        for i in 5 : Rectangle {
-                            x: 0px;
-                            y: field.height * (i + 1) / 6;
-                            width: field.width;
-                            height: 1px;
-                            background: #1d3039;
-                        }
-                        Rectangle {
-                            width: field.width * 0.035;
-                            height: self.width;
-                            border-radius: self.width / 2;
-                            background: #ffce8d;
-                            x: max(0px, min(field.width - self.width, field.width * Desk.object-x - self.width / 2));
-                            y: max(0px, min(field.height - self.height, field.height * Desk.object-y - self.height / 2));
-                        }
-                        Rectangle {
-                            width: field.width * 0.20;
-                            height: max(5px, field.height * 0.028);
-                            border-radius: 3px;
-                            background: #8eeaf1;
-                            x: max(0px, min(field.width - self.width, field.width * Desk.player-x - self.width / 2));
-                            y: field.height * 0.89;
-                        }
-                        field-touch := TouchArea {
-                            enabled: root.input-enabled && (root.selected(1) || root.selected(2) || root.selected(3));
-                            changed pressed => {
-                                if (field-touch.pressed) {
-                                    arena-focus.focus();
-                                    root.set-canvas(field-touch.mouse-x < field.width / 2 ? "-1" : "1");
-                                } else {
-                                    root.set-canvas("0");
-                                }
-                            }
-                            moved => {
-                                if (field-touch.pressed) {
-                                    root.set-canvas(field-touch.mouse-x < field.width / 2 ? "-1" : "1");
-                                }
-                            }
-                        }
-                    }
-                }
-                if root.teaching && (root.selected(0) || root.selected(1) || root.selected(2) || root.selected(3)) : HorizontalLayout {
-                    spacing: 8px;
-                    HoldPointer {
-                        label: Desk.tx("Hold left", "Hold left", "按住向左", "按住向左", "按住向左");
-                        direction: "-1";
-                        available: root.input-enabled;
-                        pointer-available: root.pointer-enabled;
-                        keyboard-available: root.keyboard-enabled;
-                        active: root.button-left || root.button-key-left;
-                        start(direction) => { root.button-held(direction, true); }
-                        stop(direction) => { root.button-held(direction, false); }
-                        key-start(direction) => { root.button-key-held(direction, true); }
-                        key-stop(direction) => { root.button-key-held(direction, false); }
-                    }
-                    HoldPointer {
-                        label: Desk.tx("Hold right", "Hold right", "按住向右", "按住向右", "按住向右");
-                        direction: "1";
-                        available: root.input-enabled;
-                        pointer-available: root.pointer-enabled;
-                        keyboard-available: root.keyboard-enabled;
-                        active: root.button-right || root.button-key-right;
-                        start(direction) => { root.button-held(direction, true); }
-                        stop(direction) => { root.button-held(direction, false); }
-                        key-start(direction) => { root.button-key-held(direction, true); }
-                        key-stop(direction) => { root.button-key-held(direction, false); }
-                    }
                 }
                 if root.teaching : VerticalLayout {
                     spacing: 8px;
@@ -751,7 +825,8 @@ export component PracticePage inherits Rectangle {
                         label: root.inputs-open
                             ? Desk.tx("Hide input devices", "Hide input devices", "收起輸入裝置", "收起輸入裝置", "收起输入设备")
                             : Desk.tx("Input devices", "Input devices", "輸入裝置", "輸入裝置", "输入设备");
-                        invoke => { root.release-input(); root.inputs-open = !root.inputs-open; }
+                        available: !root.settings-locked;
+                        invoke => { if (!root.settings-locked) { root.release-input(); root.inputs-open = !root.inputs-open; } }
                     }
                     if root.inputs-open : VerticalLayout {
                         spacing: 8px;
@@ -775,8 +850,8 @@ export component PracticePage inherits Rectangle {
                             font-size: 14px;
                             wrap: word-wrap;
                         }
-                        if root.input-enabled == false && Desk.running : Text {
-                            text: Desk.tx("Close this panel to resume controls.", "Close this panel to resume controls.", "收起此面板以恢復控制。", "收起此面板以恢復控制。", "收起此面板以恢复控制。");
+                        if root.inputs-open : Text {
+                            text: Desk.tx("Settings close when you start. Apply or discard device changes first.", "Settings close when you start. Apply or discard device changes first.", "開始時會收起設定。請先套用或捨棄裝置變更。", "開始時會收起設定。請先套用或捨棄裝置變更。", "开始时会收起设置。请先应用或放弃设备更改。");
                             color: #ffce8d;
                             font-size: 14px;
                             wrap: word-wrap;
@@ -1108,49 +1183,14 @@ export component PracticePage inherits Rectangle {
                     font-size: 14px;
                     wrap: word-wrap;
                 }
-                VerticalLayout {
-                    spacing: 8px;
-                    HorizontalLayout {
-                        spacing: 8px;
-                        if root.teaching : DeskButton {
-                            primary: true;
-                            label: Desk.tx("Teach", "Teach", "示範", "示範", "示范");
-                            available: !root.selected-draft && !Desk.busy && !Desk.confirming && !Desk.running && !Desk.paused;
-                            invoke => { if (!root.selected-draft) { root.release-input(); Desk.action("teach", ""); } }
-                        }
-                        if !root.teaching : DeskButton {
-                            primary: true;
-                            label: Desk.tx("Imitate", "Imitate", "模仿", "模仿", "模仿");
-                            available: Desk.trained && !root.selected-draft && !Desk.busy && !Desk.confirming && !Desk.running && !Desk.paused;
-                            invoke => { if (!root.selected-draft) { root.release-input(); Desk.action("imitate", ""); } }
-                        }
-                        if root.teaching : DeskButton {
-                            label: Desk.tx("Train", "Train", "訓練", "訓練", "训练");
-                            available: Desk.samples >= 12 && !Desk.busy && !Desk.confirming;
-                            invoke => { root.release-input(); Desk.action("train", ""); }
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        DeskButton {
-                            label: Desk.tx("Stop", "Stop", "停止", "停止", "停止");
-                            invoke => { root.release-input(); Desk.action("stop", ""); }
-                        }
-                        DeskButton {
-                            label: Desk.paused
-                                ? Desk.tx("Resume", "Resume", "繼續", "繼續", "继续")
-                                : Desk.tx("Pause", "Pause", "暫停", "暫停", "暂停");
-                            available: (Desk.running || Desk.paused) && !Desk.busy && !Desk.confirming;
-                            invoke => { root.release-input(); Desk.action("pause", ""); }
-                        }
-                    }
-                    DeskButton {
-                        label: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据");
-                        invoke => { root.release-input(); Desk.action("page", "5"); }
-                    }
+                DeskButton {
+                    label: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据");
+                    available: !Desk.busy && !Desk.confirming;
+                    invoke => { root.release-input(); Desk.action("page", "5"); }
                 }
             }
         }
     }
 }
 // OpenAI-Codex_VS_Designer01
+// OpenAI-Codex_PracticeStart

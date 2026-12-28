@@ -1,5 +1,6 @@
 //! Native profile and update consent controller. OpenAI-Codex_Prefs.
 //! OpenAI-Codex_UpdateController
+//! OpenAI-Codex_ProfileLocale
 
 use crate::messages::{self, tr};
 use crate::worker::Worker;
@@ -59,6 +60,21 @@ struct Offer {
 struct Published {
     ready: bool, accepted: bool, reset: bool, updates: bool, remember: bool,
     available: bool, downloaded: bool, manual: bool, lang: i32, status: SharedString, info: SharedString,
+    status_revision: u64, status_owned: bool,
+}
+
+// A translated status may only replace the text this controller still owns.
+// An explicit new message can claim the status area again.
+fn status_write(previous: Option<&Published>, next: &Published, current: &SharedString) -> (bool, bool) {
+    let owned = previous.is_some_and(|old| old.status_owned && &old.status == current);
+    let changed = previous.map_or(true, |old| old.status_revision != next.status_revision);
+    if changed {
+        if !next.status.is_empty() { (true, true) } else { (owned, false) }
+    } else if owned {
+        (previous.is_some_and(|old| old.lang != next.lang), true)
+    } else {
+        (false, false)
+    }
 }
 
 #[derive(Default)]
@@ -96,7 +112,8 @@ pub struct Profile {
     pub remember: bool,
     pub available: bool,
     pub downloaded: bool,
-    pub status: SharedString,
+    status_message: Option<messages::ProfileMessage>,
+    status_revision: u64,
 }
 
 fn profile_directory() -> Result<PathBuf, ()> {
@@ -482,12 +499,13 @@ impl Profile {
             let manual = if offer.manual_only { format!("\n{RELEASES_PAGE}") } else { String::new() };
             format!("{}\n{} · {} bytes\nSHA-256 {}{}", offer.url, offer.version, offer.bytes, offer.sha256, manual)
         }).unwrap_or_default().as_str().into();
-        let state = Published {
+        let mut state = Published {
             ready: self.ready, accepted: self.ready && self.accepted && !self.reset,
             reset: self.reset, updates: self.updates && self.accepted && !self.read_only,
             remember: self.remember, available: self.available, downloaded: self.downloaded,
             manual: self.offer.as_ref().is_some_and(|offer| offer.manual_only),
-            lang: self.lang, status: self.status.clone(), info,
+            lang: self.lang, status: self.status_message.map(|message| messages::profile_status(self.lang, message)).unwrap_or_default(), info,
+            status_revision: self.status_revision, status_owned: false,
         };
         let old = self.published.as_ref();
         let desk = ui.global::<Desk>();
@@ -504,21 +522,19 @@ impl Profile {
             desk.set_lang(state.lang);
             desk.set_notice_text(messages::notice_text(state.lang));
         }
-        if old.map_or(true, |x| x.status != state.status) {
-            if !state.status.is_empty() {
-                desk.set_status(state.status.clone());
-            } else if old.map_or(false, |x| desk.get_status() == x.status) {
-                desk.set_status(SharedString::default());
-            }
-        }
+        let (write_status, owns_status) = status_write(old, &state, &desk.get_status());
+        if write_status { desk.set_status(state.status.clone()); }
+        state.status_owned = owns_status;
         self.published = Some(state);
     }
 
+    fn set_message(&mut self, message: Option<messages::ProfileMessage>) {
+        self.status_message = message;
+        self.status_revision = self.status_revision.wrapping_add(1);
+    }
+
     fn manual_notice(&mut self) {
-        self.status = tr(self.lang, "Download this update manually from the official Releases page and verify the checksum.",
-            "Download this update manually from the official Releases page and verify the checksum.",
-            "請從官方發行頁手動下載此更新並核對校驗碼。", "請從官方發行頁手動下載此更新並核對校驗碼。",
-            "请从官方发布页面手动下载此更新并核对校验和。");
+        self.set_message(Some(messages::ProfileMessage::Manual));
     }
 
     fn auto_permitted(&self) -> bool {
@@ -530,10 +546,7 @@ impl Profile {
     }
 
     fn fail(&mut self) {
-        self.status = tr(self.lang, "The operation could not be verified. Review the current state before trying again.",
-            "The operation could not be verified. Review the current state before trying again.",
-            "無法核實操作。請先檢查目前狀態再重試。", "無法核實操作。請先檢查目前狀態再重試。",
-            "无法核实操作。请先检查当前状态再重试。");
+        self.set_message(Some(messages::ProfileMessage::Unverified));
     }
 
     fn submit(&mut self, kind: Pending, op: &str, params: Value) -> bool {
@@ -799,10 +812,7 @@ impl Profile {
                 }
             }
             if self.deferred_accept.is_none() {
-                self.status = tr(self.lang, "Checking the local profile. Select the action again when ready.",
-                    "Checking the local profile. Select the action again when ready.",
-                    "正在核對本機設定。就緒後請重新選擇操作。", "正在核對本機設定。就緒後請重新選擇操作。",
-                    "正在核对本地设置。就绪后请重新选择操作。");
+                self.set_message(Some(messages::ProfileMessage::Checking));
             }
             self.needs_check = true;
             self.submit(Pending::Profile, "profile_check", json!({}));
@@ -916,7 +926,7 @@ impl Profile {
                     tr(self.lang, "Check", "Check", "檢查", "檢查", "检查"));
             } else if self.confirm_matches(op, value) {
                 self.clear_offer();
-                self.status = SharedString::default();
+                self.set_message(None);
                 let Some(stamp) = self.stamp() else { self.fail(); return true; };
                 if self.submit(Pending::Check, "update_check", json!({"consent": true})) {
                     self.check_stamp = Some(stamp);
@@ -1071,7 +1081,7 @@ impl Profile {
                             self.notice_persisted = self.pending_remember && self.accepted;
                             self.session_accepted = !self.pending_remember && self.accepted;
                             self.deferred_accept = None;
-                            self.status = SharedString::default();
+                            self.set_message(None);
                         }
                         Pending::Restore => {
                             if !self.accepted {
@@ -1111,8 +1121,7 @@ impl Profile {
                         } else if kind == Pending::Check { self.fail(); }
                     } else if empty_check(&value) {
                         if kind == Pending::Check {
-                            self.status = tr(self.lang, "No updates are available.", "No updates are available.",
-                                "目前沒有可用更新。", "目前沒有可用更新。", "目前没有可用更新。");
+                            self.set_message(Some(messages::ProfileMessage::NoUpdates));
                         }
                     } else if kind == Pending::Check { self.fail(); }
                 }
@@ -1152,12 +1161,7 @@ impl Profile {
             self.clear_own_prompt(ui);
             self.retire_worker();
             if interrupted {
-                self.status = tr(self.lang,
-                    "The pending confirmation or update session expired. Review and start the action again.",
-                    "The pending confirmation or update session expired. Review and start the action again.",
-                    "待確認操作或更新工作階段已逾時。請重新檢查並開始操作。",
-                    "待確認操作或更新工作階段已逾時。請重新檢查並開始操作。",
-                    "待确认操作或更新会话已超时。请重新检查并开始操作。");
+                self.set_message(Some(messages::ProfileMessage::Expired));
             }
         }
     }
@@ -1231,10 +1235,7 @@ impl Profile {
             self.clear_own_prompt(ui);
             self.retire_worker();
             if !automatic {
-                self.status = tr(self.lang, "The pending action was canceled after leaving the page.",
-                    "The pending action was canceled after leaving the page.",
-                    "已離開頁面，待處理操作已取消。", "已離開頁面，待處理操作已取消。",
-                    "已离开页面，待处理操作已取消。");
+                self.set_message(Some(messages::ProfileMessage::Cancelled));
             }
             self.publish(ui);
         }
@@ -1268,6 +1269,32 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_retranslation_never_reclaims_another_pages_message() {
+        let old = Published {
+            status: messages::profile_status(0, messages::ProfileMessage::NoUpdates),
+            status_revision: 1, status_owned: true, lang: 0, ..Default::default()
+        };
+        let next = Published {
+            status: messages::profile_status(3, messages::ProfileMessage::NoUpdates),
+            status_revision: 1, lang: 3, ..Default::default()
+        };
+        assert_eq!(status_write(Some(&old), &next, &old.status), (true, true));
+        let other: SharedString = "Another page".into();
+        assert_eq!(status_write(Some(&old), &next, &other), (false, false));
+        let displaced = Published { status_owned: false, ..next };
+        let later = Published {
+            status: messages::profile_status(4, messages::ProfileMessage::NoUpdates),
+            status_revision: 1, lang: 4, ..Default::default()
+        };
+        assert_eq!(status_write(Some(&displaced), &later, &displaced.status), (false, false));
+        let explicit = Published { status_revision: 2, ..later };
+        assert_eq!(status_write(Some(&displaced), &explicit, &other), (true, true));
+        let cleared = Published { status_revision: 3, ..Default::default() };
+        assert_eq!(status_write(Some(&displaced), &cleared, &other), (false, false));
+        assert_eq!(status_write(Some(&old), &cleared, &old.status), (true, false));
+    }
 
     #[test]
     fn session_restore_requires_an_explicit_unremembered_choice() {

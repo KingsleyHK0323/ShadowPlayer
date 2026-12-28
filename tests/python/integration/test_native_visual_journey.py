@@ -304,11 +304,27 @@ class NativeKeyboardVisualJourneyTests(unittest.TestCase):
             self.assertEqual(no_action["examples"][-1]["input_source"], "no_action")
             self.assertIsNone(no_action["examples"][-1]["action"])
 
-            explicit_none = session.call("visual_add", examples=rows, feature=query["feature"],
-                                         region=query["region"], label="Horizontal", confirmed=True,
-                                         input_source="no_action", action=None)
-            self.assertEqual(explicit_none["examples"][-1]["input_source"], "no_action")
-            self.assertIsNone(explicit_none["examples"][-1]["action"])
+            # Explicit no_action is invalid in a new request, even though it is
+            # valid in a persisted row created by the legacy request above.
+            with self.assertRaises(native_engine.EngineError) as rejected:
+                session.call("visual_add", examples=rows, feature=query["feature"],
+                             region=query["region"], label="Horizontal", confirmed=True,
+                             input_source="no_action", action=None)
+            self.assertEqual(rejected.exception.code, "invalid_request")
+
+            # Historical no_action rows may be mixed with keyboard rows. They
+            # support the label but must not supply a keyboard direction.
+            mixed = no_action["examples"]
+            self.assertEqual(mixed[:-1], rows)
+            self.assertEqual(no_action["count"], 5)
+            self.assertEqual(mixed[-1]["input_source"], "no_action")
+            self.assertIsNone(mixed[-1]["action"])
+            mixed_legacy = dict(legacy, support=3)
+            mixed_keyed = dict(mixed_legacy, direction=1, direction_support=2)
+            self.assertEqual(session.call("visual_recognize", **dict(args, examples=mixed)),
+                             mixed_legacy)
+            self.assertEqual(session.call("visual_recognize", **dict(args, examples=mixed),
+                                          action_source="keyboard"), mixed_keyed)
 
             exported = session.call("visual_export", path=str(path), examples=rows, confirmed=True)
             original = path.read_bytes()
@@ -340,6 +356,24 @@ class NativeKeyboardVisualJourneyTests(unittest.TestCase):
                                             action_source="keyboard"), before)
             self.assertEqual(restarted.call("visual_recognize", **dict(args, examples=opened["examples"])),
                              legacy)
+
+            # Export and reload the mixed historical rows without changing the
+            # original keyboard-only package or granting capture permission.
+            mixed_path = Path(folder).resolve() / "mixed-visual.zip"
+            mixed_export = restarted.call("visual_export", path=str(mixed_path),
+                                          examples=mixed, confirmed=True)
+            mixed_bytes = mixed_path.read_bytes()
+            self.assertEqual(mixed_export, {"bytes": len(mixed_bytes),
+                                            "sha256": sha256(mixed_bytes).hexdigest()})
+            with ZipFile(mixed_path) as archive:
+                self.assertEqual(set(archive.namelist()), {"manifest.json", "samples.json"})
+                mixed_manifest = json.loads(archive.read("manifest.json"))
+                self.assertEqual(mixed_manifest["version"], 6)
+                self.assertEqual(mixed_manifest["counts"]["visual"], 5)
+            mixed_opened = restarted.call("visual_open", path=str(mixed_path), confirmed=True)
+            self.assertEqual(mixed_opened, no_action)
+            self.assertEqual(restarted.call("visual_recognize", **dict(args, examples=mixed_opened["examples"]),
+                                            action_source="keyboard"), mixed_keyed)
             with self.assertRaises(native_engine.EngineError):
                 restarted.call("monitor_still")
             self.assertEqual(scene["captures"], 5)
@@ -402,3 +436,4 @@ class NativeKeyboardVisualJourneyTests(unittest.TestCase):
 
 # Signature: OpenAI-Codex_native111_visual_e2e
 # Signature: OpenAI-Codex_native111_visual_key_qa
+# Signature: OpenAI-Codex_native111_visual_qa_k

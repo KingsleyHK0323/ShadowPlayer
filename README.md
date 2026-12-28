@@ -95,12 +95,12 @@ See the [release sync guide](docs/release-sync.md) for how the summary is genera
 
 Snapshot 1.1.1 is an unpublished Rust/Slint candidate. Snapshot 1.1.0 remains the published release. The desktop uses a local Python engine for learning files and workspace operations. AI assist remains Coming soon.
 
-In **Teach**, select your inputs and bind each controller before starting. Choose its axis, direction hat or button pair. Start Signal Catch and provide fresh input before recording begins. After a pause, provide new input to resume. A release can record neutral when the source was previously held. Stop and train with at least 12 varied examples, then open **Imitate**.
+In **Teach**, select your inputs and bind each controller before starting. Choose **Start teaching**, then demonstrate with Left and Right on the Signal Catch canvas. Collect at least 12 varied samples, choose **Stop**, then **Train**. Choose **Open Imitate**, then **Start imitation**. Existing samples remain until the first valid input of a new teaching session replaces them. After a pause, provide fresh input to resume; a verified release can record neutral.
 
 In **Teach**, review each selected device binding before starting. For an axis, open **Advanced calibration** to adjust its range, dead zone or one-way settings. **Reverse direction** changes the sign of movement. Apply the binding to use the changes, or discard the draft to keep the previous binding. Selected devices with unapplied changes cannot start a round or read a sample. <!-- OpenAI-Codex_native111_docs_j -->
 In **Learning data**, review the source of each example before exporting to a new ZIP. The opt-in v5 export retains exact per-row sources for the adopted model; older ZIPs remain readable. Loading a ZIP does not grant capture or input permission.
 
-Workspace edits remain drafts until saved. Save or discard them before switching or closing. In Game Monitor, use only the authorized source and a fresh frame for readback. Check for updates only with permission, then confirm the download and installer launch separately.
+Workspace edits remain drafts until saved. Save or discard them before switching or closing. In **Steps**, completed steps appear newest first with bounded, public before-and-after values when available; unsubmitted changes are excluded. If a save response cannot be verified, the draft is retained. Check the file before reopening. In Game Monitor, use only the authorized source and a fresh frame for readback. Check for updates only with permission, then confirm the download and installer launch separately.
 
 The hosted native journey uses synthetic actions. It cannot establish human usability, physical-device or external-game compatibility, or 360 Hz performance. Package and acceptance results remain unverified. <!-- OpenAI-Codex_native111_learning_docs -->
 
@@ -130,7 +130,7 @@ In **Game Monitor**, choose **List sources**, select the intended window and rev
 
 The request revokes capture access. It uses the selected window only and does not send global input or retry automatically. **Queued** means the request was queued, and the game may ignore it. **Rejected** means no retry was sent. If the result is **Unknown**, check the window before making a new request. Open **Status details** for the full message. Review permission again and capture a fresh frame before another request.
 
-The candidate supplies guidance for unavailable controls and status details in English (US/UK), Traditional Chinese (Hong Kong/Taiwan) and Simplified Chinese (China). In **Visual labels**, follow the displayed source, frame and label requirements. A readout may be unknown or conflicting when examples are insufficient or inconsistent. <!-- OpenAI-Codex_native111_docs_h -->
+The candidate supplies guidance for unavailable controls and status details in English (US/UK), Traditional Chinese (Hong Kong/Taiwan) and Simplified Chinese (China). In **Settings → Language**, choose the display language. Remembering display preferences is separate from notice consent and network permission. The language choice also applies to the notice and controller guidance. In **Visual labels**, follow the displayed source, frame and label requirements. A readout may be unknown or conflicting when examples are insufficient or inconsistent. <!-- OpenAI-Codex_native111_docs_h -->
 
 ### Candidate safeguards and review
 
@@ -140,11 +140,11 @@ The first-use reset is limited to recognized ShadowPlayer-owned private state fo
 
 In the native workspace, check the selected game folder and file before editing. A disk conflict can show the disk version read-only beside the draft. Review it before keeping the draft, or discard the draft to use the disk version. Save or discard record drafts before changing the selection. Database creation and workspace operations remain bound to the selected root identity.
 
-In Teach, select and bind the intended input sources. Keyboard and pointer holds are tracked separately, and the shared pointer input cannot distinguish a mouse from a touchpad. Use the Home steps for first-run guidance and open status details for additional information. Review controls and permissions before starting an action.
+In **Teach**, select and bind the intended input sources. Keyboard and pointer holds are tracked separately, and the shared pointer input cannot distinguish a mouse from a touchpad. A failed or expired controller reading, including at the start, pauses practice. Nonzero manual and controller input together also pauses it. Release the controls, check the binding and resume with fresh input. Use the Home steps for first-run guidance and open status details for additional information.
 
 Update actions recheck the current local permission and profile identity before proceeding. Network checking, downloading and installer handoff still require their respective consent. A change in context can cancel a pending action. The candidate carries bounded, masked RGB frame data through a local pipe for authorized live monitoring and analyzes it in the desktop. Synthetic comparisons measure JSON and RGB decoding and analysis cost only. They exclude capture, I/O and display and do not establish game frame rate or 360 Hz performance.
 
-These are candidate source changes. The 1.1.1 release, installation and upgrade acceptance, human usability, physical-device behavior and real-game performance remain unverified. AI assist remains Coming soon. <!-- OpenAI-Codex_native111_docs_f -->
+These are candidate source changes. The 1.1.1 release, installation and upgrade acceptance, human usability, physical-device behavior and real-game performance remain unverified. AI assist remains Coming soon. <!-- OpenAI-Codex_native111_docs_f --> <!-- OpenAI-Codex_native111_docs_k -->
 
 ## Quick start
 

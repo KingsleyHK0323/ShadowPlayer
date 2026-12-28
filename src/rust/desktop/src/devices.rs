@@ -2,6 +2,7 @@
 //! OpenAI-Codex_Inputs
 //! OpenAI-Codex_ControlMap
 //! OpenAI-Codex_CalibBridge
+//! OpenAI-Codex_InputState
 
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ const START_LIMIT: Duration = Duration::from_secs(5);
 // OpenAI-Codex_SourceCode03: match the frozen bridge's bounded close wait.
 const WORKER_CLOSE_LIMIT: Duration = Duration::from_millis(350);
 const DEVICE_MASK: i32 = (1 << 14) - 1;
+const CONTROLLER_MASK: i32 = DEVICE_MASK & !0x0f;
 const LABELS: [[&str; 5]; 14] = [
     ["Keyboard", "Keyboard", "鍵盤", "鍵盤", "键盘"],
     ["Mouse / touchpad pointer", "Mouse / touchpad pointer", "滑鼠／觸控板指標", "滑鼠／觸控板指標", "鼠标／触控板指针"],
@@ -43,6 +45,7 @@ enum Notice {
     Busy,
     Connected,
     Unavailable,
+    Expired,
     StopFirst,
     Invalid,
     Canvas,
@@ -220,8 +223,8 @@ fn applied_model(bindings: &[Option<Binding>; 14]) -> Vec<i32> {
 #[derive(Clone, Copy)]
 enum Request {
     Warm,
-    Poll,
-    Test,
+    Poll(i32),
+    Test(usize),
 }
 
 struct Deferred {
@@ -248,6 +251,7 @@ pub struct Devices {
     deferred: Option<Deferred>,
     opened: bool,
     input: Option<(f64, Instant)>,
+    observed_at: Option<Instant>,
     last_poll: Option<Instant>,
     active: bool,
     blocked: bool,
@@ -260,7 +264,7 @@ impl Default for Devices {
         Self {
             worker: Worker::default(), retiring: None, cleanup_uncertain: false, bindings: [None; 14],
             drafts: [false; 14], rendered: None,
-            pending: None, deferred: None, opened: false, input: None, last_poll: None, active: false,
+            pending: None, deferred: None, opened: false, input: None, observed_at: None, last_poll: None, active: false,
             blocked: false, lang: -1, notice: Notice::Ready,
         }
     }
@@ -270,6 +274,29 @@ fn index(value: &str, maximum: usize) -> Option<usize> {
     // Reject signs, whitespace and noncanonical numbers at the action boundary.
     let parsed = value.parse::<usize>().ok()?;
     (parsed <= maximum && parsed.to_string() == value).then_some(parsed)
+}
+
+fn fresh_at(started: Instant, now: Instant) -> bool {
+    now.checked_duration_since(started).is_some_and(|age| age <= INPUT_AGE)
+}
+
+// A numeric zero is a valid observation only when every requested control was read.
+fn read_value(result: &serde_json::Value, selected: i32) -> Option<f64> {
+    let object = result.as_object()?;
+    if object.len() != 2 || selected <= 0 || selected & !CONTROLLER_MASK != 0 { return None; }
+    let states = result.get("states")?.as_array()?;
+    let mut seen = 0_i32;
+    for state in states {
+        let pair = state.as_array()?;
+        if pair.len() != 2 || pair[1].as_str() != Some("connected") { return None; }
+        let index = usize::try_from(pair[0].as_u64()?).ok()?;
+        if !(4..14).contains(&index) { return None; }
+        let bit = 1_i32 << index;
+        if selected & bit == 0 || seen & bit != 0 { return None; }
+        seen |= bit;
+    }
+    if seen != selected { return None; }
+    result.get("value")?.as_f64().filter(|value| value.is_finite() && (-1.0..=1.0).contains(value))
 }
 
 impl Devices {
@@ -298,7 +325,8 @@ impl Devices {
             Notice::Bind => ["Bind each selected controller before Teach.", "Bind each selected controller before Teach.", "請先綁定每個已選控制器。", "請先綁定每個已選控制器。", "请先绑定每个已选控制器。"],
             Notice::Busy => ["Reading the selected controller.", "Reading the selected controller.", "正在讀取所選控制器。", "正在讀取所選控制器。", "正在读取所选控制器。"],
             Notice::Connected => ["Selected controls are available.", "Selected controls are available.", "所選控制項可用。", "所選控制項可用。", "所选控制项可用。"],
-            Notice::Unavailable => ["Controller input is unavailable. Stop and check the binding.", "Controller input is unavailable. Stop and check the binding.", "控制器輸入不可用。請停止並檢查綁定。", "控制器輸入無法使用。請停止並檢查綁定。", "控制器输入不可用。请停止并检查绑定。"],
+            Notice::Unavailable => ["Controller input is unavailable. Check the binding before resuming.", "Controller input is unavailable. Check the binding before resuming.", "控制器輸入不可用。繼續前請檢查綁定。", "控制器輸入無法使用。繼續前請檢查綁定。", "控制器输入不可用。继续前请检查绑定。"],
+            Notice::Expired => ["Controller input expired. Resume only after checking the device.", "Controller input expired. Resume only after checking the device.", "控制器輸入已逾期。請檢查裝置後再繼續。", "控制器輸入已逾期。請檢查裝置後再繼續。", "控制器输入已过期。请检查设备后再继续。"],
             Notice::StopFirst => ["Stop Teach before changing or testing devices.", "Stop Teach before changing or testing devices.", "請先停止教學再變更或測試裝置。", "請先停止教學再變更或測試裝置。", "请先停止教学再更改或测试设备。"],
             Notice::Invalid => ["Invalid device binding.", "Invalid device binding.", "裝置綁定無效。", "裝置綁定無效。", "设备绑定无效。"],
             Notice::Canvas => ["Test keyboard and pointer input on the Teach canvas.", "Test keyboard and pointer input on the Teach canvas.", "請在教學畫布測試鍵盤及指標輸入。", "請在教學畫布測試鍵盤及指標輸入。", "请在教学画布测试键盘和指针输入。"],
@@ -317,6 +345,7 @@ impl Devices {
     // Cancel immediately. Only one bounded reaper may own the old worker.
     fn retire(&mut self) {
         self.input = None;
+        self.observed_at = None;
         self.pending = None;
         self.deferred = None;
         self.last_poll = None;
@@ -334,6 +363,12 @@ impl Devices {
                 started.elapsed() < WORKER_CLOSE_LIMIT
             }));
         }
+    }
+
+    fn fail_poll(&mut self, expired: bool) {
+        self.retire();
+        self.blocked = true;
+        self.notice = if expired { Notice::Expired } else { Notice::Unavailable };
     }
 
     fn collect_retired(&mut self) -> bool {
@@ -456,7 +491,7 @@ impl Devices {
                     Some(i) if i < 4 => self.notice = Notice::Canvas,
                     Some(i) => {
                         if let Some(binding) = self.bindings[i] {
-                            self.notice = if self.submit("devices_test", binding.test_value(i), Request::Test) {
+                            self.notice = if self.submit("devices_test", binding.test_value(i), Request::Test(i)) {
                                 Notice::Busy
                             } else { Notice::Unavailable };
                         } else {
@@ -484,18 +519,30 @@ impl Devices {
             self.blocked = false;
         }
         self.active = active;
-        if active && self.deferred.as_ref().is_some_and(|d| matches!(d.kind, Request::Test))
-            || active && self.pending.as_ref().is_some_and(|p| matches!(p.kind, Request::Test))
+        if active && (self.deferred.as_ref().is_some_and(|d| matches!(d.kind, Request::Test(_)))
+            || self.pending.as_ref().is_some_and(|p| matches!(p.kind, Request::Test(_))))
         {
-            self.notice = Notice::Unavailable;
-            self.retire();
+            self.fail_poll(false);
             self.render(ui);
         }
         if let Some(reply) = self.worker.poll() {
-            if let Some(pending) = self.pending.take().filter(|p| p.id == reply.id) {
-                let timely = pending.started.elapsed() <= INPUT_AGE;
-                let value = reply.result.as_ref().ok().and_then(|v| v.get("value").and_then(|v| v.as_f64()))
-                    .filter(|v| v.is_finite() && (-1.0..=1.0).contains(v));
+            let Some(pending) = self.pending.take() else {
+                if active { self.fail_poll(false); self.render(ui); }
+                return;
+            };
+            if pending.id != reply.id {
+                self.fail_poll(false);
+                self.render(ui);
+                return;
+            }
+            {
+                let now = Instant::now();
+                let timely = fresh_at(pending.started, now);
+                let value = reply.result.as_ref().ok().and_then(|result| match pending.kind {
+                    Request::Poll(selected) => read_value(result, selected & CONTROLLER_MASK),
+                    Request::Test(index) => read_value(result, 1_i32 << index),
+                    Request::Warm => None,
+                });
                 match pending.kind {
                     Request::Warm => {
                         let ready = pending.started.elapsed() <= START_LIMIT
@@ -503,8 +550,8 @@ impl Devices {
                                 .and_then(|v| v.as_str()) == Some("1.1.1");
                         let deferred = self.deferred.take();
                         let allowed = deferred.as_ref().is_some_and(|d| match d.kind {
-                            Request::Poll => active,
-                            Request::Test => desk.get_consented() && !desk.get_running() && !desk.get_paused(),
+                            Request::Poll(selected) => active && selected == (desk.get_selected_devices() & DEVICE_MASK),
+                            Request::Test(_) => desk.get_consented() && !desk.get_running() && !desk.get_paused(),
                             Request::Warm => false,
                         });
                         if ready && allowed {
@@ -522,30 +569,34 @@ impl Devices {
                             self.render(ui);
                         }
                     }
-                    Request::Test => {
+                    Request::Test(_) => {
                         self.notice = if timely { value.map(Notice::Tested).unwrap_or(Notice::Unavailable) }
-                            else { Notice::Unavailable };
+                            else { Notice::Expired };
                         self.retire();
                     }
-                    Request::Poll if active && timely && value.is_some() => {
+                    Request::Poll(selected) if active && timely && value.is_some()
+                        && selected == (desk.get_selected_devices() & DEVICE_MASK) => {
                         self.input = value.map(|v| (v, pending.started));
+                        self.observed_at = Some(pending.started);
                         self.notice = Notice::Connected;
                     }
-                    Request::Poll => {
-                        self.input = None;
-                        self.blocked = true;
-                        self.notice = Notice::Unavailable;
-                        self.retire();
-                    }
+                    Request::Poll(_) => self.fail_poll(!timely),
                 }
                 self.render(ui);
             }
         }
         if self.pending.as_ref().is_some_and(|p| p.started.elapsed() >
             if matches!(p.kind, Request::Warm) { START_LIMIT } else { INPUT_AGE }) {
-            self.blocked = true;
-            self.notice = Notice::Unavailable;
-            self.retire();
+            if active {
+                self.fail_poll(true);
+            } else {
+                self.retire();
+                self.notice = Notice::Expired;
+            }
+            self.render(ui);
+        }
+        if active && self.observed_at.is_some_and(|at| !fresh_at(at, Instant::now())) {
+            self.fail_poll(true);
             self.render(ui);
         }
         if active && !self.blocked && !self.bindings_ready(desk.get_selected_devices()) {
@@ -570,11 +621,10 @@ impl Devices {
                     }).collect();
                     if self.submit("devices_poll", json!({
                         "selected": selected, "bindings": bindings, "focused": true
-                    }), Request::Poll) {
+                    }), Request::Poll(selected)) {
                         self.last_poll = Some(Instant::now());
                     } else {
-                        self.blocked = true;
-                        self.notice = Notice::Unavailable;
+                        self.fail_poll(false);
                         self.render(ui);
                     }
                 }
@@ -590,9 +640,64 @@ impl Devices {
             && (4..14).all(|i| selected & (1_i32 << i) == 0 || self.bindings[i].is_some())
     }
 
-    /// Return each verified response at most once, while its request is still fresh.
+    /// Only a live regular poll (or its warm-up) may leave controls unlocked.
+    pub fn blocks_controls(&self) -> bool {
+        if self.retiring.is_some() { return true; }
+        if !self.busy() { return false; }
+        let regular = self.pending.as_ref().is_some_and(|p| match p.kind {
+            Request::Poll(_) => true,
+            Request::Warm => self.deferred.as_ref().is_some_and(|d| matches!(d.kind, Request::Poll(_))),
+            Request::Test(_) => false,
+        });
+        !(self.active && !self.blocked && !self.cleanup_uncertain && regular)
+    }
+
+    /// Keep polling and cleanup scheduled even when they do not lock controls.
+    pub fn needs_timer(&self) -> bool {
+        self.busy() || (self.active && !self.blocked && !self.cleanup_uncertain && self.last_poll.is_some())
+    }
+
+    fn polling_failed_at(&self, selected: i32, now: Instant) -> bool {
+        selected & CONTROLLER_MASK != 0 && (self.blocked || self.cleanup_uncertain
+            || self.observed_at.is_some_and(|at| !fresh_at(at, now))
+            || self.pending.as_ref().is_some_and(|p| {
+                let limit = match p.kind {
+                    Request::Poll(_) => INPUT_AGE,
+                    Request::Warm if self.deferred.as_ref().is_some_and(|d| matches!(d.kind, Request::Poll(_))) => START_LIMIT,
+                    _ => return false,
+                };
+                now.checked_duration_since(p.started).map_or(true, |age| age > limit)
+            }))
+    }
+
+    /// A selected controller must not silently continue after failure or expiry.
+    pub fn polling_failed(&self, selected: i32) -> bool {
+        self.polling_failed_at(selected, Instant::now())
+    }
+
+    fn take_observation_at(&mut self, now: Instant) -> Option<(f64, Instant)> {
+        if self.observed_at.is_some_and(|at| !fresh_at(at, now)) {
+            self.fail_poll(true);
+            return None;
+        }
+        let (value, at) = self.input.take()?;
+        if self.observed_at != Some(at) || !fresh_at(at, now) || !value.is_finite()
+            || !(-1.0..=1.0).contains(&value)
+        {
+            self.fail_poll(!fresh_at(at, now));
+            return None;
+        }
+        Some((value, at))
+    }
+
+    /// Consume a verified sample once, preserving the original request time.
+    pub fn take_observation(&mut self) -> Option<(f64, Instant)> {
+        self.take_observation_at(Instant::now())
+    }
+
+    /// Compatibility for callers that do not need the observation timestamp.
     pub fn take_input(&mut self) -> Option<f64> {
-        self.input.take().and_then(|(value, at)| (at.elapsed() <= INPUT_AGE).then_some(value))
+        self.take_observation().map(|(value, _)| value)
     }
 
     pub fn stop(&mut self, ui: &DeskWindow) {
@@ -619,7 +724,95 @@ impl Drop for Devices {
 
 #[cfg(test)]
 mod control_map_tests {
-    use super::{Binding, Control, Devices};
+    use super::{read_value, Binding, Control, Deferred, Devices, Pending, Request, INPUT_AGE, START_LIMIT};
+    use serde_json::json;
+    use std::time::Instant;
+
+    #[test]
+    fn controller_results_require_every_selected_source_and_preserve_zero() {
+        let selected = (1 << 4) | (1 << 13);
+        let good = json!({"value": 0.0, "states": [[4, "connected"], [13, "connected"]]});
+        assert_eq!(read_value(&good, selected), Some(0.0));
+        assert_eq!(read_value(&good, 1 << 4), None);
+        for bad in [
+            json!({"value": null, "states": [[4, "connected"], [13, "unavailable"]]}),
+            json!({"value": false, "states": [[4, "connected"], [13, "connected"]]}),
+            json!({"value": 0.0, "states": [[4, "connected"], [4, "connected"]]}),
+            json!({"value": 0.0, "states": [[4, "connected"]]}),
+            json!({"value": 1.1, "states": [[4, "connected"], [13, "connected"]]}),
+            json!({"value": 0.0, "states": [[4, "connected"], [13, "connected"]], "extra": true}),
+        ] {
+            assert_eq!(read_value(&bad, selected), None);
+        }
+        assert_eq!(read_value(&good, selected | 1), None);
+    }
+
+    #[test]
+    fn first_failure_expiry_and_cleanup_never_hide_as_no_sample() {
+        let now = Instant::now();
+        let mut devices = Devices::default();
+        let selected = (1 << 4) | 1;
+        devices.active = true;
+        devices.pending = Some(Pending { id: 1, started: now, kind: Request::Poll(selected) });
+        assert!(!devices.polling_failed_at(selected, now));
+        assert!(devices.polling_failed_at(selected, now + INPUT_AGE + std::time::Duration::from_millis(1)));
+        devices.fail_poll(false);
+        assert!(devices.polling_failed_at(selected, now));
+        assert!(!devices.polling_failed_at(1, now));
+        devices.blocked = false;
+        devices.cleanup_uncertain = true;
+        assert!(devices.polling_failed_at(selected, now));
+        assert!(!devices.polling_failed_at(0, now));
+        devices.cleanup_uncertain = false;
+        devices.observed_at = Some(now);
+        assert!(!devices.polling_failed_at(selected, now + INPUT_AGE));
+        assert!(devices.polling_failed_at(selected, now + INPUT_AGE + std::time::Duration::from_millis(1)));
+        assert!(devices.take_observation_at(now + INPUT_AGE + std::time::Duration::from_millis(1)).is_none());
+        assert!(devices.polling_failed_at(selected, now));
+    }
+
+    #[test]
+    fn observation_is_single_use_and_retains_request_time() {
+        let started = Instant::now();
+        let mut devices = Devices::default();
+        devices.observed_at = Some(started);
+        devices.input = Some((0.0, started));
+        assert_eq!(devices.take_observation_at(started), Some((0.0, started)));
+        assert_eq!(devices.take_observation_at(started), None);
+        assert!(!devices.polling_failed_at(1 << 4, started));
+        devices.input = Some((0.5, started));
+        assert_eq!(devices.take_observation_at(started).map(|(v, _)| v), Some(0.5));
+        devices.input = Some((0.0, started));
+        devices.observed_at = None;
+        assert_eq!(devices.take_observation_at(started), None);
+        assert!(devices.polling_failed_at(1 << 4, started));
+    }
+
+    #[test]
+    fn only_live_polling_and_its_warmup_leave_controls_unlocked() {
+        let now = Instant::now();
+        let mut devices = Devices::default();
+        devices.active = true;
+        devices.pending = Some(Pending { id: 1, started: now, kind: Request::Warm });
+        devices.deferred = Some(Deferred { op: "devices_poll", params: json!({}), kind: Request::Poll(1 << 4) });
+        assert!(devices.busy() && devices.needs_timer());
+        assert!(!devices.blocks_controls());
+        assert!(!devices.polling_failed_at(1 << 4, now + START_LIMIT));
+        assert!(devices.polling_failed_at(1 << 4, now + START_LIMIT + std::time::Duration::from_millis(1)));
+        devices.deferred = Some(Deferred { op: "devices_test", params: json!({}), kind: Request::Test(4) });
+        assert!(devices.blocks_controls());
+        devices.pending = Some(Pending { id: 2, started: now, kind: Request::Test(4) });
+        assert!(devices.blocks_controls());
+        devices.pending = Some(Pending { id: 3, started: now, kind: Request::Poll(1 << 4) });
+        assert!(!devices.blocks_controls());
+        devices.active = false;
+        assert!(devices.blocks_controls());
+        devices.active = true;
+        devices.blocked = true;
+        assert!(devices.blocks_controls());
+        devices.pending = None;
+        assert!(!devices.busy() && !devices.needs_timer());
+    }
 
     #[test]
     fn accepts_only_explicit_canonical_controls() {

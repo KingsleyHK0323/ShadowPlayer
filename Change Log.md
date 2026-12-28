@@ -1,6 +1,6 @@
 # Change Log
 
-## Snapshot 1.1.1 — Unpublished source-development candidate
+## Snapshot 1.1.1 — Unpublished source-development candidate <!-- OpenAI-Codex_native111_docs_k -->
 
 - Add candidate device calibration controls with reverse direction, advanced range settings and explicit apply or discard of drafts before use. <!-- OpenAI-Codex_native111_docs_j -->
 - Carry bounded, masked RGB frames through the local monitor pipe for authorized live analysis. Synthetic JSON and RGB comparisons measure decoding and analysis only and do not establish capture rate or game performance. <!-- OpenAI-Codex_native111_docs_j -->
@@ -19,11 +19,11 @@
 - Require explicit backup acknowledgement for eligible Windows upgrades, including silent setup. Check the expected Linux installation tree before replacement. Limit first-use reset to recognized current-account app state, with a cancel option and a reminder to back up separately.
 - Recheck local update permissions and profile identity around pending actions. Keep update checking, download and installer handoff separately confirmed.
 - Bind workspace operations to the selected root identity. Show the disk version for conflict review, protect file and record drafts, and retain explicit database creation controls.
-- Clarify Teach input sources and independent keyboard and pointer holds. Add first-run guidance, control states and status details. Measure synthetic frame-analysis cost separately from capture, I/O and display. No real-game frame rate or acceptance result is established. <!-- OpenAI-Codex_native111_docs_f -->
+- Clarify Teach input sources, independent keyboard and pointer holds, and the first valid input that replaces existing samples. Pause on failed or expired controller input or overlapping nonzero manual and controller input. Measure synthetic frame-analysis cost separately from capture, I/O and display. No real-game frame rate or acceptance result is established. <!-- OpenAI-Codex_native111_docs_f -->
 - Require fresh input to start recording or resume Teach. A verified release can record neutral. Bind controller axes, direction hats or button pairs before teaching.
 - Group recorded sources and retain exact per-row provenance in the opt-in v5 learning ZIP export. Keep older ZIPs readable without restoring permissions.
-- Protect unsaved workspace drafts when switching or closing. Reject stale monitor frames and require separate update check, download and launch consent.
-- The planned native journey uses synthetic actions. Human use, physical devices, external games and 360 Hz performance remain unverified. <!-- OpenAI-Codex_native111_learning_docs -->
+- Show bounded public before-and-after values for completed workspace steps, newest first. Retain the draft when a save response cannot be verified. Keep unsubmitted changes out of completed steps. Protect drafts when switching or closing.
+- Keep controller guidance and the notice consistent across English (US/UK), Traditional Chinese (Hong Kong/Taiwan) and Simplified Chinese (China). Language preference storage remains separate from notice consent and network permission. Reject stale monitor frames and require separate update check, download and launch consent. The planned native journey uses synthetic actions. Human use, physical devices, external games and 360 Hz performance remain unverified. AI assist remains Coming soon. <!-- OpenAI-Codex_native111_learning_docs -->
 
 ## 2026-12-28 — Snapshot Version 1.1.0
 

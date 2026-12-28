@@ -1,0 +1,124 @@
+"""Static language wiring checks. OpenAI-Codex_LanguageEntry."""
+
+from pathlib import Path
+import re
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[3]
+UI = ROOT / "src/rust/desktop/ui"
+SHELL = ROOT / "src/rust/desktop/src/shell.rs"
+TOKENS = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/|[{}]', re.S)
+
+
+def strip_comments(text):
+    return TOKENS.sub(
+        lambda match: " " if match.group().startswith(("//", "/*")) else match.group(),
+        text,
+    )
+
+
+def blocks(text, pattern):
+    """Return balanced bodies, ignoring braces in strings and comments."""
+    result = []
+    for match in re.finditer(pattern, text):
+        depth = 1
+        for token in TOKENS.finditer(text, match.end()):
+            value = token.group()
+            if value == "{":
+                depth += 1
+            elif value == "}":
+                depth -= 1
+                if not depth:
+                    result.append(text[match.end():token.start()])
+                    break
+        else:
+            raise AssertionError("Unclosed structural block")
+    return result
+
+
+def one_block(text, pattern):
+    found = blocks(text, pattern)
+    if len(found) != 1:
+        raise AssertionError(f"Expected one structural block, found {len(found)}")
+    return found[0]
+
+
+def read_ui(name):
+    return strip_comments((UI / name).read_text(encoding="utf-8-sig"))
+
+
+class NativeLanguageActionsTests(unittest.TestCase):
+    def test_slint_never_assigns_language(self):
+        files = sorted(UI.rglob("*.slint"))
+        self.assertTrue(files)
+        assignment = re.compile(r"\b(?:Desk|[\w-]+)\s*\.\s*lang\s*(?:=(?!=)|[+*/-]=)")
+        for path in files:
+            with self.subTest(file=path.relative_to(UI)):
+                text = strip_comments(path.read_text(encoding="utf-8-sig"))
+                code = re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
+                self.assertIsNone(assignment.search(code))
+
+    def test_shared_choices_route_once_and_keep_selected_state(self):
+        settings = read_ui("settings.slint")
+        choices = one_block(settings, r"\bcomponent\s+LanguageChoices\b[^{]*\{")
+        choose = one_block(choices, r"\bfunction\s+choose\s*\([^)]*\)\s*\{")
+        self.assertEqual(len(re.findall(r'\bDesk\s*\.\s*action\s*\(\s*"language"\s*,', choose)), 1)
+        self.assertRegex(choose, r"\blanguage\s*!=\s*Desk\s*\.\s*lang\b")
+        self.assertNotRegex(choose, r"\bDesk\s*\.\s*lang\s*=(?!=)")
+        self.assertNotRegex(choose, r'\bDesk\s*\.\s*action\s*\(\s*"(?:preferences|updates|accept)"')
+        actions = blocks(choices, r"\bSettingsAction\s*\{")
+        self.assertEqual(len(actions), 5)
+        seen = set()
+        for action in actions:
+            selected = re.search(r"\bselected\s*:\s*Desk\s*\.\s*lang\s*==\s*(\d+)", action)
+            activated = one_block(action, r"\bactivated\s*=>\s*\{")
+            call = re.search(r"\broot\s*\.\s*choose\s*\(\s*(\d+)\s*\)", activated)
+            self.assertIsNotNone(selected)
+            self.assertIsNotNone(call)
+            self.assertEqual(selected.group(1), call.group(1))
+            self.assertEqual(len(re.findall(r"\broot\s*\.\s*choose\s*\(", activated)), 1)
+            seen.add(int(call.group(1)))
+        self.assertEqual(seen, set(range(5)))
+        for name in ("settings.slint", "consent.slint"):
+            with self.subTest(entry=name):
+                text = read_ui(name)
+                self.assertRegex(text, r"\bLanguageChoices\s*\{")
+        control = one_block(settings, r"\bcomponent\s+SettingsAction\b[^{]*\{")
+        clicked = one_block(control, r"\bclicked\s*=>\s*\{")
+        released = one_block(control, r"\bkey-released\s*\([^)]*\)\s*=>\s*\{")
+        pressed = one_block(control, r"\bkey-pressed\s*\([^)]*\)\s*=>\s*\{")
+        for body in (clicked, released):
+            self.assertEqual(len(re.findall(r"\broot\s*\.\s*activated\s*\(", body)), 1)
+        self.assertNotRegex(pressed, r"\broot\s*\.\s*activated\s*\(")
+        self.assertRegex(released, r"\bdown-key\b")
+
+    def test_header_and_controller_validate_language(self):
+        main = read_ui("main.slint")
+        header_choices = []
+        for body in blocks(main, r"\bDeskButton\s*\{"):
+            if re.search(r"\broot\s*\.\s*choose_language\s*\(", body):
+                header_choices.append(body)
+        self.assertEqual(len(header_choices), 5)
+        seen = set()
+        for body in header_choices:
+            choice = re.search(r"\broot\s*\.\s*choose_language\s*\(\s*(\d+)\s*\)", body)
+            selected = re.search(r"\bselected\s*:\s*Desk\s*\.\s*lang\s*==\s*(\d+)", body)
+            self.assertIsNotNone(choice)
+            self.assertIsNotNone(selected)
+            self.assertEqual(choice.group(1), selected.group(1))
+            seen.add(int(choice.group(1)))
+        self.assertEqual(seen, set(range(5)))
+        header = one_block(main, r"\bfunction\s+choose_language\s*\([^)]*\)\s*\{")
+        self.assertEqual(len(re.findall(r'\bDesk\s*\.\s*action\s*\(\s*"language"\s*,', header)), 1)
+        shell = strip_comments(SHELL.read_text(encoding="utf-8-sig"))
+        branch = one_block(shell, r'\bif\s+op\s*==\s*"language"\s*\{')
+        self.assertRegex(branch, r"\.parse\s*::\s*<\s*i32\s*>\s*\(")
+        self.assertRegex(branch, r"\(\s*0\s*\.\.\s*5\s*\)\s*\.contains\s*\(\s*&\s*lang\s*\)")
+        self.assertRegex(branch, r"\blang\s*!=\s*desk\s*\.\s*get_lang\s*\(")
+        self.assertRegex(branch, r"\bdesk\s*\.\s*set_lang\s*\(\s*lang\s*\)")
+        self.assertRegex(branch, r'\bself\s*\.\s*profile\s*\.\s*handle\s*\(\s*ui\s*,\s*"language"')
+
+
+if __name__ == "__main__":
+    unittest.main()

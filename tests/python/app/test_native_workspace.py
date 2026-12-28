@@ -33,6 +33,55 @@ class NativeWorkspaceTests(unittest.TestCase):
         listing = self.action("files")
         return self.action("file_open", str(listing["files"].index(name)))
 
+    # OpenAI-Codex_StepMetrics: Project only the selected game's safe Step values.
+    def test_step_changes_include_same_length_jsonl_without_private_values(self):
+        file = self.first / "private-file.jsonl"
+        initial = '{"count":1,"password":"secret-before","name":"private-before"}\n'
+        edited = '{"count":2,"password":"secret-afterx","name":"private-afterx"}\n'
+        self.assertEqual(len(initial.encode("utf-8")), len(edited.encode("utf-8")))
+        file.write_bytes(initial.encode("utf-8"))
+        self.open_file(self.first, file.name)
+        result = self.action("edit", edited)
+        changes = result["step_changes"]
+        self.assertEqual(len(changes), len(result["steps"]))
+        change = changes[-1]
+        self.assertEqual(change["number"], int(result["steps"][-1].split(":", 1)[0]))
+        self.assertEqual(change["kind"], "jsonl_text")
+        self.assertEqual(change["before"], [True, 1, len(initial.encode("utf-8")), 1])
+        self.assertEqual(change["after"], [True, 1, len(edited.encode("utf-8")), 1])
+        self.assertEqual(change["fields"], [["$[0].count", 1, 2]])
+        self.assertTrue(change["limited"])
+        encoded = json.dumps(changes)
+        for private in ("password", "secret-before", "secret-afterx", "private-before", "private-afterx", file.name):
+            self.assertNotIn(private, encoded)
+        self.assertEqual(file.read_bytes(), initial.encode("utf-8"))
+        unchanged = self.action("edit", edited)
+        self.assertFalse(unchanged["changed"])
+        self.assertEqual(unchanged["step_changes"], changes)
+        discarded = self.action("discard", confirmed=True)
+        self.assertEqual(discarded["step_changes"], changes)
+
+    def test_step_changes_limit_fields_and_remain_separate_by_game(self):
+        first = self.first / "data.json"
+        second = self.second / "data.json"
+        first.write_bytes(b'{"count":1,"score":1,"x":1,"y":1}')
+        second.write_bytes(b'{"count":4}')
+        self.open_file(self.first, first.name)
+        edited = self.action("edit", '{"count":2,"score":2,"x":2,"y":2}')
+        change = edited["step_changes"][-1]
+        self.assertEqual(change["fields"], [["$.count", 1, 2], ["$.score", 1, 2], ["$.x", 1, 2]])
+        self.assertTrue(change["limited"])
+        self.action("discard", confirmed=True)
+        opened = self.open_file(self.second, second.name)
+        self.assertEqual(opened["step_changes"], [])
+        other = self.action("edit", '{"count":5}')
+        self.assertEqual(other["step_changes"][-1]["fields"], [["$.count", 4, 5]])
+        self.assertFalse(other["step_changes"][-1]["limited"])
+        self.action("discard", confirmed=True)
+        restored = self.action("root_switch", "0")
+        self.assertEqual(restored["step_changes"], edited["step_changes"])
+        self.assertEqual(restored["steps"], edited["steps"])
+
     def test_roots_are_independent_and_dirty_navigation_is_rejected(self):
         (self.first / "data.json").write_text('{"count": 1}\n', encoding="utf-8")
         (self.second / "data.json").write_text('{"count": 2}\n', encoding="utf-8")
@@ -137,6 +186,9 @@ class NativeWorkspaceTests(unittest.TestCase):
         updated = self.action("record_save", json.dumps(fields), confirmed=True)
         self.assertTrue(updated["changed"])
         self.assertEqual(json.loads(updated["document"]), fields)
+        self.assertEqual(updated["step_changes"][-1]["kind"], "sqlite_row")
+        self.assertEqual(updated["step_changes"][-1]["fields"], [["$.payload.count", 1, 2]])
+        self.assertEqual(same["step_changes"], created["step_changes"])
         deleted = self.action("record_delete", confirmed=True)
         self.assertEqual(deleted["records"], [])
         self.assertTrue(any("database_row_delete" in step for step in deleted["steps"]))

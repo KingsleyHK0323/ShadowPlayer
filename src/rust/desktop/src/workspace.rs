@@ -15,6 +15,10 @@ use std::rc::Rc;
 #[path = "workspace_transfer.rs"]
 mod transfer;
 
+// OpenAI-Codex_StepDisplay
+#[path = "workspace_steps.rs"]
+mod step_changes;
+
 const MAX_DOCUMENT: usize = 4 * 1024 * 1024;
 const MAX_PATH: usize = 4096;
 const MAX_ROWS: usize = 2048;
@@ -29,6 +33,8 @@ struct Snapshot {
     file_name: String,
     document: String,
     steps: Vec<String>,
+    #[serde(default)]
+    step_changes: Option<Value>,
     records: Vec<String>,
     record_index: i32,
     record_page: i32,
@@ -192,6 +198,12 @@ fn recovery_file_index(previous: &Snapshot, reopened: &Snapshot, file: &str) -> 
 fn same_document(previous: &Snapshot, reopened: &Snapshot, file: &str) -> bool {
     same_root(previous, reopened) && previous.file_name == file
         && reopened.file_name == file && reopened.file_index >= 0
+}
+
+// A successful save reply must still describe the submitted document and text.
+fn save_reply_matches(previous: Option<&Snapshot>, next: &Snapshot, draft: &str) -> bool {
+    previous.is_some_and(|old| same_document(old, next, &old.file_name))
+        && same_editor_text(&next.file_name, &next.document, draft)
 }
 
 fn valid_rows(rows: &Value) -> bool {
@@ -598,7 +610,7 @@ impl Workspace {
         if let Some(snapshot) = self.snapshot.as_ref() {
             let desk = ui.global::<Desk>();
             let lang = desk.get_lang();
-            let labels: Vec<String> = snapshot.steps.iter().map(|raw| step_text(lang, raw)).collect();
+            let labels = step_changes::labels(lang, &snapshot.steps, snapshot.step_changes.as_ref());
             desk.set_steps(string_model(&labels));
         }
     }
@@ -1348,22 +1360,19 @@ impl Workspace {
                 return;
             }
         }
-        // Saving must refer to the same selected file. A no-op may only
-        // differ in JSON/JSONL newline representation, never in content.
-        if pending.op == "save" && !self.snapshot.as_ref()
-            .is_some_and(|old| same_document(old, &snapshot, &old.file_name))
+        // Both changed and no-op replies must match the submitted draft.
+        if pending.op == "save"
+            && !save_reply_matches(self.snapshot.as_ref(), &snapshot, &pending.draft)
         {
             self.worker.cancel();
             self.invalidate(ui);
-            self.failed(ui);
-            return;
-        }
-        if pending.op == "save" && !snapshot.changed
-            && !same_editor_text(&snapshot.file_name, &snapshot.document, &pending.draft)
-        {
-            self.worker.cancel();
-            self.invalidate(ui);
-            self.failed(ui);
+            let lang = ui.global::<Desk>().get_lang();
+            set_status(ui, true, tr(lang,
+                "The save response could not be verified. Your draft is retained. Check the file before reopening.",
+                "The save response could not be verified. Your draft is retained. Check the file before reopening.",
+                "無法核實儲存回覆。草稿已保留，重新開啟前請先核對檔案。",
+                "無法核實儲存回覆。草稿已保留，重新開啟前請先核對檔案。",
+                "无法核实保存回执。草稿已保留，重新打开前请先核对文件。"));
             return;
         }
         let record_change = if matches!(pending.op.as_str(), "record-create" | "record-save" | "record-delete") {
@@ -1785,6 +1794,58 @@ mod tests {
         assert!(workspace.trained.is_some());
         assert!(workspace.trained_origin.is_none());
         assert!(workspace.handoff_origin.is_none());
+    }
+
+    #[test]
+    fn step_details_accept_legacy_and_bound_local_snapshots() {
+        let mut example = json!({
+            "roots": ["/game"], "root_index": 0, "files": ["data.json"],
+            "file_index": 0, "file_name": "data.json", "document": "{}",
+            "steps": ["7: save_text | data.json | saved"], "records": [],
+            "record_index": -1, "record_page": 0, "more_records": false,
+            "can_save": false, "dirty": false, "workspace_path": "/game",
+            "root_token": "a".repeat(64), "changed": false
+        });
+        let legacy: Snapshot = serde_json::from_value(example.clone()).unwrap();
+        assert!(legacy.step_changes.is_none());
+        assert!(!step_changes::labels(0, &legacy.steps, None)[0].contains('\n'));
+        example["step_changes"] = json!([{
+            "number": 7, "kind": "json_text",
+            "before": [true, 1, 2, 1], "after": [true, 1, 3, 1],
+            "fields": [["$.score", 1, 2]], "limited": false
+        }]);
+        let current: Snapshot = serde_json::from_value(example.clone()).unwrap();
+        assert!(valid_snapshot(&current));
+        let rendered = step_changes::labels(0, &current.steps, current.step_changes.as_ref());
+        assert!(rendered[0].contains("\n$.score: 1 → 2"));
+        example["step_changes"][0]["number"] = json!(8);
+        let mismatched: Snapshot = serde_json::from_value(example).unwrap();
+        let rendered = step_changes::labels(0, &mismatched.steps, mismatched.step_changes.as_ref());
+        assert!(!rendered[0].contains('\n'));
+    }
+
+    #[test]
+    fn save_reply_requires_same_document_and_submitted_text() {
+        let original: Snapshot = serde_json::from_value(json!({
+            "roots": ["/game"], "root_index": 0, "files": ["data.json"],
+            "file_index": 0, "file_name": "data.json", "document": "{\n}",
+            "steps": [], "records": [], "record_index": -1, "record_page": 0,
+            "more_records": false, "can_save": false, "dirty": false,
+            "workspace_path": "/game", "root_token": "a".repeat(64), "changed": false
+        })).unwrap();
+        for changed in [false, true] {
+            let mut reply = original.clone();
+            reply.changed = changed;
+            assert!(save_reply_matches(Some(&original), &reply, "{\r\n}"));
+            assert!(!save_reply_matches(None, &reply, "{\n}"));
+            assert!(!save_reply_matches(Some(&original), &reply, "{\"other\":1}"));
+            reply.root_token = "b".repeat(64);
+            assert!(!save_reply_matches(Some(&original), &reply, "{\n}"));
+            reply = original.clone();
+            reply.changed = changed;
+            reply.file_name = "other.json".into();
+            assert!(!save_reply_matches(Some(&original), &reply, "{\n}"));
+        }
     }
 
     #[test]

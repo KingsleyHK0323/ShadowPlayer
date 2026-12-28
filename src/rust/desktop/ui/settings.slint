@@ -79,10 +79,11 @@ export component SettingsHeading inherits Text {
 export component LanguageChoices inherits VerticalLayout {
     spacing: 5px;
     callback chosen();
-    // Apply the visible language immediately before notifying the profile controller.
+    // OpenAI-Codex_LanguageEntry: Let the controller apply the language.
     function choose(language: int) {
-        Desk.lang = language;
-        Desk.action("language", "\{language}");
+        if (language != Desk.lang) {
+            Desk.action("language", "\{language}");
+        }
         root.chosen();
     }
     SettingsAction {
@@ -154,13 +155,7 @@ export component SettingsPage inherits Rectangle {
             spacing: 10px;
             SettingsHeading { text: Desk.tx("Settings", "Settings", "設定", "設定", "设置"); }
             SettingsHeading { text: Desk.tx("Language", "Language", "語言", "語言", "语言"); }
-            LanguageChoices {
-                chosen => {
-                    if (Desk.remember-preferences && Desk.profile-ready && !Desk.busy) {
-                        Desk.action("preferences", Desk.preference-payload(true));
-                    }
-                }
-            }
+            LanguageChoices {}
             Rectangle { height: 1px; background: #26323b; }
             SettingsHeading { text: Desk.tx("Preference storage", "Preference storage", "偏好設定儲存", "偏好設定儲存", "偏好设置存储"); }
             SettingsText {

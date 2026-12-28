@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -62,6 +63,113 @@ def _root_token(root):
              and root.resolve(strict=True) == root)
     identity = f"shadowplayer-native-root/1|{device}|{inode}".encode("ascii")
     return hashlib.sha256(identity).hexdigest()
+
+
+# OpenAI-Codex_StepMetrics: Project only bounded, already-sanitised Step snapshots.
+_STEP_FIELD = re.compile(r"\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[[0-9]+\]){1,12}", re.ASCII)
+_STEP_LINE = re.compile(r"\$\[line ([1-9][0-9]{0,6})\](.*)", re.ASCII)
+_STEP_KINDS = frozenset({"json_text", "jsonl_text", "sqlite_row", "file", "paths"})
+
+
+def _step_field(value, kind):
+    if type(value) is not steps.StepValue or value.kind not in ("number", "boolean", "null"):
+        return None
+    if type(value.path) is not str or steps._validate_value_path(value.path, kind, value.kind) is None:
+        return None
+    path = value.path
+    if kind == "jsonl_text":
+        # The history uses one-based line labels. Project them as zero-based indices.
+        line = _STEP_LINE.fullmatch(path)
+        if line is None:
+            return None
+        path = f"$[{int(line[1]) - 1}]{line[2]}"
+    if (len(path) > 64 or _STEP_FIELD.fullmatch(path) is None
+            or any(steps._is_sensitive_token(key) for key in re.findall(r"\.([A-Za-z_][A-Za-z0-9_]*)", path))):
+        return None
+    scalar = value.value
+    if value.kind == "number":
+        if type(scalar) is int:
+            if abs(scalar) > 1_000_000_000_000:
+                return None
+        elif type(scalar) is float:
+            if not math.isfinite(scalar) or abs(scalar) > 1_000_000_000_000:
+                return None
+        else:
+            return None
+    elif value.kind == "boolean":
+        if type(scalar) is not bool:
+            return None
+    elif scalar is not None:
+        return None
+    return path, value.kind, scalar
+
+
+def _step_fields(snapshot):
+    values, seen = {}, set()
+    limited = len(snapshot.values) > steps.MAX_DETAILS
+    for item in snapshot.values[:steps.MAX_DETAILS]:
+        field = _step_field(item, snapshot.kind)
+        if field is None:
+            limited = True
+            continue
+        path, kind, value = field
+        if path in seen:
+            values.pop(path, None)
+            limited = True
+            continue
+        seen.add(path)
+        values[path] = (kind, value)
+    return values, limited
+
+
+def _step_metrics(snapshot):
+    limited = False
+    present = snapshot.present
+    if type(present) is not bool:
+        present, limited = False, True
+    count = snapshot.count
+    if type(count) is not int or count < 0:
+        count, limited = 0, True
+    elif count > 1_000_000:
+        count, limited = 1_000_000, True
+    metrics = []
+    for value in (snapshot.size_bytes, snapshot.line_count):
+        if value is not None and (type(value) is not int or not 0 <= value <= (1 << 63) - 1):
+            value, limited = None, True
+        metrics.append(value)
+    return [present, count, *metrics], limited
+
+
+def _step_change(item):
+    before, after = item.before, item.after
+    _require(type(item.number) is int and 0 < item.number <= (1 << 64) - 1
+             and before.kind in _STEP_KINDS and before.kind == after.kind)
+    before_metrics, before_limited = _step_metrics(before)
+    after_metrics, after_limited = _step_metrics(after)
+    old, old_limited = _step_fields(before)
+    new, new_limited = _step_fields(after)
+    limited = bool(before_limited or after_limited or old_limited or new_limited
+                   or before.hidden_paths or after.hidden_paths
+                   or before.omitted_count or after.omitted_count or before.paths or after.paths
+                   or before.valid_count is not None or after.valid_count is not None
+                   or before.invalid_count is not None or after.invalid_count is not None)
+    fields = []
+    for path in sorted(old.keys() | new.keys()):
+        if path not in old or path not in new:
+            limited = True
+            continue
+        old_kind, old_value = old[path]
+        new_kind, new_value = new[path]
+        if old_kind == new_kind and old_value == new_value:
+            continue
+        if len(fields) == 3:
+            limited = True
+            continue
+        fields.append([path, old_value, new_value])
+    if not fields and (before.changed or after.changed) and before.kind in ("json_text", "jsonl_text", "sqlite_row"):
+        limited = True
+    return {"number": item.number, "kind": before.kind, "before": before_metrics,
+            "after": after_metrics, "fields": fields, "limited": limited}
 
 
 def _row_document(row):
@@ -245,7 +353,7 @@ class NativeWorkspace:
         history = ()
         if self._root_index >= 0:
             try:
-                history = self._history.for_game(store.game_identity(self._roots[self._root_index]))
+                history = self._history.for_game(store.game_identity(self._roots[self._root_index]))[-500:]
             except (OSError, ValueError):
                 pass
         result = {
@@ -256,6 +364,7 @@ class NativeWorkspace:
             "file_name": name,
             "document": document,
             "steps": [f"{item.number}: {item.action} | {item.target} | {item.scope}" for item in history],
+            "step_changes": [_step_change(item) for item in history],
             "records": records,
             "record_index": record_index,
             "record_page": self._page,
