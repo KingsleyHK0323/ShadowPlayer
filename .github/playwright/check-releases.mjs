@@ -108,7 +108,7 @@ function verifySeed(seed) {
   }
   check(historyAssets.size === latestAssets.size, "History asset count disagrees.");
   const change = seed.changes.releases.find((item) => item.tag === seed.latest.tag);
-  check(change && change.publishedAt === seed.latest.publishedAt && isDate(change.publishedAt)
+  check(change && change.url === seed.latest.url && change.publishedAt === seed.latest.publishedAt && isDate(change.publishedAt)
     && typeof change.summary === "string" && change.summary.trim() && Array.isArray(change.commits),
   "Latest release has no matching readable change record.");
 
@@ -247,8 +247,19 @@ async function previewServer(root) {
 async function assertView(page, seed, dictionary, base, label) {
   const expectsFinalStatus = seed.latest.channel === "snapshot"
     || (seed.latest.channel === "release" && seed.latest.tag === "v1.0.0" && seed.latest.version === "1.0.0");
-  await page.waitForFunction(() => ["[data-release-current]", "[data-release-tests]", "[data-release-history]", "[data-release-documents]", "[data-release-feed]", "[data-release-sbom]"]
-    .every((selector) => { const node = document.querySelector(selector); return node && !node.hidden; }), null, { timeout: 18000 });
+  try {
+    await page.waitForFunction(() => ["[data-release-current]", "[data-release-tests]", "[data-release-history]", "[data-release-documents]", "[data-release-feed]", "[data-release-sbom]"]
+      .every((selector) => { const node = document.querySelector(selector); return node && !node.hidden; }), null, { timeout: 18000 });
+  } catch (error) {
+    const state = await page.evaluate(() => ({
+      nodes: Object.fromEntries(["current", "tests", "history", "documents", "feed", "sbom"].map((key) => {
+        const node = document.querySelector("[data-release-" + key + "]");
+        return [key, node ? (node.hidden ? "hidden" : "shown") : "missing"];
+      })),
+      status: document.querySelector("[data-release-status]")?.textContent.trim() || ""
+    })).catch(() => null);
+    throw new Error(label + ": release readiness wait failed; " + JSON.stringify(state) + "; " + String(error));
+  }
   const view = await page.evaluate(() => {
     const current = document.querySelector("[data-release-current]");
     const tests = document.querySelector("[data-release-tests]");
@@ -556,7 +567,7 @@ function previewSnapshot110State(seed, version = "1.1.0") {
   Object.assign(latest, { tag, version, channel: "snapshot", url: REPO + "/releases/tag/" + tag, assets });
   const { schemaVersion, ...historyFields } = latest;
   Object.assign(row, historyFields);
-  Object.assign(change, { tag });
+  Object.assign(change, { tag, url: latest.url, publishedAt: latest.publishedAt });
   result.releases.releases = result.releases.releases.filter((item) => item === row || item.tag !== tag);
   result.changes.releases = result.changes.releases.filter((item) => item === change || item.tag !== tag);
   const setup = assets.find((asset) => asset.kind === "setup");
@@ -595,10 +606,15 @@ function metadataOverrides(seed) {
 
 async function previewStateCase(browser, base, seed, dictionary, name) {
   const context = await browser.newContext({ acceptDownloads: false });
+  const pageErrors = [];
   try {
+    console.log("START " + name);
     await guard(context, base);
     const page = await context.newPage();
     const responses = metadataOverrides(seed);
+    // Capture page failures alongside the case name if readiness fails.
+    page.on("pageerror", (error) => pageErrors.push(String(error)));
+    page.on("requestfailed", (request) => pageErrors.push(request.method() + " " + new URL(request.url()).pathname + ": " + (request.failure()?.errorText || "failed")));
     const root = new URL(base);
     await page.route("**/*", async (route) => {
       const request = route.request();
@@ -613,6 +629,8 @@ async function previewStateCase(browser, base, seed, dictionary, name) {
     await layoutLocaleAndKeys(page, seed, dictionary, base, name);
     passed += 1;
     console.log("PASS " + name);
+  } catch (error) {
+    throw new Error(name + ": " + String(error) + "; page errors: " + JSON.stringify(pageErrors.slice(-8)));
   } finally { await context.close(); }
 }
 
