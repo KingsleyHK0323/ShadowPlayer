@@ -2,6 +2,7 @@
 //!
 //! OpenAI-Codex_native111_workspace
 //! OpenAI-Codex_SourceCode01
+//! OpenAI-Codex_WorkspaceFormsN
 //! OpenAI-Codex_WorkspaceStatus
 
 use crate::{messages::tr, worker::Worker, Desk, DeskWindow};
@@ -362,6 +363,28 @@ fn database_file(s: &Snapshot) -> bool {
         .is_some_and(|e| ["db", "sqlite", "sqlite3"].iter().any(|suffix| e.eq_ignore_ascii_case(suffix)))
 }
 
+// OpenAI-Codex_WorkspaceFormsN: Classify only a selected, validated snapshot.
+fn document_kind(s: &Snapshot) -> i32 {
+    if database_file(s) { return 2; }
+    if s.file_index >= 0 && Path::new(&s.file_name).extension().and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json") || e.eq_ignore_ascii_case("jsonl"))
+    { 1 } else { 0 }
+}
+
+fn created_form_matches(previous: Option<&Snapshot>, next: &Snapshot, op: &str, value: &str) -> bool {
+    let kind = match op { "new-json" => 1, "new-db" => 2, _ => return false };
+    next.changed && matches!(next.warning.as_deref(), None | Some("step_unavailable")) && document_kind(next) == kind
+        && next.file_name == value && previous.is_some_and(|old| same_root(old, next))
+}
+
+fn draft_target_allowed(snapshot: Option<&Snapshot>, record_dirty: bool) -> bool {
+    match snapshot.map_or(0, document_kind) {
+        1 => !record_dirty,
+        2 => true,
+        _ => false,
+    }
+}
+
 // OpenAI-Codex_WorkspaceBridge: compare editor newlines without changing stored text.
 fn same_editor_text(file: &str, left: &str, right: &str) -> bool {
     if left == right { return true; }
@@ -545,9 +568,7 @@ impl Workspace {
             return matches!(op, "root-open" | "root-create" | "load" | "export");
         };
         let index = value.parse::<usize>().ok();
-        let database = s.file_index >= 0 && Path::new(&s.file_name).extension()
-            .and_then(|e| e.to_str()).is_some_and(|e|
-                ["db", "sqlite", "sqlite3"].iter().any(|suffix| e.eq_ignore_ascii_case(suffix)));
+        let database = database_file(s);
         match op {
             "root-switch" => index.is_some_and(|i| i < s.roots.len()),
             "file-open" => index.is_some_and(|i| i < s.files.len()),
@@ -568,10 +589,7 @@ impl Workspace {
     }
 
     fn text_editable(&self) -> bool {
-        self.snapshot.as_ref().is_some_and(|s| {
-            s.file_index >= 0 && Path::new(&s.file_name).extension().and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("json") || e.eq_ignore_ascii_case("jsonl"))
-        })
+        self.snapshot.as_ref().is_some_and(|s| document_kind(s) == 1)
     }
 
     fn editable(&self) -> bool {
@@ -655,6 +673,7 @@ impl Workspace {
         desk.set_files(string_model(&s.files));
         desk.set_file_index(s.file_index);
         desk.set_file_name(s.file_name.as_str().into());
+        desk.set_file_kind(document_kind(s));
         desk.set_document(self.draft.as_str().into());
         self.refresh_language(ui);
         desk.set_records(string_model(&s.records));
@@ -866,7 +885,7 @@ impl Workspace {
                 ui.global::<Desk>().set_confirming(false);
             }
             self.review_proof = None;
-            if self.editable() {
+            if self.editable() && draft_target_allowed(self.snapshot.as_ref(), ui.global::<Desk>().get_record_dirty()) {
                 let previously_oversized = self.draft.len() > MAX_DOCUMENT;
                 let desk = ui.global::<Desk>();
                 if !self.update_draft(value, desk.get_record_dirty()) {
@@ -1360,17 +1379,14 @@ impl Workspace {
             });
             return;
         }
-        if pending.op == "new-db" {
-            let valid = snapshot.changed && snapshot.file_index >= 0
-                && snapshot.file_name == pending.value && database_file(&snapshot)
-                && snapshot.warning.is_none()
-                && self.snapshot.as_ref().is_some_and(|old| same_root(old, &snapshot));
-            if !valid {
-                self.worker.cancel();
-                self.invalidate(ui);
-                self.failed(ui);
-                return;
-            }
+        let created_kind = match pending.op.as_str() { "new-json" => 1, "new-db" => 2, _ => 0 };
+        if created_kind != 0
+            && !created_form_matches(self.snapshot.as_ref(), &snapshot, &pending.op, &pending.value)
+        {
+            self.worker.cancel();
+            self.invalidate(ui);
+            self.failed(ui);
+            return;
         }
         // Both changed and no-op replies must match the submitted draft.
         if pending.op == "save"
@@ -1417,6 +1433,11 @@ impl Workspace {
             reset_record_draft(ui);
         }
         self.publish(ui);
+        if created_kind != 0 {
+            let desk = ui.global::<Desk>();
+            desk.set_created_form_kind(created_kind);
+            desk.set_created_form_revision(desk.get_created_form_revision().wrapping_add(1));
+        }
         if transfer_result.is_some() && ui.global::<Desk>().get_page() != 5 { return; }
         let warning = self.snapshot.as_ref().and_then(|s| s.warning.as_deref());
         set_status(ui, warning.is_some(), |lang| workspace_status(lang, changed, warning));
@@ -1958,6 +1979,43 @@ mod tests {
         let current = Pending { draft_revision: workspace.draft_revision, ..pending };
         assert!(!workspace.pending_draft_matches(&current, true));
         assert!(workspace.pending_draft_matches(&current, false));
+    }
+
+    #[test]
+    fn creation_acknowledges_only_the_selected_target_and_draft_kind() {
+        let old: Snapshot = serde_json::from_value(json!({
+            "roots": ["/game"], "root_index": 0, "files": ["data.JsOnL"],
+            "file_index": 0, "file_name": "data.JsOnL", "document": "{}",
+            "steps": [], "records": [], "record_index": -1, "record_page": 0,
+            "more_records": false, "can_save": false, "dirty": false,
+            "workspace_path": "/game", "root_token": "a".repeat(64), "changed": false
+        })).unwrap();
+        let mut next = old.clone();
+        next.changed = true;
+        assert_eq!(document_kind(&next), 1);
+        assert!(created_form_matches(Some(&old), &next, "new-json", "data.JsOnL"));
+        assert!(!created_form_matches(Some(&old), &next, "new-db", "data.JsOnL"));
+        assert!(!created_form_matches(Some(&old), &next, "new-json", "other.jsonl"));
+        assert!(draft_target_allowed(Some(&next), false));
+        assert!(!draft_target_allowed(Some(&next), true));
+        next.warning = Some("step_unavailable".into());
+        assert!(created_form_matches(Some(&old), &next, "new-json", "data.JsOnL"));
+        next.warning = Some("open_failed".into());
+        assert!(!created_form_matches(Some(&old), &next, "new-json", "data.JsOnL"));
+        next.warning = None;
+        next.changed = false;
+        assert!(!created_form_matches(Some(&old), &next, "new-json", "data.JsOnL"));
+        next.changed = true;
+        next.file_name = "data.Sqlite3".into();
+        next.files[0] = next.file_name.clone();
+        assert_eq!(document_kind(&next), 2);
+        assert!(created_form_matches(Some(&old), &next, "new-db", "data.Sqlite3"));
+        assert!(draft_target_allowed(Some(&next), true));
+        next.workspace_path = "/other".into();
+        assert!(!created_form_matches(Some(&old), &next, "new-db", "data.Sqlite3"));
+        next.file_index = -1;
+        assert_eq!(document_kind(&next), 0);
+        assert!(!draft_target_allowed(Some(&next), false));
     }
 
     #[test]

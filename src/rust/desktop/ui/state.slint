@@ -10,6 +10,9 @@ export global Desk {
     in-out property <int> key-rate: 60;
     in-out property <int> full-rate: 30;
     in-out property <int> samples: 0;
+    // OpenAI-Codex_WorkspaceFormsN: Shared training readiness.
+    in-out property <bool> training-ready: false;
+    in-out property <bool> samples-need-variety: false;
     in-out property <int> hits: 0;
     in-out property <int> rounds: 0;
     in-out property <int> source-index: -1;
@@ -59,6 +62,11 @@ export global Desk {
     in-out property <[string]> records: [];
     in-out property <int> root-index: -1;
     in-out property <int> file-index: -1;
+    // OpenAI-Codex_WorkspaceFormsN: Validated document kind and creation acknowledgement.
+    // Kind 0 is none, 1 is text and 2 is a database.
+    in-out property <int> file-kind: 0;
+    in-out property <int> created-form-kind: 0;
+    in-out property <int> created-form-revision: 0;
     in-out property <int> record-index: -1;
     in-out property <bool> record-dirty: false;
     in-out property <int> record-reset: 0;

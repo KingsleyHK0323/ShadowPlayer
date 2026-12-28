@@ -626,6 +626,84 @@ def preview_diagnostics(deadline):
 
 # Signature: OpenAI-Codex_SourceCode04
 
+def monitor_frame_diagnostics(deadline):
+    """Measure synthetic Pillow frame preparation, without capture or device access."""
+    from contextlib import closing
+    from shadowplayer_worker.app.native_monitor import _encode_frame
+
+    # OpenAI-Codex_SourceCode04: These cases cover both modes and mask states.
+    cases = (
+        (320, 180, "RGB", False, (320, 180)),
+        (320, 180, "RGBA", True, (320, 180)),
+        (960, 540, "RGB", True, (960, 540)),
+        (960, 540, "RGBA", False, (960, 540)),
+        (1920, 1080, "RGB", False, (960, 540)),
+        (1920, 1080, "RGBA", True, (960, 540)),
+    )
+    # Check the additional budget between calls, within the existing global budget.
+    local_deadline = min(deadline, time.monotonic() + 8.0)
+    warmups, samples = 3, 11
+    lines = []
+    for width, height, mode, masked, expected_size in cases:
+        check_deadline(local_deadline)
+        masks = ((width // 7, height // 5, width // 3, height // 2),
+                 (width * 3 // 5, height * 2 // 3, width * 4 // 5, height * 4 // 5)) if masked else ()
+        background = (23, 41, 67) if mode == "RGB" else (23, 41, 67, 255)
+        color = (191, 83, 29) if mode == "RGB" else (191, 83, 29, 128)
+        black = (0, 0, 0) if mode == "RGB" else (0, 0, 0, 255)
+        with closing(Image.new(mode, (width, height), background)) as frame:
+            frame.paste(color, (width // 4, height // 4, width * 3 // 4, height * 3 // 4))
+            for bounds in masks:
+                frame.paste(black, bounds)
+            original = frame.tobytes()
+            reference = None
+            timings = []
+            for index in range(warmups + samples):
+                check_deadline(local_deadline)
+                start = time.perf_counter_ns()
+                result = _encode_frame(frame, masks, width, height, raw=True)
+                elapsed = time.perf_counter_ns() - start
+                check_deadline(local_deadline)
+                out_width, out_height = expected_size
+                require(type(result) is dict and set(result) == {"width", "height", "rgb"}
+                        and (result["width"], result["height"]) == expected_size
+                        and type(result["rgb"]) is bytes
+                        and len(result["rgb"]) == out_width * out_height * 3,
+                        "Invalid synthetic monitor frame shape")
+                pixels = result["rgb"]
+                # Compute outward half-open projection independently of the product helper.
+                for left, top, right, bottom in masks:
+                    x1, y1 = left * out_width // width, top * out_height // height
+                    x2 = (right * out_width + width - 1) // width
+                    y2 = (bottom * out_height + height - 1) // height
+                    require(0 <= x1 < x2 <= out_width and 0 <= y1 < y2 <= out_height,
+                            "Invalid synthetic mask projection")
+                    for row in range(y1, y2):
+                        offset = (row * out_width + x1) * 3
+                        require(not any(pixels[offset:offset + (x2 - x1) * 3]),
+                                "Synthetic projected mask is not black")
+                if reference is None:
+                    reference = pixels
+                else:
+                    require(pixels == reference, "Synthetic monitor output changed")
+                if index >= warmups:
+                    require(elapsed > 0, "Invalid synthetic monitor duration")
+                    timings.append(elapsed / 1_000_000)
+                del result, pixels
+            require(frame.tobytes() == original, "Synthetic monitor input changed")
+            require(len(timings) == samples, "Synthetic monitor sample count mismatch")
+        ordered = sorted(timings)
+        lines.append(
+            f"SYNTHETIC_MONITOR_FRAME_PREP width={width} height={height} mode={mode} "
+            f"masked={int(masked)} out_width={expected_size[0]} out_height={expected_size[1]} "
+            f"bytes={len(reference)} warmup={warmups} n={samples} "
+            f"p50_ms={statistics.median(ordered):.3f} "
+            f"p95_ms={ordered[math.ceil(0.95 * len(ordered)) - 1]:.3f}"
+        )
+    check_deadline(local_deadline)
+    for line in lines:
+        print(line)
+
 def run_benchmark():
     deadline = time.monotonic() + BUDGET_SECONDS
     require(frame_grid_native.native_available() is True, "Native library unavailable")
@@ -657,6 +735,7 @@ def run_benchmark():
     preprocess_diagnostics(deadline)
     rgb_diagnostics(deadline)
     preview_diagnostics(deadline)
+    monitor_frame_diagnostics(deadline)
 
 
 if __name__ == "__main__":

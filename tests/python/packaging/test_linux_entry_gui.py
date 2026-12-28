@@ -264,6 +264,29 @@ class LinuxEntryGuiTests(unittest.TestCase):
                     visual.assert_not_called()
                 dispatch.assert_not_called()
 
+    def test_ordinary_notice_count_matches_build_limit_with_native_separate(self):
+        # OpenAI-Codex_LinuxNoticeN: the native notice does not consume an ordinary slot.
+        from tempfile import TemporaryDirectory
+
+        entry = _load_linux_entry()
+        required = ("README.txt", "Python-License", "Tcl-x", "Tk-x", "Pillow-x",
+                    "PyInstaller-x", "python-xlib-x", "six-x")
+        for count, expected in ((32, True), (64, True), (65, False)):
+            with self.subTest(ordinary_count=count), TemporaryDirectory() as raw:
+                root = Path(raw).resolve(strict=True)
+                (root / "LICENSE").write_bytes(b"license")
+                notices = root / "ThirdPartyNotices"
+                notices.mkdir()
+                for name in required:
+                    (notices / name).write_bytes(b"x")
+                for index in range(count - len(required)):
+                    (notices / f"extra-{index:02d}.txt").write_bytes(b"x")
+                (notices / entry.NATIVE_NOTICE_NAME).write_bytes(
+                    (entry.NATIVE_NOTICE_HEADER + "notice\n").encode("utf-8")
+                )
+                self.assertEqual(len(tuple(notices.iterdir())), count + 1)
+                self.assertIs(entry._notice_is_ready(root), expected)
+
     def test_native_notice_has_a_separate_limit_without_relaxing_other_notices(self):
         # OpenAI-Codex_native111_package_contract: use an unpatched entry for real file checks.
         entry = _load_linux_entry()

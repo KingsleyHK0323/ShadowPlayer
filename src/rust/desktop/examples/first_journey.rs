@@ -2,6 +2,7 @@
 //! OpenAI-Codex_JourneyProbe
 //! OpenAI-Codex_JourneyKeys
 //! OpenAI-Codex_JourneyLanguage
+//! OpenAI-Codex_JourneyReadiness
 
 #[path = "../src/cadence.rs"]
 mod cadence;
@@ -43,6 +44,10 @@ enum Phase {
     Profile,
     TeachPage,
     TeachReady,
+    ProbeReady,
+    ProbeLeft,
+    ProbeStopped,
+    ProbeRejected,
     Left,
     Release,
     Paused,
@@ -73,6 +78,7 @@ impl Phase {
         match self {
             Self::Profile => "profile",
             Self::TeachPage | Self::TeachReady => "teach_start",
+            Self::ProbeReady | Self::ProbeLeft | Self::ProbeStopped | Self::ProbeRejected => "readiness",
             Self::Left | Self::Release => "teach_input",
             Self::Paused | Self::PauseHold | Self::Resume | Self::ResumeHold
             | Self::ResumeInput => "pause",
@@ -308,6 +314,26 @@ impl LanguageCheck {
     }
 }
 
+// Exercise exact boundaries without changing the hosted keyboard journey's samples.
+// No engine is created by this isolated practice ledger.
+fn check_readiness_boundary() -> Result<(), &'static str> {
+    let mut probe = practice::Practice::default();
+    if !probe.start(false) { return Err("readiness_start"); }
+    probe.set_manual_input(-1, true);
+    for _ in 0..12 { probe.tick(16); }
+    if probe.snapshot().samples != 12 || probe.training_ready() || !probe.samples_need_variety() {
+        return Err("readiness_single");
+    }
+    // Keep the same round and introduce one different action.
+    probe.set_manual_input(1, true);
+    probe.tick(16);
+    probe.stop();
+    if probe.snapshot().samples != 13 || !probe.training_ready() || probe.samples_need_variety() {
+        return Err("readiness_varied");
+    }
+    Ok(())
+}
+
 struct Journey {
     mode: Mode,
     phase: Phase,
@@ -315,6 +341,7 @@ struct Journey {
     entered: Instant,
     zip: PathBuf,
     count: i32,
+    probe_samples: i32,
     x: f32,
     failure: Option<&'static str>,
     completed: bool,
@@ -327,7 +354,7 @@ impl Journey {
     fn new(mode: Mode, zip: PathBuf) -> Self {
         let now = Instant::now();
         Self { mode, phase: Phase::Profile, started: now, entered: now, zip,
-            count: 0, x: 0.0, failure: None, completed: false, load_confirmed: false,
+            count: 0, probe_samples: 0, x: 0.0, failure: None, completed: false, load_confirmed: false,
             held: None, language_check: None }
     }
 
@@ -416,12 +443,56 @@ impl Journey {
                 if !desk.get_running() || desk.get_paused() || desk.get_samples() != 0 {
                     self.fail(ui, "teach_start"); return;
                 }
+                self.go(Phase::ProbeReady);
+            }
+            Phase::ProbeReady => {
+                if self.entered.elapsed() < Duration::from_millis(150) { return; }
+                if desk.get_page() != 2 || !desk.get_running() || desk.get_paused()
+                    || desk.get_samples() != 0 || desk.get_trained() || desk.get_error()
+                { self.fail(ui, "readiness_start"); return; }
+                self.x = desk.get_player_x();
+                self.go(Phase::ProbeLeft);
+                self.hold_key(ui, LEFT);
+            }
+            Phase::ProbeLeft => {
+                if !desk.get_running() || desk.get_paused() { self.fail(ui, "readiness_input"); return; }
+                if desk.get_samples() >= 12 && desk.get_player_x() < self.x - 0.003 {
+                    // Stop while still holding Left so no released action enters this ledger.
+                    self.go(Phase::ProbeStopped);
+                    tap_key(ui, ESCAPE);
+                }
+            }
+            Phase::ProbeStopped => {
+                if desk.get_running() || desk.get_busy() { return; }
+                self.release_key(ui);
+                if self.entered.elapsed() < Duration::from_millis(40) { return; }
+                if desk.get_samples() < 12 || desk.get_trained() || desk.get_training_ready()
+                    || !desk.get_samples_need_variety() || desk.get_confirming()
+                { self.fail(ui, "readiness_single"); return; }
+                self.probe_samples = desk.get_samples();
+                self.go(Phase::ProbeRejected);
+                action(ui, "train", "");
+                // The shell publishes busy synchronously on submission, before polling a reply.
+                if desk.get_busy() || desk.get_trained() || desk.get_status().to_string() == "Training locally." {
+                    self.fail(ui, "readiness_submitted");
+                }
+            }
+            Phase::ProbeRejected => {
+                if desk.get_busy() || desk.get_trained() || desk.get_samples() != self.probe_samples
+                    || desk.get_status().to_string() == "Training locally."
+                { self.fail(ui, "readiness_submitted"); return; }
+                if self.entered.elapsed() < Duration::from_millis(100) { return; }
+                // A new round replaces the probe only on its first valid input.
                 self.go(Phase::TeachReady);
+                action(ui, "teach", "");
+                if !desk.get_running() || desk.get_paused() || desk.get_samples() != self.probe_samples {
+                    self.fail(ui, "teach_start");
+                }
             }
             Phase::TeachReady => {
                 if self.entered.elapsed() < Duration::from_millis(150) { return; }
                 if desk.get_page() != 2 || !desk.get_running() || desk.get_paused()
-                    || desk.get_samples() != 0 || desk.get_error()
+                    || desk.get_samples() != self.probe_samples || desk.get_error()
                 { self.fail(ui, "teach_start"); return; }
                 // Start teaching must have moved focus to the arena itself.
                 self.x = desk.get_player_x();
@@ -430,7 +501,11 @@ impl Journey {
             }
             Phase::Left => {
                 if !desk.get_running() || desk.get_paused() { self.fail(ui, "teach_interrupted"); return; }
-                if desk.get_samples() >= 5 && desk.get_player_x() < self.x - 0.003 {
+                if desk.get_samples() >= 5 && desk.get_samples() < self.probe_samples
+                    && desk.get_player_x() < self.x - 0.003
+                {
+                    // The first valid input replaced the probe. Preserve the original journey below.
+                    self.probe_samples = 0;
                     // Pause while the key is still held. The release happens after
                     // the host has revoked input, not before the pause.
                     self.go(Phase::Paused);
@@ -635,6 +710,12 @@ fn main() {
         std::process::exit(1);
     }
 
+    if mode == Mode::Teach {
+        if let Err(code) = check_readiness_boundary() {
+            eprintln!("SHADOWPLAYER_JOURNEY_FAILED {code}");
+            std::process::exit(1);
+        }
+    }
     let journey = Rc::new(RefCell::new(Journey::new(mode, zip)));
     let timer = Rc::new(Timer::default());
     let hook_journey = Rc::clone(&journey);

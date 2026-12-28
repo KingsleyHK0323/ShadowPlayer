@@ -13,13 +13,14 @@
 //! OpenAI-Codex_CanvasSession
 //! OpenAI-Codex_LiveStatus
 //! OpenAI-Codex_InputFlow
+//! OpenAI-Codex_TeachGate
 
 #[path = "canvas_input.rs"]
 mod canvas_input;
 use canvas_input::{CanvasInput, PointerEffect};
 use crate::cadence::Rates;
 use crate::messages::tr;
-use crate::{devices::Devices, monitor::Monitor, practice::Practice, profile::Profile};
+use crate::{devices::Devices, monitor::Monitor, practice::{Practice, PracticeView}, profile::Profile};
 use crate::{worker::Worker, workspace::Workspace, Desk, DeskWindow};
 use serde_json::json;
 use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
@@ -39,6 +40,7 @@ struct Shell {
     training: Worker,
     training_id: Option<u64>,
     training_open: bool,
+    training_sync: Cell<Option<(i32, bool, bool, Instant)>>,
     retired: Vec<JoinHandle<()>>,
     pending: Option<(String, String)>,
     rates: Rates,
@@ -202,6 +204,7 @@ impl Shell {
             training: Worker::default(),
             training_id: None,
             training_open: false,
+            training_sync: Cell::new(None),
             retired: Vec::new(),
             pending: None,
             rates: Rates::default(),
@@ -235,6 +238,21 @@ impl Shell {
         self.update_busy(ui);
     }
 
+    // Bound active-round validation to four checks per second. State transitions
+    // (including pause, stop and a new round) are checked immediately.
+    fn changed_training_flags(&self, view: PracticeView, now: Instant) -> Option<(bool, bool)> {
+        if let Some((samples, running, paused, checked_at)) = self.training_sync.get() {
+            if (samples, running, paused) == (view.samples, view.running, view.paused) { return None; }
+            if running && !paused && view.running && !view.paused
+                && now.saturating_duration_since(checked_at) < Duration::from_millis(250)
+            { return None; }
+        }
+        let ready = self.practice.training_ready();
+        let needs_variety = !ready && self.practice.samples_need_variety();
+        self.training_sync.set(Some((view.samples, view.running, view.paused, now)));
+        Some((ready, needs_variety))
+    }
+
     fn sync_practice(&self, ui: &DeskWindow) {
         let view = self.practice.snapshot();
         let desk = ui.global::<Desk>();
@@ -242,6 +260,10 @@ impl Shell {
         desk.set_object_x(view.object_x);
         desk.set_object_y(view.object_y);
         desk.set_samples(view.samples);
+        if let Some((ready, needs_variety)) = self.changed_training_flags(view, Instant::now()) {
+            desk.set_training_ready(ready);
+            desk.set_samples_need_variety(needs_variety);
+        }
         desk.set_hits(view.hits);
         desk.set_rounds(view.rounds);
         desk.set_trained(view.trained);
@@ -772,8 +794,32 @@ impl Shell {
                 }
             }
             "train" if desk.get_page() == 2 && !self.smoke => {
-                if desk.get_busy() || self.training_id.is_some() || self.training.busy()
-                    || !self.practice.rows().as_array().is_some_and(|rows| (12..=2048).contains(&rows.len())) {
+                if desk.get_busy() || self.training_id.is_some() || self.training.busy() {
+                    say(ui, "Another operation is busy. Wait before training.",
+                        "Another operation is busy. Wait before training.",
+                        "其他操作仍在進行。請稍候再訓練。", "其他操作仍在進行。請稍候再訓練。",
+                        "其他操作仍在进行。请稍候再训练。");
+                    return;
+                }
+                if !self.practice.training_ready() {
+                    if self.practice.samples_need_variety() {
+                        say(ui, "Record at least two different directions or values before training.",
+                            "Record at least two different directions or values before training.",
+                            "請先記錄至少兩種不同方向或數值，再訓練。",
+                            "請先記錄至少兩種不同方向或數值，再訓練。",
+                            "请先记录至少两种不同方向或数值，再训练。");
+                    } else if self.practice.snapshot().samples < 12 {
+                        say(ui, "Record at least 12 samples before training.",
+                            "Record at least 12 samples before training.",
+                            "請先記錄至少 12 筆樣本，再訓練。", "請先記錄至少 12 筆樣本，再訓練。",
+                            "请先记录至少 12 条样本，再训练。");
+                    } else {
+                        say(ui, "The samples could not be verified for this round. Record a new Teach round.",
+                            "The samples could not be verified for this round. Record a new Teach round.",
+                            "無法核實本回合樣本。請重新進行一輪示範教學。",
+                            "無法核實本回合樣本。請重新進行一輪示範教學。",
+                            "无法核实本轮样本。请重新进行一轮示范教学。");
+                    }
                     return;
                 }
                 self.clear_input();
@@ -1509,6 +1555,36 @@ mod tests {
         shell.clear_input();
         assert!(!shell.input_observed);
         assert!(!shell.manual_direction(1, true, 3, false));
+    }
+
+    #[test]
+    fn training_flags_change_only_with_the_current_round_state() {
+        let mut shell = super::Shell::new(true);
+        let now = Instant::now();
+        assert_eq!(shell.changed_training_flags(shell.practice.snapshot(), now), Some((false, false)));
+        assert_eq!(shell.changed_training_flags(shell.practice.snapshot(), now), None);
+        assert!(shell.practice.start(false));
+        assert_eq!(shell.changed_training_flags(shell.practice.snapshot(), now), Some((false, false)));
+        shell.practice.set_manual_input(-1, true);
+        for _ in 0..12 { shell.practice.tick(1); }
+        assert_eq!(shell.changed_training_flags(shell.practice.snapshot(), now), None);
+        let later = now + std::time::Duration::from_millis(250);
+        assert_eq!(shell.changed_training_flags(shell.practice.snapshot(), later), Some((false, true)));
+        assert_eq!(shell.changed_training_flags(shell.practice.snapshot(), later), None);
+        shell.practice.pause(true);
+        assert_eq!(shell.changed_training_flags(shell.practice.snapshot(), later), Some((false, true)));
+        shell.practice.pause(false);
+        shell.practice.set_manual_input(1, true);
+        shell.practice.tick(1);
+        assert_eq!(shell.changed_training_flags(shell.practice.snapshot(), later), Some((true, false)));
+        shell.practice.stop();
+        assert_eq!(shell.changed_training_flags(shell.practice.snapshot(), later), Some((true, false)));
+        assert!(shell.practice.start(false));
+        assert_eq!(shell.changed_training_flags(shell.practice.snapshot(), later), Some((false, false)));
+        shell.practice.set_manual_input(0, true);
+        shell.practice.tick(1);
+        shell.practice.pause(true);
+        assert_eq!(shell.changed_training_flags(shell.practice.snapshot(), later), Some((false, false)));
     }
 
     #[test]

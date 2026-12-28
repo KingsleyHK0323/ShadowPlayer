@@ -643,11 +643,11 @@ export component PracticePage inherits Rectangle {
             }
             Text {
                 text: root.teaching
-                    ? (Desk.samples >= 12
-                        ? (!Desk.running && !Desk.paused
-                            ? Desk.tx("Samples \{Desk.samples} · Ready to train", "Samples \{Desk.samples} · Ready to train", "樣本 \{Desk.samples} · 可訓練", "樣本 \{Desk.samples} · 可訓練", "样本 \{Desk.samples} · 可训练")
-                            : Desk.tx("Samples \{Desk.samples}", "Samples \{Desk.samples}", "樣本 \{Desk.samples}", "樣本 \{Desk.samples}", "样本 \{Desk.samples}"))
-                        : Desk.tx("Samples \{Desk.samples} / 12", "Samples \{Desk.samples} / 12", "樣本 \{Desk.samples} / 12", "樣本 \{Desk.samples} / 12", "样本 \{Desk.samples} / 12"))
+                    ? (Desk.training-ready && !Desk.running && !Desk.paused && !Desk.busy
+                        ? Desk.tx("Samples \{Desk.samples} · Ready to train", "Samples \{Desk.samples} · Ready to train", "樣本 \{Desk.samples} · 可訓練", "樣本 \{Desk.samples} · 可訓練", "样本 \{Desk.samples} · 可训练")
+                        : Desk.samples-need-variety && !Desk.running && !Desk.paused
+                            ? Desk.tx("Samples \{Desk.samples} · More variety needed", "Samples \{Desk.samples} · More variety needed", "樣本 \{Desk.samples} · 需要更多變化", "樣本 \{Desk.samples} · 需要更多變化", "样本 \{Desk.samples} · 需要更多变化")
+                            : Desk.tx("Samples \{Desk.samples} / 12 minimum", "Samples \{Desk.samples} / 12 minimum", "樣本 \{Desk.samples} / 至少 12 筆", "樣本 \{Desk.samples} / 至少 12 筆", "样本 \{Desk.samples} / 至少 12 个"))
                     : Desk.tx("Hits \{Desk.hits} · Rounds \{Desk.rounds}", "Hits \{Desk.hits} · Rounds \{Desk.rounds}", "命中 \{Desk.hits} · 回合 \{Desk.rounds}", "命中 \{Desk.hits} · 回合 \{Desk.rounds}", "命中 \{Desk.hits} · 回合 \{Desk.rounds}");
                 color: #a8bbc5;
                 font-size: 15px;
@@ -659,14 +659,15 @@ export component PracticePage inherits Rectangle {
         HorizontalLayout {
             spacing: 6px;
             if root.teaching && !Desk.running && !Desk.paused : DeskButton {
-                primary: true;
+                primary: !Desk.training-ready;
                 label: Desk.tx("Start teaching", "Start teaching", "開始示範", "開始示範", "开始示范");
                 available: !root.selected-draft && !Desk.busy && !Desk.confirming;
                 invoke => { root.begin-teaching(); }
             }
             if root.teaching && !Desk.running && !Desk.paused : DeskButton {
                 label: Desk.tx("Train", "Train", "訓練", "訓練", "训练");
-                available: Desk.samples >= 12 && !root.selected-draft && !Desk.busy && !Desk.confirming;
+                primary: Desk.training-ready;
+                available: Desk.training-ready && !root.selected-draft && !Desk.busy && !Desk.confirming;
                 invoke => { root.release-input(); Desk.action("train", ""); }
             }
             if root.teaching && Desk.trained && !Desk.running && !Desk.paused : DeskButton {
@@ -726,11 +727,14 @@ export component PracticePage inherits Rectangle {
         }
         }
         Text {
-            text: Desk.paused ? Desk.tx("Paused", "Paused", "已暫停", "已暫停", "已暂停")
+            text: Desk.paused ? Desk.tx("Paused · Resume or stop", "Paused · Resume or stop", "已暫停 · 繼續或停止", "已暫停 · 繼續或停止", "已暂停 · 继续或停止")
                 : root.keyboard-enabled ? Desk.tx("Hold Left or Right in the play area.", "Hold Left or Right in the play area.", "在遊戲區按住左右方向鍵。", "在遊戲區按住左右方向鍵。", "在游戏区按住左右方向键。")
                 : Desk.running ? Desk.tx("Running · Stop at any time", "Running · Stop at any time", "進行中 · 可隨時停止", "進行中 · 可隨時停止", "进行中 · 可随时停止")
-                : root.teaching ? Desk.tx("Collect at least 12 samples, then Stop and Train.", "Collect at least 12 samples, then Stop and Train.", "收集至少 12 筆樣本後，按停止，再按訓練。", "收集至少 12 筆樣本後，按停止，再按訓練。", "收集至少 12 条样本后，按停止，再按训练。")
-                : Desk.trained ? Desk.tx("Start imitation when ready.", "Start imitation when ready.", "準備好後開始模仿。", "準備好後開始模仿。", "准备好后开始模仿。")
+                : Desk.busy ? Desk.tx("Working · Please wait", "Working · Please wait", "處理中 · 請稍候", "處理中 · 請稍候", "处理中 · 请稍候")
+                : root.teaching && Desk.training-ready ? Desk.tx("Samples ready. Select Train.", "Samples ready. Select Train.", "樣本已就緒，請按訓練。", "樣本已就緒，請按訓練。", "样本已就绪，请按训练。")
+                : root.teaching && Desk.samples-need-variety ? Desk.tx("Start a new round. Try two different inputs or values.", "Start a new round. Try two different inputs or values.", "請開始新一輪，試用兩種不同輸入或數值。", "請開始新一輪，試用兩種不同輸入或數值。", "请开始新一轮，试用两种不同输入或数值。")
+                : root.teaching ? Desk.tx("Collect at least 12 samples, then Stop and Train.", "Collect at least 12 samples, then Stop and Train.", "收集至少 12 筆樣本後，按停止，再按訓練。", "收集至少 12 筆樣本後，按停止，再按訓練。", "收集至少 12 个样本后，按停止，再按训练。")
+                : Desk.trained ? Desk.tx("Start imitation to use the existing model. Train in Teach to update it.", "Start imitation to use the existing model. Train in Teach to update it.", "開始模仿會使用現有模型。要更新模型，請到示範頁訓練。", "開始模仿會使用現有模型。要更新模型，請到示範頁訓練。", "开始模仿会使用现有模型。要更新模型，请到示范页训练。")
                 : Desk.tx("Open Teach to train a model first.", "Open Teach to train a model first.", "請先到示範頁訓練模型。", "請先到示範頁訓練模型。", "请先到示范页训练模型。");
             color: Desk.paused ? #ffce8d : #a8bbc5;
             font-size: 14px;

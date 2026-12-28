@@ -1,4 +1,5 @@
 // OpenAI-Codex_WorkspaceUI
+// OpenAI-Codex_WorkspaceFormsN
 import { Desk } from "state.slint";
 import { ScrollView } from "std-widgets.slint";
 
@@ -141,6 +142,15 @@ export component WorkspacePage inherits Rectangle {
     property <string> new-name: "";
     property <string> load-path: "";
     property <string> export-path: "";
+    // Clear a form only for its own successful, unchanged submission.
+    property <int> json-revision: 0;
+    property <int> db-revision: 0;
+    property <int> submitted-json-revision: -1;
+    property <int> submitted-db-revision: -1;
+    property <string> submitted-json: "";
+    property <string> submitted-db: "";
+    property <int> created-form-revision: Desk.created-form-revision;
+    property <int> file-kind: Desk.file-kind;
     property <string> zip-path: root.zip-mode == 1 ? root.load-path : root.export-path;
     property <bool> pending-game-form: root.new-name != "" || root.db-name != "" || root.export-path != "";
     property <bool> transfer-open: false;
@@ -206,8 +216,8 @@ export component WorkspacePage inherits Rectangle {
     changed transfer-editable => { root.reset-transfer-fields-if-safe(); }
 
     property <bool> has-file: Desk.file-index >= 0;
-    property <bool> database: root.has-file && (Desk.file-name.ends-with(".db") || Desk.file-name.ends-with(".sqlite") || Desk.file-name.ends-with(".sqlite3") || Desk.file-name.ends-with(".DB") || Desk.file-name.ends-with(".SQLITE") || Desk.file-name.ends-with(".SQLITE3"));
-    property <bool> json-file: root.has-file && (Desk.file-name.ends-with(".json") || Desk.file-name.ends-with(".jsonl") || Desk.file-name.ends-with(".JSON") || Desk.file-name.ends-with(".JSONL"));
+    property <bool> database: root.has-file && root.file-kind == 2;
+    property <bool> json-file: root.has-file && root.file-kind == 1;
     property <bool> new-record: false;
     property <bool> record-editing: false;
     property <string> record-source: root.database ? Desk.document : "";
@@ -251,6 +261,33 @@ export component WorkspacePage inherits Rectangle {
     changed record-source => {
         if (!Desk.record-dirty && !root.new-record && !root.record-editing) {
             root.sync-record-buffer();
+        }
+    }
+    changed file-kind => {
+        if (!root.database) {
+            if (root.section == 1) { root.section = 0; }
+            if (!Desk.record-dirty) {
+                root.new-record = false;
+                root.record-editing = false;
+                root.sync-record-buffer();
+            }
+        }
+    }
+    changed created-form-revision => {
+        if (Desk.created-form-kind == 1) {
+            if (root.submitted-json != "" && root.submitted-json == Desk.file-name
+                && root.new-name == root.submitted-json && root.json-revision == root.submitted-json-revision) {
+                root.new-name = "";
+            }
+            root.submitted-json = "";
+            root.submitted-json-revision = -1;
+        } else if (Desk.created-form-kind == 2) {
+            if (root.submitted-db != "" && root.submitted-db == Desk.file-name
+                && root.db-name == root.submitted-db && root.db-revision == root.submitted-db-revision) {
+                root.db-name = "";
+            }
+            root.submitted-db = "";
+            root.submitted-db-revision = -1;
         }
     }
     changed record-selection => { root.sync-selected-record(); }
@@ -709,12 +746,16 @@ export component WorkspacePage inherits Rectangle {
                         WorkField {
                             label: Desk.tx("Relative file name", "Relative file name", "相對檔名", "相對檔名", "相对文件名");
                             value: root.new-name;
-                            edit(value) => { root.new-name = value; }
+                            edit(value) => { root.new-name = value; root.json-revision += 1; }
                         }
                         WorkButton {
                             label: Desk.tx("Create JSON file", "Create JSON file", "建立 JSON 檔案", "建立 JSON 檔案", "创建 JSON 文件");
                             available: root.new-name != "" && !Desk.busy && !Desk.record-dirty && Desk.transfer-review == "";
-                            invoke => { Desk.action("new-json", root.new-name); }
+                            invoke => {
+                                root.submitted-json = root.new-name;
+                                root.submitted-json-revision = root.json-revision;
+                                Desk.action("new-json", root.new-name);
+                            }
                         }
                     }
                     if root.new-db-form && Desk.root-index >= 0 : VerticalLayout {
@@ -728,12 +769,16 @@ export component WorkspacePage inherits Rectangle {
                         WorkField {
                             label: Desk.tx("Relative .sqlite3 name", "Relative .sqlite3 name", "相對 .sqlite3 檔名", "相對 .sqlite3 檔名", "相对 .sqlite3 文件名");
                             value: root.db-name;
-                            edit(value) => { root.db-name = value; }
+                            edit(value) => { root.db-name = value; root.db-revision += 1; }
                         }
                         WorkButton {
                             label: Desk.tx("Create SQLite database", "Create SQLite database", "建立 SQLite 資料庫", "建立 SQLite 資料庫", "创建 SQLite 数据库");
-                            available: root.db-name != ".sqlite3" && root.db-name.ends-with(".sqlite3") && !Desk.busy && !Desk.record-dirty && Desk.transfer-review == "";
-                            invoke => { Desk.action("new-db", root.db-name); }
+                            available: root.db-name.to-lowercase() != ".sqlite3" && root.db-name.to-lowercase().ends-with(".sqlite3") && !Desk.busy && !Desk.record-dirty && Desk.transfer-review == "";
+                            invoke => {
+                                root.submitted-db = root.db-name;
+                                root.submitted-db-revision = root.db-revision;
+                                Desk.action("new-db", root.db-name);
+                            }
                         }
                     }
                     if Desk.root-index >= 0 && Desk.files.length == 0 : Text {
@@ -858,7 +903,7 @@ export component WorkspacePage inherits Rectangle {
                         invoke => { Desk.action("restore", ""); }
                     }
                 }
-                if root.section == 1 : VerticalLayout {
+                if root.section == 1 && root.database : VerticalLayout {
                     spacing: 8px;
                     Text {
                         text: Desk.file-name;

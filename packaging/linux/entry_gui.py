@@ -19,7 +19,8 @@ EXPECTED_LEARNING_LABELS = (
 )
 MAX_NOTICE_FILE_BYTES = 2 * 1024 * 1024
 MAX_NOTICE_TOTAL_BYTES = 8 * 1024 * 1024
-MAX_NOTICE_FILES = 32
+# OpenAI-Codex_LinuxNoticeN: match the ordinary notice count accepted by the package builder.
+MAX_NOTICE_FILES = 64
 MAX_NATIVE_NOTICE_BYTES = 32 * 1024 * 1024
 NATIVE_NOTICE_NAME = "shadowplayer-native-notices.txt"
 # OpenAI-Codex_LinuxPack

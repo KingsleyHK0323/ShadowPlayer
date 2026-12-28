@@ -2,6 +2,10 @@
 
 ## Snapshot 1.1.1 — Unpublished source-development candidate <!-- OpenAI-Codex_native111_docs_k -->
 
+- Clarify Teach's minimum of 12 valid samples and two distinct action values. If only one action was recorded, demonstrate Left and Right in the next round; the first valid input replaces the previous round. <!-- OpenAI-Codex_DocsN -->
+- Clear submitted workspace name fields after successful creation. Keep SQLite record operations unavailable for JSON files. <!-- OpenAI-Codex_DocsN -->
+- Describe synthetic frame preparation and analysis timings as stage measurements, not FPS. <!-- OpenAI-Codex_DocsN -->
+
 - Verify the registration of a recognized Windows MSI for the current account and the installed main executable before replacement. Stop if the identity or file contents cannot be verified. Back up personal data separately. First-use cleanup is limited to listed, recognized app state for the current account and excludes user workspaces, exports, other accounts and installer caches. Upgrade acceptance remains unverified. <!-- OpenAI-Codex_native111_docs_m -->
 
 - Refresh current status and status details when switching among the five display languages. Esc cancels confirmations, prioritizes stopping busy or authorized sessions, and closes language or status panels when idle. AI assist remains Coming soon. <!-- OpenAI-Codex_native111_docs_m -->

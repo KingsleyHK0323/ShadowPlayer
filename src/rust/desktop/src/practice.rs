@@ -1,6 +1,7 @@
 //! Numeric Signal Catch practice and a frozen, local PlayStyle predictor.
 //! OpenAI-Codex_Practice
 //! OpenAI-Codex_SampleLedger
+//! OpenAI-Codex_TrainReady
 
 use serde_json::{json, Value};
 
@@ -26,6 +27,13 @@ impl Action {
         match self {
             Self::Discrete(value) => f64::from(value),
             Self::Analog(value) => value,
+        }
+    }
+
+    fn valid(self) -> bool {
+        match self {
+            Self::Discrete(value) => (-1..=1).contains(&value),
+            Self::Analog(value) => value.is_finite() && (-1.0..=1.0).contains(&value),
         }
     }
 
@@ -70,6 +78,21 @@ struct SampleRecord {
     source: SampleSource,
 }
 
+// Validate the same ledger for readiness and for a returned training result.
+fn valid_record(sample: &Sample, previous_id: u64) -> Option<SampleRecord> {
+    let record = sample.record?;
+    if record.id <= previous_id || !sample.action.valid()
+        || !sample.time.is_finite() || !sample.dx.is_finite() || !sample.dy.is_finite() || sample.dy < 0.0
+        || !matches!((record.source, sample.action),
+            (SampleSource::Keyboard | SampleSource::Pointer, Action::Discrete(_))
+            | (SampleSource::Controller, Action::Analog(_))
+            | (SampleSource::Unknown, _))
+    {
+        return None;
+    }
+    Some(record)
+}
+
 // Compare only finite floating-point values, within two representable steps.
 fn same_float(value: &Value, expected: f64) -> bool {
     if !value.is_f64() || !expected.is_finite() { return false; }
@@ -102,6 +125,25 @@ impl Sample {
     fn json(self) -> Value {
         json!([self.time, self.dx, self.dy, self.action.json()])
     }
+}
+
+// No serialization or allocation is needed to inspect the current ledger.
+fn training_variety(samples: &[Sample]) -> Option<bool> {
+    if !(MIN_SAMPLES..=CAPACITY).contains(&samples.len()) { return None; }
+    let first = samples.first()?;
+    let first_action = first.action.value();
+    let mut previous_id = 0;
+    let mut previous_time = first.time;
+    let mut varied = false;
+    for sample in samples {
+        let record = valid_record(sample, previous_id)?;
+        if sample.time < previous_time || !(sample.time - first.time).is_finite() { return None; }
+        previous_id = record.id;
+        previous_time = sample.time;
+        // Discrete and continuous zero are the same numerical action.
+        varied |= sample.action.value() != first_action;
+    }
+    Some(varied)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,6 +412,16 @@ impl Practice {
         }
     }
 
+    /// Whether the current demonstration can be trained, without consulting the installed model.
+    pub fn training_ready(&self) -> bool {
+        !self.replace_pending && training_variety(&self.rows) == Some(true)
+    }
+
+    /// Whether a complete, valid demonstration still needs a different action.
+    pub fn samples_need_variety(&self) -> bool {
+        !self.replace_pending && training_variety(&self.rows) == Some(false)
+    }
+
     /// Raw examples for the host's train operation, independent of the installed model.
     pub fn rows(&self) -> Value {
         Value::Array(self.rows.iter().map(|sample| sample.json()).collect())
@@ -379,24 +431,13 @@ impl Practice {
     /// The host must also match the reply to its outstanding training request ID.
     pub fn training_sources(&self, returned: &Value) -> Option<Value> {
         let rows = returned.as_array()?;
-        if !(MIN_SAMPLES..=CAPACITY).contains(&rows.len()) || rows.len() != self.rows.len() {
+        if rows.len() != self.rows.len() || training_variety(&self.rows) != Some(true) {
             return None;
         }
         let first = self.rows.first()?;
-        if !self.rows.iter().any(|sample| sample.action.value() != first.action.value()) {
-            return None;
-        }
         let mut sources = Vec::with_capacity(rows.len());
-        let mut previous_id = 0;
         for (row, sample) in rows.iter().zip(&self.rows) {
             let record = sample.record?;
-            if record.id <= previous_id
-                || !matches!((record.source, sample.action),
-                    (SampleSource::Keyboard | SampleSource::Pointer, Action::Discrete(_))
-                    | (SampleSource::Controller, Action::Analog(_))
-                    | (SampleSource::Unknown, _))
-            { return None; }
-            previous_id = record.id;
             let fields = row.as_array()?;
             if fields.len() != 4
                 || !same_float(&fields[0], sample.time - first.time)
@@ -493,6 +534,89 @@ mod tests {
     fn model_rows() -> Value {
         Value::Array((0..12).map(|i| json!([i as f64 * 0.035, 10.0, 20.0,
             if i < 6 { -1 } else { 1 }])).collect())
+    }
+
+    #[test]
+    fn readiness_requires_enough_distinct_recorded_actions() {
+        let mut practice = Practice::default();
+        assert!(!practice.training_ready() && !practice.samples_need_variety());
+        assert!(practice.start(false));
+        practice.set_manual_input(-1, true);
+        for _ in 0..MIN_SAMPLES - 1 { practice.tick(1); }
+        assert!(!practice.training_ready() && !practice.samples_need_variety());
+        practice.tick(1);
+        assert!(!practice.training_ready() && practice.samples_need_variety());
+        practice.stop();
+        assert!(!practice.training_ready() && practice.samples_need_variety());
+        assert!(practice.training_sources(&practice.rows()).is_none());
+
+        assert!(practice.start(false));
+        assert!(!practice.training_ready() && !practice.samples_need_variety());
+        practice.set_manual_input(-1, true);
+        practice.tick(1);
+        assert_eq!(practice.rows.len(), 1);
+        for index in 1..MIN_SAMPLES {
+            practice.set_manual_input(if index % 2 == 0 { 0 } else { 1 }, false);
+            practice.tick(1);
+        }
+        assert!(practice.training_ready() && !practice.samples_need_variety());
+        practice.stop();
+        assert!(practice.training_ready());
+        assert!(practice.training_sources(&practice.rows()).is_some());
+    }
+
+    #[test]
+    fn readiness_compares_numeric_values_without_using_the_installed_model() {
+        let mut practice = Practice::default();
+        assert!(practice.install_model(&model_rows()));
+        let installed = practice.trained_rows();
+        assert!(!practice.training_ready() && !practice.samples_need_variety());
+        assert!(practice.start(false));
+        for index in 0..MIN_SAMPLES {
+            if index % 2 == 0 { practice.set_manual_input(0, true); }
+            else { practice.set_analog(-0.0); }
+            practice.tick(1);
+        }
+        assert!(!practice.training_ready() && practice.samples_need_variety());
+        practice.set_analog(0.25);
+        practice.tick(1);
+        assert!(practice.training_ready() && !practice.samples_need_variety());
+        assert!(practice.training_sources(&practice.rows()).is_some());
+        practice.stop();
+        assert_eq!(practice.trained_rows(), installed);
+        assert!(practice.start(false));
+        // A round with no valid input preserves the previous ledger on stop.
+        assert!(!practice.training_ready() && !practice.samples_need_variety());
+        practice.stop();
+        assert!(practice.training_ready());
+        assert_eq!(practice.trained_rows(), installed);
+    }
+
+    #[test]
+    fn readiness_and_sources_reject_invalid_ledger_metadata() {
+        let mut practice = Practice::default();
+        assert!(practice.start(false));
+        for index in 0..MIN_SAMPLES {
+            practice.set_manual_input(if index % 2 == 0 { -1 } else { 1 }, true);
+            practice.tick(1);
+        }
+        practice.stop();
+        assert!(practice.training_ready());
+        let saved = practice.rows[2];
+        for invalid in [
+            Sample { record: None, ..saved },
+            Sample { record: Some(SampleRecord { id: 0, ..saved.record.unwrap() }), ..saved },
+            Sample { record: Some(SampleRecord { source: SampleSource::Controller, ..saved.record.unwrap() }), ..saved },
+            Sample { action: Action::Discrete(2), ..saved },
+            Sample { time: f64::NAN, ..saved },
+            Sample { dx: f64::INFINITY, ..saved },
+        ] {
+            practice.rows[2] = invalid;
+            assert!(!practice.training_ready() && !practice.samples_need_variety());
+            assert!(practice.training_sources(&practice.rows()).is_none());
+        }
+        practice.rows[2] = saved;
+        assert!(practice.training_ready());
     }
 
     #[test]
