@@ -167,7 +167,10 @@ The unreleased candidate adds a dependency-free Rust core and Python bridge for 
 After authorized preprocessing, the native core receives difference and visibility bytes, never original images.
 It keeps no persistent records.
 Python/Tk, AI and permission handling retain their existing roles.
-The frame summary now composites each masked frame onto black without serializing and reopening the full RGBA image. The AI PNG path and the two single-channel inputs to Rust are unchanged. A synthetic benchmark compares both preparation methods with the same Rust library on one machine. The timings cover frame summaries only. <!-- OpenAI-Codex_SourceCode03 -->
+Windows window and region capture and Linux X11 often return opaque RGB. For exact Pillow Images in RGB mode with no metadata, summaries apply the same black masks to an independent copy. Images with metadata or color keys, transparent images and palettes retain the existing path.
+Partially transparent RGBA frames are composited onto black without serializing and reopening the full image. The AI PNG path and the two single-channel inputs to Rust remain unchanged. <!-- OpenAI-Codex_SourceCode03 -->
+
+The synthetic RGB comparison measures composited and direct RGB preparation with Rust fixed, then Python/Pillow and Rust with direct preparation fixed. Each method or backend has 20 alternating samples. It differs from `RUST_GRID_PREPROCESS`, which uses synthetic RGBA. Timings cover frame summaries only. <!-- OpenAI-Codex_SourceCode03 -->
 
 From the source root, with a Rust toolchain already installed
 

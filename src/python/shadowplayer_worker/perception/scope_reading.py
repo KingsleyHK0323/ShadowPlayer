@@ -318,8 +318,9 @@ def _apply_black_masks(image, masks: Sequence[PixelBox], source_size: tuple[int,
     if _rect_union_area(projected_masks) >= target_size[0] * target_size[1]:
         raise ValueError("The prepared image is fully masked")
     draw = ImageDraw.Draw(image)
+    black = (0, 0, 0) if image.mode == "RGB" else (0, 0, 0, 255)
     for x0, y0, x1, y1 in projected_masks:
-        draw.rectangle((x0, y0, x1 - 1, y1 - 1), fill=(0, 0, 0, 255))
+        draw.rectangle((x0, y0, x1 - 1, y1 - 1), fill=black)
 
 
 def _snap_scaled_edge(value: float) -> float:
@@ -1000,7 +1001,7 @@ def prepare_masked_png(
 
 
 # OpenAI-Codex_SourceCode04: Summary-only conversion keeps metadata out of the result.
-def _summary_visible_rgb(image, masks):
+def _summary_composited_rgb(image, masks):
     """Return the masked, black-composited RGB pixels used by frame summaries."""
     Image = _pillow_image_module()
     rgb = None
@@ -1028,6 +1029,25 @@ def _summary_visible_rgb(image, masks):
     except BaseException:
         if rgb is not None:
             rgb.close()
+        raise
+
+
+# OpenAI-Codex_SourceCode04: Only plain, metadata-free RGB uses the direct path.
+def _summary_visible_rgb(image, masks):
+    Image = _pillow_image_module()
+    if (type(image) is not Image.Image or image.mode != "RGB"
+            or type(image.info) is not dict or image.info):
+        return _summary_composited_rgb(image, masks)
+
+    rgb = image.copy()
+    if rgb is image:
+        raise ValueError("The summary image could not be copied")
+    try:
+        rgb.info = {}
+        _apply_black_masks(rgb, masks, image.size)
+        return rgb
+    except BaseException:
+        rgb.close()
         raise
 
 

@@ -337,6 +337,95 @@ def preprocess_diagnostics(deadline):
 
 # Signature: OpenAI-Codex_SourceCode02
 
+def make_rgb_frames(width, height):
+    """Build opaque, metadata-free RGB frames outside the timed region."""
+    before = Image.new("RGB", (width, height), (23, 41, 67))
+    for index in range(1, 9):
+        x = width * index // 10
+        y = height * index // 11
+        before.paste((index * 21, 80, 140),
+                     (x, y, min(width, x + width // 9), min(height, y + height // 8)))
+    after = before.copy()
+    after.paste((199, 46, 83), (width // 5, height // 4, width * 4 // 5, height * 3 // 4))
+    after.paste((245, 10, 70), (width // 3, height // 3, width // 2, height // 2))
+    return before, after
+
+
+def rgb_diagnostics(deadline):
+    """Compare preparation and backend separately on the same opaque RGB frames."""
+    direct = getattr(scope_reading, "_summary_visible_rgb", None)
+    composited = getattr(scope_reading, "_summary_composited_rgb", None)
+    require(callable(direct) and callable(composited), "RGB preparation helpers unavailable")
+
+    def unexpected_composite(*args, **kwargs):
+        raise AssertionError("RGB fast path used composited fallback")
+
+    comparisons = (
+        ("prep", (("composited", "rust", composited, False),
+                  ("direct", "rust", direct, True))),
+        ("backend", (("python", "python", direct, True),
+                     ("rust", "rust", direct, True))),
+    )
+    cases = (("default", 1920, 1080, 8, 8), ("masked", *MEMORY_CASE))
+    require(all(case in CASES for case in cases), "Unknown RGB profile")
+    lines = []
+    for profile, width, height, rows, columns in cases:
+        check_deadline(deadline)
+        before, after = make_rgb_frames(width, height)
+        try:
+            require(before.mode == after.mode == "RGB" and not before.info and not after.info,
+                    "RGB frames must have no metadata")
+            options = None if profile == "default" else options_for(width, height, rows, columns)
+            reference = None
+            for comparison, arms in comparisons:
+                for _, backend, helper, fast in arms:
+                    check_deadline(deadline)
+                    guard = (patch.object(scope_reading, "_summary_composited_rgb",
+                                          new=unexpected_composite) if fast else nullcontext())
+                    with patch.object(scope_reading, "_summary_visible_rgb", new=helper), guard:
+                        result = check_backend(before, after, options, backend)
+                    check_deadline(deadline)
+                    if reference is None:
+                        reference = result
+                    else:
+                        require(result == reference, "RGB warm-up result mismatch")
+                require(reference is not None and reference.baseline_available is True,
+                        "Missing RGB baseline")
+                require((reference.grid_rows, reference.grid_columns, reference.threshold)
+                        == (rows, columns, 12 if profile == "default" else 32),
+                        "RGB profile parameters mismatch")
+                require((reference.masked_pixels == 0) == (profile == "default"),
+                        "RGB profile masking mismatch")
+                samples = {name: [] for name, _, _, _ in arms}
+                for index in range(SAMPLES):
+                    for name, backend, helper, _ in (arms if index % 2 == 0 else arms[::-1]):
+                        check_deadline(deadline)
+                        with patch.object(scope_reading, "_summary_visible_rgb", new=helper):
+                            result, elapsed = measure(before, after, options, backend)
+                        check_deadline(deadline)
+                        require(result == reference, "RGB timed result mismatch")
+                        require(elapsed > 0, "Invalid RGB duration")
+                        samples[name].append(elapsed)
+                for name, measurements in samples.items():
+                    require(len(measurements) == SAMPLES, "RGB sample count mismatch")
+                    ordered = sorted(measurements)
+                    p95 = ordered[math.ceil(0.95 * len(ordered)) - 1]
+                    p50 = statistics.median(ordered)
+                    require(p50 > 0 and p95 > 0, "Invalid RGB statistics")
+                    lines.append(
+                        f"RUST_GRID_RGB profile={profile} comparison={comparison} arm={name} "
+                        f"n={len(ordered)} p50_ms={p50:.3f} p95_ms={p95:.3f}"
+                    )
+        finally:
+            before.close()
+            after.close()
+    check_deadline(deadline)
+    for line in lines:
+        print(line)
+
+
+# Signature: OpenAI-Codex_SourceCode02
+
 def process_peak_bytes():
     if sys.platform.startswith("linux"):
         import resource
@@ -437,6 +526,7 @@ def run_benchmark():
         print(line)
     stage_diagnostics(deadline)
     preprocess_diagnostics(deadline)
+    rgb_diagnostics(deadline)
 
 
 if __name__ == "__main__":

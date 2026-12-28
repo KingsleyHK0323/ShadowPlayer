@@ -648,6 +648,151 @@ class ScopeReadingTests(unittest.TestCase):
             image.info["icc_profile"] = b"synthetic-profile-sentinel"
         return before, after
 
+    def test_summary_rgb_without_metadata_uses_independent_direct_copy(self):
+        from unittest.mock import patch
+        from shadowplayer_worker.perception import scope_reading
+
+        # OpenAI-Codex_SourceCode05: compare the opaque path with the independent oracle.
+        masks_to_check = ((), ((0, 0, 2, 2), (1, 1, 4, 3), (8, 0, 9, 6)))
+        steps = (0, 1, 11, 12, 13, 254, 255)
+        with ExitStack() as owned:
+            before = owned.enter_context(closing(Image.new("RGB", (9, 7), "black")))
+            after = owned.enter_context(closing(Image.new("RGB", (9, 7))))
+            after.putdata([(value, value // 2, 0)
+                           for value in (steps[i % len(steps)] for i in range(63))])
+            snapshots = tuple((image.tobytes(), dict(image.info)) for image in (before, after))
+            self.assertIs(type(before), Image.Image)
+            self.assertIs(type(after), Image.Image)
+            self.assertEqual((before.info, after.info), ({}, {}))
+
+            for masks in masks_to_check:
+                with self.subTest(masks=masks), ExitStack() as images:
+                    old = [images.enter_context(closing(_legacy_visible_rgb(image, masks)))
+                           for image in (before, after)]
+                    with patch.object(Image.Image, "convert",
+                                      side_effect=AssertionError("unexpected RGB conversion")):
+                        actual = [images.enter_context(
+                            closing(scope_reading._summary_visible_rgb(image, masks)))
+                            for image in (before, after)]
+                    for result, reference, source in zip(actual, old, (before, after)):
+                        self.assertIsNot(result, source)
+                        self.assertEqual(result.mode, "RGB")
+                        self.assertEqual(result.info, {})
+                        self.assertEqual(result.tobytes(), reference.tobytes())
+
+                    with (patch.object(scope_reading.frame_grid_native, "native_available",
+                                       return_value=False),
+                          patch.object(scope_reading.frame_grid_native, "grid_counts") as bridge):
+                        for threshold in (0, 1, 12, 254):
+                            expected, _, _ = _legacy_summary_from_rgb(*old, masks, 3, 4, threshold)
+                            self.assertEqual(summarize_frame_changes(
+                                before, after, grid_rows=3, grid_columns=4,
+                                threshold=threshold, masks=masks,
+                            ), expected)
+                        bridge.assert_not_called()
+
+                    original_pixel = after.getpixel((8, 6))
+                    actual[1].putpixel((8, 6), (9, 8, 7))
+                    self.assertEqual(after.getpixel((8, 6)), original_pixel)
+                    after.putpixel((8, 6), (1, 2, 3))
+                    self.assertEqual(actual[1].getpixel((8, 6)), (9, 8, 7))
+                    after.putpixel((8, 6), original_pixel)
+
+            with ExitStack() as images:
+                mixed = images.enter_context(closing(after.convert("RGBA")))
+                for x, alpha in enumerate((0, 1, 127, 128, 254, 255)):
+                    mixed.putpixel((x, 0), (255, 100, 50, alpha))
+                masks = masks_to_check[1]
+                old = [images.enter_context(closing(_legacy_visible_rgb(image, masks)))
+                       for image in (before, mixed)]
+                with patch.object(scope_reading.frame_grid_native, "native_available",
+                                  return_value=False):
+                    for threshold in (0, 1, 12, 254):
+                        expected, _, _ = _legacy_summary_from_rgb(*old, masks, 3, 4, threshold)
+                        self.assertEqual(summarize_frame_changes(
+                            before, mixed, grid_rows=3, grid_columns=4,
+                            threshold=threshold, masks=masks,
+                        ), expected)
+            self.assertEqual(tuple((image.tobytes(), dict(image.info))
+                                   for image in (before, after)), snapshots)
+
+    def test_summary_other_image_types_and_metadata_keep_compositing(self):
+        from unittest.mock import patch
+        from shadowplayer_worker.perception import scope_reading
+
+        class SyntheticInfo(dict):
+            pass
+
+        with ExitStack() as owned:
+            rgb = owned.enter_context(closing(Image.new("RGB", (9, 7), (0, 0, 0))))
+            keyed = owned.enter_context(closing(rgb.copy()))
+            keyed.info["transparency"] = (0, 0, 0)
+            annotated = owned.enter_context(closing(rgb.copy()))
+            annotated.info["comment"] = "synthetic-metadata-sentinel"
+            custom_info = owned.enter_context(closing(rgb.copy()))
+            custom_info.info = SyntheticInfo()
+            palette = owned.enter_context(closing(Image.new("P", (9, 7), 1)))
+            palette.putpalette([0, 0, 0, 240, 80, 20] + [0, 0, 0] * 254)
+            palette_alpha = owned.enter_context(closing(palette.convert("PA")))
+            palette_alpha.putpixel((1, 1), (1, 127))
+            stream = owned.enter_context(BytesIO())
+            rgb.save(stream, format="PNG")
+            stream.seek(0)
+            decoded = owned.enter_context(closing(Image.open(stream)))
+            decoded.load()
+            decoded.info.clear()
+            self.assertIsNot(type(decoded), Image.Image)
+            for image in (keyed, annotated, custom_info, palette, palette_alpha, decoded):
+                with self.subTest(mode=image.mode, image_type=type(image).__name__), ExitStack() as images:
+                    snapshot = image.tobytes(), dict(image.info), image.getpalette()
+                    masks = ((0, 0, 2, 2), (1, 1, 4, 3), (8, 4, 9, 7))
+                    expected = images.enter_context(closing(_legacy_visible_rgb(image, masks)))
+                    with patch.object(scope_reading, "_summary_composited_rgb",
+                                      wraps=scope_reading._summary_composited_rgb) as legacy:
+                        actual = images.enter_context(
+                            closing(scope_reading._summary_visible_rgb(image, masks)))
+                        legacy.assert_called_once_with(image, masks)
+                    self.assertEqual(actual.mode, "RGB")
+                    self.assertEqual(actual.info, {})
+                    self.assertEqual(actual.tobytes(), expected.tobytes())
+                    self.assertEqual((image.tobytes(), dict(image.info), image.getpalette()), snapshot)
+
+    def test_summary_rgb_copy_is_closed_on_mask_failure(self):
+        from unittest.mock import patch
+        from shadowplayer_worker.perception import scope_reading
+
+        with closing(Image.new("RGB", (9, 7), (90, 80, 70))) as image:
+            original = image.tobytes()
+            copy = Image.Image.copy
+            temporaries = []
+
+            def track_copy(source):
+                result = copy(source)
+                temporaries.append(result)
+                return result
+
+            try:
+                with (patch.object(Image.Image, "copy", autospec=True, side_effect=track_copy),
+                      patch.object(scope_reading, "_apply_black_masks",
+                                   side_effect=ValueError("synthetic mask rejection"))):
+                    with self.assertRaisesRegex(ValueError, "synthetic mask rejection"):
+                        scope_reading._summary_visible_rgb(image, ((0, 0, 2, 2),))
+                self.assertEqual(len(temporaries), 1)
+                self.assertIsNot(temporaries[0], image)
+                with self.assertRaises(ValueError):
+                    temporaries[0].getpixel((0, 0))
+                self.assertEqual(image.tobytes(), original)
+                self.assertEqual(image.info, {})
+                with self.assertRaisesRegex(ValueError, "fully masked"):
+                    scope_reading._summary_visible_rgb(image, ((0, 0, 9, 7),))
+                with patch.object(scope_reading, "_summary_visible_rgb") as convert:
+                    with self.assertRaisesRegex(ValueError, "fully masked"):
+                        summarize_frame_changes(image, image, masks=((0, 0, 9, 7),))
+                    convert.assert_not_called()
+            finally:
+                for temporary in temporaries:
+                    temporary.close()
+
     def test_summary_matches_independent_legacy_pixels_and_fallback(self):
         from unittest.mock import patch
         from shadowplayer_worker.perception import scope_reading
