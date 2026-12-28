@@ -277,6 +277,7 @@ def _runtime_self_check(
         "shadowplayer_worker.app.native_profile",
         "shadowplayer_worker.app.native_workspace",
         "shadowplayer_worker.app.native_monitor",
+        "shadowplayer_worker.app.native_visual",  # OpenAI-Codex_VisualEntry
         "shadowplayer_worker.app.native_devices",
         "shadowplayer_worker.app.native_update",
         "shadowplayer_worker.app.upgrade_reset",
@@ -320,6 +321,7 @@ def _runtime_self_check(
         native_contract = {
             "native_engine": "run_engine", "native_profile": "NativeProfile",
             "native_workspace": "NativeWorkspace", "native_monitor": "NativeMonitor",
+            "native_visual": "NativeVisual",
             "native_devices": "NativeDevices", "native_update": "NativeUpdate",
         }
         if any(not callable(getattr(modules[f"shadowplayer_worker.app.{name}"], member, None))

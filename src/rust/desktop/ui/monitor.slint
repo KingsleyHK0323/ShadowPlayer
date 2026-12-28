@@ -1,3 +1,4 @@
+// OpenAI-Codex_VisualRegion
 // OpenAI-Codex_ControlStates
 // OpenAI-Codex_Design02
 // OpenAI-Codex_ReadbackUI
@@ -6,11 +7,59 @@ import { Desk } from "state.slint";
 import { ScrollView } from "std-widgets.slint";
 
 import { DeskButton } from "home.slint";
+import { VisualControls } from "visual_controls.slint";
 
 export component MonitorPage inherits Rectangle {
     background: #0c1014;
     property <bool> sources-open: false;
     // Readback uses only the current eligible single-frame preview.
+    // Visual selection remains local until the explicit visual-select action.
+    property <bool> visual-submitted: false;
+    property <bool> valid-visual-box: root.valid-box
+        && root.box-right - root.box-left >= 16
+        && root.box-bottom - root.box-top >= 16
+        && (root.box-right - root.box-left) * (root.box-bottom - root.box-top) <= 262144;
+    property <bool> visual-matches: Desk.visual-selected && root.draft && root.valid-visual-box
+        && floor(root.box-left) == Desk.visual-left && floor(root.box-top) == Desk.visual-top
+        && floor(root.box-right) == Desk.visual-right && floor(root.box-bottom) == Desk.visual-bottom;
+    changed visual-matches => {
+        if (root.visual-submitted && root.visual-matches && root.selection-kind == 5) {
+            root.reset-selection();
+        }
+    }
+    function begin-visual-selection() {
+        if (!root.selection-usable || !Desk.visual-fresh || root.frame-width < 16 || root.frame-height < 16) { return; }
+        root.reset-reader-draft();
+        root.reset-selection();
+        root.selection-kind = 5;
+        if (Desk.visual-selected && Desk.visual-left >= 0 && Desk.visual-top >= 0
+            && Desk.visual-right <= root.frame-width && Desk.visual-bottom <= root.frame-height
+            && Desk.visual-right - Desk.visual-left >= 16 && Desk.visual-bottom - Desk.visual-top >= 16
+            && (Desk.visual-right - Desk.visual-left) * (Desk.visual-bottom - Desk.visual-top) <= 262144) {
+            root.start-x = Desk.visual-left;
+            root.start-y = Desk.visual-top;
+            root.end-x = Desk.visual-right;
+            root.end-y = Desk.visual-bottom;
+            root.draft = true;
+        }
+    }
+    function apply-visual-selection() {
+        if (!root.selection-usable || !Desk.visual-fresh || root.selection-kind != 5
+            || !root.draft || !root.valid-visual-box) { return; }
+        let left = floor(root.box-left);
+        let top = floor(root.box-top);
+        let right = floor(root.box-right);
+        let bottom = floor(root.box-bottom);
+        root.visual-submitted = true;
+        Desk.action("visual-select", "\{left},\{top},\{right},\{bottom}");
+        if (root.visual-matches) { root.reset-selection(); }
+    }
+    function capture-single-frame() {
+        if (!root.selection-usable) { return; }
+        root.reset-reader-draft();
+        if (root.selection-kind != 5) { root.reset-selection(); }
+        Desk.action("capture", "once");
+    }
     property <bool> readers-open: false;
     property <int> bar-direction: -1;
     property <string> digit-label: "";
@@ -27,13 +76,16 @@ export component MonitorPage inherits Rectangle {
             root.draft = false;
         }
     }
-    changed page-number => { root.reset-reader-draft(); }
+    changed page-number => {
+        root.reset-reader-draft();
+        if (root.selection-kind == 5) { root.reset-selection(); }
+    }
     changed reader-usable => { if (!root.reader-usable) { root.reset-reader-draft(); } }
     function reset-reader-draft() {
         root.bar-direction = -1;
         root.digit-label = "";
         root.digit-count = 0;
-        if (root.selection-kind >= 3) { root.reset-selection(); }
+        if (root.selection-kind == 3 || root.selection-kind == 4) { root.reset-selection(); }
     }
     function teach-reader() {
         if (root.reader-usable && root.draft && root.valid-box) {
@@ -86,6 +138,7 @@ export component MonitorPage inherits Rectangle {
         root.draft = false;
     }
     function reset-selection() {
+        root.visual-submitted = false;
         root.selection-kind = 0;
         root.selecting = false;
         root.draft = false;
@@ -105,7 +158,18 @@ export component MonitorPage inherits Rectangle {
         if (root.selection-usable && root.selection-kind != 0) {
             let iw = Desk.preview.width;
             let ih = Desk.preview.height;
-            if (iw >= 2 && ih >= 2) {
+            if (root.selection-kind == 5) {
+                if (iw >= 16 && ih >= 16) {
+                    let w = min(iw, 512);
+                    let h = min(ih, 512);
+                    root.start-x = floor((iw - w) / 2);
+                    root.start-y = floor((ih - h) / 2);
+                    root.end-x = root.start-x + w;
+                    root.end-y = root.start-y + h;
+                    root.visual-submitted = false;
+                    root.draft = true;
+                }
+            } else if (iw >= 2 && ih >= 2) {
                 root.start-x = floor(iw / 4);
                 root.start-y = floor(ih / 4);
                 root.end-x = max(root.start-x + 1, floor(iw * 0.75));
@@ -116,6 +180,7 @@ export component MonitorPage inherits Rectangle {
     }
     function nudge(dx: float, dy: float, resize: bool) {
         if (root.selection-usable && root.draft) {
+            root.visual-submitted = false;
             let iw = Desk.preview.width;
             let ih = Desk.preview.height;
             if (resize) {
@@ -210,19 +275,33 @@ export component MonitorPage inherits Rectangle {
                                 source: Desk.preview;
                                 image-fit: contain;
                             }
+                            // Draw only the backend-confirmed half-open bounds.
+                            if Desk.visual-selected && Desk.visual-left >= 0 && Desk.visual-top >= 0
+                                && Desk.visual-right <= root.frame-width && Desk.visual-bottom <= root.frame-height
+                                && Desk.visual-right > Desk.visual-left && Desk.visual-bottom > Desk.visual-top
+                                && !(root.selection-kind == 5 && (root.draft || root.selecting)) : Rectangle {
+                                x: Desk.visual-left * picture.scale-factor * 1px;
+                                y: Desk.visual-top * picture.scale-factor * 1px;
+                                width: (Desk.visual-right - Desk.visual-left) * picture.scale-factor * 1px;
+                                height: (Desk.visual-bottom - Desk.visual-top) * picture.scale-factor * 1px;
+                                background: #ffce8d22;
+                                border-width: 2px;
+                                border-color: #ffce8d;
+                            }
                             if (root.draft || root.selecting) && root.valid-box : Rectangle {
                                 x: root.box-left * picture.scale-factor * 1px;
                                 y: root.box-top * picture.scale-factor * 1px;
                                 width: (root.box-right - root.box-left) * picture.scale-factor * 1px;
                                 height: (root.box-bottom - root.box-top) * picture.scale-factor * 1px;
-                                background: #8eeaf133;
+                                background: root.selection-kind == 5 ? #ffce8d33 : #8eeaf133;
                                 border-width: 2px;
-                                border-color: #8eeaf1;
+                                border-color: root.selection-kind == 5 ? #ffce8d : #8eeaf1;
                             }
                             drag-area := TouchArea {
                                 enabled: root.selection-usable && root.selection-kind != 0;
                                 changed pressed => {
                                     if (drag-area.pressed && root.selection-kind != 0) {
+                                        root.visual-submitted = false;
                                         root.start-x = min(picture.image-w / 1px, max(0, drag-area.mouse-x / picture.scale-factor / 1px));
                                         root.start-y = min(picture.image-h / 1px, max(0, drag-area.mouse-y / picture.scale-factor / 1px));
                                         root.end-x = root.start-x;
@@ -315,6 +394,17 @@ export component MonitorPage inherits Rectangle {
                                 caption: Desk.tx("Revoke access", "Revoke access", "撤銷授權", "撤銷授權", "撤销授权");
                                 enabled: Desk.authorized;
                                 activated => { root.reset-reader-draft(); root.reset-selection(); Desk.action("revoke", ""); }
+                            }
+                            // Keep the visual panel mounted across frame requests.
+                            VisualControls {
+                                select-area => { root.begin-visual-selection(); }
+                                capture-once => { root.capture-single-frame(); }
+                            }
+                            if Desk.visual-dirty : Text {
+                                text: Desk.tx("Visual samples are not saved. Export separately before closing. No actions are recorded.", "Visual samples are not saved. Export separately before closing. No actions are recorded.", "視覺樣本尚未儲存。關閉前請另行匯出。不會記錄動作。", "視覺樣本尚未儲存。關閉前請另行匯出。不會記錄動作。", "视觉样本尚未保存。关闭前请另行导出。不会记录动作。");
+                                color: #ffce8d;
+                                font-size: 14px;
+                                wrap: word-wrap;
                             }
                             DeskButton {
                                 caption: root.readers-open
@@ -576,7 +666,7 @@ export component MonitorPage inherits Rectangle {
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }
-                                if root.selection-kind == 1 || root.selection-kind == 2 : DeskButton {
+                                if root.selection-kind == 1 || root.selection-kind == 2 || root.selection-kind == 5 : DeskButton {
                                     caption: Desk.tx("Start with center box", "Start with centre box", "使用中央方框", "使用中央方框", "使用中央方框");
                                     enabled: root.selection-usable;
                                     activated => { root.center-selection(); }
@@ -632,15 +722,45 @@ export component MonitorPage inherits Rectangle {
                                     caption: Desk.tx("Cancel selection", "Cancel selection", "取消選區", "取消選區", "取消选区");
                                     activated => { root.reset-selection(); }
                                 }
+                                if root.selection-kind == 5 : VerticalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: Desk.tx("Amber marks the visual area. Select at least 16 × 16 pixels, up to 262144 pixels total. Avoid masked areas.", "Amber marks the visual area. Select at least 16 × 16 pixels, up to 262144 pixels total. Avoid masked areas.", "琥珀色框標示視覺選區。至少選取 16 × 16 像素，總數最多 262144 像素，並避開遮罩。", "琥珀色框標示視覺選區。至少選取 16 × 16 像素，總數最多 262144 像素，並避開遮罩。", "琥珀色框标示视觉选区。至少选择 16 × 16 像素，总数最多 262144 像素，并避开遮罩。");
+                                        color: #ffce8d;
+                                        font-size: 14px;
+                                        wrap: word-wrap;
+                                    }
+                                    if !Desk.visual-fresh: Text {
+                                        text: Desk.tx("Capture a fresh single frame to confirm. Your selection draft is kept.", "Capture a fresh single frame to confirm. Your selection draft is kept.", "請擷取新的單張畫面以確認。選區草稿會保留。", "請擷取新的單張畫面以確認。選區草稿會保留。", "请捕获新的单帧画面以确认。选区草稿会保留。");
+                                        color: #ffce8d;
+                                        font-size: 14px;
+                                        wrap: word-wrap;
+                                    }
+                                    DeskButton {
+                                        caption: Desk.tx("Capture one frame", "Capture one frame", "擷取單張", "擷取單張", "捕获单帧");
+                                        enabled: root.selection-usable;
+                                        activated => { root.capture-single-frame(); }
+                                    }
+                                    DeskButton {
+                                        caption: Desk.tx("Use visual area", "Use visual area", "使用視覺選區", "使用視覺選區", "使用视觉选区");
+                                        primary: true;
+                                        enabled: root.selection-usable && Desk.visual-fresh && root.draft && root.valid-visual-box;
+                                        activated => { root.apply-visual-selection(); }
+                                    }
+                                    DeskButton {
+                                        caption: Desk.tx("Cancel selection", "Cancel selection", "取消選區", "取消選區", "取消选区");
+                                        activated => { root.reset-selection(); }
+                                    }
+                                }
                                 DeskButton {
                                     caption: Desk.tx("Capture one frame", "Capture one frame", "擷取單張", "擷取單張", "捕获单帧");
                                     enabled: Desk.authorized && !Desk.busy && !Desk.confirming;
-                                    activated => { root.reset-reader-draft(); Desk.action("capture", "once"); }
+                                    activated => { root.capture-single-frame(); }
                                 }
                                 DeskButton {
                                     caption: Desk.tx("Live preview", "Live preview", "連續預覽", "連續預覽", "连续预览");
                                     enabled: Desk.authorized && !Desk.busy && !Desk.confirming;
-                                    activated => { root.reset-reader-draft(); Desk.action("capture", "live"); }
+                                    activated => { root.reset-reader-draft(); if (root.selection-kind == 5) { root.reset-selection(); } Desk.action("capture", "live"); }
                                 }
                                 if Desk.details : Text {
                                     text: Desk.tx("Target key / full: \{Desk.key-rate} / \{Desk.full-rate} Hz", "Target key / full: \{Desk.key-rate} / \{Desk.full-rate} Hz", "目標關鍵／完整：\{Desk.key-rate} / \{Desk.full-rate} Hz", "目標關鍵／完整：\{Desk.key-rate} / \{Desk.full-rate} Hz", "目标关键／完整：\{Desk.key-rate} / \{Desk.full-rate} Hz");

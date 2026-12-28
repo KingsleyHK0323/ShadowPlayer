@@ -1,3 +1,4 @@
+// OpenAI-Codex_VisualRegion
 // Shared desktop state and localization contract.
 // OpenAI-Codex_native111_controlsync
 export global Desk {
@@ -65,6 +66,20 @@ export global Desk {
     in-out property <[string]> devices: [];
     in-out property <int> selected-devices: 3;
     in-out property <string> device-status;
+    // Visual labels use numeric bounds only; no input actions are recorded.
+    in-out property <int> visual-count: 0;
+    in-out property <int> visual-labels: 0;
+    in-out property <bool> visual-bound: false;
+    in-out property <bool> visual-ready: false;
+    in-out property <bool> visual-dirty: false;
+    in-out property <bool> visual-selected: false;
+    in-out property <bool> visual-fresh: false;
+    in-out property <string> visual-result: "";
+    in-out property <int> visual-left: 0;
+    in-out property <int> visual-top: 0;
+    in-out property <int> visual-right: 0;
+    in-out property <int> visual-bottom: 0;
+    in-out property <[string]> visual-items: [];
     callback action(string, string);
 
     // Keep the action payload valid JSON with unquoted boolean and integer values.

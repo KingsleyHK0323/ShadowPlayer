@@ -7,6 +7,7 @@
 # OpenAI-Codex_SourceCode03: Verify the installed native desktop, engine and Practice.
 # OpenAI-Codex_SourceCode03: verify ownership of newly created synthetic fixtures.
 # Verify the installed main window in a separate synthetic profile on fresh installs.
+# OpenAI-Codex_InstalledFlow: verify the installed journey only in the fresh hosted job.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$ArtifactDirectory,
@@ -997,6 +998,102 @@ function Test-InstalledFirstRunNotice {
     finally {
         if ($started -and -not $process.HasExited) {
             try { $process.Kill(); [void]$process.WaitForExit(5000) } catch { }
+        }
+        $process.Dispose()
+    }
+}
+
+function Test-InstalledNativeJourney {
+    param([Parameter(Mandatory = $true)][string]$ExecutablePath)
+    Assert-HostedCandidateTestEnvironment
+    if ($Scenario -cne 'fresh' -or $env:GITHUB_JOB -cne 'installed-fresh' -or
+        $env:GITHUB_EVENT_NAME -cne 'push' -or $env:RUNNER_ARCH -cne 'X64' -or
+        $Kind -cnotin @('msi','exe') -or $env:CANDIDATE_KIND -cne $Kind -or
+        $env:CANDIDATE_SCENARIO -cne 'fresh' -or $env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or
+        $env:SHADOWPLAYER_JOURNEY_SHA256 -cnotmatch '\A[0-9a-f]{64}\z') {
+        throw 'The installed journey requires the matching fresh hosted job.'
+    }
+    $workspace = Get-SetupHandoffLocalPath -Path $env:GITHUB_WORKSPACE -Directory $true
+    $installerDirectory = [IO.Path]::Combine($workspace, 'packaging\windows\beta\installer')
+    if (-not $PSScriptRoot.Equals($installerDirectory, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The journey workspace does not match the installer script.'
+    }
+    $toolCache = Get-SetupHandoffLocalPath -Path $env:RUNNER_TOOL_CACHE -Directory $true
+    $pythonPath = [IO.Path]::Combine($toolCache, 'Python\3.14.11\x64\python.exe')
+    if (-not [string]::Equals($env:SHADOWPLAYER_NATIVE_TEST_PYTHON, $pythonPath, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The journey requires the pinned hosted Python.'
+    }
+    $pythonPath = Get-SetupHandoffLocalPath -Path $pythonPath -Directory $false
+    $verifier = Get-SetupHandoffLocalPath -Path ([IO.Path]::Combine(
+        $workspace, 'tests\python\integration\verify_native_journey.py')) -Directory $false
+    $null = Get-SetupHandoffLocalPath -Path ([IO.Path]::Combine(
+        $workspace, 'tests\python\integration\verify_native_desktop.py')) -Directory $false
+    $runnerTemp = Get-SetupHandoffLocalPath -Path $env:RUNNER_TEMP -Directory $true
+    $localAppData = Get-SetupHandoffLocalPath -Path $env:LOCALAPPDATA -Directory $true
+    $installed = Get-SetupHandoffLocalPath -Path $ExecutablePath -Directory $false
+    $expectedInstalled = [IO.Path]::Combine($localAppData, 'Programs', 'ShadowPlayer', 'ShadowPlayer.exe')
+    if (-not $installed.Equals($expectedInstalled, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The journey requires the exact installed executable.'
+    }
+    $probe = [IO.Path]::Combine($runnerTemp, 'shadowplayer-journey-probe', 'first_journey.exe')
+    if (-not [string]::Equals($env:SHADOWPLAYER_JOURNEY_PROBE, $probe, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The journey probe path does not match the hosted handoff.'
+    }
+    $probe = Get-SetupHandoffLocalPath -Path $probe -Directory $false
+    if ((Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:SHADOWPLAYER_JOURNEY_SHA256) {
+        throw 'The journey probe digest does not match the hosted handoff.'
+    }
+    $eventPath = Get-SetupHandoffLocalPath -Path $env:GITHUB_EVENT_PATH -Directory $false
+    if (-not $eventPath.StartsWith($runnerTemp.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The journey event is outside the hosted temporary directory.'
+    }
+    $windowsDirectory = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
+    if ([string]::IsNullOrWhiteSpace($windowsDirectory)) { throw 'The Windows directory is unavailable.' }
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $pythonPath
+    $startInfo.WorkingDirectory = $workspace
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.Environment.Clear()
+    foreach ($name in @('GITHUB_ACTIONS','GITHUB_REPOSITORY','GITHUB_REF','GITHUB_EVENT_NAME','GITHUB_JOB',
+            'GITHUB_SHA','RUNNER_ENVIRONMENT','RUNNER_OS','RUNNER_ARCH','ImageOS','CANDIDATE_KIND','CANDIDATE_SCENARIO')) {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ([string]::IsNullOrWhiteSpace($value)) { throw 'A journey hosted identity field is unavailable.' }
+        $startInfo.Environment[$name] = $value
+    }
+    $startInfo.Environment['SystemRoot'] = $windowsDirectory
+    $startInfo.Environment['WINDIR'] = $windowsDirectory
+    $startInfo.Environment['RUNNER_TEMP'] = $runnerTemp
+    $startInfo.Environment['TEMP'] = $runnerTemp
+    $startInfo.Environment['TMP'] = $runnerTemp
+    $startInfo.Environment['LOCALAPPDATA'] = $localAppData
+    $startInfo.Environment['GITHUB_EVENT_PATH'] = $eventPath
+    $startInfo.Environment['SHADOWPLAYER_JOURNEY_PROBE'] = $probe
+    $startInfo.Environment['SHADOWPLAYER_JOURNEY_SHA256'] = $env:SHADOWPLAYER_JOURNEY_SHA256
+    foreach ($argument in @('-I','-B',$verifier,'--executable',$installed)) {
+        $startInfo.ArgumentList.Add($argument)
+    }
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    $started = $false
+    try {
+        $started = $process.Start()
+        if (-not $started) { throw 'The installed journey verifier did not start.' }
+        $output = $process.StandardOutput.ReadToEndAsync()
+        [void]$process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        if (-not $process.WaitForExit(315000) -or -not $output.Wait(5000)) {
+            throw 'The installed journey verifier exceeded its deadline.'
+        }
+        if ($process.ExitCode -ne 0 -or $output.Result -cnotmatch '\ANATIVE_JOURNEY_OK elapsed_ms=(0|[1-9][0-9]{0,5})\r?\n\z') {
+            throw 'The installed journey verifier did not confirm its contract.'
+        }
+        if ([int]$Matches[1] -gt 300000) { throw 'The installed journey exceeded its budget.' }
+    }
+    finally {
+        if ($started -and -not $process.HasExited) {
+            try { $process.Kill($true); [void]$process.WaitForExit(5000) } catch { }
         }
         $process.Dispose()
     }
@@ -3859,6 +3956,9 @@ try {
     if ($Scenario -ceq 'fresh' -and $env:GITHUB_JOB -ceq 'installed-fresh') {
         $currentStep = 'installed native desktop verifier'
         Test-InstalledNativeDesktop -ExecutablePath $guiPath
+        Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+        $currentStep = 'installed native journey verifier'
+        Test-InstalledNativeJourney -ExecutablePath $guiPath
         Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
     }
 

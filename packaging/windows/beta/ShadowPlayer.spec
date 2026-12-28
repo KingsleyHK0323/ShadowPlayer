@@ -60,6 +60,7 @@ gui_hiddenimports = sorted(set(package_hiddenimports + pil_hiddenimports + [
     "shadowplayer_worker.app.native_monitor",
     "shadowplayer_worker.app.native_devices",
     "shadowplayer_worker.app.native_update",
+    "shadowplayer_worker.app.native_visual",  # OpenAI-Codex_VisualRoute
     "shadowplayer_worker.app.upgrade_reset",
     "_tkinter",
     "tkinter",

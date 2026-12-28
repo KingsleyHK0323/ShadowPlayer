@@ -1,0 +1,277 @@
+// Compact, explicit single-frame label review for the Monitor sidebar.
+// OpenAI-Codex_VS_Designer01
+import { Desk } from "state.slint";
+import { DeskButton } from "home.slint";
+
+component VisualField inherits VerticalLayout {
+    in property <string> label;
+    in property <bool> available: true;
+    in-out property <string> value: "";
+    spacing: 4px;
+    Text {
+        text: root.label;
+        color: #a8bbc5;
+        font-size: 14px;
+        wrap: word-wrap;
+    }
+    Rectangle {
+        min-height: 44px;
+        preferred-height: 44px;
+        background: #101a21;
+        border-radius: 5px;
+        border-width: entry.has-focus ? 2px : 1px;
+        border-color: entry.has-focus ? #8eeaf1 : #354650;
+        entry := TextInput {
+            x: 10px;
+            y: 5px;
+            width: parent.width - 20px;
+            height: parent.height - 10px;
+            text: root.value;
+            enabled: root.available;
+            single-line: true;
+            color: #eef5fa;
+            font-size: 15px;
+            vertical-alignment: center;
+            accessible-label: root.label;
+            edited => { if (root.available) { root.value = self.text; } }
+        }
+    }
+}
+
+export component VisualControls inherits VerticalLayout {
+    callback select-area();
+    callback capture-once();
+    property <bool> expanded: false;
+    property <bool> managing: false;
+    property <string> label-draft: "";
+    property <string> zip-path: "";
+    property <int> selected-item: -1;
+    property <int> source-number: Desk.source-index;
+    property <string> source-name: Desk.target-name;
+    property <int> item-count: Desk.visual-count;
+    property <bool> available: !Desk.busy && !Desk.confirming;
+    property <bool> frame-usable: root.available && Desk.authorized && !Desk.running
+        && Desk.visual-selected && Desk.visual-fresh
+        && (Desk.visual-count == 0 || Desk.visual-bound);
+    property <bool> label-usable: root.label-draft != ""
+        && root.label-draft.replace-all(" ", "") != ""
+        && root.label-draft.character-count <= 32
+        && !root.label-draft.starts-with(" ") && !root.label-draft.ends-with(" ");
+    // Only local absolute paths are offered. The host validates the full path.
+    property <string> zip-normalized: root.zip-path.replace-all("\\", "/").to-lowercase();
+    property <bool> zip-drive: root.zip-normalized.starts-with("a:/")
+        || root.zip-normalized.starts-with("b:/")
+        || root.zip-normalized.starts-with("c:/")
+        || root.zip-normalized.starts-with("d:/")
+        || root.zip-normalized.starts-with("e:/")
+        || root.zip-normalized.starts-with("f:/")
+        || root.zip-normalized.starts-with("g:/")
+        || root.zip-normalized.starts-with("h:/")
+        || root.zip-normalized.starts-with("i:/")
+        || root.zip-normalized.starts-with("j:/")
+        || root.zip-normalized.starts-with("k:/")
+        || root.zip-normalized.starts-with("l:/")
+        || root.zip-normalized.starts-with("m:/")
+        || root.zip-normalized.starts-with("n:/")
+        || root.zip-normalized.starts-with("o:/")
+        || root.zip-normalized.starts-with("p:/")
+        || root.zip-normalized.starts-with("q:/")
+        || root.zip-normalized.starts-with("r:/")
+        || root.zip-normalized.starts-with("s:/")
+        || root.zip-normalized.starts-with("t:/")
+        || root.zip-normalized.starts-with("u:/")
+        || root.zip-normalized.starts-with("v:/")
+        || root.zip-normalized.starts-with("w:/")
+        || root.zip-normalized.starts-with("x:/")
+        || root.zip-normalized.starts-with("y:/")
+        || root.zip-normalized.starts-with("z:/");
+    property <bool> zip-usable: ((root.zip-path.starts-with("/")
+        && !root.zip-normalized.starts-with("//")) || root.zip-drive)
+        && root.zip-normalized.replace-all("://", "") == root.zip-normalized
+        && root.zip-normalized.ends-with(".zip");
+
+    function clear-unconfirmed-fields() {
+        root.label-draft = "";
+        root.zip-path = "";
+        root.selected-item = -1;
+    }
+    changed source-number => { root.clear-unconfirmed-fields(); }
+    changed source-name => { root.clear-unconfirmed-fields(); }
+    changed item-count => { root.selected-item = -1; }
+
+    spacing: 8px;
+    DeskButton {
+        caption: root.expanded
+            ? Desk.tx("Hide label tools", "Hide label tools", "收起標籤工具", "收起標籤工具", "收起标签工具")
+            : Desk.tx("Visual labels", "Visual labels", "畫面標籤", "畫面標籤", "画面标签");
+        enabled: root.available;
+        selected: root.expanded;
+        activated => { if (root.available) { root.expanded = !root.expanded; } }
+    }
+    if Desk.visual-dirty : Text {
+        text: Desk.tx("Unsaved labels · export a ZIP to keep them.", "Unsaved labels · export a ZIP to keep them.", "標籤尚未儲存 · 請匯出 ZIP 以保留。", "標籤尚未儲存 · 請匯出 ZIP 以保留。", "标签尚未保存 · 请导出 ZIP 以保留。");
+        color: #ffce8d;
+        font-size: 14px;
+        wrap: word-wrap;
+    }
+    if root.expanded : VerticalLayout {
+        spacing: 8px;
+        Text {
+            text: Desk.tx("Label one visible area on separate frames. Use two labels, each shown twice. No game input is sent.", "Label one visible area on separate frames. Use two labels, each shown twice. No game input is sent.", "在不同影格標記同一可見範圍。使用兩個標籤，各示範兩次。不會傳送遊戲輸入。", "在不同影格標記同一可見範圍。使用兩個標籤，各示範兩次。不會傳送遊戲輸入。", "在不同帧标记同一可见范围。使用两个标签，各示范两次。不会发送游戏输入。");
+            color: #a8bbc5;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        Text {
+            text: Desk.visual-selected
+                ? Desk.tx("Area selected", "Area selected", "已選取範圍", "已選取範圍", "已选择范围")
+                : Desk.tx("Select a visible area first", "Select a visible area first", "請先選取可見範圍", "請先選取可見範圍", "请先选择可见范围");
+            color: #8eeaf1;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        DeskButton {
+            caption: Desk.tx("Select area", "Select area", "選取範圍", "選取範圍", "选择范围");
+            enabled: root.available && Desk.authorized && !Desk.running;
+            activated => { if (root.available && Desk.authorized && !Desk.running) { root.select-area(); } }
+        }
+        DeskButton {
+            caption: Desk.tx("Capture one frame", "Capture one frame", "擷取單張", "擷取單張", "捕获单帧");
+            enabled: root.available && Desk.authorized && !Desk.running;
+            activated => { if (root.available && Desk.authorized && !Desk.running) { root.capture-once(); } }
+        }
+        VisualField {
+            label: Desk.tx("Label · up to 32 characters", "Label · up to 32 characters", "標籤 · 最多 32 字", "標籤 · 最多 32 字", "标签 · 最多 32 字");
+            available: root.available;
+            value <=> root.label-draft;
+        }
+        if root.label-draft != "" && !root.label-usable : Text {
+            text: Desk.tx("Use 1–32 characters with no spaces at either end.", "Use 1–32 characters with no spaces at either end.", "請輸入 1–32 字，首尾不可有空格。", "請輸入 1–32 字，首尾不可有空格。", "请输入 1–32 字，首尾不可有空格。");
+            color: #ffce8d;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        DeskButton {
+            caption: Desk.tx("Review and add label", "Review and add label", "檢閱並新增標籤", "檢閱並新增標籤", "查看并添加标签");
+            primary: true;
+            enabled: root.frame-usable && root.label-usable;
+            activated => {
+                if (root.frame-usable && root.label-usable) {
+                    Desk.action("visual-add", root.label-draft);
+                }
+            }
+        }
+        DeskButton {
+            caption: Desk.tx("Review readout", "Review readout", "檢閱讀值", "檢閱讀值", "查看读值");
+            enabled: root.frame-usable && Desk.visual-ready;
+            activated => {
+                if (root.frame-usable && Desk.visual-ready) { Desk.action("visual-read", ""); }
+            }
+        }
+        if !Desk.visual-fresh : Text {
+            text: Desk.tx("Capture a new frame before adding or reading.", "Capture a new frame before adding or reading.", "新增或讀值前請擷取新影格。", "新增或讀值前請擷取新影格。", "添加或读值前请捕获新帧。");
+            color: #a8bbc5;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        Text {
+            text: Desk.tx("Frames: \{Desk.visual-count} · Labels: \{Desk.visual-labels}", "Frames: \{Desk.visual-count} · Labels: \{Desk.visual-labels}", "影格：\{Desk.visual-count} · 標籤：\{Desk.visual-labels}", "影格：\{Desk.visual-count} · 標籤：\{Desk.visual-labels}", "帧：\{Desk.visual-count} · 标签：\{Desk.visual-labels}");
+            color: #eef5fa;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        if Desk.visual-count > 0 && !Desk.visual-bound : VerticalLayout {
+            spacing: 4px;
+            Text {
+                text: Desk.tx("These labels are not linked to this area.", "These labels are not linked to this area.", "這些標籤尚未連結至目前範圍。", "這些標籤尚未連結至目前範圍。", "这些标签尚未关联到当前范围。");
+                color: #ffce8d;
+                font-size: 14px;
+                wrap: word-wrap;
+            }
+            DeskButton {
+                caption: Desk.tx("Link labels to area", "Link labels to area", "連結標籤與範圍", "連結標籤與範圍", "关联标签与范围");
+                enabled: root.available && Desk.authorized && !Desk.running && Desk.visual-selected;
+                activated => {
+                    if (root.available && Desk.authorized && !Desk.running && Desk.visual-selected) {
+                        Desk.action("visual-bind", "");
+                    }
+                }
+            }
+        }
+        if Desk.visual-result != "" : Text {
+            text: Desk.visual-result;
+            color: #eef5fa;
+            font-size: 15px;
+            wrap: word-wrap;
+        }
+        DeskButton {
+            caption: root.managing
+                ? Desk.tx("Hide saved labels", "Hide saved labels", "收起標籤管理", "收起標籤管理", "收起标签管理")
+                : Desk.tx("Manage labels and ZIP", "Manage labels and ZIP", "管理標籤與 ZIP", "管理標籤與 ZIP", "管理标签与 ZIP");
+            enabled: root.available;
+            selected: root.managing;
+            activated => { if (root.available) { root.managing = !root.managing; } }
+        }
+        if root.managing : VerticalLayout {
+            spacing: 8px;
+            for item[index] in Desk.visual-items : VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: item;
+                    color: #eef5fa;
+                    font-size: 14px;
+                    wrap: char-wrap;
+                }
+                DeskButton {
+                    caption: root.selected-item == index
+                        ? Desk.tx("Selected \{index + 1}", "Selected \{index + 1}", "已選 \{index + 1}", "已選 \{index + 1}", "已选 \{index + 1}")
+                        : Desk.tx("Select \{index + 1}", "Select \{index + 1}", "選取 \{index + 1}", "選取 \{index + 1}", "选择 \{index + 1}");
+                    selected: root.selected-item == index;
+                    enabled: root.available;
+                    activated => { if (root.available) { root.selected-item = index; } }
+                }
+            }
+            DeskButton {
+                caption: Desk.tx("Remove selected label", "Remove selected label", "移除所選標籤", "移除所選標籤", "移除所选标签");
+                enabled: root.available && root.selected-item >= 0 && root.selected-item < Desk.visual-count;
+                activated => {
+                    if (root.available && root.selected-item >= 0 && root.selected-item < Desk.visual-count) {
+                        Desk.action("visual-remove", "\{root.selected-item}");
+                    }
+                }
+            }
+            DeskButton {
+                caption: Desk.tx("Clear labels", "Clear labels", "清空標籤", "清空標籤", "清空标签");
+                enabled: root.available && Desk.visual-count > 0;
+                activated => { if (root.available && Desk.visual-count > 0) { Desk.action("visual-clear", ""); } }
+            }
+            VisualField {
+                label: Desk.tx("Full ZIP path", "Full ZIP path", "ZIP 完整路徑", "ZIP 完整路徑", "ZIP 完整路径");
+                available: root.available;
+                value <=> root.zip-path;
+            }
+            Text {
+                text: Desk.tx("ZIP contains labels and numeric samples only. Export never overwrites a file.", "ZIP contains labels and numeric samples only. Export never overwrites a file.", "ZIP 僅含標籤與數值樣本。匯出不會覆寫檔案。", "ZIP 僅含標籤與數值樣本。匯出不會覆寫檔案。", "ZIP 仅含标签与数值样本。导出不会覆盖文件。");
+                color: #a8bbc5;
+                font-size: 14px;
+                wrap: word-wrap;
+            }
+            DeskButton {
+                caption: Desk.tx("Open label ZIP", "Open label ZIP", "開啟標籤 ZIP", "開啟標籤 ZIP", "打开标签 ZIP");
+                enabled: root.available && root.zip-usable;
+                activated => { if (root.available && root.zip-usable) { Desk.action("visual-open", root.zip-path); } }
+            }
+            DeskButton {
+                caption: Desk.tx("Export label ZIP", "Export label ZIP", "匯出標籤 ZIP", "匯出標籤 ZIP", "导出标签 ZIP");
+                primary: true;
+                enabled: root.available && root.zip-usable && Desk.visual-count > 0;
+                activated => {
+                    if (root.available && root.zip-usable && Desk.visual-count > 0) {
+                        Desk.action("visual-export", root.zip-path);
+                    }
+                }
+            }
+        }
+    }
+}
+// OpenAI-Codex_VS_Designer01

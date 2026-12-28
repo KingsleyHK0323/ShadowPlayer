@@ -6,6 +6,7 @@
 //! OpenAI-Codex_native111_shell_ledger
 //! OpenAI-Codex_native111_shell_update_intent
 //! OpenAI-Codex_TeachSource
+//! OpenAI-Codex_VisualShell
 
 use crate::cadence::Rates;
 use crate::messages::tr;
@@ -50,6 +51,27 @@ fn say(ui: &DeskWindow, us: &str, gb: &str, hk: &str, tw: &str, cn: &str) {
 
 fn confirmation_is_current(confirming: bool, pending: bool, answer: &str) -> bool {
     confirming && pending && answer == "yes"
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitChanges { None, Workspace, Visual, Both }
+
+fn exit_changes(workspace: bool, visual: bool) -> ExitChanges {
+    match (workspace, visual) {
+        (false, false) => ExitChanges::None,
+        (true, false) => ExitChanges::Workspace,
+        (false, true) => ExitChanges::Visual,
+        (true, true) => ExitChanges::Both,
+    }
+}
+
+fn exit_confirmation_needed(changes: ExitChanges, confirmed: bool) -> bool {
+    changes != ExitChanges::None && !confirmed
+}
+
+// A cancellation supersedes any queued positive answer to the current prompt.
+fn confirmation_cancel_preempts(confirming: bool, op: &str, value: &str) -> bool {
+    confirming && op == "confirm" && value == "no"
 }
 
 // A pending local profile recheck never consumes or queues a positive answer.
@@ -290,14 +312,35 @@ impl Shell {
         self.pending = Some((op.to_owned(), value.to_owned()));
         desk.set_prompt(tr(desk.get_lang(), "Discard unsaved changes?", "Discard unsaved changes?",
             "捨棄未儲存的變更？", "捨棄未儲存的變更？", "放弃未保存的更改？"));
-        desk.set_prompt_detail(tr(desk.get_lang(),
-            "The learning workspace has an unsaved editor draft or database record. Discard changes to continue, or cancel to keep editing.",
-            "The learning workspace has an unsaved editor draft or database record. Discard changes to continue, or cancel to keep editing.",
-            "學習工作區有未儲存的編輯草稿或資料庫記錄。捨棄變更後可繼續，或取消以繼續編輯。",
-            "學習工作區有未儲存的編輯草稿或資料庫記錄。捨棄變更後可繼續，或取消以繼續編輯。",
-            "学习工作区有未保存的编辑草稿或数据库记录。放弃更改后可继续，或取消以继续编辑。"));
-        desk.set_confirm_label(tr(desk.get_lang(), "Discard and continue", "Discard and continue",
-            "捨棄並繼續", "捨棄並繼續", "放弃并继续"));
+        let lang = desk.get_lang();
+        let changes = if op == "exit" {
+            exit_changes(desk.get_dirty() || desk.get_record_dirty(), desk.get_visual_dirty())
+        } else { ExitChanges::Workspace };
+        desk.set_prompt_detail(match changes {
+            ExitChanges::Visual => tr(lang,
+                "Visual labels have unsaved changes. Cancel to return and export them, or discard them to exit.",
+                "Visual labels have unsaved changes. Cancel to return and export them, or discard them to exit.",
+                "視覺標籤有未儲存的變更。取消以返回匯出，或捨棄變更並結束。",
+                "視覺標籤有未儲存的變更。取消以返回匯出，或捨棄變更並結束。",
+                "视觉标签有未保存的更改。取消以返回导出，或放弃更改并退出。"),
+            ExitChanges::Both => tr(lang,
+                "The learning workspace and visual labels have unsaved changes. Cancel to save or export them, or discard changes to exit.",
+                "The learning workspace and visual labels have unsaved changes. Cancel to save or export them, or discard changes to exit.",
+                "學習工作區及視覺標籤有未儲存的變更。取消以儲存或匯出，或捨棄變更並結束。",
+                "學習工作區及視覺標籤有未儲存的變更。取消以儲存或匯出，或捨棄變更並結束。",
+                "学习工作区和视觉标签有未保存的更改。取消以保存或导出，或放弃更改并退出。"),
+            _ => tr(lang,
+                "The learning workspace has an unsaved editor draft or database record. Discard changes to continue, or cancel to keep editing.",
+                "The learning workspace has an unsaved editor draft or database record. Discard changes to continue, or cancel to keep editing.",
+                "學習工作區有未儲存的編輯草稿或資料庫記錄。捨棄變更後可繼續，或取消以繼續編輯。",
+                "學習工作區有未儲存的編輯草稿或資料庫記錄。捨棄變更後可繼續，或取消以繼續編輯。",
+                "学习工作区有未保存的编辑草稿或数据库记录。放弃更改后可继续，或取消以继续编辑。"),
+        });
+        desk.set_confirm_label(if op == "exit" {
+            tr(lang, "Discard and exit", "Discard and exit", "捨棄並結束", "捨棄並結束", "放弃并退出")
+        } else {
+            tr(lang, "Discard and continue", "Discard and continue", "捨棄並繼續", "捨棄並繼續", "放弃并继续")
+        });
         desk.set_confirming(true);
     }
 
@@ -404,11 +447,13 @@ impl Shell {
             return;
         }
         if op == "decline" || op == "exit" {
-            if (desk.get_dirty() || desk.get_record_dirty()) && !confirmed {
+            let workspace_dirty = desk.get_dirty() || desk.get_record_dirty();
+            let changes = exit_changes(workspace_dirty, desk.get_visual_dirty());
+            if exit_confirmation_needed(changes, confirmed) {
                 self.confirm(ui, "exit", "");
                 return;
             }
-            if (desk.get_dirty() || desk.get_record_dirty()) && !self.smoke {
+            if workspace_dirty && !self.smoke {
                 self.workspace.handle(ui, "discard", "", true);
             }
             // A busy workspace or failed discard must keep the window open.
@@ -682,7 +727,7 @@ impl Shell {
     fn needs_timer(&self, ui: &DeskWindow) -> bool {
         let view = self.practice.snapshot();
         self.training.busy() || (view.running && !view.paused)
-            || (!self.smoke && (self.workspace.busy() || self.monitor.busy()
+            || (!self.smoke && (self.workspace.busy() || self.monitor.needs_tick()
                 || self.profile.busy() || self.devices.busy()
                 || (ui.global::<Desk>().get_page() == 1 && ui.global::<Desk>().get_running())))
     }
@@ -831,10 +876,9 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
                         queue.retain(|(op, value)| is_settings_revocation(&ui, op, value));
                         queue.push_front(event);
                     }
-                } else if !smoke && ui.global::<Desk>().get_page() == 6
-                    && ui.global::<Desk>().get_consented() && ui.global::<Desk>().get_confirming()
-                    && event.0 == "confirm" && event.1 == "no" {
-                    // A cancellation supersedes any queued positive answer.
+                } else if !smoke && confirmation_cancel_preempts(
+                    ui.global::<Desk>().get_confirming(), &event.0, &event.1) {
+                    // Cancellation takes priority for every confirmation, including visual prompts.
                     let mut queue = actions.borrow_mut();
                     queue.retain(|(op, _)| op != "confirm");
                     let index = queue.iter().take_while(|(op, value)|
@@ -871,13 +915,17 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
     {
         let weak_ui = ui.as_weak();
         let state = Rc::clone(&state);
+        let actions = Rc::clone(&actions);
         ui.window().on_close_requested(move || {
             if let Some(ui) = weak_ui.upgrade() {
                 let Ok(mut shell) = state.try_borrow_mut() else {
                     return slint::CloseRequestResponse::KeepWindowShown;
                 };
                 let desk = ui.global::<Desk>();
-                if desk.get_dirty() || desk.get_record_dirty() {
+                // An answer to a previous prompt must never confirm a new exit prompt.
+                actions.borrow_mut().retain(|(op, _)| op != "confirm");
+                let changes = exit_changes(desk.get_dirty() || desk.get_record_dirty(), desk.get_visual_dirty());
+                if exit_confirmation_needed(changes, false) {
                     shell.confirm(&ui, "exit", "");
                     return slint::CloseRequestResponse::KeepWindowShown;
                 }
@@ -991,6 +1039,7 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
 #[cfg(test)]
 mod tests {
     use super::{accepts_direction_input, advance_practice, analog_expired, confirmation_is_current,
+        confirmation_cancel_preempts, exit_changes, exit_confirmation_needed, ExitChanges,
         confirmation_waits_for_profile, direction, select_delay, settings_profile_prompt,
         settings_revocation, teaching_controls_ready};
     use std::time::{Duration, Instant};
@@ -1009,6 +1058,28 @@ mod tests {
         assert!(!confirmation_is_current(false, true, "yes"));
         assert!(!confirmation_is_current(true, false, "yes"));
         assert!(!confirmation_is_current(true, true, "no"));
+    }
+
+    #[test]
+    fn exit_requires_confirmation_for_each_unsaved_source_only_until_confirmed() {
+        for (workspace, visual, changes) in [
+            (false, false, ExitChanges::None),
+            (true, false, ExitChanges::Workspace),
+            (false, true, ExitChanges::Visual),
+            (true, true, ExitChanges::Both),
+        ] {
+            assert_eq!(exit_changes(workspace, visual), changes);
+            assert_eq!(exit_confirmation_needed(changes, false), workspace || visual);
+            assert!(!exit_confirmation_needed(changes, true));
+        }
+    }
+
+    #[test]
+    fn cancellation_preempts_only_a_current_negative_answer() {
+        assert!(confirmation_cancel_preempts(true, "confirm", "no"));
+        assert!(!confirmation_cancel_preempts(false, "confirm", "no"));
+        assert!(!confirmation_cancel_preempts(true, "confirm", "yes"));
+        assert!(!confirmation_cancel_preempts(true, "page", "no"));
     }
 
     #[test]

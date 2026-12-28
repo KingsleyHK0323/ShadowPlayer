@@ -52,6 +52,7 @@ class LinuxEntryGuiTests(unittest.TestCase):
             "shadowplayer_worker.practice.practice_target": SimpleNamespace(_main=Mock()),
             "PIL._imaging": object(),
             "shadowplayer_worker.app.native_engine": SimpleNamespace(run_engine=Mock()),
+            "shadowplayer_worker.app.native_visual": SimpleNamespace(NativeVisual=Mock()),  # OpenAI-Codex_VisualEntry
             **{f"shadowplayer_worker.app.{name}": object() for name in (
                 "native_profile", "native_workspace", "native_monitor", "native_devices",
                 "native_update", "upgrade_reset",
@@ -222,12 +223,15 @@ class LinuxEntryGuiTests(unittest.TestCase):
     def test_native_engine_probe_requires_every_dynamic_module(self):
         self.assertTrue(self.entry._native_engine_is_ready(self.importer))
         for name in ("native_engine", "native_profile", "native_workspace", "native_monitor",
-                     "native_devices", "native_update", "upgrade_reset"):
+                     "native_visual", "native_devices", "native_update", "upgrade_reset"):
             key = "shadowplayer_worker.app." + name
             with self.subTest(name=name):
                 module = self.modules.pop(key)
                 self.assertFalse(self.entry._native_engine_is_ready(self.importer))
                 self.modules[key] = module
+        # A present module without its entry point is incomplete too.
+        self.modules["shadowplayer_worker.app.native_visual"] = SimpleNamespace(NativeVisual=None)
+        self.assertFalse(self.entry._native_engine_is_ready(self.importer))
 
     def test_native_notice_has_a_separate_limit_without_relaxing_other_notices(self):
         # OpenAI-Codex_native111_package_contract: use an unpatched entry for real file checks.

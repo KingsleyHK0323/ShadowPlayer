@@ -1,4 +1,4 @@
-"""Synthetic checks for the hosted journey verifier. OpenAI-Codex_JourneyHost, OpenAI-Codex_JourneyStat."""
+"""Synthetic checks for the hosted journey verifier. OpenAI-Codex_JourneyHost, OpenAI-Codex_JourneyStat, OpenAI-Codex_InstalledFlow."""
 
 from contextlib import nullcontext
 from pathlib import Path
@@ -71,7 +71,7 @@ class NativeJourneyVerifierTests(unittest.TestCase):
     def test_installed_target_and_probe_are_exact(self):
         temp = Path(tempfile.gettempdir()).resolve()
         event = temp / "event.json"
-        env = dict(hosted("win32"), RUNNER_TEMP=str(temp), GITHUB_EVENT_PATH=str(event))
+        env = dict(hosted("win32"), RUNNER_TEMP=str(temp), GITHUB_EVENT_PATH=str(event), GITHUB_JOB="build")
         target = temp / "ShadowPlayerDist" / "ShadowPlayer_1.1.1_x64" / "ShadowPlayer.exe"
         public = json.dumps({"repository": {"full_name": journey.qa.REPOSITORY, "private": False}}).encode()
         with patch.object(journey.qa, "regular_path", side_effect=lambda path, **_: path), \
@@ -93,6 +93,46 @@ class NativeJourneyVerifierTests(unittest.TestCase):
                                ("SHADOWPLAYER_JOURNEY_SHA256", "A" * 64)):
                 with self.subTest(key=key), self.assertRaises(journey.qa.Failure):
                     journey.approved_probe(temp, dict(probe_env, **{key: value}), "win32")
+
+    def test_windows_installed_and_staged_jobs_are_separate(self):
+        temp = Path(tempfile.gettempdir()).resolve()
+        local = temp / "localappdata"
+        staged = temp / "ShadowPlayerDist" / "ShadowPlayer_1.1.1_x64" / "ShadowPlayer.exe"
+        installed = local / "Programs" / "ShadowPlayer" / "ShadowPlayer.exe"
+        event = temp / "event.json"
+        public = json.dumps({"repository": {"full_name": journey.qa.REPOSITORY, "private": False}}).encode()
+        base = dict(hosted("win32"), RUNNER_TEMP=str(temp), GITHUB_EVENT_PATH=str(event),
+                    LOCALAPPDATA=str(local))
+        with patch.object(journey.qa, "regular_path", side_effect=lambda path, **_: path), \
+                patch.object(journey.qa, "read_small", return_value=public):
+            build = dict(base, GITHUB_JOB="build")
+            self.assertEqual(journey.approved_target(staged, build, "win32", "AMD64"), (temp, "a" * 40))
+            with self.assertRaises(journey.qa.Failure):
+                journey.approved_target(installed, build, "win32", "AMD64")
+            for kind in ("msi", "exe"):
+                fresh = dict(base, GITHUB_JOB="installed-fresh", CANDIDATE_KIND=kind, CANDIDATE_SCENARIO="fresh")
+                self.assertEqual(journey.approved_target(installed, fresh, "win32", "AMD64"), (temp, "a" * 40))
+                for target in (staged, installed.parent / "other.exe", local / "ShadowPlayer.exe"):
+                    with self.subTest(kind=kind, target=target), self.assertRaises(journey.qa.Failure):
+                        journey.approved_target(target, fresh, "win32", "AMD64")
+                for key, value in (("GITHUB_JOB", "installed-candidate"), ("CANDIDATE_KIND", "zip"),
+                                   ("CANDIDATE_SCENARIO", "upgrade"), ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+                                   ("LOCALAPPDATA", "")):
+                    with self.subTest(kind=kind, key=key), self.assertRaises(journey.qa.Failure):
+                        journey.approved_target(installed, dict(fresh, **{key: value}), "win32", "AMD64")
+
+    def test_journey_child_environment_excludes_hosted_and_upgrade_fields(self):
+        env = {"SystemRoot": "system", "WINDIR": "system", "GITHUB_JOB": "installed-fresh",
+               "GITHUB_SHA": "a" * 40, "CANDIDATE_KIND": "exe", "UPGRADE_BASELINE_MODE": "archive",
+               "SHADOWPLAYER_JOURNEY_PROBE": "hosted", "SHADOWPLAYER_JOURNEY_SHA256": "a" * 64}
+        home = Path("synthetic-home").absolute()
+        with patch.object(journey, "owned_directory"):
+            child = journey.child_environment(env, home, "win32")
+        self.assertEqual(child["HOME"], str(home))
+        self.assertEqual(child["LOCALAPPDATA"], str(home / "localappdata"))
+        for key in ("GITHUB_JOB", "GITHUB_SHA", "CANDIDATE_KIND", "UPGRADE_BASELINE_MODE",
+                    "SHADOWPLAYER_JOURNEY_PROBE", "SHADOWPLAYER_JOURNEY_SHA256"):
+            self.assertNotIn(key, child)
 
     def test_linux_install_requires_exact_run_and_attempt(self):
         temp = Path(tempfile.gettempdir()).resolve()

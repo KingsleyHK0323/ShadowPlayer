@@ -105,9 +105,10 @@ class NativeEngineTests(unittest.TestCase):
             ("update_status", "native_update", "NativeUpdate"),
             ("profile_list", "native_profile", "NativeProfile"),
             ("devices_list", "native_devices", "NativeDevices"),
+            ("visual_add", "native_visual", "NativeVisual"),
         ]
         data = b"".join(request(i + 1, op) for i, (op, _, _) in enumerate(operations))
-        data += request(6, "profile_get") + request(7, "stop")
+        data += request(len(operations) + 1, "profile_get") + request(len(operations) + 2, "stop")
 
         def load(name, package):
             self.assertEqual(package, engine.__package__)
@@ -123,6 +124,78 @@ class NativeEngineTests(unittest.TestCase):
         self.assertEqual(imported.call_count, len(operations))
         self.assertEqual([op for op, _ in calls], [op for op, _, _ in operations] + ["profile_get"])
         self.assertEqual(len(closed), len(operations))
+
+    def test_visual_dispatch_is_explicit_and_errors_are_bounded(self):
+        # OpenAI-Codex_VisualRoute: no exception text or unknown operation crosses IPC.
+        calls, closed = [], []
+
+        class VisualError(Exception):
+            def __init__(self, code):
+                super().__init__("private detail")
+                self.code = code
+
+        class Visual:
+            def handle(self, op, params):
+                calls.append(op)
+                if params.get("case") == "known":
+                    raise VisualError("not_authorized")
+                if params.get("case") == "unknown":
+                    raise VisualError("private detail")
+                if params.get("case") == "invalid":
+                    raise VisualError([])
+                if params.get("case") == "unexpected":
+                    raise ValueError("private detail")
+                return {"operation": op}
+
+            def close(self):
+                closed.append(True)
+
+        names = ("visual_add", "visual_remove", "visual_open", "visual_export", "visual_recognize")
+        data = b"".join(request(i + 1, name) for i, name in enumerate(names))
+        data += request(6, "visual_unknown") + request(7, "visual_add_extra")
+        for i, case in enumerate(("known", "unknown", "invalid", "unexpected"), 8):
+            data += request(i, "visual_open", case=case)
+        data += request(12, "stop")
+        module = SimpleNamespace(NativeVisual=Visual, VisualError=VisualError)
+        with patch.object(engine.importlib, "import_module", return_value=module) as imported:
+            status, replies = exchange(data)
+        self.assertEqual(status, 0)
+        self.assertEqual([r["result"]["operation"] for r in replies[:5]], list(names))
+        self.assertEqual([r["error"] for r in replies[5:11]],
+                         ["invalid_request", "invalid_request", "not_authorized",
+                          "invalid_request", "invalid_request", "invalid_request"])
+        self.assertEqual(calls, list(names) + ["visual_open"] * 4)
+        self.assertEqual(closed, [True])
+        imported.assert_called_once_with(".native_visual", engine.__package__)
+        self.assertNotIn("private detail", json.dumps(replies))
+
+    def test_monitor_visual_operations_keep_the_monitor_delegate(self):
+        calls = []
+
+        class Monitor:
+            def handle(self, op, params):
+                calls.append(op)
+                return {}
+
+            def close(self):
+                pass
+
+        with patch.object(engine.importlib, "import_module",
+                          return_value=SimpleNamespace(NativeMonitor=Monitor)) as imported:
+            status, replies = exchange(request(1, "monitor_still") +
+                                       request(2, "monitor_visual_feature") + request(3, "stop"))
+        self.assertEqual(status, 0)
+        self.assertTrue(all(reply["ok"] for reply in replies))
+        self.assertEqual(calls, ["monitor_still", "monitor_visual_feature"])
+        imported.assert_called_once_with(".native_monitor", engine.__package__)
+
+    def test_visual_requests_keep_the_ordinary_size_limit(self):
+        with patch.object(engine, "MAX_REQUEST_BYTES", 64), patch.object(engine.importlib, "import_module") as imported:
+            status, replies = exchange(request(1, "visual_add", value="x" * 100) + request(2, "stop"))
+        self.assertEqual(status, 0)
+        self.assertEqual(replies[0], {"id": 1, "ok": False, "error": "request_too_large"})
+        self.assertTrue(replies[1]["ok"])
+        imported.assert_not_called()
 
     def test_eof_and_delegate_failure_do_not_expose_details(self):
         closed = []

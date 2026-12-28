@@ -2,6 +2,9 @@
 
 ## Snapshot 1.1.1 — Unpublished source-development candidate
 
+- Add a candidate guide for authorized single-frame visual labels, same-position examples, read-only results and explicit visual-only v6 ZIP export. Warn about unsaved labels when leaving or closing; loading a ZIP restores no permissions. <!-- OpenAI-Codex_native111_docs_g -->
+- Serialize native profile writes with the store lock and recheck the reviewed consent state. Avoid nesting receipt and profile locks when saving settings. Hosted synthetic journey and visual checks remain acceptance targets; physical capture, human usability and real-game behavior require separate verification. <!-- OpenAI-Codex_native111_docs_g -->
+
 - Require explicit backup acknowledgement for eligible Windows upgrades, including silent setup. Check the expected Linux installation tree before replacement. Limit first-use reset to recognized current-account app state, with a cancel option and a reminder to back up separately.
 - Recheck local update permissions and profile identity around pending actions. Keep update checking, download and installer handoff separately confirmed.
 - Bind workspace operations to the selected root identity. Show the disk version for conflict review, protect file and record drafts, and retain explicit database creation controls.

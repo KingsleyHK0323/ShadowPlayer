@@ -28,6 +28,7 @@ NATIVE_ENGINE_MODULES = (
     "shadowplayer_worker.app.native_profile",
     "shadowplayer_worker.app.native_workspace",
     "shadowplayer_worker.app.native_monitor",
+    "shadowplayer_worker.app.native_visual",  # OpenAI-Codex_VisualEntry
     "shadowplayer_worker.app.native_devices",
     "shadowplayer_worker.app.native_update",
     "shadowplayer_worker.app.upgrade_reset",
@@ -264,7 +265,8 @@ def _native_engine_is_ready(importer) -> bool:
     # OpenAI-Codex_LinuxPack: dynamic native-engine imports must survive freezing.
     try:
         modules = {name: importer(name) for name in NATIVE_ENGINE_MODULES}
-        return callable(getattr(modules["shadowplayer_worker.app.native_engine"], "run_engine", None))
+        return (callable(getattr(modules["shadowplayer_worker.app.native_engine"], "run_engine", None))
+                and callable(getattr(modules["shadowplayer_worker.app.native_visual"], "NativeVisual", None)))
     except Exception:
         return False
 

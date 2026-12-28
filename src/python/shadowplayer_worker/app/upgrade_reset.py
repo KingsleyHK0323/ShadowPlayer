@@ -284,6 +284,10 @@ class _Windows:
 
     def open_handle(self, path, directory, exclusive=False, *, write=True):
         access = (0x80 if directory else 0x80000000 | (0x00010000 if write else 0)) | 0x00020000
+        if directory and exclusive:
+            # A data-access request participates in Windows share checks.
+            # No directory enumeration is performed. OpenAI-Codex_WinProfileGuard
+            access |= 0x0001  # FILE_LIST_DIRECTORY
         share = (0 if exclusive else 3) if directory else 1
         flags = 0x00200000 | (0x02000000 if directory else 0)
         handle = self.open(str(path), access, share, None, 3, flags, None)

@@ -81,6 +81,9 @@ jobs:
       fresh_msi_sha256: ${{ steps.fresh_package.outputs.msi_sha256 }}
       fresh_setup_sha256: ${{ steps.fresh_package.outputs.setup_sha256 }}
       fresh_source_sha: ${{ steps.fresh_package.outputs.source_sha }}
+      journey_sha256: ${{ steps.fresh_package.outputs.journey_sha256 }}
+      journey_count: ${{ steps.fresh_package.outputs.journey_count }}
+      journey_upload_result: ${{ steps.journey_upload.outcome }}
     steps:
       - name: Checkout the triggering Source_Code commit
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -831,6 +834,49 @@ jobs:
           "setup_sha256=$setupHash" >> $env:GITHUB_OUTPUT
           "manifest_sha256=$manifestHash" >> $env:GITHUB_OUTPUT
           "source_sha=$env:SOURCE_SHA" >> $env:GITHUB_OUTPUT
+          "journey_sha256=$env:SHADOWPLAYER_JOURNEY_SHA256" >> $env:GITHUB_OUTPUT
+          "journey_count=$($journeyMatches.Count)" >> $env:GITHUB_OUTPUT
+
+      - name: Verify the isolated journey probe for hosted handoff
+        shell: pwsh
+        env:
+          JOURNEY_SHA256: ${{ steps.fresh_package.outputs.journey_sha256 }}
+          JOURNEY_COUNT: ${{ steps.fresh_package.outputs.journey_count }}
+          JOURNEY_SOURCE_SHA: ${{ steps.fresh_package.outputs.source_sha }}
+        run: |
+          # OpenAI-Codex_GitHubREPOManager01
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+              $env:GITHUB_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer' -or $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or
+              $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or $env:GITHUB_JOB -cne 'build' -or
+              $env:GITHUB_EVENT_NAME -cnotin @('push', 'workflow_dispatch') -or
+              $env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or $env:JOURNEY_SOURCE_SHA -cne $env:GITHUB_SHA -or
+              $env:GITHUB_RUN_ID -cnotmatch '\A[1-9][0-9]{0,19}\z' -or $env:GITHUB_RUN_ATTEMPT -cnotmatch '\A[1-9][0-9]{0,7}\z' -or
+              $env:JOURNEY_SHA256 -cnotmatch '\A[0-9a-f]{64}\z' -or $env:JOURNEY_COUNT -cne '1' -or
+              $env:SHADOWPLAYER_JOURNEY_SHA256 -cne $env:JOURNEY_SHA256) { throw 'Invalid staged journey identity.' }
+          $directory = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'shadowplayer-journey-probe'))
+          $probe = [IO.Path]::GetFullPath((Join-Path $directory 'first_journey.exe'))
+          if ($env:SHADOWPLAYER_JOURNEY_PROBE -cne $probe) { throw 'Invalid staged journey path.' }
+          foreach ($path in @($env:RUNNER_TEMP, $directory, $probe)) {
+            $item = Get-Item -LiteralPath $path -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked journey path is forbidden.' }
+          }
+          $files = @(Get-ChildItem -LiteralPath $directory -Force)
+          if ($files.Count -ne 1 -or $files[0].Name -cne 'first_journey.exe' -or $files[0].PSIsContainer -or
+              $files[0].Length -lt 2 -or $files[0].Length -gt 512MB -or $files[0].LinkType) { throw 'Invalid journey artifact file.' }
+          $stream = [IO.File]::OpenRead($probe)
+          try { if ($stream.ReadByte() -ne 0x4D -or $stream.ReadByte() -ne 0x5A) { throw 'Invalid journey executable header.' } }
+          finally { $stream.Dispose() }
+          if ((Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:JOURNEY_SHA256) { throw 'Journey artifact hash mismatch.' }
+
+      - name: Upload the isolated journey probe for this run
+        id: journey_upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: shadowplayer-windows-journey-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shadowplayer-journey-probe/first_journey.exe
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Upload only the validated fresh-only installers
         id: fresh_upload
@@ -2253,6 +2299,75 @@ jobs:
           $expectedSums = "$msiHash  ShadowPlayer_1.1.1_x64_en-US.msi$lf$setupHash  ShadowPlayer_1.1.1_x64-setup.exe$lf"
           if ($sums -cne $expectedSums) { throw 'Fresh-only checksum file does not match.' }
 
+      - name: Check the journey handoff identity and new destination
+        shell: pwsh
+        env:
+          JOURNEY_SOURCE_SHA: ${{ needs.build.outputs.fresh_source_sha }}
+          JOURNEY_SHA256: ${{ needs.build.outputs.journey_sha256 }}
+          JOURNEY_COUNT: ${{ needs.build.outputs.journey_count }}
+          JOURNEY_UPLOAD_RESULT: ${{ needs.build.outputs.journey_upload_result }}
+        run: |
+          # OpenAI-Codex_GitHubREPOManager01
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+              $env:GITHUB_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer' -or $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or
+              $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or $env:GITHUB_JOB -cne 'installed-fresh' -or
+              $env:GITHUB_EVENT_NAME -cnotin @('push', 'workflow_dispatch') -or
+              $env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or $env:JOURNEY_SOURCE_SHA -cne $env:GITHUB_SHA -or
+              $env:GITHUB_RUN_ID -cnotmatch '\A[1-9][0-9]{0,19}\z' -or $env:GITHUB_RUN_ATTEMPT -cnotmatch '\A[1-9][0-9]{0,7}\z' -or
+              $env:JOURNEY_SHA256 -cnotmatch '\A[0-9a-f]{64}\z' -or $env:JOURNEY_COUNT -cne '1' -or
+              $env:JOURNEY_UPLOAD_RESULT -cne 'success') { throw 'Invalid hosted journey handoff.' }
+          $temp = Get-Item -LiteralPath $env:RUNNER_TEMP -Force
+          if (-not $temp.PSIsContainer -or ($temp.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Invalid runner temporary directory.' }
+          $directory = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'shadowplayer-journey-probe'))
+          if (Test-Path -LiteralPath $directory) { throw 'Journey destination must be new.' }
+
+      - name: Download the isolated journey probe from this run
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: shadowplayer-windows-journey-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shadowplayer-journey-probe
+
+      - name: Verify the downloaded journey probe
+        shell: pwsh
+        env:
+          JOURNEY_SHA256: ${{ needs.build.outputs.journey_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $directory = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'shadowplayer-journey-probe'))
+          $probe = [IO.Path]::GetFullPath((Join-Path $directory 'first_journey.exe'))
+          if ($env:JOURNEY_SHA256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid journey hash.' }
+          foreach ($path in @($env:RUNNER_TEMP, $directory, $probe)) {
+            $item = Get-Item -LiteralPath $path -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked journey path is forbidden.' }
+          }
+          $files = @(Get-ChildItem -LiteralPath $directory -Force)
+          if ($files.Count -ne 1 -or $files[0].Name -cne 'first_journey.exe' -or $files[0].PSIsContainer -or
+              $files[0].Length -lt 2 -or $files[0].Length -gt 512MB -or $files[0].LinkType) { throw 'Invalid downloaded journey file.' }
+          $stream = [IO.File]::OpenRead($probe)
+          try { if ($stream.ReadByte() -ne 0x4D -or $stream.ReadByte() -ne 0x5A) { throw 'Invalid journey executable header.' } }
+          finally { $stream.Dispose() }
+          if ((Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:JOURNEY_SHA256) { throw 'Downloaded journey hash mismatch.' }
+
+      - name: Require the pinned hosted Python cache for fresh verification
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cache = [IO.Path]::GetFullPath($env:RUNNER_TOOL_CACHE)
+          if (-not [string]::IsNullOrWhiteSpace($env:AGENT_TOOLSDIRECTORY) -and
+              -not [string]::Equals([IO.Path]::GetFullPath($env:AGENT_TOOLSDIRECTORY).TrimEnd('\'), $cache.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'The setup action cache differs from the runner cache.'
+          }
+          $pythonDirectory = Join-Path $cache 'Python/3.14.11/x64'
+          foreach ($path in @($cache, (Join-Path $cache 'Python'), (Join-Path $cache 'Python/3.14.11'),
+                              $pythonDirectory, (Join-Path $pythonDirectory 'python.exe'), "$pythonDirectory.complete")) {
+            $item = Get-Item -LiteralPath $path -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked Python cache entry is forbidden.' }
+          }
+          foreach ($path in @((Join-Path $pythonDirectory 'python.exe'), "$pythonDirectory.complete")) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'The pinned Python cache entry is invalid.' }
+          }
+
       - name: Set up pinned Python for installed native desktop verification
         id: native_test_python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -2268,14 +2383,18 @@ jobs:
         env:
           ARTIFACT_DIRECTORY: ${{ runner.temp }}/fresh-candidate-${{ matrix.kind }}
           CANDIDATE_KIND: ${{ matrix.kind }}
+          CANDIDATE_SCENARIO: fresh
           MSI_SHA256: ${{ needs.build.outputs.fresh_msi_sha256 }}
           SHADOWPLAYER_NATIVE_TEST_PYTHON: ${{ steps.native_test_python.outputs.python-path }}
+          SHADOWPLAYER_JOURNEY_SHA256: ${{ needs.build.outputs.journey_sha256 }}
           SETUP_SHA256: ${{ needs.build.outputs.fresh_setup_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
           $expectedPython = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.14.11/x64/python.exe'))
           if ($env:SHADOWPLAYER_NATIVE_TEST_PYTHON -ine $expectedPython -or -not (Test-Path -LiteralPath $expectedPython -PathType Leaf) -or
-              -not (Test-Path -LiteralPath 'tests/python/integration/verify_native_desktop.py' -PathType Leaf)) { throw 'Pinned native verification inputs are missing.' }
+              -not (Test-Path -LiteralPath 'tests/python/integration/verify_native_desktop.py' -PathType Leaf) -or
+              -not (Test-Path -LiteralPath 'tests/python/integration/verify_native_journey.py' -PathType Leaf)) { throw 'Pinned native verification inputs are missing.' }
+          $env:SHADOWPLAYER_JOURNEY_PROBE = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'shadowplayer-journey-probe/first_journey.exe'))
           & pwsh -NoLogo -NoProfile -NonInteractive -File ./packaging/windows/beta/installer/Test-InstalledCandidate.ps1 `
             -ArtifactDirectory $env:ARTIFACT_DIRECTORY -Kind $env:CANDIDATE_KIND -Scenario fresh `
             -MsiSha256 $env:MSI_SHA256 -SetupSha256 $env:SETUP_SHA256

@@ -338,8 +338,8 @@ export component WorkspacePage inherits Rectangle {
                             width: root.width - 40px;
                             spacing: 4px;
                             for folder[index] in Desk.roots : ContextMenuArea {
-                                min-height: max(44px, row_button.min-height);
-                                preferred-height: max(44px, row_button.min-height);
+                                min-height: max(44px, folder-row-button.min-height);
+                                preferred-height: max(44px, folder-row-button.min-height);
                                 Menu {
                                     MenuItem {
                                         title: Desk.tx("Open workspace", "Open workspace", "開啟工作區", "開啟工作區", "打开工作区");
@@ -360,7 +360,7 @@ export component WorkspacePage inherits Rectangle {
                                         }
                                     }
                                 }
-                                row_button := WorkButton {
+                                folder-row-button := WorkButton {
                                     width: parent.width;
                                     height: parent.height;
                                     label: folder;
@@ -475,8 +475,8 @@ export component WorkspacePage inherits Rectangle {
                             width: root.width - 40px;
                             spacing: 4px;
                             for file[index] in Desk.files : ContextMenuArea {
-                                min-height: max(44px, row_button.min-height);
-                                preferred-height: max(44px, row_button.min-height);
+                                min-height: max(44px, file-row-button.min-height);
+                                preferred-height: max(44px, file-row-button.min-height);
                                 Menu {
                                     MenuItem {
                                         title: Desk.tx("Open file", "Open file", "開啟檔案", "開啟檔案", "打开文件");
@@ -498,7 +498,7 @@ export component WorkspacePage inherits Rectangle {
                                         }
                                     }
                                 }
-                                row_button := WorkButton {
+                                file-row-button := WorkButton {
                                     width: parent.width;
                                     height: parent.height;
                                     label: file;

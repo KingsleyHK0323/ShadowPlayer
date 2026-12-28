@@ -1,6 +1,6 @@
 """Explicit, local-only window monitoring for the native engine.
 
-OpenAI-Codex_Monitor
+OpenAI-Codex_Monitor, OpenAI-Codex_VisualStill
 """
 
 from __future__ import annotations
@@ -8,7 +8,8 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 import sys
-from threading import RLock
+from threading import RLock, Timer
+from time import monotonic
 
 
 _MAX_SOURCES = 128
@@ -16,6 +17,7 @@ _MAX_MASKS = 64
 _MAX_SIDE = 8192
 _MAX_PIXELS = 16_000_000
 _MAX_FRAME = (1 << 53) - 1
+_STILL_SECONDS = 10.0
 _ERROR_CODES = frozenset({
     "invalid_request", "not_authorized", "source_changed", "unavailable",
     "unsupported", "capture_failed", "closed", "limit_exceeded",
@@ -77,6 +79,23 @@ class _Authorization:
     name: str
 
 
+@dataclass(frozen=True)
+class _Still:
+    authorization: _Authorization
+    frame: int
+    image: object
+    masks: tuple
+    deadline: float
+
+
+def _project_masks(masks, width, height, out_width, out_height):
+    """Project exclusions outward into the displayed half-open pixel grid."""
+    return tuple((left * out_width // width, top * out_height // height,
+                  (right * out_width + width - 1) // width,
+                  (bottom * out_height + height - 1) // height)
+                 for left, top, right, bottom in masks)
+
+
 def _size(target) -> tuple[int, int]:
     size = getattr(target, "size", None)
     if (type(size) is not tuple or len(size) != 2
@@ -124,11 +143,7 @@ def _encode_frame(frame, masks, width: int, height: int) -> dict:
             rgb = resized
         # Reapply exclusions outward after resampling to cover their full projected area.
         draw = ImageDraw.Draw(rgb)
-        for left, top, right, bottom in masks:
-            x1 = left * out_width // width
-            y1 = top * out_height // height
-            x2 = (right * out_width + width - 1) // width
-            y2 = (bottom * out_height + height - 1) // height
+        for x1, y1, x2, y2 in _project_masks(masks, width, height, out_width, out_height):
             draw.rectangle((x1, y1, x2 - 1, y2 - 1), fill=(0, 0, 0))
         return {"width": out_width, "height": out_height, "rgb": rgb.tobytes().hex()}
     finally:
@@ -142,16 +157,58 @@ class NativeMonitor:
     to its code only. Rectangles in masks are relative to the authorized region.
     """
 
-    def __init__(self, *, backend_factory=None):
+    def __init__(self, *, backend_factory=None, clock=None, timer_factory=None):
         self._factory = _new_backend if backend_factory is None else backend_factory
         self._lock = RLock()
         self._backend = None
         self._targets = ()
         self._authorization = None
         self._frame = 0
+        self._clock = monotonic if clock is None else clock
+        self._timer_factory = Timer if timer_factory is None else timer_factory
+        self._still = None
+        self._still_timer = None
         self._closed = False
 
+    def _clear_still(self, expected=None):
+        # A cancelled timer may still run; it must never release a newer frame.
+        if expected is not None and self._still is not expected:
+            return
+        still, self._still = self._still, None
+        timer, self._still_timer = self._still_timer, None
+        if timer is not None:
+            timer.cancel()
+        if still is not None:
+            still.image.close()
+
+    def _expire_still(self, still):
+        with self._lock:
+            self._clear_still(still)
+
+    def _remember_still(self, auth, result, started):
+        from PIL import Image
+
+        deadline = started + _STILL_SECONDS
+        if self._clock() >= deadline:
+            return
+        width, height = result["width"], result["height"]
+        masks = _project_masks(auth.masks, auth.width, auth.height, width, height)
+        # Decode only the already masked, bounded display pixels.
+        image = Image.frombytes("RGB", (width, height), bytes.fromhex(result["rgb"]))
+        still = _Still(auth, result["frame"], image, masks, deadline)
+        self._still = still
+        try:
+            timer = self._timer_factory(max(0.0, deadline - self._clock()),
+                                        lambda: self._expire_still(still))
+            timer.daemon = True
+            self._still_timer = timer
+            timer.start()
+        except BaseException:
+            self._clear_still(still)
+            raise
+
     def _drop(self):
+        self._clear_still()
         self._authorization = None
         self._targets = ()
         self._frame = 0
@@ -209,6 +266,7 @@ class NativeMonitor:
             raise MonitorError("source_changed") from None
 
     def _authorize(self, params: dict) -> dict:
+        self._clear_still()
         self._authorization = None
         self._frame = 0
         if (set(params) != {"index", "region", "masks", "confirmed"}
@@ -245,7 +303,8 @@ class NativeMonitor:
         if check(target, (left, top, right, bottom), client_masks) is not True:
             raise MonitorError("source_changed")
 
-    def _read_frame(self) -> dict:
+    def _read_frame(self, *, retain=False) -> dict:
+        self._clear_still()
         auth = self._authorization
         if auth is None:
             raise MonitorError("not_authorized")
@@ -255,6 +314,7 @@ class NativeMonitor:
         self._check_uncovered(auth.target, auth.rect, auth.masks)
         frame = None
         try:
+            started = self._clock() if retain else None
             frame = _capture_masked(self._backend, auth.target, auth.rect, auth.masks)
             self._check(auth.target, auth.foreground)
             self._check_uncovered(auth.target, auth.rect, auth.masks)
@@ -273,7 +333,46 @@ class NativeMonitor:
                     pass
         self._frame += 1
         result["frame"] = self._frame
+        if retain:
+            self._remember_still(auth, result, started)
         return result
+
+    def _visual_feature(self, params: dict) -> dict:
+        still, auth = self._still, self._authorization
+        if still is None or auth is None or still.authorization is not auth:
+            raise MonitorError("not_authorized")
+        try:
+            if (set(params) != {"frame", "width", "height", "bounds", "confirmed"}
+                    or params["confirmed"] is not True
+                    or any(type(params[key]) is not int or params[key] <= 0
+                           for key in ("frame", "width", "height"))
+                    or type(params["bounds"]) is not list):
+                raise MonitorError("invalid_request")
+            if (params["frame"] != still.frame or (params["width"], params["height"]) != still.image.size
+                    or self._clock() >= still.deadline):
+                raise MonitorError("source_changed")
+            self._check(auth.target, auth.foreground)
+            self._check_uncovered(auth.target, auth.rect, auth.masks)
+            from shadowplayer_worker.teaching.visual_teaching import extract_masked_region_feature
+            from shadowplayer_worker.teaching.visual_teaching_session import select_unmasked_visual_region
+
+            try:
+                selection = select_unmasked_visual_region(still.image.size, params["bounds"], still.masks)
+                crop = still.image.crop(selection.bounds)
+                try:
+                    feature = extract_masked_region_feature(crop, mask_applied=True)
+                finally:
+                    crop.close()
+            except (ValueError, PermissionError):
+                raise MonitorError("invalid_request") from None
+            self._check(auth.target, auth.foreground)
+            self._check_uncovered(auth.target, auth.rect, auth.masks)
+            if self._clock() >= still.deadline:
+                raise MonitorError("source_changed")
+            return {"frame": still.frame, "feature": feature.to_dict(),
+                    "region": list(selection.normalized_region)}
+        finally:
+            self._clear_still(still)
 
     def handle(self, op: str, params: dict) -> dict:
         """Handle one validated local IPC request; errors carry bounded codes only."""
@@ -289,6 +388,10 @@ class NativeMonitor:
                     return self._authorize(params)
                 if op == "monitor_frame" and not params:
                     return self._read_frame()
+                if op == "monitor_still" and not params:
+                    return self._read_frame(retain=True)
+                if op == "monitor_visual_feature":
+                    return self._visual_feature(params)
                 if op == "monitor_revoke" and not params:
                     self._drop()
                     return {}

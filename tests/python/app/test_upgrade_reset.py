@@ -601,6 +601,22 @@ class UpgradeResetTests(unittest.TestCase):
         self.assertFalse(self.journal.exists())
         self.assertFalse((self.directory / reset._retired(reset._RECEIPT)).exists())
 
+    @unittest.skipUnless(os.name == "nt", "Windows uses directory sharing locks.")
+    def test_windows_store_excludes_other_store_until_released(self):
+        # OpenAI-Codex_WinProfileGuard
+        with reset._Store(self.directory):
+            with self.assertRaises(OSError) as error:
+                with reset._Store(self.directory):
+                    self.fail("A second store acquired the exclusive directory.")
+            self.assertEqual(error.exception.winerror, 32)
+        # An ancestor lock must not prevent opening or writing a direct child.
+        with reset._Store(self.root):
+            with reset._Store(self.directory) as store:
+                store.create_file(reset._RECEIPT, reset._RECEIPT_BYTES)
+                self.assertEqual(store.read(reset._RECEIPT).data, reset._RECEIPT_BYTES)
+        with reset._Store(self.directory) as reopened:
+            self.assertEqual(reopened.read(reset._RECEIPT).data, reset._RECEIPT_BYTES)
+
     def test_source_and_practice_do_not_enter_reset(self):
         with mock.patch.object(reset.sys, "frozen", False, create=True), \
                 mock.patch.object(reset, "prepare_upgrade_reset") as prepare:

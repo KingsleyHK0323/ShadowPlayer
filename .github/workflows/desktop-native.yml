@@ -311,6 +311,7 @@ jobs:
         shell: bash
         env:
           SLINT_BACKEND: winit-software
+          SHADOWPLAYER_LAYOUT_EVIDENCE: '1'
         run: |
           set -euo pipefail
           # OpenAI-Codex_LayoutCI
@@ -320,7 +321,8 @@ jobs:
           [[ -f "$probe" && -x "$probe" && ! -L "$probe" ]]
           for scale in 1 1.25 1.5 2; do
             printf 'Layout probe scale=%s\n' "$scale"
-            SLINT_SCALE_FACTOR="$scale" timeout --signal=TERM --kill-after=5s 120s \
+            if [[ "$scale" == 1 ]]; then evidence=1; else evidence=0; fi
+            SLINT_SCALE_FACTOR="$scale" SHADOWPLAYER_LAYOUT_EVIDENCE="$evidence" timeout --signal=TERM --kill-after=5s 120s \
               xvfb-run -a -s '-screen 0 2560x1600x24' "$probe" --scale "$scale"
           done
 
@@ -329,6 +331,7 @@ jobs:
         shell: pwsh
         env:
           SLINT_BACKEND: winit-software
+          SHADOWPLAYER_LAYOUT_EVIDENCE: '1'
         run: |
           $ErrorActionPreference = 'Stop'
           # OpenAI-Codex_LayoutCI
@@ -345,6 +348,7 @@ jobs:
             foreach ($scale in @('1', '1.25', '1.5', '2')) {
               Write-Output "Layout probe scale=$scale"
               $env:SLINT_SCALE_FACTOR = $scale
+              $env:SHADOWPLAYER_LAYOUT_EVIDENCE = if ($scale -ceq '1') { '1' } else { '0' }
               $process = Start-Process -FilePath $probe -ArgumentList @('--scale', $scale) -PassThru -NoNewWindow
               try {
                 $null = $process.Handle
@@ -357,3 +361,24 @@ jobs:
               } finally { $process.Dispose() }
             }
           } finally { $env:SLINT_SCALE_FACTOR = $previousScale }
+
+      - name: Convert hosted synthetic layout snapshots
+        shell: pwsh
+        env:
+          SHADOWPLAYER_LAYOUT_EVIDENCE: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # OpenAI-Codex_LayoutArtifacts
+          if ($IsWindows) {
+            & python -B .github/desktop/layout_evidence.py
+          } elseif ($IsLinux) {
+            & python3 -B .github/desktop/layout_evidence.py
+          } else { throw 'Unsupported layout evidence platform.' }
+          if ($LASTEXITCODE -ne 0) { throw 'Layout evidence validation failed.' }
+      - name: Upload synthetic layout PNGs
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: shadowplayer-layout-${{ runner.os }}-${{ github.sha }}
+          path: ${{ runner.temp }}/shadowplayer-layout-png/*.png
+          if-no-files-found: error
+          retention-days: 1

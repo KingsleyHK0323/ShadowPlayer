@@ -103,6 +103,18 @@ Workspace edits remain drafts until saved. Save or discard them before switching
 
 The hosted native journey uses synthetic actions. It cannot establish human usability, physical-device or external-game compatibility, or 360 Hz performance. Package and acceptance results remain unverified. <!-- OpenAI-Codex_native111_learning_docs -->
 
+### Visual labels in Game Monitor
+
+For the unpublished 1.1.1 candidate, use a visible area you have permission to capture. Visual labels use local numeric features and your confirmed labels. They do not request AI services or send game input.
+
+1. Open **Game Monitor**, select the intended window and choose **Review permission**. Check the source, scope and masks before confirming. Stop or revoke access when finished.
+2. Open **Visual labels** and choose **Capture one frame**. Choose **Select area**, mark the same visible area each time and choose **Use visual area**. The area must be at least 16 × 16 pixels, at most 262,144 pixels in total, and clear of masks.
+3. Enter a label and choose **Review and add label**. Confirm the selected region and label. Capture a fresh frame for each example. Collect at least two examples for each of two labels at the same position.
+4. Capture a fresh frame and choose **Review readout**. A supported label includes its support count. Unknown or conflicting results need more clear, independent examples. No action is sent.
+5. Under **Manage labels and ZIP**, enter a full path to a new ZIP and choose **Export label ZIP**. Confirm the export. The visual-only v6 ZIP contains labels, bounded numeric features and region metadata, without image bytes or action demonstrations. Existing files are never overwritten. To reopen, choose **Open label ZIP**, review replacement of the current labels and link the imported labels to a newly authorized area before reading.
+
+Labels remain in memory until you export them. Watch for the unsaved-label warning before leaving or closing. Export first if you need to keep the labels. Loading a ZIP does not grant capture, AI or input permission. <!-- OpenAI-Codex_native111_docs_g -->
+
 ### Candidate safeguards and review
 
 The 1.1.1 candidate asks for an explicit backup acknowledgement before replacing an eligible Windows installation. Silent setup alone does not acknowledge a backup. The Linux upgrade guard checks the installed tree against the expected package contents before replacement. If verification fails, leave the installation in place and review the reported problem.

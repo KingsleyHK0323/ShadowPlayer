@@ -305,7 +305,9 @@ fn identifier(s: &str, max: usize) -> bool {
 }
 
 fn valid_op(op: &str) -> bool {
-    identifier(op, 64) && (matches!(op, "ping" | "train" | "export_zip" | "load_zip")
+    // OpenAI-Codex_VisualRoute: visual operations are explicitly enumerated.
+    identifier(op, 64) && (matches!(op, "ping" | "train" | "export_zip" | "load_zip"
+        | "visual_add" | "visual_remove" | "visual_open" | "visual_export" | "visual_recognize")
         || ["monitor_", "workspace_", "update_", "profile_", "devices_"]
             .iter().any(|prefix| op.strip_prefix(prefix).is_some_and(|tail| !tail.is_empty())))
 }
@@ -538,10 +540,12 @@ mod tests {
     #[test]
     fn validates_operations_and_sizes() {
         for op in ["ping", "train", "export_zip", "load_zip", "monitor_read", "workspace_list",
-            "update_check", "profile_save", "devices_list"] {
+            "update_check", "profile_save", "devices_list", "monitor_still", "monitor_visual_feature",
+            "visual_add", "visual_remove", "visual_open", "visual_export", "visual_recognize"] {
             assert!(valid_op(op));
         }
-        for op in ["", "Ping", "monitor_", "monitor__read", "other_read", "ping_more", "a/b"] {
+        for op in ["", "Ping", "monitor_", "monitor__read", "other_read", "ping_more", "a/b",
+            "visual_", "visual_unknown", "visual_add_extra", "Visual_add"] {
             assert!(!valid_op(op));
         }
         assert!(encode_request(1, "ping", json!({})).unwrap().ends_with(b"\n"));
@@ -570,6 +574,8 @@ mod tests {
         assert_eq!(request_limit("workspace_save"), WORKSPACE_LIMIT);
         assert_eq!(request_limit("workspace_"), REQUEST_LIMIT);
         assert_eq!(request_limit("monitor_read"), REQUEST_LIMIT);
+        assert_eq!(request_limit("visual_add"), REQUEST_LIMIT);
+        assert_eq!(response_limit("visual_recognize"), RESPONSE_LIMIT);
         assert_eq!(response_limit("workspace_open"), WORKSPACE_LIMIT);
         assert_eq!(response_limit("ping"), RESPONSE_LIMIT);
     }

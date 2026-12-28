@@ -1,7 +1,7 @@
 """Verify the synthetic native first journey on the approved hosted runner.
 
 Run only with --executable <absolute installed ShadowPlayer binary>.
-OpenAI-Codex_JourneyHost, OpenAI-Codex_JourneyStat
+OpenAI-Codex_JourneyHost, OpenAI-Codex_JourneyStat, OpenAI-Codex_InstalledFlow
 """
 
 from __future__ import annotations
@@ -24,7 +24,12 @@ import zipfile
 if __package__:
     from . import verify_native_desktop as qa
 else:
-    import verify_native_desktop as qa
+    # Isolated Python omits the script directory. Import only the checked sibling.
+    sys.path.insert(0, str(Path(__file__).resolve(strict=True).parent))
+    try:
+        import verify_native_desktop as qa
+    finally:
+        sys.path.pop(0)
 
 
 PHASE_SECONDS = 140
@@ -47,7 +52,16 @@ def approved_target(executable, env, system, machine):
     sha = qa.approved_environment(env, system, machine)
     temp = qa.regular_path(Path(env.get("RUNNER_TEMP", "")), directory=True)
     if system == "win32":
-        allowed = (temp / "ShadowPlayerDist" / "ShadowPlayer_1.1.1_x64" / "ShadowPlayer.exe",)
+        job = env.get("GITHUB_JOB")
+        if job == "build":
+            allowed = (temp / "ShadowPlayerDist" / "ShadowPlayer_1.1.1_x64" / "ShadowPlayer.exe",)
+        else:
+            qa.require(job == "installed-fresh" and env.get("GITHUB_EVENT_NAME") == "push"
+                       and env.get("CANDIDATE_KIND") in ("msi", "exe")
+                       and env.get("CANDIDATE_SCENARIO") == "fresh", "untrusted_runner")
+            qa.require(bool(env.get("LOCALAPPDATA")), "invalid_install_root")
+            local = qa.regular_path(Path(env["LOCALAPPDATA"]), directory=True)
+            allowed = (local / "Programs" / "ShadowPlayer" / "ShadowPlayer.exe",)
     else:
         run_id, attempt = env.get("GITHUB_RUN_ID", ""), env.get("GITHUB_RUN_ATTEMPT", "")
         qa.require(re.fullmatch(r"[1-9][0-9]*", run_id) is not None

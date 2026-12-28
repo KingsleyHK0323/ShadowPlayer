@@ -202,6 +202,7 @@ def fake_gui_bundle(root: Path, *, commit=PUBLIC_COMMIT, notices=True):
         "shadowplayer_worker.app.native_profile": types.SimpleNamespace(NativeProfile=type("NativeProfile", (), {})),
         "shadowplayer_worker.app.native_workspace": types.SimpleNamespace(NativeWorkspace=type("NativeWorkspace", (), {})),
         "shadowplayer_worker.app.native_monitor": types.SimpleNamespace(NativeMonitor=type("NativeMonitor", (), {})),
+        "shadowplayer_worker.app.native_visual": types.SimpleNamespace(NativeVisual=type("NativeVisual", (), {})),  # OpenAI-Codex_VisualEntry
         "shadowplayer_worker.app.native_devices": types.SimpleNamespace(NativeDevices=type("NativeDevices", (), {})),
         "shadowplayer_worker.app.native_update": types.SimpleNamespace(NativeUpdate=type("NativeUpdate", (), {})),
         "shadowplayer_worker.app.upgrade_reset": types.SimpleNamespace(),
@@ -429,7 +430,7 @@ class EntryPointTests(unittest.TestCase):
 
     def test_engine_runtime_check_requires_each_native_module_contract(self):
         for name in ("native_engine", "native_profile", "native_workspace", "native_monitor",
-                     "native_devices", "native_update", "upgrade_reset"):
+                     "native_visual", "native_devices", "native_update", "upgrade_reset"):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
                 bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
                 key = "shadowplayer_worker.app." + name
@@ -439,6 +440,16 @@ class EntryPointTests(unittest.TestCase):
                     frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                     internal_root=str(internal), version_info=(3, 14, 11),
                 ))
+
+    def test_visual_module_requires_its_entry_point(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
+            modules["shadowplayer_worker.app.native_visual"] = types.SimpleNamespace(NativeVisual=None)
+            self.assertFalse(entry_gui._runtime_self_check(
+                import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
+                internal_root=str(internal), version_info=(3, 14, 11),
+            ))
 
     def test_gui_runtime_check_covers_frozen_modules_assets_sqlite_and_tcl_without_tk(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1321,7 +1332,7 @@ class ManifestTests(unittest.TestCase):
         self.assertIn('name="ShadowPlayerEngine"', spec)
         self.assertNotIn('name="ShadowPlayer"', spec)
         for module in ("native_engine", "native_profile", "native_workspace", "native_monitor",
-                       "native_devices", "native_update", "upgrade_reset"):
+                       "native_visual", "native_devices", "native_update", "upgrade_reset"):
             self.assertIn(f'"shadowplayer_worker.app.{module}"', spec)
         self.assertIn('name="ShadowPlayerPractice"', spec)
         self.assertIn('name="ShadowPlayer_1.1.1_x64"', spec)

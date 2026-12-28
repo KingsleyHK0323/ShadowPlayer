@@ -1,6 +1,8 @@
 //! Explicitly authorized, local-only Monitor controller and bounded frame analysis.
 //! OpenAI-Codex_Capture
 //! OpenAI-Codex_FrameAge
+//! OpenAI-Codex_VisualCapture
+//! OpenAI-Codex_VisualAuthorization
 
 use crate::cadence::{Cadence, Due, Rates, Stats};
 use crate::messages::tr;
@@ -24,10 +26,17 @@ fn frame_fresh(started_ns: u64, now_ns: u64, once: bool) -> bool {
     now_ns.checked_sub(started_ns).is_some_and(|age| age <= frame_max_age(once))
 }
 
+// A displayed still is usable only for the request that produced it.
+fn single_frame_current(started: Option<u64>, displayed: Option<u64>, now: u64) -> bool {
+    matches!((started, displayed), (Some(a), Some(b)) if a == b && frame_fresh(a, now, true))
+}
+
 #[path = "bar_reader.rs"]
 mod bar_reader;
 #[path = "digit_reader.rs"]
 mod digit_reader;
+#[path = "visual_project.rs"]
+mod visual_project;
 
 // OpenAI-Codex_FrameProbeHook: expose synthetic analysis measurements to tests only.
 #[cfg(test)]
@@ -35,6 +44,7 @@ mod digit_reader;
 mod frame_metrics;
 use bar_reader::BarReader;
 use digit_reader::DigitReader;
+use visual_project::{VisualFrame, VisualProject};
 
 // OpenAI-Codex_Readback
 
@@ -235,6 +245,34 @@ impl Analyzer {
     }
 }
 
+// Capture requests have their own generation. This epoch changes only on a
+// new authorization, so a selection can survive another still in the same scope.
+#[derive(Default)]
+struct AuthorizationGeneration {
+    last: u64,
+    active: Option<u64>,
+}
+
+impl AuthorizationGeneration {
+    fn grant(&mut self) -> bool {
+        let Some(next) = self.last.checked_add(1) else {
+            self.active = None;
+            return false;
+        };
+        self.last = next;
+        self.active = Some(next);
+        true
+    }
+
+    fn revoke(&mut self) {
+        self.active = None;
+    }
+
+    fn current(&self) -> Option<u64> {
+        self.active
+    }
+}
+
 #[derive(Default)]
 struct Scope {
     name: String,
@@ -285,6 +323,11 @@ struct Readers {
 }
 
 impl Readers {
+    fn clear_calibration(&mut self) {
+        // Frame serials must not be reused when only a reader is cleared.
+        *self = Self { serial: self.serial, ..Self::default() };
+    }
+
     fn hide_frame(&mut self) {
         self.displayed = None;
         self.pending = None;
@@ -311,7 +354,7 @@ impl Readers {
 }
 
 #[derive(Clone, Copy)]
-enum Request { Sources(u64), Authorize(u64), Frame(u64, u64) }
+enum Request { Sources(u64), Authorize(u64), Frame(u64, u64), Visual(u64) }
 
 struct Preview {
     generation: u64,
@@ -327,6 +370,7 @@ pub struct Monitor {
     cadence: Cadence,
     origin: Instant,
     generation: u64,
+    authorization: AuthorizationGeneration,
     request: Option<(u64, Request)>,
     sources: Vec<String>,
     index: Option<usize>,
@@ -338,6 +382,10 @@ pub struct Monitor {
     image_size: Option<(u32, u32)>,
     previous: Option<((u32, u32), Arc<Vec<u8>>)>,
     previous_started_ns: Option<u64>,
+    displayed_started_ns: Option<u64>,
+    displayed_stamp: Option<ReadingStamp>,
+    visual: VisualProject,
+    pending_visual: Option<VisualFrame>,
     pending_preview: Option<Preview>,
     last_preview_ns: Option<u64>,
     displayed_capture_ns: Option<u64>,
@@ -356,9 +404,12 @@ impl Default for Monitor {
         Self {
             worker: Worker::default(), analyzer: Analyzer::default(), rates,
             cadence: Cadence::new(rates), origin: Instant::now(), generation: 0,
+            authorization: AuthorizationGeneration::default(),
             request: None, sources: Vec::new(), index: None, scope: Scope::default(),
             authorized: false, live: false, once: false, details: false,
-            image_size: None, previous: None, previous_started_ns: None, pending_preview: None, last_preview_ns: None,
+            image_size: None, previous: None, previous_started_ns: None, displayed_started_ns: None,
+            displayed_stamp: None,
+            visual: VisualProject::default(), pending_visual: None, pending_preview: None, last_preview_ns: None,
             displayed_capture_ns: None, preview_expired: 0, waiting_fresh: false,
             last_grid: None, frame_gaps: 0, paint_skips: 0, last_frame: None,
             readers: Readers::default(),
@@ -372,8 +423,13 @@ impl Monitor {
     }
 
     fn invalidate(&mut self, ui: &DeskWindow, clear_sources: bool) {
+        self.visual.invalidate(ui);
+        self.pending_visual = None;
+        self.displayed_started_ns = None;
+        self.displayed_stamp = None;
         self.clear_readers(ui);
         self.generation = self.generation.saturating_add(1);
+        self.authorization.revoke();
         self.cadence.stop();
         self.authorized = false;
         self.live = false;
@@ -440,7 +496,12 @@ impl Monitor {
     }
 
     pub fn busy(&self) -> bool {
-        self.worker.busy() || self.analyzer.pending
+        self.worker.busy() || self.analyzer.pending || self.visual.busy()
+    }
+
+    // The shell must keep ticking for still-frame expiry without marking the UI busy.
+    pub fn needs_tick(&self) -> bool {
+        self.busy() || self.displayed_started_ns.is_some()
     }
 
     pub fn stop(&mut self, ui: &DeskWindow) {
@@ -449,13 +510,15 @@ impl Monitor {
     }
 
     fn clear_readers(&mut self, ui: &DeskWindow) {
-        self.readers = Readers::default();
+        self.readers.clear_calibration();
         let desk = ui.global::<Desk>();
         desk.set_reading_ready(false);
         desk.set_reading_result("".into());
     }
 
     fn hide_reading_frame(&mut self, ui: &DeskWindow) {
+        self.displayed_started_ns = None;
+        self.displayed_stamp = None;
         self.readers.hide_frame();
         let desk = ui.global::<Desk>();
         desk.set_reading_ready(false);
@@ -464,17 +527,52 @@ impl Monitor {
 
     // The existing preview owns the pixels. The confirmation stores only a
     // stamp and the selection; scope changes invalidate all reader state.
-    fn reading_context(&self, ui: &DeskWindow) -> Option<(ReadingStamp, (u32, u32), Vec<Rect>)> {
-        let stamp = self.readers.displayed?;
+    fn frame_context(&self, ui: &DeskWindow, stamp: ReadingStamp) -> Option<(ReadingStamp, (u32, u32), Vec<Rect>)> {
         let (size, rgb) = self.previous.as_ref()?;
         let source = self.scope.size?;
         if !self.authorized || self.live || self.once || ui.global::<Desk>().get_page() != 1
+            || !single_frame_current(self.previous_started_ns, self.displayed_started_ns, self.now())
             || stamp.generation != self.generation || Some(stamp.frame) != self.last_frame
             || Some(*size) != self.image_size || rgb.len() != (size.0 as usize) * (size.1 as usize) * 3
         { return None; }
         let masks = self.scope.masks.iter().map(|&r| projected_mask(r, source, *size))
             .collect::<Option<Vec<_>>>()?;
         Some((stamp, *size, masks))
+    }
+
+    fn reading_context(&self, ui: &DeskWindow) -> Option<(ReadingStamp, (u32, u32), Vec<Rect>)> {
+        self.frame_context(ui, self.readers.displayed?)
+    }
+
+    // Clearing bar or digit calibration must not consume the visual frame.
+    // Only projected mask bounds and frame identity leave the monitor controller.
+    fn visual_frame(&self, ui: &DeskWindow) -> Option<VisualFrame> {
+        let (stamp, (width, height), masks) = self.frame_context(ui, self.displayed_stamp?)?;
+        Some(VisualFrame {
+            generation: self.authorization.current()?, frame: stamp.frame, serial: stamp.serial, width, height,
+            masks: masks.iter().map(|r| [r.x, r.y, r.x + r.w, r.y + r.h]).collect(),
+        })
+    }
+
+    fn expire_displayed_still(&mut self, ui: &DeskWindow) {
+        let desk = ui.global::<Desk>();
+        if self.readers.pending.is_some() && desk.get_confirming() {
+            desk.set_confirming(false);
+        }
+        self.previous = None;
+        self.previous_started_ns = None;
+        self.pending_preview = None;
+        self.last_grid = None;
+        self.last_preview_ns = None;
+        self.hide_reading_frame(ui);
+        desk.set_preview(slint::Image::default());
+        let lang = desk.get_lang();
+        let message = tr(lang, "The single frame expired. Capture another frame when ready.",
+            "The single frame expired. Capture another frame when ready.",
+            "單幀已逾期。準備好後請重新擷取。", "單幀已逾期。準備好後請重新擷取。",
+            "单帧已过期。准备好后请重新捕获。");
+        desk.set_reading_result(message.clone());
+        desk.set_status(message);
     }
 
     fn reading_refused(&mut self, ui: &DeskWindow) {
@@ -601,7 +699,13 @@ impl Monitor {
 
     fn start_capture(&mut self, ui: &DeskWindow, live: bool) {
         if !self.authorized || self.busy() || self.live || self.once { return; }
-        if live { self.clear_readers(ui); } else { self.hide_reading_frame(ui); }
+        if live {
+            self.visual.invalidate(ui);
+            self.pending_visual = None;
+            self.clear_readers(ui);
+            self.displayed_started_ns = None;
+            self.displayed_stamp = None;
+        } else { self.hide_reading_frame(ui); }
         self.generation = self.generation.saturating_add(1);
         self.cadence.start(self.generation, self.now());
         self.last_frame = None;
@@ -620,7 +724,8 @@ impl Monitor {
         self.once = !live;
         ui.global::<Desk>().set_running(live);
         let request = Request::Frame(self.generation, self.now());
-        if !self.submit("monitor_frame", json!({}), request) {
+        let op = if live { "monitor_frame" } else { "monitor_still" };
+        if !self.submit(op, json!({}), request) {
             self.failed(ui);
         }
     }
@@ -657,6 +762,27 @@ impl Monitor {
     }
 
     pub fn handle(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) -> bool {
+        if op.starts_with("visual-") {
+            let desk = ui.global::<Desk>();
+            if desk.get_page() != 1 || desk.get_confirming() || self.live || self.once
+                || self.busy() || self.request.is_some()
+            { return true; }
+            let frame = self.visual_frame(ui);
+            if let Some(params) = self.visual.handle(ui, op, value, confirmed, frame.as_ref()) {
+                // The child may request one feature only after explicit confirmation.
+                let Some(frame) = frame else { self.visual.invalidate(ui); return true };
+                if !confirmed || !matches!(op, "visual-add" | "visual-read") {
+                    self.visual.invalidate(ui);
+                    return true;
+                }
+                self.pending_visual = Some(frame);
+                if !self.submit("monitor_visual_feature", params, Request::Visual(self.generation)) {
+                    self.pending_visual = None;
+                    self.visual.invalidate(ui);
+                }
+            }
+            return true;
+        }
         if !matches!(op, "sources" | "source" | "authorize" | "revoke" | "details"
             | "region" | "mask" | "capture" | "bar-teach" | "digits-teach"
             | "bar-read" | "digits-read" | "readers-clear") { return false; }
@@ -829,14 +955,25 @@ impl Monitor {
     }
 
     pub fn tick(&mut self, ui: &DeskWindow) {
+        self.tick_inner(ui);
+        let frame = self.visual_frame(ui);
+        self.visual.tick(ui, frame.as_ref());
+    }
+
+    fn tick_inner(&mut self, ui: &DeskWindow) {
         let desk = ui.global::<Desk>();
-        if desk.get_page() != 1 && (self.authorized || self.request.is_some() || self.live || self.once) {
+        if self.displayed_started_ns.is_some()
+            && !single_frame_current(self.previous_started_ns, self.displayed_started_ns, self.now())
+        {
+            self.expire_displayed_still(ui);
+        }
+        if desk.get_page() != 1 && (self.authorized || self.request.is_some() || self.live || self.once || self.visual.busy()) {
             self.stop(ui);
         }
         if let Some(reply) = self.worker.poll() {
             if let Some((id, kind)) = self.request.take() {
                 if id != reply.id { self.failed(ui); return; }
-                let generation = match kind { Request::Sources(g) | Request::Authorize(g) | Request::Frame(g, _) => g };
+                let generation = match kind { Request::Sources(g) | Request::Authorize(g) | Request::Frame(g, _) | Request::Visual(g) => g };
                 if generation == self.generation && desk.get_page() == 1 {
                     let Ok(mut value) = reply.result else { self.failed(ui); return };
                     match kind {
@@ -860,6 +997,7 @@ impl Monitor {
                                 || self.scope.region.is_some_and(|r| (r.w, r.h) != (w, h))
                                 || self.scope.masks.iter().any(|r| !r.valid(w, h))
                             { self.failed(ui); return; }
+                            if !self.authorization.grant() { self.failed(ui); return; }
                             self.scope.size = Some((w, h));
                             self.authorized = true;
                             desk.set_authorized(true);
@@ -867,6 +1005,19 @@ impl Monitor {
                             Self::message(ui, "Access authorized. Capture only when requested.",
                                 "Access authorised. Capture only when requested.", "已授權。只在要求時擷取。",
                                 "已授權。只在要求時擷取。", "已授权。仅在请求时捕获。");
+                        }
+                        Request::Visual(_) => {
+                            let expected = self.pending_visual.take();
+                            let current = self.visual_frame(ui);
+                            match (expected, current) {
+                                (Some(expected), Some(current)) if expected == current => {
+                                    if !self.visual.accept_feature(ui, &expected, value) {
+                                        self.failed(ui);
+                                        return;
+                                    }
+                                }
+                                _ => self.visual.invalidate(ui),
+                            }
                         }
                         Request::Frame(_, started_ns) => {
                             if !self.authorized || !(self.live || self.once) { return; }
@@ -878,6 +1029,11 @@ impl Monitor {
                             if w == 0 || h == 0 || w > 960 || h > 540 || frame == 0
                                 || self.last_frame.is_some_and(|last| frame <= last)
                             { self.failed(ui); return; }
+                            if self.image_size.is_some_and(|size| size != (w, h)) {
+                                self.visual.invalidate(ui);
+                                self.pending_visual = None;
+                                self.hide_reading_frame(ui);
+                            }
                             let hex = value.as_object_mut().and_then(|obj| obj.remove("rgb"))
                                 .and_then(|v| if let Value::String(s) = v { Some(s) } else { None });
                             let Some(hex) = hex else { self.failed(ui); return };
@@ -937,6 +1093,8 @@ impl Monitor {
                     if self.pending_preview.is_some() || !self.readers.display(self.generation, done.frame) {
                         self.failed(ui); return;
                     }
+                    self.displayed_started_ns = Some(done.started_ns);
+                    self.displayed_stamp = self.readers.displayed;
                     desk.set_reading_ready(true);
                     desk.set_reading_result("".into());
                 }
@@ -987,6 +1145,47 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_authorization_survives_capture_requests_but_not_revocation() {
+        let mut authorization = AuthorizationGeneration::default();
+        let mut readers = Readers::default();
+        assert_eq!(authorization.current(), None);
+        assert!(authorization.grant());
+        let epoch = authorization.current().unwrap();
+        assert!(readers.display(10, 1));
+        let first = readers.displayed.unwrap();
+        readers.hide_frame();
+        assert_eq!(authorization.current(), Some(epoch));
+        readers.clear_calibration();
+        assert!(readers.display(11, 2));
+        let second = readers.displayed.unwrap();
+        assert_ne!(first.generation, second.generation);
+        assert!(second.serial > first.serial);
+        assert_eq!(authorization.current(), Some(epoch));
+        authorization.revoke();
+        assert_eq!(authorization.current(), None);
+        assert!(authorization.grant());
+        assert!(authorization.current().unwrap() > epoch);
+    }
+
+    #[test]
+    fn exhausted_visual_authorization_fails_closed() {
+        let mut authorization = AuthorizationGeneration { last: u64::MAX, active: Some(u64::MAX) };
+        assert!(!authorization.grant());
+        assert_eq!(authorization.current(), None);
+        assert_eq!(authorization.last, u64::MAX);
+    }
+
+    #[test]
+    fn displayed_still_requires_the_same_request_and_a_current_clock() {
+        assert!(single_frame_current(Some(100), Some(100), 100 + ONCE_MAX_AGE_NS));
+        assert!(!single_frame_current(Some(100), Some(100), 101 + ONCE_MAX_AGE_NS));
+        assert!(!single_frame_current(Some(100), Some(100), 99));
+        assert!(!single_frame_current(Some(100), Some(101), 101));
+        assert!(!single_frame_current(Some(100), None, 100));
+        assert!(!single_frame_current(None, None, 100));
+    }
 
     #[test]
     fn frame_age_limits_include_the_boundary_and_reject_clock_rollback() {

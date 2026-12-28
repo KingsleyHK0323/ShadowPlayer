@@ -67,7 +67,7 @@ all_hiddenimports = sorted(set(
     package_hiddenimports + xlib_hiddenimports + pil_hiddenimports + tk_hiddenimports
     + [f"shadowplayer_worker.app.{name}" for name in (
         "native_engine", "native_profile", "native_workspace", "native_monitor",
-        "native_devices", "native_update", "upgrade_reset",
+        "native_devices", "native_update", "native_visual", "upgrade_reset",  # OpenAI-Codex_VisualRoute
     )]
 ))
 package_datas = [

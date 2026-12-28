@@ -1,10 +1,12 @@
 //! Hosted synthetic layout probe. This example is never part of the product bundle.
-//! OpenAI-Codex_native111_view_probe
+//! OpenAI-Codex_native111_view_probe, OpenAI-Codex_native111_layout_evidence
 
 use slint::{ComponentHandle, LogicalSize, Timer, TimerMode};
 use slint::platform::WindowEvent;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -112,8 +114,36 @@ fn configure(ui: &DeskWindow, case: Case) {
     ui.window().set_size(LogicalSize::new(width as f32, height as f32));
 }
 
+// Evidence is limited to the synthetic Slint window on an explicitly enabled hosted job.
+fn plain_directory(path: &Path) -> bool {
+    path.is_absolute() && path.ancestors().all(|part| {
+        let Ok(metadata) = std::fs::symlink_metadata(part) else { return false };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 { return false; }
+        }
+        metadata.is_dir() && !metadata.file_type().is_symlink()
+    })
+}
+
+fn evidence_directory(scale: f32) -> Result<Option<PathBuf>, &'static str> {
+    let enabled = scale == 1.0
+        && std::env::var("GITHUB_ACTIONS").ok().as_deref() == Some("true")
+        && std::env::var("RUNNER_ENVIRONMENT").ok().as_deref() == Some("github-hosted")
+        && std::env::var("GITHUB_JOB").ok().as_deref() == Some("native")
+        && std::env::var("SHADOWPLAYER_LAYOUT_EVIDENCE").ok().as_deref() == Some("1");
+    if !enabled { return Ok(None); }
+    let base = std::env::var_os("RUNNER_TEMP").map(PathBuf::from).ok_or("evidence-directory")?;
+    if !plain_directory(&base) { return Err("evidence-directory"); }
+    let directory = base.join("shadowplayer-layout-raw");
+    // create_dir refuses every existing entry, including a dangling link.
+    std::fs::create_dir(&directory).map_err(|_| "evidence-directory")?;
+    if !plain_directory(&directory) { return Err("evidence-directory"); }
+    Ok(Some(directory))
+}
 // A sampled signature detects unchanged frames during this run only. It is not a golden image.
-fn inspect(ui: &DeskWindow, case: Case, expected_scale: f32) -> Result<u64, &'static str> {
+fn inspect(ui: &DeskWindow, case: Case, expected_scale: f32, evidence: Option<&Path>) -> Result<u64, &'static str> {
     let window = ui.window();
     let scale = window.scale_factor();
     if !scale.is_finite() || (scale - expected_scale).abs() > 0.02 {
@@ -174,6 +204,21 @@ fn inspect(ui: &DeskWindow, case: Case, expected_scale: f32) -> Result<u64, &'st
     if samples < 100 || opaque < samples / 2 || color_count < 4 {
         return Err("content-blank");
     }
+    if let Some(directory) = evidence {
+        if matches!(case.language, 0 | 2) && case.view < 10 {
+            if !plain_directory(directory) { return Err("evidence-directory"); }
+            let path = directory.join(format!("{}-{}-{}.ppm", case.language, case.view, u8::from(case.wide)));
+            // Only pixels from this existing synthetic Slint snapshot are written.
+            let file = std::fs::OpenOptions::new().write(true).create_new(true)
+                .open(path).map_err(|_| "evidence-file")?;
+            let mut output = BufWriter::new(file);
+            write!(output, "P6\n{width} {height}\n255\n").map_err(|_| "evidence-write")?;
+            for pixel in pixels {
+                output.write_all(&[pixel.r, pixel.g, pixel.b]).map_err(|_| "evidence-write")?;
+            }
+            output.flush().map_err(|_| "evidence-write")?;
+        }
+    }
     Ok(hash)
 }
 
@@ -215,6 +260,13 @@ fn main() {
     let Some(scale) = parse_scale() else {
         println!(r#"{{"probe":"layout","status":"failed","code":"invalid-arguments"}}"#);
         std::process::exit(2);
+    };
+    let evidence = match evidence_directory(scale) {
+        Ok(directory) => directory,
+        Err(code) => {
+            println!(r#"{{"probe":"layout","status":"failed","code":"{code}"}}"#);
+            std::process::exit(1);
+        }
     };
     let ui = match DeskWindow::new() {
         Ok(ui) => ui,
@@ -278,7 +330,7 @@ fn main() {
                     fail(&mut state, "state-mismatch", case);
                     return;
                 }
-                let hash = match inspect(&ui, case, scale) {
+                let hash = match inspect(&ui, case, scale, evidence.as_deref()) {
                     Ok(hash) => hash,
                     Err(code) => { fail(&mut state, code, case); return; }
                 };

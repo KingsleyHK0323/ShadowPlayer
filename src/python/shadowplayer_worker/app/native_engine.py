@@ -21,18 +21,26 @@ MAX_WORKSPACE_REQUEST_BYTES = 10 * 1024 * 1024
 MAX_WORKSPACE_RESPONSE_BYTES = 10 * 1024 * 1024
 MAX_ROWS = 2048
 VERSION = "1.1.1"
+# OpenAI-Codex_VisualRoute: only these fixed codes may cross the visual boundary.
+_VISUAL_OPS = frozenset({"visual_add", "visual_remove", "visual_open", "visual_export", "visual_recognize"})
+_VISUAL_ERRORS = frozenset({
+    "invalid_request", "not_authorized", "unavailable", "unsupported", "closed",
+    "limit_exceeded", "source_changed", "capture_failed", "invalid_model",
+    "not_ready", "no_model", "invalid_bundle", "io_error",
+})
 _ERRORS = frozenset({
     "bad_request", "bad_params", "unsupported_op", "training_not_ready", "invalid_zip",
     "unsupported_content", "io_error", "delegate_error", "internal_error",
     "response_too_large", "request_too_large", "close_failed",
     "original_mismatch", "export_incomplete",
-})
+}) | _VISUAL_ERRORS
 _DELEGATES = {
     "workspace_": ("native_workspace", "NativeWorkspace"),
     "monitor_": ("native_monitor", "NativeMonitor"),
     "update_": ("native_update", "NativeUpdate"),
     "profile_": ("native_profile", "NativeProfile"),
     "devices_": ("native_devices", "NativeDevices"),
+    "visual_": ("native_visual", "NativeVisual"),
 }
 _OP = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", re.ASCII)
 _EXPORT_SOURCES = frozenset({"manual_keyboard", "manual_pointer", "manual_game_controller", "unknown"})
@@ -341,6 +349,7 @@ def _export_original(params, cached):
 class _Engine:
     def __init__(self):
         self._delegates = {}
+        self._visual_error = ()
         self._loaded = None
 
     def handle(self, op, params):
@@ -360,22 +369,34 @@ class _Engine:
             if loaded is not None:
                 self._loaded = loaded
             return result
+        if op.startswith("visual_") and op not in _VISUAL_OPS:
+            raise EngineError("invalid_request")
         for prefix, (module, class_name) in _DELEGATES.items():
             if op.startswith(prefix):
                 try:
                     if prefix not in self._delegates:
                         imported = importlib.import_module("." + module, __package__)
+                        if prefix == "visual_":
+                            error_type = getattr(imported, "VisualError", None)
+                            if isinstance(error_type, type) and issubclass(error_type, Exception):
+                                self._visual_error = error_type
                         self._delegates[prefix] = getattr(imported, class_name)()
                     result = self._delegates[prefix].handle(op, params)
                     _require(type(result) is dict, "delegate_error")
                     return result
-                except Exception:
+                except Exception as error:
+                    if prefix == "visual_":
+                        code = getattr(error, "code", None) if isinstance(error, self._visual_error) else None
+                        if type(code) is not str or code not in _VISUAL_ERRORS:
+                            code = "invalid_request"
+                        raise EngineError(code) from None
                     raise EngineError("delegate_error") from None
         raise EngineError("unsupported_op")
 
     def close(self):
         self._loaded = None
         delegates, self._delegates = self._delegates, {}
+        self._visual_error = ()
         success = True
         for delegate in delegates.values():
             try:

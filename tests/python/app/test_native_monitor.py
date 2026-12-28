@@ -1,6 +1,6 @@
 """Synthetic tests for the explicit local monitor contract.
 
-OpenAI-Codex_Monitor
+OpenAI-Codex_Monitor, OpenAI-Codex_VisualStill
 """
 
 from __future__ import annotations
@@ -65,6 +65,22 @@ def capture(backend, target, rect, masks):
     return backend.capture(target, rect, masks)
 
 
+class FakeTimer:
+    def __init__(self, delay, callback):
+        self.delay, self.callback = delay, callback
+        self.started = self.cancelled = False
+
+    def start(self):
+        self.started = True
+
+    def cancel(self):
+        self.cancelled = True
+
+    def fire(self):
+        # A callback can already be queued when cancellation occurs.
+        self.callback()
+
+
 class NativeMonitorTests(unittest.TestCase):
     def setUp(self):
         self.backends = []
@@ -74,7 +90,15 @@ class NativeMonitorTests(unittest.TestCase):
             self.backends.append(backend)
             return backend
 
-        self.monitor = monitor.NativeMonitor(backend_factory=factory)
+        self.now, self.timers = 100.0, []
+
+        def timer_factory(delay, callback):
+            timer = FakeTimer(delay, callback)
+            self.timers.append(timer)
+            return timer
+
+        self.monitor = monitor.NativeMonitor(backend_factory=factory, clock=lambda: self.now,
+                                             timer_factory=timer_factory)
         self.same = patch.object(monitor, "_same_target", side_effect=lambda a, b: a is not None and a == b)
         self.capture = patch.object(monitor, "_capture_masked", side_effect=capture)
         self.same.start()
@@ -96,6 +120,130 @@ class NativeMonitorTests(unittest.TestCase):
             self.monitor.handle(op, params)
         self.assertEqual(caught.exception.code, code)
         self.assertEqual(str(caught.exception), code)
+
+    def visual_ready(self):
+        backend = Backend()
+        backend.first = Target(1, 10, "Alpha", (64, 64))
+        backend.windows = [backend.second, backend.first]
+
+        def synthetic_capture(target, rect, masks):
+            backend.captures.append((target, rect, masks))
+            if backend.after_capture is not None:
+                backend.after_capture()
+            image = Image.new("RGB", (64, 64))
+            image.putdata([(240, 240, 240) if (x // 4 + y // 4) % 2 else (15, 15, 15)
+                           for y in range(64) for x in range(64)])
+            backend.last_image = image
+            return image
+
+        backend.capture = synthetic_capture
+        self.monitor._factory = lambda: backend
+        self.sources()
+        self.authorize(masks=[[36, 36, 2, 2]])
+        return backend
+
+    def feature_request(self, frame, **overrides):
+        params = {"frame": frame["frame"], "width": frame["width"], "height": frame["height"],
+                  "bounds": [0, 0, 32, 32], "confirmed": True}
+        params.update(overrides)
+        return params
+
+    def test_still_is_masked_bounded_and_consumed_once_without_capture(self):
+        backend = self.visual_ready()
+        frame = self.monitor.handle("monitor_still", {})
+        self.assertEqual(set(frame), {"frame", "width", "height", "rgb"})
+        self.assertEqual((frame["width"], frame["height"]), (64, 64))
+        still = self.monitor._still
+        self.assertEqual(still.image.mode, "RGB")
+        self.assertEqual(still.image.getpixel((36, 36)), (0, 0, 0))
+        self.assertEqual(still.masks, ((36, 36, 38, 38),))
+        self.assertTrue(self.timers[-1].started)
+        self.assertEqual(self.timers[-1].delay, 10.0)
+        with self.assertRaises(ValueError):
+            backend.last_image.getpixel((0, 0))
+        result = self.monitor.handle("monitor_visual_feature", self.feature_request(frame))
+        self.assertEqual(set(result), {"frame", "feature", "region"})
+        self.assertEqual(result["frame"], frame["frame"])
+        self.assertEqual(result["region"], [0.0, 0.0, 0.5, 0.5])
+        self.assertIn("luma_grid", result["feature"])
+        self.assertIsNone(self.monitor._still)
+        self.assertTrue(self.timers[-1].cancelled)
+        with self.assertRaises(ValueError):
+            still.image.getpixel((0, 0))
+        self.assert_error("not_authorized", "monitor_visual_feature", self.feature_request(frame))
+        self.assertEqual(len(backend.captures), 1)
+
+    def test_projection_and_invalid_visual_requests_fail_closed(self):
+        self.assertEqual(monitor._project_masks(((1, 1, 5, 5),), 1920, 1080, 960, 540),
+                         ((0, 0, 3, 3),))
+        for overrides, code in (
+            ({"bounds": [32, 32, 48, 48]}, "invalid_request"),
+            ({"bounds": [0, 0, 15, 32]}, "invalid_request"),
+            ({"bounds": [0, 0, 65, 32]}, "invalid_request"),
+            ({"bounds": [False, 0, 32, 32]}, "invalid_request"),
+            ({"confirmed": 1}, "invalid_request"), ({"width": True}, "invalid_request"),
+            ({"height": 63}, "source_changed"), ({"frame": 99}, "source_changed"),
+            ({"extra": True}, "invalid_request"),
+        ):
+            with self.subTest(overrides=overrides):
+                backend = self.visual_ready()
+                frame = self.monitor.handle("monitor_still", {})
+                self.assert_error(code, "monitor_visual_feature", self.feature_request(frame, **overrides))
+                self.assertIsNone(self.monitor._still)
+                self.assertEqual(len(backend.captures), 1)
+
+    def test_stale_timer_live_frame_and_reauthorization_cannot_reuse_a_still(self):
+        backend = self.visual_ready()
+        first = self.monitor.handle("monitor_still", {})
+        old_timer, old_image = self.timers[-1], self.monitor._still.image
+        self.now += 1
+        second = self.monitor.handle("monitor_still", {})
+        current = self.monitor._still
+        self.assertTrue(old_timer.cancelled)
+        with self.assertRaises(ValueError):
+            old_image.getpixel((0, 0))
+        old_timer.fire()
+        self.assertIs(self.monitor._still, current)
+        self.assertGreater(second["frame"], first["frame"])
+        self.monitor.handle("monitor_frame", {})
+        self.assertIsNone(self.monitor._still)
+        self.assert_error("not_authorized", "monitor_visual_feature", self.feature_request(second))
+        self.assertEqual(len(backend.captures), 3)
+
+    def test_expiry_focus_and_revocation_release_without_retry(self):
+        for reason in ("timer", "deadline", "focus", "covered", "revoke", "authorize"):
+            with self.subTest(reason=reason):
+                backend = self.visual_ready()
+                frame = self.monitor.handle("monitor_still", {})
+                still, timer = self.monitor._still, self.timers[-1]
+                if reason == "timer":
+                    self.now += 10
+                    timer.fire()
+                elif reason == "deadline":
+                    self.now += 10
+                elif reason == "focus":
+                    backend.focus = None
+                elif reason == "covered":
+                    backend.uncovered = False
+                elif reason == "revoke":
+                    self.monitor.handle("monitor_revoke", {})
+                else:
+                    self.authorize(masks=[])
+                code = "source_changed" if reason in ("deadline", "focus", "covered") else "not_authorized"
+                self.assert_error(code, "monitor_visual_feature", self.feature_request(frame))
+                self.assertIsNone(self.monitor._still)
+                with self.assertRaises(ValueError):
+                    still.image.getpixel((0, 0))
+                self.assertEqual(len(backend.captures), 1)
+
+    def test_capture_time_counts_toward_still_expiry(self):
+        backend = self.visual_ready()
+        backend.after_capture = lambda: setattr(self, "now", self.now + 11)
+        frame = self.monitor.handle("monitor_still", {})
+        self.assertIsNone(self.monitor._still)
+        self.assertEqual(self.timers, [])
+        self.assert_error("not_authorized", "monitor_visual_feature", self.feature_request(frame))
+        self.assertEqual(len(backend.captures), 1)
 
     def test_explicit_requests_only_and_stable_order(self):
         self.assertEqual(self.backends, [])
