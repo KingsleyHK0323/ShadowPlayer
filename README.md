@@ -131,6 +131,8 @@ Some Imitate layouts place strategy controls and the report in a vertically scro
 
 Snapshot 1.1.0 does not configure or contact AI providers. Historical review instructions describe earlier development behavior. Existing review records remain available for local inspection and export.
 
+**Historical steps for Snapshot v1.0.1 only.** From **AI assist**, choose **Configure AI…** and verify a text-only **Ollama local** model. In **Learning data**, choose **Compare selected human holdout…** and use completed human examples reserved for comparison. Review the selected row's numeric request and approve it separately before sending it locally. The comparison scores direction. Other continuous control values remain unchanged. If you change AI settings or leave the page, compare again before requesting another review. <!-- OpenAI-Codex_SourceCode04 -->
+
 See the [learning files guide](docs/learning-files.md) for ZIP review and replacement, and the [archived review guide](https://github.com/KingsleyHK0323/ShadowPlayer/blob/cd6fe341f887f6cf7b619308741b7d6b8d5e2f07/README.md#local-historical-teach-review) for the detailed scoring and comparison export rules.
 
 </details>
