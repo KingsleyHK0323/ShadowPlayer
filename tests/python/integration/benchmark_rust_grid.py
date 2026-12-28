@@ -144,6 +144,128 @@ def timing_case(case, deadline):
         after.close()
 
 
+
+def stage_sample(before, after, options, backend):
+    """Measure contiguous boundaries without retaining frame arguments."""
+    require(backend in ("python", "rust"), "Invalid backend")
+    original_available = frame_grid_native.native_available
+    original_grid = frame_grid_native.grid_counts
+    gate_start = gate_end = grid_start = grid_end = None
+
+    def available():
+        nonlocal gate_start, gate_end
+        require(gate_start is None, "Repeated availability gate")
+        gate_start = time.perf_counter_ns()
+        result = original_available() if backend == "rust" else False
+        gate_end = time.perf_counter_ns()
+        require(result is (backend == "rust"), "Unexpected availability result")
+        return result
+
+    def grid(*args, **kwargs):
+        nonlocal grid_start, grid_end
+        require(backend == "rust" and gate_end is not None and grid_start is None,
+                "Unexpected native grid call")
+        grid_start = time.perf_counter_ns()
+        result = original_grid(*args, **kwargs)
+        grid_end = time.perf_counter_ns()
+        require(result is not None, "Native grid fell back")
+        return result
+
+    with patch.object(frame_grid_native, "native_available", new=available), patch.object(
+        frame_grid_native, "grid_counts", new=grid
+    ):
+        start = time.perf_counter_ns()
+        summary = summarize(before, after, options)
+        end = time.perf_counter_ns()
+
+    require(summary.baseline_available is True and gate_start is not None
+            and gate_end is not None, "Missing comparison or availability gate")
+    if backend == "rust":
+        require(grid_start is not None and grid_end is not None, "Missing native grid call")
+        points = (start, gate_start, gate_end, grid_start, grid_end, end)
+        prepare, grid_time, finish = grid_start - gate_end, grid_end - grid_start, end - grid_end
+    else:
+        require(grid_start is None and grid_end is None, "Unexpected native grid call")
+        points = (start, gate_start, gate_end, end)
+        prepare = grid_time = None
+        finish = end - gate_end
+    require(all(a <= b for a, b in zip(points, points[1:])), "Non-monotonic stage clock")
+    durations = {
+        "shared": gate_start - start,
+        "gate": gate_end - gate_start,
+        "prepare": prepare,
+        "grid": grid_time,
+        "finish": finish,
+    }
+    total = end - start
+    require(total > 0 and sum(value for value in durations.values() if value is not None) == total,
+            "Stage duration mismatch")
+    # Shares are calculated for this run before any median is taken.
+    shares = {key: None if value is None else value * 100.0 / total
+              for key, value in durations.items()}
+    durations["total"] = total
+    return summary, (durations, shares)
+
+
+def stage_median(records, index, key, scale):
+    values = [record[index][key] for record in records]
+    if all(value is None for value in values):
+        return "NA"
+    require(all(value is not None for value in values), "Inconsistent stage availability")
+    return f"{statistics.median(values) / scale:.3f}"
+
+
+def stage_checked_sample(before, after, options, backend, reference, deadline):
+    check_deadline(deadline)
+    summary, record = stage_sample(before, after, options, backend)
+    check_deadline(deadline)
+    require(summary == reference, "Stage result mismatch")
+    return record
+
+
+def stage_diagnostics(deadline):
+    # The original uninstrumented timings and process peaks have already finished.
+    cases = (("default", 1920, 1080, 8, 8), ("masked", *MEMORY_CASE))
+    require(all(case in CASES for case in cases), "Unknown stage profile")
+    sample_count = 6
+    lines = []
+    for profile, width, height, rows, columns in cases:
+        check_deadline(deadline)
+        before, after = make_frames(width, height)
+        try:
+            options = None if profile == "default" else options_for(width, height, rows, columns)
+            reference = check_backend(before, after, options, "python")
+            check_deadline(deadline)
+            require(check_backend(before, after, options, "rust") == reference,
+                    "Stage reference mismatch")
+
+            for backend in ("python", "rust"):
+                stage_checked_sample(before, after, options, backend, reference, deadline)
+            records = {"python": [], "rust": []}
+            for index in range(sample_count):
+                order = ("python", "rust") if index % 2 == 0 else ("rust", "python")
+                for backend in order:
+                    records[backend].append(stage_checked_sample(
+                        before, after, options, backend, reference, deadline
+                    ))
+            for backend, measurements in records.items():
+                fields = [
+                    f"RUST_GRID_STAGES profile={profile} backend={backend} n={len(measurements)}",
+                    f"width={width} height={height} rows={rows} columns={columns}",
+                ]
+                for stage in ("shared", "gate", "prepare", "grid", "finish"):
+                    fields.append(f"{stage}_p50_ms={stage_median(measurements, 0, stage, 1_000_000)}")
+                    fields.append(f"{stage}_share_p50_pct={stage_median(measurements, 1, stage, 1)}")
+                fields.append(f"total_p50_ms={stage_median(measurements, 0, 'total', 1_000_000)}")
+                lines.append(" ".join(fields))
+        finally:
+            before.close()
+            after.close()
+    check_deadline(deadline)
+    for line in lines:
+        print(line)
+
+
 def process_peak_bytes():
     if sys.platform.startswith("linux"):
         import resource
@@ -242,6 +364,7 @@ def run_benchmark():
     )
     for line in lines:
         print(line)
+    stage_diagnostics(deadline)
 
 
 if __name__ == "__main__":

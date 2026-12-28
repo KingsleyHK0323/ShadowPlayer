@@ -325,6 +325,8 @@ class _UIHarness:
         "discard_numeric_reading_request",
         "numeric_opt_in_changed",
         "scene_category_history_opt_in_changed",
+        # OpenAI-Codex_SourceCode05: capture the real signal cancellation closure.
+        "cancel_signal_analysis",
         "invalidate_analysis",
         "poll_preview",
         "pause_monitoring",
@@ -462,6 +464,7 @@ class _UIHarness:
             "visual_alignment_context": None,
             "visual_project": SimpleNamespace(recorder=SimpleNamespace(state="idle")),
             "_callback_state": {
+                "signal_analysis_job": None,
                 "frame": initial_frame,
                 "photo": None,
                 "frame_timestamp": "capture-10",

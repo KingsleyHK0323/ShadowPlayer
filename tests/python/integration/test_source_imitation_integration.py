@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import sys
+import tkinter as tk
 import threading
 import time
 import unittest
@@ -24,6 +25,7 @@ PYTHON_ROOT = SOURCE_ROOT / "src" / "python"
 sys.path.insert(0, str(PYTHON_ROOT))
 
 from shadowplayer_worker.app.desktop_shell import DesktopShell  # noqa: E402
+from shadowplayer_worker.app.scope_preview import AnalysisSession  # noqa: E402
 from shadowplayer_worker.app.learning_comparison_ui import (  # noqa: E402
     HUMAN_SOURCE_CATEGORIES,
     build_comparison_dataset,
@@ -72,6 +74,8 @@ _CALLBACKS = (
     "source_policy_round_stopped",
     "activate_source_policy",
     "source_policy_category_changed",
+    # OpenAI-Codex_SourceCode05: preserve Monitor exit cancellation.
+    "cancel_signal_analysis",
     "show_page",
     "open_learning_workspace_from",
     "navigate_from_training_guide",
@@ -377,6 +381,7 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
         "source_policy_status_text": source_policy_status_text,
         "SOURCE_LABELS": SOURCE_LABELS,
         "source_imitation_session": session,
+        "session": AnalysisSession(), "analysis_text": _Value(""), "status": status, "tk": tk,
         "source_policy_results": source_results,
         "source_policy_worker_lock": threading.Lock(),
         "source_policy_worker_running": [False],
@@ -453,6 +458,7 @@ def _make_context(*, selected_ids=("sample-0001",), current_page="learning_data"
 
     namespace["compare_learning_data"] = compare_and_record
     values = {
+        "signal_analysis_job": None,
         "comparison_generation": 41,
         "comparison_busy": False,
         "comparison_poll_after": None,

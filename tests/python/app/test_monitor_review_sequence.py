@@ -59,7 +59,9 @@ _CALLBACKS = (
     "refresh_learning_summary",
     "refresh_monitor_presentation", "update_monitor_buttons", "show",
     "clear_reading_baseline", "clear_numeric_confirmation", "clear_numeric_reading",
-    "refresh_numeric_confirmation_button", "clear_scene_history", "invalidate_analysis",
+    "refresh_numeric_confirmation_button", "clear_scene_history",
+    # OpenAI-Codex_SourceCode05: retain the real signal cancellation callback.
+    "cancel_signal_analysis", "invalidate_analysis",
     "clear_historical_candidate", "_cancel_historical_work", "update_historical_controls",
     "historical_binding_is_current", "historical_local_configuration_is_current",
     "clear_location_preview", "refresh_ai_location_choices",
@@ -101,6 +103,7 @@ class MonitorReviewSequenceTests(unittest.TestCase):
         project = VisualTeachingProject()
         self.app = app = dict(vars(scope_preview))
         app.update(
+            signal_analysis_job=None,
             active_page="monitor", language=display_language, monitor_ui=monitor_ui, api=api,
             target=self.target, items=[self.target], source_label="Synthetic source",
             source_rect=bounds, source_size=SIZE, visual_scope_mode="selected_window",

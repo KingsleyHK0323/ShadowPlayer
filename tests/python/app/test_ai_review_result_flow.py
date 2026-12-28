@@ -10,6 +10,7 @@ from os import getpid
 from pathlib import Path
 from random import Random
 import sys
+import tkinter as tk
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call
@@ -51,7 +52,8 @@ class AIReviewResultFlowTests(unittest.TestCase):
         # Keep the deadline, provenance and invalidation checks in the real callbacks.
         for name in ("finish_ai_request", "expire_ai_review", "poll_ai", "render_ai_result",
                      "current_signal_evidence", "sync_ai_detail", "_request_visual_source_is_current",
-                     "invalidate_analysis"):
+                     # OpenAI-Codex_SourceCode05: execute the real signal cancellation.
+                     "cancel_signal_analysis", "invalidate_analysis"):
             node = callbacks[name]
             node.body = [
                 ast.copy_location(ast.Global(names=statement.names), statement)
@@ -136,6 +138,7 @@ class AIReviewResultFlowTests(unittest.TestCase):
         )
         state = dict(vars(scope))
         state.update(
+            signal_analysis_job=None, analysis_text=Mock(), tk=tk,
             session=session, api=api, target=None, source_label=SOURCE_LABEL,
             source_rect=SOURCE_RECT, source_size=screen_size, frame=self.frame,
             frame_timestamp="different current caption", vision_masks=MASKS,

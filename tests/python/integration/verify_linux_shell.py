@@ -924,6 +924,18 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                         ui_remaining = state["ui_deadline"] - monotonic()
                         return int(1000 * min(wall_remaining, ui_remaining))
 
+                    from verify_retained_signal import check_retained_signal
+
+                    try:
+                        check_retained_signal(
+                            root, linux_windows.LinuxWindows, check_budget=check_review_callbacks,
+                        )
+                    except ShellCheckFailure as error:
+                        raise _CheckFailure(
+                            error.stage, error.code, _last_traceback_line(error.__traceback__),
+                        ) from None
+                    state["retained_signal_checked"] = True
+
                     check_located_action_review(
                         root, check_budget=check_review_callbacks,
                         remaining_ms=review_remaining_ms, require=_require,
@@ -1083,6 +1095,8 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                     and getattr(callback, "__func__", None) is observe_capture,
                     "CANVAS", "EMBEDDED_CAPTURE_CALLBACK_NOT_LINUX_API",
                 )
+            _require(state.get("retained_signal_checked") is True,
+                     "MONITOR", "RETAINED_NOT_CHECKED")
             _require(state["external_identify_attempts"] == 0,
                      "ISOLATION", "EXTERNAL_WINDOW_IDENTITY_READ_ATTEMPTED")
             _require(state["forbidden_scope_reads"] == 0,
@@ -1449,6 +1463,7 @@ def main() -> int:
               file=sys.stderr)
         return 1
 
+    print("RETAINED_SIGNAL_UI_OK synthetic=1")
     print(
         "LINUX_SHELL_UI_OK simulated_notice=1 window_registration=1 owned_canvas=1 "
         "pages=6 learning_route=1 external_window_reads=0 input_actions=0",

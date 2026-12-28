@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 import uuid
 import webbrowser
 
-from shadowplayer_worker.learning.play_style import PlayStyle
+from shadowplayer_worker.learning.play_style import PlayStyle, _Sample as PlayStyleSample
 from shadowplayer_worker.providers.ai_assist import (
     LOCAL_SIGNAL_EXTENDED_APP_WAIT_SECONDS, LocalSignalWaitSelection,
 )
@@ -3638,6 +3638,157 @@ def analyze_retained_scope(frame, api, target, source, source_rect, source_size,
         model_kind=model_kind,
         model_note=model_note,
     )
+
+
+# OpenAI-Codex_SourceCode01: isolate retained analysis from Tk and mutable policies.
+@dataclass(frozen=True)
+class _TemporalSignalSnapshot:
+    sample_count: int
+    ready: bool = True
+
+    def observe(self, *_args):
+        raise RuntimeError("A single frame cannot advance temporal history")
+
+
+def _signal_policy_snapshot(policy):
+    """Copy only immutable prediction data; never share a live policy with a worker."""
+    if policy is None or getattr(policy, "ready", False) is not True:
+        return None, None
+    if type(policy) is TemporalPolicyAdapter:
+        count = policy.sample_count
+        if type(count) is not int or count < 0:
+            raise ValueError("Invalid temporal sample count")
+        return _TemporalSignalSnapshot(count), (id(policy.model), count)
+    if type(policy) is not PlayStyle or set(vars(policy)) - {"_ticks", "_model", "teach_quality"}:
+        raise ValueError("The selected policy cannot be safely copied")
+    ticks, trained = tuple(policy._ticks), policy._model
+    if (type(trained) is not tuple or len(ticks) > PlayStyle.CAPACITY
+            or len(trained) > PlayStyle.CAPACITY
+            or any(type(row) is not PlayStyleSample
+                   or any(type(value) not in (int, float) for value in row)
+                   for row in ticks + trained)):
+        raise ValueError("The selected policy contains invalid samples")
+    copied = PlayStyle()
+    copied._ticks.extend(ticks)
+    copied._model = trained
+    return copied, (trained, ticks)
+
+
+def _signal_analysis_scope_is_valid(target, source, rect, size, geometry, dpi_window):
+    """Reject invalid retained provenance before copying any pixels."""
+    if (type(rect) not in (tuple, list) or len(rect) != 4
+            or type(size) not in (tuple, list) or len(size) != 2
+            or any(type(value) is not int for value in (*rect, *size))
+            or not isinstance(source, str) or not source):
+        return False
+    left, top, right, bottom = rect
+    if not (0 <= left < right <= size[0] and 0 <= top < bottom <= size[1]
+            and (right - left, bottom - top) == ANALYSIS_SIZE):
+        return False
+    if target is not None:
+        return (getattr(target, "size", None) == tuple(size)
+                and getattr(target, "geometry", None) is not None)
+    return (source == "Primary display selection"
+            and getattr(geometry, "primary_size", None) == tuple(size)
+            and type(dpi_window) is int and dpi_window > 0)
+
+
+def _masked_signal_analysis_frame(frame, masks):
+    """Reject oversized previews before any conversion or masking."""
+    if getattr(frame, "size", None) != ANALYSIS_SIZE:
+        raise ValueError("Select an exact 480x300 crop before analysis")
+    return apply_exclusion_masks(frame, masks)
+
+
+SIGNAL_ANALYSIS_TIMEOUT_SECONDS = 8.0
+
+
+def _signal_analysis_is_live(stop, deadline, *, clock=monotonic):
+    """A cancelled or expired analysis cannot publish a result."""
+    return not stop.is_set() and (deadline is None or clock() < deadline)
+
+
+def _signal_analysis_focus_is_current(root):
+    """Tk reports a focused widget for any focused window of this application."""
+    try:
+        return root.focus_displayof() is not None
+    except Exception:
+        return False
+
+
+def _new_signal_analysis_api():
+    """Use a private native adapter so X11 locks never block the UI adapter."""
+    if sys.platform == "win32":
+        return Windows()
+    if sys.platform == "linux":
+        from shadowplayer_worker.devices.linux_windows import LinuxWindows
+        return LinuxWindows()
+    raise ValueError("The selected platform cannot verify the source")
+
+
+def _run_signal_analysis(frame, api_factory, target, source, rect, size, model,
+                         model_source, geometry, dpi_window, stop, results, slot, deadline=None):
+    """Own the masked image and slot until all native calls have returned."""
+    api = None
+    try:
+        if not _signal_analysis_is_live(stop, deadline):
+            return
+        api = api_factory()
+        if not authorized_visual_source_is_current(api, target, source, geometry, size, dpi_window):
+            raise ValueError("The selected source changed")
+        if not _signal_analysis_is_live(stop, deadline):
+            return
+        result = analyze_retained_scope(frame, api, target, source, rect, size, model, model_source)
+        if not _signal_analysis_is_live(stop, deadline):
+            return
+        if not authorized_visual_source_is_current(api, target, source, geometry, size, dpi_window):
+            raise ValueError("The selected source changed")
+        if _signal_analysis_is_live(stop, deadline):
+            results.put_nowait((result, None))
+    except Exception as error:
+        if _signal_analysis_is_live(stop, deadline):
+            try:
+                source_changed = isinstance(error, ValueError) and str(error) in (
+                    "The selected source changed", "Window changed. Select it again.",
+                    "Window changed during analysis",
+                )
+                results.put_nowait((None, "source_changed" if source_changed else type(error).__name__))
+            except Exception:
+                pass
+    finally:
+        try:
+            frame.close()
+        except Exception:
+            pass
+        try:
+            close = getattr(api, "close", None)
+            if callable(close):
+                close()
+        except Exception:
+            pass
+        finally:
+            slot.release()
+
+
+_SIGNAL_ANALYSIS_TEXT = {
+    "loading": (
+        "Analyzing Signal Catch…", "Analyzing Signal Catch…",
+        "正在分析 Signal Catch…", "正在分析 Signal Catch…", "正在分析 Signal Catch…",
+    ),
+    "failed": (
+        "Signal Catch analysis could not be completed safely.",
+        "Signal Catch analysis could not be completed safely.",
+        "無法安全完成 Signal Catch 分析。", "無法安全完成 Signal Catch 分析。",
+        "无法安全完成 Signal Catch 分析。",
+    ),
+}
+_SIGNAL_ANALYSIS_LOCALES = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
+
+
+def _signal_analysis_text(key, locale):
+    values = _SIGNAL_ANALYSIS_TEXT[key]
+    index = _SIGNAL_ANALYSIS_LOCALES.index(locale) if locale in _SIGNAL_ANALYSIS_LOCALES else 0
+    return values[index]
 
 
 class AnalysisSession:
@@ -8985,6 +9136,22 @@ def main(argv=None, *, _dpi_context_active=False):
     ttk.Label(learning_content, textvariable=status, wraplength=1160,
               justify="left").pack(anchor="w", pady=(8, 0))
     session = AnalysisSession()
+    signal_analysis_job = None
+    signal_analysis_slot = BoundedSemaphore(1)
+
+    def cancel_signal_analysis():
+        nonlocal signal_analysis_job
+        job, signal_analysis_job = signal_analysis_job, None
+        session.invalidate()
+        analysis_text.set("")
+        if job is not None:
+            job["stop"].set()
+            status.set("")
+            if job["after"] is not None:
+                try:
+                    root.after_cancel(job["after"])
+                except (tk.TclError, RuntimeError):
+                    pass
     ai_send_gate = OneShotSendGate()
     ai_review_epoch = ReviewEpoch()
     numeric_reading_session = NumericReadingSession()
@@ -13503,7 +13670,7 @@ def main(argv=None, *, _dpi_context_active=False):
             except Exception:
                 pass
         ai_worker_after = None
-        session.invalidate()
+        cancel_signal_analysis()
         ai_worker_scope = None
         ai_result_request_token = None
         # Keep the review lock until its modal callback unwinds in finally.
@@ -13543,6 +13710,7 @@ def main(argv=None, *, _dpi_context_active=False):
         preview_poll_loop.cancel()
         discard_preview_results()
         if not paused:
+            cancel_signal_analysis()
             clear_frame_search("Monitoring stopped. Search results were cleared.")
         update_monitor_buttons()
 
@@ -17420,7 +17588,14 @@ def main(argv=None, *, _dpi_context_active=False):
         sync_bar_measurement_frame()
         update_bar_measurement_controls()
 
+    def check_signal_analysis_focus(job):
+        if signal_analysis_job is job and not _signal_analysis_focus_is_current(root):
+            cancel_signal_analysis()
+
     def handle_focus_loss(_event=None):
+        if signal_analysis_job is not None:
+            focus_job = signal_analysis_job
+            root.after_idle(lambda: check_signal_analysis_focus(focus_job))
         if getattr(_event, "widget", None) is root:
             cancel_visual_mouse_click()
             try:
@@ -18436,6 +18611,7 @@ def main(argv=None, *, _dpi_context_active=False):
         clear_numeric_reading()
         ai_review_epoch.invalidate()
         if previous_page == "monitor" and page != "monitor":
+            cancel_signal_analysis()
             invalidate_digit_strip()
             stop_active_practice("page", close_window=True)
             clear_bar_measurement(
@@ -21785,37 +21961,129 @@ def main(argv=None, *, _dpi_context_active=False):
             return
         clear("Masked pixels cannot be recovered from this retained image. Re-select the source for a new unmasked capture.")
 
-    def analyze():
-        if preview_running:
-            pause_monitoring()
-        if frame is None or source_rect is None or source_size is None or source_label is None:
-            invalidate_analysis()
-            status.set("Retain a preview and select a crop first.")
+    def poll_signal_analysis(job):
+        nonlocal signal_analysis_job
+        if signal_analysis_job is not job:
             return
+        job["after"] = None
         try:
-            analyzed_frame = apply_exclusion_masks(frame, vision_masks)
+            if not _signal_analysis_focus_is_current(root):
+                cancel_signal_analysis()
+                return
+            if not _signal_analysis_is_live(job["stop"], job["deadline"]):
+                cancel_signal_analysis()
+                status.set(_signal_analysis_text("failed", language.current()))
+                return
+            policy = selected_imitation_policy()
+            policy = policy if getattr(policy, "ready", False) is True else None
+            if (active_page != "monitor" or preview_running is not False
+                    or mask_mode is not False or crop_mode or visual_region_mode
+                    or not session.accepts_result(job["generation"])
+                    or not retained_scope_snapshot_is_current(job["scope"])
+                    or imitation_strategy.get() != job["strategy"]
+                    or model_source != job["model_source"] or policy is not job["policy"]):
+                cancel_signal_analysis()
+                return
             try:
-                analysis_model = selected_imitation_policy()
-                selected_ready = bool(getattr(analysis_model, "ready", False))
-                result = session.analyze(
-                    analyzed_frame, api, target, source_label, source_rect, source_size,
-                    model=analysis_model if selected_ready else None,
-                    model_source=model_source if selected_ready else None,
-                )
-            finally:
-                analyzed_frame.close()
+                result, error = job["results"].get_nowait()
+            except Empty:
+                job["after"] = root.after(40, lambda: poll_signal_analysis(job))
+                return
+            _, stamp = _signal_policy_snapshot(policy)
+            if stamp != job["stamp"]:
+                cancel_signal_analysis()
+                return
+            if not _signal_analysis_is_live(job["stop"], job["deadline"]):
+                cancel_signal_analysis()
+                status.set(_signal_analysis_text("failed", language.current()))
+                return
+            signal_analysis_job = None
+            if error == "source_changed":
+                clear("The selected source changed. Select and authorize it again.")
+                return
+            if error is not None or result is None:
+                session.result = None
+                analysis_text.set("")
+                status.set(_signal_analysis_text("failed", language.current()))
+                return
+            session.result = result
             text = format_analysis(result)
-            if imitation_strategy.get() == "Temporal" and temporal_policy is None:
+            if job["temporal_unavailable"]:
                 text += "\nTemporal remains selected but unavailable; no other model was used."
             analysis_text.set(text)
             status.set("Analysis used the retained image only; no game input was sent.")
-        except (OSError, ValueError, MemoryError) as error:
-            analysis_text.set("")
-            if target is not None and "Window changed" in str(error):
-                clear("Window changed. Select it again.")
-            else:
-                session.result = None
-                status.set(str(error))
+        except Exception:
+            cancel_signal_analysis()
+            status.set(_signal_analysis_text("failed", language.current()))
+
+    def analyze():
+        nonlocal signal_analysis_job
+        # OpenAI-Codex_SourceCode01: pause first, then reject before copying or querying.
+        if preview_running:
+            pause_monitoring()
+        if frame is None or source_rect is None or source_size is None or source_label is None:
+            cancel_signal_analysis()
+            status.set("Retain a preview and select a crop first.")
+            return
+        if getattr(frame, "size", None) != ANALYSIS_SIZE:
+            cancel_signal_analysis()
+            status.set("Select an exact 480x300 crop before analysis")
+            return
+        if (active_page != "monitor" or mask_mode is not False or crop_mode or visual_region_mode
+                or not _signal_analysis_scope_is_valid(
+                    target, source_label, source_rect, source_size,
+                    visual_scope_display_geometry, primary_display_dpi_window[0],
+                )):
+            cancel_signal_analysis()
+            status.set(_signal_analysis_text("failed", language.current()))
+            return
+        if signal_analysis_job is not None:
+            return
+        if not signal_analysis_slot.acquire(blocking=False):
+            status.set(_signal_analysis_text("failed", language.current()))
+            return
+        masked = None
+        job = None
+        started = False
+        try:
+            cancel_signal_analysis()
+            policy = selected_imitation_policy()
+            policy = policy if getattr(policy, "ready", False) is True else None
+            frozen_policy, stamp = _signal_policy_snapshot(policy)
+            expected = retained_scope_snapshot()
+            masked = _masked_signal_analysis_frame(frame, tuple(vision_masks))
+            stop, results = Event(), Queue(maxsize=1)
+            job = {
+                "generation": session.generation, "scope": expected, "policy": policy,
+                "stamp": stamp, "strategy": imitation_strategy.get(), "model_source": model_source,
+                "temporal_unavailable": imitation_strategy.get() == "Temporal" and temporal_policy is None,
+                "stop": stop, "results": results, "after": None,
+                "deadline": monotonic() + SIGNAL_ANALYSIS_TIMEOUT_SECONDS,
+            }
+            args = (masked, _new_signal_analysis_api, deepcopy(target), source_label,
+                    tuple(source_rect), tuple(source_size), frozen_policy,
+                    model_source if policy is not None else None,
+                    deepcopy(visual_scope_display_geometry), primary_display_dpi_window[0],
+                    stop, results, signal_analysis_slot, job["deadline"])
+            signal_analysis_job = job
+            job["after"] = root.after(40, lambda: poll_signal_analysis(job))
+            worker = Thread(target=_run_signal_analysis, args=args,
+                            name="retained-signal-analysis", daemon=True)
+            worker.start()
+            started = True
+            masked = None  # The worker now owns the image.
+            status.set(_signal_analysis_text("loading", language.current()))
+        except Exception:
+            if job is not None and signal_analysis_job is job:
+                cancel_signal_analysis()
+            status.set(_signal_analysis_text("failed", language.current()))
+        finally:
+            if not started:
+                try:
+                    if masked is not None:
+                        masked.close()
+                finally:
+                    signal_analysis_slot.release()
 
     @guard_learning_zip_load
     def load_model(selected_path=None):

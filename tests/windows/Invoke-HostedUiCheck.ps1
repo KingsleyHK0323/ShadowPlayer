@@ -422,6 +422,8 @@ try {
             @{ Prefix = 'WORKSPACE_EXPORT_UI_OK'; Expected = 'WORKSPACE_EXPORT_UI_OK'; Stage = 'workspace_export' }
             # OpenAI-Codex_SourceCode04: require the refresh heartbeat from this hosted workspace run.
             @{ Prefix = 'WORKSPACE_TREE_REFRESH_UI_OK'; Expected = 'WORKSPACE_TREE_REFRESH_UI_OK synthetic=1'; Stage = 'workspace_tree_refresh' }
+            # OpenAI-Codex_SourceCode05: require the synthetic workspace analysis receipt.
+            @{ Prefix = 'WORKSPACE_ANALYSIS_UI_OK'; Expected = 'WORKSPACE_ANALYSIS_UI_OK synthetic=1'; Stage = 'workspace_analysis' }
         }
         'app_shell' {
             @{ Prefix = 'SEARCH_PICKER_UI_OK'; Expected = 'SEARCH_PICKER_UI_OK'; Stage = 'search_picker' }
@@ -431,6 +433,8 @@ try {
             @{ Prefix = 'LOCAL_SIGNAL_WAIT_UI_OK'; Expected = 'LOCAL_SIGNAL_WAIT_UI_OK synthetic=1'; Stage = 'local_signal_wait' }
             # OpenAI-Codex_SourceCode05: require the shared six-page keyboard and locale receipt.
             @{ Prefix = 'CONTENT_SKIP_UI_OK'; Expected = 'CONTENT_SKIP_UI_OK pages=6'; Stage = 'content_skip' }
+            # OpenAI-Codex_SourceCode05: require the synthetic retained-signal receipt.
+            @{ Prefix = 'RETAINED_SIGNAL_UI_OK'; Expected = 'RETAINED_SIGNAL_UI_OK synthetic=1'; Stage = 'retained_signal' }
         }
     }
     foreach ($requiredRecord in $requiredSuccessRecords) {

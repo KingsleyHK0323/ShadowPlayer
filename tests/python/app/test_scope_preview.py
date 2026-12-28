@@ -14059,14 +14059,16 @@ class ReviewProvenanceCallbackTests(unittest.TestCase):
         ns = dict(numeric_selection_epoch=epoch, preview_lock=nullcontext(), target=object(),
                   preview_poll_loop=SimpleNamespace(cancel=Mock()), discard_preview_results=Mock(),
                   live_badge=SimpleNamespace(set=Mock()), update_monitor_buttons=Mock(),
-                  clear_frame_search=Mock(), cancel_visual_mouse_click=Mock())
+                  clear_frame_search=Mock(), cancel_visual_mouse_click=Mock(), cancel_signal_analysis=Mock())
         exec(compile(wrapper, "<synthetic pause>", "exec"), ns)
         stop = ns["factory"]()
         stop(paused=True)
+        ns["cancel_signal_analysis"].assert_not_called()
         ns["cancel_visual_mouse_click"].assert_called_once_with()
         self.assertEqual(epoch[0], 1)
         ns["clear_frame_search"].assert_not_called()
         stop()
+        ns["cancel_signal_analysis"].assert_called_once_with()
         self.assertEqual(ns["cancel_visual_mouse_click"].call_count, 2)
         self.assertEqual(epoch[0], 2)
         ns["clear_frame_search"].assert_called_once_with(
@@ -15867,6 +15869,195 @@ class ZipPreviewLifecycleTests(unittest.TestCase):
                     eligible.assert_not_called()
                 else:
                     eligible.assert_called_once_with()
+
+
+# OpenAI-Codex_SourceCode01: exercise retained analysis without a desktop or native backend.
+class RetainedSignalWorkerTests(unittest.TestCase):
+    def test_wrong_size_is_rejected_before_masking(self):
+        frame = SimpleNamespace(size=(1920, 1080))
+        with patch.object(scope_module, "apply_exclusion_masks") as mask:
+            with self.assertRaisesRegex(ValueError, "480x300"):
+                scope_module._masked_signal_analysis_frame(frame, ())
+        mask.assert_not_called()
+
+    def test_policy_snapshot_preserves_continuous_predictions_without_live_state(self):
+        policy = scope_module.PlayStyle()
+        for index in range(12):
+            policy.record(index, float(index), 20.0, -0.5 if index % 2 else 0.75)
+        self.assertTrue(policy.train())
+        expected = policy.predict_supported(4.0, 20.0)
+        copied, stamp = scope_module._signal_policy_snapshot(policy)
+        self.assertIsNot(copied, policy)
+        policy.clear()
+        self.assertTrue(copied.ready)
+        self.assertEqual(copied.predict_supported(4.0, 20.0), expected)
+        self.assertNotEqual(scope_module._signal_policy_snapshot(policy)[1], stamp)
+
+    def test_temporal_snapshot_never_advances_the_live_model(self):
+        live = SimpleNamespace(to_dict=lambda: {"samples": [1, 2]}, observe=Mock())
+        policy = scope_module.TemporalPolicyAdapter(live)
+        copied, _ = scope_module._signal_policy_snapshot(policy)
+        self.assertTrue(copied.ready)
+        self.assertEqual(copied.sample_count, 2)
+        with self.assertRaises(RuntimeError):
+            copied.observe(1, 2, 3)
+        live.observe.assert_not_called()
+
+    def test_worker_checks_source_before_and_after_and_closes_owned_frame(self):
+        for checks, expected in (((False,), False), ((True, False), False), ((True, True), True)):
+            with self.subTest(checks=checks):
+                frame = SimpleNamespace(close=Mock())
+                api = SimpleNamespace(close=Mock())
+                result, stop, slot = object(), Event(), BoundedSemaphore(1)
+                results = Queue(maxsize=1)
+                self.assertTrue(slot.acquire(blocking=False))
+                with patch.object(scope_module, "authorized_visual_source_is_current",
+                                  side_effect=checks) as current, \
+                        patch.object(scope_module, "analyze_retained_scope", return_value=result) as analyze:
+                    scope_module._run_signal_analysis(
+                        frame, lambda: api, None, "Primary display selection",
+                        (0, 0, 480, 300), (480, 300), None, None, None, None, stop, results, slot,
+                    )
+                value, error = results.get_nowait()
+                self.assertIs(value, result if expected else None)
+                self.assertEqual(error is None, expected)
+                self.assertEqual(current.call_count, len(checks))
+                self.assertEqual(analyze.call_count, int(checks[0]))
+                frame.close.assert_called_once_with()
+                api.close.assert_called_once_with()
+                self.assertTrue(slot.acquire(blocking=False))
+                slot.release()
+
+    def test_cancelled_worker_keeps_slot_until_exit_and_discards_late_result(self):
+        entered, release, stop = Event(), Event(), Event()
+        frame = SimpleNamespace(close=Mock())
+        api = SimpleNamespace(close=Mock())
+        results, slot = Queue(maxsize=1), BoundedSemaphore(1)
+        self.assertTrue(slot.acquire(blocking=False))
+
+        def delayed(*_args):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("Synthetic analysis was not released")
+            return object()
+
+        with patch.object(scope_module, "authorized_visual_source_is_current", return_value=True), \
+                patch.object(scope_module, "analyze_retained_scope", side_effect=delayed):
+            worker = Thread(target=scope_module._run_signal_analysis, args=(
+                frame, lambda: api, None, "Primary display selection", (0, 0, 480, 300),
+                (480, 300), None, None, None, None, stop, results, slot,
+            ))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertFalse(slot.acquire(blocking=False))
+                stop.set()
+                self.assertFalse(slot.acquire(blocking=False))
+            finally:
+                release.set()
+                worker.join(5)
+            self.assertFalse(worker.is_alive())
+        self.assertTrue(results.empty())
+        frame.close.assert_called_once_with()
+        api.close.assert_called_once_with()
+        self.assertTrue(slot.acquire(blocking=False))
+        slot.release()
+
+    def test_worker_failure_releases_resources_and_reports_no_payload(self):
+        frame = SimpleNamespace(close=Mock())
+        api = SimpleNamespace(close=Mock())
+        results, slot = Queue(maxsize=1), BoundedSemaphore(1)
+        self.assertTrue(slot.acquire(blocking=False))
+        with patch.object(scope_module, "authorized_visual_source_is_current", return_value=True), \
+                patch.object(scope_module, "analyze_retained_scope", side_effect=ValueError("private")):
+            scope_module._run_signal_analysis(
+                frame, lambda: api, None, "Primary display selection", (0, 0, 480, 300),
+                (480, 300), None, None, None, None, Event(), results, slot,
+            )
+        self.assertEqual(results.get_nowait(), (None, "ValueError"))
+        frame.close.assert_called_once_with()
+        api.close.assert_called_once_with()
+        self.assertTrue(slot.acquire(blocking=False))
+        slot.release()
+
+    def test_invalid_retained_scope_is_rejected_before_pixel_copy(self):
+        valid = (None, "Primary display selection", (0, 0, 480, 300),
+                 (480, 300), SimpleNamespace(primary_size=(480, 300)), 1)
+        self.assertTrue(scope_module._signal_analysis_scope_is_valid(*valid))
+        for index, value in ((1, ""), (2, (0, 0, 481, 300)), (3, (479, 300)),
+                             (4, None), (5, 0)):
+            args = list(valid)
+            args[index] = value
+            self.assertFalse(scope_module._signal_analysis_scope_is_valid(*args))
+        target = SimpleNamespace(size=(480, 300), geometry=object())
+        self.assertTrue(scope_module._signal_analysis_scope_is_valid(
+            target, "selected window", (0, 0, 480, 300), (480, 300), None, None))
+        target.geometry = None
+        self.assertFalse(scope_module._signal_analysis_scope_is_valid(
+            target, "selected window", (0, 0, 480, 300), (480, 300), None, None))
+
+    def test_deadline_and_focus_are_fail_closed(self):
+        stop = Event()
+        self.assertTrue(scope_module._signal_analysis_is_live(stop, 10.0, clock=lambda: 9.9))
+        self.assertFalse(scope_module._signal_analysis_is_live(stop, 10.0, clock=lambda: 10.0))
+        stop.set()
+        self.assertFalse(scope_module._signal_analysis_is_live(stop, None, clock=lambda: 0))
+        self.assertTrue(scope_module._signal_analysis_focus_is_current(
+            SimpleNamespace(focus_displayof=lambda: object())))
+        self.assertFalse(scope_module._signal_analysis_focus_is_current(
+            SimpleNamespace(focus_displayof=lambda: None)))
+        for error in (KeyError("widget"), RuntimeError("closed"), OSError("display")):
+            with self.subTest(error=type(error).__name__):
+                def fail():
+                    raise error
+                self.assertFalse(scope_module._signal_analysis_focus_is_current(
+                    SimpleNamespace(focus_displayof=fail)))
+
+    def test_expired_worker_does_not_open_native_adapter(self):
+        frame, factory = SimpleNamespace(close=Mock()), Mock()
+        results, slot = Queue(maxsize=1), BoundedSemaphore(1)
+        self.assertTrue(slot.acquire(blocking=False))
+        scope_module._run_signal_analysis(
+            frame, factory, None, "Primary display selection", (0, 0, 480, 300),
+            (480, 300), None, None, None, None, Event(), results, slot, 0.0,
+        )
+        factory.assert_not_called()
+        frame.close.assert_called_once_with()
+        self.assertTrue(results.empty())
+        self.assertTrue(slot.acquire(blocking=False))
+        slot.release()
+
+    def test_ui_poll_checks_deadline_focus_and_keeps_busy_slot_exclusive(self):
+        tree = ast.parse(inspect.getsource(scope_module.main))
+        functions = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+        self.assertEqual(sum(node.name == "cancel_signal_analysis" for node in functions), 1)
+        poll = ast.unparse(next(node for node in functions if node.name == "poll_signal_analysis"))
+        analyze = ast.unparse(next(node for node in functions if node.name == "analyze"))
+        focus = ast.unparse(next(node for node in functions if node.name == "handle_focus_loss"))
+        self.assertLess(poll.index("_signal_analysis_is_live("), poll.index("get_nowait("))
+        self.assertLess(poll.index("_signal_analysis_focus_is_current("), poll.index("get_nowait("))
+        self.assertEqual(poll.count("_signal_analysis_is_live("), 2)
+        self.assertLess(poll.index("_signal_policy_snapshot("),
+                        poll.rindex("_signal_analysis_is_live("))
+        self.assertLess(poll.rindex("_signal_analysis_is_live("), poll.index("session.result = result"))
+        self.assertIn("monotonic() + SIGNAL_ANALYSIS_TIMEOUT_SECONDS", analyze)
+        self.assertIn("acquire(blocking=False)", analyze)
+        self.assertIn("check_signal_analysis_focus(", focus)
+        self.assertIn("after_idle(", focus)
+
+    def test_ui_rejects_dimensions_before_snapshot_and_dispatch(self):
+        tree = ast.parse(inspect.getsource(scope_module.main))
+        callback = next(node for node in ast.walk(tree)
+                        if isinstance(node, ast.FunctionDef) and node.name == "analyze")
+        text = ast.unparse(callback)
+        self.assertLess(text.index("getattr(frame, 'size', None)"), text.index("_masked_signal_analysis_frame("))
+        self.assertLess(text.index("_signal_analysis_scope_is_valid("), text.index("_masked_signal_analysis_frame("))
+        self.assertLess(text.index("_masked_signal_analysis_frame("), text.index("Thread("))
+        self.assertNotIn("analyze_retained_scope(", text)
+        self.assertNotIn("api.identify(", text)
+        for locale in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            for key in ("loading", "failed"):
+                self.assertTrue(scope_module._signal_analysis_text(key, locale))
 
 
 if __name__ == "__main__":

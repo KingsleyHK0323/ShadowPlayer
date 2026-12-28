@@ -137,7 +137,7 @@ class PendingMaskTests(unittest.TestCase):
             digit_strip_selection_mode=False, bar_measurement_mode=False, start=None,
             fixed_crop_snapshot=None, narrow_gesture_snapshot=None,
             ai_config=config, ai_review_epoch=epoch, ai_send_gate=scope_preview.OneShotSendGate(),
-            ai_transport_slots=BoundedSemaphore(1), ai_request_serial=0, session=session,
+            ai_transport_slots=BoundedSemaphore(1), ai_request_serial=0, session=session, signal_analysis_job=None,
             ai_review_endpoints=set(), ai_review_endpoint_lock=scope_preview.Lock(),
             monotonic=clock.get, review_test_clock=clock,
             ai_local_model_proof=None, ai_review_busy=False, ai_reviewed=False, ai_review_token=None,
@@ -215,7 +215,8 @@ class PendingMaskTests(unittest.TestCase):
             "vision_review_image_problem", "update_vision_review_guidance", "optional_mask_scope_ready",
             "update_monitor_vision_consent_hint",
             "monitor_vision_consent_is_visible", "monitor_vision_consent_changed",
-            "invalidate_analysis", "refresh_numeric_confirmation_button", "clear_numeric_confirmation",
+            # OpenAI-Codex_SourceCode05: install the production cancellation path.
+            "cancel_signal_analysis", "invalidate_analysis", "refresh_numeric_confirmation_button", "clear_numeric_confirmation",
             "clear_numeric_reading", "numeric_confirmation_is_current", "stage_numeric_confirmation",
             "begin_mask_selection", "cancel_mask_selection", "select_fixed_crop",
             "begin", "finish", "retained_scope_snapshot", "retained_scope_snapshot_is_current",

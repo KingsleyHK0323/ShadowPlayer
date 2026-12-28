@@ -2176,6 +2176,16 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
                         _check(state["failure"] is None, "MONITOR", "LOCATED_HOST_CALLBACK")
                         _check(selected_pages() == ("Game Monitor",), "MONITOR", "LOCATED_HOST_PAGE")
 
+                    from verify_retained_signal import check_retained_signal
+
+                    try:
+                        check_retained_signal(root, _EmptyWindowApi, check_budget=check_review_budget)
+                    except ShellCheckFailure as error:
+                        raise _CheckFailure(
+                            error.stage, error.code, _last_traceback_line(error.__traceback__),
+                        ) from None
+                    state["retained_signal_checked"] = True
+
                     check_located_action_review(
                         root, check_budget=check_review_budget,
                         remaining_ms=budget.remaining_ms, require=_check,
@@ -2331,6 +2341,7 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
         _check(not notice_path.exists(), "ISOLATION", "NOTICE_DECISION_WAS_WRITTEN")
         _check(not state["blocked_calls"], "ISOLATION", "BLOCKED_SIDE_EFFECT_ATTEMPTED")
 
+    _check(state.get("retained_signal_checked") is True, "MONITOR", "RETAINED_NOT_CHECKED")
     return 0
 
 
@@ -2366,6 +2377,7 @@ def main() -> int:
         return _emit_failure("HARNESS", "UNEXPECTED_EXCEPTION", _last_traceback_line(error.__traceback__))
 
     print(f"APP_SHELL_UI_TIMING layout_ms={layout_ms} locales_ms={locales_ms} total_ms={total_ms}")
+    print("RETAINED_SIGNAL_UI_OK synthetic=1")
     print("APP_SHELL_UI_OK")
     return 0
 
