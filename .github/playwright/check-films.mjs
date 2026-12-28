@@ -1483,6 +1483,106 @@ async function checkTutorialLateChapterVisibility(page, engine, data, decoded) {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.waitForFunction(() => window.innerWidth === 1280 && window.innerHeight === 800, null, { timeout: 3_000 });
 }
+async function checkFilmRecoveryFocus(browser, engine, base) {
+  const manifestHref = new URL("videos/manifest.json", base).href;
+  const isManifest = (request) => request.method() === "GET" && request.url() === manifestHref;
+  const cardSelector = '[data-film-select="01-tour"]';
+  const otherSelector = '[data-film-select="02-website"]';
+  const retrySelector = "[data-film-retry]";
+  const focusVisible = async (page, selector) => page.locator(selector).evaluate((node) => {
+    const rect = node.getBoundingClientRect();
+    const nav = document.querySelector(".nav");
+    const navRect = nav?.getBoundingClientRect();
+    const position = nav ? getComputedStyle(nav).position : "";
+    const top = navRect && ["fixed", "sticky"].includes(position) && navRect.top <= 0 ? navRect.bottom : 0;
+    return document.activeElement === node && rect.bottom > top && rect.top < innerHeight;
+  });
+  for (const moveFocus of [false, true]) {
+    const context = await browser.newContext({ viewport: { width: 390, height: 800 }, serviceWorkers: "block" });
+    let release = () => {};
+    const gate = new Promise((resolve) => { release = resolve; });
+    const label = moveFocus ? "preserve" : "restore";
+    try {
+      await installNetworkGuard(context, base, "limited", []);
+      const page = await context.newPage();
+      let attempts = 0;
+      const responses = [];
+      const errors = [];
+      page.on("pageerror", (error) => errors.push(safeDiagnosticTail(error)));
+      page.on("response", (response) => {
+        if (isManifest(response.request())) responses.push(response.status());
+      });
+      await page.route(manifestHref, async (route) => {
+        if (!isManifest(route.request())) { await route.fallback(); return; }
+        attempts += 1;
+        if (attempts === 1) {
+          await route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
+          return;
+        }
+        if (moveFocus) await gate;
+        await route.fallback();
+      });
+      await gotoWithRetry(page, base);
+      await rejectOptionalStorage(page);
+      const retry = page.locator(retrySelector);
+      await retry.waitFor({ state: "visible", timeout: BASE_TIMEOUT_MS });
+      await retry.focus();
+      if (!await retry.evaluate((node) => document.activeElement === node)) throw new Error("Retry did not receive focus.");
+      if (moveFocus) {
+        await Promise.all([page.waitForRequest(isManifest, { timeout: BASE_TIMEOUT_MS }), page.keyboard.press("Enter")]);
+        await page.locator(otherSelector).focus();
+        release();
+      } else {
+        await page.keyboard.press("Enter");
+      }
+      await retry.waitFor({ state: "hidden", timeout: BASE_TIMEOUT_MS });
+      const target = moveFocus ? otherSelector : cardSelector;
+      await page.waitForFunction((selector) => document.activeElement === document.querySelector(selector), target, { timeout: 3_000 });
+      const valid = await focusVisible(page, target);
+      check(engine, "film-manifest-retry-focus-" + label,
+        valid && attempts === 2 && responses.includes(503) && responses.includes(200) && errors.length === 0,
+        "Retry must use the real manifest and preserve or restore the appropriate visible focus.");
+    } catch (error) {
+      check(engine, "film-manifest-retry-focus-" + label, false, safeDiagnosticTail(error));
+    } finally {
+      release();
+      await context.close();
+    }
+  }
+  const context = await browser.newContext({ viewport: { width: 390, height: 800 }, serviceWorkers: "block" });
+  try {
+    await installNetworkGuard(context, base, "limited", []);
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(safeDiagnosticTail(error)));
+    const share = new URL(base);
+    share.searchParams.set("film", "01-tour");
+    share.searchParams.set("t", "12");
+    share.searchParams.set("lang", "en");
+    share.hash = "films";
+    await gotoWithRetry(page, share.href);
+    await rejectOptionalStorage(page);
+    await page.waitForFunction(() => document.documentElement.lang === "en" &&
+      document.querySelector('[data-film-select="01-tour"]')?.getAttribute("aria-pressed") === "true" &&
+      document.querySelector("video[data-film-video]")?.paused === true, null, { timeout: BASE_TIMEOUT_MS });
+    const actual = new URL(page.url());
+    check(engine, "film-english-share-paused", actual.searchParams.get("film") === "01-tour" &&
+      actual.searchParams.get("t") === "12" && actual.searchParams.get("lang") === "en" &&
+      actual.hash === "#films" && errors.length === 0, "English film shares must retain the paused selection and time.");
+    const close = page.locator("[data-film-close]");
+    await close.focus();
+    await page.keyboard.press("Enter");
+    await page.locator("[data-film-player]").waitFor({ state: "hidden", timeout: 3_000 });
+    await page.waitForFunction((selector) => document.activeElement === document.querySelector(selector), cardSelector, { timeout: 3_000 });
+    check(engine, "film-close-focus-visible", await focusVisible(page, cardSelector),
+      "Closing must return focus to the selected card below the fixed navigation.");
+  } catch (error) {
+    check(engine, "film-english-share-and-close-focus", false, safeDiagnosticTail(error));
+  } finally {
+    await context.close();
+  }
+}
+
 async function checkActiveFilmReselection(page, engine, base, data) {
   const id = "04-tutorial";
   const item = data.byId.get(id);
@@ -2268,6 +2368,7 @@ async function checkEngine(name, launcher, channel, mode, base, data) {
       if (channel === "chrome") await checkHeroInteraction(page, name, data);
       await checkHeroViewportLayout(page, name);
       await checkFilmJumpEntry(page, name);
+      await checkFilmRecoveryFocus(browser, name, base);
       const messages = await checkLayoutAndLocales(page, name);
 
       if (channel === "chrome") {
@@ -2456,3 +2557,5 @@ await main();
 // Modified by: OpenAI-Codex_AliasD16
 
 // OpenAI-Codex_UXFix06_W03
+
+// Modified by: OpenAI-Codex_Website01_Dev52

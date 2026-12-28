@@ -83,8 +83,8 @@
 <meta name="twitter:image:alt" content="ShadowPlayer social preview image">
 <script type="application/ld+json" id="shadowplayer-seo">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website","name":"ShadowPlayer","url":"https://kingsleyhk0323.github.io/ShadowPlayer/","inLanguage":"en"},{"@type":"WebPage","@id":"https://kingsleyhk0323.github.io/ShadowPlayer/","url":"https://kingsleyhk0323.github.io/ShadowPlayer/","name":"ShadowPlayer: Player-Led Gameplay Learning & AI","description":"Explore ShadowPlayer’s unsigned Windows x64 test installers, synthetic learning-file examples, optional AI review and current compatibility limits.","inLanguage":"en","isPartOf":{"@id":"https://kingsleyhk0323.github.io/ShadowPlayer/#website"}}]}</script>
 <!-- Modified by: OpenAI-Codex -->
-  <link rel="stylesheet" href="assets/films.css?v=ux47-w03"> <!-- OpenAI-Codex_website01 -->
-  <link rel="stylesheet" href="assets/releases.css?v=sync45-1"> <!-- OpenAI-Codex_Website01 -->
+  <link rel="stylesheet" href="assets/films.css?v=dev52-film-1"> <!-- OpenAI-Codex_website01 -->
+  <link rel="stylesheet" href="assets/releases.css?v=dev52-release-1"> <!-- OpenAI-Codex_Website01 -->
   <link rel="stylesheet" href="assets/visit-guide.css?v=ux47-1"> <!-- OpenAI-Codex_Clarity47 -->
 </head>
 <body data-locale-flow>
@@ -126,6 +126,7 @@
             <div class="btn-row">
               <a class="btn btn--primary" href="#route-demo">Train your shadow</a>
               <a class="btn btn--secondary" href="#films" data-film-jump><span data-film-copy="sectionTitle">Watch films</span></a>
+              <a class="release-hero-link" href="#releases"><span data-release-copy="sectionHeading">Releases and downloads</span></a>
             </div>
           </div>
           <dl class="hero__facts">
@@ -288,15 +289,17 @@
           </article>
 
           <article class="release-card" data-release-tests hidden>
-            <h3 data-release-copy="testsHeading">Windows Python test record</h3>
+            <h3 data-release-copy="testsHeading">Windows CI test record</h3>
             <p class="release-notice" data-release-tests-unavailable hidden data-release-copy="testsUnavailable">No completed Windows test record is available.</p>
-            <p class="release-test-conclusion" data-release-test-conclusion></p>
+            <p class="release-test-conclusion" data-release-test-outcome hidden><span data-release-copy="ciConclusion">Windows CI conclusion</span> · <span data-release-test-conclusion></span></p>
+            <p data-release-python-heading data-release-copy="pythonCounts" hidden>Python test counts</p>
             <dl class="release-test-counts">
               <div><dt data-release-copy="passed">Passed</dt><dd data-release-test-count="passed"></dd></div>
               <div><dt data-release-copy="skipped">Skipped</dt><dd data-release-test-count="skipped"></dd></div>
               <div><dt data-release-copy="failed">Failed</dt><dd data-release-test-count="failed"></dd></div>
             </dl>
-            <p class="release-published"><time data-release-tests-completed></time></p>
+            <dl class="release-revisions release-test-revision" data-release-test-revision hidden><div><dt data-release-copy="sourceRevision">Source revision</dt><dd><code dir="ltr" data-release-test-commit></code></dd></div></dl>
+            <p class="release-published"><time data-release-tests-completed hidden></time></p>
             <a class="release-link" data-release-test-run hidden><span data-release-copy="viewTestRun">View test run</span></a>
           </article>
         </div>
@@ -530,9 +533,9 @@
     </div>
   </footer>
 
-  <script type="module" src="assets/i18n-boot.js?v=uxjourney03-1"></script>
-  <script type="module" src="assets/films.mjs?v=uxfix06-1"></script> <!-- OpenAI-Codex_website01 -->
-  <script type="module" src="assets/releases.mjs?v=sync45-1"></script> <!-- OpenAI-Codex_Website01 -->
+  <script type="module" src="assets/i18n-boot.js?v=uxjourney03-1&amp;rev=dev52"></script>
+  <script type="module" src="assets/films.mjs?v=dev52-film-1"></script> <!-- OpenAI-Codex_website01 -->
+  <script type="module" src="assets/releases.mjs?v=dev52-release-1"></script> <!-- OpenAI-Codex_Website01 --> <!-- OpenAI-Codex_Dev52 -->
 </body>
 </html>
 <!-- Modified by: OpenAI-Codex_UXWeb -->

@@ -2,7 +2,7 @@
 
 const page = document.querySelector("[data-release-library]");
 const siteRoot = new URL("../", import.meta.url);
-const copyUrl = new URL("./release-strings.json?v=sync45-1", import.meta.url);
+const copyUrl = new URL("./release-strings.json?v=dev52-release-1", import.meta.url);
 const repository = "https://github.com/KingsleyHK0323/ShadowPlayer";
 const localeCodes = new Set(["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"]);
 const english = Object.freeze({
@@ -21,7 +21,17 @@ const english = Object.freeze({
   checksumsAsset: "Checksum file",
   sha256: "SHA-256",
   assetsUnavailable: "Installer links are hidden until both installers and their checksum file are verified.",
-  testsHeading: "Windows Python test record",
+  testsHeading: "Windows CI test record",
+  ciConclusion: "Windows CI conclusion",
+  pythonCounts: "Python test counts",
+  ciSuccess: "Success",
+  ciFailure: "Failure",
+  ciCancelled: "Cancelled",
+  ciTimedOut: "Timed out",
+  ciActionRequired: "Action required",
+  ciNeutral: "Neutral",
+  ciSkipped: "Skipped",
+  ciStale: "Stale",
   testsUnavailable: "No completed Windows test record is available.",
   passed: "Passed",
   skipped: "Skipped",
@@ -242,14 +252,36 @@ if (page) {
     testsPanel.hidden = false;
     const unavailable = testsPanel.querySelector("[data-release-tests-unavailable]");
     const conclusion = testsPanel.querySelector("[data-release-test-conclusion]");
+    const outcome = testsPanel.querySelector("[data-release-test-outcome]");
+    const pythonHeading = testsPanel.querySelector("[data-release-python-heading]");
+    const revision = testsPanel.querySelector("[data-release-test-revision]");
+    const commit = testsPanel.querySelector("[data-release-test-commit]");
+    const completed = testsPanel.querySelector("[data-release-tests-completed]");
     const runLink = testsPanel.querySelector("[data-release-test-run]");
     const countNodes = [...testsPanel.querySelectorAll("[data-release-test-count]")];
-    const validCounts = payload && ["passed", "skipped", "failed"].every((name) => payload[name] === null || (Number.isSafeInteger(payload[name]) && payload[name] >= 0));
+    const validCounts = payload && ["passed", "skipped", "failed"].every((name) =>
+      payload[name] === null || (Number.isSafeInteger(payload[name]) && payload[name] >= 0));
     if (!payload || payload.schemaVersion !== 1 || typeof payload.available !== "boolean" || !payload.available
       || !validDate(payload.completedAt) || !validCommit(payload.commit) || !validCounts) {
       if (unavailable) unavailable.hidden = false;
-      if (conclusion) conclusion.hidden = true;
-      if (runLink) runLink.hidden = true;
+      if (outcome) outcome.hidden = true;
+      if (conclusion) {
+        conclusion.textContent = "";
+        conclusion.removeAttribute("data-release-copy");
+      }
+      if (pythonHeading) pythonHeading.hidden = true;
+      if (revision) revision.hidden = true;
+      if (commit) commit.textContent = "";
+      if (completed) {
+        completed.hidden = true;
+        completed.textContent = "";
+        completed.removeAttribute("datetime");
+        completed.removeAttribute("data-release-date-kind");
+      }
+      if (runLink) {
+        runLink.hidden = true;
+        runLink.removeAttribute("href");
+      }
       for (const node of countNodes) {
         node.textContent = "";
         node.closest("div").hidden = true;
@@ -257,34 +289,39 @@ if (page) {
       return;
     }
     if (unavailable) unavailable.hidden = true;
-    if (["success", "failure"].includes(payload.conclusion)) {
-      conclusion.dataset.releaseCopy = payload.conclusion === "success" ? "passed" : "failed";
-      conclusion.hidden = false;
-    } else {
-      conclusion.hidden = true;
-    }
-    for (const node of countNodes) {
-      const name = node.dataset.releaseTestCount;
-      const value = payload[name];
-      const row = node.closest("div");
-      if (value === null) {
-        node.textContent = "";
-        row.hidden = true;
-      } else if (Number.isSafeInteger(value) && value >= 0) {
-        node.textContent = new Intl.NumberFormat(locale).format(value);
-        row.hidden = false;
+    const conclusionKeys = new Map([
+      ["success", "ciSuccess"], ["failure", "ciFailure"], ["cancelled", "ciCancelled"],
+      ["timed_out", "ciTimedOut"], ["action_required", "ciActionRequired"], ["neutral", "ciNeutral"],
+      ["skipped", "ciSkipped"], ["stale", "ciStale"]
+    ]);
+    const conclusionKey = conclusionKeys.get(payload.conclusion);
+    if (outcome) outcome.hidden = !conclusionKey;
+    if (conclusion) {
+      if (conclusionKey) {
+        conclusion.dataset.releaseCopy = conclusionKey;
+        conclusion.textContent = copy(conclusionKey);
       } else {
-        testsPanel.hidden = true;
-        return;
+        conclusion.textContent = "";
+        conclusion.removeAttribute("data-release-copy");
       }
     }
-    setTime(testsPanel.querySelector("[data-release-tests-completed]"), payload.completedAt);
+    if (pythonHeading) pythonHeading.hidden = !countNodes.some((node) => payload[node.dataset.releaseTestCount] !== null);
+    for (const node of countNodes) {
+      const value = payload[node.dataset.releaseTestCount];
+      const row = node.closest("div");
+      row.hidden = value === null;
+      node.textContent = value === null ? "" : new Intl.NumberFormat(locale).format(value);
+    }
+    if (revision) revision.hidden = false;
+    if (commit) commit.textContent = payload.commit;
+    setTime(completed, payload.completedAt);
     const run = safeRunUrl(payload.runUrl);
     if (run && runLink) {
       runLink.href = run.href;
       runLink.hidden = false;
     } else if (runLink) {
       runLink.hidden = true;
+      runLink.removeAttribute("href");
     }
   }
 
@@ -556,3 +593,5 @@ if (page) {
 
   void init();
 }
+
+// Modified by: OpenAI-Codex_Dev52

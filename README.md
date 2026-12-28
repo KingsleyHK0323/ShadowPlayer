@@ -78,6 +78,14 @@ Use [Releases and downloads](https://kingsleyhk0323.github.io/ShadowPlayer/#rele
 
 Linux support is in development, with no public Linux installer. Hosted Windows checks cover specific installation and sample-file tasks. Real gameplay, physical input devices, and broad model compatibility still need verification.
 
+### Player and installation records
+
+Valid film share URLs retain an explicit English language. Retry restores playback without taking focus from a visitor who has moved elsewhere; closing the player returns focus to its film card.
+
+The installation-record selector prefers the verified Snapshot v1.0.1 Setup when available. The compact download entry leads to Releases and downloads. Windows records remain scoped to the selected published installer.
+
+For Windows CI, review the overall workflow conclusion and the tested source SHA together. Python test counts describe a separate test step and do not establish the workflow conclusion. Hosted checks do not establish real-device or game compatibility.
+
 ## Privacy and access
 
 The board and local image preview run in your browser without uploading your route or chosen image. Optional storage can remember your language, theme, and Home panel. External fonts are a separate choice. GitHub Pages hosts the website. See the [privacy policy](https://kingsleyhk0323.github.io/ShadowPlayer/legal.html#privacy) and [accessibility statement](https://kingsleyhk0323.github.io/ShadowPlayer/legal.html#accessibility).
@@ -118,4 +126,4 @@ Copyright © 2026 Kingsley. Third-party materials are subject to their own terms
 
 Open website pull requests against the [Website branch](https://github.com/KingsleyHK0323/ShadowPlayer/tree/Website). Report a website problem through [GitHub Issues](https://github.com/KingsleyHK0323/ShadowPlayer/issues), discuss it on [Discord](https://discord.gg/aaUQVJeCgC), or email [Kingsley](mailto:kingsleygithub@outlook.com).
 
-<!-- Modified by: OpenAI-Codex_ReadmeArchitect01_W02, OpenAI-Codex_ReadmeArchitect02_W02 -->
+<!-- Modified by: OpenAI-Codex_ReadmeArchitect01_W02, OpenAI-Codex_ReadmeArchitect02_W02, OpenAI-Codex_Website03 -->

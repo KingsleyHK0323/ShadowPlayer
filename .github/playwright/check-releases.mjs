@@ -78,7 +78,7 @@ function verifySeed(seed) {
 
   check(seed.tests?.schemaVersion === 1 && seed.tests.available === true && isDate(seed.tests.completedAt)
     && isCommit(seed.tests.commit), "A completed Windows test record is missing.");
-  check(["success", "failure", "cancelled", "timed_out", "action_required"].includes(seed.tests.conclusion),
+  check(["success", "failure", "cancelled", "timed_out", "action_required", "neutral", "skipped", "stale"].includes(seed.tests.conclusion),
     "Windows test conclusion is invalid.");
   for (const key of ["passed", "skipped", "failed"]) {
     check(seed.tests[key] === null || (Number.isSafeInteger(seed.tests[key]) && seed.tests[key] >= 0), "Invalid test count " + key + ".");
@@ -149,7 +149,7 @@ async function liveSeed(page) {
 async function messages(page, root) {
   return root
     ? (await readJson(root, "assets/release-strings.json")).messages
-    : (await pageJson(page, "assets/release-strings.json?v=sync45-1")).messages;
+    : (await pageJson(page, "assets/release-strings.json?v=dev52-release-1")).messages;
 }
 
 function copy(dictionary, locale, key) { return dictionary[locale]?.[key] || dictionary.en?.[key] || key; }
@@ -245,6 +245,12 @@ async function assertView(page, seed, dictionary, base, label) {
       }),
       testsUnavailable: tests.querySelector("[data-release-tests-unavailable]").hidden,
       conclusion: tests.querySelector("[data-release-test-conclusion]").textContent.trim(),
+      conclusionHidden: tests.querySelector("[data-release-test-outcome]").hidden,
+      conclusionLabel: tests.querySelector('[data-release-test-outcome] [data-release-copy="ciConclusion"]').textContent.trim(),
+      pythonLabel: tests.querySelector("[data-release-python-heading]").textContent.trim(),
+      pythonHidden: tests.querySelector("[data-release-python-heading]").hidden,
+      testCommit: tests.querySelector("[data-release-test-commit]").textContent.trim(),
+      testCommitHidden: tests.querySelector("[data-release-test-revision]").hidden,
       runUrl: tests.querySelector("[data-release-test-run]").href,
       runHidden: tests.querySelector("[data-release-test-run]").hidden,
       completed: tests.querySelector("[data-release-tests-completed]").dateTime,
@@ -275,13 +281,27 @@ async function assertView(page, seed, dictionary, base, label) {
       && item.displayNameSelectable && !item.displayNameOverflow && item.sha === expected.sha256,
       label + ": visible asset name, URL, or digest differs from metadata.");
   }
-  const result = seed.tests.conclusion === "success" ? copy(dictionary, locale, "passed")    : seed.tests.conclusion === "failure" ? copy(dictionary, locale, "failed") : "";
-  check(view.testsUnavailable && view.conclusion === result && !view.runHidden
+  const conclusionKeys = new Map([["success", "ciSuccess"], ["failure", "ciFailure"], ["cancelled", "ciCancelled"],
+    ["timed_out", "ciTimedOut"], ["action_required", "ciActionRequired"], ["neutral", "ciNeutral"],
+    ["skipped", "ciSkipped"], ["stale", "ciStale"]]);
+  const conclusionKey = conclusionKeys.get(seed.tests.conclusion);
+  const result = conclusionKey ? copy(dictionary, locale, conclusionKey) : "";
+  check(view.conclusionLabel === copy(dictionary, locale, "ciConclusion") && view.pythonLabel === copy(dictionary, locale, "pythonCounts"),
+    label + ": Windows CI and Python labels differ.");
+  check(view.testsUnavailable && view.conclusion === result && view.conclusionHidden === !conclusionKey
+    && !view.testCommitHidden && view.testCommit === seed.tests.commit && !view.runHidden
+    && view.pythonHidden === ["passed", "skipped", "failed"].every((key) => seed.tests[key] === null)
     && view.runUrl === seed.tests.runUrl && view.completed === seed.tests.completedAt, label + ": Windows test record is empty or mismatched.");
+  const expectedCounts = await page.evaluate(({ counts, locale }) => Object.fromEntries(
+    ["passed", "skipped", "failed"].map((key) => {
+      const value = counts[key];
+      return [key, { hidden: value === null, text: value === null ? "" : new Intl.NumberFormat(locale).format(value) }];
+    })
+  ), { counts: { passed: seed.tests.passed, skipped: seed.tests.skipped, failed: seed.tests.failed }, locale });
   for (const key of ["passed", "skipped", "failed"]) {
-    const value = seed.tests[key];
-    check(view.counts[key] && view.counts[key].hidden === (value === null)
-      && view.counts[key].text === (value === null ? "" : String(value)), label + ": test count " + key + " is mismatched.");
+    const expected = expectedCounts[key];
+    check(view.counts[key] && view.counts[key].hidden === expected.hidden
+      && view.counts[key].text === expected.text, label + ": test count " + key + " is mismatched.");
   }
   const history = seed.releases.releases.filter((release) => seed.changes.releases.some((item) => item.tag === release.tag))
     .sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt)).slice(0, 5).map((release) => release.tag);
@@ -315,6 +335,18 @@ async function layoutLocaleAndKeys(page, seed, dictionary, base, label) {
     || (seed.latest.channel === "release" && seed.latest.tag === "v1.0.0" && seed.latest.version === "1.0.0");
   for (const size of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 568, height: 320 }, { width: 1280, height: 800 }]) {
     await page.setViewportSize(size);
+    const heroLink = page.locator(".release-hero-link");
+    const mobile = size.width <= 639;
+    check(await heroLink.isVisible() === mobile, label + ": release shortcut visibility differs.");
+    if (mobile) {
+      const box = await heroLink.boundingBox();
+      const target = await heroLink.evaluate((link) => {
+        const url = new URL(link.href);
+        return url.origin === location.origin && url.pathname === location.pathname && url.hash === "#releases";
+      });
+      check(box && box.height >= 44 && target,
+        label + ": mobile release shortcut is not usable.");
+    }
     await page.locator("#releases").scrollIntoViewIfNeeded();
     const width = await page.evaluate(() => [document.documentElement.clientWidth, document.documentElement.scrollWidth]);
     check(width[0] > 0 && width[1] <= width[0], label + ": horizontal overflow at " + size.width + "px.");
@@ -324,6 +356,7 @@ async function layoutLocaleAndKeys(page, seed, dictionary, base, label) {
   check(await picker.count() === 1, label + ": language picker is missing.");
   await picker.selectOption("ar");
   await page.waitForFunction(() => document.documentElement.lang === "ar" && document.documentElement.dir === "rtl", null, { timeout: 8000 });
+  await assertView(page, seed, dictionary, base, label + " Arabic");
   const rtlFiles = await page.locator(".release-asset-name").evaluateAll((nodes) => nodes.map((node) => ({
     text: node.textContent.trim(), dir: node.dir, visible: Boolean(node.getClientRects().length)
   })));
@@ -333,6 +366,14 @@ async function layoutLocaleAndKeys(page, seed, dictionary, base, label) {
     && (await page.locator("[data-release-final-status]").isVisible()) === expectsFinalStatus
     && rtlFiles.length === 3 && rtlFiles.every((file) => file.dir === "ltr" && file.visible
       && seed.latest.assets.some((asset) => asset.name === file.text)), label + ": Arabic UI, filenames, or release values are wrong.");
+  await page.setViewportSize({ width: 320, height: 568 });
+  const rtlHero = page.locator(".release-hero-link");
+  check(await rtlHero.isVisible() && (await rtlHero.textContent()).trim() === copy(dictionary, "ar", "sectionHeading"),
+    label + ": Arabic release shortcut is missing.");
+  await rtlHero.focus();
+  await page.keyboard.press("Enter");
+  check(await page.evaluate(() => location.hash === "#releases"), label + ": release shortcut did not navigate.");
+  await page.setViewportSize({ width: 1280, height: 800 });
   await picker.selectOption("en");
   await page.waitForFunction(() => document.documentElement.lang === "en" && document.documentElement.dir !== "rtl", null, { timeout: 8000 });
   await page.locator("[data-release-fallback]").focus();
@@ -376,6 +417,27 @@ async function failureCase(browser, base, name, overrides, expectCurrent) {
   } finally { await context.close(); }
 }
 
+async function conclusionCases(browser, base, seed, dictionary) {
+  const cases = [
+    { name: "failed CI with passing Python counts", conclusion: "failure", passed: 2996, skipped: 39, failed: 0 },
+    { name: "unavailable conclusion and counts", conclusion: null, passed: null, skipped: null, failed: null }
+  ];
+  for (const { name, ...values } of cases) {
+    const context = await browser.newContext({ acceptDownloads: false });
+    try {
+      await guard(context, base);
+      const page = await context.newPage();
+      const tests = { ...seed.tests, ...values, commit: seed.tests.commit === "a".repeat(40) ? "b".repeat(40) : "a".repeat(40) };
+      await page.route("**/data/tests.json", (route) => route.fulfill({
+        status: 200, contentType: "application/json; charset=utf-8", body: JSON.stringify(tests)
+      }));
+      await page.goto(base, { waitUntil: "domcontentloaded", timeout: 20000 });
+      await assertView(page, { ...seed, tests }, dictionary, base, name);
+      await layoutLocaleAndKeys(page, { ...seed, tests }, dictionary, base, name);
+    } finally { await context.close(); }
+  }
+}
+
 async function failureCases(browser, base, seed) {
   await failureCase(browser, base, "preview missing latest", { "data/latest-release.json": null }, false);
   await failureCase(browser, base, "preview missing version", { "version.json": null }, true);
@@ -401,11 +463,12 @@ async function runEngine(name, type, base, root, seed) {
       await page.goto(base, { waitUntil: "domcontentloaded", timeout: 20000 });
       const data = root ? seed : await liveSeed(page);
       const dict = root ? (await readJson(root, "assets/release-strings.json")).messages
-        : (await pageJson(page, "assets/release-strings.json?v=sync45-1")).messages;
+        : (await pageJson(page, "assets/release-strings.json?v=dev52-release-1")).messages;
       check(dict && dict.en, name + ": release translations are missing.");
       await assertView(page, data, dict, base, name);
       await layoutLocaleAndKeys(page, data, dict, base, name);
       await assertSbomDocumentLink(page, base, name);
+      if (root) await conclusionCases(browser, base, data, dict);
       passed += 1;
       console.log("PASS " + name + " release, downloads, tests, history, docs, Atom, responsive layout, locale, keyboard");
     } finally { await context.close(); }
@@ -450,3 +513,6 @@ try {
 }
 
 // OpenAI-Codex_Website01QA
+
+// Modified by: OpenAI-Codex_Dev52
+// Modified by: OpenAI-Codex_Website02

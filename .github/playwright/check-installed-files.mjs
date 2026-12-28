@@ -228,6 +228,10 @@ export async function checkInstalledFiles(page, { engine, viewport } = {}) {
     }
   };
 
+  const initialRecord = records.get("Snapshot-v1.0.1\u0000setup");
+  await assertSelectedRecord("Snapshot-v1.0.1", "setup", initialRecord);
+  await assertPage(1, Math.max(1, Math.ceil(initialRecord.entries.length / PAGE_SIZE)));
+  await assertResultCount("initial-snapshot", initialRecord.entries.length, initialRecord.entries.length);
   const initialLocale = await page.evaluate(() => ({
     language: document.documentElement.lang,
     direction: document.documentElement.dir,
@@ -340,6 +344,7 @@ export async function checkInstalledFiles(page, { engine, viewport } = {}) {
         document.documentElement.dir === "rtl" && new URL(location.href).searchParams.get("lang") === "ar", null,
       { timeout: 10_000 }).then(() => true).catch(() => false);
       if (!arabicReady) fail("rtl-switch-failed");
+      await assertSelectedRecord("v1.0.0", "setup", records.get("v1.0.0\u0000setup"));
       const rtlPath = await page.locator("[data-installed-list] .installed-full-path").first().evaluate((node) => ({
         value: node.textContent,
         direction: node.dir,
@@ -352,6 +357,7 @@ export async function checkInstalledFiles(page, { engine, viewport } = {}) {
         document.documentElement.dir === "ltr" && !new URL(location.href).searchParams.has("lang"), null,
       { timeout: 10_000 }).then(() => true).catch(() => false);
       if (!englishReady) fail("locale-reset-failed");
+      await assertSelectedRecord("v1.0.0", "setup", records.get("v1.0.0\u0000setup"));
     } finally {
       await closePicker();
     }
@@ -359,8 +365,8 @@ export async function checkInstalledFiles(page, { engine, viewport } = {}) {
 
   await search.fill("", { timeout: ACTION_TIMEOUT_MS });
   if (await hiddenOnly.isChecked()) await hiddenOnly.uncheck({ timeout: ACTION_TIMEOUT_MS });
-  await choose("v1.0.0", "setup");
-  const defaultRecord = records.get("v1.0.0\u0000setup");
+  await choose("Snapshot-v1.0.1", "setup");
+  const defaultRecord = records.get("Snapshot-v1.0.1\u0000setup");
   await assertPage(1, Math.max(1, Math.ceil(defaultRecord.entries.length / PAGE_SIZE)));
   await assertResultCount("restored-default", defaultRecord.entries.length, defaultRecord.entries.length);
   if ((await search.inputValue()) !== "" || await hiddenOnly.isChecked() ||
@@ -378,3 +384,4 @@ export async function checkInstalledFiles(page, { engine, viewport } = {}) {
 
 // Modified by: OpenAI-Codex_UXFix04
 // Modified by: OpenAI-Codex_UXFix06_W02
+// Modified by: OpenAI-Codex_Dev52

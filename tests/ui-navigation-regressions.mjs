@@ -136,7 +136,7 @@ const installedPage = read("installed-files.html");
 assert.match(installedPage, /<body\b[^>]*\bdata-locale-flow\b/i, "The installed-files page participates in locale navigation.");
 assert.match(installedPage, /i18n-boot\.js/i, "The installed-files page loads the shared language picker.");
 assert.match(installedPage, /data-film-entry="02-website"/, "The installed-files page enters the website walkthrough.");
-assert.match(installedPage, /assets\/installed-files\.mjs\?v=installed46-1/, "The installed-files page loads its current data and copy module.");
+assert.match(installedPage, /assets\/installed-files\.mjs\?v=installed46-2/, "The installed-files page loads its current data and copy module.");
 assert.match(installedPage, /data-mobile-nav-toggle/, "The installed-files page exposes the shared accessible mobile navigation toggle.");
 assert.match(installedPage, /mobile-nav\.mjs/i, "The installed-files page loads the shared mobile navigation behavior.");
 const installedStrings = JSON.parse(read("assets/installed-files-strings.json"));
@@ -425,3 +425,4 @@ for (const file of [...appScreens, "installed-files.html"]) {
   assert.match(read(file), /mobile-nav\.css\?v=uxfix04-1/, file + " loads the current responsive navigation styles.");
 }
 // OpenAI-Codex_Website03Cache
+// OpenAI-Codex_Dev52

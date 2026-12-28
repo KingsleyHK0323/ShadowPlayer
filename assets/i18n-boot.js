@@ -1,4 +1,4 @@
-import { initI18n } from "./i18n.js?v=uxjourney03-1";
+import { initI18n } from "./i18n.js?v=uxjourney03-1&rev=dev52";
 
 await initI18n();
 
@@ -24,4 +24,4 @@ if (isHome) {
 
 // Modified by: OpenAI-Codex_GuideSync47
 // Modified by: OpenAI-Codex_UXJourney03
-// Modified by: OpenAI-Codex_UXFix04
+// Modified by: OpenAI-Codex_UXFix04; OpenAI-Codex_Website03

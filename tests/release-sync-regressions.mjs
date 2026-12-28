@@ -19,7 +19,8 @@ const keys = ["sectionHeading", "sectionIntro", "latestRelease", "published", "c
   "channelLegacy", "channelUnknown", "downloads", "setupAsset", "msiAsset", "checksumsAsset", "sha256",
   "assetsUnavailable", "testsHeading", "testsUnavailable", "passed", "skipped", "failed", "viewTestRun",
   "updatesHeading", "atomFeed", "docsHeading", "openRelease", "releaseUnavailable", "sourceRevision",
-  "websiteRevision", "sbomNotice", "notFinalRelease"];
+  "websiteRevision", "sbomNotice", "notFinalRelease",
+  "ciConclusion", "pythonCounts", "ciSuccess", "ciFailure", "ciCancelled", "ciTimedOut", "ciActionRequired", "ciNeutral", "ciSkipped", "ciStale"];
 let passed = 0;
 
 function test(name, action) {
@@ -71,7 +72,7 @@ test("download names and release qualification have English fallbacks", () => {
   }
 });
 
-test("18 locale dictionaries have exactly 29 nonempty keys", () => {
+test("18 locale dictionaries have exactly 39 nonempty keys", () => {
   assert.equal(payload.version, 1);
   assert.deepEqual(Object.keys(messages).sort(), [...locales].sort());
   assert.deepEqual(Object.keys(messages.en).sort(), [...keys].sort());
@@ -121,6 +122,21 @@ test("browser coverage includes records, documents, RTL, keyboard, and compact w
   }
 });
 
+test("Windows CI outcomes and Python counts are separate and mobile releases stay reachable", () => {
+  assert.match(html, /class="release-hero-link" href="#releases"><span data-release-copy="sectionHeading"/);
+  for (const marker of ["data-release-test-outcome", "data-release-python-heading", "data-release-test-commit"]) {
+    assert.ok(html.includes(marker) && releaseScript.includes("[" + marker + "]"), "Missing test record marker " + marker);
+  }
+  assert.ok(releaseScript.includes("commit.textContent = payload.commit"));
+  assert.ok(releaseScript.includes("validCommit(payload.commit)"));
+  assert.ok(releaseScript.includes("new Intl.NumberFormat(locale).format(value)"));
+  assert.ok(css.includes("min-block-size: 44px") && css.includes(".release-hero-link"));
+  for (const value of ["conclusion: \"failure\"", "passed: 2996", "skipped: 39", "failed: 0",
+    "testCommit === seed.tests.commit", "Intl.NumberFormat(locale).format(value)"]) {
+    assert.ok(browserScript.includes(value), "Missing CI outcome coverage " + value);
+  }
+});
+
 test("static suite does not launch Playwright or depend on generated release data", () => {
   assert.doesNotMatch(ownSource, /from ["']playwright["']/);
   assert.doesNotMatch(ownSource, /readFile\(path\.join\(root,\s*["']data["']/);
@@ -131,3 +147,4 @@ test("static suite does not launch Playwright or depend on generated release dat
 
 console.log("PASS release-sync-regressions: " + passed + " checks");
 // OpenAI-Codex_Website01QA
+// Modified by: OpenAI-Codex_Dev52

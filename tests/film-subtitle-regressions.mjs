@@ -184,7 +184,7 @@ const installedFilesModule = await readText("assets/installed-files.mjs");
 const installedFilesStrings = await readJson("assets/installed-files-strings.json");
 assert.match(installedFilesHtml, /data-film-entry="02-website"/, "Installed-files page opens the website walkthrough");
 assert.match(installedFilesHtml, /assets\/installed-files\.css\?v=installed46-1/, "Installed-files page loads its scoped stylesheet");
-assert.match(installedFilesHtml, /assets\/installed-files\.mjs\?v=installed46-1/, "Installed-files page loads its scoped module");
+assert.match(installedFilesHtml, /assets\/installed-files\.mjs\?v=installed46-2/, "Installed-files page loads its scoped module");
 assert.match(installedFilesModule, /installed-files-strings\.json\?v=installed46-1/, "Installed-files module loads the coordinated locale catalog");
 assert.equal(installedFilesStrings.version, 1, "Installed-files copy uses the supported schema version");
 assert.deepEqual(Object.keys(installedFilesStrings.messages).sort(), [...localeCodes].sort(), "Installed-files copy has the exact 18 locales");
@@ -287,7 +287,7 @@ for (const route of expectedRoutes) {
     .filter((tag) => attribute(tag, "src")?.startsWith(expectedModulePath));
   assert.equal(filmModuleTags.length, 1, route + " loads its one film module");
   assert.equal(attribute(filmModuleTags[0], "type"), "module", route + " loads the film module as an ES module");
-  const expectedModuleVersion = route === "index.html" ? "uxfix06-1" : "film44-gain12";
+  const expectedModuleVersion = route === "index.html" ? "dev52-film-1" : "film44-gain12";
   assert.equal(attribute(filmModuleTags[0], "src"), expectedModulePath + "?v=" + expectedModuleVersion,
     route + " loads the current version of its film module");
   for (const tag of assetTags) {
@@ -550,3 +550,44 @@ console.log("Static film subtitle, provenance, safe-link, and migration contract
 // OpenAI-Codex_Website03
 
 // OpenAI-Codex_UXFix06_W03
+
+const focusHelperStart = playerModule.indexOf("function focusInView(element)");
+const focusHelperEnd = playerModule.indexOf("\n  function setPlayerSources(", focusHelperStart);
+assert.ok(focusHelperStart >= 0 && focusHelperEnd > focusHelperStart, "The shared focus helper remains bounded");
+const focusHelper = playerModule.slice(focusHelperStart, focusHelperEnd);
+assert.match(focusHelper, /navPosition === "fixed" \|\| navPosition === "sticky"/, "Focus accounts for the navigation bar");
+assert.match(focusHelper, /visibleTop[\s\S]*visibleBottom[\s\S]*window\.scrollTo/, "Focus scrolls only within the usable viewport");
+assert.match(focusHelper, /element\.focus\(\{ preventScroll: true \}\)/, "The browser cannot undo the explicit scroll");
+assert.match(closeSource, /if \(restoreFocus\) focusInView\(ui\.cards\.find\(/, "Closing returns focus to the selected card in view");
+const manifestStart = playerModule.indexOf("async function loadManifest(");
+const manifestEnd = playerModule.indexOf("\n  async function loadMessages(", manifestStart);
+assert.ok(manifestStart >= 0 && manifestEnd > manifestStart, "Manifest recovery remains bounded");
+const manifestSource = playerModule.slice(manifestStart, manifestEnd);
+assert.match(manifestSource, /const restoreRetryFocus = ui\.retry && document\.activeElement === ui\.retry && document\.visibilityState === "visible"/,
+  "Recovery only restores focus while the visible retry still owns it");
+assert.match(manifestSource, /if \(restoreRetryFocus\) \{[\s\S]*?focusInView\(card \|\| ui\.cards\[0\]\)/,
+  "Successful recovery returns to the linked or first film card");
+const filmCss = await readFile(new URL("../assets/films.css", import.meta.url), "utf8");
+assert.match(filmCss, /\.film-card \{[^}]*scroll-margin-block-start: calc\(var\(--nav, 0px\) \+ 16px\)/,
+  "Native card navigation leaves space for the fixed header");
+assert.match(filmCss, /\.film-card \{[^}]*scroll-margin-block-end: 16px/, "Card focus retains a lower margin");
+
+// OpenAI-Codex_Website01_Dev52
+// OpenAI-Codex_Website03
+// English film shares must survive locale initialization and link localization.
+const shareI18n = await readText("assets/i18n.js");
+for (const fragment of [
+  'const shareFilmIds = new Set(["01-tour", "02-website", "03-trailer", "04-tutorial"])',
+  'url.origin === websiteRoot.origin',
+  'url.pathname === websiteRoot.pathname || url.pathname === new URL("index.html", websiteRoot).pathname',
+  'home && shareFilmIds.has(url.searchParams.get("film"))',
+  'if (code === "en" && hasFilmShare(currentUrl)) currentUrl.searchParams.set(localeQueryKey, "en");',
+  'else if (code === "en") currentUrl.searchParams.delete(localeQueryKey);',
+  'preserveEnglishFilmHref(localizedHref, currentRequestedLocale)',
+  'preserveEnglishFilmHref(localizedHref, code)',
+  'if (!hasFilmShare(url)) return href;',
+  'url.searchParams.set(localeQueryKey, "en");',
+]) assert.ok(shareI18n.includes(fragment), "English film share contract: " + fragment);
+
+assert.match(indexHtml, /assets\/films\.css\?v=dev52-film-1["']/, "Homepage film stylesheet uses the coordinated revision");
+// Modified by: OpenAI-Codex_Website01_Dev52

@@ -1,4 +1,4 @@
-// Modified by: OpenAI-Codex
+// Modified by: OpenAI-Codex; OpenAI-Codex_Website03
 import { localizedInternalHref } from "./locale-navigation.mjs?v=ux47-1";
 import { syncLocalizedSeo } from "./seo-meta.mjs?v=20261215-qa-1";
 
@@ -42,6 +42,22 @@ let localeRequestId = 0;
 let localeStatusTimer = null;
 let localeStatusAnnouncementId = 0;
 const websiteRoot = new URL("../", import.meta.url);
+// Mirrors the playable film IDs in films.mjs. OpenAI-Codex_Website03
+const shareFilmIds = new Set(["01-tour", "02-website", "03-trailer", "04-tutorial"]);
+
+function hasFilmShare(url) {
+  const home = url.origin === websiteRoot.origin &&
+    (url.pathname === websiteRoot.pathname || url.pathname === new URL("index.html", websiteRoot).pathname);
+  return home && shareFilmIds.has(url.searchParams.get("film"));
+}
+
+function preserveEnglishFilmHref(href, code) {
+  if (href === null || code !== "en") return href;
+  const url = new URL(href, websiteRoot);
+  if (!hasFilmShare(url)) return href;
+  url.searchParams.set(localeQueryKey, "en");
+  return url.pathname + url.search + url.hash;
+}
 const initialLocaleQuery = new URLSearchParams(window.location.search).get(localeQueryKey);
 if (localeCatalog.some((item) => item.code === initialLocaleQuery)) currentRequestedLocale = initialLocaleQuery;
 
@@ -56,7 +72,7 @@ function preserveLocaleOnNavigation(event) {
     locale: currentRequestedLocale,
     queryKey: localeQueryKey,
   });
-  if (localizedHref !== null) anchor.setAttribute("href", localizedHref);
+  if (localizedHref !== null) anchor.setAttribute("href", preserveEnglishFilmHref(localizedHref, currentRequestedLocale));
 }
 
 document.addEventListener("click", preserveLocaleOnNavigation, true);
@@ -338,7 +354,8 @@ async function selectLocale(requested, persist, preloaded) {
 function syncLocaleFlow(code) {
   if (!document.body?.hasAttribute("data-locale-flow")) return;
   const currentUrl = new URL(window.location.href);
-  if (code === "en") currentUrl.searchParams.delete(localeQueryKey);
+  if (code === "en" && hasFilmShare(currentUrl)) currentUrl.searchParams.set(localeQueryKey, "en");
+  else if (code === "en") currentUrl.searchParams.delete(localeQueryKey);
   else currentUrl.searchParams.set(localeQueryKey, code);
   window.history.replaceState(window.history.state, "", currentUrl);
 
@@ -350,7 +367,7 @@ function syncLocaleFlow(code) {
       locale: code,
       queryKey: localeQueryKey,
     });
-    if (localizedHref !== null) anchor.setAttribute("href", localizedHref);
+    if (localizedHref !== null) anchor.setAttribute("href", preserveEnglishFilmHref(localizedHref, code));
   });
 }
 

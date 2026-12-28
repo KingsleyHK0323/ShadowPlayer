@@ -393,7 +393,9 @@ if (root) {
   function setControls() {
     if (!inventory || !inventory.builds.length) return;
     const tags = [...new Set(inventory.builds.map((record) => record.tag))];
-    const preferredTag = tags.includes("v1.0.0") ? "v1.0.0" : tags[0];
+    const hasSnapshotSetup = inventory.builds.some((record) =>
+      record.tag === "Snapshot-v1.0.1" && record.kind === "setup" && record.entries.length > 0);
+    const preferredTag = hasSnapshotSetup ? "Snapshot-v1.0.1" : tags.includes("v1.0.0") ? "v1.0.0" : tags[0];
     buildSelect.replaceChildren(...tags.map((tag) => {
       const option = document.createElement("option");
       option.value = tag;
@@ -491,3 +493,4 @@ if (root) {
 }
 // Modified by: OpenAI-Codex_Website02
 // Modified by: OpenAI-Codex_Website01
+// Modified by: OpenAI-Codex_Dev52

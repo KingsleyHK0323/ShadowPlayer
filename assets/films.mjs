@@ -622,9 +622,9 @@ if (page && hero) {
     return finishPendingSeek(pending);
   }
 
-  function focusPlayer() {
-    if (!ui.player || ui.player.hidden || !ui.video || !state.selectedId) return;
-    const rect = ui.video.getBoundingClientRect();
+  function focusInView(element) {
+    if (!element) return;
+    const rect = element.getBoundingClientRect();
     const nav = document.querySelector(".nav");
     const navRect = nav?.getBoundingClientRect();
     const navPosition = nav ? window.getComputedStyle(nav).position : "";
@@ -640,7 +640,12 @@ if (page && hero) {
     if (Math.abs(scrollDelta) >= 1) {
       window.scrollTo({ top: Math.max(0, window.scrollY + scrollDelta), behavior: "instant" });
     }
-    ui.video.focus({ preventScroll: true });
+    element.focus({ preventScroll: true });
+  }
+
+  function focusPlayer() {
+    if (!ui.player || ui.player.hidden || !ui.video || !state.selectedId) return;
+    focusInView(ui.video);
   }
 
   function setPlayerSources(record, token) {
@@ -799,7 +804,7 @@ if (page && hero) {
     setStatus("", false);
     if (updateUrl) writeShareUrl(null);
     updateHeroPlayback();
-    if (restoreFocus) ui.cards.find((button) => button.dataset.filmSelect === selectedId)?.focus();
+    if (restoreFocus) focusInView(ui.cards.find((button) => button.dataset.filmSelect === selectedId));
     return token;
   }
 
@@ -822,7 +827,6 @@ if (page && hero) {
         }
         if (!records.size) throw new Error("No usable film records");
         state.manifest = records;
-        if (!state.selectedId) setStatus("", false);
         renderCatalog();
         state.heroRecord = records.get("05-hero") || null;
         if (state.heroRecord) setHeroPoster(state.heroRecord.poster);
@@ -831,6 +835,14 @@ if (page && hero) {
         const params = new URLSearchParams(location.search);
         const deepLinkId = params.get("film");
         const deepLinkTime = params.get("t");
+        if (!state.selectedId) {
+          const restoreRetryFocus = ui.retry && document.activeElement === ui.retry && document.visibilityState === "visible";
+          setStatus("", false);
+          if (restoreRetryFocus) {
+            const card = ui.cards.find((button) => button.dataset.filmSelect === deepLinkId);
+            focusInView(card || ui.cards[0]);
+          }
+        }
         if (allowedFilmIds.has(deepLinkId)) {
           const value = deepLinkTime === null ? 0 : Number(deepLinkTime);
           await selectFilm(deepLinkId, {
@@ -1096,3 +1108,4 @@ if (page && hero) {
 // OpenAI-Codex_Website03_UXFix04
 
 // OpenAI-Codex_UXFix06_W03
+// Modified by: OpenAI-Codex_Website01_Dev52

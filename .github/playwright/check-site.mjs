@@ -13,7 +13,8 @@ const FILM_ASSET_PATHS = {
   home: new URL("assets/films.mjs", BASE_URL).pathname,
   entry: new URL("assets/film-links.mjs", BASE_URL).pathname,
 };
-const HOME_FILM_REVISION = "uxfix06-1";
+const HOME_FILM_REVISION = "dev52-film-1";
+const HOME_FILM_STRINGS_REVISION = "uxfix06-1";
 const ENTRY_FILM_REVISION = "film44-gain12";
 const HERO_WEBM_PATH = "05-hero/shadowplayer_05_hero-loop_v1.webm";
 const HERO_WEBM_URL = new URL(`videos/${HERO_WEBM_PATH}`, BASE_URL).href;
@@ -704,9 +705,10 @@ function expectedFilmAssets(route) {
   const isHome = route === "./";
   const revision = isHome ? HOME_FILM_REVISION : ENTRY_FILM_REVISION;
   const modulePath = isHome ? FILM_ASSET_PATHS.home : FILM_ASSET_PATHS.entry;
+  const stringsRevision = isHome ? HOME_FILM_STRINGS_REVISION : ENTRY_FILM_REVISION;
   return {
-    revision,
-    strings: new URL(FILM_ASSET_PATHS.strings + "?v=" + revision, BASE_URL),
+    revision: stringsRevision,
+    strings: new URL(FILM_ASSET_PATHS.strings + "?v=" + stringsRevision, BASE_URL),
     module: new URL(modulePath + "?v=" + revision, BASE_URL),
   };
 }
@@ -1565,3 +1567,5 @@ await main();
 // Modified by: OpenAI-Codex_UXFix04
 // Modified by: OpenAI-Codex_UXFix06_W02b
 // Modified by: OpenAI-Codex_UXFix08_W01
+
+// Modified by: OpenAI-Codex_Website01_Dev52

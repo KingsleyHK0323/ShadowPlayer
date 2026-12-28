@@ -277,3 +277,34 @@ main > #releases > .release-wrap {
   .release-download-link { border: 1px solid CanvasText; }
   .release-library :is(a, summary):focus-visible { outline-color: Highlight; }
 }
+
+/* OpenAI-Codex_Dev52 */
+.hero--statement .btn-row > .release-hero-link { display: none; }
+
+.release-test-revision { grid-template-columns: minmax(0, 1fr); }
+.release-test-revision code {
+  direction: ltr;
+  unicode-bidi: isolate;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+@media (max-width: 639px) {
+  .hero--statement .btn-row > .release-hero-link {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-start;
+    min-block-size: 44px;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    padding: .55rem .75rem;
+    color: var(--p-accent, #93f1f7);
+    text-align: start;
+    text-decoration: underline;
+    text-underline-offset: .2em;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .hero--statement .release-hero-link > span { min-inline-size: 0; }
+  .hero--statement .release-hero-link:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+}

@@ -149,6 +149,8 @@ main > #films > .wrap { height: auto; }
   display: grid;
   min-inline-size: 0;
   min-block-size: 44px;
+  scroll-margin-block-start: calc(var(--nav, 0px) + 16px);
+  scroll-margin-block-end: 16px;
   grid-template-rows: auto 1fr;
   gap: .75rem;
   padding: .55rem;
@@ -579,3 +581,5 @@ main > #films > .wrap { height: auto; }
   }
   .film-chapter img { inline-size: 2.25rem; }
 }
+
+/* Modified by: OpenAI-Codex_Website01_Dev52 */
