@@ -179,16 +179,59 @@ class NativeProfileTests(unittest.TestCase):
             self.profile.handle("profile_check", {})
 
     def test_snapshot_never_recovers_a_pending_journal(self):
-        with mock.patch.object(reset, "_require_standard_user"), \
-                mock.patch.object(reset, "_profile_directory", return_value="synthetic"), \
-                mock.patch.object(reset, "_Store") as store_type, \
-                mock.patch.object(reset, "_inspect") as inspect:
-            store = store_type.return_value.__enter__.return_value
-            store.read.return_value = object()
-            with self.assertRaises(native.ProfileError):
+        # OpenAI-Codex_ProfileFix: exercise the same reset module and its real
+        # journal validation without touching a filesystem or recovering state.
+        directory = Path("synthetic") / "ShadowPlayer"
+        preferences = reset._File((1, 2), (
+            b'{"schema":"shadowplayer-app-preferences/1","storage_consent":true,'
+            b'"sidebar_mode":"quick_links","recent_projects":[],"display_language":"en-US"}'
+        ))
+        notice = reset._File((1, 3), b'{"version":"2026-12-16-r1"}')
+        originals = (preferences, notice)
+        items = tuple(file.item(name) for name, file in zip(reset._NAMES, originals))
+        transaction = "a" * 32
+        journal = reset._File((1, 4), reset._encode({
+            "schema": "shadowplayer-upgrade-reset-journal/1",
+            "transaction": transaction,
+            "items": [{"name": item.name, "identity": list(item.identity), "sha256": item.digest}
+                      for item in items],
+        }))
+        files = {
+            reset._JOURNAL: journal,
+            reset._stage(transaction, 0): preferences,
+            reset._NAMES[1]: notice,
+        }
+        before = files.copy()
+        store = mock.MagicMock()
+        store.__enter__.return_value = store
+        store.__exit__.return_value = False
+        store.directory = directory
+        store.identity = (1, 1)
+        store.read.side_effect = files.get
+        with mock.patch.object(reset, "_startup_profile_directory", return_value=(directory, True)) as startup, \
+                mock.patch.object(reset, "_require_standard_user"), \
+                mock.patch.object(reset, "_Store", return_value=store), \
+                mock.patch.object(reset, "_recover") as recover, \
+                mock.patch.object(native, "_snapshot", self.real_snapshot):
+            # A restricted launch cannot recover or authorize a pending reset.
+            with self.assertRaises(reset.ResetError) as error:
                 self.real_snapshot()
-            inspect.assert_not_called()
+            self.assertEqual(str(error.exception), "Existing state requires a normal, verified reset.")
+            with self.assertRaises(native.ProfileError) as error:
+                self.profile.handle("profile_check", {})
+            self.assertEqual(error.exception.code, "storage_unavailable")
 
+            # A normal launch reports the pending plan without modifying it.
+            startup.return_value = (directory, False)
+            result = self.profile.handle("profile_check", {})
+            self.assertTrue(result["reset"])
+            self.assertFalse(result["accepted"])
+            self.assertEqual(self.profile._plan.items, items)
+            recover.assert_not_called()
+            store.create_file.assert_not_called()
+            store.move.assert_not_called()
+            store.remove.assert_not_called()
+        self.assertEqual(files, before)
 
 class PersistenceAdapterTests(unittest.TestCase):
     def test_existing_preference_serializer_preserves_separate_fields(self):

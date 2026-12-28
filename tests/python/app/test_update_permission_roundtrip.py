@@ -68,7 +68,8 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
             "    return save_update_permission, save_settings, mark_update_choice\n"
         ).body[0]
         factory.body[1:1] = [
-            functions["persist_configured_preferences"], functions["persist_update_permission"],
+            functions["ensure_profile_write"], functions["persist_configured_preferences"],
+            functions["persist_update_permission"],
             functions["save_update_permission"], functions["sync_ai_detail"],
             functions["refresh_ai_entry_guidance"], settings_functions["save_settings"],
             settings_functions["mark_update_choice"],
@@ -130,7 +131,8 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
     def read_permission(self, path):
         return desktop_shell.load_update_permission(path, scope_preview.APP_PREFERENCE_SCHEMA)
 
-    def bind(self, path, root, state, *, language_code="en-US", ai_available=True):
+    def bind(self, path, root, state, *, language_code="en-US", ai_available=True,
+             profile_read_only=False, frozen_desktop=False, receipt_available=True):
         # OpenAI-Codex_SourceCode04: keep legacy AI rendering explicitly isolated.
         choice = Mock(get=Mock(return_value=state.permission is True))
         dialog = Mock()
@@ -140,9 +142,13 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
         languages = {"en-US": "English (US)"}
         ai_detail_text, ai_result_text = Mock(), Mock()
         ai_guidance = Mock(wraps=scope_preview.ai_entry_guidance)
+        receipt = Mock(return_value=receipt_available)
         env = dict(
+            profile_read_only=profile_read_only, frozen_desktop=frozen_desktop,
+            ensure_upgrade_receipt=receipt,  # OpenAI-Codex_UpdateFix: model the profile gate.
             AI_ASSIST_AVAILABLE=ai_available,  # OpenAI-Codex_SourceCode04.
-            sys=sys, Path=Path, preferences_file=path, save_app_preferences=writer,
+            sys=sys, Path=Path, preferences_file=None if profile_read_only else path,
+            save_app_preferences=writer,
             linux_require_local_path=linux_storage.require_local_path,
             linux_ensure_private_directory=linux_storage.ensure_private_directory,
             _ensure_platform_state_directory=scope_preview._ensure_platform_state_directory,
@@ -175,14 +181,18 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
         permission, save, mark, close = env["bind_callbacks"]()
         return SimpleNamespace(
             permission=permission, save=save, mark=mark, close=close,
-            choice=choice, dialog=dialog, writer=writer,
+            choice=choice, dialog=dialog, writer=writer, receipt=receipt,
             ai_result_views=(ai_detail_text, ai_result_text), ai_guidance=ai_guidance,
         )
 
-    def start(self, path, *, language_code="en-US"):
+    def start(self, path, *, language_code="en-US", profile_read_only=False,
+              frozen_desktop=False, receipt_available=True):
         root = Scheduler()
         state = desktop_shell.UpdatePermissionState(self.read_permission(path))
-        callbacks = self.bind(path, root, state, language_code=language_code)
+        callbacks = self.bind(
+            path, root, state, language_code=language_code, profile_read_only=profile_read_only,
+            frozen_desktop=frozen_desktop, receipt_available=receipt_available,
+        )
         state.attach(desktop_shell.start_update_check(
             root, platform=sys.platform, permission=state.permission,
             on_permission=callbacks.permission, permission_current=state.allowed,
@@ -410,6 +420,47 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
                     self.assertFalse(root.pending)
                     self.assertFalse(self.work)
                     state.stop()
+
+    def test_read_only_profile_never_remembers_or_checks(self):
+        # OpenAI-Codex_UpdateFix: a read-only profile cannot grant persistent consent.
+        path = self.profile_path()
+        self.prompt.return_value = True
+        root, state, callbacks = self.start(path, profile_read_only=True)
+        root.step()
+        self.prompt.assert_called_once()
+        self.assertEqual(self.prompt.call_args.args[0], "Software updates")
+        self.assertIsNone(state.permission)
+        self.assertFalse(state.allowed())
+        callbacks.writer.assert_not_called()
+        callbacks.receipt.assert_not_called()
+        self.assertFalse(path.exists())
+        self.assertFalse(root.pending)
+        self.assertFalse(self.work)
+        self.service.check.assert_not_called()
+
+    def test_unverified_frozen_profile_cannot_save_or_check(self):
+        # OpenAI-Codex_UpdateFix: a failed receipt must not authorize network work.
+        path = self.profile_path()
+        self.prompt.side_effect = [True, True]
+        root, state, callbacks = self.start(
+            path, frozen_desktop=True, receipt_available=False,
+        )
+        root.step()
+        self.assertEqual([call.args[0] for call in self.prompt.call_args_list],
+                         ["Software updates", "Remember automatic update checks"])
+        callbacks.receipt.assert_called_once_with()
+        callbacks.writer.assert_not_called()
+        self.dialogs.showwarning.assert_called_once_with(
+            desktop_shell.update_text("Update preference was not saved", "en-US"),
+            desktop_shell.update_failure_text(True, "en-US"), parent=root,
+        )
+        self.dialogs.showwarning.reset_mock()
+        self.assertIsNone(state.permission)
+        self.assertFalse(state.allowed())
+        self.assertFalse(path.exists())
+        self.assertFalse(root.pending)
+        self.assertFalse(self.work)
+        self.service.check.assert_not_called()
 
     def test_declining_initial_prompt_never_checks(self):
         # OpenAI-Codex_SourceCode02

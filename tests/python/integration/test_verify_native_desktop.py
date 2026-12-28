@@ -1,0 +1,174 @@
+"""Synthetic verifier checks without launching applications. OpenAI-Codex_native111_packcheck, OpenAI-Codex_native111_packed_sync."""
+
+import contextlib
+import io
+import json
+from pathlib import Path
+import stat
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from tests.python.integration import verify_native_desktop as qa
+
+
+def hosted(system):
+    windows = system == "win32"
+    return {
+        "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_ARCH": "X64", "RUNNER_OS": "Windows" if windows else "Linux",
+        "ImageOS": "win25" if windows else "ubuntu24",
+        "GITHUB_REPOSITORY": qa.REPOSITORY, "GITHUB_REF": "refs/heads/Source_Code",
+        "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "a" * 40,
+        "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+    }
+
+
+class NativeDesktopVerifierTests(unittest.TestCase):
+    def test_environment_is_narrow(self):
+        for system in ("win32", "linux"):
+            self.assertEqual(qa.approved_environment(hosted(system), system, "AMD64"), "a" * 40)
+            for key, value in (
+                ("GITHUB_ACTIONS", "false"), ("RUNNER_ENVIRONMENT", "self-hosted"),
+                ("RUNNER_ARCH", "ARM64"), ("ImageOS", "other"),
+                ("GITHUB_REPOSITORY", "other/repo"), ("GITHUB_REF", "refs/heads/main"),
+                ("GITHUB_EVENT_NAME", "pull_request"), ("GITHUB_SHA", "A" * 40),
+                ("RUNNER_OS", "Other"),
+            ):
+                with self.subTest(system=system, key=key), self.assertRaises(qa.Failure):
+                    qa.approved_environment(dict(hosted(system), **{key: value}), system, "AMD64")
+        with self.assertRaises(qa.Failure):
+            qa.approved_environment(hosted("linux"), "linux", "aarch64")
+
+    def test_exact_hosted_image_labels_are_accepted(self):
+        for system, image in (("win32", "win25"), ("win32", "win25-vs2026"),
+                              ("linux", "ubuntu24")):
+            with self.subTest(system=system, image=image):
+                env = dict(hosted(system), ImageOS=image)
+                self.assertEqual(qa.approved_environment(env, system, "AMD64"), "a" * 40)
+
+    def test_nearby_and_cross_platform_image_labels_are_rejected(self):
+        for system, images in (
+            ("win32", ("win25-vs2025", "win25-vs2026-extra", "WIN25", "win25 ",
+                       "ubuntu24", "")),
+            ("linux", ("ubuntu24-extra", "Ubuntu24", "win25", "win25-vs2026", "")),
+        ):
+            for image in images:
+                with self.subTest(system=system, image=image), self.assertRaises(qa.Failure):
+                    qa.approved_environment(dict(hosted(system), ImageOS=image), system, "AMD64")
+    def test_json_rejects_duplicate_and_nonfinite_values(self):
+        for raw in (b'{"a":1,"a":2}', b'{"x":NaN}', b'{"x":1e999}', b'\xff'):
+            with self.subTest(raw=raw), self.assertRaises(qa.Failure):
+                qa.decode(raw)
+        self.assertEqual(qa.decode(b'{"x":0.5}'), {"x": 0.5})
+
+    def test_only_fixed_install_paths_and_public_event(self):
+        base = Path(tempfile.gettempdir()).absolute()
+        temp = base / "_temp"
+        env = hosted(sys.platform)
+        env.update(RUNNER_TEMP=str(temp), GITHUB_EVENT_PATH=str(temp / "event.json"),
+                   LOCALAPPDATA=str(base / "local"))
+        if sys.platform == "win32":
+            target = base / "local" / "Programs" / "ShadowPlayer" / "ShadowPlayer.exe"
+        else:
+            target = temp / "shadowplayer-linux-tar-install-123-1" / "ShadowPlayer" / "ShadowPlayer"
+        public = json.dumps({"repository": {"full_name": qa.REPOSITORY, "private": False}}).encode()
+        with patch.object(qa, "regular_path", side_effect=lambda path, **_: path), \
+                patch.object(qa, "read_small", return_value=public):
+            self.assertEqual(qa.approved_install(target, env, sys.platform), temp)
+            with self.assertRaises(qa.Failure):
+                qa.approved_install(target.parent / "other", env, sys.platform)
+        private = json.dumps({"repository": {"full_name": qa.REPOSITORY, "private": True}}).encode()
+        with patch.object(qa, "regular_path", side_effect=lambda path, **_: path), \
+                patch.object(qa, "read_small", return_value=private), self.assertRaises(qa.Failure):
+            qa.approved_install(target, env, sys.platform)
+
+    def test_linked_components_are_rejected(self):
+        target = Path(tempfile.gettempdir()).absolute() / "synthetic"
+        fake = SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400)
+        with patch.object(Path, "lstat", return_value=fake), self.assertRaises(qa.Failure):
+            qa.regular_path(target)
+
+    def test_engine_requires_matching_id_and_exact_errors(self):
+        engine = qa.Engine.__new__(qa.Engine)
+        engine.identifier = 0
+        engine.child = Mock()
+        engine.child.line.return_value = b'{"id":1,"ok":true,"result":{"version":"1.1.1"}}\n'
+        self.assertEqual(engine.call("ping", {}), {"version": "1.1.1"})
+        engine.child.line.return_value = b'{"id":3,"ok":true,"result":{}}\n'
+        with self.assertRaises(qa.Failure):
+            engine.call("ping", {})
+        engine.child.line.return_value = b'{"id":3,"ok":false,"error":"io_error"}\n'
+        self.assertIsNone(engine.call("export_zip", {}, error="io_error"))
+        self.assertEqual(engine.child.send.call_count, 3)
+
+    def test_database_fixture_has_expected_schema_and_no_overwrite(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).absolute() / "synthetic.sqlite3"
+            qa.create_database(path)
+            original = path.read_bytes()
+            with self.assertRaises(FileExistsError):
+                qa.create_database(path)
+            self.assertEqual(path.read_bytes(), original)
+            connection = sqlite3.connect(":memory:")
+            try:
+                connection.deserialize(original)
+                self.assertEqual(connection.execute("PRAGMA application_id").fetchone()[0], 0x53505753)
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 1)
+                self.assertEqual(connection.execute("SELECT key, value FROM metadata").fetchall(),
+                                 [("next_id", 1)])
+                self.assertEqual(connection.execute("SELECT * FROM records").fetchall(), [])
+            finally:
+                connection.close()
+
+    def test_exact_protocol_values_reject_numeric_type_substitution(self):
+        qa.require_same({"rows": [[0.0, -1, 0.25]]}, {"rows": [[0.0, -1, 0.25]]}, "mismatch")
+        for actual, expected in ((True, 1), (1, 1.0), (False, 0),
+                                 ({"rows": [[-1.0]]}, {"rows": [[-1]]}),
+                                 ({"rows": []}, {"rows": [], "extra": False})):
+            with self.subTest(actual=actual), self.assertRaises(qa.Failure):
+                qa.require_same(actual, expected, "mismatch")
+
+    def test_workspace_snapshot_preserves_confirmation_and_noop_contract(self):
+        root = Path("synthetic").absolute()
+        state = qa.workspace_state(root, file_index=0, file_name="data.json",
+                                   document='{"count":', steps=["1: edit_draft | data.json | draft"],
+                                   dirty=True, warning="invalid_document")
+        self.assertEqual(state, {
+            "roots": [str(root)], "root_index": 0,
+            "files": ["data.json", "lines.jsonl", "records.sqlite3"],
+            "file_index": 0, "file_name": "data.json", "document": '{"count":',
+            "steps": ["1: edit_draft | data.json | draft"], "records": [], "record_index": -1,
+            "record_page": 0, "more_records": False, "can_save": True, "dirty": True,
+            "workspace_path": str(root), "changed": False, "warning": "invalid_document",
+        })
+    def test_completed_review_fixture_has_exact_v8_metadata(self):
+        from hashlib import sha256
+        from zipfile import ZipFile
+
+        data = qa.reviewed_archive(qa.synthetic_rows())
+        with ZipFile(io.BytesIO(data)) as archive:
+            self.assertEqual(archive.namelist(), ["manifest.json", "samples.json"])
+            manifest = json.loads(archive.read("manifest.json"))
+        self.assertEqual(manifest["version"], 8)
+        self.assertEqual(manifest["base_manifest"]["version"], 5)
+        self.assertEqual(manifest["review_rows"], [[True, None]] * len(qa.synthetic_rows()))
+        self.assertEqual(sha256(data).hexdigest(), sha256(qa.reviewed_archive(qa.synthetic_rows())).hexdigest())
+    def test_cli_errors_do_not_echo_arguments_or_exceptions(self):
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output), patch.object(qa, "verify") as verify:
+            self.assertEqual(qa.main(["--other", "private-value"]), 1)
+            verify.assert_not_called()
+        self.assertEqual(output.getvalue(), "NATIVE_DESKTOP_FAIL:usage\n")
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output), patch.object(qa, "verify",
+                                                               side_effect=OSError("private-value")):
+            self.assertEqual(qa.main(["--executable", "private-value"]), 1)
+        self.assertEqual(output.getvalue(), "NATIVE_DESKTOP_FAIL:verification_error\n")
+
+
+# OpenAI-Codex_native111_packcheck, OpenAI-Codex_native111_packed_sync

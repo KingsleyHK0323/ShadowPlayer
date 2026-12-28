@@ -1,0 +1,350 @@
+//! Hosted synthetic layout probe. This example is never part of the product bundle.
+//! OpenAI-Codex_native111_view_probe
+
+use slint::{ComponentHandle, LogicalSize, Timer, TimerMode};
+use slint::platform::WindowEvent;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+use std::time::Duration;
+
+slint::include_modules!();
+
+const LANGUAGES: [&str; 5] = ["en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"];
+const VIEWS: [&str; 10] = [
+    "home", "monitor", "teach", "imitate", "ai", "workspace", "settings", "about",
+    "consent", "confirmation",
+];
+
+#[derive(Clone, Copy)]
+struct Case {
+    wide: bool,
+    language: usize,
+    view: usize,
+}
+
+impl Case {
+    fn size(self) -> (u32, u32) {
+        if self.wide { (1200, 760) } else { (720, 480) }
+    }
+
+    fn escape_action(self) -> (&'static str, &'static str) {
+        match self.view {
+            8 => ("decline", ""),
+            9 => ("confirm", "no"),
+            _ => ("stop", ""),
+        }
+    }
+}
+
+fn cases(scale: f32) -> VecDeque<Case> {
+    let views: &[usize] = if scale == 1.0 {
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    } else {
+        &[0, 1, 5, 6, 8, 9]
+    };
+    let mut result = VecDeque::new();
+    for wide in [false, true] {
+        for language in 0..LANGUAGES.len() {
+            for &view in views {
+                result.push_back(Case { wide, language, view });
+            }
+        }
+    }
+    result
+}
+
+// These models contain display strings only, without real paths or device identities.
+fn sample_list(values: &[&str]) -> slint::ModelRc<slint::SharedString> {
+    slint::ModelRc::new(slint::VecModel::from(
+        values.iter().map(|value| slint::SharedString::from(*value)).collect::<Vec<_>>()
+    ))
+}
+// Only synthetic values enter Desk. No product controllers or file access are created.
+fn configure(ui: &DeskWindow, case: Case) {
+    let desk = ui.global::<Desk>();
+    desk.set_confirming(false);
+    desk.set_lang(case.language as i32);
+    desk.set_profile_ready(true);
+    desk.set_reset_required(false);
+    desk.set_consented(case.view != 8);
+    desk.set_page(if case.view < 8 { case.view as i32 } else { 0 });
+    desk.set_status("Synthetic layout probe".into());
+    desk.set_notice_text("Synthetic notice for hosted layout verification.".into());
+    let prompts = [
+        "Discard unsaved changes?", "Discard unsaved changes?", "捨棄未儲存的變更？",
+        "捨棄未儲存的變更？", "放弃未保存的更改？",
+    ];
+    let details = [
+        "Cancel to keep the current changes.", "Cancel to keep the current changes.",
+        "取消以保留目前變更。", "取消以保留目前變更。", "取消以保留当前更改。",
+    ];
+    let labels = ["Discard and continue", "Discard and continue", "捨棄並繼續", "捨棄並繼續", "放弃并继续"];
+    desk.set_prompt(prompts[case.language].into());
+    desk.set_prompt_detail(details[case.language].into());
+    desk.set_confirm_label(labels[case.language].into());
+    desk.set_dirty(case.view == 9);
+    desk.set_running(matches!(case.view, 2 | 3));
+    desk.set_paused(false);
+    desk.set_target_name("Synthetic target".into());
+    desk.set_info("Synthetic information".into());
+    desk.set_player_x(0.35);
+    desk.set_object_x(0.68);
+    desk.set_object_y(0.42);
+    desk.set_samples(12);
+    desk.set_hits(4);
+    desk.set_rounds(2);
+    desk.set_trained(true);
+    desk.set_sources(sample_list(&["Synthetic source A", "Synthetic source B"]));
+    desk.set_roots(sample_list(&["Synthetic workspace"]));
+    desk.set_files(sample_list(&["Synthetic sample"]));
+    desk.set_steps(sample_list(&["Synthetic edit"]));
+    desk.set_records(sample_list(&["Synthetic record"]));
+    desk.set_devices(sample_list(&["Synthetic input"]));
+    desk.set_source_index(0);
+    desk.set_root_index(0);
+    desk.set_file_index(0);
+    desk.set_record_index(0);
+    desk.set_file_name("Synthetic sample".into());
+    desk.set_document("Synthetic document content.".into());
+    desk.set_confirming(case.view == 9);
+    let (width, height) = case.size();
+    ui.window().set_size(LogicalSize::new(width as f32, height as f32));
+}
+
+// A sampled signature detects unchanged frames during this run only. It is not a golden image.
+fn inspect(ui: &DeskWindow, case: Case, expected_scale: f32) -> Result<u64, &'static str> {
+    let window = ui.window();
+    let scale = window.scale_factor();
+    if !scale.is_finite() || (scale - expected_scale).abs() > 0.02 {
+        return Err("scale-mismatch");
+    }
+    let size = window.size();
+    let logical_width = size.width as f32 / scale;
+    let logical_height = size.height as f32 / scale;
+    let (requested_width, requested_height) = case.size();
+    let width_ok = if case.wide {
+        logical_width >= 900.0 && logical_width <= requested_width as f32 + 32.0
+    } else {
+        logical_width >= 700.0 && logical_width < 900.0
+    };
+    let height_ok = logical_height >= 440.0 && logical_height <= requested_height as f32 + 32.0;
+    if !width_ok || !height_ok {
+        return Err("layout-size-mismatch");
+    }
+    let buffer = window.take_snapshot().map_err(|_| "snapshot-unavailable")?;
+    let width = buffer.width() as usize;
+    let height = buffer.height() as usize;
+    let pixels = buffer.as_slice();
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(pixels.len()) {
+        return Err("snapshot-empty");
+    }
+    if width.abs_diff(size.width as usize) > 2 || height.abs_diff(size.height as usize) > 2 {
+        return Err("snapshot-size-mismatch");
+    }
+
+    // Exclude the common header, footer and navigation from the content check.
+    let left = if case.view >= 8 { 0 } else if case.wide { 196 } else { 0 };
+    let top = if case.view >= 8 || case.wide { 56 } else { 156 };
+    let x0 = ((left as f32 * scale) as usize).min(width);
+    let y0 = ((top as f32 * scale) as usize).min(height);
+    let y1 = height.saturating_sub((36.0 * scale) as usize);
+    if x0 >= width || y0 >= y1 {
+        return Err("content-area-empty");
+    }
+    let step = (width / 180).max(1);
+    let mut colors = [false; 4096];
+    let mut opaque = 0usize;
+    let mut samples = 0usize;
+    let mut hash = 14695981039346656037u64;
+    for y in (y0..y1).step_by(step) {
+        for x in (x0..width).step_by(step) {
+            let p = pixels[y * width + x];
+            let bucket = ((p.r as usize >> 4) << 8)
+                | ((p.g as usize >> 4) << 4) | (p.b as usize >> 4);
+            colors[bucket] = true;
+            opaque += usize::from(p.a != 0);
+            samples += 1;
+            for channel in [p.r, p.g, p.b, p.a] {
+                hash = (hash ^ u64::from(channel)).wrapping_mul(1099511628211);
+            }
+        }
+    }
+    let color_count = colors.iter().filter(|&&present| present).count();
+    if samples < 100 || opaque < samples / 2 || color_count < 4 {
+        return Err("content-blank");
+    }
+    Ok(hash)
+}
+
+enum Phase {
+    Configure,
+    Inspect(Case),
+    CheckAction(Case),
+}
+
+struct Probe {
+    remaining: VecDeque<Case>,
+    phase: Phase,
+    count: usize,
+    previous: Option<(Case, u64)>,
+    english: HashMap<(bool, usize), u64>,
+    result: Option<Result<usize, (&'static str, Case)>>,
+}
+
+fn fail(probe: &mut Probe, code: &'static str, case: Case) {
+    probe.result = Some(Err((code, case)));
+    let _ = slint::quit_event_loop();
+}
+
+fn parse_scale() -> Option<f32> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("--scale") { return None; }
+    let value = args.next()?;
+    if args.next().is_some() { return None; }
+    match value.as_str() {
+        "1" => Some(1.0),
+        "1.25" => Some(1.25),
+        "1.5" => Some(1.5),
+        "2" => Some(2.0),
+        _ => None,
+    }
+}
+
+fn main() {
+    let Some(scale) = parse_scale() else {
+        println!(r#"{{"probe":"layout","status":"failed","code":"invalid-arguments"}}"#);
+        std::process::exit(2);
+    };
+    let ui = match DeskWindow::new() {
+        Ok(ui) => ui,
+        Err(_) => {
+            println!(r#"{{"probe":"layout","status":"failed","code":"window-create"}}"#);
+            std::process::exit(1);
+        }
+    };
+    let actions = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+    let received = actions.clone();
+    let callback_ui = ui.as_weak();
+    ui.global::<Desk>().on_action(move |op, value| {
+        if let Some(ui) = callback_ui.upgrade() {
+            let desk = ui.global::<Desk>();
+            match (op.to_string().as_str(), value.to_string().as_str()) {
+                ("stop", "") => { desk.set_running(false); desk.set_paused(true); }
+                ("confirm", "no") => { desk.set_confirming(false); }
+                ("decline", "") => { desk.set_consented(false); }
+                _ => {}
+            }
+        }
+        received.borrow_mut().push((op.to_string(), value.to_string()));
+    });
+    if ui.show().is_err() {
+        println!(r#"{{"probe":"layout","status":"failed","code":"window-show"}}"#);
+        std::process::exit(1);
+    }
+    let probe = Rc::new(RefCell::new(Probe {
+        remaining: cases(scale),
+        phase: Phase::Configure,
+        count: 0,
+        previous: None,
+        english: HashMap::new(),
+        result: None,
+    }));
+    let weak = ui.as_weak();
+    let state = probe.clone();
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(150), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut state = state.borrow_mut();
+        let phase = std::mem::replace(&mut state.phase, Phase::Configure);
+        match phase {
+            Phase::Configure => {
+                if let Some(case) = state.remaining.pop_front() {
+                    actions.borrow_mut().clear();
+                    configure(&ui, case);
+                    state.phase = Phase::Inspect(case);
+                } else {
+                    state.result = Some(Ok(state.count));
+                    let _ = slint::quit_event_loop();
+                }
+            }
+            Phase::Inspect(case) => {
+                let desk = ui.global::<Desk>();
+                if desk.get_lang() != case.language as i32
+                    || desk.get_page() != if case.view < 8 { case.view as i32 } else { 0 }
+                    || desk.get_consented() != (case.view != 8)
+                    || desk.get_confirming() != (case.view == 9)
+                {
+                    fail(&mut state, "state-mismatch", case);
+                    return;
+                }
+                let hash = match inspect(&ui, case, scale) {
+                    Ok(hash) => hash,
+                    Err(code) => { fail(&mut state, code, case); return; }
+                };
+                if let Some((previous, old_hash)) = state.previous {
+                    if previous.wide == case.wide && previous.language == case.language
+                        && previous.view != case.view && old_hash == hash
+                    {
+                        fail(&mut state, "view-unchanged", case);
+                        return;
+                    }
+                }
+                if case.language == 0 {
+                    state.english.insert((case.wide, case.view), hash);
+                } else if case.language == 3
+                    && state.english.get(&(case.wide, case.view)) == Some(&hash)
+                {
+                    fail(&mut state, "language-unchanged", case);
+                    return;
+                }
+                state.previous = Some((case, hash));
+                actions.borrow_mut().clear();
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: "\u{1b}".into() });
+                ui.window().dispatch_event(WindowEvent::KeyReleased { text: "\u{1b}".into() });
+                state.phase = Phase::CheckAction(case);
+            }
+            Phase::CheckAction(case) => {
+                let expected = case.escape_action();
+                let events = actions.borrow();
+                if events.len() != 1 || events[0].0 != expected.0 || events[0].1 != expected.1 {
+                    fail(&mut state, "escape-action-mismatch", case);
+                    return;
+                }
+                let desk = ui.global::<Desk>();
+                if (case.view == 9 && (desk.get_confirming() || !desk.get_dirty()))
+                    || (case.view == 8 && desk.get_consented())
+                    || (case.view < 8 && desk.get_running())
+                {
+                    fail(&mut state, "escape-state-mismatch", case);
+                    return;
+                }
+                state.count += 1;
+            }
+        }
+    });
+    let loop_result = slint::run_event_loop();
+    timer.stop();
+    let result = probe.borrow_mut().result.take();
+    if loop_result.is_err() {
+        println!(r#"{{"probe":"layout","status":"failed","code":"event-loop"}}"#);
+        std::process::exit(1);
+    }
+    match result {
+        Some(Ok(count)) => println!(
+            r#"{{"probe":"layout","status":"passed","scale":{},"cases":{}}}"#, scale, count
+        ),
+        Some(Err((code, case))) => {
+            println!(
+                r#"{{"probe":"layout","status":"failed","code":"{}","scale":{},"layout":"{}","language":"{}","view":"{}"}}"#,
+                code, scale, if case.wide { "standard" } else { "narrow" },
+                LANGUAGES[case.language], VIEWS[case.view]
+            );
+            std::process::exit(1);
+        }
+        None => {
+            println!(r#"{{"probe":"layout","status":"failed","code":"incomplete"}}"#);
+            std::process::exit(1);
+        }
+    }
+}

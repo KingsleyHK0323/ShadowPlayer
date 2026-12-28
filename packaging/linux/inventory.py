@@ -40,8 +40,9 @@ DEB_EXTRA = {
     "usr/share/doc/shadowplayer/copyright",
 }
 REQUIRED = (
-    "ShadowPlayer", "ShadowPlayerPractice", "LICENSE",
+    "ShadowPlayer", "ShadowPlayerEngine", "ShadowPlayerPractice", "LICENSE",
     "ThirdPartyNotices/README.txt",
+    "ThirdPartyNotices/shadowplayer-native-notices.txt",
     "_internal/shadowplayer_worker/assets/build-commit.txt",
     "_internal/shadowplayer_worker/assets/shadowplayer-app-icon.png",
     "_internal/Xlib/__init__.py",
@@ -197,6 +198,9 @@ def archive_entries(archive, kind):
             require(name in ancestors or allowed_path(kind, name), "archive_path")
             continue
         require(allowed_path(kind, name) and len(entries) < MAX_FILES, "archive_path")
+        root = DEB_ROOT if kind == "deb" else TAR_ROOT
+        if name in {root + "/" + exe for exe in ("ShadowPlayer", "ShadowPlayerEngine", "ShadowPlayerPractice")}:
+            require(member.isfile() and member.mode & 0o777 == 0o755, "archive_mode")
         if member.issym():
             require(safe_link(kind, name, member.linkname), "archive_link")
             entries[name] = {"path": name, "kind": "symlink", "target": member.linkname}
@@ -450,3 +454,5 @@ if __name__ == "__main__":
 
 # Signature: OpenAI-Codex_Snapshot102_SC04
 # Signature: OpenAI-Codex_SourceCode04_Snap110Linux01
+
+# Signature: OpenAI-Codex_LinuxPack

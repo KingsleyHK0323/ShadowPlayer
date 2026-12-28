@@ -20,6 +20,19 @@ EXPECTED_LEARNING_LABELS = (
 MAX_NOTICE_FILE_BYTES = 2 * 1024 * 1024
 MAX_NOTICE_TOTAL_BYTES = 8 * 1024 * 1024
 MAX_NOTICE_FILES = 32
+MAX_NATIVE_NOTICE_BYTES = 32 * 1024 * 1024
+NATIVE_NOTICE_NAME = "shadowplayer-native-notices.txt"
+# OpenAI-Codex_LinuxPack
+NATIVE_ENGINE_MODULES = (
+    "shadowplayer_worker.app.native_engine",
+    "shadowplayer_worker.app.native_profile",
+    "shadowplayer_worker.app.native_workspace",
+    "shadowplayer_worker.app.native_monitor",
+    "shadowplayer_worker.app.native_devices",
+    "shadowplayer_worker.app.native_update",
+    "shadowplayer_worker.app.upgrade_reset",
+)
+NATIVE_NOTICE_HEADER = "ShadowPlayer native desktop — third-party technical notices\n"
 
 
 def _regular_file(path: Path, *, limit: int) -> bool:
@@ -68,7 +81,7 @@ def _bundle_paths(*, executable=None, internal_root=None):
         expected_internal = (app_root / "_internal").resolve(strict=True)
     except (OSError, RuntimeError, TypeError, ValueError):
         return None
-    if (host.name != "ShadowPlayer" or not host.is_file()
+    if (host.name != "ShadowPlayerEngine" or not host.is_file()
             or not _regular_directory(app_root)
             or not _regular_directory(internal)
             or internal != expected_internal):
@@ -101,30 +114,41 @@ def _notice_is_ready(app_root: Path) -> bool:
         items = sorted(notices.iterdir(), key=lambda item: item.name.casefold())
     except OSError:
         return False
-    if not items or len(items) > MAX_NOTICE_FILES:
+    # OpenAI-Codex_LinuxPack: the generated Rust notice has its own bounded allowance.
+    ordinary = [item for item in items if item.name != NATIVE_NOTICE_NAME]
+    if not ordinary or len(ordinary) > MAX_NOTICE_FILES:
         return False
     names = set()
     total = 0
     for item in items:
-        if (not _regular_file(item, limit=MAX_NOTICE_FILE_BYTES)
-                or not _inside(item, notices)):
+        native = item.name == NATIVE_NOTICE_NAME
+        limit = MAX_NATIVE_NOTICE_BYTES if native else MAX_NOTICE_FILE_BYTES
+        if not _regular_file(item, limit=limit) or not _inside(item, notices):
             return False
         try:
             content = item.read_bytes()
             info = item.stat()
-        except OSError:
+            if native:
+                decoded = content.decode("utf-8")
+                if (not decoded.startswith(NATIVE_NOTICE_HEADER) or not decoded.endswith("\n")
+                        or "\0" in decoded or "\r" in decoded
+                        or any(line.endswith((" ", "\t")) for line in decoded.splitlines())):
+                    return False
+        except (OSError, UnicodeError):
             return False
         if len(content) != info.st_size:
             return False
-        total += len(content)
-        if total > MAX_NOTICE_TOTAL_BYTES:
-            return False
+        if not native:
+            total += len(content)
+            if total > MAX_NOTICE_TOTAL_BYTES:
+                return False
         names.add(item.name.casefold())
     required_tokens = (
         "readme.txt", "python-license", "tcl-", "tk-", "pillow-",
         "pyinstaller-", "python-xlib-", "six-",
     )
-    return all(any(token in name for name in names) for token in required_tokens)
+    return (NATIVE_NOTICE_NAME in names
+            and all(any(token in name for name in names) for token in required_tokens))
 
 
 def _xlib_is_bundled(importer, internal: Path) -> bool:
@@ -236,6 +260,20 @@ def _native_grid_is_ready(importer=None):
         return False
 
 
+def _native_engine_is_ready(importer) -> bool:
+    # OpenAI-Codex_LinuxPack: dynamic native-engine imports must survive freezing.
+    try:
+        modules = {name: importer(name) for name in NATIVE_ENGINE_MODULES}
+        return callable(getattr(modules["shadowplayer_worker.app.native_engine"], "run_engine", None))
+    except Exception:
+        return False
+
+
+def _run_native_engine():
+    module = importlib.import_module("shadowplayer_worker.app.native_engine")
+    return module.run_engine()
+
+
 def _runtime_self_check(*, importer=None, platform_name=None, pointer_bytes=None,
                         frozen=None, executable=None, internal_root=None, version_info=None):
     importer = importlib.import_module if importer is None else importer
@@ -252,7 +290,9 @@ def _runtime_self_check(*, importer=None, platform_name=None, pointer_bytes=None
             return None
         host, app_root, internal = paths
         practice = app_root / "ShadowPlayerPractice"
-        if not _regular_file(practice, limit=512 * 1024 * 1024):
+        desktop = app_root / "ShadowPlayer"
+        if (not _regular_file(practice, limit=512 * 1024 * 1024)
+                or not _regular_file(desktop, limit=512 * 1024 * 1024)):
             return None
         commit = _read_commit_marker(internal)
         if commit is None:
@@ -298,7 +338,7 @@ def _runtime_self_check(*, importer=None, platform_name=None, pointer_bytes=None
             return None
         if not _language_api_is_ready(importer) or not _workspace_api_is_ready(importer):
             return None
-        if not _native_grid_is_ready(importer):
+        if not _native_engine_is_ready(importer) or not _native_grid_is_ready(importer):
             return None
         # OpenAI-Codex_SourceCode05: verify the shared in-memory visual bundle after the runtime gates.
         visual_check = importer("shadowplayer_worker.learning.visual_package_check")
@@ -329,16 +369,13 @@ def main(argv=None) -> int:
         }
         sys.stdout.write(json.dumps(result, separators=(",", ":")) + "\n")
         return 0
-    if arguments:
-        sys.stderr.write("ShadowPlayer does not accept these arguments.\n")
-        return 2
+    if arguments == ["--native-engine"]:
+        return _run_native_engine()
     if getattr(sys, "frozen", False) and not _native_grid_is_ready():
         sys.stderr.write("ShadowPlayer native frame grid is unavailable.\n")
         return 2
-    from shadowplayer_worker.app.scope_preview import main as launch_app
-
-    launch_app([])
-    return 0
+    sys.stderr.write("ShadowPlayer Engine requires --native-engine or --self-check.\n")
+    return 2
 
 
 if __name__ == "__main__":
@@ -346,3 +383,5 @@ if __name__ == "__main__":
 
 
 # OpenAI-Codex_linux_packaging
+
+# Signature: OpenAI-Codex_LinuxPack

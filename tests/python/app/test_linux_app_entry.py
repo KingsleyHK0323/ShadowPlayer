@@ -1,5 +1,6 @@
 """Linux app entry contracts. OpenAI-Codex_AppLinux."""
 
+# OpenAI-Codex_PreferenceFix
 import ast
 from pathlib import Path
 import sys
@@ -54,7 +55,8 @@ class LinuxAppEntryTests(unittest.TestCase):
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
         gates = (
             next(node for node in main.body if isinstance(node, ast.If)
-                 and ast.unparse(node.test) == "not notice_is_current(notice_path)"),
+                 and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                         and call.func.id == "notice_is_current" for call in ast.walk(node.test))),
             next(node for node in ast.walk(main) if isinstance(node, ast.If)
                  and ast.unparse(node.test) == "not notice_accepted_this_session"),
         )
@@ -98,6 +100,7 @@ class LinuxAppEntryTests(unittest.TestCase):
                         "webbrowser": SimpleNamespace(open=link_open),
                         "notice_path": None,
                         "linux_storage_disabled": True,
+                        "profile_read_only": False,
                         "linux_api": backend,
                         "sys": SimpleNamespace(platform="linux"),
                         "complete_notice_decision": persist,
@@ -117,6 +120,42 @@ class LinuxAppEntryTests(unittest.TestCase):
                     persist.assert_not_called()
                     continue_startup.assert_not_called()
                     link_open.assert_not_called()
+
+    def test_read_only_notice_never_writes_or_resolves_preferences(self):
+        # OpenAI-Codex_PreferenceFix: run the production notice body with isolated callbacks.
+        source = Path(scope_module.__file__).read_text(encoding="utf-8")
+        main = next(node for node in ast.parse(source).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        gate = next(node for node in main.body if isinstance(node, ast.If)
+                    and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                            and call.func.id == "notice_is_current" for call in ast.walk(node.test)))
+        probe = ast.parse("def run_gate():\n    return True\n")
+        probe.body[0].body[:0] = gate.body
+        compiled = compile(probe, "<read-only-notice>", "exec")
+        for platform in ("win32", "linux"):
+            for accepted in (False, True):
+                for remember in (False, True):
+                    with self.subTest(platform=platform, accepted=accepted, remember=remember):
+                        notice = Mock(return_value=(accepted, remember))
+                        write = Mock(return_value=False)
+                        complete = Mock(return_value=SimpleNamespace(persistence_succeeded=False))
+                        env = dict(
+                            profile_read_only=True, linux_storage_disabled=False, notice_path=None,
+                            notice_storage_warning=False, ensure_profile_write=write,
+                            run_startup_notice=notice, complete_notice_decision=complete,
+                            registered_tk=None, tk=object(), ttk=object(),
+                            webbrowser=SimpleNamespace(open=Mock()), sys=SimpleNamespace(platform=platform),
+                            StartupNoticeWindowError=notice_ui.StartupNoticeWindowError,
+                            _exit_startup_notice_failure=scope_module._exit_startup_notice_failure,
+                            linux_api=None,
+                        )
+                        exec(compiled, env)
+                        self.assertEqual(env["run_gate"](), True if accepted else 0)
+                        notice.assert_called_once_with(
+                            env["tk"], env["ttk"], env["webbrowser"].open, storage_available=False,
+                        )
+                        self.assertEqual(write.call_count, int(accepted and remember and platform != "linux"))
+                        self.assertEqual(complete.call_count, int(accepted and not remember and platform != "linux"))
 
     def test_startup_notice_registration_failure_is_not_accepted(self):
         window = Mock()

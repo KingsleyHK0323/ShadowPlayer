@@ -1,12 +1,13 @@
 """Display-language preference tests. OpenAI-Codex."""
 
+# OpenAI-Codex_PreferenceFix
 import ast
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
@@ -198,7 +199,24 @@ class DisplayLanguagePreferenceTests(unittest.TestCase):
         main = next(node for node in module.body
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "main")
         gate = next(node for node in main.body if isinstance(node, ast.If)
-                    and ast.unparse(node.test) == "not notice_is_current(notice_path)")
+                    and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                            and call.func.id == "notice_is_current" for call in ast.walk(node.test)))
+        condition = compile(ast.Expression(gate.test), "<notice-condition>", "eval")
+        for read_only in (False, True):
+            for stored in (False, True):
+                for local_current in (False, True):
+                    with self.subTest(read_only=read_only, stored=stored, local_current=local_current):
+                        notice_current = Mock(return_value=local_current)
+                        namespace = {
+                            "__builtins__": {}, "profile_read_only": read_only,
+                            "read_only_preferences": {"notice_current": stored},
+                            "notice_is_current": notice_current, "notice_path": "synthetic-notice",
+                        }
+                        self.assertIs(eval(condition, namespace), not (stored if read_only else local_current))
+                        if read_only:
+                            notice_current.assert_not_called()
+                        else:
+                            notice_current.assert_called_once_with("synthetic-notice")
         decline = next(node for node in gate.body if isinstance(node, ast.If)
                        and ast.unparse(node.test) == "not accepted")
         declined_returns = [

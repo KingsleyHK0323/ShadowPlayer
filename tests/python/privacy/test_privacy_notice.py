@@ -1050,6 +1050,113 @@ class DialogMockTests(unittest.TestCase):
 
 
 class AppWiringTests(unittest.TestCase):
+    def assert_notice_startup_contract(self, module):
+        """Check notice, read-only profile and persistence ordering without running the UI."""
+        def expression(node, source):
+            return ast.dump(node) == ast.dump(ast.parse(source, mode="eval").body)
+
+        def one(nodes, description):
+            self.assertEqual(len(nodes), 1, description)
+            return nodes[0]
+
+        def calls(node, name):
+            return [item for item in ast.walk(node) if isinstance(item, ast.Call)
+                    and isinstance(item.func, ast.Name) and item.func.id == name]
+
+        def branch(statements, condition):
+            return one([item for item in statements if isinstance(item, ast.If)
+                        and expression(item.test, condition)], condition)
+
+        def returns(node, value):
+            return any(isinstance(item, ast.Return) and expression(item.value, value)
+                       for item in node.body if isinstance(item, ast.Return))
+
+        main = one([item for item in module.body if isinstance(item, ast.FunctionDef)
+                    and item.name == "main"], "main")
+        gate = branch(main.body,
+                      '(profile_read_only and not read_only_preferences.get("notice_current", False)) '
+                      'or (not profile_read_only and not notice_is_current(notice_path))')
+        notice = one(calls(gate, "run_startup_notice"), "primary notice")
+        decline = branch(gate.body, "not accepted")
+        self.assertTrue(returns(decline, "0"))
+        accepted = one([item for item in gate.body if isinstance(item, ast.Assign)
+                        and any(isinstance(target, ast.Name) and target.id == "notice_accepted_this_session"
+                                for target in item.targets)], "accepted session")
+        self.assertTrue(expression(accepted.value, "True"))
+        self.assertLess(gate.body.index(decline), gate.body.index(accepted))
+        self.assertLess(notice.lineno, decline.lineno)
+        options = one([item for item in gate.body if isinstance(item, ast.Assign)
+                       and any(isinstance(target, ast.Name) and target.id == "notice_options"
+                               for target in item.targets)], "notice options")
+        self.assertTrue(expression(options.value,
+                                   '{"storage_available": False} if linux_storage_disabled or profile_read_only else {}'))
+
+        windows = branch(gate.body, 'sys.platform != "linux"')
+        windows_write = branch(windows.body, "remember_notice and not ensure_profile_write()")
+        self.assertFalse(calls(windows_write.body[0], "complete_notice_decision"))
+        windows_decision = one(calls(windows_write.orelse[0], "complete_notice_decision"), "Windows notice decision")
+        self.assertTrue(expression(windows_decision, "complete_notice_decision(notice_path, True, remember_notice)"))
+
+        linux = branch(main.body, 'sys.platform == "linux" and notice_accepted_this_session')
+        disabled = branch(linux.body, "linux_storage_disabled")
+        self.assertEqual(len(disabled.orelse), 1)
+        remember = branch(disabled.orelse, "remember_notice")
+        transaction = one([item for item in remember.body if isinstance(item, ast.Try)], "Linux notice write")
+        self.assertIsInstance(transaction.body[0], ast.If)
+        write_guard = transaction.body[0]
+        self.assertTrue(expression(write_guard.test, "not ensure_profile_write()"))
+        self.assertIsInstance(write_guard.body[0], ast.Raise)
+        directory = one(calls(transaction, "_ensure_platform_state_directory"), "Linux private directory")
+        linux_decision = one(calls(transaction, "complete_notice_decision"), "Linux notice decision")
+        self.assertTrue(expression(linux_decision, "complete_notice_decision(notice_path, True, True)"))
+        directory_index = one([i for i, item in enumerate(transaction.body) if directory in ast.walk(item)],
+                              "Linux directory statement")
+        decision_index = one([i for i, item in enumerate(transaction.body) if linux_decision in ast.walk(item)],
+                             "Linux decision statement")
+        self.assertLess(directory_index, decision_index)
+        self.assertGreater(directory_index, 0)
+        self.assertTrue(expression(one(calls(remember.orelse[0], "complete_notice_decision"),
+                                       "session-only notice decision"),
+                                   "complete_notice_decision(notice_path, True, False)"))
+        decisions = calls(main, "complete_notice_decision")
+        allowed = {id(item) for node in (gate, linux) for item in calls(node, "complete_notice_decision")}
+        self.assertTrue(all(id(item) in allowed for item in decisions))
+
+        frozen = branch(main.body, "frozen_desktop")
+        readonly = branch(next(item for item in frozen.body if isinstance(item, ast.Try)).body,
+                          "profile_plan.read_only")
+        self.assertTrue(any(isinstance(item, ast.Assign)
+                            and expression(item.value, "load_read_only_preferences(profile_plan)")
+                            for item in readonly.body))
+        self.assertTrue(any(isinstance(item, ast.Assign) and expression(item.value, "True")
+                            and any(isinstance(target, ast.Name) and target.id == "profile_read_only"
+                                    for target in item.targets) for item in readonly.body))
+        clear_path = branch(main.body, "profile_read_only")
+        self.assertTrue(any(isinstance(item, ast.Assign) and expression(item.value, "None")
+                            and any(isinstance(target, ast.Name) and target.id == "notice_path"
+                                    for target in item.targets) for item in clear_path.body))
+        profile_write = one([item for item in main.body if isinstance(item, ast.FunctionDef)
+                             and item.name == "ensure_profile_write"], "profile write guard")
+        self.assertIsInstance(profile_write.body[0], ast.If)
+        self.assertTrue(expression(profile_write.body[0].test, "profile_read_only"))
+        self.assertTrue(returns(profile_write.body[0], "False"))
+        preferences_gate = branch(main.body, "not ui_test_screen2 and not linux_storage_disabled and not profile_read_only")
+        self.assertEqual(len(calls(preferences_gate, "_platform_local_storage_paths")), 1)
+        self.assertLess(main.body.index(gate), main.body.index(preferences_gate))
+        self.assertLess(main.body.index(preferences_gate), main.body.index(linux))
+        saved = one([item for item in main.body if isinstance(item, ast.Assign)
+                     and any(isinstance(target, ast.Name) and target.id == "saved_preferences"
+                             for target in item.targets)], "saved preferences")
+        self.assertTrue(expression(saved.value,
+                                   "read_only_preferences if profile_read_only else load_app_preferences(preferences_file)"))
+        persist = one([item for item in main.body if isinstance(item, ast.FunctionDef)
+                       and item.name == "persist_configured_preferences"], "preference writer")
+        self.assertIsInstance(persist.body[0], ast.If)
+        self.assertTrue(expression(persist.body[0].test, "preferences_file is None or not ensure_profile_write()"))
+        self.assertTrue(returns(persist.body[0], "False"))
+        self.assertEqual(len(calls(persist, "save_app_preferences")), 1)
+        self.assertLess(main.body.index(gate), main.body.index(persist))
+        return gate
     def assert_ai_consent_contract(self, module):
         """Check the request-specific consent boundary without opening a window."""
         main = next(n for n in module.body if isinstance(n, ast.FunctionDef) and n.name == "main")
@@ -1219,6 +1326,11 @@ class AppWiringTests(unittest.TestCase):
             "request_display_dpi_window), api, request_target, request_source, None)",
         ) for n in request_source_check.body))
         request_snapshot_check = functions["_request_visual_source_is_current"]
+        # A pending mask selection must invalidate the captured review scope.
+        self.assertIsInstance(request_snapshot_check.body[0], ast.If)
+        self.assertTrue(expression(request_snapshot_check.body[0].test, "mask_mode is not False"))
+        self.assertTrue(isinstance(request_snapshot_check.body[0].body[0], ast.Return)
+                        and expression(request_snapshot_check.body[0].body[0].value, "False"))
         self.assertTrue(any(isinstance(n, ast.If) and expression(
             n.test,
             "check_target is not target or check_source != source_label or "
@@ -1333,6 +1445,24 @@ class AppWiringTests(unittest.TestCase):
         self.assertTrue(any(expression(n, "source_is_current() is True")
                             for n in ast.walk(callback_validator)))
 
+        # Capture must be authorized on both sides, and a failed post-check closes the image.
+        capture = next(n for n in module.body if isinstance(n, ast.FunctionDef)
+                       and n.name == "authorized_monitor_snapshot")
+        foreground_condition = "not foreground_scope_is_current(api, target, application_pid)"
+        pre_guards = [n for n in capture.body if isinstance(n, ast.If)
+                      and expression(n.test, foreground_condition)]
+        self.assertEqual(len(pre_guards), 1)
+        capture_calls = call_named(capture, "capture_masked_monitor_snapshot")
+        self.assertEqual(len(capture_calls), 1)
+        capture_try = next(n for n in capture.body if isinstance(n, ast.Try))
+        post_guards = [n for n in capture_try.body if isinstance(n, ast.If)
+                       and expression(n.test, foreground_condition)]
+        self.assertEqual(len(post_guards), 1)
+        self.assertLess(pre_guards[0].lineno, capture_calls[0].lineno)
+        self.assertLess(capture_calls[0].lineno, post_guards[0].lineno)
+        self.assertIsInstance(post_guards[0].body[0], ast.Raise)
+        self.assertTrue(call_named(capture_try.handlers[0], "image.close"))
+        self.assertTrue(call_named(capture, "_validated_exclusion_masks"))
         transport = next(n for n in module.body
                          if isinstance(n, ast.FunctionDef) and n.name == "authorize_ai_transport")
         source_callback_calls = call_named(transport, "_source_callback_is_current")
@@ -1374,6 +1504,16 @@ class AppWiringTests(unittest.TestCase):
         self.assertTrue(call_named(send, "request_reading_reference_is_current"))
         sends = call_named(send, "request_client.inspect")
         self.assertEqual(len(sends), 1)
+        authorize = next(n for n in send.body if isinstance(n, ast.FunctionDef)
+                         and n.name == "authorize_after_preflight")
+        authorize_transport = call_named(authorize, "authorize_ai_transport")
+        self.assertEqual(len(authorize_transport), 1)
+        mailbox_send = call_named(authorize, "mailbox.authorize_send")
+        self.assertEqual(len(mailbox_send), 1)
+        self.assertLess(authorize_transport[0].lineno, mailbox_send[0].lineno)
+        self.assertTrue(any(k.arg == "authorize_send" and expression(k.value, "authorize_after_preflight")
+                            for k in sends[0].keywords))
+        self.assertTrue(call_named(authorize, "ai_send_gate.revoke"))
         self.assertTrue(any(k.arg == "confirmed" and expression(k.value, "True")
                             for k in sends[0].keywords))
         self.assertTrue(any(k.arg == "prepared_request" and expression(k.value, "prepared_request")
@@ -1397,13 +1537,8 @@ class AppWiringTests(unittest.TestCase):
                              for n in ast.walk(allow)))
         self.assertFalse(call_named(allow, "complete_notice_decision"))
         self.assertFalse(call_named(allow, "ai_send_gate.arm"))
-        startup = next(n for n in main.body if isinstance(n, ast.If)
-                       and expression(n.test, "not notice_is_current(notice_path)"))
-        self.assertTrue(call_named(startup, "run_startup_notice"))
-        self.assertTrue(call_named(startup, "complete_notice_decision"))
-        self.assertTrue(any(isinstance(n, ast.If) and expression(n.test, "not accepted")
-                            and any(isinstance(s, ast.Return) for s in n.body)
-                            for n in startup.body))
+        self.assert_notice_startup_contract(module)
+
         self.assertTrue(any(isinstance(n, ast.Call) and expression(n.func, "ttk.Checkbutton")
                             and any(k.arg == "variable" and expression(k.value, "vision_scope_reviewed")
                                     for k in n.keywords) for n in ast.walk(main)))
@@ -1459,7 +1594,9 @@ class AppWiringTests(unittest.TestCase):
                 "snapshot_checks_are_alternatives",
                 "preflight_callback_removed", "source_callback_authorization_bypassed",
                 "transport_first_check_bypassed", "transport_second_check_bypassed",
-                "transport_revoke_removed", "window_confirmation_bypassed",
+                "transport_revoke_removed", "pending_mask_guard_bypassed", "capture_precheck_bypassed",
+                "capture_postcheck_bypassed", "capture_close_removed", "send_callback_bypassed",
+                "window_confirmation_bypassed",
                 "window_confirmation_stale_selection_allowed"):
             altered = copy.deepcopy(original)
             inspect = next(n for n in ast.walk(altered)
@@ -1579,6 +1716,27 @@ class AppWiringTests(unittest.TestCase):
                                       and ast.unparse(n.test)
                                       == "not authorized_source_is_current(api, target, source_label, application_pid)")
                 callback_guard.test = ast.Constant(value=False)
+            elif mutation in ("capture_precheck_bypassed", "capture_postcheck_bypassed", "capture_close_removed"):
+                capture = next(n for n in altered.body if isinstance(n, ast.FunctionDef)
+                               and n.name == "authorized_monitor_snapshot")
+                transaction = next(n for n in capture.body if isinstance(n, ast.Try))
+                if mutation == "capture_close_removed":
+                    transaction.handlers[0].body.pop(0)
+                else:
+                    statements = capture.body if mutation == "capture_precheck_bypassed" else transaction.body
+                    guard = next(n for n in statements if isinstance(n, ast.If)
+                                 and ast.unparse(n.test) == "not foreground_scope_is_current(api, target, application_pid)")
+                    guard.test = ast.Constant(value=False)
+            elif mutation == "send_callback_bypassed":
+                request_once = next(n for n in ast.walk(inspect) if isinstance(n, ast.FunctionDef)
+                                    and n.name == "request_once")
+                inspect_call = next(n for n in ast.walk(request_once) if isinstance(n, ast.Call)
+                                    and ast.unparse(n.func) == "request_client.inspect")
+                next(k for k in inspect_call.keywords if k.arg == "authorize_send").value = ast.Constant(value=None)
+            elif mutation == "pending_mask_guard_bypassed":
+                snapshot = next(n for n in ast.walk(altered) if isinstance(n, ast.FunctionDef)
+                                and n.name == "_request_visual_source_is_current")
+                snapshot.body[0].test = ast.Constant(value=False)
             elif mutation == "window_confirmation_bypassed":
                 button = next(node for node in ast.walk(altered) if isinstance(node, ast.Call)
                               and ast.unparse(node.func) == "ttk.Button"
@@ -1614,6 +1772,69 @@ class AppWiringTests(unittest.TestCase):
                     self.assertIn("Full local signal wait eligibility must guard the extension",
                                   str(rejection.exception))
 
+    def test_notice_startup_contract_rejects_in_memory_mutations(self):
+        # OpenAI-Codex_native111_privacy: mutations remain in memory.
+        path = (Path(__file__).resolve().parents[3] / "src" / "python"
+                / "shadowplayer_worker" / "app" / "scope_preview.py")
+        original = ast.parse(path.read_text(encoding="utf-8"))
+        for mutation in ("notice_read_only_bypassed", "decline_allowed", "windows_write_guard_bypassed",
+                         "linux_write_guard_bypassed", "linux_directory_before_guard",
+                         "profile_write_bypassed", "preference_read_bypassed",
+                         "preference_write_bypassed", "read_only_preferences_ignored",
+                         "read_only_profile_not_loaded", "read_only_notice_path_used"):
+            altered = copy.deepcopy(original)
+            main = next(item for item in altered.body if isinstance(item, ast.FunctionDef) and item.name == "main")
+            gate = next(item for item in main.body if isinstance(item, ast.If)
+                        and "notice_is_current" in ast.unparse(item.test))
+            if mutation == "notice_read_only_bypassed":
+                gate.test = ast.parse("not notice_is_current(notice_path)", mode="eval").body
+            elif mutation == "decline_allowed":
+                decline = next(item for item in gate.body if isinstance(item, ast.If)
+                               and ast.unparse(item.test) == "not accepted")
+                decline.test = ast.Constant(value=False)
+            elif mutation == "windows_write_guard_bypassed":
+                windows = next(item for item in gate.body if isinstance(item, ast.If)
+                               and ast.unparse(item.test) == "sys.platform != 'linux'")
+                guard = next(item for item in windows.body if isinstance(item, ast.If))
+                guard.test = ast.Constant(value=False)
+            elif mutation in ("linux_write_guard_bypassed", "linux_directory_before_guard"):
+                linux = next(item for item in main.body if isinstance(item, ast.If)
+                             and ast.unparse(item.test) == "sys.platform == 'linux' and notice_accepted_this_session")
+                remember = linux.body[0].orelse[0]
+                transaction = next(item for item in remember.body if isinstance(item, ast.Try))
+                if mutation == "linux_write_guard_bypassed":
+                    transaction.body[0].test = ast.Constant(value=False)
+                else:
+                    transaction.body[0], transaction.body[1] = transaction.body[1], transaction.body[0]
+            elif mutation == "read_only_profile_not_loaded":
+                frozen = next(item for item in main.body if isinstance(item, ast.If)
+                              and ast.unparse(item.test) == "frozen_desktop")
+                plan = next(item for item in frozen.body if isinstance(item, ast.Try))
+                guard = next(item for item in plan.body if isinstance(item, ast.If)
+                             and ast.unparse(item.test) == "profile_plan.read_only")
+                guard.test = ast.Constant(value=False)
+            elif mutation == "read_only_notice_path_used":
+                guard = next(item for item in main.body if isinstance(item, ast.If)
+                             and ast.unparse(item.test) == "profile_read_only")
+                guard.test = ast.Constant(value=False)
+            elif mutation in ("profile_write_bypassed", "preference_write_bypassed"):
+                name = "ensure_profile_write" if mutation == "profile_write_bypassed" else "persist_configured_preferences"
+                function = next(item for item in main.body if isinstance(item, ast.FunctionDef) and item.name == name)
+                function.body[0].test = ast.Constant(value=False)
+            elif mutation == "preference_read_bypassed":
+                gate = next(item for item in main.body if isinstance(item, ast.If)
+                            and "not ui_test_screen2" in ast.unparse(item.test)
+                            and "not profile_read_only" in ast.unparse(item.test))
+                gate.test = ast.Constant(value=True)
+            else:
+                saved = next(item for item in main.body if isinstance(item, ast.Assign)
+                             and any(isinstance(target, ast.Name) and target.id == "saved_preferences"
+                                     for target in item.targets))
+                saved.value.test = ast.Constant(value=False)
+            with self.subTest(mutation=mutation):
+                with self.assertRaises(AssertionError):
+                    self.assert_notice_startup_contract(altered)
+
     def test_notice_gate_precedes_windows_api_and_preference_loading(self):
         # OpenAI-Codex_SourceCode05
         source_path = (Path(__file__).resolve().parents[3] / "src" / "python"
@@ -1637,8 +1858,8 @@ class AppWiringTests(unittest.TestCase):
         self.assertIsInstance(second["preferences_path_factory"], ast.Name)
         self.assertEqual(second["preferences_path_factory"].id, "app_preferences_path")
 
-        gate = next(node for node in main.body if isinstance(node, ast.If)
-                    and ast.unparse(node.test) == "not notice_is_current(notice_path)")
+        gate = self.assert_notice_startup_contract(module)
+
         notice_call = next(node for node in ast.walk(gate) if isinstance(node, ast.Call)
                            and isinstance(node.func, ast.Name) and node.func.id == "run_startup_notice")
         decline = next(node for node in gate.body if isinstance(node, ast.If)
@@ -1718,3 +1939,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_SourceCode04
 # Signature: OpenAI-Codex_SourceCode03
 # OpenAI-Codex_snapshot111_identity
+# OpenAI-Codex_native111_privacy

@@ -51,6 +51,11 @@ class LinuxEntryGuiTests(unittest.TestCase):
             "shadowplayer_worker.practice.practice_host": SimpleNamespace(PracticeHost=Mock()),
             "shadowplayer_worker.practice.practice_target": SimpleNamespace(_main=Mock()),
             "PIL._imaging": object(),
+            "shadowplayer_worker.app.native_engine": SimpleNamespace(run_engine=Mock()),
+            **{f"shadowplayer_worker.app.{name}": object() for name in (
+                "native_profile", "native_workspace", "native_monitor", "native_devices",
+                "native_update", "upgrade_reset",
+            )},
             _NATIVE_CHECK: SimpleNamespace(native_self_check=Mock(return_value=True)),
             "tkinter": SimpleNamespace(Tcl=Mock(return_value=tcl), TclVersion=8.6, TkVersion=8.6),
             "_tkinter": SimpleNamespace(TCL_VERSION="8.6", TK_VERSION="8.6"),
@@ -201,3 +206,54 @@ class LinuxEntryGuiTests(unittest.TestCase):
         self.importer.reset_mock()
         self.assertIsNone(self._check())
         self.assertNotIn(call(_VISUAL_CHECK), self.importer.call_args_list)
+
+    def test_engine_route_never_opens_the_legacy_gui(self):
+        with patch.object(self.entry, "_run_native_engine", return_value=0) as engine:
+            self.assertEqual(self.entry.main(["--native-engine"]), 0)
+        engine.assert_called_once_with()
+        stderr = StringIO()
+        with (patch.object(self.entry.sys, "frozen", False, create=True),
+              patch.object(self.entry, "_run_native_engine") as engine,
+              redirect_stderr(stderr)):
+            self.assertEqual(self.entry.main([]), 2)
+        engine.assert_not_called()
+        self.assertIn("--native-engine", stderr.getvalue())
+
+    def test_native_engine_probe_requires_every_dynamic_module(self):
+        self.assertTrue(self.entry._native_engine_is_ready(self.importer))
+        for name in ("native_engine", "native_profile", "native_workspace", "native_monitor",
+                     "native_devices", "native_update", "upgrade_reset"):
+            key = "shadowplayer_worker.app." + name
+            with self.subTest(name=name):
+                module = self.modules.pop(key)
+                self.assertFalse(self.entry._native_engine_is_ready(self.importer))
+                self.modules[key] = module
+
+    def test_native_notice_has_a_separate_limit_without_relaxing_other_notices(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            (root / "LICENSE").write_bytes(b"license")
+            notices = root / "ThirdPartyNotices"
+            notices.mkdir()
+            for name in ("README.txt", "Python-License", "Tcl-x", "Tk-x", "Pillow-x",
+                         "PyInstaller-x", "python-xlib-x", "six-x"):
+                (notices / name).write_bytes(b"x")
+            native = notices / self.entry.NATIVE_NOTICE_NAME
+            native.write_bytes((self.entry.NATIVE_NOTICE_HEADER + "notice\n").encode("utf-8"))
+            with (patch.object(self.entry, "MAX_NOTICE_FILE_BYTES", 4),
+                  patch.object(self.entry, "MAX_NOTICE_TOTAL_BYTES", 8),
+                  patch.object(self.entry, "MAX_NATIVE_NOTICE_BYTES", 128)):
+                self.assertTrue(self.entry._notice_is_ready(root))
+                (notices / "other").write_bytes(b"x" * 5)
+                self.assertFalse(self.entry._notice_is_ready(root))
+                (notices / "other").unlink()
+                native.write_bytes(b"n" * 129)
+                self.assertFalse(self.entry._notice_is_ready(root))
+                native.unlink()
+                self.assertFalse(self.entry._notice_is_ready(root))
+
+
+# Signature: OpenAI-Codex_LinuxPack
+
+# Signature: OpenAI-Codex_LinuxPack

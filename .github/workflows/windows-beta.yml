@@ -15,6 +15,9 @@ on:
       - tests/**
       - packaging/windows/beta/**
       - .github/scripts/verify_rust_grid_build.py
+      - .github/scripts/build_native_desktop.py
+      - .github/scripts/test_build_native_desktop.py
+      - .github/desktop/**
       - .github/workflows/windows-beta.yml
       - .github/workflows/publish-windows-candidate.yml
   workflow_dispatch:
@@ -54,7 +57,7 @@ jobs:
     name: Build and test Windows beta candidate
     if: ${{ github.repository == 'KingsleyHK0323/ShadowPlayer' && github.ref == 'refs/heads/Source_Code' }}
     runs-on: windows-2025
-    timeout-minutes: 90
+    timeout-minutes: 150
     permissions:
       contents: read
       actions: read
@@ -113,6 +116,12 @@ jobs:
             'src/python/shadowplayer_worker/perception/frame_grid_native.py',
             'tests/python/integration/verify_rust_grid.py',
             '.github/scripts/verify_rust_grid_build.py',
+            '.github/scripts/build_native_desktop.py',
+            '.github/scripts/test_build_native_desktop.py',
+            '.github/desktop/Cargo.toml',
+            'src/rust/desktop/Cargo.toml',
+            'src/rust/desktop/Cargo.lock',
+            'tests/python/integration/verify_native_desktop.py',
             'packaging/windows/beta/ShadowPlayer.spec',
             'packaging/windows/beta/validate_bundle.py',
             'packaging/windows/beta/stage_bundle.py',
@@ -620,6 +629,44 @@ jobs:
           [Array]::Sort($expectedNames, [StringComparer]::Ordinal)
           if (($actualNames -join '|') -cne ($expectedNames -join '|')) { throw 'The license directory must contain only the two pinned text files.' }
 
+      - name: Check native desktop build helper contracts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:SHADOWPLAYER_PYTHON -B .github/scripts/test_build_native_desktop.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build the locked native desktop on the hosted Windows runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # OpenAI-Codex_ImageFix
+          if ($env:GITHUB_JOB -cne 'build' -or $env:ImageOS -cnotin @('win25','win25-vs2026')) { throw 'Unexpected native build job or image.' }
+          & $env:SHADOWPLAYER_PYTHON -B .github/scripts/build_native_desktop.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify native desktop handoff
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binary = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'shadowplayer-package-target/release/shadowplayer-desktop.exe'))
+          $notice = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'shadowplayer-native-notices.txt'))
+          if ($env:SHADOWPLAYER_NATIVE_DESKTOP -ine $binary -or $env:SHADOWPLAYER_NATIVE_NOTICES -ine $notice -or
+              $env:SHADOWPLAYER_NATIVE_DESKTOP_SHA256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+              $env:SHADOWPLAYER_NATIVE_NOTICES_SHA256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid native handoff.' }
+          foreach ($path in @($env:RUNNER_TEMP, (Join-Path $env:RUNNER_TEMP 'shadowplayer-package-target'),
+                              (Join-Path $env:RUNNER_TEMP 'shadowplayer-package-target/release'), $binary, $notice)) {
+            $item = Get-Item -LiteralPath $path -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked native handoff is forbidden.' }
+          }
+          if (-not (Test-Path -LiteralPath $binary -PathType Leaf) -or
+              -not (Test-Path -LiteralPath $notice -PathType Leaf)) { throw 'Native handoff files are missing.' }
+          if ((Get-Item -LiteralPath $notice).Length -le 0 -or (Get-Item -LiteralPath $notice).Length -gt 32MB) { throw 'Invalid native notice size.' }
+          if ((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:SHADOWPLAYER_NATIVE_DESKTOP_SHA256 -or
+              (Get-FileHash -LiteralPath $notice -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:SHADOWPLAYER_NATIVE_NOTICES_SHA256) { throw 'Native handoff hash mismatch.' }
+          $header = [IO.File]::ReadLines($notice, [Text.UTF8Encoding]::new($false, $true)) | Select-Object -First 1
+          if ($header -cne 'ShadowPlayer native desktop — third-party technical notices') { throw 'Invalid native notice header.' }
+
       - name: Prepare bundle notices from verified Tcl and Tk licenses
         shell: pwsh
         env:
@@ -653,6 +700,35 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $payload = Join-Path $env:RUNNER_TEMP 'ShadowPlayerDist/ShadowPlayer_1.1.1_x64'
           if (-not (Test-Path -LiteralPath $payload -PathType Container)) { throw 'The staged onedir payload is missing.' }
+
+      - name: Verify staged native notice and desktop binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # OpenAI-Codex_GitHubREPOManager02
+          $dist = Join-Path $env:RUNNER_TEMP 'ShadowPlayerDist'
+          $payload = Join-Path $dist 'ShadowPlayer_1.1.1_x64'
+          $main = Join-Path $payload 'ShadowPlayer.exe'
+          $engine = Join-Path $payload 'ShadowPlayerEngine.exe'
+          $practice = Join-Path $payload 'ShadowPlayerPractice.exe'
+          $notices = Join-Path $payload 'ThirdPartyNotices'
+          $target = Join-Path $notices 'shadowplayer-native-notices.txt'
+          foreach ($path in @($env:RUNNER_TEMP, $dist, $payload, $main, $engine, $practice, $notices, $target, $env:SHADOWPLAYER_NATIVE_NOTICES)) {
+            $item = Get-Item -LiteralPath $path -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked desktop payload is forbidden.' }
+          }
+          foreach ($path in @($main, $engine, $practice)) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -le 0) { throw 'A desktop payload binary is missing.' }
+          }
+          if ((Get-FileHash -LiteralPath $main -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:SHADOWPLAYER_NATIVE_DESKTOP_SHA256) { throw 'Packaged desktop hash mismatch.' }
+          $sourceNotice = Get-Item -LiteralPath $env:SHADOWPLAYER_NATIVE_NOTICES -Force
+          $stagedNotice = Get-Item -LiteralPath $target -Force
+          if ($sourceNotice.PSIsContainer -or $stagedNotice.PSIsContainer -or
+              $sourceNotice.Length -le 0 -or $sourceNotice.Length -gt 32MB -or
+              $stagedNotice.Length -ne $sourceNotice.Length) { throw 'Invalid staged native notice size.' }
+          foreach ($path in @($sourceNotice.FullName, $stagedNotice.FullName)) {
+            if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:SHADOWPLAYER_NATIVE_NOTICES_SHA256) { throw 'Staged native notice hash mismatch.' }
+          }
 
       - name: Build and validate the independent fresh-only installers
         id: fresh_package
@@ -2154,15 +2230,29 @@ jobs:
           $expectedSums = "$msiHash  ShadowPlayer_1.1.1_x64_en-US.msi$lf$setupHash  ShadowPlayer_1.1.1_x64-setup.exe$lf"
           if ($sums -cne $expectedSums) { throw 'Fresh-only checksum file does not match.' }
 
+      - name: Set up pinned Python for installed native desktop verification
+        id: native_test_python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: 3.14.11
+          architecture: x64
+          check-latest: false
+          update-environment: false
+          token: ''
+
       - name: Verify fresh installation and removal
         shell: pwsh
         env:
           ARTIFACT_DIRECTORY: ${{ runner.temp }}/fresh-candidate-${{ matrix.kind }}
           CANDIDATE_KIND: ${{ matrix.kind }}
           MSI_SHA256: ${{ needs.build.outputs.fresh_msi_sha256 }}
+          SHADOWPLAYER_NATIVE_TEST_PYTHON: ${{ steps.native_test_python.outputs.python-path }}
           SETUP_SHA256: ${{ needs.build.outputs.fresh_setup_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $expectedPython = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.14.11/x64/python.exe'))
+          if ($env:SHADOWPLAYER_NATIVE_TEST_PYTHON -ine $expectedPython -or -not (Test-Path -LiteralPath $expectedPython -PathType Leaf) -or
+              -not (Test-Path -LiteralPath 'tests/python/integration/verify_native_desktop.py' -PathType Leaf)) { throw 'Pinned native verification inputs are missing.' }
           & pwsh -NoLogo -NoProfile -NonInteractive -File ./packaging/windows/beta/installer/Test-InstalledCandidate.ps1 `
             -ArtifactDirectory $env:ARTIFACT_DIRECTORY -Kind $env:CANDIDATE_KIND -Scenario fresh `
             -MsiSha256 $env:MSI_SHA256 -SetupSha256 $env:SETUP_SHA256

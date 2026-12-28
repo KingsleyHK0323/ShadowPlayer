@@ -1,3 +1,4 @@
+# Modified by: OpenAI-Codex_FontFix
 # OpenAI-Codex_GitHubREPOManager02
 # Authored by: OpenAI-Codex_LinuxCI
 # Modified by: OpenAI-Codex_GitHubREPOManager02
@@ -16,6 +17,9 @@ on:
       - packaging/linux/**
       - packaging/windows/beta/requirements-build.txt
       - .github/scripts/verify_rust_grid_build.py
+      - .github/scripts/build_native_desktop.py
+      - .github/scripts/test_build_native_desktop.py
+      - .github/desktop/**
       - .github/workflows/linux-beta.yml
   workflow_dispatch:
 
@@ -812,7 +816,7 @@ jobs:
       - windows-exchange
       - linux-xwayland-shell
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
@@ -849,6 +853,12 @@ jobs:
             src/python/shadowplayer_worker/perception/frame_grid_native.py
             tests/python/integration/verify_rust_grid.py
             .github/scripts/verify_rust_grid_build.py
+            .github/scripts/build_native_desktop.py
+            .github/scripts/test_build_native_desktop.py
+            .github/desktop/Cargo.toml
+            src/rust/desktop/Cargo.toml
+            src/rust/desktop/Cargo.lock
+            tests/python/integration/verify_native_desktop.py
             packaging/linux/dependencies.py
             packaging/linux/build.py
             packaging/linux/inventory.py
@@ -1015,10 +1025,16 @@ jobs:
             libxcomposite1 libxfixes3 libxrender1 libxext6 libx11-6 \
             libxft2 libfontconfig1 libfreetype6 libxi6 libxinerama1 \
             libxcursor1 libxrandr2 libxss1 libxkbcommon0 \
+            libxkbcommon-x11-0 libx11-xcb1 libxcb1 libxcb-render0 libxcb-shape0 libxcb-xfixes0 \
+            libwayland-client0 libwayland-cursor0 libwayland-egl1 fonts-dejavu-core \
+            libfontconfig-dev pkg-config libx11-dev libx11-xcb-dev libxkbcommon-dev libwayland-dev \
             file binutils dpkg-dev \
             libc6:amd64 libc-bin:amd64 libgcc-s1:amd64 libstdc++6:amd64 \
             libglib2.0-0t64:amd64 zlib1g:amd64 libssl3t64:amd64 libpng16-16t64:amd64
           verify_ubuntu_indexes
+          command -v pkg-config >/dev/null
+          pkg-config --exists fontconfig x11 x11-xcb xkbcommon wayland-client
+          pkg-config --libs --cflags fontconfig
           [[ -f /usr/bin/xdg-open && ! -L /usr/bin/xdg-open && -x /usr/bin/xdg-open ]]
           printf '%s\n' 'Verified fresh Ubuntu Noble main/universe indexes for the packaging job.'
 
@@ -1153,6 +1169,38 @@ jobs:
             "$previous_dir/ShadowPlayer_1.1.0_amd64.deb" \
             "$previous_dir/ShadowPlayer_1.1.0_linux-x86_64.tar.gz" >> "$GITHUB_OUTPUT"
 
+
+      - name: Check native desktop build helper contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B .github/scripts/test_build_native_desktop.py
+
+      - name: Build the locked native desktop on the hosted Ubuntu runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_JOB" == linux-exchange-package && "$ImageOS" == ubuntu24 ]]
+          python -B .github/scripts/build_native_desktop.py
+
+      - name: Verify native desktop handoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="$RUNNER_TEMP/shadowplayer-package-target/release/shadowplayer-desktop"
+          notice="$RUNNER_TEMP/shadowplayer-native-notices.txt"
+          [[ "$SHADOWPLAYER_NATIVE_DESKTOP" == "$binary" && "$SHADOWPLAYER_NATIVE_NOTICES" == "$notice" ]]
+          [[ "$SHADOWPLAYER_NATIVE_DESKTOP_SHA256" =~ ^[0-9a-f]{64}$ && "$SHADOWPLAYER_NATIVE_NOTICES_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          for path in "$RUNNER_TEMP" "$RUNNER_TEMP/shadowplayer-package-target" "$RUNNER_TEMP/shadowplayer-package-target/release" "$binary" "$notice"; do
+            [[ ! -L "$path" && "$(realpath -e -- "$path")" == "$path" ]]
+          done
+          [[ -f "$binary" && -x "$binary" && -f "$notice" && -s "$notice" ]]
+          (( $(stat --format=%s -- "$notice") <= 32 * 1024 * 1024 ))
+          binary_hash="$(sha256sum -- "$binary")"
+          notice_hash="$(sha256sum -- "$notice")"
+          [[ "${binary_hash%% *}" == "$SHADOWPLAYER_NATIVE_DESKTOP_SHA256" && "${notice_hash%% *}" == "$SHADOWPLAYER_NATIVE_NOTICES_SHA256" ]]
+          IFS= read -r header < "$notice"
+          [[ "$header" == 'ShadowPlayer native desktop — third-party technical notices' ]]
 
       - name: Build the unsigned Linux 1.1.1 packages
         id: package
@@ -1322,6 +1370,12 @@ jobs:
           [[ -f "$icon" && ! -L "$icon" && -s "$icon" ]]
           payload_app="$deb_payload/opt/shadowplayer/ShadowPlayer"
           payload_practice="$deb_payload/opt/shadowplayer/ShadowPlayerPractice"
+          payload_engine="$deb_payload/opt/shadowplayer/ShadowPlayerEngine"
+          payload_notice="$deb_payload/opt/shadowplayer/ThirdPartyNotices/shadowplayer-native-notices.txt"
+          [[ -x "$payload_engine" && ! -L "$payload_engine" && -f "$payload_notice" && ! -L "$payload_notice" ]]
+          [[ "$(sha256sum -- "$payload_app" | cut -d ' ' -f 1)" == "$SHADOWPLAYER_NATIVE_DESKTOP_SHA256" ]]
+          [[ "$(sha256sum -- "$payload_notice" | cut -d ' ' -f 1)" == "$SHADOWPLAYER_NATIVE_NOTICES_SHA256" ]]
+          payload_engine_sha="$(sha256sum -- "$payload_engine" | cut -d ' ' -f 1)"
           [[ -x "$payload_app" && ! -L "$payload_app" && -x "$payload_practice" && ! -L "$payload_practice" ]]
           payload_app_sha="$(sha256sum -- "$payload_app" | cut -d ' ' -f 1)"
           payload_practice_sha="$(sha256sum -- "$payload_practice" | cut -d ' ' -f 1)"
@@ -1380,6 +1434,12 @@ jobs:
                 export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
                 python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_install.py" --executable "$1"
                 python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_practice.py" --bundle-root "$(dirname -- "$1")"
+                native_hash="$(sha256sum -- "$1")"
+                notice_hash="$(sha256sum -- "$(dirname -- "$1")/ThirdPartyNotices/shadowplayer-native-notices.txt")"
+                [[ "${native_hash%% *}" == "$SHADOWPLAYER_NATIVE_DESKTOP_SHA256" && "${notice_hash%% *}" == "$SHADOWPLAYER_NATIVE_NOTICES_SHA256" ]]
+                native_result="$(python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_native_desktop.py" --executable "$1")"
+                printf "%s\n" "$native_result"
+                [[ "$native_result" == NATIVE_DESKTOP_OK ]]
               ' bash "$executable"
           }
           record_inventory installed
@@ -1387,6 +1447,8 @@ jobs:
           [[ "$(sha256sum -- "$fixture" | cut -d ' ' -f 1)" == "$fixture_sha" ]]
           [[ "$(sha256sum -- /opt/shadowplayer/ShadowPlayer | cut -d ' ' -f 1)" == "$payload_app_sha" ]]
           [[ "$(sha256sum -- /opt/shadowplayer/ShadowPlayerPractice | cut -d ' ' -f 1)" == "$payload_practice_sha" ]]
+          [[ -x /opt/shadowplayer/ShadowPlayerEngine && ! -L /opt/shadowplayer/ShadowPlayerEngine ]]
+          [[ "$(sha256sum -- /opt/shadowplayer/ShadowPlayerEngine | cut -d ' ' -f 1)" == "$payload_engine_sha" ]]
           record_inventory launched
           sudo apt-get remove --yes "$package_name"
           if dpkg-query --show --showformat='${Status}' "$package_name" 2>/dev/null | grep -q '^install ok installed$'; then
@@ -1459,6 +1521,12 @@ jobs:
           ( TIMEFORMAT='INSTALL_DURATION_SAMPLE kind=tar seconds=%3R'; time tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$extract_root" )
           app="$extract_root/ShadowPlayer/ShadowPlayer"
           practice="$extract_root/ShadowPlayer/ShadowPlayerPractice"
+          engine="$extract_root/ShadowPlayer/ShadowPlayerEngine"
+          notice="$extract_root/ShadowPlayer/ThirdPartyNotices/shadowplayer-native-notices.txt"
+          [[ -x "$engine" && ! -L "$engine" && -f "$notice" && ! -L "$notice" ]]
+          [[ "$(sha256sum -- "$app" | cut -d ' ' -f 1)" == "$SHADOWPLAYER_NATIVE_DESKTOP_SHA256" ]]
+          [[ "$(sha256sum -- "$notice" | cut -d ' ' -f 1)" == "$SHADOWPLAYER_NATIVE_NOTICES_SHA256" ]]
+          engine_sha="$(sha256sum -- "$engine" | cut -d ' ' -f 1)"
           [[ -x "$app" && ! -L "$app" && -x "$practice" && ! -L "$practice" ]]
           app_sha="$(sha256sum -- "$app" | cut -d ' ' -f 1)"
           practice_sha="$(sha256sum -- "$practice" | cut -d ' ' -f 1)"
@@ -1478,7 +1546,14 @@ jobs:
               export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
               python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_install.py" --executable "$1"
               python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_practice.py" --bundle-root "$(dirname -- "$1")"
+              native_hash="$(sha256sum -- "$1")"
+              notice_hash="$(sha256sum -- "$(dirname -- "$1")/ThirdPartyNotices/shadowplayer-native-notices.txt")"
+              [[ "${native_hash%% *}" == "$SHADOWPLAYER_NATIVE_DESKTOP_SHA256" && "${notice_hash%% *}" == "$SHADOWPLAYER_NATIVE_NOTICES_SHA256" ]]
+              native_result="$(python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_native_desktop.py" --executable "$1")"
+              printf "%s\n" "$native_result"
+              [[ "$native_result" == NATIVE_DESKTOP_OK ]]
             ' bash "$app"
+          [[ -x "$engine" && ! -L "$engine" && "$(sha256sum -- "$engine" | cut -d ' ' -f 1)" == "$engine_sha" ]]
           [[ -x "$practice" && "$(sha256sum -- "$app" | cut -d ' ' -f 1)" == "$app_sha" ]]
           [[ "$(sha256sum -- "$practice" | cut -d ' ' -f 1)" == "$practice_sha" ]]
           [[ "$(sha256sum -- "$fixture" | cut -d ' ' -f 1)" == "$fixture_sha" ]]

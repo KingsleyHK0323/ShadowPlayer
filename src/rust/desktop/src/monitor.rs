@@ -10,6 +10,15 @@ use slint::ComponentHandle;
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
+#[path = "bar_reader.rs"]
+mod bar_reader;
+#[path = "digit_reader.rs"]
+mod digit_reader;
+use bar_reader::BarReader;
+use digit_reader::DigitReader;
+
+// OpenAI-Codex_Readback
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rect { x: u32, y: u32, w: u32, h: u32 }
 
@@ -214,6 +223,73 @@ struct Scope {
     size: Option<(u32, u32)>,
 }
 
+// A stamp identifies the displayed single capture without retaining pixels in a prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadingStamp {
+    generation: u64,
+    frame: u64,
+    serial: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TeachSpec {
+    Bar(Rect, u8),
+    Digits(Rect, String),
+}
+
+fn teach_spec(op: &str, value: &str, size: (u32, u32)) -> Option<TeachSpec> {
+    if value.len() > 64 { return None; }
+    let parts: Vec<_> = value.split(',').collect();
+    if parts.len() != 5 { return None; }
+    let rect = parse_rect(&parts[..4].join(","), size.0, size.1)?;
+    match op {
+        "bar-teach" => {
+            let dir = match parts[4] { "0" => 0, "1" => 1, "2" => 2, "3" => 3, _ => return None };
+            Some(TeachSpec::Bar(rect, dir))
+        }
+        "digits-teach" if (1..=8).contains(&parts[4].len())
+            && parts[4].bytes().all(|b| b.is_ascii_digit()) =>
+            Some(TeachSpec::Digits(rect, parts[4].to_owned())),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct Readers {
+    bar: BarReader,
+    digits: DigitReader,
+    displayed: Option<ReadingStamp>,
+    pending: Option<(ReadingStamp, TeachSpec)>,
+    serial: u64,
+    bar_frame: Option<u64>,
+}
+
+impl Readers {
+    fn hide_frame(&mut self) {
+        self.displayed = None;
+        self.pending = None;
+    }
+
+    fn display(&mut self, generation: u64, frame: u64) -> bool {
+        let Some(serial) = self.serial.checked_add(1) else { return false };
+        self.serial = serial;
+        self.displayed = Some(ReadingStamp { generation, frame, serial });
+        self.pending = None;
+        true
+    }
+
+    fn arm(&mut self, stamp: ReadingStamp, spec: TeachSpec) {
+        self.pending = Some((stamp, spec));
+    }
+
+    fn confirm(&mut self, stamp: ReadingStamp, spec: &TeachSpec) -> bool {
+        if self.pending.as_ref().is_some_and(|(s, p)| *s == stamp && p == spec) {
+            self.pending = None;
+            true
+        } else { false }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Request { Sources(u64), Authorize(u64), Frame(u64) }
 
@@ -240,6 +316,7 @@ pub struct Monitor {
     frame_gaps: u64,
     paint_skips: u64,
     last_frame: Option<u64>,
+    readers: Readers,
 }
 
 impl Default for Monitor {
@@ -252,6 +329,7 @@ impl Default for Monitor {
             authorized: false, live: false, once: false, details: false,
             image_size: None, previous: None, pending_preview: None, last_preview_ns: None,
             last_grid: None, frame_gaps: 0, paint_skips: 0, last_frame: None,
+            readers: Readers::default(),
         }
     }
 }
@@ -262,6 +340,7 @@ impl Monitor {
     }
 
     fn invalidate(&mut self, ui: &DeskWindow, clear_sources: bool) {
+        self.clear_readers(ui);
         self.generation = self.generation.saturating_add(1);
         self.cadence.stop();
         self.authorized = false;
@@ -333,6 +412,133 @@ impl Monitor {
         self.scope = Scope::default();
     }
 
+    fn clear_readers(&mut self, ui: &DeskWindow) {
+        self.readers = Readers::default();
+        let desk = ui.global::<Desk>();
+        desk.set_reading_ready(false);
+        desk.set_reading_result("".into());
+    }
+
+    fn hide_reading_frame(&mut self, ui: &DeskWindow) {
+        self.readers.hide_frame();
+        let desk = ui.global::<Desk>();
+        desk.set_reading_ready(false);
+        desk.set_reading_result("".into());
+    }
+
+    // The existing preview owns the pixels. The confirmation stores only a
+    // stamp and the selection; scope changes invalidate all reader state.
+    fn reading_context(&self, ui: &DeskWindow) -> Option<(ReadingStamp, (u32, u32), Vec<Rect>)> {
+        let stamp = self.readers.displayed?;
+        let (size, rgb) = self.previous.as_ref()?;
+        let source = self.scope.size?;
+        if !self.authorized || self.live || self.once || ui.global::<Desk>().get_page() != 1
+            || stamp.generation != self.generation || Some(stamp.frame) != self.last_frame
+            || Some(*size) != self.image_size || rgb.len() != (size.0 as usize) * (size.1 as usize) * 3
+        { return None; }
+        let masks = self.scope.masks.iter().map(|&r| projected_mask(r, source, *size))
+            .collect::<Option<Vec<_>>>()?;
+        Some((stamp, *size, masks))
+    }
+
+    fn reading_refused(&mut self, ui: &DeskWindow) {
+        self.clear_readers(ui);
+        let desk = ui.global::<Desk>();
+        desk.set_reading_result(tr(desk.get_lang(),
+            "Cannot read reliably. Capture a new single frame, then select and teach the complete bar or digit strip.",
+            "Cannot read reliably. Capture a new single frame, then select and teach the complete bar or digit strip.",
+            "無法可靠讀取。請重新擷取單幀，再選取完整進度條或數字列教學。",
+            "無法可靠讀取。請重新擷取單幀，再選取完整進度條或數字列教學。",
+            "无法可靠读取。请重新捕获单帧，再选择完整进度条或数字条教学。"));
+    }
+
+    fn reading_action(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) {
+        if op == "readers-clear" {
+            if value.is_empty() { self.clear_readers(ui); }
+            return;
+        }
+        let Some((stamp, size, masks)) = self.reading_context(ui) else {
+            // A late confirmation must never clear a newer selection or calibration.
+            if !confirmed { self.reading_refused(ui); }
+            return;
+        };
+        let desk = ui.global::<Desk>();
+        if op == "bar-teach" || op == "digits-teach" {
+            let Some(spec) = teach_spec(op, value, size) else {
+                if !confirmed { self.reading_refused(ui); }
+                return;
+            };
+            let rect = match &spec { TeachSpec::Bar(r, _) | TeachSpec::Digits(r, _) => *r };
+            if masks.iter().any(|&mask| rect.intersect(mask).is_some()) {
+                if !confirmed { self.reading_refused(ui); }
+                return;
+            }
+            if !confirmed {
+                self.readers.arm(stamp, spec);
+                let lang = desk.get_lang();
+                desk.set_prompt(tr(lang, "Confirm reading sample?", "Confirm reading sample?",
+                    "確認讀值樣本？", "確認讀值樣本？", "确认读值样本？"));
+                let detail = match &spec {
+                    TeachSpec::Bar(_, _) => tr(lang,
+                        "Confirm the fill start and background end in this direction. No new capture is started.",
+                        "Confirm the fill start and background end in this direction. No new capture is started.",
+                        "請確認此方向的起點為填滿色、終點為背景色。不會開始新擷取。",
+                        "請確認此方向的起點為填滿色、終點為背景色。不會開始新擷取。",
+                        "请确认此方向的起点为填充色、终点为背景色。不会开始新捕获。"),
+                    TeachSpec::Digits(_, _) => tr(lang,
+                        "Confirm the exact digits shown in the selected strip. No new capture is started.",
+                        "Confirm the exact digits shown in the selected strip. No new capture is started.",
+                        "請確認所選數字列顯示的完整數字。不會開始新擷取。",
+                        "請確認所選數字列顯示的完整數字。不會開始新擷取。",
+                        "请确认所选数字条显示的完整数字。不会开始新捕获。"),
+                };
+                desk.set_prompt_detail(format!("{}\n{}", detail, value).into());
+                desk.set_confirm_label(tr(lang, "Teach", "Teach", "教學", "教學", "教学"));
+                desk.set_confirming(true);
+                return;
+            }
+            if !self.readers.confirm(stamp, &spec) { return; }
+            let Some((_, frame)) = self.previous.as_ref() else { return };
+            let rgb = frame.as_slice();
+            let mask_boxes: Vec<_> = masks.iter().map(|r| [r.x, r.y, r.w, r.h]).collect();
+            let result = match spec {
+                TeachSpec::Bar(r, direction) => self.readers.bar.calibrate(
+                    rgb, size.0, size.1, [r.x, r.y, r.w, r.h], &mask_boxes, direction, true
+                ).map(|_| { self.readers.bar_frame = Some(stamp.serial); }),
+                TeachSpec::Digits(r, digits) => self.readers.digits.teach(
+                    rgb, size.0, size.1, [r.x, r.y, r.w, r.h], &mask_boxes,
+                    &digits, true, stamp.serial),
+            };
+            if result.is_err() { self.reading_refused(ui); }
+            else {
+                desk.set_reading_result(tr(desk.get_lang(),
+                    "Sample taught. Capture another single frame before reading.",
+                    "Sample taught. Capture another single frame before reading.",
+                    "已教導樣本。讀值前請再擷取一張單幀。",
+                    "已教導樣本。讀值前請再擷取一張單幀。",
+                    "已教学样本。读值前请再捕获一张单帧。"));
+            }
+            return;
+        }
+        if !value.is_empty() || confirmed { return; }
+        self.readers.pending = None;
+        desk.set_reading_result("".into());
+        let Some((_, frame)) = self.previous.as_ref() else { return };
+        let rgb = frame.as_slice();
+        let mask_boxes: Vec<_> = masks.iter().map(|r| [r.x, r.y, r.w, r.h]).collect();
+        let result = match op {
+            "bar-read" if self.readers.bar_frame.is_some_and(|n| stamp.serial > n) =>
+                self.readers.bar.read(rgb, size.0, size.1, &mask_boxes)
+                    .map(|n| format!("{}.{:01}%", n / 10, n % 10)),
+            "digits-read" => self.readers.digits.read(rgb, size.0, size.1, &mask_boxes, stamp.serial),
+            _ => Err("frame"),
+        };
+        match result {
+            Ok(text) => desk.set_reading_result(text.into()),
+            Err(_) => self.reading_refused(ui),
+        }
+    }
+
     fn prompt(&self, ui: &DeskWindow) {
         let desk = ui.global::<Desk>();
         let lang = desk.get_lang();
@@ -359,6 +565,7 @@ impl Monitor {
 
     fn start_capture(&mut self, ui: &DeskWindow, live: bool) {
         if !self.authorized || self.busy() || self.live || self.once { return; }
+        if live { self.clear_readers(ui); } else { self.hide_reading_frame(ui); }
         self.generation = self.generation.saturating_add(1);
         self.cadence.start(self.generation, self.now());
         self.last_frame = None;
@@ -407,10 +614,14 @@ impl Monitor {
 
     pub fn handle(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) -> bool {
         if !matches!(op, "sources" | "source" | "authorize" | "revoke" | "details"
-            | "region" | "mask" | "capture") { return false; }
+            | "region" | "mask" | "capture" | "bar-teach" | "digits-teach"
+            | "bar-read" | "digits-read" | "readers-clear") { return false; }
         let desk = ui.global::<Desk>();
+        if op == "readers-clear" { self.reading_action(ui, op, value, confirmed); return true; }
         if desk.get_page() != 1 { return true; }
         match op {
+            "bar-teach" | "digits-teach" | "bar-read" | "digits-read" =>
+                self.reading_action(ui, op, value, confirmed),
             "sources" if value.is_empty() => {
                 self.invalidate(ui, true);
                 if !self.submit("monitor_sources", json!({}), Request::Sources(self.generation)) {
@@ -606,6 +817,13 @@ impl Monitor {
                 if let Some(grid) = result.grid.as_ref() { self.last_grid = Some(grid.clone()); }
                 let once = self.once;
                 self.paint(ui, once);
+                if once {
+                    if self.pending_preview.is_some() || !self.readers.display(self.generation, done.frame) {
+                        self.failed(ui); return;
+                    }
+                    desk.set_reading_ready(true);
+                    desk.set_reading_result("".into());
+                }
                 let now = self.now();
                 let report = self.cadence.take_stats(now);
                 if once || report.is_some() {
@@ -683,5 +901,61 @@ mod tests {
         assert_eq!(grid[1].changed, 1);
         assert_eq!(projected_mask(Rect { x: 1, y: 0, w: 1, h: 1 }, (4, 1), (2, 1)),
             Some(Rect { x: 0, y: 0, w: 1, h: 1 }));
+    }
+}
+
+#[cfg(test)]
+mod reading_tests {
+    use super::*;
+
+    #[test]
+    fn selections_require_exact_ascii_and_preserve_leading_zeroes() {
+        assert!(matches!(teach_spec("digits-teach", "0,0,40,8,0012", (40, 8)),
+            Some(TeachSpec::Digits(_, s)) if s == "0012"));
+        assert!(teach_spec("digits-teach", "0,0,40,8,１２", (40, 8)).is_none());
+        assert!(teach_spec("bar-teach", "0,0,40,8,4", (40, 8)).is_none());
+        assert!(teach_spec("bar-teach", "0,0,41,8,0", (40, 8)).is_none());
+    }
+
+    #[test]
+    fn confirmation_is_one_shot_and_bound_to_the_displayed_frame() {
+        let mut readers = Readers::default();
+        assert!(readers.display(2, 7));
+        let stamp = readers.displayed.unwrap();
+        let spec = teach_spec("bar-teach", "0,0,40,8,0", (40, 8)).unwrap();
+        readers.arm(stamp, spec.clone());
+        let other = teach_spec("bar-teach", "0,0,40,8,1", (40, 8)).unwrap();
+        assert!(!readers.confirm(stamp, &other));
+        assert!(!readers.confirm(ReadingStamp { generation: 3, ..stamp }, &spec));
+        assert!(readers.confirm(stamp, &spec));
+        assert!(!readers.confirm(stamp, &spec));
+        readers.arm(stamp, spec.clone());
+        readers.hide_frame();
+        assert!(readers.display(3, 8));
+        assert!(!readers.confirm(readers.displayed.unwrap(), &spec));
+    }
+
+    #[test]
+    fn confirmed_bar_uses_distinct_single_frames() {
+        let mut rgb = vec![0u8; 40 * 8 * 3];
+        for y in 0..8 {
+            for x in 0..40 {
+                let i = (y * 40 + x) * 3;
+                rgb[i..i + 3].copy_from_slice(if x < 20 { &[240, 32, 16] } else { &[8, 16, 32] });
+            }
+        }
+        let mut readers = Readers::default();
+        assert!(readers.display(1, 10));
+        let stamp = readers.displayed.unwrap();
+        let spec = teach_spec("bar-teach", "0,0,40,8,0", (40, 8)).unwrap();
+        readers.arm(stamp, spec.clone());
+        assert!(readers.confirm(stamp, &spec));
+        assert_eq!(readers.bar.calibrate(&rgb, 40, 8, [0, 0, 40, 8], &[], 0, true), Ok(500));
+        readers.bar_frame = Some(stamp.serial);
+        assert!(!readers.bar_frame.is_some_and(|n| stamp.serial > n));
+        readers.hide_frame();
+        assert!(readers.display(2, 11));
+        assert!(readers.displayed.unwrap().serial > readers.bar_frame.unwrap());
+        assert_eq!(readers.bar.read(&rgb, 40, 8, &[]), Ok(500));
     }
 }

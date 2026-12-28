@@ -2,6 +2,7 @@
 # OpenAI-Codex
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_SourceCode05
+# OpenAI-Codex_SourceCode03: verify the native desktop and engine identities.
 # OpenAI-Codex_SourceCode02: Verify fresh-only and upgrade packages independently.
 [CmdletBinding()]
 param(
@@ -554,6 +555,9 @@ try {
         }
         if ([string]$expected.path -ceq 'ShadowPlayer.exe') {
             Assert-CandidatePeIdentity -Path $candidateFile.FullName -Description 'ShadowPlayer'
+        }
+        if ([string]$expected.path -ceq 'ShadowPlayerEngine.exe') {
+            Assert-CandidatePeIdentity -Path $candidateFile.FullName -Description 'ShadowPlayer Engine'
         }
         if ([string]$expected.path -ceq 'ShadowPlayerPractice.exe') {
             Assert-CandidatePeIdentity -Path $candidateFile.FullName -Description 'ShadowPlayer Practice'

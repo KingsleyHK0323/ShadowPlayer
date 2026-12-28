@@ -75,8 +75,8 @@ component ConfirmationPage inherits Rectangle {
         }
         confirm_scroll := ScrollView {
             vertical-stretch: 1;
-            viewport-width: self.width;
-            viewport-height: max(self.height, confirm_text.preferred-height);
+            content-width: self.width;
+            content-height: max(self.height, confirm_text.preferred-height);
             confirm_text := VerticalLayout {
                 width: confirm_scroll.width;
                 height: self.preferred-height;
@@ -168,8 +168,8 @@ component AboutPage inherits Rectangle {
 component DeskContent inherits Rectangle {
     background: #0c1014;
     if Desk.page == 0: home_scroll := ScrollView {
-        viewport-width: self.width;
-        viewport-height: max(self.height, home_content.preferred-height);
+        content-width: self.width;
+        content-height: max(self.height, home_content.preferred-height);
         home_content := HomePage {
             width: home_scroll.width;
             height: self.preferred-height;
@@ -217,9 +217,7 @@ export component DeskWindow inherits Window {
     min-height: 480px;
     background: #0c1014;
     // The platform window keeps its native decorations.
-    changed active => {
-        if (!root.active) { Desk.action("blur", ""); }
-    }
+    // Window focus changes are handled by the native host.
     property <bool> confirming: Desk.confirming;
     property <bool> workspace-allowed: Desk.consented && !Desk.reset-required;
     changed confirming => {
@@ -334,4 +332,4 @@ export component DeskWindow inherits Window {
     init => { if (!Desk.confirming) { shell_focus.focus(); } }
     property <bool> language_open: false;
 }
-// OpenAI-Codex_Design01
+// OpenAI-Codex_DesignFix01

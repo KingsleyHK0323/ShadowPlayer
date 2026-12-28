@@ -5,6 +5,7 @@ installation remains responsible for exercising Windows Installer itself.
 """
 
 # OpenAI-Codex_SourceCode04, OpenAI-Codex_snapshot111_qa
+# OpenAI-Codex_SourceCode03: check the installed native desktop acceptance contract.
 
 import json
 from pathlib import Path
@@ -244,6 +245,39 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
         ):
             self.assertIn(evidence, self.installed)
         self.assertIn("Test-UnknownRelatedUpgradeRefusal", self.installed)
+
+    def test_installed_native_desktop_is_verified_without_tk_children(self):
+        self.assertIn("ShadowPlayerEngine.exe", self.installed)
+        self.assertIn("ShadowPlayer Engine", self.installed)
+        self.assertIn("Test-InstalledNativeDesktop -ExecutablePath $guiPath", self.installed)
+        self.assertIn("verify_native_desktop.py", self.installed)
+        self.assertIn("NATIVE_DESKTOP_OK", self.installed)
+        self.assertIn("NativeClientProof]::Capture", self.installed)
+        self.assertIn("Confirm-InstalledClientResize", self.installed)
+        self.assertIn("PW_CLIENTONLY", self.installed)
+        self.assertNotIn("::HasMappedTkContent(", self.installed)
+        self.assertIn("Set-InstalledFixtureOwner", self.installed)
+        self.assertIn("SetSecurityInfo", self.installed)
+        self.assertIn("Test-InstalledUnknownProfileRefusal", self.installed)
+        self.assertIn("99.0.0", self.installed)
+        self.assertIn("Unknown synthetic profile data changed", self.installed)
+        self.assertIn("Fixture owner did not match the current token", self.installed)
+        self.assertIn("ShadowPlayerEngine.exe", self.validation)
+        self.assertIn("shadowplayer-native-notices.txt", self.pins)
+        self.assertIn("33554432", self.pins)
+
+    def test_isolated_profile_uses_verified_read_only_contract(self):
+        # OpenAI-Codex_WindowsTokenFix: both token types must use an isolated profile.
+        for evidence in (
+            "VerifyIsolatedToken", "SHGetFolderPathW", "GetTokenInformation",
+            "processIdentity.User", "currentIdentity.User", "FixedLocalPath",
+            "The synthetic profile is not isolated from local application data.",
+            "-KnownReceipt", "profile_check", "profile_accept", "profile_preferences",
+            "profile_updates", "profile_forget", "Synthetic profile access was not refused.",
+            "The isolated read-only profile did not report the expected state.",
+        ):
+            self.assertIn(evidence, self.installed)
+        self.assertNotIn("IsStandardToken()", self.installed)
 
     def test_fresh_only_remains_explicit_and_full_mode_requires_all(self):
         self.assertIn("DefaultParameterSetName = 'Upgrade'", self.build)

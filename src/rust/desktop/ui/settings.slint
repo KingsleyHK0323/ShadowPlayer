@@ -117,12 +117,13 @@ export component SettingsPage inherits Rectangle {
     changed saved-full => { root.full-draft = "\{root.saved-full}"; }
     property <float> key-value: root.key-draft.to-float();
     property <float> full-value: root.full-draft.to-float();
+    // OpenAI-Codex_native111_focus: Require canonical whole-number input.
     property <bool> valid-rates: root.key-value >= 30 && root.key-value <= 360
         && root.full-value >= 30 && root.full-value <= root.key-value
-        && root.key-value == (root.key-value as int)
-        && root.full-value == (root.full-value as int)
-        && root.key-draft == "\{root.key-value as int}"
-        && root.full-draft == "\{root.full-value as int}";
+        && root.key-value == floor(root.key-value)
+        && root.full-value == floor(root.full-value)
+        && root.key-draft == "\{floor(root.key-value)}"
+        && root.full-draft == "\{floor(root.full-value)}";
 
     scroll := ScrollView {
         width: parent.width;
@@ -207,7 +208,7 @@ export component SettingsPage inherits Rectangle {
                 SettingsAction {
                     caption: Desk.tx("Apply custom rates", "Apply custom rates", "套用自訂速率", "套用自訂速率", "应用自定义速率");
                     available: root.valid-rates;
-                    activated => { Desk.action("rates", "\{root.key-value as int},\{root.full-value as int}"); }
+                    activated => { Desk.action("rates", "\{root.key-draft},\{root.full-draft}"); }
                 }
             }
             Rectangle { height: 1px; background: #26323b; }

@@ -1106,7 +1106,8 @@ class DebianPythonSymbolWarningTests(unittest.TestCase):
         dependencies, _diagnostic, _comparisons = self.run_readline_diversion(keep_dependency=False)
         (self.app_root / "LICENSE").write_bytes(b"license fixture")
         members = "\n".join((
-            "./opt/shadowplayer/ShadowPlayer", "./opt/shadowplayer/ShadowPlayerPractice",
+            "./opt/shadowplayer/ShadowPlayer", "./opt/shadowplayer/ShadowPlayerEngine",
+            "./opt/shadowplayer/ShadowPlayerPractice",
             "./opt/shadowplayer/_internal/", "./usr/bin/shadowplayer -> /opt/shadowplayer/ShadowPlayer",
             "./usr/share/applications/shadowplayer.desktop",
         ))
@@ -1331,6 +1332,62 @@ class ReadelfDynamicSymbolTests(unittest.TestCase):
         self.assertEqual(readelf.call_args.kwargs["env"]["LC_ALL"], "C")
 
 
+class NativeLinuxPackagingTests(unittest.TestCase):
+    """Check the staged native inputs and archive modes using synthetic files."""
+
+    def test_native_stage_requires_fixed_paths_valid_elf_and_bounded_notice(self):
+        with tempfile.TemporaryDirectory() as raw:
+            runner = Path(raw).resolve()
+            release = runner / "shadowplayer-package-target" / "release"
+            release.mkdir(parents=True)
+            desktop = release / "shadowplayer-desktop"
+            header = bytearray(64)
+            header[:6] = b"\x7fELF\x02\x01"
+            header[16:20] = b"\x03\x00\x3e\x00"
+            desktop.write_bytes(header)
+            notice = runner / "shadowplayer-native-notices.txt"
+            notice.write_text("ShadowPlayer native desktop — third-party technical notices\nSynthetic notices.\n", encoding="utf-8", newline="\n")
+            app = runner / "app"
+            (app / "ThirdPartyNotices").mkdir(parents=True)
+            env = {"SHADOWPLAYER_NATIVE_DESKTOP": str(desktop), "SHADOWPLAYER_NATIVE_NOTICES": str(notice),
+                   "SHADOWPLAYER_NATIVE_DESKTOP_SHA256": hashlib.sha256(header).hexdigest(),
+                   "SHADOWPLAYER_NATIVE_NOTICES_SHA256": hashlib.sha256(notice.read_bytes()).hexdigest()}
+            with patch.dict(os.environ, env):
+                with patch.dict(os.environ, {"SHADOWPLAYER_NATIVE_DESKTOP": str(runner / "other")}):
+                    with self.assertRaises(linux_build.LinuxBuildError):
+                        linux_build._stage_native_desktop(app, runner)
+                with patch.object(linux_build, "MAX_NATIVE_NOTICE_BYTES", 4):
+                    with self.assertRaises(linux_build.LinuxBuildError):
+                        linux_build._stage_native_desktop(app, runner)
+                for key in ("SHADOWPLAYER_NATIVE_DESKTOP_SHA256", "SHADOWPLAYER_NATIVE_NOTICES_SHA256"):
+                    with patch.dict(os.environ, {key: "0" * 64}):
+                        with self.assertRaises(linux_build.LinuxBuildError):
+                            linux_build._stage_native_desktop(app, runner)
+                desktop.write_bytes(b"not an ELF")
+                with self.assertRaises(linux_build.LinuxBuildError):
+                    linux_build._stage_native_desktop(app, runner)
+                desktop.write_bytes(header)
+                linux_build._stage_native_desktop(app, runner)
+            self.assertEqual((app / "ShadowPlayer").read_bytes(), header)
+            self.assertEqual((app / "ThirdPartyNotices" / linux_build.NATIVE_NOTICE_NAME).read_bytes(),
+                             notice.read_bytes())
+
+    def test_tar_records_all_three_launchers_as_executable(self):
+        import tarfile
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            app = root / "app"
+            app.mkdir()
+            names = ("ShadowPlayer", "ShadowPlayerEngine", "ShadowPlayerPractice")
+            for name in names:
+                (app / name).write_bytes(b"synthetic")
+            archive = root / "payload.tar.gz"
+            linux_build._write_tarball(app, archive)
+            with tarfile.open(archive, "r:gz") as payload:
+                for name in names:
+                    self.assertEqual(payload.getmember("ShadowPlayer/" + name).mode, 0o755)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1339,3 +1396,5 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_DualFix07_SC04
 # Signature: OpenAI-Codex_Snapshot102_SC04
 # Signature: OpenAI-Codex_SourceCode04_Snap110Linux01
+
+# Signature: OpenAI-Codex_LinuxPack

@@ -2,6 +2,12 @@
 
 Snapshot 1.1.1 is an unpublished source-development candidate. Its goal is fresh installation and automatic replacement of recognized same-account versions, including the published 1.1.0. The published 1.1.0 Windows EXE and MSI are fresh-only. The 1.1.0 payload and build details below are retained as baseline documentation. <!-- OpenAI-Codex_snapshot111_docs -->
 
+## Snapshot 1.1.1 candidate payload
+
+The unpublished candidate stages the native Rust and Slint desktop as ShadowPlayer.exe, the Python engine as ShadowPlayerEngine.exe, and the Practice helper as ShadowPlayerPractice.exe. The desktop starts the fixed sibling engine on demand through local pipes. The engine does not open the former Tk interface. The payload also includes _internal, LICENSE and ThirdPartyNotices, including shadowplayer-native-notices.txt.
+
+The hosted build must stage the verified native desktop and generated notices using their recorded SHA-256 values. Package and installed checks must verify all three executable identities and the notice. Published Snapshot 1.1.0 remains fresh-install only. Candidate upgrade and full acceptance checks are pending. The 1.1.0 payload and historical entry behavior below describe the published baseline. <!-- OpenAI-Codex_native111_packdocs -->
+
 ## Payload layout
 
 The payload directory is `ShadowPlayer_1.1.0_x64`. It contains `ShadowPlayer.exe`, `ShadowPlayerPractice.exe`, `_internal`, `LICENSE`, and `ThirdPartyNotices`. The GUI executable has no console window. The practice child uses a console for its private bounded protocol and is not a shortcut target.

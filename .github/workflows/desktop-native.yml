@@ -1,3 +1,5 @@
+# Modified by: OpenAI-Codex_FontFix
+# Modified by: OpenAI-Codex_LayoutCI
 # Modified by: OpenAI-Codex_GitHubREPOManager02
 # Authored by: OpenAI-Codex_native111_platform
 name: Native desktop acceptance
@@ -206,7 +208,11 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb xauth libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 libfontconfig1 fonts-noto-cjk
+          sudo apt-get install -y --no-install-recommends xvfb xauth libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 libfontconfig1 fonts-noto-cjk \
+            libfontconfig-dev pkg-config libx11-dev libx11-xcb-dev libxkbcommon-dev libwayland-dev
+          command -v pkg-config >/dev/null
+          pkg-config --exists fontconfig x11 x11-xcb xkbcommon wayland-client
+          pkg-config --libs --cflags fontconfig
       - name: Fetch locked crates
         working-directory: src/rust/desktop
         shell: pwsh
@@ -221,6 +227,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Release tests failed.' }
           & cargo build --release --locked --offline
           if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
+          # OpenAI-Codex_LayoutCI
+          & cargo build --release --locked --offline --example layout_probe
+          if ($LASTEXITCODE -ne 0) { throw 'Layout probe build failed.' }
       - name: Check and smoke-test on Linux
         if: ${{ runner.os == 'Linux' }}
         shell: bash
@@ -265,5 +274,57 @@ jobs:
             foreach ($scale in @('1', '1.25', '1.5', '2')) {
               $env:SLINT_SCALE_FACTOR = $scale
               Invoke-DesktopCheck '--smoke-test' $scale
+            }
+          } finally { $env:SLINT_SCALE_FACTOR = $previousScale }
+
+      - name: Verify layout at each Linux scale
+        if: ${{ runner.os == 'Linux' }}
+        shell: bash
+        env:
+          SLINT_BACKEND: winit-software
+        run: |
+          set -euo pipefail
+          # OpenAI-Codex_LayoutCI
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_ARCH" == X64 ]]
+          [[ "$GITHUB_JOB" == native && "$CARGO_TARGET_DIR" == "$RUNNER_TEMP/shadowplayer-desktop-target" ]]
+          probe="$CARGO_TARGET_DIR/release/examples/layout_probe"
+          [[ -f "$probe" && -x "$probe" && ! -L "$probe" ]]
+          for scale in 1 1.25 1.5 2; do
+            printf 'Layout probe scale=%s\n' "$scale"
+            SLINT_SCALE_FACTOR="$scale" timeout --signal=TERM --kill-after=5s 120s \
+              xvfb-run -a -s '-screen 0 2560x1600x24' "$probe" --scale "$scale"
+          done
+
+      - name: Verify layout at each Windows scale
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        env:
+          SLINT_BACKEND: winit-software
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # OpenAI-Codex_LayoutCI
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+              $env:RUNNER_ARCH -cne 'X64' -or $env:GITHUB_JOB -cne 'native' -or
+              [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) -ine [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'shadowplayer-desktop-target'))) {
+            throw 'Unexpected layout probe runner or target.'
+          }
+          $probe = Join-Path $env:CARGO_TARGET_DIR 'release/examples/layout_probe.exe'
+          $item = Get-Item -LiteralPath $probe -Force
+          if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid layout probe.' }
+          $previousScale = $env:SLINT_SCALE_FACTOR
+          try {
+            foreach ($scale in @('1', '1.25', '1.5', '2')) {
+              Write-Output "Layout probe scale=$scale"
+              $env:SLINT_SCALE_FACTOR = $scale
+              $process = Start-Process -FilePath $probe -ArgumentList @('--scale', $scale) -PassThru -NoNewWindow
+              try {
+                $null = $process.Handle
+                if (-not $process.WaitForExit(120000)) {
+                  $process.Kill()
+                  $null = $process.WaitForExit(5000)
+                  throw "Layout probe timed out at scale $scale."
+                }
+                if ($process.ExitCode -ne 0) { throw "Layout probe failed at scale $($scale): $($process.ExitCode)" }
+              } finally { $process.Dispose() }
             }
           } finally { $env:SLINT_SCALE_FACTOR = $previousScale }

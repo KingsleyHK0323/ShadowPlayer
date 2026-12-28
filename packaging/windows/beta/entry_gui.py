@@ -1,4 +1,5 @@
-"""Frozen GUI entry with a side-effect-free self-check."""
+# OpenAI-Codex_SourceCode01_native111_windows_pack
+"""Console engine entry with a side-effect-free offline self-check."""
 
 from __future__ import annotations
 
@@ -212,7 +213,7 @@ def _runtime_self_check(
         bundle_root = host.parent
         internal = Path(internal_root).resolve(strict=True)
         expected_internal = (bundle_root / "_internal").resolve(strict=True)
-        if (host.name.casefold() != "shadowplayer.exe" or not host.is_file()
+        if (host.name.casefold() != "shadowplayerengine.exe" or not host.is_file()
                 or internal != expected_internal or not internal.is_dir()):
             return False
         child = bundle_root / "ShadowPlayerPractice.exe"
@@ -239,11 +240,23 @@ def _runtime_self_check(
             "readme.txt", "python-license", "tcl-9.0.5-license.terms",
             "tk-9.0.5-license.terms", "pillow-notice", "pyinstaller-notice",
         )
-        if any(not any(token in name for name in notice_names)
-               for token in required_notice_tokens):
+        if ("shadowplayer-native-notices.txt" not in notice_names
+                or any(not any(token in name for name in notice_names)
+                       for token in required_notice_tokens)):
             return False
         total_notice_size = 0
         for notice in notice_files:
+            if notice.name == "shadowplayer-native-notices.txt":
+                if not _regular_file(notice, limit=32 * 1024 * 1024):
+                    return False
+                raw = notice.read_bytes()
+                if (not raw.startswith("ShadowPlayer native desktop — third-party technical notices\n".encode("utf-8"))
+                        or not raw.endswith(b"\n") or raw.endswith((b" \n", b"\t\n", b"\n\n"))
+                        or b"\r" in raw or b"\0" in raw
+                        or b"Selected Slint licensing reference: LicenseRef-Slint-Royalty-free-2.0\n" not in raw):
+                    return False
+                raw.decode("utf-8", errors="strict")
+                continue
             if not _regular_file(notice, limit=2 * 1024 * 1024):
                 return False
             total_notice_size += notice.stat().st_size
@@ -260,6 +273,13 @@ def _runtime_self_check(
         return False
 
     required_modules = (
+        "shadowplayer_worker.app.native_engine",
+        "shadowplayer_worker.app.native_profile",
+        "shadowplayer_worker.app.native_workspace",
+        "shadowplayer_worker.app.native_monitor",
+        "shadowplayer_worker.app.native_devices",
+        "shadowplayer_worker.app.native_update",
+        "shadowplayer_worker.app.upgrade_reset",
         "shadowplayer_worker.app.scope_preview",
         "shadowplayer_worker.app.display_language",
         "shadowplayer_worker.app.display_language_ui",
@@ -297,6 +317,14 @@ def _runtime_self_check(
     )
     try:
         modules = {name: importer(name) for name in required_modules}
+        native_contract = {
+            "native_engine": "run_engine", "native_profile": "NativeProfile",
+            "native_workspace": "NativeWorkspace", "native_monitor": "NativeMonitor",
+            "native_devices": "NativeDevices", "native_update": "NativeUpdate",
+        }
+        if any(not callable(getattr(modules[f"shadowplayer_worker.app.{name}"], member, None))
+               for name, member in native_contract.items()):
+            return False
         scope_module = modules["shadowplayer_worker.app.scope_preview"]
         language_module = modules["shadowplayer_worker.app.display_language"]
         choices_module = modules["shadowplayer_worker.app.display_choices"]
@@ -396,15 +424,14 @@ def main(argv=None) -> int:
     arguments = sys.argv[1:] if argv is None else list(argv)
     if arguments in (["--check"], ["--self-check"]):
         return 0 if _runtime_self_check() else 2
-    if arguments:
-        return 2
-
-    if getattr(sys, "frozen", False) and not _native_grid_is_ready():
-        raise RuntimeError("ShadowPlayer native frame grid is unavailable.")
-    from shadowplayer_worker.app.scope_preview import main as launch_app
-
-    launch_app([])
-    return 0
+    if arguments == ["--native-engine"]:
+        try:
+            from shadowplayer_worker.app.native_engine import run_engine
+        except (ImportError, AttributeError):
+            return 2
+        return run_engine()
+    # The console helper never starts the legacy Tk interface.
+    return 2
 
 
 if __name__ == "__main__":

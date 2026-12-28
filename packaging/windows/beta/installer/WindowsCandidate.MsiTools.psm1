@@ -1,5 +1,6 @@
 # OpenAI-Codex
 # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_SourceCode03
 Set-StrictMode -Version Latest
 
 function Assert-GitHubHostedWindows {
@@ -250,18 +251,23 @@ function Assert-PayloadMatchesManifest {
     $entries = @($Manifest.Data.files)
     if ($physical.Count -ne $entries.Count) { throw 'Payload file count does not exactly match the external manifest.' }
     $rootEntries = @(Get-ChildItem -LiteralPath $root -Force)
-    $expectedRootEntries = @('ShadowPlayer.exe','ShadowPlayerPractice.exe','LICENSE','_internal','ThirdPartyNotices')
-    if ($rootEntries.Count -ne $expectedRootEntries.Count) { throw 'Payload root must contain exactly the two executables, LICENSE, _internal, and ThirdPartyNotices.' }
+    $expectedRootEntries = @('ShadowPlayer.exe','ShadowPlayerEngine.exe','ShadowPlayerPractice.exe','LICENSE','_internal','ThirdPartyNotices')
+    if ($rootEntries.Count -ne $expectedRootEntries.Count) { throw 'Payload root must contain exactly the three executables, LICENSE, _internal, and ThirdPartyNotices.' }
     foreach ($requiredName in $expectedRootEntries) {
         if (-not (@($rootEntries | Where-Object { $_.Name -ceq $requiredName }).Count -eq 1)) { throw "Required payload root entry is missing or has incorrect casing: $requiredName" }
     }
-    foreach ($expectedType in @(@('ShadowPlayer.exe','File'),@('ShadowPlayerPractice.exe','File'),@('LICENSE','File'),@('_internal','Directory'),@('ThirdPartyNotices','Directory'))) {
+    foreach ($expectedType in @(@('ShadowPlayer.exe','File'),@('ShadowPlayerEngine.exe','File'),@('ShadowPlayerPractice.exe','File'),@('LICENSE','File'),@('_internal','Directory'),@('ThirdPartyNotices','Directory'))) {
         $item = Get-Item -LiteralPath (Join-Path $root $expectedType[0]) -Force
         if ($expectedType[1] -eq 'File' -and $item.PSIsContainer) { throw "Payload root entry must be a file: $($expectedType[0])" }
         if ($expectedType[1] -eq 'Directory' -and -not $item.PSIsContainer) { throw "Payload root entry must be a directory: $($expectedType[0])" }
     }
     if (-not (@($entries | Where-Object { $_.path -cmatch '^_internal/' }).Count -gt 0)) { throw '_internal must contain at least one payload file.' }
     if (-not (@($entries | Where-Object { $_.path -cmatch '^ThirdPartyNotices/' }).Count -gt 0)) { throw 'ThirdPartyNotices must contain at least one payload file.' }
+    # OpenAI-Codex_SourceCode03: only the native notice has a larger dedicated limit.
+    $nativeNotices = @($entries | Where-Object { $_.path -ceq 'ThirdPartyNotices/shadowplayer-native-notices.txt' })
+    if ($nativeNotices.Count -ne 1 -or [long]$nativeNotices[0].size -lt 1 -or [long]$nativeNotices[0].size -gt 33554432) {
+        throw 'The native desktop notice must be present and no larger than 32 MiB.'
+    }
     for ($index = 0; $index -lt $entries.Count; $index++) {
         $entry = $entries[$index]
         $actual = $physical[$index]

@@ -1,8 +1,10 @@
 """Synthetic checks for the bounded 1.1.1 reset contract. OpenAI-Codex_SourceCode05."""
 
+import ctypes
 import hashlib
 import os
 from pathlib import Path
+import stat
 import tempfile
 import unittest
 from unittest import mock
@@ -16,6 +18,12 @@ class UpgradeResetTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
+        self._win = reset._Windows() if os.name == "nt" else None
+        if self._win is not None:
+            # OpenAI-Codex_ResetFix: elevated Windows may default to the
+            # Administrators group. Own only synthetic files as the token user.
+            self._own_fixture(self.root)
+            self._install_owned_creation()
         self.directory = self.root / "ShadowPlayer"
         self.directory.mkdir(mode=0o700)
         self.preferences = (
@@ -28,9 +36,90 @@ class UpgradeResetTests(unittest.TestCase):
         self.receipt = self.directory / "upgrade-reset-1.1.1.json"
         self.journal = self.directory / "upgrade-reset-1.1.1.pending.json"
 
+    def _fixture_path(self, path):
+        try:
+            Path(os.fsdecode(path)).absolute().relative_to(self.root.absolute())
+            return True
+        except (TypeError, ValueError):
+            return False
+
+    def _own_fixture(self, path):
+        """Set only the owner of a newly created, ordinary test fixture."""
+        if self._win is None:
+            return
+        path = Path(path).absolute()
+        path.resolve(strict=True).relative_to(self.root.resolve(strict=True))
+        info = path.lstat()
+        if getattr(info, "st_file_attributes", 0) & 0x400 or stat.S_ISLNK(info.st_mode):
+            raise AssertionError("A fixture must not be a reparse point.")
+        directory = stat.S_ISDIR(info.st_mode)
+        if not directory and not stat.S_ISREG(info.st_mode):
+            raise AssertionError("A fixture must be an ordinary file or directory.")
+        win = self._win
+        def open_fixture(access):
+            handle = win.open(str(path), access, 7, None, 3, 0x02200000, None)
+            if handle == ctypes.c_void_p(-1).value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            return handle
+
+        handle = open_fixture(0x00020000 | 0x80)
+        try:
+            owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+            result = win.security(handle, 1, 1, ctypes.byref(owner), None, None, None,
+                                  ctypes.byref(descriptor))
+            if result:
+                raise ctypes.WinError(result)
+            try:
+                already_owned = bool(owner.value and win.equal_sid(owner, win.sid))
+            finally:
+                win.local_free(descriptor)
+            if not already_owned:
+                win.close(handle)
+                handle = None
+                handle = open_fixture(0x00080000 | 0x00020000 | 0x80)
+                set_owner = win.a.SetSecurityInfo
+                set_owner.argtypes = [win.w.HANDLE, win.w.DWORD, win.w.DWORD,
+                                      ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+                set_owner.restype = win.w.DWORD
+                result = set_owner(handle, 1, 1, win.sid, None, None, None)
+                if result:
+                    raise ctypes.WinError(result)
+            win.details(handle, directory, True)
+        finally:
+            if handle is not None:
+                win.close(handle)
+
+    def _install_owned_creation(self):
+        original_open, original_mkdir = os.open, os.mkdir
+
+        def owned_open(path, flags, *args, **kwargs):
+            fd = original_open(path, flags, *args, **kwargs)
+            if flags & os.O_CREAT and flags & os.O_EXCL and self._fixture_path(path):
+                try:
+                    self._own_fixture(path)
+                except BaseException:
+                    os.close(fd)
+                    raise
+            return fd
+
+        def owned_mkdir(path, *args, **kwargs):
+            result = original_mkdir(path, *args, **kwargs)
+            if self._fixture_path(path):
+                self._own_fixture(path)
+            return result
+
+        for name, replacement in (("open", owned_open), ("mkdir", owned_mkdir)):
+            patcher = mock.patch.object(os, name, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def write_fixture(self, path, data):
+        path.write_bytes(data)
+        self._own_fixture(path)
+
     def write_state(self):
-        self.prefs_path.write_bytes(self.preferences)
-        self.notice_path.write_bytes(self.notice)
+        self.write_fixture(self.prefs_path, self.preferences)
+        self.write_fixture(self.notice_path, self.notice)
 
     def test_cancel_and_changed_files_preserve_originals(self):
         self.write_state()
@@ -40,7 +129,7 @@ class UpgradeResetTests(unittest.TestCase):
         self.assertEqual(self.prefs_path.read_bytes(), self.preferences)
         self.assertEqual(self.notice_path.read_bytes(), self.notice)
         self.assertFalse(self.receipt.exists())
-        self.notice_path.write_bytes(b'{"version":"2026-12-15-r1"}')
+        self.write_fixture(self.notice_path, b'{"version":"2026-12-15-r1"}')
         with self.assertRaises(reset.ResetError):
             reset._complete_directory(plan, True)
         self.assertEqual(self.prefs_path.read_bytes(), self.preferences)
@@ -55,8 +144,8 @@ class UpgradeResetTests(unittest.TestCase):
         (workspace / ".shadowplayer-backups").mkdir()
         (workspace / ".shadowplayer-trash").mkdir()
         export = workspace / "learning.zip"
-        other.write_bytes(b"unrelated")
-        export.write_bytes(b"private learning data")
+        self.write_fixture(other, b"unrelated")
+        self.write_fixture(export, b"private learning data")
         digest = hashlib.sha256(export.read_bytes()).digest()
         plan = reset._prepare_directory(self.directory)
         self.assertTrue(reset._complete_directory(plan, True))
@@ -66,8 +155,8 @@ class UpgradeResetTests(unittest.TestCase):
         self.assertEqual(self.receipt.read_bytes(), reset._RECEIPT_BYTES)
         self.assertEqual(other.read_bytes(), b"unrelated")
         self.assertEqual(hashlib.sha256(export.read_bytes()).digest(), digest)
-        self.prefs_path.write_bytes(self.preferences)
-        self.notice_path.write_bytes(self.notice)
+        self.write_fixture(self.prefs_path, self.preferences)
+        self.write_fixture(self.notice_path, self.notice)
         current = reset._prepare_directory(self.directory)
         self.assertTrue(current.completed)
         self.assertEqual(current.categories, ())
@@ -93,7 +182,7 @@ class UpgradeResetTests(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 path = self.directory / name
-                path.write_bytes(data)
+                self.write_fixture(path, data)
                 with self.assertRaises(reset.ResetError):
                     reset._prepare_directory(self.directory)
                 self.assertEqual(path.read_bytes(), data)
@@ -184,12 +273,13 @@ class UpgradeResetTests(unittest.TestCase):
         with self.assertRaises(reset.ResetError):
             reset._read_only_state(self.directory)
         self.assertFalse(self.receipt.exists())
-        self.receipt.write_bytes(reset._RECEIPT_BYTES)
+        self.write_fixture(self.receipt, reset._RECEIPT_BYTES)
+        self.write_fixture(self.notice_path, b'{"version":"2026-12-15-r1"}')
         with self.assertRaises(reset.ResetError):
             reset._read_only_state(self.directory)  # Old notice version remains untrusted here.
         from shadowplayer_worker.privacy.privacy_notice import NOTICE_VERSION
 
-        self.notice_path.write_bytes(reset._encode({"version": NOTICE_VERSION}))
+        self.write_fixture(self.notice_path, reset._encode({"version": NOTICE_VERSION}))
         plan, preferences = reset._read_only_state(self.directory)
         self.assertTrue(plan.completed)
         self.assertEqual(preferences["display_language"], "en-US")
@@ -200,10 +290,10 @@ class UpgradeResetTests(unittest.TestCase):
         _, no_notice = reset._read_only_state(self.directory)
         self.assertFalse(no_notice["notice_current"])
         self.assertFalse(self.notice_path.exists())
-        self.notice_path.write_bytes(reset._encode({"version": NOTICE_VERSION}))
+        self.write_fixture(self.notice_path, reset._encode({"version": NOTICE_VERSION}))
         value = reset._json(self.preferences)
         value["update_check_permission"] = True
-        self.prefs_path.write_bytes(reset._encode(value))
+        self.write_fixture(self.prefs_path, reset._encode(value))
         with self.assertRaises(reset.ResetError):
             reset._read_only_state(self.directory)
         self.assertEqual(self.prefs_path.read_bytes(), reset._encode(value))
@@ -211,7 +301,7 @@ class UpgradeResetTests(unittest.TestCase):
 
     def test_linked_state_is_never_followed_or_removed(self):
         target = self.root / "external.json"
-        target.write_bytes(self.preferences)
+        self.write_fixture(target, self.preferences)
         try:
             os.link(target, self.prefs_path)
         except OSError:
@@ -223,7 +313,7 @@ class UpgradeResetTests(unittest.TestCase):
 
     def test_symbolic_state_is_never_followed_or_removed(self):
         target = self.root / "external.json"
-        target.write_bytes(self.notice)
+        self.write_fixture(target, self.notice)
         try:
             self.notice_path.symlink_to(target)
         except OSError:
@@ -241,7 +331,7 @@ class UpgradeResetTests(unittest.TestCase):
             self.directory.rename(moved)
             self.directory.mkdir(mode=0o700)
             replacement = self.directory / "app-preferences.json"
-            replacement.write_bytes(b"replacement")
+            self.write_fixture(replacement, b"replacement")
             with self.assertRaises(reset.ResetError):
                 store.read("app-preferences.json")
         self.assertEqual((moved / "app-preferences.json").read_bytes(), self.preferences)

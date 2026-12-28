@@ -1,6 +1,7 @@
 """Regress the installed Linux verifier with an in-memory X11 display."""
 
 # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_SourceCode04
 
 from array import array
 from collections import deque
@@ -183,6 +184,7 @@ class InstalledLinuxWindowTests(unittest.TestCase):
             patch.object(verifier.subprocess, "Popen", return_value=process),
             patch.object(verifier, "_require_running_image") as identity,
             patch.object(verifier, "_require_no_first_run_settings") as settings,
+            patch.object(verifier, "_wait_stable_home_layout", return_value=(window, ((100, 100), b"notice"))),
         ):
             verifier._check_gui_window(
                 Path("ShadowPlayer"), environment={}, image=(1,), connection=self.connection,
@@ -213,6 +215,7 @@ class InstalledLinuxWindowTests(unittest.TestCase):
             patch.object(verifier, "_wait_installed_client", return_value=(901, notice)),
             patch.object(verifier, "_require_running_image"),
             patch.object(verifier, "_require_no_first_run_settings"),
+            patch.object(verifier, "_wait_stable_home_layout", return_value=(notice, ((100, 100), b"notice"))),
             patch.object(verifier, "_installed_clients", return_value=[(902, home)]),
             patch.object(verifier, "_request_close") as close,
             patch.object(verifier, "_stop_direct_process") as stop,
@@ -255,39 +258,78 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         window.configure.assert_not_called()
         window.send_event.assert_not_called()
 
-    def test_layout_counts_only_visible_in_bounds_leaf_controls(self):
-        def node(window_id, rect, *, children=(), mapped=True, window_class=1):
-            left, top, width, height = rect
+    def test_surface_signature_rejects_empty_or_uniform_clients(self):
+        width, height = 128, 96
+        solid = bytes((20, 20, 20, 0)) * (width * height)
+        self.assertIsNone(verifier._surface_signature(solid, width, height, 24, 0))
+        pixels = bytearray(solid)
+        for y in range(height):
+            for x in range(width):
+                offset = (y * width + x) * 4
+                pixels[offset:offset + 3] = bytes((x // 32, y // 24, 50))
+        signature = verifier._surface_signature(bytes(pixels), width, height, 24, 0)
+        self.assertEqual(len(signature), 32)
+        pixels[0:4] = b"xxxx"  # Outside the sampled points.
+        self.assertEqual(verifier._surface_signature(bytes(pixels), width, height, 24, 0), signature)
+        with self.assertRaisesRegex(verifier.AcceptanceFailure, "^home_surface_format$"):
+            verifier._surface_signature(solid[:-1], width, height, 24, 0)
+        with self.assertRaisesRegex(verifier.AcceptanceFailure, "^home_surface_format$"):
+            verifier._surface_signature(solid, width, height, 32, 0)
+
+    def test_surface_never_reads_obscured_or_unverified_clients(self):
+        window = Mock(id=901)
+        window.get_attributes.return_value = SimpleNamespace(map_state=X.IsViewable, win_class=X.InputOutput)
+        window.get_full_property.return_value = SimpleNamespace(value=array("I", [1]))
+        window.get_geometry.return_value = SimpleNamespace(width=128, height=96)
+        self.connection.display = SimpleNamespace(info=SimpleNamespace(image_byte_order=0))
+        self.connection.grab_server = Mock()
+        self.connection.ungrab_server = Mock()
+        self.connection.intern_atom = Mock(side_effect=lambda name: ATOMS.get(name, 108))
+        self.root.get_full_property.return_value = SimpleNamespace(value=array("I", [901]))
+        for pid_ok, unobscured in ((False, True), (True, False)):
+            with (
+                self.subTest(pid_ok=pid_ok, unobscured=unobscured),
+                patch.object(verifier, "_client_window_ids", return_value=(901,)),
+                patch.object(verifier, "_pid_for_window", return_value=777 if pid_ok else 778),
+                patch.object(verifier, "_require_app_client"),
+                patch.object(verifier, "_client_unobscured", return_value=unobscured),
+            ):
+                self.assertIsNone(verifier._client_surface(
+                    self.connection, self.root, window, 777, verifier.EXPECTED_HOME_TITLE,
+                    X=X, Xatom=Xatom, client_list_atom=CLIENT_LIST,
+                ))
+        window.get_image.assert_not_called()
+        self.assertEqual(self.connection.ungrab_server.call_count, 2)
+
+    def test_surface_clipping_and_stacking_are_checked_without_reading_siblings(self):
+        def node(identifier, x, y, width, height, children=(), parent=None):
             return SimpleNamespace(
-                id=window_id,
-                get_geometry=lambda: SimpleNamespace(x=left, y=top, width=width, height=height, border_width=0),
-                get_attributes=lambda: SimpleNamespace(
-                    map_state=X.IsViewable if mapped else 0, win_class=window_class,
+                id=identifier, get_geometry=lambda: SimpleNamespace(
+                    x=x, y=y, width=width, height=height, border_width=0,
                 ),
-                query_tree=lambda: SimpleNamespace(children=children),
+                get_attributes=lambda: SimpleNamespace(map_state=X.IsViewable, win_class=X.InputOutput),
+                query_tree=lambda: SimpleNamespace(children=children, parent=parent),
             )
+        root = node(1, 0, 0, 1000, 800)
+        frame = node(2, 10, 10, 220, 120, parent=root)
+        client = node(3, 5, 5, 200, 100, parent=frame)
+        overlay = node(4, 20, 20, 50, 50)
+        root.query_tree = lambda: SimpleNamespace(children=(frame,))
+        frame.query_tree = lambda: SimpleNamespace(children=(client,), parent=root)
+        self.assertTrue(verifier._client_unobscured(client, root, X=X))
+        root.query_tree = lambda: SimpleNamespace(children=(frame, overlay))
+        self.assertFalse(verifier._client_unobscured(client, root, X=X))
+        root.query_tree = lambda: SimpleNamespace(children=(overlay, frame))
+        self.assertTrue(verifier._client_unobscured(client, root, X=X))
+        clipped = node(5, 80, 5, 200, 100, parent=frame)
+        frame.query_tree = lambda: SimpleNamespace(children=(clipped,), parent=root)
+        self.assertFalse(verifier._client_unobscured(clipped, root, X=X))
 
-        label = node(3, (10, 20, 20, 12))
-        button = node(4, (40, 30, 28, 16))
-        hidden = node(5, (20, 20, 40, 40), mapped=False)
-        outside = node(6, (200, 20, 40, 40))
-        input_only = node(7, (10, 10, 40, 40), window_class=2)
-        inner = node(2, (3, 4, 100, 100), children=(label, button, hidden, outside, input_only))
-        client = node(1, (0, 0, 200, 100), children=(inner,))
-        self.assertEqual(verifier._home_layout(client, X=X), ((200, 100), {
-            3: (13, 24, 20, 12), 4: (43, 34, 28, 16),
-        }))
-        self.assertEqual(verifier._home_layout(node(1, (0, 0, 200, 100)), X=X), ((200, 100), {}))
-        start_geometry = client.get_geometry()
-        changed_geometry = node(1, (0, 0, 180, 100)).get_geometry()
-        client.get_geometry = Mock(side_effect=[start_geometry, changed_geometry])
-        self.assertIsNone(verifier._home_layout(client, X=X))
-
-    def test_home_closes_only_after_two_control_layout_responses(self):
+    def test_home_closes_only_after_two_surface_repaint_responses(self):
         process, window = Mock(pid=777), Mock()
         process.poll.side_effect = [0]
-        first = {19: (20, 100, 80, 20), 20: (100, 100, 80, 20)}
-        smaller = {19: (20, 100, 50, 20), 20: (70, 100, 50, 20)}
+        first = b"original surface"
+        smaller = b"resized surface"
         original = (window, ((1400, 800), first))
         narrow = (window, ((1240, 800), smaller))
         layouts = [
@@ -481,10 +523,10 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         self.assertIsNone(verifier._sample_elapsed_ms(None, 10))
 
     # OpenAI-Codex_SourceCode04
-    def test_home_outer_resize_alone_does_not_prove_control_response(self):
+    def test_home_outer_resize_alone_does_not_prove_surface_response(self):
         process, window = Mock(pid=777), Mock()
         process.poll.return_value = None
-        leaves = {19: (20, 100, 80, 20), 20: (100, 100, 80, 20)}
+        leaves = b"unchanged surface"
         events = deque()
         self.connection.pending_events = Mock(side_effect=lambda: len(events))
         self.connection.next_event = Mock(side_effect=events.popleft)
@@ -494,7 +536,7 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         image = (1,)
         widths = []
 
-        def layout(process, image, connection, root, window_id, *, X, Xatom, client_list_atom):
+        def layout(process, image, connection, root, window_id, *, X, Xatom, client_list_atom, region):
             width = window.configure.call_args.kwargs["width"] if window.configure.called else 1400
             widths.append(width)
             return window, ((width, 800), leaves)
@@ -510,7 +552,7 @@ class InstalledLinuxWindowTests(unittest.TestCase):
             patch.object(verifier, "_request_close") as close,
             patch.object(verifier, "_stop_direct_process") as stop,
         ):
-            with self.assertRaisesRegex(verifier.AcceptanceFailure, "^home_resize_no_control_response$"):
+            with self.assertRaisesRegex(verifier.AcceptanceFailure, "^home_resize_no_surface_response$"):
                 verifier._check_installed_home(
                     Path("ShadowPlayer"), environment={}, image=image, connection=self.connection,
                     root=self.root, X=X, Xatom=Xatom, xevent=None, client_list_atom=CLIENT_LIST,
@@ -521,10 +563,14 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         self.assertEqual(widths[:2], [1400, 1400])
         self.assertTrue(widths[2:])
         self.assertTrue(all(width == 1240 for width in widths[2:]))
-        self.assertEqual(read_home.call_args_list, [
+        self.assertEqual(read_home.call_args_list[:2], [
             call(process, image, self.connection, self.root, 901, X=X, Xatom=Xatom,
-                 client_list_atom=CLIENT_LIST),
-        ] * len(widths))
+                 client_list_atom=CLIENT_LIST, region=None),
+        ] * 2)
+        self.assertEqual(read_home.call_args_list[2:], [
+            call(process, image, self.connection, self.root, 901, X=X, Xatom=Xatom,
+                 client_list_atom=CLIENT_LIST, region=(1240, 800)),
+        ] * (len(widths) - 2))
         self.assertAlmostEqual(clock.now, 6.1)
         close.assert_not_called()
         stop.assert_called_once_with(process)
@@ -532,8 +578,8 @@ class InstalledLinuxWindowTests(unittest.TestCase):
 
     def test_resize_rejects_stale_synthetic_and_foreign_notifications(self):
         window = Mock()
-        before = {19: (20, 100, 80, 20), 20: (100, 100, 80, 20)}
-        after = {19: (20, 100, 50, 20), 20: (70, 100, 50, 20)}
+        before = b"before"
+        after = b"after"
         # Even a matching real event from before the request must not count.
         events = deque([configure_notification(901, 1240)])
         self.connection.pending_events = Mock(side_effect=lambda: len(events))
@@ -552,10 +598,10 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         window.configure.assert_called_once_with(width=1240, onerror=ANY)
         self.assertEqual(self.connection.next_event.call_count, 4)
 
-    def test_one_transient_control_change_does_not_prove_resize_response(self):
+    def test_one_transient_surface_change_does_not_prove_resize_response(self):
         window = Mock()
-        before = {19: (20, 100, 80, 20), 20: (100, 100, 80, 20)}
-        after = {19: (20, 100, 50, 20), 20: (70, 100, 50, 20)}
+        before = b"before"
+        after = b"after"
         observations = [(window, ((1240, 800), after))]
         events = deque()
         self.connection.pending_events = Mock(side_effect=lambda: len(events))
@@ -566,7 +612,7 @@ class InstalledLinuxWindowTests(unittest.TestCase):
             return observations.pop() if observations else (window, ((1240, 800), before))
 
         with patch.object(verifier, "time", HomeClock()):
-            with self.assertRaisesRegex(verifier.AcceptanceFailure, "^home_resize_no_control_response$"):
+            with self.assertRaisesRegex(verifier.AcceptanceFailure, "^home_resize_no_surface_response$"):
                 verifier._resize_home(self.connection, layout, 901, window, (1240, 800), before, X=X)
         window.configure.assert_called_once_with(width=1240, onerror=ANY)
 
@@ -577,7 +623,7 @@ class InstalledLinuxWindowTests(unittest.TestCase):
             patch.object(verifier, "time", HomeClock()),
             patch.object(verifier, "_start_installed_app", return_value=process),
             patch.object(verifier, "_wait_installed_client", return_value=(901, window)),
-            patch.object(verifier, "_read_home", return_value=(window, ((1400, 800), {}))),
+            patch.object(verifier, "_read_home", return_value=(window, None)),
             patch.object(verifier, "_request_close") as close,
             patch.object(verifier, "_stop_direct_process") as stop,
         ):

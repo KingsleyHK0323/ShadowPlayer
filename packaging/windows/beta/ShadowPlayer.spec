@@ -1,4 +1,5 @@
-# PyInstaller one-folder build for ShadowPlayer Snapshot v1.1.1 on Windows.
+# OpenAI-Codex_SourceCode01_native111_windows_pack
+# PyInstaller console engine and practice helper for Snapshot v1.1.1.
 # OpenAI-Codex
 # OpenAI-Codex_SourceCode02
 # OpenAI-Codex_SourceCode03
@@ -53,6 +54,13 @@ sys.path.insert(0, str(python_root))
 pil_datas, pil_binaries, pil_hiddenimports = collect_all("PIL")
 package_hiddenimports = collect_submodules("shadowplayer_worker")
 gui_hiddenimports = sorted(set(package_hiddenimports + pil_hiddenimports + [
+    "shadowplayer_worker.app.native_engine",
+    "shadowplayer_worker.app.native_profile",
+    "shadowplayer_worker.app.native_workspace",
+    "shadowplayer_worker.app.native_monitor",
+    "shadowplayer_worker.app.native_devices",
+    "shadowplayer_worker.app.native_update",
+    "shadowplayer_worker.app.upgrade_reset",
     "_tkinter",
     "tkinter",
     "tkinter.filedialog",
@@ -154,12 +162,12 @@ gui_executable = EXE(
     gui_analysis.scripts,
     [],
     exclude_binaries=True,
-    name="ShadowPlayer",
+    name="ShadowPlayerEngine",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=False,
+    console=True,
     disable_windowed_traceback=False,
     version=str(version_file),
     icon=[str(icon_ico)],

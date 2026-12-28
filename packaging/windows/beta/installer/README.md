@@ -2,6 +2,10 @@
 
 Maintained by OpenAI-Codex.
 
+## Native candidate payload boundary
+
+The 1.1.1 candidate installer must include the native ShadowPlayer.exe, ShadowPlayerEngine.exe and ShadowPlayerPractice.exe alongside _internal, LICENSE and ThirdPartyNotices. The native technical notice is ThirdPartyNotices/shadowplayer-native-notices.txt. The package and installed checks must verify the native desktop and engine identities. The desktop starts the fixed sibling engine on demand. The published 1.1.0 installers do not contain this candidate layout. Hosted validation remains pending. <!-- OpenAI-Codex_native111_packdocs -->
+
 ## Snapshot 1.1.1 candidate inputs
 
 The intended full build adds the pinned published 1.1.0 MSI through -Previous110MsiPath alongside -PreviousMsiPath and -PreviousSnapshotMsiPath for the archived original 1.0.0 and 1.0.1 MSIs. Verify the real published 1.1.0 EXE and MSI identities in acceptance. The separate -FreshOnly build excludes all predecessor inputs and recovery resources.

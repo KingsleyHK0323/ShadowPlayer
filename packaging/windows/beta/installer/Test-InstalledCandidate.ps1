@@ -4,6 +4,7 @@
 # OpenAI-Codex_SourceCode01: Verify both published upgrade baselines for Snapshot v1.1.0.
 # OpenAI-Codex_SourceCode02
 # OpenAI-Codex_SourceCode03: Verify Snapshot 1.1.1 upgrades from the pinned 1.1.0 release.
+# OpenAI-Codex_SourceCode03: Verify the installed native desktop, engine and Practice.
 # OpenAI-Codex_SourceCode03: verify ownership of newly created synthetic fixtures.
 # Verify the installed main window in a separate synthetic profile on fresh installs.
 [CmdletBinding()]
@@ -781,6 +782,9 @@ function New-InstalledGuiProfile {
         throw 'The isolated GUI profile path is not new.'
     }
     Assert-NoReparseAncestors -Path $profileRoot
+    # OpenAI-Codex_WindowsTokenFix: both token types must use a distinct, verified read-only product profile.
+    $localAppData = Join-Path $profileRoot 'LocalAppData'
+    [ShadowPlayerFirstRunUi.NativeClientProof]::VerifyIsolatedToken($localAppData)
     [void](New-Item -ItemType Directory -Path $profileRoot -ErrorAction Stop)
     Set-InstalledFixtureOwner -ProfileRoot $profileRoot -CreatedPath $profileRoot -Directory $true
     Assert-NoReparseAncestors -Path $profileRoot
@@ -801,7 +805,6 @@ function New-InstalledGuiProfile {
     }
     finally { $identity.Dispose() }
 
-    $localAppData = Join-Path $profileRoot 'LocalAppData'
     $roamingAppData = Join-Path $profileRoot 'RoamingAppData'
     $temporaryDirectory = Join-Path $profileRoot 'Temp'
     foreach ($directory in @($localAppData,$roamingAppData,$temporaryDirectory)) {
@@ -843,6 +846,7 @@ function New-InstalledGuiStartInfo {
     $startInfo.Environment['HOME'] = $isolatedProfile.Root
     $startInfo.Environment['APPDATA'] = $isolatedProfile.RoamingAppData
     $startInfo.Environment['LOCALAPPDATA'] = $isolatedProfile.LocalAppData
+    [ShadowPlayerFirstRunUi.NativeClientProof]::VerifyIsolatedToken($startInfo.Environment['LOCALAPPDATA'])
     return $startInfo
 }
 
@@ -881,6 +885,42 @@ function Get-FirstRunNoticeWindows {
     return $windows
 }
 
+# OpenAI-Codex_SourceCode03: require rendered client content and an actual repaint after resizing.
+function Confirm-InstalledClientResize {
+    param([IntPtr]$Window, [uint32]$ProcessId, $Initial)
+    $width = if ($Initial.OuterWidth -gt 900) { $Initial.OuterWidth - 80 } else { $Initial.OuterWidth + 80 }
+    $height = if ($Initial.OuterHeight -gt 660) { $Initial.OuterHeight - 60 } else { $Initial.OuterHeight + 60 }
+    if (-not [ShadowPlayerFirstRunUi.NativeClientProof]::Resize($Window, $ProcessId, 'ShadowPlayer', $width, $height)) {
+        throw 'The verified native window did not accept a bounded resize.'
+    }
+    $resized = $null
+    try {
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while ($watch.ElapsedMilliseconds -lt 10000) {
+            $sample = [ShadowPlayerFirstRunUi.NativeClientProof]::Capture($Window, $ProcessId, 'ShadowPlayer', 1500)
+            if ($null -ne $sample -and ($sample.Width -ne $Initial.Width -or $sample.Height -ne $Initial.Height) -and
+                $sample.Signature -ne $Initial.Signature) {
+                $resized = $sample
+                break
+            }
+            Start-Sleep -Milliseconds 200
+        }
+        if ($null -eq $resized) { throw 'The resized native client did not produce distinct rendered content.' }
+    }
+    finally {
+        if (-not [ShadowPlayerFirstRunUi.NativeClientProof]::Resize(
+            $Window, $ProcessId, 'ShadowPlayer', $Initial.OuterWidth, $Initial.OuterHeight
+        )) { throw 'The verified native window could not be restored.' }
+    }
+    $restoreWatch = [Diagnostics.Stopwatch]::StartNew()
+    while ($restoreWatch.ElapsedMilliseconds -lt 10000) {
+        $sample = [ShadowPlayerFirstRunUi.NativeClientProof]::Capture($Window, $ProcessId, 'ShadowPlayer', 1500)
+        if ($null -ne $sample -and $sample.Width -eq $Initial.Width -and $sample.Height -eq $Initial.Height) { return }
+        Start-Sleep -Milliseconds 200
+    }
+    throw 'The restored native client did not render at its original size.'
+}
+
 function Test-InstalledFirstRunNotice {
     param(
         [Parameter(Mandatory = $true)][string]$ExecutablePath,
@@ -912,6 +952,10 @@ function Test-InstalledFirstRunNotice {
             })
             if ($matchingWindows.Count -gt 1) { throw 'The installed GUI exposed an ambiguous first-run notice window.' }
             if ($matchingWindows.Count -eq 1) {
+                $noticeEvidence = [ShadowPlayerFirstRunUi.NativeClientProof]::Capture(
+                    $matchingWindows[0].Handle, [uint32]$process.Id, $expectedTitle, 1500
+                )
+                if ($null -eq $noticeEvidence) { Start-Sleep -Milliseconds 200; continue }
                 $noticeWindow = $matchingWindows[0]
                 Assert-InstalledGuiImage -Process $process -ExecutablePath $ExecutablePath
                 if (-not [ShadowPlayerFirstRunUi.NativeWindow]::IsResponsive($noticeWindow.Handle, [uint32]$process.Id, 3000)) {
@@ -928,6 +972,7 @@ function Test-InstalledFirstRunNotice {
             -not $_.Minimized -and $_.Width -gt 0 -and $_.Height -gt 0 -and $_.Title -ceq $expectedTitle
         })
         if ($confirmedWindow.Count -ne 1 -or
+            $null -eq [ShadowPlayerFirstRunUi.NativeClientProof]::Capture($noticeWindow.Handle, [uint32]$process.Id, $expectedTitle, 1500) -or
             -not [ShadowPlayerFirstRunUi.NativeWindow]::IsResponsive($noticeWindow.Handle, [uint32]$process.Id, 3000)) {
             throw 'The same visible first-run notice window could not be confirmed as responsive.'
         }
@@ -954,6 +999,183 @@ function Test-InstalledFirstRunNotice {
             try { $process.Kill(); [void]$process.WaitForExit(5000) } catch { }
         }
         $process.Dispose()
+    }
+}
+
+# OpenAI-Codex_SourceCode03: run the pinned hosted verifier against the installed native desktop.
+function Test-InstalledNativeDesktop {
+    param([Parameter(Mandatory = $true)][string]$ExecutablePath)
+    Assert-HostedCandidateTestEnvironment
+    if ($Scenario -cne 'fresh' -or $env:GITHUB_JOB -cne 'installed-fresh' -or
+        $env:CANDIDATE_KIND -cne $Kind -or $env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z') {
+        throw 'Native desktop verification requires the matching fresh hosted job.'
+    }
+    $workspace = Get-SetupHandoffLocalPath -Path $env:GITHUB_WORKSPACE -Directory $true
+    $installerDirectory = [IO.Path]::Combine($workspace, 'packaging\windows\beta\installer')
+    if (-not $PSScriptRoot.Equals($installerDirectory, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The native verifier workspace does not match the installer script.'
+    }
+    $toolCache = Get-SetupHandoffLocalPath -Path $env:RUNNER_TOOL_CACHE -Directory $true
+    $pythonPath = [IO.Path]::Combine($toolCache, 'Python\3.14.11\x64\python.exe')
+    if (-not [string]::Equals($env:SHADOWPLAYER_NATIVE_TEST_PYTHON, $pythonPath, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Native desktop verification requires the pinned hosted Python.'
+    }
+    $pythonPath = Get-SetupHandoffLocalPath -Path $pythonPath -Directory $false
+    $verifier = Get-SetupHandoffLocalPath -Path ([IO.Path]::Combine(
+        $workspace, 'tests\python\integration\verify_native_desktop.py'
+    )) -Directory $false
+    $installedExecutable = Get-SetupHandoffLocalPath -Path $ExecutablePath -Directory $false
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $pythonPath
+    $startInfo.WorkingDirectory = $workspace
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    Set-MinimalWindowsChildEnvironment -StartInfo $startInfo -TemporaryDirectory $env:RUNNER_TEMP
+    foreach ($name in @('GITHUB_ACTIONS','GITHUB_REPOSITORY','GITHUB_REF','GITHUB_EVENT_NAME','GITHUB_JOB',
+            'GITHUB_SHA','GITHUB_EVENT_PATH','RUNNER_ENVIRONMENT','RUNNER_OS','RUNNER_ARCH','ImageOS')) {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ([string]::IsNullOrWhiteSpace($value)) { throw 'A native verifier hosted identity field is unavailable.' }
+        $startInfo.Environment[$name] = $value
+    }
+    $startInfo.Environment['RUNNER_TEMP'] = $env:RUNNER_TEMP
+    foreach ($argument in @('-I','-B',$verifier,'--executable',$installedExecutable)) {
+        $startInfo.ArgumentList.Add($argument)
+    }
+    $verifierProcess = [Diagnostics.Process]::new()
+    $verifierProcess.StartInfo = $startInfo
+    $started = $false
+    try {
+        $started = $verifierProcess.Start()
+        if (-not $started) { throw 'The installed native desktop verifier did not start.' }
+        $output = $verifierProcess.StandardOutput.ReadToEndAsync()
+        [void]$verifierProcess.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        if (-not $verifierProcess.WaitForExit(180000) -or -not $output.Wait(5000)) {
+            throw 'The installed native desktop verifier exceeded its deadline.'
+        }
+        if ($verifierProcess.ExitCode -ne 0 -or $output.Result.TrimEnd([char]13,[char]10) -cne 'NATIVE_DESKTOP_OK') {
+            throw 'The installed native desktop verifier did not confirm its contract.'
+        }
+    }
+    finally {
+        if ($started -and -not $verifierProcess.HasExited) {
+            try { $verifierProcess.Kill($true); [void]$verifierProcess.WaitForExit(5000) } catch { }
+        }
+        $verifierProcess.Dispose()
+    }
+}
+
+# OpenAI-Codex_SourceCode03: keep unknown synthetic state separate from the returning-profile check.
+function Test-InstalledUnknownProfileRefusal {
+    param([Parameter(Mandatory = $true)][string]$EnginePath,
+          [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+          [switch]$KnownReceipt)
+    $isolatedProfile = New-InstalledGuiProfile -WorkingDirectory $WorkingDirectory
+    [void](New-Item -ItemType Directory -Path $isolatedProfile.AppState -ErrorAction Stop)
+    Set-InstalledFixtureOwner -ProfileRoot $isolatedProfile.Root -CreatedPath $isolatedProfile.AppState -Directory $true
+    $fixtures = @(
+        @{ Path = $isolatedProfile.Notice; Text = '{"version":"2026-12-16-r1"}' },
+        @{ Path = $isolatedProfile.Preferences; Text = '{"schema":"shadowplayer-app-preferences/1","storage_consent":false,"update_check_permission":false}' },
+        @{ Path = (Join-Path $isolatedProfile.AppState 'upgrade-reset-1.1.1.json'); Text = $(if ($KnownReceipt) { '{"schema":"shadowplayer-upgrade-reset/1","version":"1.1.1"}' } else { '{"schema":"shadowplayer-upgrade-reset/1","version":"99.0.0"}' }) }
+    )
+    $encoding = [Text.UTF8Encoding]::new($false, $true)
+    foreach ($fixture in $fixtures) {
+        Assert-NoReparseAncestors -Path $fixture.Path
+        $bytes = $encoding.GetBytes($fixture.Text)
+        $stream = [IO.File]::Open($fixture.Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() }
+        finally { $stream.Dispose() }
+        Set-InstalledFixtureOwner -ProfileRoot $isolatedProfile.Root -CreatedPath $fixture.Path -Directory $false
+        $fixture['Sha256'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+        if ((Get-Sha256Hex -Path $fixture.Path) -cne $fixture.Sha256) { throw 'Unknown-profile fixture verification failed.' }
+    }
+
+    $startInfo = New-InstalledGuiStartInfo -ExecutablePath $EnginePath -IsolatedProfile $isolatedProfile
+    $startInfo.ArgumentList.Add('--native-engine')
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.CreateNoWindow = $true
+    $startInfo.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    $started = $false
+    try {
+        $started = $process.Start()
+        if (-not $started) { throw 'The installed profile verifier did not start.' }
+        [void]$process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $requests = if ($KnownReceipt) {
+            @(
+                @{ id = 1; op = 'ping'; params = @{} },
+                @{ id = 2; op = 'profile_check'; params = @{} },
+                @{ id = 3; op = 'profile_accept'; params = @{ remember = $true; lang = 0 } },
+                @{ id = 4; op = 'profile_preferences'; params = @{ remember = $true; lang = 0 } },
+                @{ id = 5; op = 'profile_updates'; params = @{ enabled = $true } },
+                @{ id = 6; op = 'profile_forget'; params = @{ confirmed = $true } },
+                @{ id = 7; op = 'profile_reset'; params = @{ confirmed = $true } },
+                @{ id = 8; op = 'stop'; params = @{} }
+            )
+        } else {
+            @(
+                @{ id = 1; op = 'ping'; params = @{} },
+                @{ id = 2; op = 'profile_check'; params = @{} },
+                @{ id = 3; op = 'profile_reset'; params = @{ confirmed = $true } },
+                @{ id = 4; op = 'stop'; params = @{} }
+            )
+        }
+        foreach ($request in $requests) {
+            Write-PracticeProtocolMessage -Process $process -Message $request
+            $line = Read-PracticeProtocolLine -Process $process -TimeoutMilliseconds 60000
+            $reply = ConvertFrom-Json -InputObject $line -AsHashtable -ErrorAction Stop
+            if ($reply -isnot [System.Collections.IDictionary] -or $reply.id -ne $request.id -or
+                $reply.ok -isnot [bool]) { throw 'The installed profile verifier returned an invalid reply.' }
+            if ($KnownReceipt -and $request.op -eq 'profile_check') {
+                $view = $reply.result
+                if ($reply.Count -ne 3 -or -not $reply.ok -or $view -isnot [System.Collections.IDictionary] -or
+                    $view.Count -ne 5 -or $view.reset -isnot [bool] -or $view.reset -or
+                    $view.accepted -isnot [bool] -or -not $view.accepted -or
+                    $view.updates -isnot [bool] -or $view.updates -or
+                    $view.remember -isnot [bool] -or $view.remember -or $view.lang -ne 0) {
+                    throw 'The isolated read-only profile did not report the expected state.'
+                }
+            }
+            elseif ($request.op -like 'profile_*') {
+                if ($reply.Count -ne 3 -or $reply.ok -or $reply.error -cne 'delegate_error') {
+                    throw 'Synthetic profile access was not refused.'
+                }
+            }
+            else {
+                if ($reply.Count -ne 3 -or -not $reply.ok -or $reply.result -isnot [System.Collections.IDictionary]) {
+                    throw 'The installed profile verifier did not acknowledge its control request.'
+                }
+                if (($request.op -eq 'ping' -and $reply.result.version -cne '1.1.1') -or
+                    ($request.op -eq 'stop' -and $reply.result.Count -ne 0)) {
+                    throw 'The installed profile verifier control reply did not match.'
+                }
+            }
+        }
+        $process.StandardInput.Close()
+        if (-not $process.WaitForExit(15000) -or $process.ExitCode -ne 0) {
+            throw 'The installed profile verifier did not close normally.'
+        }
+        $extra = [byte[]]::new(1)
+        $read = $process.StandardOutput.BaseStream.ReadAsync($extra, 0, 1)
+        if (-not $read.Wait(5000) -or $read.Result -ne 0) { throw 'The installed profile verifier returned extra output.' }
+    }
+    finally {
+        if ($started -and -not $process.HasExited) {
+            try { $process.Kill(); [void]$process.WaitForExit(5000) } catch { }
+        }
+        $process.Dispose()
+        Assert-NoReparseAncestors -Path $isolatedProfile.AppState
+        if (@(Get-ChildItem -LiteralPath $isolatedProfile.AppState -Force).Count -ne $fixtures.Count) {
+            throw 'Unknown synthetic profile contents changed.'
+        }
+        foreach ($fixture in $fixtures) {
+            Assert-NoReparseAncestors -Path $fixture.Path
+            if ((Get-Sha256Hex -Path $fixture.Path) -cne $fixture.Sha256) {
+                throw 'Unknown synthetic profile data changed.'
+            }
+        }
     }
 }
 
@@ -1008,19 +1230,26 @@ function Test-InstalledReturningHome {
         $previousHandle = [IntPtr]::Zero
         $homeHandle = [IntPtr]::Zero
         $deadline = [Diagnostics.Stopwatch]::StartNew()
-        # Confirm responsive, mapped content twice on the same native window after warm-up.
+        # Confirm rendered client content twice on the same responsive native window.
+        $homeEvidence = $null
         while ($deadline.ElapsedMilliseconds -lt 60000) {
             if ($process.HasExited) { throw 'The installed GUI exited before the main window was verified.' }
             $windows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($processId))
             $matchingWindows = @($windows | Where-Object { $_.Title -ceq 'ShadowPlayer' })
             if ($matchingWindows.Count -gt 1) { throw 'The installed main window was ambiguous.' }
+            $observedEvidence = $null
             if ($windows.Count -eq 1 -and $matchingWindows.Count -eq 1 -and
                 -not $matchingWindows[0].Minimized -and $matchingWindows[0].Width -gt 0 -and $matchingWindows[0].Height -gt 0 -and
-                [ShadowPlayerFirstRunUi.NativeWindow]::HasMappedTkContent($matchingWindows[0].Handle, $processId) -and
                 [ShadowPlayerFirstRunUi.NativeWindow]::IsResponsive($matchingWindows[0].Handle, $processId, 3000)) {
+                $observedEvidence = [ShadowPlayerFirstRunUi.NativeClientProof]::Capture(
+                    $matchingWindows[0].Handle, $processId, 'ShadowPlayer', 1500
+                )
+            }
+            if ($null -ne $observedEvidence) {
                 $observedHandle = $matchingWindows[0].Handle
                 if ($observedHandle -eq $previousHandle) {
                     $homeHandle = $observedHandle
+                    $homeEvidence = $observedEvidence
                     $startupWatch.Stop()
                     break
                 }
@@ -1030,7 +1259,7 @@ function Test-InstalledReturningHome {
             Start-Sleep -Milliseconds 250
         }
         if ($homeHandle -eq [IntPtr]::Zero) {
-            throw 'No responsive installed main window with mapped Tk content was verified.'
+            throw 'No responsive installed main window with rendered client content was verified.'
         }
         Assert-InstalledGuiImage -Process $process -ExecutablePath $ExecutablePath
         # OpenAI-Codex_SourceCode03: sample only the verified process at stable home.
@@ -1062,7 +1291,7 @@ function Test-InstalledReturningHome {
             $idleWindows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($processId))
             if ($idleWindows.Count -ne 1 -or $idleWindows[0].Handle -ne $homeHandle -or
                 $idleWindows[0].Title -cne 'ShadowPlayer' -or $idleWindows[0].Minimized -or
-                -not [ShadowPlayerFirstRunUi.NativeWindow]::HasMappedTkContent($homeHandle, $processId) -or
+                $null -eq [ShadowPlayerFirstRunUi.NativeClientProof]::Capture($homeHandle, $processId, 'ShadowPlayer', 1500) -or
                 -not [ShadowPlayerFirstRunUi.NativeWindow]::IsResponsive($homeHandle, $processId, 3000)) {
                 throw 'The verified installed home window changed during idle sampling.'
             }
@@ -1101,9 +1330,10 @@ function Test-InstalledReturningHome {
         $confirmedWindows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($processId))
         if ($confirmedWindows.Count -ne 1 -or $confirmedWindows[0].Handle -ne $homeHandle -or
             $confirmedWindows[0].Title -cne 'ShadowPlayer' -or $confirmedWindows[0].Minimized -or
-            -not [ShadowPlayerFirstRunUi.NativeWindow]::HasMappedTkContent($homeHandle, $processId)) {
+            $null -eq [ShadowPlayerFirstRunUi.NativeClientProof]::Capture($homeHandle, $processId, 'ShadowPlayer', 1500)) {
             throw 'The verified installed main window did not accept its close request.'
         }
+        Confirm-InstalledClientResize -Window $homeHandle -ProcessId $processId -Initial $homeEvidence
         $closeWatch = [Diagnostics.Stopwatch]::StartNew()
         if (-not [ShadowPlayerFirstRunUi.NativeWindow]::CloseWithWmClose($homeHandle, $processId, 'ShadowPlayer', 5000)) {
             throw 'The verified installed main window did not accept its close request.'
@@ -2172,6 +2402,188 @@ namespace ShadowPlayerFirstRunUi {
 }
 '@
 Add-Type -TypeDefinition $firstRunWindowInteropSource -Language CSharp -ErrorAction Stop
+# OpenAI-Codex_SourceCode03: inspect only the identified window's client rendering in memory.
+$nativeClientProofSource = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace ShadowPlayerFirstRunUi {
+    public sealed class ClientEvidence {
+        public int Width { get; set; }
+        public int Height { get; set; }
+        public int OuterWidth { get; set; }
+        public int OuterHeight { get; set; }
+        public ulong Signature { get; set; }
+    }
+
+    public static class NativeClientProof {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Rect { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BitmapHeader {
+            public uint Size;
+            public int Width, Height;
+            public ushort Planes, BitCount;
+            public uint Compression, ImageSize;
+            public int XResolution, YResolution;
+            public uint ColorsUsed, ColorsImportant;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BitmapInfo { public BitmapHeader Header; public uint Colors; }
+
+        [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr window, out Rect rect);
+        [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out Rect rect);
+        [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr window, StringBuilder text, int capacity);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+        [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")] private static extern IntPtr CreateDIBSection(
+            IntPtr dc, ref BitmapInfo info, uint usage, out IntPtr bits, IntPtr section, uint offset);
+        [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr dc, IntPtr item);
+        [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr item);
+        [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetTokenInformation(IntPtr token, int kind, out int value, int size, out int returned);
+        [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int SHGetFolderPathW(IntPtr owner, int folder, IntPtr token, uint flags, StringBuilder path);
+
+        private static string FixedLocalPath(string value) {
+            if (String.IsNullOrWhiteSpace(value) || value.StartsWith(@"\\", StringComparison.Ordinal)
+                || !System.IO.Path.IsPathRooted(value)) throw new InvalidOperationException("The profile path is not local.");
+            string full = System.IO.Path.GetFullPath(value);
+            string root = System.IO.Path.GetPathRoot(full);
+            if (root == null || root.Length != 3 || full.Length <= root.Length
+                || !String.Equals(value.TrimEnd('\\', '/'), full.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)
+                || new System.IO.DriveInfo(root).DriveType != System.IO.DriveType.Fixed)
+                throw new InvalidOperationException("The profile path is not a fixed local path.");
+            return full.TrimEnd('\\', '/');
+        }
+
+        // OpenAI-Codex_WindowsTokenFix: verify the process identity and the same known folder used by the product.
+        public static void VerifyIsolatedToken(string configured) {
+            IntPtr token;
+            if (!OpenProcessToken(GetCurrentProcess(), 8, out token))
+                throw new InvalidOperationException("The process token could not be verified.");
+            try {
+                int elevated, returned;
+                if (!GetTokenInformation(token, 20, out elevated, sizeof(int), out returned)
+                    || returned != sizeof(int) || (elevated != 0 && elevated != 1))
+                    throw new InvalidOperationException("The token elevation state could not be verified.");
+                using (var processIdentity = new System.Security.Principal.WindowsIdentity(token))
+                using (var currentIdentity = System.Security.Principal.WindowsIdentity.GetCurrent()) {
+                    var sid = processIdentity.User;
+                    if (sid == null || currentIdentity.User == null || !sid.Equals(currentIdentity.User)
+                        || sid.IsWellKnown(System.Security.Principal.WellKnownSidType.LocalSystemSid)
+                        || sid.IsWellKnown(System.Security.Principal.WellKnownSidType.LocalServiceSid)
+                        || sid.IsWellKnown(System.Security.Principal.WellKnownSidType.NetworkServiceSid))
+                        throw new InvalidOperationException("The process account SID could not be verified.");
+                }
+                var knownBuffer = new StringBuilder(32768);
+                if (SHGetFolderPathW(IntPtr.Zero, 0x1c, IntPtr.Zero, 0, knownBuffer) != 0)
+                    throw new InvalidOperationException("The known local application data folder is unavailable.");
+                string known = FixedLocalPath(knownBuffer.ToString());
+                string isolated = FixedLocalPath(configured);
+                if (String.Equals(known, isolated, StringComparison.OrdinalIgnoreCase)
+                    || isolated.StartsWith(known + "\\", StringComparison.OrdinalIgnoreCase)
+                    || known.StartsWith(isolated + "\\", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("The synthetic profile is not isolated from local application data.");
+            } finally { CloseHandle(token); }
+        }
+
+        private static bool Matches(IntPtr window, uint expectedProcess, string expectedTitle) {
+            uint process;
+            if (window == IntPtr.Zero || expectedProcess == 0 || !IsWindowVisible(window) || IsIconic(window)
+                || GetWindowThreadProcessId(window, out process) == 0 || process != expectedProcess) return false;
+            var title = new StringBuilder(512);
+            return GetWindowText(window, title, title.Capacity) > 0
+                && String.Equals(title.ToString(), expectedTitle, StringComparison.Ordinal);
+        }
+
+        private static ClientEvidence Sample(IntPtr window, uint process, string title) {
+            Rect client, outer, after;
+            if (!Matches(window, process, title) || !GetClientRect(window, out client)
+                || !GetWindowRect(window, out outer)) return null;
+            int width = client.Right - client.Left, height = client.Bottom - client.Top;
+            if (width < 100 || height < 100 || width > 4096 || height > 4096
+                || (long)width * height > 16000000) return null;
+            var info = new BitmapInfo();
+            info.Header.Size = (uint)Marshal.SizeOf(typeof(BitmapHeader));
+            info.Header.Width = width;
+            info.Header.Height = -height;
+            info.Header.Planes = 1;
+            info.Header.BitCount = 32;
+            IntPtr dc = CreateCompatibleDC(IntPtr.Zero);
+            if (dc == IntPtr.Zero) return null;
+            IntPtr bitmap = IntPtr.Zero, previous = IntPtr.Zero;
+            try {
+                IntPtr bits;
+                bitmap = CreateDIBSection(dc, ref info, 0, out bits, IntPtr.Zero, 0);
+                if (bitmap == IntPtr.Zero || bits == IntPtr.Zero) return null;
+                previous = SelectObject(dc, bitmap);
+                if (previous == IntPtr.Zero || previous == new IntPtr(-1)) return null;
+                // PW_CLIENTONLY | PW_RENDERFULLCONTENT. No desktop DC or saved image is used.
+                if (!Matches(window, process, title) || !PrintWindow(window, dc, 3)) return null;
+                var pixels = new byte[checked(width * height * 4)];
+                Marshal.Copy(bits, pixels, 0, pixels.Length);
+                var colors = new HashSet<int>();
+                ulong signature = 1469598103934665603UL;
+                int nonBlack = 0;
+                for (int y = 0; y < height; y += 4) {
+                    for (int x = 0; x < width; x += 4) {
+                        int index = (y * width + x) * 4;
+                        int color = pixels[index] | (pixels[index + 1] << 8) | (pixels[index + 2] << 16);
+                        if (color != 0) nonBlack++;
+                        if (colors.Count < 32) colors.Add(color);
+                        signature = unchecked((signature ^ (uint)color) * 1099511628211UL);
+                    }
+                }
+                Array.Clear(pixels, 0, pixels.Length);
+                if (colors.Count < 8 || nonBlack < 100 || !Matches(window, process, title)
+                    || !GetClientRect(window, out after) || after.Right - after.Left != width
+                    || after.Bottom - after.Top != height) return null;
+                return new ClientEvidence { Width = width, Height = height, OuterWidth = outer.Right - outer.Left,
+                    OuterHeight = outer.Bottom - outer.Top, Signature = signature };
+            } finally {
+                if (previous != IntPtr.Zero && previous != new IntPtr(-1)) SelectObject(dc, previous);
+                if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+                DeleteDC(dc);
+            }
+        }
+
+        public static ClientEvidence Capture(IntPtr window, uint process, string title, int timeoutMs) {
+            // PrintWindow can block on an unresponsive renderer. A timeout ends this check.
+            var task = Task.Factory.StartNew(() => Sample(window, process, title), CancellationToken.None,
+                TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            if (!task.Wait(timeoutMs)) throw new TimeoutException("Client rendering did not respond.");
+            return task.Result;
+        }
+
+        public static bool Resize(IntPtr window, uint process, string title, int width, int height) {
+            if (width < 720 || height < 480 || width > 4096 || height > 4096
+                || !Matches(window, process, title)) return false;
+            // Keep position and activation unchanged; never resize another window.
+            return SetWindowPos(window, IntPtr.Zero, 0, 0, width, height, 0x4016);
+        }
+    }
+}
+'@
+Add-Type -TypeDefinition $nativeClientProofSource -Language CSharp -ErrorAction Stop
+
 
 # OpenAI-Codex_SourceCode01
 $practiceChildInteropSource = @'
@@ -2263,7 +2675,7 @@ function Write-PracticeProtocolMessage {
 function Read-PracticeProtocolLine {
     param(
         [Parameter(Mandatory = $true)][Diagnostics.Process]$Process,
-        [Parameter(Mandatory = $true)][ValidateRange(1,5000)][int]$TimeoutMilliseconds
+        [Parameter(Mandatory = $true)][ValidateRange(1,60000)][int]$TimeoutMilliseconds
     )
 
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -2921,6 +3333,7 @@ foreach ($publishedBaseline in $publishedBaselines.Values) {
 
 $installRoot = Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'ShadowPlayer'
 $guiPath = Join-Path $installRoot 'ShadowPlayer.exe'
+$enginePath = Join-Path $installRoot 'ShadowPlayerEngine.exe'
 $practicePath = Join-Path $installRoot 'ShadowPlayerPractice.exe'
 $startMenuRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)
 $shortcutFolder = Join-Path $startMenuRoot 'ShadowPlayer'
@@ -3308,7 +3721,8 @@ try {
         [void](Test-PreviousProductManagedCachePresent -ProductCode $productCode)
     }
     $currentStep = 'installed directory and dependency check'
-    if (-not (Test-Path -LiteralPath $guiPath -PathType Leaf) -or -not (Test-Path -LiteralPath $practicePath -PathType Leaf) -or
+    if (-not (Test-Path -LiteralPath $guiPath -PathType Leaf) -or -not (Test-Path -LiteralPath $enginePath -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $practicePath -PathType Leaf) -or
         -not (Test-Path -LiteralPath (Join-Path $installRoot '_internal') -PathType Container) -or
         -not (Test-Path -LiteralPath (Join-Path $installRoot 'ThirdPartyNotices') -PathType Container) -or
         -not (Test-Path -LiteralPath (Join-Path $installRoot 'LICENSE') -PathType Leaf)) {
@@ -3316,6 +3730,8 @@ try {
     }
     Assert-NoReparseAncestors -Path $installRoot
     Assert-PeIdentity -Path $guiPath -ExpectedProductName 'ShadowPlayer' -ExpectedFileDescription 'ShadowPlayer' `
+        -ExpectedFileVersion $expectedPeVersion -ExpectedProductVersion $expectedPeVersion
+    Assert-PeIdentity -Path $enginePath -ExpectedProductName 'ShadowPlayer' -ExpectedFileDescription 'ShadowPlayer Engine' `
         -ExpectedFileVersion $expectedPeVersion -ExpectedProductVersion $expectedPeVersion
     Assert-PeIdentity -Path $practicePath -ExpectedProductName 'ShadowPlayer' -ExpectedFileDescription 'ShadowPlayer Practice' `
         -ExpectedFileVersion $expectedPeVersion -ExpectedProductVersion $expectedPeVersion
@@ -3346,7 +3762,7 @@ try {
     $currentStep = 'Start Menu shortcut check'
     Assert-Shortcut -ShortcutPath $shortcutPath -ExpectedTarget $guiPath -ExpectedDescription 'ShadowPlayer'
 
-    foreach ($application in @(@('GUI',$guiPath),@('Practice',$practicePath))) {
+    foreach ($application in @(@('Desktop',$guiPath),@('Engine',$enginePath),@('Practice',$practicePath))) {
         $currentStep = "$($application[0]) executable self-check"
         $selfCheckExitCode = $null
         $selfCheck = [Diagnostics.ProcessStartInfo]::new()
@@ -3382,6 +3798,12 @@ try {
     $currentStep = 'installed Practice child bounded dry single-step check'
     [void](Test-InstalledPracticeChild -ExecutablePath $practicePath -WorkingDirectory $installRoot -TemporaryDirectory $runnerTemp)
 
+    if ($Scenario -ceq 'fresh' -and $env:GITHUB_JOB -ceq 'installed-fresh') {
+        $currentStep = 'installed native desktop verifier'
+        Test-InstalledNativeDesktop -ExecutablePath $guiPath
+        Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+    }
+
     $currentStep = 'GUI first-run terms and privacy notice check'
     $uiExitCode = Test-InstalledFirstRunNotice -ExecutablePath $guiPath -WorkingDirectory $runnerTemp
     $currentStep = 'synthetic learning snapshot after first-run UI check'
@@ -3392,6 +3814,8 @@ try {
         $installedGuiPayload = @($payloadMap | Where-Object { $_.Path -ceq 'ShadowPlayer.exe' })
         if ($installedGuiPayload.Count -ne 1) { throw 'The verified MSI did not identify exactly one main executable.' }
         Test-InstalledReturningHome -ExecutablePath $guiPath -WorkingDirectory $runnerTemp -ExpectedSha256 $installedGuiPayload[0].Sha256
+        Test-InstalledUnknownProfileRefusal -EnginePath $enginePath -WorkingDirectory $runnerTemp
+        Test-InstalledUnknownProfileRefusal -EnginePath $enginePath -WorkingDirectory $runnerTemp -KnownReceipt
         $currentStep = 'synthetic learning snapshot after returning-visitor UI check'
         Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
     }

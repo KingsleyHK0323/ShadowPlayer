@@ -1,4 +1,4 @@
-# PyInstaller one-folder build for the Linux x86-64 Snapshot v1.1.0.
+# PyInstaller engine and practice bundle for Linux x86-64 Snapshot v1.1.1.
 # OpenAI-Codex_linux_packaging
 # Signature: OpenAI-Codex_Snapshot102_SC04
 # OpenAI-Codex_SourceCode03
@@ -65,6 +65,10 @@ tk_hiddenimports = [
 ]
 all_hiddenimports = sorted(set(
     package_hiddenimports + xlib_hiddenimports + pil_hiddenimports + tk_hiddenimports
+    + [f"shadowplayer_worker.app.{name}" for name in (
+        "native_engine", "native_profile", "native_workspace", "native_monitor",
+        "native_devices", "native_update", "upgrade_reset",
+    )]
 ))
 package_datas = [
     (str(icon_png), "shadowplayer_worker/assets"),
@@ -119,7 +123,7 @@ gui_executable = EXE(
     gui_analysis.scripts,
     [],
     exclude_binaries=True,
-    name="ShadowPlayer",
+    name="ShadowPlayerEngine",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -150,3 +154,5 @@ COLLECT(
     contents_directory="_internal",
 )
 # Signature: OpenAI-Codex_SourceCode04_Snap110Linux01
+
+# Signature: OpenAI-Codex_LinuxPack

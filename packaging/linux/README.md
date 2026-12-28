@@ -4,6 +4,12 @@ Snapshot 1.1.1 is an unpublished source-development candidate. The published Sna
 
 For the candidate, use dpkg through the package manager for the verified DEB, or explicitly select and verify the extracted tar.gz directory. Do not scan drives or remove unrelated installations or user files. Back up workspaces and exports before installation. No automatic backup is created by successful cleanup. <!-- OpenAI-Codex_snapshot111_docs -->
 
+## Snapshot 1.1.1 candidate payload
+
+The unpublished candidate stages the native Rust and Slint desktop as ShadowPlayer, the local Python engine as ShadowPlayerEngine, and the Practice helper as ShadowPlayerPractice. The desktop starts the fixed sibling engine on demand through local pipes. It does not launch the former Tk interface. The generated native notices are staged at ThirdPartyNotices/shadowplayer-native-notices.txt.
+
+The hosted build requires the native desktop and notice inputs and their SHA-256 values before staging. Its intended artifacts are ShadowPlayer_1.1.1_amd64.deb, ShadowPlayer_1.1.1_linux-x86_64.tar.gz and SHA256SUMS-linux-x86_64.txt. The existing 1.1.0 payload descriptions below are historical. Hosted package, self-check, installed startup and removal evidence is still required for 1.1.1. No physical-device or external-game acceptance is implied. <!-- OpenAI-Codex_native111_packdocs -->
+
 ## Hosted build
 
 The hosted build uses the runner's preinstalled Rust toolchain to compile the dependency-free frame-grid library offline before bundling. The bundle requires its native self-check; end users do not need Rust. <!-- OpenAI-Codex_SourceCode02 -->

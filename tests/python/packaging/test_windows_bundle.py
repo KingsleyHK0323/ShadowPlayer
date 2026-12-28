@@ -1,3 +1,4 @@
+# OpenAI-Codex_SourceCode01_native111_windows_pack
 """Offline tests for the Windows one-folder bundle contract."""
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import sys
 import tempfile
 import types
@@ -33,6 +35,36 @@ import validate_bundle
 
 
 PUBLIC_COMMIT = "a" * 40
+
+
+def native_pe():
+    """A minimal AMD64 PE32+ header for static packaging checks."""
+    data = bytearray(256)
+    data[:2] = b"MZ"
+    struct.pack_into("<I", data, 60, 64)
+    data[64:68] = b"PE\0\0"
+    struct.pack_into("<HH", data, 68, 0x8664, 1)
+    struct.pack_into("<HHH", data, 84, 112, 0x0002, 0x20B)
+    return bytes(data)
+
+
+def native_notice():
+    return ("ShadowPlayer native desktop — third-party technical notices\n"
+            "Selected Slint licensing reference: LicenseRef-Slint-Royalty-free-2.0\n\n"
+            "slint 1.0.0\nLicense: LicenseRef-Slint-Royalty-free-2.0\n").encode("utf-8")
+
+
+def native_stage_inputs(runner_temp):
+    desktop = runner_temp / "shadowplayer-package-target" / "release" / "shadowplayer-desktop.exe"
+    notices = runner_temp / "shadowplayer-native-notices.txt"
+    desktop.parent.mkdir(parents=True)
+    desktop.write_bytes(native_pe())
+    notices.write_bytes(native_notice())
+    return {
+        "native_desktop": desktop, "native_notices": notices,
+        "native_desktop_sha256": hashlib.sha256(desktop.read_bytes()).hexdigest(),
+        "native_notices_sha256": hashlib.sha256(notices.read_bytes()).hexdigest(),
+    }
 
 
 class FakeImage:
@@ -60,7 +92,7 @@ def fake_gui_bundle(root: Path, *, commit=PUBLIC_COMMIT, notices=True):
     assets.mkdir(parents=True, exist_ok=True)
     app_root = internal / "shadowplayer_worker" / "app"
     app_root.mkdir(parents=True, exist_ok=True)
-    (bundle_root / "ShadowPlayer.exe").write_bytes(b"host")
+    (bundle_root / "ShadowPlayerEngine.exe").write_bytes(b"host")
     (bundle_root / "ShadowPlayerPractice.exe").write_bytes(b"child")
     (bundle_root / "LICENSE").write_bytes(b"project license")
     (internal / "python314.dll").write_bytes(b"python")
@@ -86,6 +118,7 @@ def fake_gui_bundle(root: Path, *, commit=PUBLIC_COMMIT, notices=True):
             "PyInstaller-Notice-01-LICENSE.md",
         ):
             (notice_dir / name).write_bytes(b"notice")
+        (notice_dir / stage_bundle.NATIVE_NOTICE_NAME).write_bytes(native_notice())
     else:
         (bundle_root / "ThirdPartyNotices").mkdir()
     (app_root / "scope_preview.py").write_bytes(b"synthetic scope module")
@@ -165,6 +198,13 @@ def fake_gui_bundle(root: Path, *, commit=PUBLIC_COMMIT, notices=True):
 
     interpreter = TclInterpreter()
     modules = {
+        "shadowplayer_worker.app.native_engine": types.SimpleNamespace(run_engine=lambda: 0),
+        "shadowplayer_worker.app.native_profile": types.SimpleNamespace(NativeProfile=type("NativeProfile", (), {})),
+        "shadowplayer_worker.app.native_workspace": types.SimpleNamespace(NativeWorkspace=type("NativeWorkspace", (), {})),
+        "shadowplayer_worker.app.native_monitor": types.SimpleNamespace(NativeMonitor=type("NativeMonitor", (), {})),
+        "shadowplayer_worker.app.native_devices": types.SimpleNamespace(NativeDevices=type("NativeDevices", (), {})),
+        "shadowplayer_worker.app.native_update": types.SimpleNamespace(NativeUpdate=type("NativeUpdate", (), {})),
+        "shadowplayer_worker.app.upgrade_reset": types.SimpleNamespace(),
         "shadowplayer_worker.app.scope_preview": scope_module,
         "shadowplayer_worker.app.display_language": language_module,
         "shadowplayer_worker.app.display_language_ui": language_ui_module,
@@ -237,8 +277,9 @@ def make_validator_payload(root: Path, *, commit=PUBLIC_COMMIT):
     notices = payload / "ThirdPartyNotices"
     assets.mkdir(parents=True)
     notices.mkdir(parents=True)
-    (payload / "ShadowPlayer.exe").write_bytes(b"gui exe")
-    (payload / "ShadowPlayerPractice.exe").write_bytes(b"practice exe")
+    (payload / "ShadowPlayer.exe").write_bytes(native_pe())
+    (payload / "ShadowPlayerEngine.exe").write_bytes(native_pe())
+    (payload / "ShadowPlayerPractice.exe").write_bytes(native_pe())
     (payload / "LICENSE").write_bytes(b"project license")
     (internal / "python314.dll").write_bytes(b"python")
     (internal / "_tkinter.pyd").write_bytes(b"tk extension")
@@ -262,6 +303,7 @@ def make_validator_payload(root: Path, *, commit=PUBLIC_COMMIT):
         "PyInstaller-Notice-01-LICENSE.txt",
     ):
         (notices / name).write_bytes(b"notice")
+    (notices / stage_bundle.NATIVE_NOTICE_NAME).write_bytes(native_notice())
     return payload
 
 
@@ -285,20 +327,16 @@ class EntryPointTests(unittest.TestCase):
             self.assertEqual(entry_gui.main(["--unexpected"]), 2)
             check.assert_not_called()
 
-    # OpenAI-Codex_SourceCode03: reject a missing or invalid frozen native grid.
-    def test_frozen_launch_rejects_an_unavailable_native_grid(self):
-        with (patch.object(entry_gui.sys, "frozen", True, create=True),
-              patch.object(entry_gui, "_native_grid_is_ready", return_value=False) as probe):
-            with self.assertRaisesRegex(RuntimeError, "native frame grid is unavailable"):
-                entry_gui.main([])
-        probe.assert_called_once_with()
-
-    def test_gui_default_calls_the_existing_app_entry_only(self):
+    def test_engine_requires_explicit_mode_and_never_opens_tk(self):
         calls = []
-        fake_module = types.SimpleNamespace(main=lambda args: calls.append(args))
-        with patch.dict(sys.modules, {"shadowplayer_worker.app.scope_preview": fake_module}):
-            self.assertEqual(entry_gui.main([]), 0)
-        self.assertEqual(calls, [[]])
+        engine = types.SimpleNamespace(run_engine=lambda: calls.append("engine") or 7)
+        legacy = types.SimpleNamespace(main=lambda _args: self.fail("legacy UI launched"))
+        with patch.dict(sys.modules, {"shadowplayer_worker.app.native_engine": engine,
+                                      "shadowplayer_worker.app.scope_preview": legacy}):
+            self.assertEqual(entry_gui.main([]), 2)
+            self.assertEqual(entry_gui.main(["--native-engine", "extra"]), 2)
+            self.assertEqual(entry_gui.main(["--native-engine"]), 7)
+        self.assertEqual(calls, ["engine"])
 
     def test_child_entry_rejects_other_arguments_and_dispatches_only_fixed_flag(self):
         calls = []
@@ -389,6 +427,19 @@ class EntryPointTests(unittest.TestCase):
         with patch.object(learning_package, "load_learning_project_bytes", return_value=object()):
             self.assertIs(entry_gui._learning_project_roundtrip_self_check(), False)
 
+    def test_engine_runtime_check_requires_each_native_module_contract(self):
+        for name in ("native_engine", "native_profile", "native_workspace", "native_monitor",
+                     "native_devices", "native_update", "upgrade_reset"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
+                bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
+                key = "shadowplayer_worker.app." + name
+                del modules[key]
+                self.assertFalse(entry_gui._runtime_self_check(
+                    import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                    frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
+                    internal_root=str(internal), version_info=(3, 14, 11),
+                ))
+
     def test_gui_runtime_check_covers_frozen_modules_assets_sqlite_and_tcl_without_tk(self):
         with tempfile.TemporaryDirectory() as temporary:
             bundle, internal, modules, opened, interpreter = fake_gui_bundle(Path(temporary))
@@ -410,7 +461,7 @@ class EntryPointTests(unittest.TestCase):
                     platform_name="win32",
                     pointer_bytes=8,
                     frozen=True,
-                    executable=str(bundle / "ShadowPlayer.exe"),
+                    executable=str(bundle / "ShadowPlayerEngine.exe"),
                     internal_root=str(internal),
                     version_info=(3, 14, 11),
                 )
@@ -465,7 +516,7 @@ class EntryPointTests(unittest.TestCase):
                                       side_effect=numeric_roundtrip):
                         actual = entry_gui._runtime_self_check(
                             import_module=import_module, platform_name="win32", pointer_bytes=8,
-                            frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                            frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                             internal_root=str(internal), version_info=(3, 14, 11),
                         )
                     expected_calls = ["numeric"]
@@ -500,7 +551,7 @@ class EntryPointTests(unittest.TestCase):
                             modules[name] = module
                         actual = entry_gui._runtime_self_check(
                             import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
-                            frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                            frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                             internal_root=str(internal), version_info=(3, 14, 11),
                         )
                         self.assertIs(actual, reason == "true")
@@ -512,7 +563,7 @@ class EntryPointTests(unittest.TestCase):
             )
             self.assertFalse(entry_gui._runtime_self_check(
                 import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
-                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                 internal_root=str(internal), version_info=(3, 14, 11),
             ))
 
@@ -522,7 +573,7 @@ class EntryPointTests(unittest.TestCase):
                 archive.writestr("tk_library/other.tcl", b"wrong file")
             self.assertFalse(entry_gui._runtime_self_check(
                 import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
-                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                 internal_root=str(internal), version_info=(3, 14, 11),
             ))
 
@@ -538,7 +589,7 @@ class EntryPointTests(unittest.TestCase):
             with patch.object(interpreter, "eval", side_effect=wrong_patchlevel):
                 self.assertFalse(entry_gui._runtime_self_check(
                     import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
-                    frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                    frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                     internal_root=str(internal), version_info=(3, 14, 11),
                 ))
 
@@ -548,7 +599,7 @@ class EntryPointTests(unittest.TestCase):
             modules.pop("shadowplayer_worker.app.display_language_ui")
             self.assertFalse(entry_gui._runtime_self_check(
                 import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
-                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                 internal_root=str(internal), version_info=(3, 14, 11),
             ))
 
@@ -557,7 +608,7 @@ class EntryPointTests(unittest.TestCase):
             modules.pop("shadowplayer_worker.app.locale_workspace")
             self.assertFalse(entry_gui._runtime_self_check(
                 import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
-                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                 internal_root=str(internal), version_info=(3, 14, 11),
             ))
 
@@ -566,7 +617,7 @@ class EntryPointTests(unittest.TestCase):
             modules["shadowplayer_worker.app.display_language"].LANGUAGE_NAMES.pop("zh-CN")
             self.assertFalse(entry_gui._runtime_self_check(
                 import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
-                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                 internal_root=str(internal), version_info=(3, 14, 11),
             ))
 
@@ -576,7 +627,7 @@ class EntryPointTests(unittest.TestCase):
             language_module.text = lambda key, code: "wrong label" if code == "zh-TW" else key
             self.assertFalse(entry_gui._runtime_self_check(
                 import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
-                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                 internal_root=str(internal), version_info=(3, 14, 11),
             ))
 
@@ -587,7 +638,7 @@ class EntryPointTests(unittest.TestCase):
             )
             self.assertFalse(entry_gui._runtime_self_check(
                 import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
-                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                 internal_root=str(internal), version_info=(3, 14, 11),
             ))
 
@@ -597,7 +648,7 @@ class EntryPointTests(unittest.TestCase):
             modules.pop("shadowplayer_worker.app.display_choices")
             self.assertFalse(entry_gui._runtime_self_check(
                 import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
-                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                 internal_root=str(internal), version_info=(3, 14, 11),
             ))
 
@@ -618,7 +669,7 @@ class EntryPointTests(unittest.TestCase):
                 setattr(modules[module_name], api_name, None)
                 self.assertFalse(entry_gui._runtime_self_check(
                     import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
-                    frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                    frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                     internal_root=str(internal), version_info=(3, 14, 11),
                 ))
 
@@ -631,7 +682,7 @@ class EntryPointTests(unittest.TestCase):
             )
             self.assertFalse(entry_gui._runtime_self_check(
                 import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
-                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                 internal_root=str(internal), version_info=(3, 14, 11),
             ))
 
@@ -642,7 +693,7 @@ class EntryPointTests(unittest.TestCase):
             )
             self.assertFalse(entry_gui._runtime_self_check(
                 import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
-                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                 internal_root=str(internal), version_info=(3, 14, 11),
             ))
 
@@ -652,7 +703,7 @@ class EntryPointTests(unittest.TestCase):
             modules.pop("shadowplayer_worker.app.locale_feedback")
             self.assertFalse(entry_gui._runtime_self_check(
                 import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
-                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                 internal_root=str(internal), version_info=(3, 14, 11),
             ))
 
@@ -663,7 +714,7 @@ class EntryPointTests(unittest.TestCase):
             )
             self.assertFalse(entry_gui._runtime_self_check(
                 import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
-                frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                frozen=True, executable=str(bundle / "ShadowPlayerEngine.exe"),
                 internal_root=str(internal), version_info=(3, 14, 11),
             ))
 
@@ -850,6 +901,68 @@ class NoticeStagingTests(unittest.TestCase):
                     )
             self.assertFalse((runner_temp / prepare_bundle.NOTICE_STAGE_NAME).exists())
 
+    def test_cargo_hardlink_is_copied_but_linked_notice_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runner = Path(temporary) / "runner"
+            payload = runner / "ShadowPlayerDist" / stage_bundle.DIST_NAME
+            payload.mkdir(parents=True)
+            (payload / "ShadowPlayerEngine.exe").write_bytes(native_pe())
+            native = native_stage_inputs(runner)
+            desktop = native["native_desktop"]
+            os.link(desktop, desktop.with_name("cargo-artifact.exe"))
+            stage_bundle.stage_payload(SOURCE_ROOT, runner, **native)
+            self.assertEqual((payload / "ShadowPlayer.exe").read_bytes(), native_pe())
+            self.assertEqual((payload / "ShadowPlayer.exe").stat().st_nlink, 1)
+        with tempfile.TemporaryDirectory() as temporary:
+            runner = Path(temporary) / "runner"
+            payload = runner / "ShadowPlayerDist" / stage_bundle.DIST_NAME
+            payload.mkdir(parents=True)
+            (payload / "ShadowPlayerEngine.exe").write_bytes(native_pe())
+            native = native_stage_inputs(runner)
+            notices = native["native_notices"]
+            os.link(notices, notices.with_name("linked-notices.txt"))
+            with self.assertRaises(stage_bundle.BundleStageError):
+                stage_bundle.stage_payload(SOURCE_ROOT, runner, **native)
+
+    def test_native_notice_limit_is_separate_from_ordinary_notices(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "notice.txt"
+            path.write_bytes(native_notice() + b"x" * (stage_bundle.MAX_COPY_BYTES + 1) + b"\n")
+            stage_bundle.validate_native_notices(path)
+            with self.assertRaises(stage_bundle.BundleStageError):
+                stage_bundle._copy_exclusive(path, path.with_name("ordinary.txt"))
+            path.write_bytes(native_notice() + b"x" * stage_bundle.MAX_NATIVE_NOTICES + b"\n")
+            with self.assertRaises(stage_bundle.BundleStageError):
+                stage_bundle.validate_native_notices(path)
+
+    def test_native_inputs_reject_wrong_identity_paths_and_formats_before_staging(self):
+        for fault in ("digest", "uppercase", "path", "pe", "notice", "missing"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                runner = root / "runner"
+                payload = runner / "ShadowPlayerDist" / stage_bundle.DIST_NAME
+                payload.mkdir(parents=True)
+                (payload / "ShadowPlayerEngine.exe").write_bytes(native_pe())
+                native = native_stage_inputs(runner)
+                if fault == "digest":
+                    native["native_desktop_sha256"] = "0" * 64
+                elif fault == "uppercase":
+                    native["native_notices_sha256"] = native["native_notices_sha256"].upper()
+                elif fault == "path":
+                    native["native_desktop"] = root / "other.exe"
+                elif fault == "pe":
+                    native["native_desktop"].write_bytes(b"not a PE")
+                    native["native_desktop_sha256"] = hashlib.sha256(b"not a PE").hexdigest()
+                elif fault == "notice":
+                    native["native_notices"].write_bytes(b"not a notice\n")
+                    native["native_notices_sha256"] = hashlib.sha256(b"not a notice\n").hexdigest()
+                else:
+                    native["native_notices"] = None
+                with self.assertRaises(stage_bundle.BundleStageError):
+                    stage_bundle.stage_payload(SOURCE_ROOT, runner, **native)
+                self.assertFalse((payload / "ShadowPlayer.exe").exists())
+                self.assertFalse((payload / "ThirdPartyNotices").exists())
+
     def test_stage_payload_copies_project_license_and_notice_directory_exclusively(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -860,16 +973,36 @@ class NoticeStagingTests(unittest.TestCase):
             notice_source.mkdir(parents=True)
             (notice_source / "README.txt").write_bytes(b"notices")
             source_root = SOURCE_ROOT
-            staged = stage_bundle.stage_payload(source_root, runner_temp)
+            (payload / "ShadowPlayerEngine.exe").write_bytes(native_pe())
+            native = native_stage_inputs(runner_temp)
+            staged = stage_bundle.stage_payload(source_root, runner_temp, **native)
             self.assertEqual(staged, payload.resolve())
             self.assertEqual((payload / "LICENSE").read_bytes(),
                              (source_root / "LICENSE").read_bytes())
             self.assertEqual((payload / "ThirdPartyNotices" / "README.txt").read_bytes(), b"notices")
+            self.assertEqual((payload / "ShadowPlayer.exe").read_bytes(), native_pe())
+            self.assertEqual((payload / "ThirdPartyNotices" / stage_bundle.NATIVE_NOTICE_NAME).read_bytes(),
+                             native_notice())
             with self.assertRaises(stage_bundle.BundleStageError):
-                stage_bundle.stage_payload(source_root, runner_temp)
+                stage_bundle.stage_payload(source_root, runner_temp, **native)
 
 
 class ManifestTests(unittest.TestCase):
+    def test_manifest_rejects_unverified_native_shape(self):
+        for relative, data in (
+            ("ShadowPlayer.exe", b"not a PE"),
+            ("ShadowPlayerEngine.exe", b"MZ"),
+            ("ShadowPlayerPractice.exe", b"not a PE"),
+            ("ThirdPartyNotices/shadowplayer-native-notices.txt", b"invalid notice\n"),
+        ):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                payload = make_validator_payload(root)
+                payload.joinpath(*relative.split("/")).write_bytes(data)
+                with self.assertRaises(validate_bundle.BundleValidationError):
+                    validate_bundle.create_payload_manifest(payload, root / "manifest.json", PUBLIC_COMMIT)
+                self.assertFalse((root / "manifest.json").exists())
+
     def test_manifest_requires_exact_zipfs_library_members(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -984,10 +1117,17 @@ class ManifestTests(unittest.TestCase):
             runner_temp.mkdir()
             script = root / "packaging" / "windows" / "beta" / "stage_bundle.py"
             with patch.object(stage_bundle, "__file__", str(script)):
-                with patch.dict(os.environ, {"RUNNER_TEMP": str(runner_temp)}):
+                with patch.dict(os.environ, {
+                    "RUNNER_TEMP": str(runner_temp), "SHADOWPLAYER_NATIVE_DESKTOP": "desktop",
+                    "SHADOWPLAYER_NATIVE_NOTICES": "notices",
+                    "SHADOWPLAYER_NATIVE_DESKTOP_SHA256": "a" * 64,
+                    "SHADOWPLAYER_NATIVE_NOTICES_SHA256": "b" * 64,
+                }, clear=True):
                     with patch.object(stage_bundle, "stage_payload") as stage_payload:
                         self.assertEqual(stage_bundle.main([]), 0)
-            stage_payload.assert_called_once_with(root.resolve(), runner_temp)
+            stage_payload.assert_called_once_with(root.resolve(), runner_temp,
+                native_desktop="desktop", native_notices="notices",
+                native_desktop_sha256="a" * 64, native_notices_sha256="b" * 64)
 
     def test_manifest_is_exact_sorted_external_utf8_and_matches_every_payload_file(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1126,13 +1266,17 @@ class ManifestTests(unittest.TestCase):
 
     def test_packaging_spec_declares_two_targets_and_conflict_checks(self):
         spec = (BETA_DIR / "ShadowPlayer.spec").read_text(encoding="utf-8")
-        self.assertIn('name="ShadowPlayer"', spec)
+        self.assertIn('name="ShadowPlayerEngine"', spec)
+        self.assertNotIn('name="ShadowPlayer"', spec)
+        for module in ("native_engine", "native_profile", "native_workspace", "native_monitor",
+                       "native_devices", "native_update", "upgrade_reset"):
+            self.assertIn(f'"shadowplayer_worker.app.{module}"', spec)
         self.assertIn('name="ShadowPlayerPractice"', spec)
         self.assertIn('name="ShadowPlayer_1.1.1_x64"', spec)
         self.assertIn('"ShadowPlayer_1.1.1_x64_notices"', spec)
         self.assertIn('version=str(version_file)', spec)
         self.assertIn('version=str(practice_version_file)', spec)
-        self.assertIn("console=False", spec)
+        self.assertNotIn("console=False", spec)
         self.assertIn("console=True", spec)
         self.assertIn('contents_directory="_internal"', spec)
         self.assertIn('collect_all("PIL")', spec)
@@ -1147,7 +1291,7 @@ class ManifestTests(unittest.TestCase):
 
     def test_app_and_practice_version_resources_use_the_111_identity(self):
         expected = (
-            ("version_info.txt", "ShadowPlayer", "ShadowPlayer.exe"),
+            ("version_info.txt", "ShadowPlayer Engine", "ShadowPlayerEngine.exe"),
             ("version_info_practice.txt", "ShadowPlayer Practice", "ShadowPlayerPractice.exe"),
         )
         for filename, description, executable in expected:

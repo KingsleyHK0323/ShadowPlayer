@@ -1,4 +1,5 @@
 // OpenAI-Codex_Design02
+// OpenAI-Codex_DesignFix02
 import { Desk } from "state.slint";
 import { ScrollView } from "std-widgets.slint";
 
@@ -7,7 +8,7 @@ component DeskButton inherits FocusScope {
     in property <bool> available: true;
     in property <bool> primary: false;
     callback invoke();
-    min-height: max(44px, caption.preferred-height + 12px);
+    min-height: 52px;
     min-width: 80px;
     accessible-role: button;
     accessible-label: root.label;
@@ -19,6 +20,7 @@ component DeskButton inherits FocusScope {
         border-radius: 5px;
     }
     caption := Text {
+        height: parent.height;
         x: 6px;
         width: parent.width - 12px;
         text: root.label;
@@ -113,7 +115,7 @@ component DeviceToggle inherits FocusScope {
     in property <bool> checked;
     in property <bool> available: true;
     callback toggle();
-    min-height: max(44px, caption.preferred-height + 12px);
+    min-height: 52px;
     accessible-role: button;
     accessible-label: root.label;
     Rectangle {
@@ -481,15 +483,49 @@ export component PracticePage inherits Rectangle {
                                 color: #a8bbc5;
                                 font-size: 14px;
                             }
-                            GridLayout {
+                            HorizontalLayout {
                                 spacing: 6px;
-                                for name[index] in root.axes : DeskButton {
-                                    row: floor(index / 3) as int;
-                                    col: index - 3 * (floor(index / 3) as int);
-                                    label: name;
-                                    primary: root.axis == index;
+                                DeskButton {
+                                    label: "X";
+                                    primary: root.axis == 0;
                                     available: !root.settings-locked;
-                                    invoke => { root.axis = index; }
+                                    invoke => { root.axis = 0; }
+                                }
+                                DeskButton {
+                                    label: "Y";
+                                    primary: root.axis == 1;
+                                    available: !root.settings-locked;
+                                    invoke => { root.axis = 1; }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                DeskButton {
+                                    label: "Z";
+                                    primary: root.axis == 2;
+                                    available: !root.settings-locked;
+                                    invoke => { root.axis = 2; }
+                                }
+                                DeskButton {
+                                    label: "R";
+                                    primary: root.axis == 3;
+                                    available: !root.settings-locked;
+                                    invoke => { root.axis = 3; }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                DeskButton {
+                                    label: "U";
+                                    primary: root.axis == 4;
+                                    available: !root.settings-locked;
+                                    invoke => { root.axis = 4; }
+                                }
+                                DeskButton {
+                                    label: "V";
+                                    primary: root.axis == 5;
+                                    available: !root.settings-locked;
+                                    invoke => { root.axis = 5; }
                                 }
                             }
                             DeskButton {
@@ -525,41 +561,41 @@ export component PracticePage inherits Rectangle {
                     font-size: 14px;
                     wrap: word-wrap;
                 }
-                GridLayout {
+                VerticalLayout {
                     spacing: 8px;
-                    if root.teaching : DeskButton {
-                        row: 0; col: 0;
-                        primary: true;
-                        label: Desk.tx("Teach", "Teach", "示範", "示範", "示范");
-                        invoke => { root.release-input(); Desk.action("teach", ""); }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        if root.teaching : DeskButton {
+                            primary: true;
+                            label: Desk.tx("Teach", "Teach", "示範", "示範", "示范");
+                            invoke => { root.release-input(); Desk.action("teach", ""); }
+                        }
+                        if !root.teaching : DeskButton {
+                            primary: true;
+                            label: Desk.tx("Imitate", "Imitate", "模仿", "模仿", "模仿");
+                            available: Desk.trained && !Desk.busy;
+                            invoke => { root.release-input(); Desk.action("imitate", ""); }
+                        }
+                        if root.teaching : DeskButton {
+                            label: Desk.tx("Train", "Train", "訓練", "訓練", "训练");
+                            available: Desk.samples >= 12 && !Desk.busy;
+                            invoke => { root.release-input(); Desk.action("train", ""); }
+                        }
                     }
-                    if root.teaching : DeskButton {
-                        row: 0; col: 1;
-                        label: Desk.tx("Train", "Train", "訓練", "訓練", "训练");
-                        available: Desk.samples >= 12 && !Desk.busy;
-                        invoke => { root.release-input(); Desk.action("train", ""); }
-                    }
-                    if !root.teaching : DeskButton {
-                        row: 0; col: 0;
-                        primary: true;
-                        label: Desk.tx("Imitate", "Imitate", "模仿", "模仿", "模仿");
-                        available: Desk.trained && !Desk.busy;
-                        invoke => { root.release-input(); Desk.action("imitate", ""); }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        DeskButton {
+                            label: Desk.tx("Stop", "Stop", "停止", "停止", "停止");
+                            invoke => { root.release-input(); Desk.action("stop", ""); }
+                        }
+                        DeskButton {
+                            label: Desk.tx("Pause", "Pause", "暫停", "暫停", "暂停");
+                            invoke => { root.release-input(); Desk.action("pause", ""); }
+                        }
                     }
                     DeskButton {
-                        row: 1; col: 0;
-                        label: Desk.tx("Stop", "Stop", "停止", "停止", "停止");
-                        invoke => { root.release-input(); Desk.action("stop", ""); }
-                    }
-                    DeskButton {
-                        row: 1; col: 1;
-                        label: Desk.tx("Pause", "Pause", "暫停", "暫停", "暂停");
-                        invoke => { root.release-input(); Desk.action("pause", ""); }
-                    }
-                    DeskButton {
-                        row: 2; col: 0; colspan: 2;
                         label: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据");
-                        invoke => { Desk.action("page", "5"); }
+                        invoke => { root.release-input(); Desk.action("page", "5"); }
                     }
                 }
             }

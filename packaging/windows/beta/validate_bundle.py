@@ -1,3 +1,4 @@
+# OpenAI-Codex_SourceCode01_native111_windows_pack
 """Validate a hosted Windows payload and write its external exact-file manifest."""
 
 from __future__ import annotations
@@ -10,6 +11,8 @@ import re
 import struct
 import sys
 import zipfile
+
+import stage_bundle
 
 
 SCHEMA = "shadowplayer-windows-payload/1"
@@ -193,22 +196,30 @@ def _archive_has_bounded_file(archive_path: Path, member_name: str) -> bool:
 
 def _validate_runtime_shape(root: Path, files: list[tuple[str, Path, int]], expected_commit: str):
     top = {item.name for item in root.iterdir()}
-    required = {"ShadowPlayer.exe", "ShadowPlayerPractice.exe", "_internal", "LICENSE",
-                "ThirdPartyNotices"}
+    required = {"ShadowPlayer.exe", "ShadowPlayerEngine.exe", "ShadowPlayerPractice.exe",
+                "_internal", "LICENSE", "ThirdPartyNotices"}
     if top != required:
         raise BundleValidationError("The payload root does not match the one-folder layout.")
     file_names = {PurePosixPath(relative).as_posix() for relative, _path, _size in files}
     required_files = {
         "ShadowPlayer.exe",
+        "ShadowPlayerEngine.exe",
         "ShadowPlayerPractice.exe",
         "LICENSE",
         "ThirdPartyNotices/README.txt",
+        "ThirdPartyNotices/shadowplayer-native-notices.txt",
         "_internal/shadowplayer_worker/assets/shadowplayer-app-icon.ico",
         "_internal/shadowplayer_worker/assets/shadowplayer-app-icon.png",
         "_internal/shadowplayer_worker/assets/build-commit.txt",
     }
     if not required_files.issubset(file_names):
         raise BundleValidationError("Required runtime or license files are missing.")
+    try:
+        for executable in ("ShadowPlayer.exe", "ShadowPlayerEngine.exe", "ShadowPlayerPractice.exe"):
+            stage_bundle.validate_native_desktop(root / executable)
+        stage_bundle.validate_native_notices(root / "ThirdPartyNotices" / stage_bundle.NATIVE_NOTICE_NAME)
+    except stage_bundle.BundleStageError as error:
+        raise BundleValidationError(str(error)) from None
     notice_names = {PurePosixPath(name).name.casefold() for name in file_names
                     if name.startswith("ThirdPartyNotices/")}
     if any(not any(token in name for name in notice_names)

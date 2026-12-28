@@ -41,6 +41,10 @@ TAR_FILENAME = f"ShadowPlayer_{VERSION}_linux-x86_64.tar.gz"
 CHECKSUM_FILENAME = "SHA256SUMS-linux-x86_64.txt"
 MAX_NOTICE_FILE_BYTES = 2 * 1024 * 1024
 MAX_NOTICE_TOTAL_BYTES = 8 * 1024 * 1024
+# OpenAI-Codex_LinuxPack: only the generated Rust notice uses this separate bound.
+MAX_NATIVE_NOTICE_BYTES = 32 * 1024 * 1024
+MAX_NATIVE_DESKTOP_BYTES = 512 * 1024 * 1024
+NATIVE_NOTICE_NAME = "shadowplayer-native-notices.txt"
 MAX_NOTICE_FILES = 64
 MAX_DISTRIBUTION_NOTICE_FILES = 8
 MAX_SETUPTOOLS_NOTICE_FILES = 32
@@ -590,7 +594,9 @@ def _prepare_notices(notices_dir: Path) -> None:
         lines.append(f"  Wheel SHA-256: {digest}")
     lines.extend((
         "",
-        "Tcl/Tk runtime and notice sources:",
+        "The generated Rust notices are in shadowplayer-native-notices.txt.",
+        "",
+        "Tcl/Tk runtime and notice sources:"
     ))
     lines.extend(f"- {source}" for source in tcl_tk_sources)
     lines.extend((
@@ -611,6 +617,82 @@ def _prepare_notices(notices_dir: Path) -> None:
             > MAX_NOTICE_TOTAL_BYTES:
         raise LinuxBuildError("The third-party notice index exceeds its size limits.")
     _write_exclusive(notices_dir / "README.txt", readme_data)
+
+
+def _stage_native_desktop(app_root: Path, runner_temp: Path) -> None:
+    """Stage only the two fixed, hosted Rust build outputs."""
+    # OpenAI-Codex_LinuxPack
+    target = runner_temp / "shadowplayer-package-target"
+    release = target / "release"
+    desktop = release / "shadowplayer-desktop"
+    notices = runner_temp / "shadowplayer-native-notices.txt"
+    if (os.environ.get("SHADOWPLAYER_NATIVE_DESKTOP") != str(desktop)
+            or os.environ.get("SHADOWPLAYER_NATIVE_NOTICES") != str(notices)
+            or any(_is_reparse(path) or not path.is_dir() for path in (runner_temp, target, release))
+            or not _regular_file(desktop, limit=MAX_NATIVE_DESKTOP_BYTES)):
+        raise LinuxBuildError("The hosted native desktop inputs are invalid.")
+    desktop_sha = os.environ.get("SHADOWPLAYER_NATIVE_DESKTOP_SHA256")
+    notice_sha = os.environ.get("SHADOWPLAYER_NATIVE_NOTICES_SHA256")
+    if (not isinstance(desktop_sha, str) or re.fullmatch(r"[0-9a-f]{64}", desktop_sha) is None
+            or not isinstance(notice_sha, str) or re.fullmatch(r"[0-9a-f]{64}", notice_sha) is None):
+        raise LinuxBuildError("The hosted native input hashes are invalid.")
+    notice = _read_regular(notices, limit=MAX_NATIVE_NOTICE_BYTES)
+    try:
+        decoded = notice.decode("utf-8")
+        if (not decoded.startswith("ShadowPlayer native desktop — third-party technical notices\n")
+                or not decoded.endswith("\n") or "\0" in decoded or "\r" in decoded
+                or any(line.endswith((" ", "\t")) for line in decoded.splitlines())):
+            raise ValueError
+    except (UnicodeError, ValueError):
+        raise LinuxBuildError("The native notice is not canonical UTF-8 text.") from None
+    if hashlib.sha256(notice).hexdigest() != notice_sha:
+        raise LinuxBuildError("The native notice hash differs.")
+    destination = app_root / "ShadowPlayer"
+    try:
+        before = desktop.lstat()
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(desktop, flags)
+        with os.fdopen(fd, "rb") as source:
+            opened = os.fstat(source.fileno())
+            identity = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+            if not stat.S_ISREG(opened.st_mode) or identity(before) != identity(opened):
+                raise LinuxBuildError("The native desktop input changed.")
+            header = source.read(64)
+            if (len(header) != 64 or header[:6] != b"\x7fELF\x02\x01"
+                    or int.from_bytes(header[16:18], "little") not in (2, 3)
+                    or int.from_bytes(header[18:20], "little") != 62):
+                raise LinuxBuildError("The native desktop is not an x86-64 ELF executable.")
+            source.seek(0)
+            digest = hashlib.sha256()
+            measured = 0
+            while chunk := source.read(65536):
+                measured += len(chunk)
+                if measured > before.st_size:
+                    raise LinuxBuildError("The native desktop input changed.")
+                digest.update(chunk)
+            if (measured != before.st_size or digest.hexdigest() != desktop_sha
+                    or identity(os.fstat(source.fileno())) != identity(before)
+                    or identity(desktop.lstat()) != identity(before)):
+                raise LinuxBuildError("The native desktop hash differs.")
+            source.seek(0)
+            copied = 0
+            copied_digest = hashlib.sha256()
+            with destination.open("xb") as output:
+                while chunk := source.read(65536):
+                    copied += len(chunk)
+                    if copied > before.st_size:
+                        raise LinuxBuildError("The native desktop input changed.")
+                    copied_digest.update(chunk)
+                    output.write(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+            if (copied != before.st_size or copied_digest.hexdigest() != desktop_sha
+                    or identity(desktop.lstat()) != identity(before)):
+                raise LinuxBuildError("The native desktop input changed.")
+        destination.chmod(0o755)
+        _write_exclusive(app_root / "ThirdPartyNotices" / NATIVE_NOTICE_NAME, notice)
+    except OSError:
+        raise LinuxBuildError("The native desktop could not be staged.") from None
 
 
 def _tree_entries(root: Path):
@@ -671,21 +753,26 @@ def _validate_payload(app_root: Path, commit: str) -> None:
     entries = _tree_entries(app_root)
     top_names = {PurePosixPath(name).parts[0] for name, _path, _kind, _size in entries}
     if top_names != {
-        "ShadowPlayer", "ShadowPlayerPractice", "_internal", "LICENSE", "ThirdPartyNotices",
+        "ShadowPlayer", "ShadowPlayerEngine", "ShadowPlayerPractice", "_internal", "LICENSE", "ThirdPartyNotices",
     }:
         raise LinuxBuildError("The PyInstaller payload does not match the one-folder layout.")
     expected_files = (
         "ShadowPlayer",
+        "ShadowPlayerEngine",
         "ShadowPlayerPractice",
         "_internal/shadowplayer_worker/assets/shadowplayer-app-icon.png",
         "_internal/shadowplayer_worker/assets/build-commit.txt",
         "_internal/Xlib/__init__.py",
         "LICENSE",
         "ThirdPartyNotices/README.txt",
+        "ThirdPartyNotices/shadowplayer-native-notices.txt",
     )
     paths = {name for name, _path, kind, _size in entries if kind == "file"}
     if not set(expected_files).issubset(paths):
         raise LinuxBuildError("The Linux one-folder payload is missing required files.")
+    if any(stat.S_IMODE((app_root / name).lstat().st_mode) != 0o755
+           for name in ("ShadowPlayer", "ShadowPlayerEngine", "ShadowPlayerPractice")):
+        raise LinuxBuildError("The Linux launchers have an invalid mode.")
     internal = app_root / "_internal"
     python_runtime = any(
         path.name.startswith("libpython3.14.so")
@@ -1953,6 +2040,7 @@ def _debian_package(app_root: Path, output_path: Path, work_root: Path, previous
         raise LinuxBuildError("The Debian archive identity or contents are invalid.")
     required_members = (
         "./opt/shadowplayer/ShadowPlayer",
+        "./opt/shadowplayer/ShadowPlayerEngine",
         "./opt/shadowplayer/ShadowPlayerPractice",
         "./opt/shadowplayer/_internal/",
         "./usr/bin/shadowplayer -> /opt/shadowplayer/ShadowPlayer",
@@ -2020,7 +2108,7 @@ def _write_tarball(app_root: Path, output_path: Path) -> None:
                             info.mode = 0o777
                             archive.addfile(info)
                         elif kind == "file":
-                            info.mode = 0o755 if relative in ("ShadowPlayer", "ShadowPlayerPractice") else 0o644
+                            info.mode = 0o755 if relative in ("ShadowPlayer", "ShadowPlayerEngine", "ShadowPlayerPractice") else 0o644
                             with path.open("rb") as source:
                                 archive.addfile(info, source)
                         else:
@@ -2103,6 +2191,7 @@ def _run_packager(source_root: Path, spec_dir: Path, commit: str,
         license_data = _read_regular(required["license"], limit=2 * 1024 * 1024)
         _write_exclusive(app_root / "LICENSE", license_data)
         _prepare_notices(app_root / "ThirdPartyNotices")
+        _stage_native_desktop(app_root, runner_temp)
         _validate_payload(app_root, commit)
         _debian_package(app_root, output_dir / DEB_FILENAME, work_root, previous_manifest)
         _write_tarball(app_root, output_dir / TAR_FILENAME)
@@ -2155,3 +2244,5 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_DualFix07_SC04
 # Signature: OpenAI-Codex_Snapshot102_SC04
 # Signature: OpenAI-Codex_SourceCode04_Snap110Linux01
+
+# Signature: OpenAI-Codex_LinuxPack

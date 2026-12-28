@@ -1,4 +1,5 @@
 # Authored by: OpenAI-Codex_native111_platform
+# OpenAI-Codex_native111_focus
 
 [package]
 name = "shadowplayer-desktop"
@@ -8,7 +9,7 @@ rust-version = "1.95"
 publish = false
 
 [dependencies]
-slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "unstable-winit-030", "renderer-software", "accessibility", "compat-1-2"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

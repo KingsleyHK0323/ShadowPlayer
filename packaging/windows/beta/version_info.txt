@@ -1,3 +1,4 @@
+# OpenAI-Codex_SourceCode01_native111_windows_pack
 # OpenAI-Codex_SourceCode02
 VSVersionInfo(
     ffi=FixedFileInfo(
@@ -16,10 +17,10 @@ VSVersionInfo(
                 "040904B0",
                 [
                     StringStruct("CompanyName", "KingsleyHK0323"),
-                    StringStruct("FileDescription", "ShadowPlayer"),
+                    StringStruct("FileDescription", "ShadowPlayer Engine"),
                     StringStruct("FileVersion", "1.1.1.0"),
-                    StringStruct("InternalName", "ShadowPlayer"),
-                    StringStruct("OriginalFilename", "ShadowPlayer.exe"),
+                    StringStruct("InternalName", "ShadowPlayerEngine"),
+                    StringStruct("OriginalFilename", "ShadowPlayerEngine.exe"),
                     StringStruct("ProductName", "ShadowPlayer"),
                     StringStruct("ProductVersion", "1.1.1.0"),
                     StringStruct("LegalCopyright", "Copyright KingsleyHK0323"),

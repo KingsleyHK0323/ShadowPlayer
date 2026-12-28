@@ -93,21 +93,23 @@ See the [release sync guide](docs/release-sync.md) for how the summary is genera
 
 ## Native desktop development
 
-The 1.1.1 native desktop is unpublished, in-development source. Published Snapshot 1.1.0 Windows Setup and MSI remain fresh-install only. Native source and hosted CI are the current scope. Packaging and full acceptance remain pending.
+Snapshot 1.1.1 is an unpublished candidate. Snapshot 1.1.0 remains the published release. The candidate replaces the desktop shell with a native Rust and Slint interface. Its Windows and Linux packages and full acceptance still require hosted verification.
 
-The native desktop uses Rust and Slint 1.19.1 for the interface and local coordination. The UI includes Made with Slint and the built-in AboutSlint view. The Rust shell starts the Python engine on demand through a bounded local line protocol. Python retains workspace and SQLite operations. The previous Python/Tk interface and .NET/C# host remain available for comparison. The native shell has its own UI and does not use the C# host for its interface.
+The shell includes Made with Slint and the built-in AboutSlint view. The Python engine retains local training, workspace and SQLite operations. The shell starts the fixed sibling engine on the first request that needs it, such as checking an existing account profile, listing monitor sources or exporting a learning ZIP. It communicates over bounded local pipes. A fresh profile can present the initial notice without starting the engine. The engine does not open the former Tk interface.
+
+ShadowPlayer has no account registration service. Remembered notice decisions and optional preferences belong to the current operating-system account. A confirmed reset can clear app preferences or the remembered notice decision. User-selected workspaces and exports remain separate. Back them up before installation.
 
 ### Try the candidate
 
-1. In a native development build, read the first-run notice and choose whether to remember the decision. Choose a display language from English (US), English (UK), Traditional Chinese (Hong Kong or Taiwan), or Simplified Chinese (China).
-2. On Home, open Teach, then select Teach to start Signal Catch. Focus the play area and move the paddle with the selected input. Collect at least 12 varied examples, then select Train. Opening the page alone does not start recording.
-3. Open Imitate and start only after a model is ready. Stop the session when finished. This walkthrough covers the built-in Signal Catch canvas. It does not establish control of an external game.
-4. In Learning data, open or create a game workspace to work with JSON, JSONL and SQLite. Review changes before saving. Export a learning ZIP to a new file and keep workspace backups separately. Loading an older ZIP does not grant capture or input permission or automatically enable another strategy.
-5. In Game Monitor, list and select a supported window, review the capture permission, then authorize it. Set the region and masks before taking a frame or starting live preview. Stop and reauthorize if the source changes. AI assist remains Coming soon.
+1. Read the first-run notice and choose whether to remember the decision. Display preferences, notice consent and network permission are separate. The five display choices are English (US), English (UK), Traditional Chinese (Hong Kong or Taiwan), and Simplified Chinese (China).
+2. On Home, open Teach and start Signal Catch. Focus the play area, move the paddle and collect at least 12 varied examples before training. Opening the page alone does not record examples.
+3. Open Imitate and start only when the model is ready. Stop the session when finished. Signal Catch is a built-in practice canvas. This does not establish external-game control.
+4. In Learning data, review the selected workspace and changes before saving. Export a learning ZIP to a new file and back up complete workspaces separately. Loading a ZIP does not restore capture or input permission.
+5. In Game Monitor, select a supported window and review the requested scope and masks before authorizing capture. Stop and reauthorize when the source or scope changes. Open Readback tools on a ready, authorized single frame. Choose Calibrate bar or Teach fixed digits, select the visible region, then choose the fill direction or enter the displayed 1–8 digits, including leading zeros. Confirm the sample before capturing a later single frame for Read bar or Read digits. Masks are excluded. These controls and real-window behavior still need compiled and human acceptance verification.
 
-Settings offers target key-sampling and full-frame analysis presets from 30 / 30 to 360 / 180 Hz. Custom values range from 30 to 360 Hz, with full-frame analysis no higher than key sampling. These are targets. Measured rates are displayed separately and depend on the system.
+Settings exposes target key-sampling and full-frame analysis rates from 30 / 30 to 360 / 180 Hz. Custom targets range from 30 to 360 Hz, with full-frame analysis no higher than key sampling. The Monitor displays measured rates separately. Targets do not guarantee capture speed or game frame rate.
 
-The native source is under `src/rust/desktop`. The [native desktop workflow](.github/workflows/desktop-native.yml) checks the locked Rust build and UI smoke path on hosted runners. Its lock acquisition path supplies a Cargo lockfile before locked acceptance. Packaging and installer validation are a later step. Local UI, physical devices, external games and full release acceptance still require separate verification. <!-- OpenAI-Codex_native111_guide -->
+The candidate includes the native desktop, a separate Python engine, and the Practice helper. ThirdPartyNotices includes the generated native technical notices. The hosted packaging and install checks must verify these files, identities and notices. Physical devices, external games, upgrades from the published installers and full acceptance remain unverified. AI assist remains Coming soon. <!-- OpenAI-Codex_native111_packdocs -->
 
 ## Quick start
 

@@ -12,7 +12,9 @@
 - Add the in-development Rust/Slint 1.19.1 desktop shell and its local Python engine boundary. Retain the earlier Tk interface and .NET/C# host for comparison.
 - Add native navigation, five display languages, consent, Signal Catch Teach and Imitate, restricted window monitoring, workspace and learning ZIP controls. AI assist remains Coming soon.
 - Expose target and measured analysis rates separately. Custom targets accept 30–360 Hz with full-frame analysis no higher than key sampling.
-- Add hosted native source checks and the built-in Slint information view. Packaging, physical-device and external-game verification, and full acceptance remain pending. <!-- OpenAI-Codex_native111_guide -->
+- Add the native Slint information view and a bounded, on-demand Python engine bridge. The candidate package stages the native desktop, engine and Practice helper with third-party notices.
+- Add local single-frame bar and digit readback controls with user-selected regions, explicit sample confirmation and mask checks. Compilation and human acceptance remain pending.
+- Plan hosted Windows and Linux package, install and self-check validation. Physical devices, external games, published-installer upgrades and full acceptance remain unverified. <!-- OpenAI-Codex_native111_packdocs -->
 
 ## 2026-12-28 — Snapshot Version 1.1.0
 

@@ -1,11 +1,13 @@
 //! Desktop coordination. All UI and permission transitions run on the UI thread.
 //! OpenAI-Codex_native111_shell
+//! OpenAI-Codex_native111_focus
 
 use crate::cadence::Rates;
 use crate::messages::tr;
 use crate::{devices::Devices, monitor::Monitor, practice::Practice, profile::Profile};
 use crate::{worker::Worker, workspace::Workspace, Desk, DeskWindow};
 use serde_json::json;
+use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -269,7 +271,7 @@ impl Shell {
             }
             // Keep unrelated workspace and profile work running. Focus loss
             // revokes only interactive input/capture and the current training request.
-            if active {
+            if active || (!self.smoke && desk.get_page() == 1) {
                 self.stop_interaction(ui, true);
                 say(ui, "Paused and access revoked after focus loss.", "Paused and access revoked after focus loss.",
                     "失去焦點，已暫停並撤銷存取。", "失去焦點，已暫停並撤銷存取。", "失去焦点，已暂停并撤销访问。");
@@ -707,6 +709,18 @@ pub fn run(smoke: bool) -> Result<bool, slint::PlatformError> {
                     if !smoke { schedule(&timer, &period, &state, &actions, &ui); }
                 }
             }
+        });
+    }
+    {
+        let weak_ui = ui.as_weak();
+        // Window focus is delivered by winit even when no Slint control has focus.
+        ui.window().on_winit_window_event(move |_, event| {
+            if matches!(event, winit::event::WindowEvent::Focused(false)) {
+                if let Some(ui) = weak_ui.upgrade() {
+                    ui.global::<Desk>().invoke_action("blur".into(), "".into());
+                }
+            }
+            EventResult::Propagate
         });
     }
     {

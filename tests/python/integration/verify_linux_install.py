@@ -5,14 +5,15 @@ Run with:
 
 This check uses only a fresh synthetic HOME, the bundle's two executables, and
 their own X11 windows. Startup uses separate first-run and returning-user test
-profiles. It does not inspect screen pixels, send global input, or use a game,
-network service, or user learning files.
+profiles. Only an unobscured, verified client is sampled in memory on the hosted
+display. No images are saved or printed. No global input, game, or network is used.
 """
 
 from __future__ import annotations
 
 # OpenAI-Codex_LinuxPack
 # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_SourceCode04
 
 import argparse
 from array import array
@@ -42,14 +43,14 @@ EXPECTED_NOTICE_TITLE_PARTS = (
 EXPECTED_NOTICE_TITLE = " — ".join(EXPECTED_NOTICE_TITLE_PARTS)
 EXPECTED_HOME_TITLE = "ShadowPlayer"
 PRACTICE_WINDOW_TITLE = "ShadowPlayer Practice"
-APP_WINDOW_CLASSES = frozenset(("Shadowplayer", "ShadowPlayer"))
 PREFERENCE_SCHEMA = "shadowplayer-app-preferences/1"
 # OpenAI-Codex_SourceCode04: Match the installed upgrade receipt exactly.
 _RECEIPT_BYTES = b'{"schema":"shadowplayer-upgrade-reset/1","version":"1.1.1"}'
 PROFILE_FILENAMES = ("notice-acceptance.json", "app-preferences.json", "upgrade-reset-1.1.1.json")
 MAX_APP_CLIENTS = 64
-MAX_HOME_NODES = 512
-MAX_HOME_DEPTH = 24
+MAX_CLIENT_PIXELS = 4_194_304
+MAX_SURFACE_SIBLINGS = 256
+MAX_SURFACE_DEPTH = 8
 MAX_HOME_EVENTS = 512
 PROTOCOL_VERSION = 1
 SESSION_ID = "0123456789abcdef0123456789abcdef"
@@ -276,15 +277,16 @@ def _preflight(executable_arg: str) -> tuple[Path, Path, Path, str, str, dict[st
 
     executable = Path(executable_arg)
     _require(executable.is_absolute() and executable.name == "ShadowPlayer", "executable_argument")
+    engine = executable.parent / "ShadowPlayerEngine"
     practice = executable.parent / "ShadowPlayerPractice"
-    _require(_is_real_path(executable) and _is_real_path(practice), "bundle_paths")
-    _require(executable.is_file() and practice.is_file(), "bundle_files")
+    _require(all(_is_real_path(binary) for binary in (executable, engine, practice)), "bundle_paths")
+    _require(all(binary.is_file() for binary in (executable, engine, practice)), "bundle_files")
     _require(
         executable.parent == Path("/opt/shadowplayer")
         or (_is_within(executable, runner_temp) and _is_within(practice, runner_temp)),
         "bundle_location",
     )
-    for binary in (executable, practice):
+    for binary in (executable, engine, practice):
         try:
             info = binary.lstat()
             with binary.open("rb") as stream:
@@ -858,15 +860,8 @@ def _installed_clients(connection, root, pid: int, *, X, Xatom, client_list_atom
 
 
 def _require_app_client(connection, window, title: str, *, Xatom) -> None:
+    # Slint has no Tk class contract. PID and image are checked independently.
     _require(_window_title(window, connection, Xatom) == title, "gui_window_title")
-    try:
-        value = window.get_wm_class()
-        class_name = value[1] if isinstance(value, (tuple, list)) and len(value) == 2 else None
-        if isinstance(class_name, bytes):
-            class_name = class_name.decode("utf-8", "strict")
-    except Exception:
-        raise AcceptanceFailure("gui_window_class") from None
-    _require(type(class_name) is str and class_name in APP_WINDOW_CLASSES, "gui_window_class")
 
 
 def _wait_installed_client(process, image, connection, root, *, X, Xatom,
@@ -880,7 +875,7 @@ def _wait_installed_client(process, image, connection, root, *, X, Xatom,
         _require(len(clients) <= 1, "gui_window_ambiguous")
         if clients:
             window_id, window = clients[0]
-            if _window_title(window, connection, Xatom) is not None and window.get_wm_class() is not None:
+            if _window_title(window, connection, Xatom) is not None:
                 _require_app_client(connection, window, title, Xatom=Xatom)
                 return window_id, window
         time.sleep(0.1)
@@ -908,6 +903,14 @@ def _check_gui_window(executable: Path, *, environment: dict[str, str], image: t
             client_list_atom=client_list_atom, title=EXPECTED_NOTICE_TITLE,
         )
         _require_running_image(process, image)
+        def read_notice():
+            return _read_home(process, image, connection, root, window_id, X=X, Xatom=Xatom,
+                              client_list_atom=client_list_atom, title=EXPECTED_NOTICE_TITLE)
+
+        visible = _wait_stable_home_layout(
+            read_notice, timeout=5.0, accepts=lambda surface: surface is not None,
+        )
+        _require(visible is not None, "notice_empty_content")
         _request_close(connection, window, X=X, Xatom=Xatom, xevent=xevent)
         deadline = time.monotonic() + 5.0
         while process.poll() is None and time.monotonic() < deadline:
@@ -931,55 +934,137 @@ def _check_gui_window(executable: Path, *, environment: dict[str, str], image: t
             _stop_direct_process(process)
 
 
-def _home_layout(window, *, X) -> tuple | None:
-    """Read only visible descendants within this verified client, without pixels."""
+# OpenAI-Codex_SourceCode04
+def _client_unobscured(window, root, *, X) -> bool:
+    """Check clipping and stacking using window metadata only, under a server grab."""
+    children = window.query_tree().children
+    _require(len(children) <= MAX_SURFACE_SIBLINGS, "home_surface_limit")
+    for child in children:
+        attrs = child.get_attributes()
+        if attrs.map_state == X.IsViewable and attrs.win_class == X.InputOutput:
+            return False
+    size = window.get_geometry()
+    left, top, right, bottom = 0, 0, size.width, size.height
+    branch = window
+    for _ in range(MAX_SURFACE_DEPTH):
+        tree = branch.query_tree()
+        parent = tree.parent
+        _require(parent is not None and parent.id != 0, "home_surface_tree")
+        geometry = branch.get_geometry()
+        left += geometry.x + geometry.border_width
+        right += geometry.x + geometry.border_width
+        top += geometry.y + geometry.border_width
+        bottom += geometry.y + geometry.border_width
+        parent_size = parent.get_geometry()
+        if not (0 <= left < right <= parent_size.width and 0 <= top < bottom <= parent_size.height):
+            return False
+        siblings = parent.query_tree().children
+        _require(len(siblings) <= MAX_SURFACE_SIBLINGS, "home_surface_limit")
+        ids = [child.id for child in siblings]
+        _require(ids.count(branch.id) == 1, "home_surface_tree")
+        # X11 lists children from bottom to top. Never read a sibling's pixels.
+        for sibling in siblings[ids.index(branch.id) + 1:]:
+            attrs = sibling.get_attributes()
+            if attrs.map_state != X.IsViewable or attrs.win_class != X.InputOutput:
+                continue
+            rect = sibling.get_geometry()
+            if (left < rect.x + rect.width + 2 * rect.border_width and right > rect.x
+                    and top < rect.y + rect.height + 2 * rect.border_width and bottom > rect.y):
+                return False
+        if parent.id == root.id:
+            return True
+        branch = parent
+    raise AcceptanceFailure("home_surface_limit")
+
+
+def _surface_signature(data: bytes, width: int, height: int, depth: int, byte_order: int, region=None):
+    """Return a bounded, nonuniform client fingerprint without retaining pixels."""
+    _require(depth == 24 and byte_order in (0, 1) and len(data) == width * height * 4,
+             "home_surface_format")
+    # Compare the same client coordinates before and after resizing.
+    sample_width, sample_height = region or (width - 160 if width >= 960 else width, height)
+    _require(0 < sample_width <= width and 0 < sample_height <= height, "home_surface_format")
+    pixels = memoryview(data)
+    digest = hashlib.sha256()
+    colors = set()
+    previous = None
+    horizontal = vertical = False
+    for row in range(48):
+        y = min(sample_height - 1, (2 * row + 1) * sample_height // 96)
+        current = []
+        for col in range(64):
+            x = min(sample_width - 1, (2 * col + 1) * sample_width // 128)
+            offset = (y * width + x) * 4 + (0 if byte_order == 0 else 1)
+            color = bytes(pixels[offset:offset + 3])
+            digest.update(color)
+            if len(colors) < 4:
+                colors.add(color)
+            if current and current[-1] != color:
+                horizontal = True
+            if previous is not None and previous[col] != color:
+                vertical = True
+            current.append(color)
+        previous = current
+    if len(colors) < 3 or not horizontal or not vertical:
+        return None
+    return digest.digest()
+
+
+def _client_surface(connection, root, window, pid, title, *, X, Xatom, client_list_atom, region=None):
+    """Read only the unobscured, verified client while X11 stacking is stable."""
+    grabbed = False
     try:
+        connection.grab_server()
+        grabbed = True
+        connection.sync()
+        if window.id not in _client_window_ids(root, client_list_atom, Xatom):
+            return None
+        if _pid_for_window(window, connection.intern_atom("_NET_WM_PID"), Xatom) != pid:
+            return None
+        _require_app_client(connection, window, title, Xatom=Xatom)
+        active = root.get_full_property(connection.intern_atom("_NET_ACTIVE_WINDOW"), Xatom.WINDOW)
+        state = window.get_full_property(connection.intern_atom("WM_STATE"), X.AnyPropertyType)
+        attrs = window.get_attributes()
+        if (active is None or tuple(active.value) != (window.id,)
+                or state is None or not len(state.value) or int(state.value[0]) != 1
+                or attrs.map_state != X.IsViewable or attrs.win_class != X.InputOutput):
+            return None
         geometry = window.get_geometry()
         width, height = geometry.width, geometry.height
-        _require(0 < width <= 4096 and 0 < height <= 4096, "home_geometry")
-        pending = [(window, 0, 0, (0, 0, width, height), 0)]
-        controls = {}
-        seen = {window.id}
-        while pending:
-            parent, x, y, clip, depth = pending.pop()
-            children = parent.query_tree().children
-            _require(len(seen) + len(children) <= MAX_HOME_NODES
-                     and (not children or depth < MAX_HOME_DEPTH), "home_tree_limit")
-            if depth and not children and min(clip[2] - clip[0], clip[3] - clip[1]) >= 8:
-                size = parent.get_geometry()
-                controls[parent.id] = (x, y, size.width, size.height)
-            for child in children:
-                _require(child.id not in seen, "home_tree_identity")
-                seen.add(child.id)
-                attrs = child.get_attributes()
-                if attrs.map_state != X.IsViewable or attrs.win_class != X.InputOutput:
-                    continue
-                rect = child.get_geometry()
-                left = x + rect.x + rect.border_width
-                top = y + rect.y + rect.border_width
-                bounds = (max(clip[0], left), max(clip[1], top),
-                          min(clip[2], left + rect.width), min(clip[3], top + rect.height))
-                if bounds[2] > bounds[0] and bounds[3] > bounds[1]:
-                    pending.append((child, left, top, bounds, depth + 1))
-        end_geometry = window.get_geometry()
-        if (end_geometry.width, end_geometry.height) != (width, height):
+        _require(0 < width <= 4096 and 0 < height <= 4096
+                 and width * height <= MAX_CLIENT_PIXELS, "home_geometry")
+        if not _client_unobscured(window, root, X=X):
             return None
-        return (width, height), controls
+        # GetImage is issued on the client drawable only, never on the root.
+        image = window.get_image(0, 0, width, height, X.ZPixmap, 0xffffffff)
+        _require(image is not None, "home_surface_read")
+        data, depth = image.data, image.depth
+        byte_order = connection.display.info.image_byte_order
     except AcceptanceFailure:
         raise
     except Exception:
-        raise AcceptanceFailure("home_tree_read") from None
+        raise AcceptanceFailure("home_surface_read") from None
+    finally:
+        if grabbed:
+            connection.ungrab_server()
+            connection.flush()
+    signature = _surface_signature(data, width, height, depth, byte_order, region)
+    return None if signature is None else ((width, height), signature)
 
 
-def _read_home(process, image, connection, root, window_id, *, X, Xatom, client_list_atom):
+def _read_home(process, image, connection, root, window_id, *, X, Xatom, client_list_atom,
+               title=EXPECTED_HOME_TITLE, region=None):
     _require_running_image(process, image)
     clients = _installed_clients(
         connection, root, process.pid, X=X, Xatom=Xatom, client_list_atom=client_list_atom,
     )
     _require(len(clients) == 1 and clients[0][0] == window_id, "home_client_changed")
     window = clients[0][1]
-    _require_app_client(connection, window, EXPECTED_HOME_TITLE, Xatom=Xatom)
-    return window, _home_layout(window, X=X)
+    _require_app_client(connection, window, title, Xatom=Xatom)
+    surface = _client_surface(connection, root, window, process.pid, title, X=X, Xatom=Xatom,
+                              client_list_atom=client_list_atom, region=region)
+    _require_running_image(process, image)
+    return window, surface
 
 
 # OpenAI-Codex_SourceCode04
@@ -1020,7 +1105,7 @@ def _home_resize_notification(connection, window_id, size, *, X):
 
 
 def _resize_home(connection, read_home, window_id, window, size, controls, *, X):
-    # A connection round trip does not acknowledge Openbox's resize or Tk's subsequent layout.
+    # A configure notification alone does not prove that Slint repainted.
     _home_resize_notification(connection, window_id, None, X=X)
     _checked_window_request(connection, window.configure, "home_resize_request", width=size[0])
     acknowledged = False
@@ -1031,14 +1116,12 @@ def _resize_home(connection, read_home, window_id, window, size, controls, *, X)
             acknowledged = True
         if not acknowledged or layout is None:
             return False
-        current_size, current_controls = layout
-        return (current_size == size and len(current_controls) >= 2
-                and any(current_controls[key] != controls[key]
-                        for key in controls.keys() & current_controls.keys()))
+        current_size, fingerprint = layout
+        return current_size == size and fingerprint != controls
 
     settled = _wait_stable_home_layout(read_home, timeout=6.0, accepts=responds)
     if settled is None:
-        raise AcceptanceFailure("home_resize_no_control_response" if acknowledged
+        raise AcceptanceFailure("home_resize_no_surface_response" if acknowledged
                                 else "home_resize_not_observed")
     return settled
 
@@ -1055,12 +1138,14 @@ def _check_installed_home(executable: Path, *, environment: dict[str, str], imag
             process, image, connection, root, X=X, Xatom=Xatom,
             client_list_atom=client_list_atom, title=EXPECTED_HOME_TITLE,
         )
+        region = None
+
         def read_home():
             return _read_home(process, image, connection, root, window_id, X=X, Xatom=Xatom,
-                              client_list_atom=client_list_atom)
+                              client_list_atom=client_list_atom, region=region)
 
         initial = _wait_stable_home_layout(
-            read_home, timeout=5.0, accepts=lambda layout: layout is not None and len(layout[1]) >= 2,
+            read_home, timeout=5.0, accepts=lambda layout: layout is not None,
         )
         startup_finished = _sample_timestamp_ns()
         _require(initial is not None, "home_empty_content")
@@ -1069,16 +1154,18 @@ def _check_installed_home(executable: Path, *, environment: dict[str, str], imag
         window, (original_size, controls) = initial
         width, height = original_size
         resized_size = (width - 160 if width >= 960 else width + 160, height)
+        region = (min(width, resized_size[0]), height)
+        original_fingerprint = controls
         _checked_window_request(
             connection, window.change_attributes, "home_resize_watch", event_mask=X.StructureNotifyMask,
         )
-        # Confirm the resize and a response from a shared visible leaf in both directions.
+        # Confirm a stable client repaint in both resize directions.
         window, (_, controls) = _resize_home(
             connection, read_home, window_id, window, resized_size, controls, X=X,
         )
         _resize_home(connection, read_home, window_id, window, original_size, controls, X=X)
         window, layout = read_home()
-        _require(layout is not None and layout[0] == original_size and len(layout[1]) >= 2,
+        _require(layout is not None and layout == (original_size, original_fingerprint),
                  "home_resize_restore_unstable")
         close_started = _sample_timestamp_ns()
         _request_close(connection, window, X=X, Xatom=Xatom, xevent=xevent)
@@ -1249,6 +1336,11 @@ def main(argv=None) -> int:
         _require_no_first_run_settings(child_environment)
         _expect_self_check(
             executable, app="ShadowPlayer", commit=commit,
+            environment=child_environment, gui=True,
+        )
+        # The packaged engine retains the complete offline Python self-check.
+        _expect_self_check(
+            executable.with_name("ShadowPlayerEngine"), app="ShadowPlayer", commit=commit,
             environment=child_environment, gui=True,
         )
         _expect_self_check(

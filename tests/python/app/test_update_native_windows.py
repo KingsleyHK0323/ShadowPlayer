@@ -51,7 +51,7 @@ class WindowsNativeUpdateTests(unittest.TestCase):
         return launch
 
     def download_fixture(self):
-        release, files = fixture(snapshot=True)
+        release, files = fixture(version="1.1.1", snapshot=True)
         service = updates.UpdateService(transport=Transport([release], files))
         self.assertIs(service.launcher, updates.launch_installer)
         offer = service.check("1.0.1", platform="windows", channel="snapshot", kind="setup", consent=True)
@@ -119,6 +119,26 @@ class WindowsNativeUpdateTests(unittest.TestCase):
             service.install(verified, consent=True)
         launch.assert_not_called()
         self.assertEqual(verified.path.read_bytes(), changed)
+
+
+    def test_published_fresh_only_snapshot_cannot_be_downloaded(self):
+        # OpenAI-Codex_UpdateFix: retain the native handoff tests for an eligible release.
+        launch = self.guard_process_boundary()
+        release, files = fixture(version="1.1.0", snapshot=True)
+        transport = Transport([release], files)
+        service = updates.UpdateService(transport=transport)
+        for kind in ("setup", "msi"):
+            with self.subTest(kind=kind):
+                transport.calls.clear()
+                result = service.check_result(
+                    "1.0.1", platform="windows", channel="snapshot", kind=kind, consent=True,
+                )
+                self.assertIsNone(result.offer)
+                self.assertIs(result.newer_packages_unavailable, True)
+                with self.assertRaises(updates.UpdateError):
+                    service.download(result.offer, Path("unused"), consent=True)
+                self.assertEqual(transport.calls, [updates.RELEASES_API])
+        launch.assert_not_called()
 
 
 if __name__ == "__main__":

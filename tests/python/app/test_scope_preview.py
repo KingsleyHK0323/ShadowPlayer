@@ -2,6 +2,7 @@
 
 import base64
 from contextlib import redirect_stderr
+# OpenAI-Codex_PreferenceFix
 import ast
 from dataclasses import asdict, replace
 import gc
@@ -6403,6 +6404,7 @@ class ScopeTests(unittest.TestCase):
                     _platform_local_storage_paths=scope_module._platform_local_storage_paths,
                     _ensure_platform_state_directory=ensure, linux_ensure_private_directory=Mock(),
                     linux_require_local_path=validate, notice_acceptance_path=notice_path,
+                    profile_read_only=False, read_only_preferences={}, ensure_profile_write=Mock(return_value=True),
                     app_preferences_path=preferences_path, notice_is_current=notice_current,
                     run_startup_notice=run_notice, complete_notice_decision=complete,
                     registered_tk=tk_module, tk=object(), ttk=ttk_module,
@@ -6450,7 +6452,7 @@ class ScopeTests(unittest.TestCase):
         state = Mock()
         env = dict(
             preferences_file=None, sys=SimpleNamespace(platform="linux"), Path=Path,
-            save_app_preferences=save, linux_require_local_path=validate,
+            save_app_preferences=save, linux_require_local_path=validate, ensure_profile_write=Mock(return_value=True),
             _ensure_platform_state_directory=ensure, linux_ensure_private_directory=Mock(),
             linux_storage_disabled=True, ui_test_screen2=False, root=Mock(),
             start_update_check=update, update_state=state, save_update_permission=Mock(),
@@ -6470,6 +6472,33 @@ class ScopeTests(unittest.TestCase):
         ensure.assert_called_once()
         self.assertEqual(ensure.call_args.kwargs["state_directory_factory"](), destination.parent)
         save.assert_called_once_with(destination, "quick_links", True, [], display_language="zh-HK")
+        save.reset_mock()
+        validate.reset_mock()
+        ensure.reset_mock()
+        env["ensure_profile_write"].return_value = False
+        self.assertIs(store_preferences("quick_links", True, [], display_language="zh-HK"), False)
+        for forbidden in (save, validate, ensure):
+            forbidden.assert_not_called()
+
+    def test_profile_write_guard_respects_read_only_and_receipt(self):
+        # OpenAI-Codex_PreferenceFix: exercise the production guard without opening a profile.
+        path = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(path.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        guard = next(node for node in main.body if isinstance(node, ast.FunctionDef)
+                     and node.name == "ensure_profile_write")
+        compiled = compile(ast.Module(body=[guard], type_ignores=[]), str(path), "exec")
+        for read_only, frozen, receipt in (
+            (True, True, True), (True, False, True), (False, False, True),
+            (False, True, True), (False, True, False), (False, True, OSError("synthetic")),
+        ):
+            with self.subTest(read_only=read_only, frozen=frozen, receipt=type(receipt).__name__):
+                check = Mock(side_effect=receipt) if isinstance(receipt, Exception) else Mock(return_value=receipt)
+                env = dict(profile_read_only=read_only, frozen_desktop=frozen, ensure_upgrade_receipt=check)
+                exec(compiled, env)
+                expected = not read_only and (not frozen or receipt is True)
+                self.assertIs(env["ensure_profile_write"](), expected)
+                self.assertEqual(check.call_count, int(not read_only and frozen))
 
     def test_settings_language_change_preserves_startup_update_until_permission_changes(self):
         # OpenAI-Codex_SourceCode03
@@ -6544,6 +6573,7 @@ class ScopeTests(unittest.TestCase):
                     home_storage_consent=Mock(get=Mock(return_value=True)),
                     consent=SimpleNamespace(get=lambda: True),
                     _ensure_platform_state_directory=Mock(), linux_ensure_private_directory=None,
+                    ensure_profile_write=Mock(return_value=True),
                     linux_state_directory_factory=None, save_app_preferences=disk,
                     preferences_file="synthetic-settings.json", recent_learning_projects=[],
                     linux_storage_disabled=False,
@@ -6587,23 +6617,33 @@ class ScopeTests(unittest.TestCase):
         main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
         commands = [
             node for node in ast.walk(main)
-            if isinstance(node, ast.Lambda) and isinstance(node.body, ast.Call)
-            and isinstance(node.body.func, ast.Name) and node.body.func.id == "open_update_settings"
+            if isinstance(node, ast.Lambda) and isinstance(node.body, ast.IfExp)
+            and isinstance(node.body.orelse, ast.Call)
+            and isinstance(node.body.orelse.func, ast.Name)
+            and node.body.orelse.func.id == "open_update_settings"
         ]
-        self.assertCountEqual([node.body.args[0].id for node in commands], ["root", "dialog"])
+        self.assertCountEqual([node.body.orelse.args[0].id for node in commands], ["root", "dialog"])
         for platform in ("win32", "linux"):
-            with self.subTest(platform=platform):
-                parent = {"root": object(), "dialog": object()}
-                open_dialog = Mock()
-                env = dict(parent, open_update_settings=open_dialog, sys=SimpleNamespace(platform=platform),
-                           language=SimpleNamespace(current=lambda: "zh-HK"))
-                for node in commands:
-                    command = eval(compile(ast.Expression(body=node), str(path), "eval"), env)
-                    command()
-                    open_dialog.assert_called_once_with(
-                        parent[node.body.args[0].id], platform=platform, language=None,
-                    )
-                    open_dialog.reset_mock()
+            for read_only in (False, True):
+                with self.subTest(platform=platform, read_only=read_only):
+                    parent = {"root": object(), "dialog": object()}
+                    open_dialog = Mock()
+                    env = dict(parent, open_update_settings=open_dialog, sys=SimpleNamespace(platform=platform),
+                               profile_read_only=read_only)
+                    for node in commands:
+                        self.assertIsInstance(node.body.test, ast.Name)
+                        self.assertEqual(node.body.test.id, "profile_read_only")
+                        self.assertIsInstance(node.body.body, ast.Constant)
+                        self.assertIsNone(node.body.body.value)
+                        command = eval(compile(ast.Expression(body=node), str(path), "eval"), env)
+                        command()
+                        if read_only:
+                            open_dialog.assert_not_called()
+                        else:
+                            open_dialog.assert_called_once_with(
+                                parent[node.body.orelse.args[0].id], platform=platform, language=None,
+                            )
+                        open_dialog.reset_mock()
 
     def test_teach_nested_viewports_keep_the_game_and_focus_frame_reachable(self):
         # OpenAI-Codex_SourceCode03: exercise the production inner and outer focus paths.

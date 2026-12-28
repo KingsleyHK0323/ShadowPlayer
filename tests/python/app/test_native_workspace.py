@@ -14,7 +14,7 @@ class NativeWorkspaceTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.parent = Path(self.temporary.name).absolute()
+        self.parent = Path(self.temporary.name).resolve(strict=True)
         self.first = self.parent / "game-a"
         self.second = self.parent / "game-b"
         self.first.mkdir()
@@ -104,13 +104,14 @@ class NativeWorkspaceTests(unittest.TestCase):
         self.action("root_open", str(self.first))
         with self.assertRaises(ValueError):
             self.action("root_open", str(self.parent))
-        target = self.parent / "new-game"
+        target = (self.parent / "new-game").resolve()
         self.action("root_create", str(target))
         self.assertFalse(target.exists())
         result = self.action("root_create", str(target), confirmed=True)
         self.assertTrue(target.is_dir())
         self.assertEqual(result["root_index"], 1)
-        self.assertEqual(result["workspace_path"], str(target))
+        self.assertEqual(result["workspace_path"], str(target.resolve(strict=True)))
+        self.assertEqual(result["roots"][1], str(target.resolve(strict=True)))
 
     def test_sqlite_record_form_and_no_change(self):
         database = self.first / "data.sqlite3"
@@ -140,16 +141,21 @@ class NativeWorkspaceTests(unittest.TestCase):
 
     def test_invalid_json_and_closed_session_do_not_write(self):
         file = self.first / "data.jsonl"
-        file.write_text('{"count": 1}\n', encoding="utf-8")
+        file.write_bytes(b'{"count": 1}\n')
         self.open_file(self.first, file.name)
         draft = self.action("edit", '{"count":\n')
+        self.assertEqual(draft["document"].encode("utf-8"), b'{"count":\n')
         rejected = self.action("save", '{"count":', confirmed=True)
         self.assertFalse(rejected["changed"])
         self.assertEqual(rejected["warning"], "invalid_document")
         after_failure = self.action("files")
         self.assertEqual(after_failure["steps"], draft["steps"])
-        self.assertEqual(after_failure["document"], '{"count":')
-        self.assertEqual(file.read_text(encoding="utf-8"), '{"count": 1}\n')
+        self.assertEqual(after_failure["document"].encode("utf-8"), b'{"count":\n')
+        self.assertEqual(file.read_bytes(), b'{"count": 1}\n')
+        discarded = self.action("discard", confirmed=True)
+        self.assertFalse(discarded["dirty"])
+        self.assertEqual(discarded["document"].encode("utf-8"), b'{"count": 1}\n')
+        self.assertEqual(discarded["steps"], draft["steps"])
         self.session.close()
         with self.assertRaises(ValueError):
             self.action("files")
@@ -158,7 +164,7 @@ class NativeWorkspaceTests(unittest.TestCase):
     def test_invalid_save_does_not_replace_draft_and_discard_reopens(self):
         file = self.first / "data.json"
         original = '{"count": 1}\n'
-        file.write_text(original, encoding="utf-8")
+        file.write_bytes(original.encode("utf-8"))
         opened = self.open_file(self.first, file.name)
         rejected = self.action("save", '{"count":', confirmed=True)
         self.assertEqual(rejected["warning"], "invalid_document")
@@ -166,12 +172,35 @@ class NativeWorkspaceTests(unittest.TestCase):
         self.assertEqual(rejected["document"], original)
         self.assertEqual(rejected["steps"], opened["steps"])
         self.assertFalse(rejected["dirty"])
-        self.assertEqual(file.read_text(encoding="utf-8"), original)
+        self.assertEqual(file.read_bytes(), original.encode("utf-8"))
         self.action("discard", confirmed=True)
         self.assertEqual(self.open_file(self.first, file.name)["document"], original)
         corrected = self.action("save", '{"count": 2}\n', confirmed=True)
         self.assertTrue(corrected["changed"])
         self.assertTrue(any("save_text" in step for step in corrected["steps"]))
+
+    def test_save_preserves_original_newline_style_without_adding_a_final_newline(self):
+        cases = (
+            (b'{"n":1}', '{"n":2}', b'{"n":2}'),
+            (b'{"n":1}\r\n', '{"n":2}\n', b'{"n":2}\r\n'),
+            (b'{"n":1}\n', '{"n":2}\r\n', b'{"n":2}\n'),
+            (b'\xef\xbb\xbf{"n":1}\r', '{"n":2}\n', b'\xef\xbb\xbf{"n":2}\r'),
+            (b'{"n":1}\r\n', '{"n":2}', b'{"n":2}'),
+        )
+        for index, (original, edited, expected) in enumerate(cases):
+            with self.subTest(index=index):
+                root = self.parent / f"newline-{index}"
+                root.mkdir()
+                file = root / "data.json"
+                file.write_bytes(original)
+                self.open_file(root, file.name)
+                saved = self.action("save", edited, confirmed=True)
+                self.assertTrue(saved["changed"])
+                self.assertEqual(file.read_bytes(), expected)
+                self.assertEqual(saved["document"], expected.decode("utf-8-sig"))
+                backups = tuple((root / ".shadowplayer-backups").glob("*.bak"))
+                self.assertEqual(len(backups), 1)
+                self.assertEqual(backups[0].read_bytes(), original)
 
     def test_four_mib_utf8_json_and_jsonl_round_trip(self):
         limit = 4 * 1024 * 1024
@@ -217,3 +246,4 @@ class NativeWorkspaceTests(unittest.TestCase):
 
 
 # OpenAI-Codex_WorkspaceData
+# OpenAI-Codex_WorkspaceFix
