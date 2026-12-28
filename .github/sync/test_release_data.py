@@ -83,22 +83,23 @@ def _release(tag: str = "v1.0.0", release_id: int = 100, *, include_sums: bool =
     return record, sums
 
 
-# OpenAI-Codex_GitHubREPOManager02
+# OpenAI-Codex_SourceCode03: Pin independently verified release metadata in the fixture.
 def _dual_platform_snapshot() -> tuple[dict[str, object], bytes]:
     tag = "Snapshot-v1.1.0"
-    record, sums = _release(tag, 110)
+    record, sums = _release(tag, 501109956)
     linux_assets = [
         {
             "id": asset_id,
             "name": name,
+            "state": "uploaded",
             "size": size,
             "browser_download_url": release_data._asset_url(tag, name),
-            "digest": "sha256:" + _checksum(digest),
+            "digest": "sha256:" + digest,
         }
         for asset_id, name, size, digest in (
-            (1024, "ShadowPlayer_1.1.0_amd64.deb", 4096, "c"),
-            (1025, "ShadowPlayer_1.1.0_linux-x86_64.tar.gz", 8192, "d"),
-            (1026, "SHA256SUMS-linux-x86_64.txt", 213, "e"),
+            (1024, "ShadowPlayer_1.1.0_amd64.deb", 36046960, "1becf4544aba940db3121bd5b06af3cb2db58a14a868d13f4d12795ceb215faf"),
+            (1025, "ShadowPlayer_1.1.0_linux-x86_64.tar.gz", 49760598, "a726e60e5f805889676c5f4bc35c21fa38cf853cf1f4a1b3fb45e0e74adf429f"),
+            (1026, "SHA256SUMS-linux-x86_64.txt", 200, "017cbfb51c13a50acf4f4deed056fcb35697ffa6fab61141154778b2646b8dc3"),
         )
     ]
     return {
@@ -388,6 +389,46 @@ class ReleaseDataTests(unittest.TestCase):
                 with self.subTest(change=change, latest_altered=latest is altered):
                     with self.assertRaisesRegex(release_data.ReleaseDataError, "metadata differs"):
                         _build(200, latest, [listed], {tag: sums})
+
+    def test_snapshot_110_linux_group_requires_exact_uploaded_release(self) -> None:
+        record, sums = _dual_platform_snapshot()
+        tag = record["tag_name"]
+        outputs = _build(200, record, [record], {tag: sums})
+        version = json.loads(outputs["version.json"])
+        self.assertEqual(
+            [(a["kind"], a["name"], a["sha256"], a["size"]) for a in version["linuxAssets"]],
+            [
+                ("deb", "ShadowPlayer_1.1.0_amd64.deb", "1becf4544aba940db3121bd5b06af3cb2db58a14a868d13f4d12795ceb215faf", 36046960),
+                ("tar", "ShadowPlayer_1.1.0_linux-x86_64.tar.gz", "a726e60e5f805889676c5f4bc35c21fa38cf853cf1f4a1b3fb45e0e74adf429f", 49760598),
+                ("linuxChecksums", "SHA256SUMS-linux-x86_64.txt", "017cbfb51c13a50acf4f4deed056fcb35697ffa6fab61141154778b2646b8dc3", 200),
+            ],
+        )
+        self.assertNotIn("linuxAssets", json.loads(outputs["data/latest-release.json"]))
+        self.assertNotIn("linuxAssets", json.loads(outputs["data/releases.json"])["releases"][0])
+        windows_only = {**record, "assets": record["assets"][:3]}
+        wrong_id = {**record, "id": record["id"] + 1}
+        for incomplete in (windows_only, wrong_id):
+            with self.subTest(incomplete=incomplete["id"]):
+                result = _build(200, incomplete, [incomplete], {tag: sums})
+                self.assertNotIn("linuxAssets", json.loads(result["version.json"]))
+        for field, value in (
+            ("state", "open"), ("size", True), ("size", 36046960.0),
+            ("digest", "sha256:" + "0" * 64), ("digest", "invalid"),
+            ("browser_download_url", "https://example.invalid/file"),
+            ("name", "ShadowPlayer_other.deb"),
+        ):
+            changed = {**record["assets"][3], field: value}
+            if field == "name":
+                changed["browser_download_url"] = release_data._asset_url(tag, value)
+            altered = {**record, "assets": [*record["assets"][:3], changed, *record["assets"][4:]]}
+            with self.subTest(field=field, value=value):
+                result = _build(200, altered, [altered], {tag: sums})
+                self.assertNotIn("linuxAssets", json.loads(result["version.json"]))
+        state_changed = {**record["assets"][3], "state": "open"}
+        listed = {**record, "assets": [*record["assets"][:3], state_changed, *record["assets"][4:]]}
+        for latest, listing in ((record, listed), (listed, record)):
+            result = _build(200, latest, [listing], {tag: sums})
+            self.assertNotIn("linuxAssets", json.loads(result["version.json"]))
 
     def test_snapshot_110_rejects_duplicate_linux_assets_even_in_both_responses(self) -> None:
         record, sums = _dual_platform_snapshot()

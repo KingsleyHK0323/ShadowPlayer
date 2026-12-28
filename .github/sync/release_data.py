@@ -36,6 +36,25 @@ API_PATH_LIST = "/releases?per_page=100"
 SNAPSHOT_110_TAG = "Snapshot-v1.1.0"
 SNAPSHOT_110_DISPLAY_TITLE = "Snapshot Version 1.1.0"
 
+# OpenAI-Codex_SourceCode03: Pin the complete Linux asset group for this release only.
+SNAPSHOT_110_LINUX_RELEASE = {
+    "id": 501109956,
+    "tag": SNAPSHOT_110_TAG,
+    "version": "1.1.0",
+    "channel": "snapshot",
+    "linuxAssets": (
+        {"kind": "deb", "name": "ShadowPlayer_1.1.0_amd64.deb",
+         "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/ShadowPlayer_1.1.0_amd64.deb",
+         "sha256": "1becf4544aba940db3121bd5b06af3cb2db58a14a868d13f4d12795ceb215faf", "size": 36046960},
+        {"kind": "tar", "name": "ShadowPlayer_1.1.0_linux-x86_64.tar.gz",
+         "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/ShadowPlayer_1.1.0_linux-x86_64.tar.gz",
+         "sha256": "a726e60e5f805889676c5f4bc35c21fa38cf853cf1f4a1b3fb45e0e74adf429f", "size": 49760598},
+        {"kind": "linuxChecksums", "name": "SHA256SUMS-linux-x86_64.txt",
+         "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/SHA256SUMS-linux-x86_64.txt",
+         "sha256": "017cbfb51c13a50acf4f4deed056fcb35697ffa6fab61141154778b2646b8dc3", "size": 200},
+    ),
+}
+
 IDENTITIES = {
     "Snapshot-v1.0.1": ("Snapshot v1.0.1", "1.0.1", "snapshot", "ShadowPlayer_1.0.1_x64-setup.exe", "ShadowPlayer_1.0.1_x64_en-US.msi"),
     "v1.0.0": ("ShadowPlayer 1.0.0 testing Version", "1.0.0", "release", "ShadowPlayer_1.0.0_x64-setup.exe", "ShadowPlayer_1.0.0_x64_en-US.msi"),
@@ -196,6 +215,13 @@ def _build_assets(
         if type(asset_id) is int:
             seen_ids.add(asset_id)
         seen_names.add(name)
+        # OpenAI-Codex_SourceCode03: Linux metadata is checked as an indivisible group.
+        linux_name = name in {item["name"] for item in SNAPSHOT_110_LINUX_RELEASE["linuxAssets"]}
+        if tag == SNAPSHOT_110_TAG and (
+            linux_name or name.lower().endswith((".deb", ".tar.gz"))
+            or ("linux" in name.lower() and name.lower().endswith(".txt"))
+        ):
+            continue
         metadata = _asset_metadata(raw, tag, name)
         if name not in kinds:
             if name.lower().endswith((".exe", ".msi")):
@@ -443,6 +469,34 @@ def _atom_bytes(releases: list[dict[str, object]]) -> bytes:
     return "\n".join(lines).encode("utf-8")
 
 
+def _snapshot_linux_assets(
+    latest_raw: dict[str, object], listed_raw: dict[str, object],
+) -> list[dict[str, object]] | None:
+    """Return the pinned group only when both original responses prove every upload."""
+    pin = SNAPSHOT_110_LINUX_RELEASE
+    for raw in (latest_raw, listed_raw):
+        if type(raw.get("id")) is not int or raw["id"] != pin["id"] or raw.get("tag_name") != pin["tag"]:
+            return None
+        assets = raw.get("assets")
+        if not isinstance(assets, list):
+            return None
+        for expected in pin["linuxAssets"]:
+            matches = [asset for asset in assets if isinstance(asset, dict) and asset.get("name") == expected["name"]]
+            if len(matches) != 1:
+                return None
+            asset = matches[0]
+            if (
+                not _positive_int(asset.get("id"))
+                or asset.get("state") != "uploaded"
+                or type(asset.get("size")) is not int
+                or asset["size"] != expected["size"]
+                or asset.get("browser_download_url") != expected["url"]
+                or asset.get("digest") != "sha256:" + expected["sha256"]
+            ):
+                return None
+    return [dict(asset) for asset in pin["linuxAssets"]]
+
+
 def build_documents(
     api_get: Callable[[str], tuple[int, bytes]],
     checksum_get: Callable[[str, int], bytes],
@@ -494,6 +548,11 @@ def build_documents(
     else:
         version_doc["downloadUrl"] = None
         version_doc["sha256"] = None
+    # OpenAI-Codex_SourceCode03: Keep Linux downloads out of historical and latest records.
+    if latest["verified"] and latest["tag"] == SNAPSHOT_110_TAG and latest["version"] == "1.1.0" and latest["channel"] == "snapshot":
+        linux_assets = _snapshot_linux_assets(latest_raw, matches[0])
+        if linux_assets is not None:
+            version_doc["linuxAssets"] = linux_assets
     releases_doc = {"schemaVersion": SCHEMA_VERSION, "modifiedBy": MODIFIED_BY, "releases": records}
     return {
         "data/latest-release.json": _json_bytes(latest_doc),

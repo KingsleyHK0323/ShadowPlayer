@@ -681,7 +681,7 @@ def _validate_release_outputs(output: Path) -> None:
 
     version_record = _expect_mapping(
         version_doc,
-        set(latest_record) | {"downloadUrl", "sha256"},
+        set(latest_record) | {"downloadUrl", "sha256"} | ({"linuxAssets"} if isinstance(version_doc, dict) and "linuxAssets" in version_doc else set()),
         "version_metadata_invalid",
     )
     if any(version_record[key] != latest_record[key] for key in latest_record):
@@ -696,6 +696,24 @@ def _validate_release_outputs(output: Path) -> None:
         expected_url, expected_hash = None, None
     if version_record["downloadUrl"] != expected_url or version_record["sha256"] != expected_hash:
         raise VerificationError("version_download_inconsistent")
+
+    # OpenAI-Codex_SourceCode03: Permit only the complete pinned snapshot group.
+    if "linuxAssets" in version_record:
+        pin = release_data.SNAPSHOT_110_LINUX_RELEASE
+        assets = version_record["linuxAssets"]
+        if (
+            latest["tag"] != pin["tag"] or latest["version"] != pin["version"]
+            or latest["channel"] != pin["channel"] or latest["verified"] is not True
+            or not isinstance(assets, list) or len(assets) != len(pin["linuxAssets"])
+        ):
+            raise VerificationError("version_linux_assets_invalid")
+        for actual, expected in zip(assets, pin["linuxAssets"]):
+            if (
+                not isinstance(actual, dict) or set(actual) != set(expected)
+                or type(actual.get("size")) is not int
+                or any(type(actual[key]) is not type(value) or actual[key] != value for key, value in expected.items())
+            ):
+                raise VerificationError("version_linux_assets_invalid")
 
     _validate_changes(changes_doc, ordered_releases)
     try:
