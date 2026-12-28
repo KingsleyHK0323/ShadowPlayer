@@ -47,6 +47,7 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+      actions: read
     env:
       PIP_CONFIG_FILE: NUL
       PYTHONDONTWRITEBYTECODE: '1'
@@ -57,6 +58,10 @@ jobs:
       manifest_sha256: ${{ steps.package.outputs.manifest_sha256 }}
       source_sha: ${{ steps.package.outputs.source_sha }}
       handoff_setup: ${{ steps.candidate_handoff.outputs.setup_receipt }}
+      baseline_mode: ${{ steps.baseline_mode.outputs.mode }}
+      scenarios: ${{ steps.baseline_mode.outputs.scenarios }}
+      msi_archive_id: ${{ steps.recovery_identity.outputs.artifact_id }}
+      msi_archive_run: ${{ steps.recovery_identity.outputs.run_id }}
       fresh_package_result: ${{ steps.fresh_package.outcome }}
       fresh_upload_result: ${{ steps.fresh_upload.outcome }}
       fresh_artifact_name: ${{ steps.fresh_package.outputs.artifact_name }}
@@ -731,12 +736,14 @@ jobs:
           retention-days: 3
 
       - name: Verify both published Windows upgrade baselines
+        id: baseline_mode
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # OpenAI-Codex_GitHubREPOManager02
           $ErrorActionPreference = 'Stop'
-          function Assert-PublishedRelease([string]$Tag, [long]$ReleaseId, [string]$Title, [hashtable[]]$Pins) {
+          function Get-BaselineMode([string]$Tag, [long]$ReleaseId, [string]$Title, [long]$SumId, [string]$SumSha, [hashtable[]]$Pins) {
             $headers = @{
               Accept = 'application/vnd.github+json'
               Authorization = "Bearer $env:GH_TOKEN"
@@ -748,29 +755,58 @@ jobs:
               throw "UPGRADE_BASELINE_BLOCKED: Could not read metadata for the pinned release $Tag."
             }
             if ([long]$release.id -ne $ReleaseId -or $release.tag_name -cne $Tag -or $release.name -cne $Title -or $release.draft -cne $false -or $release.prerelease -cne $false) {
-              throw "The published release identity does not match the pin for $Tag."
+              throw "UPGRADE_BASELINE_BLOCKED: The release identity does not match the pin for $Tag."
             }
+            $assets = @($release.assets)
+            $sums = @($assets | Where-Object { $_.name -ceq 'SHA256SUMS.txt' })
+            if ($sums.Count -ne 1 -or [long]$sums[0].id -ne $SumId -or [long]$sums[0].size -ne 198 -or
+                $sums[0].digest -cne "sha256:$SumSha" -or
+                $sums[0].browser_download_url -cne "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/$Tag/SHA256SUMS.txt") {
+              throw "UPGRADE_BASELINE_BLOCKED: The checksum asset does not match the pin for $Tag."
+            }
+            if ($assets.Count -eq 1) { return 'archive' }
+            if ($assets.Count -ne 3) { throw "UPGRADE_BASELINE_BLOCKED: Unexpected asset set for $Tag." }
             foreach ($pin in $Pins) {
               $name = [IO.Path]::GetFileName(([Uri]$pin.Url).AbsolutePath)
-              $assets = @($release.assets | Where-Object { $_.name -ceq $name })
-              if ($assets.Count -ne 1) { throw "UPGRADE_BASELINE_BLOCKED: The pinned installer name is missing or duplicated for $Tag." }
-              $asset = $assets[0]
-              if ([long]$asset.id -ne $pin.Id -or [long]$asset.size -ne $pin.Bytes -or $asset.digest -cne "sha256:$($pin.Sha256)" -or $asset.browser_download_url -cne $pin.Url) {
-                throw "UPGRADE_BASELINE_BLOCKED: The published installer metadata does not match the pin for $Tag."
+              $matchingAssets = @($assets | Where-Object { $_.name -ceq $name })
+              if ($matchingAssets.Count -ne 1) { throw "UPGRADE_BASELINE_BLOCKED: Missing or duplicate installer for $Tag." }
+              $asset = $matchingAssets[0]
+              if ([long]$asset.id -ne $pin.Id -or [long]$asset.size -ne $pin.Bytes -or
+                  $asset.digest -cne "sha256:$($pin.Sha256)" -or $asset.browser_download_url -cne $pin.Url) {
+                throw "UPGRADE_BASELINE_BLOCKED: Installer metadata does not match the pin for $Tag."
               }
             }
+            return 'published'
           }
-          Assert-PublishedRelease -Tag 'v1.0.0' -ReleaseId 490819095 -Title 'ShadowPlayer 1.0.0 testing Version' -Pins @(
-            @{ Id = [long]$env:LEGACY_100_MSI_ID; Url = $env:LEGACY_100_MSI_URL; Bytes = [long]$env:LEGACY_100_MSI_BYTES; Sha256 = $env:LEGACY_100_MSI_SHA256 },
-            @{ Id = [long]$env:LEGACY_100_SETUP_ID; Url = $env:LEGACY_100_SETUP_URL; Bytes = [long]$env:LEGACY_100_SETUP_BYTES; Sha256 = $env:LEGACY_100_SETUP_SHA256 }
-          )
-          Assert-PublishedRelease -Tag 'Snapshot-v1.0.1' -ReleaseId 492247994 -Title 'Snapshot v1.0.1' -Pins @(
-            @{ Id = [long]$env:LEGACY_101_MSI_ID; Url = $env:LEGACY_101_MSI_URL; Bytes = [long]$env:LEGACY_101_MSI_BYTES; Sha256 = $env:LEGACY_101_MSI_SHA256 },
-            @{ Id = [long]$env:LEGACY_101_SETUP_ID; Url = $env:LEGACY_101_SETUP_URL; Bytes = [long]$env:LEGACY_101_SETUP_BYTES; Sha256 = $env:LEGACY_101_SETUP_SHA256 }
-          )
+          $v100 = Get-BaselineMode -Tag 'v1.0.0' -ReleaseId 490819095 -Title 'ShadowPlayer 1.0.0 testing Version' `
+            -SumId 914490140 -SumSha '367fb7f1fd2cbbb59348e3b51bf43b3e480a8e7f48ce0949458683bf2fd40b11' -Pins @(
+              @{ Id = [long]$env:LEGACY_100_MSI_ID; Url = $env:LEGACY_100_MSI_URL; Bytes = [long]$env:LEGACY_100_MSI_BYTES; Sha256 = $env:LEGACY_100_MSI_SHA256 },
+              @{ Id = [long]$env:LEGACY_100_SETUP_ID; Url = $env:LEGACY_100_SETUP_URL; Bytes = [long]$env:LEGACY_100_SETUP_BYTES; Sha256 = $env:LEGACY_100_SETUP_SHA256 }
+            )
+          $v101 = Get-BaselineMode -Tag 'Snapshot-v1.0.1' -ReleaseId 492247994 -Title 'Snapshot v1.0.1' `
+            -SumId 919512833 -SumSha '84adbe5066e851f26b3d7573492223c8329348cb6f8287d32b0cbcdf4f7dfef1' -Pins @(
+              @{ Id = [long]$env:LEGACY_101_MSI_ID; Url = $env:LEGACY_101_MSI_URL; Bytes = [long]$env:LEGACY_101_MSI_BYTES; Sha256 = $env:LEGACY_101_MSI_SHA256 },
+              @{ Id = [long]$env:LEGACY_101_SETUP_ID; Url = $env:LEGACY_101_SETUP_URL; Bytes = [long]$env:LEGACY_101_SETUP_BYTES; Sha256 = $env:LEGACY_101_SETUP_SHA256 }
+            )
+          if ($v100 -cne $v101) { throw 'UPGRADE_BASELINE_BLOCKED: Mixed release asset states.' }
+          if ($v100 -ceq 'archive') {
+            $scenarios = '["fresh","upgrade","snapshot-upgrade","missing-source-upgrade","snapshot-missing-source-upgrade"]'
+            Write-Output '::warning::ORIGINAL_SETUP_ACCEPTANCE_BLOCKED: Original v1.0.0 and Snapshot-v1.0.1 Setup EXE URLs and official updater handoff are unverified. Do not publish.'
+            @(
+              '## Windows upgrade baseline: archive'
+              '- Real original MSI installation and missing temporary source are checked for both versions.'
+              '- ORIGINAL_SETUP_ACCEPTANCE_BLOCKED: Original v1.0.0 and Snapshot-v1.0.1 Setup EXE URLs and official updater handoff remain unverified. Do not publish.'
+            ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          } elseif ($v100 -ceq 'published') {
+            $scenarios = '["fresh","upgrade","setup-upgrade","snapshot-upgrade","snapshot-setup-upgrade"]'
+          } else { throw 'UPGRADE_BASELINE_BLOCKED: Unknown baseline mode.' }
+          "mode=$v100" >> $env:GITHUB_OUTPUT
+          "scenarios=$scenarios" >> $env:GITHUB_OUTPUT
 
       - name: Verify the published Snapshot updater handoff
         shell: pwsh
+        env:
+          UPGRADE_BASELINE_MODE: ${{ steps.baseline_mode.outputs.mode }}
         timeout-minutes: 4
         run: |
           # OpenAI-Codex_GitHubREPOManager01
@@ -804,7 +840,10 @@ jobs:
             $value = [Environment]::GetEnvironmentVariable($key)
             if ($null -ne $value) { $startInfo.Environment[$key] = $value }
           }
-          foreach ($argument in @('-I', '-B', 'tests/python/integration/verify_update_baseline.py')) {
+          $probeArguments = @('-I', '-B', 'tests/python/integration/verify_update_baseline.py')
+          if ($env:UPGRADE_BASELINE_MODE -ceq 'archive') { $probeArguments += '--expect-unavailable' }
+          elseif ($env:UPGRADE_BASELINE_MODE -cne 'published') { Stop-UpdateBaselineCheck 'BASELINE_MODE' }
+          foreach ($argument in $probeArguments) {
             $startInfo.ArgumentList.Add($argument)
           }
 
@@ -865,7 +904,11 @@ jobs:
             }
             Stop-UpdateBaselineCheck 'PROBE_EXIT'
           }
-          $expected = 'UPDATE_BASELINE_OK tag=Snapshot-v1.0.1 metadata=1 checksums=1 setup=1 handoff=spy'
+          $expected = if ($env:UPGRADE_BASELINE_MODE -ceq 'archive') {
+            'UPDATE_BASELINE_UNAVAILABLE_OK tag=Snapshot-v1.0.1 metadata=1 offer=0 downloads=0 launches=0'
+          } else {
+            'UPDATE_BASELINE_OK tag=Snapshot-v1.0.1 metadata=1 checksums=1 setup=1 handoff=spy'
+          }
           if ($probeOutput -cne "$expected`n" -and $probeOutput -cne "$expected`r`n") {
             Stop-UpdateBaselineCheck 'PROBE_SUCCESS_RECORD'
           }
@@ -873,6 +916,7 @@ jobs:
 
       - name: Download and verify both published MSIs for candidate migration
         id: build_previous_msi
+        if: ${{ steps.baseline_mode.outputs.mode == 'published' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -990,15 +1034,111 @@ jobs:
           "previous_msi_path=$previousPath" >> $env:GITHUB_OUTPUT
           "previous_snapshot_msi_path=$snapshotPath" >> $env:GITHUB_OUTPUT
 
+      - name: Select the bounded MSI recovery source
+        id: recovery_select
+        if: ${{ steps.baseline_mode.outputs.mode == 'archive' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # OpenAI-Codex_GitHubREPOManager02
+          $ErrorActionPreference = 'Stop'
+          & $env:SHADOWPLAYER_PYTHON -I -B packaging/windows/beta/installer/recover_upgrade_msi.py select
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Validate the selected recovery artifact identity
+        if: ${{ steps.baseline_mode.outputs.mode == 'archive' }}
+        shell: pwsh
+        env:
+          SOURCE_KIND: ${{ steps.recovery_select.outputs.source_kind }}
+          SOURCE_RUN: ${{ steps.recovery_select.outputs.source_run_id }}
+          SOURCE_ARTIFACT: ${{ steps.recovery_select.outputs.source_artifact_id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:SOURCE_KIND -cnotin @('seed', 'archive') -or
+              $env:SOURCE_RUN -cnotmatch '\A[1-9][0-9]{0,19}\z' -or
+              $env:SOURCE_ARTIFACT -cnotmatch '\A[1-9][0-9]{0,19}\z') { throw 'Invalid MSI recovery source identity.' }
+          $root = Join-Path $env:RUNNER_TEMP "shadowplayer-recovery-input-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $root) { throw 'The recovery input directory must be new.' }
+          $current = [IO.Path]::GetFullPath($root)
+          while (-not [string]::IsNullOrEmpty($current)) {
+            if (Test-Path -LiteralPath $current) {
+              $item = Get-Item -LiteralPath $current -Force
+              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked recovery input path.' }
+            }
+            $parent = [IO.Directory]::GetParent($current)
+            if ($null -eq $parent) { break }
+            $current = $parent.FullName
+          }
+
+      - name: Download the selected MSI recovery artifact
+        if: ${{ steps.baseline_mode.outputs.mode == 'archive' }}
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          artifact-ids: ${{ steps.recovery_select.outputs.source_artifact_id }}
+          run-id: ${{ steps.recovery_select.outputs.source_run_id }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/shadowplayer-recovery-input-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Prepare the two verified original MSI files
+        id: recovery_prepare
+        if: ${{ steps.baseline_mode.outputs.mode == 'archive' }}
+        shell: pwsh
+        env:
+          RECOVERY_SOURCE_KIND: ${{ steps.recovery_select.outputs.source_kind }}
+          RECOVERY_INPUT_DIR: ${{ runner.temp }}/shadowplayer-recovery-input-${{ github.run_id }}-${{ github.run_attempt }}
+          RECOVERY_OUTPUT_DIR: ${{ runner.temp }}/shadowplayer-recovery-output-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path -LiteralPath $env:RECOVERY_OUTPUT_DIR) { throw 'The recovery output directory must be new.' }
+          & $env:SHADOWPLAYER_PYTHON -I -B packaging/windows/beta/installer/recover_upgrade_msi.py prepare
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Retain the verified MSI seed once
+        id: recovery_upload
+        if: ${{ steps.baseline_mode.outputs.mode == 'archive' && steps.recovery_select.outputs.source_kind == 'seed' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: shadowplayer-windows-upgrade-msi-v1
+          path: |
+            ${{ steps.recovery_prepare.outputs.previous_msi_path }}
+            ${{ steps.recovery_prepare.outputs.previous_snapshot_msi_path }}
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Resolve the reusable MSI archive identity
+        id: recovery_identity
+        if: ${{ steps.baseline_mode.outputs.mode == 'archive' }}
+        shell: pwsh
+        env:
+          SOURCE_KIND: ${{ steps.recovery_select.outputs.source_kind }}
+          SOURCE_RUN: ${{ steps.recovery_select.outputs.source_run_id }}
+          SOURCE_ARTIFACT: ${{ steps.recovery_select.outputs.source_artifact_id }}
+          UPLOADED_ID: ${{ steps.recovery_upload.outputs.artifact-id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:SOURCE_KIND -ceq 'seed') {
+            $run = $env:GITHUB_RUN_ID
+            $id = $env:UPLOADED_ID
+          } elseif ($env:SOURCE_KIND -ceq 'archive') {
+            $run = $env:SOURCE_RUN
+            $id = $env:SOURCE_ARTIFACT
+          } else { throw 'Unknown MSI recovery source.' }
+          if ($run -cnotmatch '\A[1-9][0-9]{0,19}\z' -or $id -cnotmatch '\A[1-9][0-9]{0,19}\z') { throw 'Invalid MSI archive identity.' }
+          "artifact_id=$id" >> $env:GITHUB_OUTPUT
+          "run_id=$run" >> $env:GITHUB_OUTPUT
+
       - name: Build the onedir payload and validate its manifest
         id: package
         shell: pwsh
         env:
+          UPGRADE_BASELINE_MODE: ${{ steps.baseline_mode.outputs.mode }}
           SOURCE_SHA: ${{ github.sha }}
           MANIFEST_PATH: ${{ runner.temp }}/shadowplayer-payload-${{ github.run_id }}-${{ github.run_attempt }}.json
           OUTPUT_DIRECTORY: ${{ runner.temp }}/shadowplayer-installers-${{ github.run_id }}-${{ github.run_attempt }}
-          PREVIOUS_MSI_PATH: ${{ steps.build_previous_msi.outputs.previous_msi_path }}
-          PREVIOUS_SNAPSHOT_MSI_PATH: ${{ steps.build_previous_msi.outputs.previous_snapshot_msi_path }}
+          PREVIOUS_MSI_PATH: ${{ steps.build_previous_msi.outputs.previous_msi_path || steps.recovery_prepare.outputs.previous_msi_path }}
+          PREVIOUS_SNAPSHOT_MSI_PATH: ${{ steps.build_previous_msi.outputs.previous_snapshot_msi_path || steps.recovery_prepare.outputs.previous_snapshot_msi_path }}
         run: |
           $ErrorActionPreference = 'Stop'
           $python = $env:SHADOWPLAYER_PYTHON
@@ -1062,7 +1202,11 @@ jobs:
           [IO.File]::WriteAllText($sums, $sumContent, [Text.UTF8Encoding]::new($false))
           $readBack = [IO.File]::ReadAllText($sums, [Text.UTF8Encoding]::new($false, $true))
           if ($readBack -cne $sumContent) { throw 'SHA256SUMS.txt read-back failed.' }
-          $artifactName = "shadowplayer-windows-candidate-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if ($env:UPGRADE_BASELINE_MODE -ceq 'published') {
+            $artifactName = "shadowplayer-windows-candidate-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          } elseif ($env:UPGRADE_BASELINE_MODE -ceq 'archive') {
+            $artifactName = "shadowplayer-windows-recovery-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          } else { throw 'Invalid upgrade baseline mode.' }
           "artifact_name=$artifactName" >> $env:GITHUB_OUTPUT
           "output_directory=$env:OUTPUT_DIRECTORY" >> $env:GITHUB_OUTPUT
           "msi_sha256=$msiHash" >> $env:GITHUB_OUTPUT
@@ -1169,6 +1313,7 @@ jobs:
           HOSTED_UI_GATE_RESULT: ${{ steps.hosted_ui_gate.outcome }}
           PUBLISHER_PARSE_RESULT: ${{ steps.publisher_syntax.outcome }}
           BASELINE_RESULT: ${{ steps.baseline.outcome }}
+          UPGRADE_BASELINE_MODE: ${{ steps.baseline_mode.outputs.mode }}
           PACKAGE_RESULT: ${{ steps.package.outcome }}
           MSI_SHA256: ${{ steps.package.outputs.msi_sha256 }}
           SETUP_SHA256: ${{ steps.package.outputs.setup_sha256 }}
@@ -1196,11 +1341,23 @@ jobs:
             "- Synthetic QA result: $env:BASELINE_RESULT",
             "- Candidate packaging result: $env:PACKAGE_RESULT",
             '- Installed-candidate results are reported by the ten installer matrix jobs.',
-            '- Setup upgrade checks require the published Setup extraction to be gone and the Windows Installer managed cache to remain present.',
             "- Payload manifest SHA-256: $env:MANIFEST_SHA256",
             "- MSI SHA-256: $env:MSI_SHA256",
             "- Setup EXE SHA-256: $env:SETUP_SHA256"
           )
+          # OpenAI-Codex_GitHubREPOManager02
+          if ($env:UPGRADE_BASELINE_MODE -ceq 'published') {
+            $lines += '- Upgrade baseline mode: published'
+            $lines += '- Scope: original MSI and Setup EXE upgrade scenarios; results are reported by the installer matrix.'
+            $lines += '- Published Setup upgrade checks require the Setup extraction to be gone and the Windows Installer managed cache to remain present.'
+          } elseif ($env:UPGRADE_BASELINE_MODE -ceq 'archive') {
+            $lines += '- Upgrade baseline mode: archive'
+            $lines += '- Scope: original MSI installation and temporary source removal for both legacy versions; results are reported by the installer matrix.'
+            $lines += '- ORIGINAL_SETUP_ACCEPTANCE_BLOCKED: Original Setup EXE and official updater handoff remain unverified. Do not publish.'
+          } else {
+            $lines += '- Upgrade baseline mode: unestablished'
+            $lines += '- Upgrade acceptance has not been established. Do not publish.'
+          }
           if ($env:BASELINE_RESULT -ceq 'success') {
             $lines += "- B6 v2 observed successes: $env:B6_V2_OBSERVED_SUCCESSES"
             $lines += "- B6 v3 observed successes: $env:B6_V3_OBSERVED_SUCCESSES"
@@ -1220,14 +1377,10 @@ jobs:
         kind:
           - msi
           - exe
-        scenario:
-          - fresh
-          - upgrade
-          - setup-upgrade
-          - snapshot-upgrade
-          - snapshot-setup-upgrade
+        scenario: ${{ fromJSON(needs.build.outputs.scenarios) }}
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Checkout the exact build commit
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1240,13 +1393,24 @@ jobs:
         env:
           CANDIDATE_KIND: ${{ matrix.kind }}
           CANDIDATE_SCENARIO: ${{ matrix.scenario }}
+          UPGRADE_BASELINE_MODE: ${{ needs.build.outputs.baseline_mode }}
+          ARTIFACT_NAME: ${{ needs.build.outputs.artifact_name }}
           BUILD_SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Tests require a GitHub-hosted Actions environment.' }
           if ($env:GITHUB_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer' -or $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or $env:RUNNER_OS -cne 'Windows') { throw 'Tests are restricted to the official Source_Code Windows run.' }
           if ($env:CANDIDATE_KIND -cnotin @('msi', 'exe')) { throw 'Unknown installation test kind.' }
-          if ($env:CANDIDATE_SCENARIO -cnotin @('fresh', 'upgrade', 'setup-upgrade', 'snapshot-upgrade', 'snapshot-setup-upgrade')) { throw 'Unknown installation test scenario.' }
+          # OpenAI-Codex_GitHubREPOManager02
+          if ($env:UPGRADE_BASELINE_MODE -ceq 'published') {
+            $allowedScenarios = @('fresh', 'upgrade', 'setup-upgrade', 'snapshot-upgrade', 'snapshot-setup-upgrade')
+            $expectedArtifact = "shadowplayer-windows-candidate-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          } elseif ($env:UPGRADE_BASELINE_MODE -ceq 'archive') {
+            $allowedScenarios = @('fresh', 'upgrade', 'snapshot-upgrade', 'missing-source-upgrade', 'snapshot-missing-source-upgrade')
+            $expectedArtifact = "shadowplayer-windows-recovery-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          } else { throw 'Invalid upgrade baseline mode.' }
+          if ($env:CANDIDATE_SCENARIO -cnotin $allowedScenarios) { throw 'Unknown installation test scenario for this baseline mode.' }
+          if ($env:ARTIFACT_NAME -cne $expectedArtifact) { throw 'The candidate artifact does not match the baseline mode.' }
           $checkoutSha = (& git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or $checkoutSha -cne $env:GITHUB_SHA -or $checkoutSha -cne $env:BUILD_SOURCE_SHA) {
             throw 'The installer test must use the same source commit as the successful build.'
@@ -1295,7 +1459,7 @@ jobs:
 
       - name: Download and verify the published installers for the selected upgrade
         id: previous_assets
-        if: ${{ matrix.scenario != 'fresh' }}
+        if: ${{ needs.build.outputs.baseline_mode == 'published' && matrix.scenario != 'fresh' }}
         shell: pwsh
         env:
           CANDIDATE_SCENARIO: ${{ matrix.scenario }}
@@ -1426,6 +1590,78 @@ jobs:
             "previous_setup_path=$previousSetup" >> $env:GITHUB_OUTPUT
           }
 
+      - name: Validate the reusable MSI archive identity and destination
+        if: ${{ needs.build.outputs.baseline_mode == 'archive' && matrix.scenario != 'fresh' }}
+        shell: pwsh
+        env:
+          ARCHIVE_ID: ${{ needs.build.outputs.msi_archive_id }}
+          ARCHIVE_RUN: ${{ needs.build.outputs.msi_archive_run }}
+        run: |
+          # OpenAI-Codex_GitHubREPOManager02
+          $ErrorActionPreference = 'Stop'
+          if ($env:ARCHIVE_ID -cnotmatch '\A[1-9][0-9]{0,19}\z' -or
+              $env:ARCHIVE_RUN -cnotmatch '\A[1-9][0-9]{0,19}\z') { throw 'Invalid MSI archive identity.' }
+          $root = Join-Path $env:RUNNER_TEMP "shadowplayer-upgrade-msi-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-${{ matrix.kind }}-${{ matrix.scenario }}"
+          if (Test-Path -LiteralPath $root) { throw 'The MSI archive directory must be new.' }
+          $current = [IO.Path]::GetFullPath($root)
+          while (-not [string]::IsNullOrEmpty($current)) {
+            if (Test-Path -LiteralPath $current) {
+              $item = Get-Item -LiteralPath $current -Force
+              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked MSI archive path.' }
+            }
+            $parent = [IO.Directory]::GetParent($current)
+            if ($null -eq $parent) { break }
+            $current = $parent.FullName
+          }
+
+      - name: Download the exact reusable MSI archive
+        if: ${{ needs.build.outputs.baseline_mode == 'archive' && matrix.scenario != 'fresh' }}
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          artifact-ids: ${{ needs.build.outputs.msi_archive_id }}
+          run-id: ${{ needs.build.outputs.msi_archive_run }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/shadowplayer-upgrade-msi-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.kind }}-${{ matrix.scenario }}
+
+      - name: Verify both original MSI files and select the requested version
+        id: archive_assets
+        if: ${{ needs.build.outputs.baseline_mode == 'archive' && matrix.scenario != 'fresh' }}
+        shell: pwsh
+        env:
+          CANDIDATE_SCENARIO: ${{ matrix.scenario }}
+          ARCHIVE_DIRECTORY: ${{ runner.temp }}/shadowplayer-upgrade-msi-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.kind }}-${{ matrix.scenario }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $current = [IO.Path]::GetFullPath($env:ARCHIVE_DIRECTORY)
+          while (-not [string]::IsNullOrEmpty($current)) {
+            $item = Get-Item -LiteralPath $current -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked MSI archive path.' }
+            $parent = [IO.Directory]::GetParent($current)
+            if ($null -eq $parent) { break }
+            $current = $parent.FullName
+          }
+          $pins = @(
+            @{ Name = 'ShadowPlayer_1.0.0_x64_en-US.msi'; Bytes = [long]$env:LEGACY_100_MSI_BYTES; Sha256 = $env:LEGACY_100_MSI_SHA256 },
+            @{ Name = 'ShadowPlayer_1.0.1_x64_en-US.msi'; Bytes = [long]$env:LEGACY_101_MSI_BYTES; Sha256 = $env:LEGACY_101_MSI_SHA256 }
+          )
+          $files = @(Get-ChildItem -LiteralPath $env:ARCHIVE_DIRECTORY -Force)
+          if ($files.Count -ne 2) { throw 'The MSI archive must contain exactly two files.' }
+          foreach ($pin in $pins) {
+            $matchingAssets = @($files | Where-Object { $_.Name -ceq $pin.Name })
+            if ($matchingAssets.Count -ne 1 -or $matchingAssets[0].PSIsContainer -or
+                ($matchingAssets[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $matchingAssets[0].Length -ne $pin.Bytes -or
+                (Get-FileHash -LiteralPath $matchingAssets[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $pin.Sha256) {
+              throw 'An original MSI does not match its pinned identity.'
+            }
+          }
+          if ($env:CANDIDATE_SCENARIO -cin @('upgrade', 'missing-source-upgrade')) { $selected = $pins[0].Name }
+          elseif ($env:CANDIDATE_SCENARIO -cin @('snapshot-upgrade', 'snapshot-missing-source-upgrade')) { $selected = $pins[1].Name }
+          else { throw 'Invalid archive upgrade scenario.' }
+          $selectedPath = Join-Path $env:ARCHIVE_DIRECTORY $selected
+          "previous_msi_path=$selectedPath" >> $env:GITHUB_OUTPUT
+
       - name: Require the installed-candidate verifier
         shell: pwsh
         run: |
@@ -1433,21 +1669,27 @@ jobs:
           if (-not (Test-Path -LiteralPath 'packaging/windows/beta/installer/Test-InstalledCandidate.ps1' -PathType Leaf)) { throw 'The installed-candidate verifier is missing.' }
 
       - name: Match the updater receipt to the Snapshot Setup upgrade input
-        if: ${{ github.event_name == 'push' && matrix.kind == 'exe' && matrix.scenario == 'snapshot-setup-upgrade' }}
+        if: ${{ needs.build.outputs.baseline_mode == 'published' && github.event_name == 'push' && matrix.kind == 'exe' && matrix.scenario == 'snapshot-setup-upgrade' }}
         shell: pwsh
         env:
           ARTIFACT_DIRECTORY: ${{ runner.temp }}/candidate-${{ matrix.kind }}-${{ matrix.scenario }}
           ARTIFACT_NAME: ${{ needs.build.outputs.artifact_name }}
+          UPGRADE_BASELINE_MODE: ${{ needs.build.outputs.baseline_mode }}
           BUILD_SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
           SETUP_SHA256: ${{ needs.build.outputs.setup_sha256 }}
           SETUP_RECEIPT: ${{ needs.build.outputs.handoff_setup }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:UPGRADE_BASELINE_MODE -ceq 'published') {
+            $expectedArtifact = "shadowplayer-windows-candidate-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          } elseif ($env:UPGRADE_BASELINE_MODE -ceq 'archive') {
+            $expectedArtifact = "shadowplayer-windows-recovery-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          } else { throw 'Invalid upgrade baseline mode.' }
           if ($env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or $env:BUILD_SOURCE_SHA -cne $env:GITHUB_SHA -or
               $env:GITHUB_RUN_ID -cnotmatch '\A[1-9][0-9]{0,19}\z' -or
               $env:GITHUB_RUN_ATTEMPT -cnotmatch '\A[1-9][0-9]{0,7}\z' -or
               $env:SETUP_SHA256 -cnotmatch '\A[0-9a-f]{64}\z' -or
-              $env:ARTIFACT_NAME -cne "shadowplayer-windows-candidate-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT") {
+              $env:ARTIFACT_NAME -cne $expectedArtifact) {
             throw 'The Snapshot Setup upgrade has an invalid build identity.'
           }
           $setupName = 'ShadowPlayer_1.1.0_x64-setup.exe'
@@ -1470,7 +1712,7 @@ jobs:
 
       # Modified by: OpenAI-Codex_GitHubREPOManager01
       - name: Require cached Python for the Snapshot Setup download proof
-        if: ${{ github.event_name == 'push' && matrix.kind == 'exe' && matrix.scenario == 'snapshot-setup-upgrade' }}
+        if: ${{ needs.build.outputs.baseline_mode == 'published' && github.event_name == 'push' && matrix.kind == 'exe' && matrix.scenario == 'snapshot-setup-upgrade' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1501,7 +1743,7 @@ jobs:
 
       - name: Select cached Python x64 for the Snapshot Setup download proof
         id: snapshot_setup_python
-        if: ${{ github.event_name == 'push' && matrix.kind == 'exe' && matrix.scenario == 'snapshot-setup-upgrade' }}
+        if: ${{ needs.build.outputs.baseline_mode == 'published' && github.event_name == 'push' && matrix.kind == 'exe' && matrix.scenario == 'snapshot-setup-upgrade' }}
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: 3.14.11
@@ -1516,7 +1758,8 @@ jobs:
           ARTIFACT_DIRECTORY: ${{ runner.temp }}/candidate-${{ matrix.kind }}-${{ matrix.scenario }}
           CANDIDATE_KIND: ${{ matrix.kind }}
           CANDIDATE_SCENARIO: ${{ matrix.scenario }}
-          PREVIOUS_MSI_PATH: ${{ steps.previous_assets.outputs.previous_msi_path }}
+          UPGRADE_BASELINE_MODE: ${{ needs.build.outputs.baseline_mode }}
+          PREVIOUS_MSI_PATH: ${{ steps.previous_assets.outputs.previous_msi_path || steps.archive_assets.outputs.previous_msi_path }}
           PREVIOUS_SETUP_PATH: ${{ steps.previous_assets.outputs.previous_setup_path }}
           MSI_SHA256: ${{ needs.build.outputs.msi_sha256 }}
           SETUP_SHA256: ${{ needs.build.outputs.setup_sha256 }}

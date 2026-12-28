@@ -37,8 +37,8 @@ pwsh -NoProfile -NonInteractive -File packaging/windows/beta/installer/Build-Win
   -ManifestPath "<external manifest file>" `
   -OutputDirectory "<new output directory>" `
   -ExpectedManifestSha256 "<64 hexadecimal characters>" `
-  -PreviousMsiPath "<absolute path to the verified published v1.0.0 MSI>" `
-  -PreviousSnapshotMsiPath "<absolute path to the verified published Snapshot v1.0.1 MSI>"
+  -PreviousMsiPath "<absolute path to the verified original v1.0.0 MSI>" `
+  -PreviousSnapshotMsiPath "<absolute path to the verified original Snapshot v1.0.1 MSI>"
 ```
 
 The output directory must be new and its parent must already exist. The build uses Windows Installer COM, inbox `makecab.exe` and `expand.exe`, and the Windows .NET Framework compiler. Before finalizing candidate output, the builder runs `Test-WindowsCandidatePackage.ps1` against the generated MSI and Setup EXE. Any validation failure exits nonzero. For a separate clean-install build, add `-FreshOnly` to `Build-WindowsCandidate.ps1` and omit both previous MSI parameters. Use the same verified payload and a new output directory. Fresh-only mode rejects previous MSI parameters and contains no recovery resources. It is not an upgrade package. The default full mode requires both verified predecessor MSIs and never falls back when an input is missing. `Test-WindowsCandidatePackage.ps1` must validate both the MSI and Setup in either mode. <!-- OpenAI-Codex_SourceCode05 -->
@@ -54,6 +54,8 @@ The Setup EXE embeds the exact MSI file and verifies its footer and SHA-256 befo
 
 The hosted workflow verifies the exact asset ID, name, byte length, and SHA-256 before each input is used. The historical releases currently provide only checksum lists, so the full build requires independently retained and verified predecessor MSI inputs. Keep the two required build MSI inputs as separate regular files beneath `RUNNER_TEMP`. Keep upgrade inputs outside the candidate artifact directory.
 
+Only when both historical releases match the exact checksum-only records may hosted QA recover the original MSIs from the official same-repository `Source_Code` run `52272268201` at `79002f7`. Verify the run, artifact and Setup identity before extracting the MSIs, then compare each MSI's exact byte length and pinned SHA-256 below. Reuse an already verified same-repository QA archive when available. Otherwise retain one same-repository QA artifact only after verification, for at most 90 days. Stop if either release's asset set or checksum digest differs from the pinned record. For archive QA, install each original MSI normally. Separately install a test copy of each MSI and remove that copy's source while keeping the managed cache. Check upgrades to both candidate formats in each case. Archive QA does not run either original Setup EXE. Original Setup EXEs and the published updater handoff remain separate requirements. Missing originals block full acceptance. This archive is for hosted QA only and is not a public installer download. <!-- OpenAI-Codex_SourceCode05 -->
+
 | Release | Asset | Asset ID | Bytes | SHA-256 |
 | --- | --- | ---: | ---: | --- |
 | `v1.0.0` | `ShadowPlayer_1.0.0_x64-setup.exe` | `914490139` | 27,617,336 | `85894309e4244f8976af1a026dfc6efa164a10418754e9962e114c7aa349d245` |
@@ -65,19 +67,19 @@ The predecessor MSI ProductCodes are `{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}` fo
 
 ## Hosted install and removal checks
 
-Run ten planned full-mode cases on fresh GitHub-hosted `windows-2025` Source_Code jobs. Each of the five scenarios runs once for `-Kind msi` and once for `-Kind exe`. Each case receives the three candidate package artifacts. The package verifier checks the final candidate MSI and Setup EXE. Separately use `-FreshOnly` for clean installation, launch and removal checks for both formats. Fresh-only checks reject previous MSI parameters and stop before writes when any prior, unknown or newer installation is present. A fresh install must be removable without altering user files.
+Plan ten archive QA cases on fresh GitHub-hosted `windows-2025` Source_Code jobs. Each of the five scenarios runs once for `-Kind msi` and once for `-Kind exe`. Each case receives the three candidate package artifacts. The package verifier checks the final candidate MSI and Setup EXE. Separately use `-FreshOnly` for clean installation, launch and removal checks for both formats. Fresh-only checks reject previous MSI parameters and stop before writes when any prior, unknown or newer installation is present. A fresh install must be removable without altering user files.
 
-| Scenario | Installed starting point | Required predecessor paths |
+| Archive case | Installed starting point | Predecessor input |
 | --- | --- | --- |
 | `fresh` | No predecessor | None |
-| `upgrade` | Published v1.0.0 MSI | `-PreviousMsiPath` for v1.0.0 |
-| `setup-upgrade` | Published v1.0.0 Setup | `-PreviousSetupPath` and `-PreviousMsiPath` for v1.0.0 |
-| `snapshot-upgrade` | Published Snapshot v1.0.1 MSI | `-PreviousMsiPath` for Snapshot v1.0.1 |
-| `snapshot-setup-upgrade` | Published Snapshot v1.0.1 Setup | `-PreviousSetupPath` and `-PreviousMsiPath` for Snapshot v1.0.1 |
+| v1.0.0 normal upgrade | Original v1.0.0 MSI | Verified v1.0.0 MSI |
+| v1.0.0 source missing | Test copy of v1.0.0 MSI, source removed | Verified v1.0.0 MSI |
+| Snapshot v1.0.1 normal upgrade | Original Snapshot v1.0.1 MSI | Verified Snapshot v1.0.1 MSI |
+| Snapshot v1.0.1 source missing | Test copy of Snapshot v1.0.1 MSI, source removed | Verified Snapshot v1.0.1 MSI |
 
-In both Setup-origin scenarios, run the verified published Setup with `--ci-silent` and wait for it to exit. Verify that its temporary MSI source is gone and that its Windows Installer-managed cache entry is still present before running the candidate installer. Use the matching previous MSI to verify the predecessor's identity. Pass only the paths for that case's version. A successful upgrade in this matrix establishes the result with the managed cache still present. Actual use of the restored predecessor source requires separate evidence. Preserve failures and leave acceptance pending unless all required checks pass. <!-- OpenAI-Codex_SourceCode05 -->
+For each source-missing case, install the test copy before removing only its source. Confirm that the Windows Installer-managed cache remains present before upgrading to each candidate format. This simulates a missing source without running either original Setup EXE. Preserve the originals and user files. Record source recovery evidence and keep acceptance pending when a required check is missing. <!-- OpenAI-Codex_SourceCode05 -->
 
-In the full-mode matrix, only the `exe` / `snapshot-setup-upgrade` case on an official `Source_Code` push exercises the updater download. It serves the verified candidate artifacts through a local test transport and retains one private Setup copy under `RUNNER_TEMP`. PowerShell checks the copy's size and SHA-256 against the build and takes a read lease that blocks writes and deletion. The helper rechecks the file identity and content immediately before PowerShell starts that leased EXE with `--ci-silent`. The lease is held through process exit. The hosted case emits `CANDIDATE_SETUP_DOWNLOAD_USED scenario=snapshot-setup-upgrade` only after validation and cleanup succeed. The other nine cases and manual dispatch keep their existing install paths. This check runs on a disposable GitHub-hosted Windows runner with the unsigned, unpublished candidate. <!-- OpenAI-Codex_SourceCode03 -->
+Archive updater QA compares the unique public Snapshot v1.0.1 record and requires no offer, download or execution. Full published acceptance must start from the real predecessor Setup EXEs and verify the complete updater handoff and receipt. In the full published matrix on an official `Source_Code` push, only the `exe` / `snapshot-setup-upgrade` case exercises the updater download. It serves the verified candidate artifacts through a local test transport and retains one private Setup copy under `RUNNER_TEMP`. PowerShell checks the copy's size and SHA-256 against the build and takes a read lease that blocks writes and deletion. The helper rechecks the file identity and content immediately before PowerShell starts that leased EXE with `--ci-silent`. The lease is held through process exit. The hosted case emits `CANDIDATE_SETUP_DOWNLOAD_USED scenario=snapshot-setup-upgrade` only after validation and cleanup succeed. The other nine cases and manual dispatch keep their existing install paths. This check runs on a disposable GitHub-hosted Windows runner with the unsigned, unpublished candidate. Publication remains blocked without the full published evidence. <!-- OpenAI-Codex_SourceCode03, OpenAI-Codex_SourceCode05 -->
 
 This example selects the fresh MSI case.
 
@@ -114,7 +116,7 @@ In full mode, prefer the verified candidate Setup EXE for upgrades from either s
 
 Setup verifies the embedded 1.1.0 MSI in private temporary storage before using a durable, hash-verified source under `%LOCALAPPDATA%\KingsleyHK0323\ShadowPlayer\InstallerSources\<lowercase-sha256>\ShadowPlayer_1.1.0_x64_en-US.msi`. It does not overwrite an existing source file. A matching predecessor used for recovery has its own hash directory and retains its original filename. This requires a durable per-user copy of the current MSI and, when used, the predecessor MSI. In full mode, the two embedded predecessors add 55,283,712 bytes to the candidate Setup before resource framing.
 
-The planned hosted EXE checks verify the stable current MSI source and run `msiexec /fv {C56D9A21-8F34-4C77-A9E2-61B4D3F85016}` for the newly installed product from an independent empty directory. Source recovery uses verified local bytes and leaves the Windows Installer-managed cache and learning files in place. Arbitrary cache loss, a damaged cache, and a damaged Windows Installer service are outside this validation. See the [Windows candidate guide](../ReleaseInstructions.md#if-windows-installer-asks-for-the-original-msi) for the exact official predecessor MSI and checksum if Windows still prompts. <!-- OpenAI-Codex_SourceCode05 -->
+The planned hosted EXE checks verify the stable current MSI source and run `msiexec /fv {C56D9A21-8F34-4C77-A9E2-61B4D3F85016}` for the newly installed product from an independent empty directory. Source recovery uses verified local bytes and leaves the Windows Installer-managed cache and learning files in place. Arbitrary cache loss, a damaged cache, and a damaged Windows Installer service are outside this validation. See the [Windows candidate guide](../ReleaseInstructions.md#if-windows-installer-asks-for-the-original-msi) for the pinned original predecessor MSI and checksum if Windows still prompts. <!-- OpenAI-Codex_SourceCode05 -->
 
 For same-version maintenance, use the same verified Setup EXE and MSI pair. Setup checks the installed PackageCode before starting maintenance, so a separately built package with the same version and filename may be rejected. Do not run the v1.0.0 Setup or MSI after installing 1.1.0. The older installer lacks a newer-version check and targets the same installation directory. <!-- OpenAI-Codex_SourceCode05 -->
 

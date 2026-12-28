@@ -50,7 +50,8 @@ def _report_as(stage, code):
 
 
 def _host_directory(environment):
-    _require(sys.platform == "win32" and len(sys.argv) == 1, "HOST", "WINDOWS_CI_ONLY")
+    valid_args = len(sys.argv) == 1 or (len(sys.argv) == 2 and sys.argv[1] == "--expect-unavailable")
+    _require(sys.platform == "win32" and valid_args, "HOST", "WINDOWS_CI_ONLY")
     _require(sys.flags.isolated == 1 and sys.flags.dont_write_bytecode == 1,
              "HOST", "ISOLATED_PYTHON_REQUIRED")
     expected = {
@@ -97,7 +98,7 @@ def _read_pin(environment, kind, name, max_size):
     return _AssetPin(int(asset_id), name, url, int(size), digest)
 
 
-def _select_release(releases, pins):
+def _select_release_identity(releases):
     _require(type(releases) is list and len(releases) <= 100
              and all(type(release) is dict for release in releases),
              "METADATA", "RELEASE_LIST_INVALID")
@@ -109,6 +110,11 @@ def _select_release(releases, pins):
              and release.get("tag_name") == _TAG and release.get("name") == "Snapshot v1.0.1"
              and release.get("draft") is False and release.get("prerelease") is False,
              "METADATA", "RELEASE_IDENTITY_MISMATCH")
+    return release
+
+
+def _select_release(releases, pins):
+    release = _select_release_identity(releases)
     assets = release.get("assets")
     _require(type(assets) is list and len(assets) <= 50
              and all(type(asset) is dict for asset in assets),
@@ -126,6 +132,64 @@ def _select_release(releases, pins):
                  and item.get("browser_download_url") == pin.url,
                  "METADATA", "ASSET_PIN_MISMATCH")
     return release
+
+
+# OpenAI-Codex_SourceCode02: pin the public checksum-only release without fetching assets.
+def _require_unavailable_release(releases):
+    release = _select_release_identity(releases)
+    assets = release.get("assets")
+    _require(type(assets) is list and len(assets) == 1 and type(assets[0]) is dict,
+             "METADATA", "CHECKSUM_ONLY_ASSET_LIST_REQUIRED")
+    asset = assets[0]
+    _require(type(asset.get("id")) is int and asset["id"] == 919512833
+             and asset.get("name") == _SUMS_NAME
+             and type(asset.get("size")) is int and asset["size"] == 198
+             and asset.get("digest") == "sha256:84adbe5066e851f26b3d7573492223c8329348cb6f8287d32b0cbcdf4f7dfef1"
+             and asset.get("browser_download_url") == _DOWNLOAD_PREFIX + _SUMS_NAME,
+             "METADATA", "CHECKSUM_ONLY_ASSET_MISMATCH")
+    return release
+
+
+class _MetadataReplay:
+    """Replay the verified public release once, rejecting every asset request."""
+
+    def __init__(self, raw):
+        self.raw = raw
+        self.requests = 0
+
+    def open(self, url):
+        _require(self.requests == 0 and url == _RELEASES_API,
+                 "TRANSPORT", "UNEXPECTED_REQUEST")
+        self.requests += 1
+        return io.BytesIO(self.raw)
+
+
+def _run_unavailable_proof(updates, native):
+    _require(updates.RELEASES_API == _RELEASES_API and updates.DOWNLOAD_ROOT == _DOWNLOAD_ROOT,
+             "PINS", "SOURCE_CONTRACT_CHANGED")
+    cancellation = updates.UpdateCancellation()
+    with _report_as("METADATA", "RELEASE_READ_FAILED"):
+        raw = updates._read(native, _RELEASES_API, updates.METADATA_LIMIT, cancellation)
+        release = _require_unavailable_release(updates._json(raw))
+    # OpenAI-Codex_SourceCode02: isolate the verified historical release from newer releases.
+    replay = _MetadataReplay(json.dumps([release], ensure_ascii=False).encode("utf-8"))
+
+    def forbidden_launch(*_args):
+        raise _ProofFailure("HANDOFF", "UNEXPECTED_LAUNCH")
+
+    class MetadataOnlyService(updates.UpdateService):
+        def download(self, *_args, **_kwargs):
+            raise _ProofFailure("DOWNLOAD", "UNEXPECTED_DOWNLOAD")
+
+        def install(self, *_args, **_kwargs):
+            raise _ProofFailure("HANDOFF", "UNEXPECTED_LAUNCH")
+
+    service = MetadataOnlyService(transport=replay, launcher=forbidden_launch)
+    with _report_as("CHECK", "UPDATE_CHECK_REJECTED"):
+        result = service.check_result("1.0.0", platform="windows", channel="snapshot",
+                                      kind="setup", consent=True, cancel=cancellation)
+        _require(result.offer is None and result.newer_packages_unavailable is True
+                 and replay.requests == 1, "CHECK", "UNAVAILABLE_RESULT_MISMATCH")
 
 
 class _PinnedTransport:
@@ -250,17 +314,23 @@ def main():
             source_python = Path(__file__).resolve().parents[3] / "src" / "python"
             sys.path.insert(0, str(source_python))
             from shadowplayer_worker.app import update_service as updates
-        with _report_as("PINS", "ASSET_PIN_INVALID"):
-            setup = _read_pin(os.environ, "SETUP", _SETUP_NAME, updates.INSTALLER_LIMIT)
-            msi = _read_pin(os.environ, "MSI", _MSI_NAME, updates.INSTALLER_LIMIT)
-        _run_proof(updates, updates.HttpTransport(), runner_temp, setup, msi)
+        if len(sys.argv) == 2:
+            _run_unavailable_proof(updates, updates.HttpTransport())
+        else:
+            with _report_as("PINS", "ASSET_PIN_INVALID"):
+                setup = _read_pin(os.environ, "SETUP", _SETUP_NAME, updates.INSTALLER_LIMIT)
+                msi = _read_pin(os.environ, "MSI", _MSI_NAME, updates.INSTALLER_LIMIT)
+            _run_proof(updates, updates.HttpTransport(), runner_temp, setup, msi)
     except _ProofFailure as failure:
         print(f"UPDATE_BASELINE_FAILED stage={failure.stage} code={failure.code}", file=sys.stderr)
         return 1
     except Exception:
         print("UPDATE_BASELINE_FAILED stage=HARNESS code=UNEXPECTED_FAILURE", file=sys.stderr)
         return 1
-    print(_SUCCESS)
+    if len(sys.argv) == 2:
+        print("UPDATE_BASELINE_UNAVAILABLE_OK tag=Snapshot-v1.0.1 metadata=1 offer=0 downloads=0 launches=0")
+    else:
+        print(_SUCCESS)
     return 0
 
 

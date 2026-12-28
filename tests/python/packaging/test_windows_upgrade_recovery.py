@@ -1,0 +1,218 @@
+"""Source-only contracts for bounded Windows upgrade recovery.
+
+These checks inspect the integrated workflow and installer sources. Hosted
+installation remains responsible for exercising Windows Installer itself.
+"""
+
+# OpenAI-Codex_SourceCode04
+
+import json
+from pathlib import Path
+import re
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[3]
+INSTALLER = ROOT / "packaging/windows/beta/installer"
+MSI_PINS = {
+    "100": (
+        "1.0.0",
+        "ShadowPlayer_1.0.0_x64_en-US.msi",
+        27602944,
+        "bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35",
+    ),
+    "101": (
+        "1.0.1",
+        "ShadowPlayer_1.0.1_x64_en-US.msi",
+        27680768,
+        "9c03aa6ac100a850a6c3666206223f2fe2fa7f18bbc8eedf5a6d1206e66d3ab8",
+    ),
+}
+
+SETUP_PINS = {
+    "100": (27617336, "85894309e4244f8976af1a026dfc6efa164a10418754e9962e114c7aa349d245"),
+    "101": (27695672, "d0e5cdebc3a0130d2b78f1d5b6f29137c78591b635af154f9950ea52849a1355"),
+}
+
+
+class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        def read(path):
+            return path.read_text(encoding="utf-8-sig")
+
+        cls.workflow = read(ROOT / ".github/workflows/windows-beta.yml")
+        cls.installed = read(INSTALLER / "Test-InstalledCandidate.ps1")
+        cls.build = read(INSTALLER / "Build-WindowsCandidate.ps1")
+        cls.validation = read(INSTALLER / "Test-WindowsCandidatePackage.ps1")
+        cls.pins = read(INSTALLER / "WindowsCandidate.MsiTools.psm1")
+
+    def step(self, name):
+        pattern = rf"(?ms)^      - name: {re.escape(name)}[ \t]*\n(.*?)(?=^      - |\Z)"
+        matches = re.findall(pattern, self.workflow)
+        self.assertEqual(len(matches), 1, name)
+        return matches[0]
+
+    def assert_order(self, text, *parts):
+        offset = 0
+        for part in parts:
+            index = text.find(part, offset)
+            self.assertNotEqual(index, -1, part)
+            offset = index + len(part)
+
+    def test_original_msi_pins_agree_across_boundaries(self):
+        for number, (version, name, size, digest) in MSI_PINS.items():
+            with self.subTest(version=version):
+                self.assertIn(f"LEGACY_{number}_MSI_SHA256: '{digest}'", self.workflow)
+                self.assertIn(f"LEGACY_{number}_MSI_BYTES: '{size}'", self.workflow)
+                pin_start = self.pins.index(f"Version = '{version}'")
+                pin_end = self.pins.index("\n    }", pin_start)
+                pin = self.pins[pin_start:pin_end]
+                for value in (name, str(size), digest):
+                    self.assertIn(value, pin)
+                baseline_start = self.installed.index(f"'{version}' = @{{")
+                baseline_end = self.installed.index("\n    }", baseline_start)
+                baseline = self.installed[baseline_start:baseline_end]
+                for value in (name, str(size), digest):
+                    self.assertIn(value, baseline)
+                setup_size, setup_digest = SETUP_PINS[number]
+                self.assertIn(f"LEGACY_{number}_SETUP_BYTES: '{setup_size}'", self.workflow)
+                self.assertIn(f"LEGACY_{number}_SETUP_SHA256: '{setup_digest}'", self.workflow)
+                self.assertIn(str(setup_size), baseline)
+                self.assertIn(setup_digest, baseline)
+
+    def test_baseline_modes_keep_setup_acceptance_separate(self):
+        baseline = self.step("Verify both published Windows upgrade baselines")
+        for guard in (
+            "$release.id", "$release.tag_name", "$release.name",
+            "$release.draft", "$release.prerelease", "$sums[0].digest",
+            "$assets.Count -eq 1", "$assets.Count -ne 3", "$asset.id", "$asset.size", "$asset.digest",
+            "$asset.browser_download_url", "$v100 -cne $v101",
+        ):
+            self.assertIn(guard, baseline)
+        scenarios = re.findall(r"\$scenarios = '([^']+)'", baseline)
+        self.assertEqual(len(scenarios), 2)
+        self.assertEqual(json.loads(scenarios[0]), [
+            "fresh", "upgrade", "snapshot-upgrade",
+            "missing-source-upgrade", "snapshot-missing-source-upgrade",
+        ])
+        self.assertEqual(json.loads(scenarios[1]), [
+            "fresh", "upgrade", "setup-upgrade",
+            "snapshot-upgrade", "snapshot-setup-upgrade",
+        ])
+        self.assert_order(baseline, "if ($v100 -ceq 'archive')",
+                          "$scenarios =", "ORIGINAL_SETUP_ACCEPTANCE_BLOCKED",
+                          "elseif ($v100 -ceq 'published')", "$scenarios =")
+        self.assertIn("throw", baseline[baseline.index("elseif ($v100 -ceq 'published')"):])
+
+    def test_only_verified_msi_seed_is_retained(self):
+        upload = self.step("Retain the verified MSI seed once")
+        self.assertIn("steps.baseline_mode.outputs.mode == 'archive'", upload)
+        self.assertIn("steps.recovery_select.outputs.source_kind == 'seed'", upload)
+        self.assertIn("actions/upload-artifact@", upload)
+        self.assertIn("retention-days: 90", upload)
+        self.assertIn("if-no-files-found: error", upload)
+        paths = re.findall(r"(?m)^            (.+)$", upload)
+        self.assertEqual(paths, [
+            "${{ steps.recovery_prepare.outputs.previous_msi_path }}",
+            "${{ steps.recovery_prepare.outputs.previous_snapshot_msi_path }}",
+        ])
+        identity = self.step("Resolve the reusable MSI archive identity")
+        self.assert_order(identity, "'seed'", "$env:GITHUB_RUN_ID", "$env:UPLOADED_ID",
+                          "'archive'", "$env:SOURCE_RUN", "$env:SOURCE_ARTIFACT",
+                          "throw", "$env:GITHUB_OUTPUT")
+        download = self.step("Download the exact reusable MSI archive")
+        self.assertIn("artifact-ids: ${{ needs.build.outputs.msi_archive_id }}", download)
+        self.assertIn("run-id: ${{ needs.build.outputs.msi_archive_run }}", download)
+        self.assertNotIn("pattern:", download)
+        select = self.step("Select the bounded MSI recovery source")
+        prepare = self.step("Prepare the two verified original MSI files")
+        self.assertIn("recover_upgrade_msi.py select", select)
+        self.assertIn("recover_upgrade_msi.py prepare", prepare)
+        self.assertIn("RECOVERY_INPUT_DIR", prepare)
+        self.assertIn("RECOVERY_OUTPUT_DIR", prepare)
+        for name in ("Upload only the validated candidate files",
+                     "Upload only the validated fresh-only installers"):
+            self.assertIn("retention-days: 3", self.step(name))
+        self.assertRegex(self.workflow, r"(?m)^permissions: \{\}$")
+        self.assertNotRegex(self.workflow, r"(?m)^\s+[\w-]+:\s*write\s*$")
+        self.assertNotRegex(self.workflow, r"(?m)^\s*permissions:\s*write-all\b")
+
+    def test_archive_checks_both_files_before_selecting(self):
+        archive = self.step("Verify both original MSI files and select the requested version")
+        for number, (_, name, _, _) in MSI_PINS.items():
+            self.assertIn(name, archive)
+            self.assertIn(f"$env:LEGACY_{number}_MSI_SHA256", archive)
+            self.assertIn(f"$env:LEGACY_{number}_MSI_BYTES", archive)
+        self.assert_order(archive, "$files.Count -ne 2", "foreach ($pin in $pins)",
+                          "ReparsePoint", "$matchingAssets[0].Length -ne $pin.Bytes",
+                          "Get-FileHash", "$selected = $pins[0].Name",
+                          "$selected = $pins[1].Name", "previous_msi_path=")
+        self.assertIn("'upgrade', 'missing-source-upgrade'", archive)
+        self.assertIn("'snapshot-upgrade', 'snapshot-missing-source-upgrade'", archive)
+
+    def test_published_setup_and_installer_arguments_remain_required(self):
+        published = self.step("Download and verify the published installers for the selected upgrade")
+        for number in MSI_PINS:
+            self.assertIn(f"$env:LEGACY_{number}_SETUP_SHA256", published)
+        self.assert_order(published, "'setup-upgrade', 'snapshot-setup-upgrade'",
+                          "Save-PinnedAsset @setupPin", "previous_setup_path=")
+        invocation = self.step("Test the selected installer in this disposable hosted runner")
+        self.assert_order(invocation, "$env:CANDIDATE_SCENARIO -cne 'fresh'",
+                          "'-PreviousMsiPath'", "'setup-upgrade', 'snapshot-setup-upgrade'",
+                          "'-PreviousSetupPath'", "Test-InstalledCandidate.ps1")
+        for guard in (
+            "$isMissingSourceScenario", "Assert-HostedCandidateTestEnvironment",
+            "$env:GITHUB_JOB -cne 'installed-candidate'",
+            "$env:CANDIDATE_SCENARIO -cne $Scenario",
+            "$env:UPGRADE_BASELINE_MODE -cne 'archive'",
+            "Get-VerifiedBaselineArtifactPath -Path $PreviousMsiPath",
+            "-ExpectedSha256 $baseline.MsiSha256",
+            "Get-VerifiedBaselineArtifactPath -Path $PreviousSetupPath",
+            "-ExpectedSha256 $baseline.SetupSha256",
+            "$PSBoundParameters.ContainsKey('PreviousMsiPath')",
+            "$PSBoundParameters.ContainsKey('PreviousSetupPath')",
+        ):
+            self.assertIn(guard, self.installed)
+
+    def test_missing_source_is_test_owned_and_data_is_preserved(self):
+        start = self.installed.index("$isSetupUpgradeScenario =")
+        main = self.installed[start:]
+        self.assert_order(main, "New-MissingSourceBaselineCopy",
+                          "$baselineInstallPath = $missingSourceCopy.Path",
+                          "Assert-ProductInstallerSource -ProductCode $baseline.ProductCode",
+                          "Move-MissingSourceBaselineCopy",
+                          "Test-Path -LiteralPath $missingSourceCopy.Path",
+                          "$currentStep = 'artifact install'")
+        copy_start = self.installed.index("function New-MissingSourceBaselineCopy")
+        move_start = self.installed.index("function Move-MissingSourceBaselineCopy")
+        copy = self.installed[copy_start:move_start]
+        self.assert_order(copy, "Assert-InstallerSourcePackage", "New-IsolatedBaselineDirectory",
+                          "[IO.FileMode]::CreateNew", "CopyTo", "Assert-InstallerSourcePackage")
+        move = self.installed[move_start:self.installed.index("\nfunction ", move_start + 1)]
+        self.assert_order(move, "Get-CanonicalPath", "Assert-NoReparseAncestors",
+                          "[IO.File]::Move", "Test-Path -LiteralPath $source",
+                          "Assert-InstallerSourcePackage")
+        self.assertIn("$selfCheck.Arguments = '--self-check'", main)
+        self.assertIn("$selfCheckExitCode -ne 0", main)
+        self.assertGreaterEqual(main.count("Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles"), 3)
+        self.assert_order(main, "pinned baseline input and archived copy preservation",
+                          "Assert-InstallerSourcePackage -SourceDirectory $missingSourceArchive")
+        self.assertIn("Test-FreshOnlyRelatedProductRefusal", main)
+
+    def test_fresh_only_remains_explicit_and_full_mode_requires_both(self):
+        self.assertIn("DefaultParameterSetName = 'Upgrade'", self.build)
+        self.assertIn("ParameterSetName = 'Upgrade')][string]$PreviousMsiPath", self.build)
+        self.assertIn("ParameterSetName = 'Upgrade')][string]$PreviousSnapshotMsiPath", self.build)
+        self.assertIn("ParameterSetName = 'Fresh')][switch]$FreshOnly", self.build)
+        self.assertIn("if (-not $isFreshOnly) { $recoveryPins = @(Get-ShadowPlayerRecoveryMsiPins) }", self.build)
+        self.assertIn("Assert-RecoveryMsiBytes", self.build)
+        self.assertIn("if (-not $FreshOnly) { $recoveryPins = @(Get-ShadowPlayerRecoveryMsiPins) }", self.validation)
+        fresh = self.step("Build and validate the independent fresh-only installers")
+        self.assertIn("Build-WindowsCandidate.ps1", fresh)
+        self.assertIn("Test-WindowsCandidatePackage.ps1", fresh)
+        self.assertEqual(fresh.count("-FreshOnly"), 2)
+        full = self.step("Build the onedir payload and validate its manifest")
+        self.assertIn("-PreviousMsiPath", full)
+        self.assertIn("-PreviousSnapshotMsiPath", full)
+        self.assertNotIn("-FreshOnly", full)

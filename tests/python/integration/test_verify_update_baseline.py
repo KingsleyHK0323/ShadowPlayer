@@ -198,7 +198,7 @@ class PinnedUpdateBaselineTests(unittest.TestCase):
         _, responses, environment = fixture()
         output = io.StringIO()
         errors = io.StringIO()
-        runtime = SimpleNamespace(path=list(sys.path), stderr=errors)
+        runtime = SimpleNamespace(path=list(sys.path), argv=["verify_update_baseline.py"], stderr=errors)
 
         class PrivateErrorTransport:
             def open(self, _url):
@@ -216,6 +216,72 @@ class PinnedUpdateBaselineTests(unittest.TestCase):
         self.assertEqual(output.getvalue(),
                          "UPDATE_BASELINE_OK tag=Snapshot-v1.0.1 metadata=1 checksums=1 setup=1 handoff=spy\n")
         self.assertEqual(errors.getvalue(), "UPDATE_BASELINE_FAILED stage=METADATA code=RELEASE_READ_FAILED\n")
+
+
+# OpenAI-Codex_SourceCode02: exercise the metadata-only path without network access.
+class UnavailableUpdateBaselineTests(unittest.TestCase):
+    def release(self):
+        return {
+            "id": verifier._RELEASE_ID, "tag_name": verifier._TAG, "name": "Snapshot v1.0.1",
+            "draft": False, "prerelease": False, "assets": [{
+                "id": 919512833, "name": verifier._SUMS_NAME, "size": 198,
+                "digest": "sha256:84adbe5066e851f26b3d7573492223c8329348cb6f8287d32b0cbcdf4f7dfef1",
+                "browser_download_url": verifier._DOWNLOAD_PREFIX + verifier._SUMS_NAME,
+            }],
+        }
+
+    def test_real_service_reports_missing_packages_without_download_or_launch(self):
+        native = FakeTransport({verifier._RELEASES_API: json.dumps([self.release()]).encode("utf-8")})
+        with patch.object(updates, "HttpTransport", side_effect=AssertionError("No network")), \
+                patch.object(updates.subprocess, "Popen", side_effect=AssertionError("No process")):
+            verifier._run_unavailable_proof(updates, native)
+        self.assertEqual(native.calls, [verifier._RELEASES_API])
+
+    def test_newer_available_release_does_not_change_historical_proof(self):
+        _, responses, _ = fixture()
+        newer = json.loads(responses[verifier._RELEASES_API])[0]
+        sums_url = verifier._DOWNLOAD_ROOT + "/Snapshot-v1.1.0/" + verifier._SUMS_NAME
+        sums = responses[verifier._DOWNLOAD_PREFIX + verifier._SUMS_NAME]
+        sums = sums.replace(b"1.0.1", b"1.1.0")
+        for asset in newer["assets"]:
+            if asset["name"] == verifier._SUMS_NAME:
+                asset.update(size=len(sums), digest="sha256:" + sha256(sums))
+        releases = json.dumps([newer, self.release()]).encode("utf-8")
+        current = FakeTransport({verifier._RELEASES_API: releases, sums_url: sums})
+        offer = updates.UpdateService(transport=current).check(
+            "1.0.0", platform="windows", channel="snapshot", kind="setup", consent=True,
+        )
+        self.assertEqual(offer.version, "1.1.0")
+        native = FakeTransport({verifier._RELEASES_API: releases})
+        verifier._run_unavailable_proof(updates, native)
+        self.assertEqual(native.calls, [verifier._RELEASES_API])
+
+    def test_identity_and_checksum_must_match_exactly(self):
+        for mutation in ("release", "draft", "extra", "id", "size", "digest", "url"):
+            with self.subTest(mutation=mutation):
+                release = self.release()
+                if mutation == "release":
+                    release["id"] += 1
+                elif mutation == "draft":
+                    release["draft"] = True
+                elif mutation == "extra":
+                    release["assets"].append(release["assets"][0].copy())
+                else:
+                    key = {"id": "id", "size": "size", "digest": "digest",
+                           "url": "browser_download_url"}[mutation]
+                    release["assets"][0][key] = "invalid"
+                with self.assertRaises(verifier._ProofFailure):
+                    verifier._require_unavailable_release([release])
+
+    def test_replay_rejects_asset_requests_and_repeated_metadata(self):
+        replay = verifier._MetadataReplay(b"[]")
+        with self.assertRaises(verifier._ProofFailure):
+            replay.open(verifier._DOWNLOAD_PREFIX + verifier._SUMS_NAME)
+        with replay.open(verifier._RELEASES_API) as response:
+            self.assertEqual(response.read(), b"[]")
+        with self.assertRaises(verifier._ProofFailure):
+            replay.open(verifier._RELEASES_API)
+        self.assertEqual(replay.requests, 1)
 
 
 if __name__ == "__main__":

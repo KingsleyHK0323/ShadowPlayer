@@ -10,7 +10,7 @@ param(
     [Parameter(Mandatory = $true)][ValidateSet('msi','exe')][string]$Kind,
     [Parameter(Mandatory = $true)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$MsiSha256,
     [Parameter(Mandatory = $true)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$SetupSha256,
-    [ValidateSet('fresh','upgrade','setup-upgrade','snapshot-upgrade','snapshot-setup-upgrade')][string]$Scenario = 'fresh',
+    [ValidateSet('fresh','upgrade','setup-upgrade','snapshot-upgrade','snapshot-setup-upgrade','missing-source-upgrade','snapshot-missing-source-upgrade')][string]$Scenario = 'fresh',
     [string]$PreviousMsiPath,
     [string]$PreviousSetupPath
 )
@@ -2420,6 +2420,80 @@ function Open-HostedSetupDownload {
     return $downloadedPath
 }
 
+# OpenAI-Codex_SourceCode03: isolate a verified original MSI for the missing-source scenario.
+function New-IsolatedBaselineDirectory {
+    param([Parameter(Mandatory = $true)][string]$RunnerDirectory,
+          [Parameter(Mandatory = $true)][ValidateSet('ShadowPlayerSetup-','ShadowPlayerSourceArchive-')][string]$Prefix)
+    $runner = Get-CanonicalPath $RunnerDirectory
+    if (-not [StringComparer]::OrdinalIgnoreCase.Equals($runner,(Get-CanonicalPath $env:RUNNER_TEMP))) {
+        throw 'The isolated baseline directory must be under the hosted runner temporary root.'
+    }
+    Assert-NoReparseAncestors -Path $runner
+    $directory = Get-CanonicalPath (Join-Path $runner ($Prefix + [Guid]::NewGuid().ToString('N')))
+    if (-not [StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetDirectoryName($directory),$runner) -or
+        (Test-Path -LiteralPath $directory)) { throw 'The isolated baseline directory is not new.' }
+    Assert-NoReparseAncestors -Path $directory
+    [void](New-Item -ItemType Directory -Path $directory -ErrorAction Stop)
+    Assert-NoReparseAncestors -Path $directory
+    return $directory
+}
+
+# OpenAI-Codex_SourceCode03: copy only the pinned input, without modifying its source.
+function New-MissingSourceBaselineCopy {
+    param([Parameter(Mandatory = $true)][string]$RunnerDirectory,
+          [Parameter(Mandatory = $true)][string]$VerifiedMsi,
+          [Parameter(Mandatory = $true)][hashtable]$Baseline)
+    $source = Get-CanonicalPath $VerifiedMsi
+    Assert-InstallerSourcePackage -SourceDirectory ([IO.Path]::GetDirectoryName($source)) -FileName $Baseline.MsiName `
+        -ExpectedSha256 $Baseline.MsiSha256 -ExpectedLength $Baseline.MsiLength
+    if (-not [StringComparer]::OrdinalIgnoreCase.Equals($source,(Join-Path ([IO.Path]::GetDirectoryName($source)) $Baseline.MsiName))) {
+        throw 'The verified baseline source name changed.'
+    }
+    $directory = New-IsolatedBaselineDirectory -RunnerDirectory $RunnerDirectory -Prefix 'ShadowPlayerSetup-'
+    $copyPath = Join-Path $directory $Baseline.MsiName
+    Assert-NoReparseAncestors -Path $copyPath
+    $inputStream = [IO.File]::Open($source,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try {
+        $outputStream = [IO.File]::Open($copyPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $inputStream.CopyTo($outputStream); $outputStream.Flush() } finally { $outputStream.Dispose() }
+    }
+    finally { $inputStream.Dispose() }
+    Assert-InstallerSourcePackage -SourceDirectory $directory -FileName $Baseline.MsiName `
+        -ExpectedSha256 $Baseline.MsiSha256 -ExpectedLength $Baseline.MsiLength
+    return @{ Directory = $directory; Path = $copyPath }
+}
+
+# OpenAI-Codex_SourceCode03: archive only the verified test-owned copy after registration.
+function Move-MissingSourceBaselineCopy {
+    param([Parameter(Mandatory = $true)][string]$RunnerDirectory,
+          [Parameter(Mandatory = $true)][hashtable]$Copy,
+          [Parameter(Mandatory = $true)][hashtable]$Baseline)
+    $runner = Get-CanonicalPath $RunnerDirectory
+    $directory = Get-CanonicalPath $Copy.Directory
+    $source = Get-CanonicalPath $Copy.Path
+    if (-not [StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetDirectoryName($directory),$runner) -or
+        [IO.Path]::GetFileName($directory) -cnotmatch '^ShadowPlayerSetup-[0-9a-f]{32}$' -or
+        -not [StringComparer]::OrdinalIgnoreCase.Equals($source,(Join-Path $directory $Baseline.MsiName))) {
+        throw 'The baseline copy is outside its isolated source directory.'
+    }
+    Assert-InstallerSourcePackage -SourceDirectory $directory -FileName $Baseline.MsiName `
+        -ExpectedSha256 $Baseline.MsiSha256 -ExpectedLength $Baseline.MsiLength
+    $archiveDirectory = New-IsolatedBaselineDirectory -RunnerDirectory $runner -Prefix 'ShadowPlayerSourceArchive-'
+    $archivePath = Join-Path $archiveDirectory $Baseline.MsiName
+    Assert-NoReparseAncestors -Path $archivePath
+    [IO.File]::Move($source,$archivePath)
+    Assert-NoReparseAncestors -Path $source
+    if (Test-Path -LiteralPath $source) { throw 'The isolated baseline source did not disappear.' }
+    Assert-InstallerSourcePackage -SourceDirectory $archiveDirectory -FileName $Baseline.MsiName `
+        -ExpectedSha256 $Baseline.MsiSha256 -ExpectedLength $Baseline.MsiLength
+    $registeredSource = Get-CurrentUserMsiProductValue -ProductCode $Baseline.ProductCode -Property 'InstallSource'
+    if ([string]::IsNullOrWhiteSpace($registeredSource) -or
+        -not [StringComparer]::OrdinalIgnoreCase.Equals((Get-CanonicalPath $registeredSource),$directory)) {
+        throw 'The registered baseline source changed while archiving the isolated copy.'
+    }
+    return $archiveDirectory
+}
+
 function Get-VerifiedBaselineArtifactPath {
     param(
         [string]$Path,
@@ -2497,6 +2571,14 @@ if ($checksumLines.Count -ne 2 -or $checksumLines[0] -cne $expectedChecksumLines
 }
 
 $isSetupUpgradeScenario = $Scenario -in @('setup-upgrade','snapshot-setup-upgrade')
+$isMissingSourceScenario = $Scenario -in @('missing-source-upgrade','snapshot-missing-source-upgrade')
+if ($isMissingSourceScenario) {
+    Assert-HostedCandidateTestEnvironment
+    if ($env:GITHUB_JOB -cne 'installed-candidate' -or $env:CANDIDATE_SCENARIO -cne $Scenario -or
+        $env:UPGRADE_BASELINE_MODE -cne 'archive') {
+        throw 'Missing-source upgrades require the matching hosted installed-candidate archive scenario.'
+    }
+}
 $useDownloadedSetup = $env:GITHUB_EVENT_NAME -ceq 'push' -and $Kind -ieq 'exe' -and $Scenario -ieq 'snapshot-setup-upgrade'
 $isUpgradeScenario = $Scenario -ine 'fresh'
 $baselineVersion = $null
@@ -2505,13 +2587,17 @@ $previousMsiCanonicalPath = $null
 $previousSetupCanonicalPath = $null
 $previousPackageCode = $null
 if ($isUpgradeScenario) {
-    $baselineVersion = if ($Scenario -in @('snapshot-upgrade','snapshot-setup-upgrade')) { '1.0.1' } else { '1.0.0' }
+    $baselineVersion = if ($Scenario -in @('snapshot-upgrade','snapshot-setup-upgrade','snapshot-missing-source-upgrade')) { '1.0.1' } else { '1.0.0' }
     $baseline = $publishedBaselines[$baselineVersion]
     $previousMsiCanonicalPath = Get-VerifiedBaselineArtifactPath -Path $PreviousMsiPath -FileName $baseline.MsiName `
         -ExpectedLength $baseline.MsiLength -ExpectedSha256 $baseline.MsiSha256 `
         -RunnerTemporaryDirectory $runnerTemp -CandidateDirectory $artifactRoot
     $previousPackageCode = Get-VerifiedMsiPackageCode -Path $previousMsiCanonicalPath -ExpectedName $baseline.ProductName `
         -ExpectedVersion $baselineVersion -ExpectedProductCode $baseline.ProductCode -ExpectedUpgradeCode $expectedUpgradeCode
+    if ($isMissingSourceScenario -and ($previousPackageCode -cnotmatch '^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$' -or
+        $previousPackageCode -cin $guardedProductCodes -or $previousPackageCode -ceq $expectedUpgradeCode)) {
+        throw 'The pinned baseline MSI package code is invalid.'
+    }
 }
 elseif ($PSBoundParameters.ContainsKey('PreviousMsiPath')) {
     throw 'Fresh scenario must not receive a previous MSI path.'
@@ -2592,17 +2678,27 @@ $uninstallCode = $null
 $installedByThisTest = $false
 $previousInstalledByThisTest = $false
 $legacyCachePresent = $false
+$missingSourceCopy = $null
+$missingSourceArchive = $null
 
 try {
     if ($isUpgradeScenario) {
+        $baselineInstallPath = $previousMsiCanonicalPath
+        $baselineWorkingDirectory = $runnerTemp
+        if ($isMissingSourceScenario) {
+            $currentStep = 'isolated pinned baseline MSI copy'
+            $missingSourceCopy = New-MissingSourceBaselineCopy -RunnerDirectory $runnerTemp -VerifiedMsi $previousMsiCanonicalPath -Baseline $baseline
+            $baselineInstallPath = $missingSourceCopy.Path
+            $baselineWorkingDirectory = $missingSourceCopy.Directory
+        }
         $currentStep = if ($isSetupUpgradeScenario) { "published v$baselineVersion Setup baseline install" } else { "published v$baselineVersion baseline install" }
         if ($isSetupUpgradeScenario) {
             $previousInstallReturnCode = Get-InstallerReturnCode -Executable $previousSetupCanonicalPath -Arguments @('--ci-silent') -WorkingDirectory $runnerTemp
         }
         else {
             $previousInstallReturnCode = Get-InstallerReturnCode -Executable $msiexecPath `
-                -Arguments @('/i',$previousMsiCanonicalPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$previousLogPath) `
-                -WorkingDirectory $runnerTemp
+                -Arguments @('/i',$baselineInstallPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$previousLogPath) `
+                -WorkingDirectory $baselineWorkingDirectory
         }
         $previousStateAfterInstall = Get-ProductState -ProductCode $baseline.ProductCode
         if ($previousStateAfterInstall -ne -1) { $previousInstalledByThisTest = $true }
@@ -2632,6 +2728,22 @@ try {
             $currentStep = 'published Windows Installer managed cache check'
             $legacyCachePresent = Test-PreviousProductManagedCachePresent -ProductCode $baseline.ProductCode
         }
+        elseif ($isMissingSourceScenario) {
+            $currentStep = 'isolated baseline registration and source check'
+            Assert-ProductInstallerSource -ProductCode $baseline.ProductCode -ExpectedSourceDirectory $missingSourceCopy.Directory `
+                -FileName $baseline.MsiName -ExpectedSha256 $baseline.MsiSha256 -ExpectedLength $baseline.MsiLength
+            $installer = New-WindowsInstallerCom
+            try {
+                if ([string]$installer.ProductInfo($baseline.ProductCode,'PackageCode') -cne $previousPackageCode) {
+                    throw 'The registered baseline package code does not match the pinned MSI.'
+                }
+            }
+            finally { Release-ComReference $installer }
+            $currentStep = 'isolated baseline managed cache and source archive'
+            $legacyCachePresent = Test-PreviousProductManagedCachePresent -ProductCode $baseline.ProductCode
+            $missingSourceArchive = Move-MissingSourceBaselineCopy -RunnerDirectory $runnerTemp -Copy $missingSourceCopy -Baseline $baseline
+            $legacyCachePresent = Test-PreviousProductManagedCachePresent -ProductCode $baseline.ProductCode
+        }
         else {
             $currentStep = 'published baseline MSI source check'
             Assert-ProductInstallerSource -ProductCode $baseline.ProductCode `
@@ -2643,6 +2755,15 @@ try {
         }
     }
 
+    # OpenAI-Codex_SourceCode03: verify the source remains absent immediately before the real upgrade.
+    if ($isMissingSourceScenario) {
+        $currentStep = 'missing baseline source pre-upgrade check'
+        Assert-NoReparseAncestors -Path $missingSourceCopy.Path
+        if (Test-Path -LiteralPath $missingSourceCopy.Path) { throw 'The isolated baseline source reappeared.' }
+        Assert-InstallerSourcePackage -SourceDirectory $missingSourceArchive -FileName $baseline.MsiName `
+            -ExpectedSha256 $baseline.MsiSha256 -ExpectedLength $baseline.MsiLength
+        $legacyCachePresent = Test-PreviousProductManagedCachePresent -ProductCode $baseline.ProductCode
+    }
     $currentStep = 'artifact install'
     $installWatch = $null
     $installMs = 'unavailable'
@@ -2653,6 +2774,8 @@ try {
             'setup-upgrade' { 'LEGACY100' }
             'snapshot-upgrade' { 'LEGACY101' }
             'snapshot-setup-upgrade' { 'LEGACY101' }
+            'missing-source-upgrade' { 'LEGACY100' }
+            'snapshot-missing-source-upgrade' { 'LEGACY101' }
         }
         $setupSourceEvidenceVerified = $false
         $startInfo = [Diagnostics.ProcessStartInfo]::new()
@@ -2948,6 +3071,16 @@ finally {
             if (Test-Path -LiteralPath $installRoot -PathType Container) { throw 'application directory remains after uninstall' }
             $currentStep = 'synthetic learning snapshot after uninstall'
             Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+            if ($isMissingSourceScenario) {
+                $currentStep = 'pinned baseline input and archived copy preservation'
+                $verifiedInput = Get-VerifiedBaselineArtifactPath -Path $previousMsiCanonicalPath -FileName $baseline.MsiName `
+                    -ExpectedLength $baseline.MsiLength -ExpectedSha256 $baseline.MsiSha256 `
+                    -RunnerTemporaryDirectory $runnerTemp -CandidateDirectory $artifactRoot
+                if (-not [StringComparer]::OrdinalIgnoreCase.Equals($verifiedInput,$previousMsiCanonicalPath) -or
+                    [string]::IsNullOrWhiteSpace($missingSourceArchive)) { throw 'The pinned baseline input or archive changed.' }
+                Assert-InstallerSourcePackage -SourceDirectory $missingSourceArchive -FileName $baseline.MsiName `
+                    -ExpectedSha256 $baseline.MsiSha256 -ExpectedLength $baseline.MsiLength
+            }
         }
         catch {
             $cleanupFailureStage = $currentStep
@@ -3007,7 +3140,10 @@ Write-Output 'SHADOWPLAYER_PRACTICE_STEP_OK'
 if ($Kind -eq 'exe') {
     Write-Output ("SHADOWPLAYER_HOSTED_SETUP_SOURCE_{0}_PASS" -f $expectedSetupSource)
 }
-if ($isSetupUpgradeScenario -and $legacyCachePresent) { Write-Output 'SHADOWPLAYER_LEGACY_MANAGED_CACHE_PRESENT=true' }
+if (($isSetupUpgradeScenario -or $isMissingSourceScenario) -and $legacyCachePresent) { Write-Output 'SHADOWPLAYER_LEGACY_MANAGED_CACHE_PRESENT=true' }
+if ($isMissingSourceScenario) {
+    Write-Output ("SHADOWPLAYER_MISSING_SOURCE_UPGRADE_OK version={0} kind={1}" -f $baselineVersion,$Kind.ToLowerInvariant())
+}
 Write-Host ("SHADOWPLAYER_HOSTED_IDENTITY_OK kind={0} scenario={1}" -f $Kind.ToLowerInvariant(),$Scenario.ToLowerInvariant())
 Write-Output ("Hosted {0} {1} install, self-check, first-run UI Cancel-close, and identity-scoped uninstall passed (installer return code {2})." -f $Kind,$Scenario,$installReturnCode)
 if ($Scenario -ceq 'fresh') { Write-Output $script:installedHomeSample }
