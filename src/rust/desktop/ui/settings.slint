@@ -1,3 +1,4 @@
+// OpenAI-Codex_SettingsSelectionFix
 // OpenAI-Codex_UpdateView
 import { Desk } from "state.slint";
 import { ScrollView, LineEdit } from "std-widgets.slint";
@@ -281,7 +282,6 @@ export component SettingsPage inherits Rectangle {
                             height: parent.height - 12px;
                             text: Desk.update-info;
                             read-only: true;
-                            select-by-mouse: true;
                             single-line: false;
                             wrap: char-wrap;
                             color: #eef5fa;
@@ -310,7 +310,6 @@ export component SettingsPage inherits Rectangle {
                             height: parent.height - 12px;
                             text: "https://github.com/KingsleyHK0323/ShadowPlayer/releases";
                             read-only: true;
-                            select-by-mouse: true;
                             single-line: false;
                             wrap: char-wrap;
                             color: #eef5fa;

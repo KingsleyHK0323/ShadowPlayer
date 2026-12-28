@@ -66,6 +66,8 @@ class _WindowBackend:
             draw.rectangle((8, 8, 39, 71), fill=(light, light, light))
         elif self.scene["pattern"] == "Horizontal":
             draw.rectangle((8, 8, 71, 39), fill=(light, light, light))
+        elif self.scene["pattern"] == "Reverse":
+            draw.rectangle((40, 8, 71, 71), fill=(light, light, light))
         else:
             image.close()
             raise ValueError("Unknown synthetic pattern")
@@ -208,4 +210,195 @@ class NativeVisualJourneyTests(unittest.TestCase):
             self.assertTrue(restarted.close())
 
 
+
+
+class NativeKeyboardVisualJourneyTests(unittest.TestCase):
+    """Run the native dispatcher with synthetic stills and no keyboard backend."""
+
+    def test_keyboard_labels_directions_and_v6_roundtrip(self):
+        scene = {"target": _target(), "pattern": "Vertical", "captures": 0}
+        with (TemporaryDirectory() as folder,
+              patch.object(native_monitor, "_new_backend", side_effect=lambda: _WindowBackend(scene))):
+            path = Path(folder).resolve() / "keyboard-visual.zip"
+            session = _Session()
+            self.addCleanup(session.close)
+            session.call("monitor_sources")
+            session.call("monitor_authorize", index=0, region=None, masks=_MASKS, confirmed=True)
+            raw_frames = []
+
+            def feature(pattern):
+                scene["pattern"] = pattern
+                still = session.call("monitor_still")
+                raw_frames.append(still["rgb"])
+                offset = (4 * 96 + 84) * 3
+                self.assertEqual(bytes.fromhex(still["rgb"])[offset:offset + 3], bytes(3))
+                result = session.call("monitor_visual_feature", frame=still["frame"],
+                                      width=96, height=80, bounds=_BOUNDS, confirmed=True)
+                self.assertEqual(result["frame"], still["frame"])
+                self.assertEqual(result["region"], [0.083333, 0.1, 0.75, 0.9])
+                self.assertEqual(set(result), {"frame", "feature", "region"})
+                return result
+
+            rows = []
+            for pattern, direction in (("Vertical", -1), ("Vertical", -1),
+                                       ("Horizontal", 1), ("Horizontal", 1)):
+                observation = feature(pattern)
+                added = session.call(
+                    "visual_add", examples=rows, feature=observation["feature"],
+                    region=observation["region"], label=pattern, confirmed=True,
+                    input_source="keyboard", action=direction,
+                )
+                self.assertEqual(added["count"], len(rows) + 1)
+                rows = added["examples"]
+                self.assertEqual(rows[-1]["input_source"], "keyboard")
+                self.assertEqual(rows[-1]["action"], direction)
+            self.assertTrue(added["ready"])
+            self.assertEqual(added["labels"], 2)
+            self.assertEqual(scene["captures"], 4)
+
+            # The query is a new authorized still and is never added to training.
+            query = feature("Horizontal")
+            self.assertEqual(query["frame"], 5)
+            args = dict(examples=rows, feature=query["feature"], region=query["region"],
+                        confirmed=True)
+            legacy = session.call("visual_recognize", **args)
+            self.assertEqual(legacy, {"status": "supported", "label": "Horizontal", "support": 2})
+            before = session.call("visual_recognize", **args, action_source="keyboard")
+            self.assertEqual(before, dict(legacy, direction=1, direction_support=2))
+            self.assertIs(type(before["direction"]), int)
+            self.assertIs(type(before["direction_support"]), int)
+
+            # The label can be supported while the keyboard direction conflicts.
+            conflicting = json.loads(json.dumps(rows))
+            conflicting[2]["action"] = -1.0
+            no_direction = session.call("visual_recognize", **dict(args, examples=conflicting),
+                                        action_source="keyboard")
+            self.assertEqual(no_direction, dict(legacy, direction=None, direction_support=0))
+
+            # One keyboard example cannot support a direction, even with a valid label.
+            sparse = json.loads(json.dumps(rows))
+            sparse[2]["input_source"] = "no_action"
+            sparse[2]["action"] = None
+            self.assertEqual(session.call("visual_recognize", **dict(args, examples=sparse),
+                                          action_source="keyboard"),
+                             dict(legacy, direction=None, direction_support=0))
+
+            insufficient = session.call("visual_recognize", **dict(args, examples=rows[:3]),
+                                        action_source="keyboard")
+            self.assertEqual(insufficient, {"status": "insufficient", "label": "", "support": 0,
+                                            "direction": None, "direction_support": 0})
+
+            # Invalid new payloads must not add a row or coerce booleans/floats.
+            for source, action in (("keyboard", True), ("keyboard", 1.0),
+                                   ("keyboard", 0), ("keyboard", None), ("mouse", 1),
+                                   ("no_action", 1)):
+                with self.subTest(source=source, action=action):
+                    with self.assertRaises(native_engine.EngineError):
+                        session.call("visual_add", examples=rows, feature=query["feature"],
+                                     region=query["region"], label="Horizontal", confirmed=True,
+                                     input_source=source, action=action)
+
+            # The older no-action request remains accepted without new fields.
+            no_action = session.call("visual_add", examples=rows, feature=query["feature"],
+                                     region=query["region"], label="Horizontal", confirmed=True)
+            self.assertEqual(no_action["examples"][-1]["input_source"], "no_action")
+            self.assertIsNone(no_action["examples"][-1]["action"])
+
+            explicit_none = session.call("visual_add", examples=rows, feature=query["feature"],
+                                         region=query["region"], label="Horizontal", confirmed=True,
+                                         input_source="no_action", action=None)
+            self.assertEqual(explicit_none["examples"][-1]["input_source"], "no_action")
+            self.assertIsNone(explicit_none["examples"][-1]["action"])
+
+            exported = session.call("visual_export", path=str(path), examples=rows, confirmed=True)
+            original = path.read_bytes()
+            self.assertEqual(exported, {"bytes": len(original), "sha256": sha256(original).hexdigest()})
+            with ZipFile(path) as archive:
+                self.assertEqual(set(archive.namelist()), {"manifest.json", "samples.json"})
+                manifest = json.loads(archive.read("manifest.json"))
+                self.assertEqual(manifest["version"], 6)
+                self.assertEqual(manifest["counts"]["visual"], 4)
+                for name in archive.namelist():
+                    content = archive.read(name).decode("utf-8")
+                    self.assertNotIn(_TITLE, content)
+                    self.assertNotIn(str(path), content)
+                    self.assertNotIn(path.name, content)
+                    self.assertNotIn('"rgb"', content)
+                    for raw in raw_frames:
+                        self.assertNotIn(raw, content)
+            with self.assertRaises(native_engine.EngineError) as rejected:
+                session.call("visual_export", path=str(path), examples=rows, confirmed=True)
+            self.assertEqual(rejected.exception.code, "io_error")
+            self.assertEqual(path.read_bytes(), original)
+            self.assertTrue(session.close())
+
+            restarted = _Session()
+            self.addCleanup(restarted.close)
+            opened = restarted.call("visual_open", path=str(path), confirmed=True)
+            self.assertEqual(opened, {"examples": rows, "count": 4, "labels": 2, "ready": True})
+            self.assertEqual(restarted.call("visual_recognize", **dict(args, examples=opened["examples"]),
+                                            action_source="keyboard"), before)
+            self.assertEqual(restarted.call("visual_recognize", **dict(args, examples=opened["examples"])),
+                             legacy)
+            with self.assertRaises(native_engine.EngineError):
+                restarted.call("monitor_still")
+            self.assertEqual(scene["captures"], 5)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertTrue(restarted.close())
+
+    def test_unknown_conflict_and_revocation_never_suggest_direction(self):
+        scene = {"target": _target(), "pattern": "Vertical", "captures": 0}
+        with patch.object(native_monitor, "_new_backend", side_effect=lambda: _WindowBackend(scene)):
+            session = _Session()
+            self.addCleanup(session.close)
+            session.call("monitor_sources")
+            session.call("monitor_authorize", index=0, region=None, masks=_MASKS, confirmed=True)
+
+            def feature(pattern):
+                scene["pattern"] = pattern
+                still = session.call("monitor_still")
+                return session.call("monitor_visual_feature", frame=still["frame"],
+                                    width=96, height=80, bounds=_BOUNDS, confirmed=True)
+
+            def add(rows, observation, label, direction):
+                return session.call("visual_add", examples=rows, feature=observation["feature"],
+                                    region=observation["region"], label=label, confirmed=True,
+                                    input_source="keyboard", action=direction)["examples"]
+
+            rows = []
+            for label, direction in (("A", -1), ("A", -1), ("B", 1), ("B", 1)):
+                rows = add(rows, feature("Vertical"), label, direction)
+            query = feature("Vertical")
+            conflict = session.call("visual_recognize", examples=rows, feature=query["feature"],
+                                    region=query["region"], confirmed=True, action_source="keyboard")
+            self.assertEqual(conflict["status"], "conflict")
+            self.assertEqual(conflict["label"], "")
+            self.assertEqual(conflict["support"], 0)
+            self.assertIsNone(conflict["direction"])
+            self.assertEqual(conflict["direction_support"], 0)
+
+            separated = []
+            for pattern, direction in (("Vertical", -1), ("Vertical", -1),
+                                       ("Horizontal", 1), ("Horizontal", 1)):
+                separated = add(separated, feature(pattern), pattern, direction)
+            query = feature("Reverse")
+            unknown = session.call("visual_recognize", examples=separated, feature=query["feature"],
+                                   region=query["region"], confirmed=True, action_source="keyboard")
+            self.assertEqual(unknown["status"], "unknown")
+            self.assertEqual(unknown["label"], "")
+            self.assertEqual(unknown["support"], 0)
+            self.assertIsNone(unknown["direction"])
+            self.assertEqual(unknown["direction_support"], 0)
+
+            scene["pattern"] = "Vertical"
+            still = session.call("monitor_still")
+            session.call("monitor_revoke")
+            with self.assertRaises(native_engine.EngineError):
+                session.call("monitor_visual_feature", frame=still["frame"], width=96,
+                             height=80, bounds=_BOUNDS, confirmed=True)
+            with self.assertRaises(native_engine.EngineError):
+                session.call("monitor_still")
+            self.assertTrue(session.close())
+
 # Signature: OpenAI-Codex_native111_visual_e2e
+# Signature: OpenAI-Codex_native111_visual_key_qa

@@ -1,4 +1,4 @@
-"""Local, data-only visual teaching operations. OpenAI-Codex_VisualNumbers."""
+"""Local, data-only visual teaching operations. OpenAI-Codex_VisualNumbers, OpenAI-Codex_VisualKeyData."""
 
 import json
 
@@ -40,8 +40,13 @@ def _rows(values):
         encoded = json.dumps(values, ensure_ascii=ascii_only, allow_nan=False,
                              separators=(",", ":"), sort_keys=True).encode("utf-8")
         _require(len(encoded) <= MAX_JSON_BYTES, "limit")
+    # OpenAI-Codex_VisualKeyData: accept only the two explicitly supported pairs.
+    for value in values:
+        _require(type(value) is dict)
+        source, action = value.get("input_source"), value.get("action")
+        _require((source == "no_action" and action is None)
+                 or (source == "keyboard" and type(action) in (int, float) and action in (-1, 1)))
     rows = tuple(VisualExample.from_dict(value) for value in values)
-    _require(all(row.input_source == "no_action" and row.action is None for row in rows))
     # This also checks label identity, segment order, times and the region anchor.
     visual_examples_to_dict(rows)
     return rows
@@ -111,7 +116,15 @@ class NativeVisual:
             return _summary(rows)
 
         if op == "visual_add":
-            _keys(params, "examples", "feature", "region", "label", "confirmed")
+            _require(type(params) is dict)
+            keyed = "input_source" in params or "action" in params
+            if keyed:
+                _keys(params, "examples", "feature", "region", "label", "confirmed",
+                      "input_source", "action")
+                _require(type(params["input_source"]) is str and params["input_source"] == "keyboard"
+                         and type(params["action"]) is int and params["action"] in (-1, 1))
+            else:
+                _keys(params, "examples", "feature", "region", "label", "confirmed")
             rows = _rows(params["examples"])
             _require(len(rows) < MAX_ROWS, "limit")
             feature = VisualFeature.from_dict(params["feature"])
@@ -129,7 +142,8 @@ class NativeVisual:
                 feature=feature, label_id=label_id, confirmed_label=label,
                 relative_time_ms=0,
                 segment_id=max((row.segment_id for row in rows), default=0) + 1,
-                action=None, normalized_region=region, input_source="no_action",
+                action=float(params["action"]) if keyed else None, normalized_region=region,
+                input_source="keyboard" if keyed else "no_action",
             )
             return _summary((*rows, example))
 
@@ -161,20 +175,35 @@ class NativeVisual:
             return _summary(remaining)
 
         if op == "visual_recognize":
-            _keys(params, "examples", "feature", "region", "confirmed")
+            _require(type(params) is dict)
+            keyed = "action_source" in params
+            if keyed:
+                _keys(params, "examples", "feature", "region", "confirmed", "action_source")
+                _require(type(params["action_source"]) is str and params["action_source"] == "keyboard")
+            else:
+                _keys(params, "examples", "feature", "region", "confirmed")
             rows = _rows(params["examples"])
             feature = VisualFeature.from_dict(params["feature"])
             region = _region(params["region"])
             if rows:
                 _require(visual_regions_match(rows[0].normalized_region, region))
             model = _fit(rows)
-            if model is None:
-                return {"status": "insufficient", "label": "", "support": 0}
-            prediction = model.observe(0, feature, action_source=None)
-            if prediction.status != "supported":
-                return {"status": prediction.status, "label": "", "support": 0}
-            return {"status": "supported", "label": prediction.confirmed_label,
-                    "support": prediction.support_count}
+            result = {"status": "insufficient", "label": "", "support": 0}
+            direction, direction_support = None, 0
+            if model is not None:
+                prediction = model.observe(0, feature, action_source="keyboard" if keyed else None)
+                result["status"] = prediction.status
+                if prediction.status == "supported":
+                    result.update(label=prediction.confirmed_label, support=prediction.support_count)
+                    if (keyed and prediction.action_source == "keyboard"
+                            and prediction.action_reason == "supported"
+                            and prediction.action_support_count >= 2
+                            and prediction.action in (-1.0, 1.0)):
+                        direction = int(prediction.action)
+                        direction_support = prediction.action_support_count
+            if keyed:
+                result.update(direction=direction, direction_support=direction_support)
+            return result
 
         if op == "visual_export":
             _keys(params, "path", "examples", "confirmed")

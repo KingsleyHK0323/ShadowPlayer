@@ -254,6 +254,35 @@ jobs:
             if ($p50 -gt $p95 -or $p95 -gt $maximum) { throw 'Invalid synthetic analysis percentile ordering.' }
           }
           if ($expected.Count -ne 0) { throw 'Synthetic analysis cases are incomplete.' }
+          # OpenAI-Codex_BenchGate: synthetic RGB measurements do not measure FPS.
+          $rgbLines = @($measurement | Where-Object { $_ -cmatch '^rgb-frame ' })
+          if ($rgbLines.Count -ne 8) { throw 'Exactly eight RGB frame cases are required.' }
+          if ([Array]::LastIndexOf($measurement, $caseLines[-1]) -ge [Array]::IndexOf($measurement, $rgbLines[0])) { throw 'RGB cases must follow JSON cases.' }
+          $rgbExpected = @{}
+          $rgbOrder = [System.Collections.Generic.List[string]]::new()
+          foreach ($size in @('320x180', '960x540')) {
+            foreach ($mask in @('0', '64')) {
+              foreach ($mode in @('key-only', 'key+full')) { $rgbExpected["$size|$mask|$mode"] = $true; $rgbOrder.Add("$size|$mask|$mode") }
+            }
+          }
+          $rgbIndex = 0
+          foreach ($line in $rgbLines) {
+            $row = [regex]::Match($line, '^rgb-frame (320x180|960x540) masks=(0|64) mode=(key-only|key\+full) warmup=3 samples=41 wire_bytes=([1-9][0-9]*) p50_ns=([1-9][0-9]*) p95_ns=([1-9][0-9]*) max_ns=([1-9][0-9]*)$')
+            if (-not $row.Success) { throw 'Invalid RGB frame case format.' }
+            $key = '{0}|{1}|{2}' -f $row.Groups[1].Value, $row.Groups[2].Value, $row.Groups[3].Value
+            if (-not $rgbExpected.ContainsKey($key)) { throw 'Unexpected or duplicate RGB frame case.' }
+            if ($key -cne $rgbOrder[$rgbIndex]) { throw 'Invalid RGB frame case order.' }
+            $rgbIndex++
+            $rgbExpected.Remove($key)
+            $imageBytes = if ($row.Groups[1].Value -ceq '320x180') { 320 * 180 * 3 } else { 960 * 540 * 3 }
+            $wire = [System.Numerics.BigInteger]::Parse($row.Groups[4].Value)
+            if ($wire -lt ($imageBytes + 1) -or $wire -gt ($imageBytes + 82)) { throw 'Invalid RGB frame wire length.' }
+            $p50 = [System.Numerics.BigInteger]::Parse($row.Groups[5].Value)
+            $p95 = [System.Numerics.BigInteger]::Parse($row.Groups[6].Value)
+            $maximum = [System.Numerics.BigInteger]::Parse($row.Groups[7].Value)
+            if ($p50 -gt $p95 -or $p95 -gt $maximum) { throw 'Invalid RGB frame percentile ordering.' }
+          }
+          if ($rgbExpected.Count -ne 0) { throw 'RGB frame cases are incomplete.' }
           & cargo build --release --locked --offline
           if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
           # OpenAI-Codex_LayoutCI

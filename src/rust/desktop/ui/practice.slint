@@ -191,6 +191,7 @@ component ButtonNumber inherits Rectangle {
     in property <string> label;
     in property <bool> available: true;
     in-out property <string> value;
+    callback edit(string);
     min-height: 52px;
     background: #182229;
     border-width: entry.has-focus ? 2px : 1px;
@@ -201,6 +202,7 @@ component ButtonNumber inherits Rectangle {
         width: parent.width - 24px;
         height: parent.height;
         text <=> root.value;
+        edited => { root.edit(entry.text); }
         single-line: true;
         read-only: !root.available;
         accessible-role: text-input;
@@ -209,6 +211,22 @@ component ButtonNumber inherits Rectangle {
         font-size: 16px;
         vertical-alignment: center;
     }
+}
+// Keep each controller's editor in memory while switching between devices.
+struct BindingDraft {
+    slot: int,
+    axis: int,
+    kind: int,
+    left: string,
+    right: string,
+    low: string,
+    center: string,
+    high: string,
+    deadzone: string,
+    one-way: bool,
+    reverse: bool,
+    zero-max: bool,
+    present: bool,
 }
 export component PracticePage inherits Rectangle {
     background: #0c1014;
@@ -220,49 +238,270 @@ export component PracticePage inherits Rectangle {
     property <int> binding-kind: -1;
     property <string> left-number: "";
     property <string> right-number: "";
-    property <bool> binding-sent: false;
-    pure function valid-button(value: string) -> bool {
-        if (!value.is-float()) { return false; }
-        let n = round(value.to-float());
-        return n >= 1 && n <= 32 && value == "\{n}";
+    property <string> low: "0";
+    property <string> center: "32767";
+    property <string> high: "65535";
+    property <string> deadzone: "8";
+    property <bool> one-way: false;
+    property <bool> reverse: false;
+    property <bool> zero-max: false;
+    property <bool> advanced-open: false;
+    property <int> restore-device: -1;
+    property <BindingDraft> empty-binding: { slot: -1, axis: -1, kind: -1, left: "", right: "", low: "0", center: "32767", high: "65535", deadzone: "8", one-way: false, reverse: false, zero-max: false, present: false };
+    property <BindingDraft> current-binding: { slot: root.slot, axis: root.axis, kind: root.binding-kind, left: root.left-number, right: root.right-number, low: root.low, center: root.center, high: root.high, deadzone: root.deadzone, one-way: root.one-way, reverse: root.reverse, zero-max: root.zero-max, present: true };
+    property <BindingDraft> draft-0: root.empty-binding;
+    property <BindingDraft> draft-1: root.empty-binding;
+    property <BindingDraft> draft-2: root.empty-binding;
+    property <BindingDraft> draft-3: root.empty-binding;
+    property <BindingDraft> draft-4: root.empty-binding;
+    property <BindingDraft> draft-5: root.empty-binding;
+    property <BindingDraft> draft-6: root.empty-binding;
+    property <BindingDraft> draft-7: root.empty-binding;
+    property <BindingDraft> draft-8: root.empty-binding;
+    property <BindingDraft> draft-9: root.empty-binding;
+    property <BindingDraft> draft-10: root.empty-binding;
+    property <BindingDraft> draft-11: root.empty-binding;
+    property <BindingDraft> draft-12: root.empty-binding;
+    property <BindingDraft> draft-13: root.empty-binding;
+    pure function saved-binding(index: int) -> BindingDraft {
+        if (index == 0) { return root.draft-0; }
+        if (index == 1) { return root.draft-1; }
+        if (index == 2) { return root.draft-2; }
+        if (index == 3) { return root.draft-3; }
+        if (index == 4) { return root.draft-4; }
+        if (index == 5) { return root.draft-5; }
+        if (index == 6) { return root.draft-6; }
+        if (index == 7) { return root.draft-7; }
+        if (index == 8) { return root.draft-8; }
+        if (index == 9) { return root.draft-9; }
+        if (index == 10) { return root.draft-10; }
+        if (index == 11) { return root.draft-11; }
+        if (index == 12) { return root.draft-12; }
+        if (index == 13) { return root.draft-13; }
+        return root.empty-binding;
     }
-    property <bool> binding-ready: root.active-device >= 4 && root.active-device <= 13
-        && root.slot >= 0 && root.slot <= 15
-        && ((root.binding-kind == 0 && root.axis >= 0 && root.axis <= 5)
-            || root.binding-kind == 1
-            || (root.binding-kind == 2 && root.valid-button(root.left-number)
-                && root.valid-button(root.right-number) && root.left-number != root.right-number));
-    function reset-binding() {
+    function store-binding() {
+        if (root.active-device == 0) { root.draft-0 = root.current-binding; }
+        if (root.active-device == 1) { root.draft-1 = root.current-binding; }
+        if (root.active-device == 2) { root.draft-2 = root.current-binding; }
+        if (root.active-device == 3) { root.draft-3 = root.current-binding; }
+        if (root.active-device == 4) { root.draft-4 = root.current-binding; }
+        if (root.active-device == 5) { root.draft-5 = root.current-binding; }
+        if (root.active-device == 6) { root.draft-6 = root.current-binding; }
+        if (root.active-device == 7) { root.draft-7 = root.current-binding; }
+        if (root.active-device == 8) { root.draft-8 = root.current-binding; }
+        if (root.active-device == 9) { root.draft-9 = root.current-binding; }
+        if (root.active-device == 10) { root.draft-10 = root.current-binding; }
+        if (root.active-device == 11) { root.draft-11 = root.current-binding; }
+        if (root.active-device == 12) { root.draft-12 = root.current-binding; }
+        if (root.active-device == 13) { root.draft-13 = root.current-binding; }
+    }
+    function forget-binding(index: int) {
+        if (index == 0) { root.draft-0 = root.empty-binding; }
+        if (index == 1) { root.draft-1 = root.empty-binding; }
+        if (index == 2) { root.draft-2 = root.empty-binding; }
+        if (index == 3) { root.draft-3 = root.empty-binding; }
+        if (index == 4) { root.draft-4 = root.empty-binding; }
+        if (index == 5) { root.draft-5 = root.empty-binding; }
+        if (index == 6) { root.draft-6 = root.empty-binding; }
+        if (index == 7) { root.draft-7 = root.empty-binding; }
+        if (index == 8) { root.draft-8 = root.empty-binding; }
+        if (index == 9) { root.draft-9 = root.empty-binding; }
+        if (index == 10) { root.draft-10 = root.empty-binding; }
+        if (index == 11) { root.draft-11 = root.empty-binding; }
+        if (index == 12) { root.draft-12 = root.empty-binding; }
+        if (index == 13) { root.draft-13 = root.empty-binding; }
+    }
+    function reset-editor() {
         root.slot = -1;
         root.axis = -1;
         root.binding-kind = -1;
         root.left-number = "";
         root.right-number = "";
-        root.binding-sent = false;
+        root.low = "0";
+        root.center = "32767";
+        root.high = "65535";
+        root.deadzone = "8";
+        root.one-way = root.active-device == 6 || root.active-device == 7 || root.active-device == 8 || root.active-device == 11;
+        root.reverse = false;
+        root.zero-max = false;
+        root.advanced-open = false;
+    }
+    function load-applied(index: int) {
+        root.reset-editor();
+        let offset = index * 12;
+        if (index < 4 || index > 13 || Desk.applied-bindings.length < offset + 12) { return; }
+        if (Desk.applied-bindings[offset] < 0) { return; }
+        root.slot = Desk.applied-bindings[offset];
+        root.binding-kind = Desk.applied-bindings[offset + 1];
+        root.axis = Desk.applied-bindings[offset + 2];
+        if (Desk.applied-bindings[offset + 3] >= 0) { root.left-number = "\{Desk.applied-bindings[offset + 3] + 1}"; }
+        if (Desk.applied-bindings[offset + 4] >= 0) { root.right-number = "\{Desk.applied-bindings[offset + 4] + 1}"; }
+        root.low = "\{Desk.applied-bindings[offset + 5]}";
+        root.center = "\{Desk.applied-bindings[offset + 6]}";
+        root.high = "\{Desk.applied-bindings[offset + 7]}";
+        root.deadzone = "\{Desk.applied-bindings[offset + 8]}";
+        root.one-way = Desk.applied-bindings[offset + 9] == 1;
+        root.reverse = Desk.applied-bindings[offset + 10] == 1;
+        root.zero-max = Desk.applied-bindings[offset + 11] == 1;
+    }
+    function open-device(index: int) {
+        root.active-device = index;
+        let draft = root.saved-binding(index);
+        if (root.has-draft(index) && draft.present) {
+            root.slot = draft.slot;
+            root.axis = draft.axis;
+            root.binding-kind = draft.kind;
+            root.left-number = draft.left;
+            root.right-number = draft.right;
+            root.low = draft.low;
+            root.center = draft.center;
+            root.high = draft.high;
+            root.deadzone = draft.deadzone;
+            root.one-way = draft.one-way;
+            root.reverse = draft.reverse;
+            root.zero-max = draft.zero-max;
+            root.advanced-open = false;
+        } else {
+            root.load-applied(index);
+        }
+    }
+    function mark-draft() {
+        if (root.settings-locked || root.active-device < 4 || !root.selected(root.active-device)) { return; }
+        root.restore-device = -1;
+        root.store-binding();
+        Desk.action("device-draft", "\{root.active-device}");
     }
     function choose-kind(kind: int) {
+        if (root.settings-locked || root.binding-kind == kind) { return; }
         root.binding-kind = kind;
         root.axis = -1;
         root.left-number = "";
         root.right-number = "";
-        root.binding-sent = false;
+        root.mark-draft();
     }
-    changed active-device => { root.reset-binding(); }
-    changed slot => { root.binding-sent = false; }
-    changed axis => { root.binding-sent = false; }
-    changed binding-kind => { root.binding-sent = false; }
-    changed left-number => { root.binding-sent = false; }
-    changed right-number => { root.binding-sent = false; }
+    function edit-field(field: string, value: string) {
+        if (root.settings-locked) { return; }
+        if (field == "left") { root.left-number = value; }
+        else if (field == "right") { root.right-number = value; }
+        else if (field == "low") { root.low = value; }
+        else if (field == "center") { root.center = value; }
+        else if (field == "high") { root.high = value; }
+        else if (field == "deadzone") { root.deadzone = value; }
+        else { return; }
+        root.mark-draft();
+    }
+    pure function valid-number(value: string, limit: int) -> bool {
+        if (!value.is-float()) { return false; }
+        let n = round(value.to-float());
+        return n >= 0 && n <= limit && value == "\{n}";
+    }
+    pure function valid-button(value: string) -> bool {
+        if (!root.valid-number(value, 32)) { return false; }
+        return value != "0";
+    }
+    property <bool> calibration-ready: root.valid-number(root.low, 65535)
+        && root.valid-number(root.high, 65535) && root.valid-number(root.deadzone, 99)
+        && (root.one-way
+            ? root.low.to-float() + 2 <= root.high.to-float()
+            : root.valid-number(root.center, 65535) && root.low.to-float() < root.center.to-float()
+                && root.center.to-float() < root.high.to-float())
+        && (!root.zero-max || root.one-way);
+    // The wire format still requires a centre for one-way axes.
+    property <int> submitted-center: root.one-way
+        ? floor((root.low.to-float() + root.high.to-float()) / 2) as int
+        : round(root.center.to-float()) as int;
+    property <bool> binding-ready: root.active-device >= 4 && root.active-device <= 13
+        && root.selected(root.active-device) && root.slot >= 0 && root.slot <= 15
+        && ((root.binding-kind == 0 && root.axis >= 0 && root.axis <= 5 && root.calibration-ready)
+            || root.binding-kind == 1
+            || (root.binding-kind == 2 && root.valid-button(root.left-number)
+                && root.valid-button(root.right-number) && root.left-number != root.right-number));
+    pure function has-draft(index: int) -> bool {
+        if (index < 0 || index >= Desk.binding-drafts.length) { return false; }
+        return Desk.binding-drafts[index];
+    }
+    pure function binding-summary(index: int) -> string {
+        let offset = index * 12;
+        if (index < 0 || index > 13 || Desk.applied-bindings.length < offset + 12) { return ""; }
+        if (Desk.applied-bindings[offset] < 0) { return ""; }
+        if (Desk.applied-bindings[offset + 1] == 0 && Desk.applied-bindings[offset + 9] == 1) {
+            let axis-index = Desk.applied-bindings[offset + 2];
+            if (axis-index < 0 || axis-index >= root.axes.length) { return Desk.tx("One-way axis", "One-way axis", "單極軸向", "單極軸向", "单极轴向"); }
+            let zero = Desk.applied-bindings[offset + 11] == 1
+                ? Desk.tx("Zero at maximum", "Zero at maximum", "零點在最大值", "零點在最大值", "零点在最大值")
+                : Desk.tx("Zero at minimum", "Zero at minimum", "零點在最小值", "零點在最小值", "零点在最小值");
+            let direction = Desk.applied-bindings[offset + 10] == 1
+                ? Desk.tx("Negative direction", "Negative direction", "負方向", "負方向", "负方向")
+                : Desk.tx("Positive direction", "Positive direction", "正方向", "正方向", "正方向");
+            return Desk.tx("Slot \{Desk.applied-bindings[offset] + 1} · \{root.axes[axis-index]} · \{Desk.applied-bindings[offset + 5]}–\{Desk.applied-bindings[offset + 7]} · Dead zone \{Desk.applied-bindings[offset + 8]}% · \{zero} · \{direction}", "Slot \{Desk.applied-bindings[offset] + 1} · \{root.axes[axis-index]} · \{Desk.applied-bindings[offset + 5]}–\{Desk.applied-bindings[offset + 7]} · Dead zone \{Desk.applied-bindings[offset + 8]}% · \{zero} · \{direction}", "插槽 \{Desk.applied-bindings[offset] + 1} · \{root.axes[axis-index]} · \{Desk.applied-bindings[offset + 5]}–\{Desk.applied-bindings[offset + 7]} · 死區 \{Desk.applied-bindings[offset + 8]}% · \{zero} · \{direction}", "插槽 \{Desk.applied-bindings[offset] + 1} · \{root.axes[axis-index]} · \{Desk.applied-bindings[offset + 5]}–\{Desk.applied-bindings[offset + 7]} · 死區 \{Desk.applied-bindings[offset + 8]}% · \{zero} · \{direction}", "槽位 \{Desk.applied-bindings[offset] + 1} · \{root.axes[axis-index]} · \{Desk.applied-bindings[offset + 5]}–\{Desk.applied-bindings[offset + 7]} · 死区 \{Desk.applied-bindings[offset + 8]}% · \{zero} · \{direction}");
+        }
+        if (index >= Desk.binding-summaries.length) { return ""; }
+        return Desk.binding-summaries[index];
+    }
+    property <bool> restore-complete: root.restore-device >= 4 && !root.has-draft(root.restore-device);
+    changed restore-complete => {
+        if (root.restore-complete) {
+            let restored = root.restore-device;
+            root.restore-device = -1;
+            root.forget-binding(restored);
+            if (root.active-device == restored) { root.load-applied(restored); }
+        }
+    }
+    property <bool> selected-draft: (root.selected(0) && root.has-draft(0))
+        || (root.selected(1) && root.has-draft(1))
+        || (root.selected(2) && root.has-draft(2))
+        || (root.selected(3) && root.has-draft(3))
+        || (root.selected(4) && root.has-draft(4))
+        || (root.selected(5) && root.has-draft(5))
+        || (root.selected(6) && root.has-draft(6))
+        || (root.selected(7) && root.has-draft(7))
+        || (root.selected(8) && root.has-draft(8))
+        || (root.selected(9) && root.has-draft(9))
+        || (root.selected(10) && root.has-draft(10))
+        || (root.selected(11) && root.has-draft(11))
+        || (root.selected(12) && root.has-draft(12))
+        || (root.selected(13) && root.has-draft(13));
+    property <bool> any-draft: root.has-draft(0)
+        || root.has-draft(1)
+        || root.has-draft(2)
+        || root.has-draft(3)
+        || root.has-draft(4)
+        || root.has-draft(5)
+        || root.has-draft(6)
+        || root.has-draft(7)
+        || root.has-draft(8)
+        || root.has-draft(9)
+        || root.has-draft(10)
+        || root.has-draft(11)
+        || root.has-draft(12)
+        || root.has-draft(13);
+    pure function flag-number(value: bool) -> int { return value ? 1 : 0; }
+    function reset-calibration() {
+        root.low = "0";
+        root.center = "32767";
+        root.high = "65535";
+        root.deadzone = "8";
+        root.one-way = root.active-device == 6 || root.active-device == 7 || root.active-device == 8 || root.active-device == 11;
+        root.reverse = false;
+        root.zero-max = false;
+        root.mark-draft();
+    }
+    function discard-binding() {
+        if (root.settings-locked || root.active-device < 4 || !root.has-draft(root.active-device)) { return; }
+        root.restore-device = root.active-device;
+        Desk.action("device-restore", "\{root.active-device}");
+    }
     function submit-binding() {
         if (root.settings-locked || !root.binding-ready) { return; }
+        root.restore-device = -1;
         if (root.binding-kind == 0) {
-            Desk.action("device-bind", "\{root.active-device},\{root.slot},\{root.axis}");
+            Desk.action("device-bind", "\{root.active-device},\{root.slot},\{root.axis},\{root.low},\{root.submitted-center},\{root.high},\{root.deadzone},\{root.flag-number(root.one-way)},\{root.flag-number(root.reverse)},\{root.flag-number(root.zero-max)}");
         } else if (root.binding-kind == 1) {
             Desk.action("device-bind", "\{root.active-device},\{root.slot},pov");
         } else {
             Desk.action("device-bind", "\{root.active-device},\{root.slot},buttons,\{round(root.left-number.to-float()) - 1},\{round(root.right-number.to-float()) - 1}");
         }
-        root.binding-sent = true;
     }
     property <[int]> device-bits: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192];
     property <[string]> axes: ["X", "Y", "Z", "R", "U", "V"];
@@ -549,11 +788,12 @@ export component PracticePage inherits Rectangle {
                                 for device[index] in Desk.devices : DeviceToggle {
                                     label: device + (root.selected(index)
                                         ? Desk.tx(" · Selected", " · Selected", " · 已選", " · 已選", " · 已选")
-                                        : Desk.tx(" · Off", " · Off", " · 未選", " · 未選", " · 未选"));
+                                        : Desk.tx(" · Off", " · Off", " · 未選", " · 未選", " · 未选"))
+                                        + (root.has-draft(index) ? Desk.tx(" · Unapplied changes", " · Unapplied changes", " · 有未套用變更", " · 有未套用變更", " · 有未应用更改") : "");
                                     checked: root.selected(index);
                                     available: !root.settings-locked;
                                     toggle => {
-                                        if (root.active-device == index) { root.active-device = -1; root.axis = -1; root.slot = -1; }
+                                        if (root.active-device == index) { root.active-device = -1; }
                                         Desk.action("device", "\{index}");
                                     }
                                 }
@@ -581,7 +821,7 @@ export component PracticePage inherits Rectangle {
                                         label: device;
                                         primary: root.active-device == index;
                                         available: root.selected(index) && !root.settings-locked;
-                                        invoke => { root.active-device = index; root.axis = -1; root.slot = -1; }
+                                        invoke => { root.open-device(index); }
                                     }
                                 }
                             }
@@ -589,16 +829,31 @@ export component PracticePage inherits Rectangle {
                         if root.active-device >= 4 && root.selected(root.active-device) : VerticalLayout {
                             spacing: 6px;
                             Text {
-                                text: Desk.tx("1 · Choose the controller slot", "1 · Choose the controller slot", "1 · 選擇控制器插槽", "1 · 選擇控制器插槽", "1 · 选择控制器槽位");
+                                text: Desk.tx("Applied binding", "Applied binding", "已套用的繫結", "已套用的繫結", "已应用的绑定");
                                 color: #eef5fa;
                                 font-size: 16px;
-                                font-weight: 600;
                                 wrap: word-wrap;
                             }
                             Text {
-                                text: root.slot < 0
-                                    ? Desk.tx("Choose a slot (0–15).", "Choose a slot (0–15).", "選擇插槽（0–15）。", "選擇插槽（0–15）。", "选择槽位（0–15）。")
-                                    : Desk.tx("Slot: \{root.slot}", "Slot: \{root.slot}", "插槽：\{root.slot}", "插槽：\{root.slot}", "槽位：\{root.slot}");
+                                text: root.binding-summary(root.active-device) != "" ? root.binding-summary(root.active-device) : Desk.tx("No binding applied", "No binding applied", "尚未套用繫結", "尚未套用繫結", "尚未应用绑定");
+                                color: #a8bbc5;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                            if root.has-draft(root.active-device) : Text {
+                                text: Desk.tx("Unapplied changes. Apply or discard them before using this device.", "Unapplied changes. Apply or discard them before using this device.", "有未套用的變更。使用此裝置前，請先套用或捨棄。", "有未套用的變更。使用此裝置前，請先套用或捨棄。", "有未应用的更改。使用此设备前，请先应用或放弃。");
+                                color: #ffce8d;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: Desk.tx("Edit binding", "Edit binding", "編輯繫結", "編輯繫結", "编辑绑定");
+                                color: #eef5fa;
+                                font-size: 16px;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: root.slot < 0 ? Desk.tx("Choose a controller slot (1–16).", "Choose a controller slot (1–16).", "選擇控制器插槽（1–16）。", "選擇控制器插槽（1–16）。", "选择控制器槽位（1–16）。") : Desk.tx("Slot: \{root.slot + 1}", "Slot: \{root.slot + 1}", "插槽：\{root.slot + 1}", "插槽：\{root.slot + 1}", "槽位：\{root.slot + 1}");
                                 color: #a8bbc5;
                                 font-size: 14px;
                                 wrap: word-wrap;
@@ -608,19 +863,18 @@ export component PracticePage inherits Rectangle {
                                 DeskButton {
                                     label: Desk.tx("Previous slot", "Previous slot", "上一插槽", "上一插槽", "上一槽位");
                                     available: !root.settings-locked && root.slot > 0;
-                                    invoke => { root.slot = root.slot - 1; }
+                                    invoke => { root.slot = root.slot - 1; root.mark-draft(); }
                                 }
                                 DeskButton {
                                     label: Desk.tx("Next slot", "Next slot", "下一插槽", "下一插槽", "下一槽位");
                                     available: !root.settings-locked && root.slot < 15;
-                                    invoke => { root.slot = root.slot + 1; }
+                                    invoke => { root.slot = root.slot + 1; root.mark-draft(); }
                                 }
                             }
                             Text {
-                                text: Desk.tx("2 · Choose a control to bind", "2 · Choose a control to bind", "2 · 選擇要繫結的控制項", "2 · 選擇要綁定的控制項", "2 · 选择要绑定的控制项");
+                                text: Desk.tx("Choose a control", "Choose a control", "選擇控制項", "選擇控制項", "选择控制项");
                                 color: #eef5fa;
                                 font-size: 16px;
-                                font-weight: 600;
                                 wrap: word-wrap;
                             }
                             DeskButton {
@@ -644,55 +898,119 @@ export component PracticePage inherits Rectangle {
                             if root.binding-kind == 0 : VerticalLayout {
                                 spacing: 6px;
                                 Text {
-                                    text: Desk.tx("Choose an axis", "Choose an axis", "選擇軸向", "選擇軸向", "选择轴向");
+                                text: Desk.tx("Choose an axis", "Choose an axis", "選擇軸向", "選擇軸向", "选择轴向");
+                                color: #a8bbc5;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                                for axis-name[index] in root.axes : DeskButton {
+                                    label: axis-name;
+                                    primary: root.axis == index;
+                                    available: !root.settings-locked;
+                                    invoke => { if (root.axis != index) { root.axis = index; root.mark-draft(); } }
+                                }
+                                DeviceToggle {
+                                    label: Desk.tx("Reverse direction", "Reverse direction", "反轉方向", "反轉方向", "反转方向");
+                                    checked: root.reverse;
+                                    available: !root.settings-locked;
+                                    toggle => { root.reverse = !root.reverse; root.mark-draft(); }
+                                }
+                                if root.one-way : Text {
+                                    text: Desk.tx("One-way axes use an endpoint for zero. Reverse sends negative movement.", "One-way axes use an endpoint for zero. Reverse sends negative movement.", "單極軸以端點為零。反向會輸出負方向。", "單極軸以端點為零。反向會輸出負方向。", "单极轴以端点为零。反向会输出负方向。");
                                     color: #a8bbc5;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }
-                                HorizontalLayout {
+                                DeskButton {
+                                    label: root.advanced-open ? Desk.tx("Hide calibration", "Hide calibration", "收起校準", "收起校準", "收起校准") : Desk.tx("Advanced calibration", "Advanced calibration", "進階校準", "進階校準", "高级校准");
+                                    invoke => { root.advanced-open = !root.advanced-open; }
+                                }
+                                if root.advanced-open : VerticalLayout {
                                     spacing: 6px;
-                                    DeskButton {
-                                        label: "X";
-                                        primary: root.axis == 0;
+                                    Text {
+                                text: Desk.tx("Adjust only if the axis range differs from the defaults.", "Adjust only if the axis range differs from the defaults.", "僅在軸向範圍與預設值不同時調整。", "僅在軸向範圍與預設值不同時調整。", "仅在轴向范围与默认值不同时调整。");
+                                color: #a8bbc5;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                                    DeviceToggle {
+                                        label: Desk.tx("One-way range", "One-way range", "單極範圍", "單極範圍", "单极范围");
+                                        checked: root.one-way;
                                         available: !root.settings-locked;
-                                        invoke => { root.axis = 0; }
+                                        toggle => {
+                                            root.one-way = !root.one-way;
+                                            if (!root.one-way) { root.zero-max = false; }
+                                            root.mark-draft();
+                                        }
+                                    }
+                                    if root.one-way : DeviceToggle {
+                                        label: Desk.tx("Zero at maximum", "Zero at maximum", "零點在最大值", "零點在最大值", "零点在最大值");
+                                        checked: root.zero-max;
+                                        available: !root.settings-locked;
+                                        toggle => { root.zero-max = !root.zero-max; root.mark-draft(); }
+                                    }
+                                    Text {
+                                text: Desk.tx("Minimum (0–65535)", "Minimum (0–65535)", "最小值（0–65535）", "最小值（0–65535）", "最小值（0–65535）");
+                                color: #eef5fa;
+                                font-size: 15px;
+                                wrap: word-wrap;
+                            }
+                                    ButtonNumber {
+                                        label: Desk.tx("Minimum (0–65535)", "Minimum (0–65535)", "最小值（0–65535）", "最小值（0–65535）", "最小值（0–65535）");
+                                        available: !root.settings-locked;
+                                        value <=> root.low;
+                                        edit(value) => { root.edit-field("low", value); }
+                                    }
+                                    if !root.one-way : VerticalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                text: Desk.tx("Centre (0–65535)", "Centre (0–65535)", "中心值（0–65535）", "中心值（0–65535）", "中心值（0–65535）");
+                                color: #eef5fa;
+                                font-size: 15px;
+                                wrap: word-wrap;
+                            }
+                                    ButtonNumber {
+                                        label: Desk.tx("Centre (0–65535)", "Centre (0–65535)", "中心值（0–65535）", "中心值（0–65535）", "中心值（0–65535）");
+                                        available: !root.settings-locked;
+                                        value <=> root.center;
+                                        edit(value) => { root.edit-field("center", value); }
+                                    }
+                                    }
+                                    Text {
+                                text: Desk.tx("Maximum (0–65535)", "Maximum (0–65535)", "最大值（0–65535）", "最大值（0–65535）", "最大值（0–65535）");
+                                color: #eef5fa;
+                                font-size: 15px;
+                                wrap: word-wrap;
+                            }
+                                    ButtonNumber {
+                                        label: Desk.tx("Maximum (0–65535)", "Maximum (0–65535)", "最大值（0–65535）", "最大值（0–65535）", "最大值（0–65535）");
+                                        available: !root.settings-locked;
+                                        value <=> root.high;
+                                        edit(value) => { root.edit-field("high", value); }
+                                    }
+                                    Text {
+                                text: Desk.tx("Dead zone (0–99%)", "Dead zone (0–99%)", "死區（0–99%）", "死區（0–99%）", "死区（0–99%）");
+                                color: #eef5fa;
+                                font-size: 15px;
+                                wrap: word-wrap;
+                            }
+                                    ButtonNumber {
+                                        label: Desk.tx("Dead zone (0–99%)", "Dead zone (0–99%)", "死區（0–99%）", "死區（0–99%）", "死区（0–99%）");
+                                        available: !root.settings-locked;
+                                        value <=> root.deadzone;
+                                        edit(value) => { root.edit-field("deadzone", value); }
                                     }
                                     DeskButton {
-                                        label: "Y";
-                                        primary: root.axis == 1;
+                                        label: Desk.tx("Reset calibration", "Reset calibration", "重設校準", "重設校準", "重置校准");
                                         available: !root.settings-locked;
-                                        invoke => { root.axis = 1; }
+                                        invoke => { root.reset-calibration(); }
                                     }
                                 }
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    DeskButton {
-                                        label: "Z";
-                                        primary: root.axis == 2;
-                                        available: !root.settings-locked;
-                                        invoke => { root.axis = 2; }
-                                    }
-                                    DeskButton {
-                                        label: "R";
-                                        primary: root.axis == 3;
-                                        available: !root.settings-locked;
-                                        invoke => { root.axis = 3; }
-                                    }
-                                }
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    DeskButton {
-                                        label: "U";
-                                        primary: root.axis == 4;
-                                        available: !root.settings-locked;
-                                        invoke => { root.axis = 4; }
-                                    }
-                                    DeskButton {
-                                        label: "V";
-                                        primary: root.axis == 5;
-                                        available: !root.settings-locked;
-                                        invoke => { root.axis = 5; }
-                                    }
+                                if !root.calibration-ready : Text {
+                                    text: Desk.tx("Check advanced calibration: minimum < centre < maximum, and dead zone 0–99.", "Check advanced calibration: minimum < centre < maximum, and dead zone 0–99.", "請檢查進階校準：最小值 < 中心值 < 最大值，死區為 0–99。", "請檢查進階校準：最小值 < 中心值 < 最大值，死區為 0–99。", "请检查高级校准：最小值 < 中心值 < 最大值，死区为 0–99。");
+                                    color: #ffce8d;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
                                 }
                             }
                             if root.binding-kind == 1 : Text {
@@ -704,32 +1022,28 @@ export component PracticePage inherits Rectangle {
                             if root.binding-kind == 2 : VerticalLayout {
                                 spacing: 6px;
                                 Text {
-                                    text: Desk.tx("Enter two different button numbers, from 1 to 32.", "Enter two different button numbers, from 1 to 32.", "輸入兩個不同的按鈕編號，範圍為 1 至 32。", "輸入兩個不同的按鈕編號，範圍為 1 至 32。", "输入两个不同的按钮编号，范围为 1 至 32。");
-                                    color: #a8bbc5;
-                                    font-size: 14px;
-                                    wrap: word-wrap;
-                                }
-                                Text {
-                                    text: Desk.tx("Left button (1–32)", "Left button (1–32)", "向左按鈕（1–32）", "向左按鈕（1–32）", "向左按钮（1–32）");
-                                    color: #eef5fa;
-                                    font-size: 15px;
-                                    wrap: word-wrap;
-                                }
+                                text: Desk.tx("Left button (1–32)", "Left button (1–32)", "向左按鈕（1–32）", "向左按鈕（1–32）", "向左按钮（1–32）");
+                                color: #eef5fa;
+                                font-size: 15px;
+                                wrap: word-wrap;
+                            }
                                 ButtonNumber {
-                                    label: Desk.tx("Left button number", "Left button number", "向左按鈕編號", "向左按鈕編號", "向左按钮编号");
+                                    label: Desk.tx("Left button (1–32)", "Left button (1–32)", "向左按鈕（1–32）", "向左按鈕（1–32）", "向左按钮（1–32）");
                                     available: !root.settings-locked;
                                     value <=> root.left-number;
+                                    edit(value) => { root.edit-field("left", value); }
                                 }
                                 Text {
-                                    text: Desk.tx("Right button (1–32)", "Right button (1–32)", "向右按鈕（1–32）", "向右按鈕（1–32）", "向右按钮（1–32）");
-                                    color: #eef5fa;
-                                    font-size: 15px;
-                                    wrap: word-wrap;
-                                }
+                                text: Desk.tx("Right button (1–32)", "Right button (1–32)", "向右按鈕（1–32）", "向右按鈕（1–32）", "向右按钮（1–32）");
+                                color: #eef5fa;
+                                font-size: 15px;
+                                wrap: word-wrap;
+                            }
                                 ButtonNumber {
-                                    label: Desk.tx("Right button number", "Right button number", "向右按鈕編號", "向右按鈕編號", "向右按钮编号");
+                                    label: Desk.tx("Right button (1–32)", "Right button (1–32)", "向右按鈕（1–32）", "向右按鈕（1–32）", "向右按钮（1–32）");
                                     available: !root.settings-locked;
                                     value <=> root.right-number;
+                                    edit(value) => { root.edit-field("right", value); }
                                 }
                                 if !root.valid-button(root.left-number) || !root.valid-button(root.right-number) || root.left-number == root.right-number : Text {
                                     text: Desk.tx("Use two different whole numbers from 1 to 32.", "Use two different whole numbers from 1 to 32.", "請輸入 1 至 32 的兩個不同整數。", "請輸入 1 至 32 的兩個不同整數。", "请输入 1 至 32 的两个不同整数。");
@@ -744,32 +1058,43 @@ export component PracticePage inherits Rectangle {
                                 available: root.binding-ready && !root.settings-locked;
                                 invoke => { root.submit-binding(); }
                             }
-                            Text {
-                                text: root.binding-sent
-                                    ? Desk.tx("3 · Check the status, then read one sample.", "3 · Check the status, then read one sample.", "3 · 檢查狀態，再讀取一次樣本。", "3 · 檢查狀態，再讀取一次樣本。", "3 · 检查状态，再读取一次样本。")
-                                    : Desk.tx("Apply the binding before reading a sample.", "Apply the binding before reading a sample.", "請先套用繫結，再讀取樣本。", "請先套用繫結，再讀取樣本。", "请先应用绑定，再读取样本。");
-                                color: #a8bbc5;
-                                font-size: 14px;
-                                wrap: word-wrap;
+                            if root.has-draft(root.active-device) : DeskButton {
+                                label: Desk.tx("Discard changes", "Discard changes", "捨棄變更", "捨棄變更", "放弃更改");
+                                available: !root.settings-locked;
+                                invoke => { root.discard-binding(); }
                             }
                         }
                         if root.active-device >= 0 && root.selected(root.active-device) : DeskButton {
                             label: Desk.tx("Read one sample", "Read one sample", "讀取一次樣本", "讀取一次樣本", "读取一次样本");
-                            available: !root.settings-locked && (root.active-device < 4 || root.binding-sent);
-                            invoke => { Desk.action("device-test", "\{root.active-device}"); }
+                            available: !root.settings-locked && !root.selected-draft
+                                && (root.active-device < 4 || root.binding-summary(root.active-device) != "");
+                            invoke => {
+                                if (!root.settings-locked && !root.selected-draft
+                                    && (root.active-device < 4 || root.binding-summary(root.active-device) != "")) {
+                                    Desk.action("device-test", "\{root.active-device}");
+                                }
+                            }
                         }
-                        if root.active-device >= 4 && root.binding-sent : Text {
-                            text: Desk.tx("4 · Check the sample result before starting Teach.", "4 · Check the sample result before starting Teach.", "4 · 確認樣本結果後再開始示範。", "4 · 確認樣本結果後再開始示範。", "4 · 检查样本结果后再开始示范。");
-                            color: #a8bbc5;
-                            font-size: 14px;
-                            wrap: word-wrap;
-                        }
-                        if root.active-device >= 4 && root.binding-sent : Text {
-                            text: Desk.device-status;
-                            color: #a8bbc5;
-                            font-size: 14px;
-                            wrap: word-wrap;
-                        }                    }
+                    }
+                }
+                if root.selected-draft : VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: Desk.tx("Apply or discard changes for selected devices before starting or reading a sample.", "Apply or discard changes for selected devices before starting or reading a sample.", "開始或讀取樣本前，請先套用或捨棄所選裝置的變更。", "開始或讀取樣本前，請先套用或捨棄所選裝置的變更。", "开始或读取样本前，请先应用或放弃所选设备的更改。");
+                        color: #ffce8d;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                    if root.teaching : DeskButton {
+                        label: Desk.tx("Review input devices", "Review input devices", "檢查輸入裝置", "檢查輸入裝置", "检查输入设备");
+                        available: !Desk.busy && !Desk.confirming && !Desk.running && !Desk.paused;
+                        invoke => { root.release-input(); root.inputs-open = true; }
+                    }
+                    if !root.teaching : DeskButton {
+                        label: Desk.tx("Review devices in Teach", "Review devices in Teach", "到示範頁檢查裝置", "到示範頁檢查裝置", "到示范页检查设备");
+                        available: !Desk.busy && !Desk.confirming && !Desk.running && !Desk.paused;
+                        invoke => { root.release-input(); Desk.action("page", "2"); }
+                    }
                 }
                 Text {
                     text: Desk.tx("Samples: \{Desk.samples}  ·  Hits: \{Desk.hits}  ·  Rounds: \{Desk.rounds}", "Samples: \{Desk.samples}  ·  Hits: \{Desk.hits}  ·  Rounds: \{Desk.rounds}", "樣本：\{Desk.samples}  ·  命中：\{Desk.hits}  ·  回合：\{Desk.rounds}", "樣本：\{Desk.samples}  ·  命中：\{Desk.hits}  ·  回合：\{Desk.rounds}", "样本：\{Desk.samples}  ·  命中：\{Desk.hits}  ·  回合：\{Desk.rounds}");
@@ -790,14 +1115,14 @@ export component PracticePage inherits Rectangle {
                         if root.teaching : DeskButton {
                             primary: true;
                             label: Desk.tx("Teach", "Teach", "示範", "示範", "示范");
-                            available: !Desk.busy && !Desk.confirming && !Desk.running && !Desk.paused;
-                            invoke => { root.release-input(); Desk.action("teach", ""); }
+                            available: !root.selected-draft && !Desk.busy && !Desk.confirming && !Desk.running && !Desk.paused;
+                            invoke => { if (!root.selected-draft) { root.release-input(); Desk.action("teach", ""); } }
                         }
                         if !root.teaching : DeskButton {
                             primary: true;
                             label: Desk.tx("Imitate", "Imitate", "模仿", "模仿", "模仿");
-                            available: Desk.trained && !Desk.busy && !Desk.confirming && !Desk.running && !Desk.paused;
-                            invoke => { root.release-input(); Desk.action("imitate", ""); }
+                            available: Desk.trained && !root.selected-draft && !Desk.busy && !Desk.confirming && !Desk.running && !Desk.paused;
+                            invoke => { if (!root.selected-draft) { root.release-input(); Desk.action("imitate", ""); } }
                         }
                         if root.teaching : DeskButton {
                             label: Desk.tx("Train", "Train", "訓練", "訓練", "训练");
@@ -828,3 +1153,4 @@ export component PracticePage inherits Rectangle {
         }
     }
 }
+// OpenAI-Codex_VS_Designer01

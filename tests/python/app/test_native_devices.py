@@ -2,6 +2,7 @@
 
 OpenAI-Codex_Inputs
 OpenAI-Codex_ControlMap
+OpenAI-Codex_CalibRuntime
 """
 
 from dataclasses import replace
@@ -187,7 +188,7 @@ class NativeDevicesTests(unittest.TestCase):
                 self.assertEqual(backend.closes, 1)
         for control in (
             {"pov": False}, {"pov": 1}, {"buttons": [1, 1]}, {"buttons": [0, True]},
-            {"buttons": [0]}, {"axis": 0, "pov": True},
+            {"buttons": [0]}, {"axis": 0, "pov": True}, {"axis": "pov"}, {"axis": True},
         ):
             with self.subTest(control=control):
                 backend = FakeBackend()
@@ -196,6 +197,194 @@ class NativeDevicesTests(unittest.TestCase):
                     devices.handle("devices_test", {"index": 4, "slot": 2, "focused": True, **control})
                 self.assertEqual(backend.calls, [])
                 self.assertEqual(backend.closes, 1)
+
+    def test_calibrated_test_and_poll_agree_for_each_source_and_axis(self):
+        calibration = [1000, 30000, 61000, 10, 0, 1, 0]
+        for index in range(4, 14):
+            for axis in range(6):
+                for raw, expected in ((0, 1.0), (1000, 1.0), (30000, 0.0),
+                                      (45500, -4 / 9), (61000, -1.0), (65535, -1.0)):
+                    with self.subTest(index=index, axis=axis, raw=raw):
+                        axes = [32767] * 6
+                        axes[axis] = raw
+                        sample = replace(reading(), axes=tuple(axes))
+                        backend = FakeBackend({2: sample}, {2: "connected"})
+                        devices = NativeDevices(backend=backend)
+                        polled = devices.handle("devices_poll", poll_params(
+                            1 << index, [[index, 2, axis, *calibration]],
+                        ))
+                        devices.close()
+                        devices = NativeDevices(backend=backend)
+                        tested = devices.handle("devices_test", {
+                            "index": index, "slot": 2, "axis": axis,
+                            "focused": True, "calibration": calibration,
+                        })
+                        self.assertEqual(polled, tested)
+                        self.assertEqual(polled["states"], [[index, "connected"]])
+                        self.assertAlmostEqual(polled["value"], expected)
+                        self.assertEqual(backend.calls, [((2,), True, True)] * 2)
+                        self.assertEqual(backend.closes, 2)
+
+    def test_unipolar_direction_zero_endpoint_and_default_sources(self):
+        for index in range(4, 14):
+            for raw in (0, 65535):
+                with self.subTest(index=index, raw=raw):
+                    sample = replace(reading(), axes=(raw,) * 6)
+                    backend = FakeBackend({2: sample}, {2: "connected"})
+                    devices = NativeDevices(backend=backend)
+                    result = devices.handle("devices_test", {
+                        "index": index, "slot": 2, "axis": 0, "focused": True,
+                    })
+                    expected = (0.0 if raw == 0 else 1.0) if index in (6, 7, 8, 11) else (
+                        -1.0 if raw == 0 else 1.0)
+                    self.assertEqual(result["value"], expected)
+                    self.assertEqual(backend.closes, 1)
+
+        for zero_at_max, raw, expected in ((0, 61000, -1.0), (1, 1000, -1.0),
+                                           (0, 1000, 0.0), (1, 61000, 0.0)):
+            with self.subTest(zero_at_max=zero_at_max, raw=raw):
+                sample = replace(reading(), axes=(raw,) * 6)
+                backend = FakeBackend({2: sample}, {2: "connected"})
+                devices = NativeDevices(backend=backend)
+                result = devices.handle("devices_test", {
+                    "index": 6, "slot": 2, "axis": 0, "focused": True,
+                    "calibration": [1000, 30000, 61000, 0, 1, 1, zero_at_max],
+                })
+                self.assertEqual(result["value"], expected)
+
+    def test_bad_calibration_is_rejected_before_any_read(self):
+        valid = [0, 32767, 65535, 8, 0, 0, 0]
+        invalid = [
+            [0, 0, 65535, 8, 0, 0, 0], [0, 65535, 65535, 8, 1, 0, 0],
+            [-1, 32767, 65535, 8, 0, 0, 0], [0, 32767, 65536, 8, 0, 0, 0],
+            [0, 32767, 65535, -1, 0, 0, 0], [0, 32767, 65535, 100, 0, 0, 0],
+            [0, 32767, 65535, 8, 2, 0, 0], [0, 32767, 65535, 8, 0, 2, 0],
+            [0, 32767, 65535, 8, 0, 0, 1], [0, 32767, 65535, 8, 1, 0, 2],
+        ]
+        for position in range(7):
+            for value in (True, False, "1", 1.0, None):
+                values = valid.copy()
+                values[position] = value
+                invalid.append(values)
+        for calibration in invalid:
+            for operation in ("devices_poll", "devices_test"):
+                with self.subTest(calibration=calibration, operation=operation):
+                    backend = FakeBackend()
+                    devices = NativeDevices(backend=backend)
+                    params = (poll_params(bindings=[[4, 2, 0, *calibration]])
+                              if operation == "devices_poll" else
+                              {"index": 4, "slot": 2, "axis": 0, "focused": True,
+                               "calibration": calibration})
+                    with self.assertRaisesRegex(ValueError, "^invalid_device_request$"):
+                        devices.handle(operation, params)
+                    self.assertEqual(backend.calls, [])
+        for calibration in (None, (), [], valid[:-1], [*valid, 0]):
+            with self.subTest(calibration=calibration):
+                backend = FakeBackend()
+                devices = NativeDevices(backend=backend)
+                with self.assertRaises(ValueError):
+                    devices.handle("devices_test", {
+                        "index": 4, "slot": 2, "axis": 0, "focused": True,
+                        "calibration": calibration,
+                    })
+                self.assertEqual(backend.calls, [])
+
+    def test_calibration_is_axis_only_and_focus_is_required(self):
+        calibration = [0, 32767, 65535, 8, 0, 0, 0]
+        for operation, params in (
+            ("devices_poll", poll_params(bindings=[[4, 2, "pov", *calibration]])),
+            ("devices_poll", poll_params(bindings=[[4, 2, "buttons", 0, 1, *calibration]])),
+            ("devices_test", {"index": 4, "slot": 2, "pov": True, "focused": True,
+                              "calibration": calibration}),
+            ("devices_test", {"index": 4, "slot": 2, "buttons": [0, 1], "focused": True,
+                              "calibration": calibration}),
+            ("devices_test", {"index": 4, "slot": 2, "axis": True, "focused": True,
+                              "calibration": calibration}),
+            ("devices_test", {"index": 4, "slot": 2, "axis": 0, "focused": False,
+                              "calibration": calibration}),
+        ):
+            with self.subTest(operation=operation, params=params):
+                backend = FakeBackend()
+                devices = NativeDevices(backend=backend)
+                with self.assertRaises(ValueError):
+                    devices.handle(operation, params)
+                self.assertEqual(backend.calls, [])
+        backend = FakeBackend()
+        devices = NativeDevices(backend=backend)
+        result = devices.handle("devices_poll", poll_params(
+            bindings=[[4, 2, 0, *calibration]], focused=False,
+        ))
+        self.assertEqual(result, {"value": None, "states": []})
+        self.assertEqual(backend.calls, [])
+
+    def test_independent_source_calibrations_and_opposing_controls(self):
+        positive = [0, 32767, 65535, 0, 0, 0, 0]
+        negative = [0, 32767, 65535, 0, 1, 1, 0]
+        sample = replace(reading(), axes=(65535,) * 6)
+        backend = FakeBackend({2: sample, 5: sample}, {2: "connected", 5: "connected"})
+        devices = NativeDevices(backend=backend)
+        result = devices.handle("devices_poll", poll_params(
+            (1 << 4) | (1 << 6),
+            [[6, 5, 1, *negative], [4, 2, 0, *positive]],
+        ))
+        self.assertEqual(result, {"value": 0.0, "states": [[4, "connected"], [6, "connected"]]})
+        self.assertEqual(backend.calls, [((2, 5), True, True)])
+        devices.close()
+        backend.readings[5] = replace(sample, axes=(0,) * 6)
+        devices = NativeDevices(backend=backend)
+        result = devices.handle("devices_poll", poll_params(
+            (1 << 4) | (1 << 6),
+            [[4, 2, 0, *positive], [6, 5, 1, *negative]],
+        ))
+        self.assertEqual(result["value"], 1.0)
+        devices.close()
+        backend.readings[2] = replace(sample, axes=(32767,) * 6)
+        devices = NativeDevices(backend=backend)
+        result = devices.handle("devices_poll", poll_params(
+            (1 << 4) | (1 << 6),
+            [[4, 2, 0, *positive], [6, 5, 1, *negative]],
+        ))
+        self.assertEqual(result["value"], 0.0)
+        devices.close()
+        devices = NativeDevices(backend=backend)
+        with self.assertRaises(ValueError):
+            devices.handle("devices_poll", poll_params(
+                1 << 4, [[4, 2, 0], [4, 2, 0, *positive]],
+            ))
+        self.assertEqual(len(backend.calls), 3)
+
+    def test_shared_slot_keeps_each_source_calibration(self):
+        positive = [0, 32767, 65535, 0, 0, 0, 0]
+        negative = [0, 32767, 65535, 0, 1, 1, 0]
+        for x, y, expected in ((49151, 65535, -1.0), (65535, 32767, 1.0),
+                               (32767, 0, 0.0)):
+            with self.subTest(x=x, y=y):
+                sample = replace(reading(), axes=(x, y, 32767, 32767, 32767, 32767))
+                backend = FakeBackend({2: sample}, {2: "connected"})
+                devices = NativeDevices(backend=backend)
+                result = devices.handle("devices_poll", poll_params(
+                    (1 << 4) | (1 << 6),
+                    [[4, 2, 0, *positive], [6, 2, 1, *negative]],
+                ))
+                self.assertEqual(result, {"value": expected, "states": [[4, "connected"], [6, "connected"]]})
+                devices.close()
+
+    def test_linux_axis_scale_matches_shared_calibration_endpoints(self):
+        from shadowplayer_worker.devices.linux_inputs import _linux_axis_to_winmm
+
+        for raw, normalized, expected in ((-32768, 0, -1.0), (0, 32767, 0.0),
+                                          (32767, 65535, 1.0)):
+            with self.subTest(raw=raw):
+                shared = _linux_axis_to_winmm(raw)
+                self.assertEqual(shared, normalized)
+                sample = replace(reading(), axes=(shared,) * 6)
+                backend = FakeBackend({2: sample}, {2: "connected"})
+                devices = NativeDevices(backend=backend)
+                result = devices.handle("devices_test", {
+                    "index": 4, "slot": 2, "axis": 0, "focused": True,
+                    "calibration": [0, 32767, 65535, 8, 0, 0, 0],
+                })
+                self.assertEqual(result["value"], expected)
 
     def test_unknown_operation_does_not_read(self):
         backend = FakeBackend()

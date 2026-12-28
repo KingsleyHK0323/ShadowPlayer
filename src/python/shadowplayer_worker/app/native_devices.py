@@ -2,6 +2,7 @@
 
 OpenAI-Codex_Inputs
 OpenAI-Codex_ControlMap
+OpenAI-Codex_CalibRuntime
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from shadowplayer_worker.devices.input_devices import (
     JOYSTICK_AXES,
     JOYSTICK_SOURCES,
     SUPPORTED_SOURCES,
+    AxisCalibration,
     JoystickBinding,
     JoystickReading,
     combine_controls,
@@ -30,12 +32,28 @@ def _keys(params, *names):
         raise ValueError("invalid_device_request")
 
 
+# OpenAI-Codex_CalibRuntime: share the same strict axis contract for test and poll.
+def _axis_calibration(values):
+    if type(values) is not list or len(values) != 7:
+        raise ValueError("invalid_device_request")
+    minimum, center, maximum = (_integer(value, 0, 65535) for value in values[:3])
+    deadzone = _integer(values[3], 0, 99)
+    unipolar, inverted, zero_at_max = (_integer(value, 0, 1) for value in values[4:])
+    if not minimum < center < maximum or zero_at_max and not unipolar:
+        raise ValueError("invalid_device_request")
+    return AxisCalibration(minimum=minimum, center=center, maximum=maximum,
+                           deadzone=deadzone / 100, unipolar=bool(unipolar),
+                           inverted=bool(inverted), zero_at_max=bool(zero_at_max))
+
+
 # OpenAI-Codex_ControlMap: accept one explicit control per selected source.
-def _binding(index, slot, control, *buttons):
+def _binding(index, slot, control, *buttons, calibration=None):
     index = _integer(index, 4, len(SUPPORTED_SOURCES) - 1)
     slot = _integer(slot, 0, 15)
     axis = left = right = None
     use_pov = False
+    if calibration is not None and (type(control) is not int or buttons):
+        raise ValueError("invalid_device_request")
     if type(control) is int and not buttons:
         axis = JOYSTICK_AXES[_integer(control, 0, len(JOYSTICK_AXES) - 1)]
     elif control == "pov" and not buttons:
@@ -47,7 +65,7 @@ def _binding(index, slot, control, *buttons):
     else:
         raise ValueError("invalid_device_request")
     return index, JoystickBinding(
-        JOYSTICK_SOURCES[index - 4], slot, axis,
+        JOYSTICK_SOURCES[index - 4], slot, axis, calibration=calibration,
         left_button=left, right_button=right, use_pov=use_pov,
     )
 
@@ -125,9 +143,12 @@ class NativeDevices:
         bindings = []
         seen = set()
         for entry in params["bindings"]:
-            if type(entry) is not list or len(entry) not in (3, 5):
+            if type(entry) is not list or len(entry) not in (3, 5, 10):
                 raise ValueError("invalid_device_request")
-            index, binding = _binding(*entry)
+            if len(entry) == 10:
+                index, binding = _binding(*entry[:3], calibration=_axis_calibration(entry[3:]))
+            else:
+                index, binding = _binding(*entry)
             if index in seen or not selected & (1 << index):
                 raise ValueError("invalid_device_request")
             seen.add(index)
@@ -145,9 +166,14 @@ class NativeDevices:
     def _test(self, params):
         if type(params) is not dict:
             raise ValueError("invalid_device_request")
+        calibration = None
         if "axis" in params:
-            _keys(params, "index", "slot", "axis", "focused")
-            control = (params["axis"],)
+            if "calibration" in params:
+                _keys(params, "index", "slot", "axis", "focused", "calibration")
+                calibration = _axis_calibration(params["calibration"])
+            else:
+                _keys(params, "index", "slot", "axis", "focused")
+            control = (_integer(params["axis"], 0, len(JOYSTICK_AXES) - 1),)
         elif "pov" in params:
             _keys(params, "index", "slot", "pov", "focused")
             if params["pov"] is not True:
@@ -161,7 +187,7 @@ class NativeDevices:
             control = ("buttons", *buttons)
         if type(params["focused"]) is not bool or not params["focused"] or self._polling:
             raise ValueError("invalid_device_request")
-        binding = _binding(params["index"], params["slot"], *control)
+        binding = _binding(params["index"], params["slot"], *control, calibration=calibration)
         try:
             return self._read([binding])
         finally:

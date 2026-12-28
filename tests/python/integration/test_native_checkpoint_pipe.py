@@ -1,7 +1,7 @@
 """Hosted anonymous-pipe regression for the direction checkpoints.
 
 Only the checkpoint function is called in the child. No window or input
-adapter is constructed. OpenAI-Codex_native111_pipe_qa
+adapter is constructed. OpenAI-Codex_native111_direct_pipe
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import time
 import unittest
 
 
-# Fixed child program. The only argument locates the checkout's Python package
+# Fixed child program. The first argument locates the checkout's Python package
 # because isolated mode ignores PYTHONPATH. Protocol data is never evaluated.
 _CHILD = r"""
 import os
@@ -45,6 +45,10 @@ except Exception:
     diagnostic("setup_failed")
     sys.exit(1)
 
+# The argument is only an independent check of the actual parent identity.
+parent_matches = sys.argv[2] == str(os.getppid())
+negative = sys.argv[3] == "redirector-negative"
+
 if sys.platform == "win32":
     try:
         _checkpoint_pipes()
@@ -54,8 +58,22 @@ if sys.platform == "win32":
             code = exc.args[0]
         if type(code) is not str or code not in _ALLOWED:
             code = "pipe_failed"
+        if negative and not parent_matches and code == "pipe_parent":
+            diagnostic("redirector_rejected")
+            sys.exit(0)
         diagnostic(code)
         sys.exit(1)
+
+# The negative probe must never enter either direction checkpoint.
+if negative:
+    if parent_matches:
+        diagnostic("direct_parent")
+        sys.exit(0)
+    diagnostic("unexpected_accept")
+    sys.exit(1)
+if not parent_matches:
+    diagnostic("parent_mismatch")
+    sys.exit(1)
 
 def report(stage, accepted):
     stream = sys.stdout.buffer
@@ -79,6 +97,7 @@ _DIAGNOSTICS = {
     b"!sp-test-pipe_parent\n": "pipe parent identity rejected",
     b"!sp-test-pipe_failed\n": "pipe setup failed",
     b"!sp-test-setup_failed\n": "checkpoint child setup failed",
+    b"!sp-test-parent_mismatch\n": "checkpoint child parent rejected",
 }
 
 _MARKERS = {
@@ -95,13 +114,56 @@ _HOSTED = (
 )
 
 
+def _windows_base_executable():
+    # A venv redirector creates an extra process. Launch only the exact base
+    # python.exe so the pipe creator remains the child's actual parent.
+    try:
+        prefix = Path(sys.base_prefix)
+        base = Path(sys._base_executable)
+        if not prefix.is_absolute() or not base.is_absolute():
+            return None
+        prefix = prefix.resolve(strict=True)
+        expected = (prefix / "python.exe").resolve(strict=True)
+        resolved = base.resolve(strict=True)
+        if (base.name.lower() != "python.exe" or expected.parent != prefix
+                or resolved != expected or not expected.is_file()):
+            return None
+        return str(expected)
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _windows_venv_redirector_candidate():
+    # Restrict the negative probe to the standard CPython venv layout.
+    if sys.platform != "win32" or sys.implementation.name != "cpython":
+        return False
+    try:
+        prefix = Path(sys.prefix)
+        executable = Path(sys.executable)
+        base = _windows_base_executable()
+        if (base is None or not prefix.is_absolute()
+                or not executable.is_absolute() or sys.prefix == sys.base_prefix):
+            return False
+        expected = prefix / "Scripts" / "python.exe"
+        return (executable == expected and (prefix / "pyvenv.cfg").is_file()
+                and expected.is_file() and not expected.is_symlink()
+                and expected.resolve(strict=True) != Path(base))
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
 @unittest.skipUnless(_HOSTED, "requires a GitHub-hosted Windows or Linux runner")
 class NativeCheckpointPipeTests(unittest.TestCase):
     def _exchange(self, steps):
         source = str(Path(__file__).resolve().parents[3] / "src" / "python")
+        executable = sys.executable
+        if sys.platform == "win32":
+            executable = _windows_base_executable()
+            self.assertTrue(executable is not None, "Base Python executable rejected")
         try:
             process = subprocess.Popen(
-                [sys.executable, "-I", "-B", "-c", _CHILD, source],
+                [executable, "-I", "-B", "-S", "-c", _CHILD, source,
+                 str(os.getpid()), "normal"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -187,6 +249,61 @@ class NativeCheckpointPipeTests(unittest.TestCase):
                     worker.join(timeout=3)
                 process.stdin.close()
                 process.stdout.close()
+
+    def test_windows_venv_redirector_parent_is_rejected(self):
+        if not _windows_venv_redirector_candidate():
+            self.skipTest("requires a standard Windows CPython venv redirector")
+        source = str(Path(__file__).resolve().parents[3] / "src" / "python")
+        try:
+            # Preserve the original venv launch form for this negative probe.
+            process = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-c", _CHILD, source,
+                 str(os.getpid()), "redirector-negative"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, bufsize=0,
+            )
+        except OSError:
+            process = None
+        self.assertTrue(process is not None, "Redirector probe failed to start")
+        output = []
+
+        def read_probe():
+            try:
+                data = bytearray()
+                while len(data) < 129:
+                    part = process.stdout.read(129 - len(data))
+                    if not part:
+                        break
+                    data.extend(part)
+                output.append(bytes(data))
+            except (OSError, ValueError):
+                return
+
+        reader = threading.Thread(target=read_probe, daemon=True)
+        try:
+            reader.start()
+            # Keep stdin open until the child has checked both pipe endpoints.
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.fail("Redirector probe timed out")
+            reader.join(timeout=3)
+            self.assertTrue(not reader.is_alive() and bool(output),
+                            "Redirector probe output unavailable")
+            self.assertTrue(process.returncode == 0, "Redirector probe failed")
+            if output[0] == b"!sp-test-direct_parent\n":
+                self.skipTest("venv executable does not exhibit redirector parent behavior")
+            # Exact output also excludes focus and press markers.
+            self.assertTrue(output[0] == b"!sp-test-redirector_rejected\n",
+                            "Redirector was not rejected before direction checkpoints")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=3)
+            reader.join(timeout=3)
+            process.stdin.close()
+            process.stdout.close()
+
 
     def test_both_checkpoints_accept(self):
         self._exchange((("focus", _GO, True), ("press", _GO, True)))

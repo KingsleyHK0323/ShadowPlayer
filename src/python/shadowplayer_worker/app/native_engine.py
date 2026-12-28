@@ -1,4 +1,4 @@
-"""Local line-oriented engine for the desktop shell. OpenAI-Codex_Engine, OpenAI-Codex_SourceExport."""
+"""Local line-oriented engine for the desktop shell. OpenAI-Codex_Engine, OpenAI-Codex_SourceExport, OpenAI-Codex_FrameEmitter."""
 
 from __future__ import annotations
 
@@ -424,6 +424,21 @@ def _encode_response(identifier, *, result=None, error=None, workspace=False):
         return _encode_response(identifier, error="internal_error")
 
 
+# OpenAI-Codex_FrameEmitter: validate the complete frame before emitting any bytes.
+def _encode_rgb_response(identifier, result):
+    _require(type(identifier) is int and 1 <= identifier <= (1 << 64) - 1, "internal_error")
+    _require(type(result) is dict and set(result) == {"frame", "width", "height", "rgb"},
+             "internal_error")
+    frame, width, height, pixels = (result[key] for key in ("frame", "width", "height", "rgb"))
+    _require(type(frame) is int and 1 <= frame <= (1 << 53) - 1
+             and type(width) is int and 1 <= width <= 960
+             and type(height) is int and 1 <= height <= 540
+             and type(pixels) is bytes and len(pixels) == width * height * 3, "internal_error")
+    header = f"!sp-rgb-v1 {identifier} {frame} {width} {height} {len(pixels)}\n".encode("ascii")
+    _require(len(header) - 1 <= 80, "internal_error")
+    return b"".join((header, pixels, b"\n"))
+
+
 def _write(stream, data):
     view = memoryview(data)
     while view:
@@ -436,13 +451,21 @@ def _write(stream, data):
 
 def run_engine(stdin=None, stdout=None) -> int:
     """Serve UTF-8 JSON lines until EOF or an explicit stop request."""
-    if stdin is None:
+    default_stdin, default_stdout = stdin is None, stdout is None
+    if default_stdin:
         stdin = sys.stdin.buffer
-    if stdout is None:
+    if default_stdout:
         stdout = sys.stdout.buffer
     engine = _Engine()
     status = 0
     try:
+        # Buffered standard streams must remain binary on Windows, including LF pixels.
+        if os.name == "nt":
+            import msvcrt
+
+            for stream, use_default in ((stdin, default_stdin), (stdout, default_stdout)):
+                if use_default:
+                    msvcrt.setmode(stream.fileno(), os.O_BINARY)
         while True:
             line = stdin.readline(MAX_WORKSPACE_REQUEST_BYTES + 2)
             if not line:
@@ -458,6 +481,7 @@ def run_engine(stdin=None, stdout=None) -> int:
                 continue
             identifier = 0
             stop = False
+            result = None
             try:
                 try:
                     request = _decode(body)
@@ -470,6 +494,9 @@ def run_engine(stdin=None, stdout=None) -> int:
                 _require(identifier > 0 and type(request) is dict
                          and set(request) == {"id", "op", "params"}, "bad_request")
                 op, params = request["op"], request["params"]
+                if op == "monitor_frame_rgb" and identifier > (1 << 64) - 1:
+                    identifier = 0
+                    raise EngineError("bad_request")
                 _require(len(body) <= MAX_REQUEST_BYTES
                          or (type(op) is str and op.startswith("workspace_")), "request_too_large")
                 _require(type(op) is str and len(op) <= 64 and _OP.fullmatch(op) is not None
@@ -483,12 +510,18 @@ def run_engine(stdin=None, stdout=None) -> int:
                     result = {}
                 else:
                     result = engine.handle(op, params)
-                response = _encode_response(identifier, result=result, workspace=op.startswith("workspace_"))
+                if op == "monitor_frame_rgb":
+                    response = _encode_rgb_response(identifier, result)
+                else:
+                    response = _encode_response(identifier, result=result, workspace=op.startswith("workspace_"))
             except EngineError as error:
                 response = _encode_response(identifier, error=error.code)
             except Exception:
                 response = _encode_response(identifier, error="internal_error")
+            # A failed write terminates the stream; never append a JSON error to a partial frame.
+            result = None
             _write(stdout, response)
+            del response
             if stop:
                 break
     except (OSError, ValueError):

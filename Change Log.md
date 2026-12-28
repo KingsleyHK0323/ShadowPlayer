@@ -2,6 +2,9 @@
 
 ## Snapshot 1.1.1 — Unpublished source-development candidate
 
+- Add candidate device calibration controls with reverse direction, advanced range settings and explicit apply or discard of drafts before use. <!-- OpenAI-Codex_native111_docs_j -->
+- Carry bounded, masked RGB frames through the local monitor pipe for authorized live analysis. Synthetic JSON and RGB comparisons measure decoding and analysis only and do not establish capture rate or game performance. <!-- OpenAI-Codex_native111_docs_j -->
+- Add optional single-frame visual examples with explicitly confirmed left or right keyboard demonstrations in the app. Read-only direction suggestions require fresh matching evidence and at least two agreeing keyboard examples; visual v6 ZIPs retain optional directions and older no-action examples remain usable. No game input is sent by visual teaching or readout. Acceptance remains unverified and AI assist remains Coming soon. <!-- OpenAI-Codex_native111_docs_j -->
 - Add candidate guidance for reloading workspace files and reviewing external file or folder copies. Cancel before copying, and inspect the destination after an unconfirmed write before trying again. <!-- OpenAI-Codex_native111_docs_i -->
 - Explain update consent, Home-to-Settings review, source and SHA-256 checks, separate download and installation confirmations, and the Linux manual-download path. <!-- OpenAI-Codex_native111_docs_i -->
 - Include packaging self-check code and a hosted-only Rust-to-Python child-process receipt test. These are candidate verification paths; their execution and real-device acceptance remain unverified. <!-- OpenAI-Codex_native111_docs_i -->

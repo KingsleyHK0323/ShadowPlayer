@@ -1,6 +1,7 @@
 //! Local device selection and bounded, consent-scoped controller reads.
 //! OpenAI-Codex_Inputs
 //! OpenAI-Codex_ControlMap
+//! OpenAI-Codex_CalibBridge
 
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -46,14 +47,59 @@ enum Notice {
     Invalid,
     Canvas,
     Bound,
+    Draft,
     Tested(f64),
     Restart,
 }
 
-// OpenAI-Codex_ControlMap: one explicitly selected control per source.
+// OpenAI-Codex_CalibBridge: canonical, bounded axis calibration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Calibration {
+    min: u16,
+    center: u16,
+    max: u16,
+    deadzone: u8,
+    unipolar: u8,
+    inverted: u8,
+    zero_at_max: u8,
+}
+
+impl Calibration {
+    fn parse(values: [&str; 7]) -> Option<Self> {
+        let min = index(values[0], 65535)? as u16;
+        let supplied_center = index(values[1], 65535)? as u16;
+        let max = index(values[2], 65535)? as u16;
+        let deadzone = index(values[3], 99)? as u8;
+        let unipolar = index(values[4], 1)? as u8;
+        let inverted = index(values[5], 1)? as u8;
+        let zero_at_max = index(values[6], 1)? as u8;
+        if zero_at_max == 1 && unipolar == 0 { return None; }
+        let center = if unipolar == 1 {
+            if u32::from(min) + 2 > u32::from(max) { return None; }
+            // Unipolar axes use an endpoint. Keep the wire midpoint canonical.
+            ((u32::from(min) + u32::from(max)) / 2) as u16
+        } else {
+            if !(min < supplied_center && supplied_center < max) { return None; }
+            supplied_center
+        };
+        Some(Self { min, center, max, deadzone, unipolar, inverted, zero_at_max })
+    }
+
+    fn defaults(source: usize) -> Self {
+        Self { min: 0, center: 32767, max: 65535, deadzone: 8,
+            unipolar: u8::from(matches!(source, 6 | 7 | 8 | 11)), inverted: 0, zero_at_max: 0 }
+    }
+
+    fn values(self) -> [u32; 7] {
+        [u32::from(self.min), u32::from(self.center), u32::from(self.max),
+            u32::from(self.deadzone), u32::from(self.unipolar), u32::from(self.inverted),
+            u32::from(self.zero_at_max)]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Control {
-    Axis(u8),
+    Axis(u8, Option<Calibration>),
     Pov,
     Buttons(u8, u8),
 }
@@ -75,7 +121,11 @@ impl Binding {
                 if left == right { return None; }
                 (*source, *slot, Control::Buttons(left, right))
             }
-            [source, slot, axis] => (*source, *slot, Control::Axis(index(axis, 5)? as u8)),
+            [source, slot, axis] => (*source, *slot, Control::Axis(index(axis, 5)? as u8, None)),
+            [source, slot, axis, min, center, max, deadzone, unipolar, inverted, zero] => {
+                let calibration = Calibration::parse([min, center, max, deadzone, unipolar, inverted, zero])?;
+                (*source, *slot, Control::Axis(index(axis, 5)? as u8, Some(calibration)))
+            }
             _ => return None,
         };
         let source = index(source, 13).filter(|i| *i >= 4)?;
@@ -85,7 +135,9 @@ impl Binding {
 
     fn poll_value(self, source: usize) -> serde_json::Value {
         match self.control {
-            Control::Axis(axis) => json!([source, self.slot, axis]),
+            Control::Axis(axis, Some(c)) => json!([source, self.slot, axis, c.min, c.center, c.max,
+                c.deadzone, c.unipolar, c.inverted, c.zero_at_max]),
+            Control::Axis(axis, None) => json!([source, self.slot, axis]),
             Control::Pov => json!([source, self.slot, "pov"]),
             Control::Buttons(left, right) => json!([source, self.slot, "buttons", left, right]),
         }
@@ -93,12 +145,76 @@ impl Binding {
 
     fn test_value(self, source: usize) -> serde_json::Value {
         match self.control {
-            Control::Axis(axis) => json!({"index": source, "slot": self.slot, "axis": axis, "focused": true}),
+            Control::Axis(axis, Some(c)) => json!({"index": source, "slot": self.slot, "axis": axis,
+                "focused": true, "calibration": c.values()}),
+            Control::Axis(axis, None) => json!({"index": source, "slot": self.slot, "axis": axis, "focused": true}),
             Control::Pov => json!({"index": source, "slot": self.slot, "pov": true, "focused": true}),
             Control::Buttons(left, right) =>
                 json!({"index": source, "slot": self.slot, "buttons": [left, right], "focused": true}),
         }
     }
+
+    // Fixed-width UI state mirrors the applied binding, even while a draft exists.
+    fn applied_values(self, source: usize) -> [i32; 12] {
+        let (kind, axis, left, right, calibration) = match self.control {
+            Control::Axis(axis, c) => (0, i32::from(axis), -1, -1, c.unwrap_or_else(|| Calibration::defaults(source))),
+            Control::Pov => (1, -1, -1, -1, Calibration::defaults(source)),
+            Control::Buttons(left, right) => (2, -1, i32::from(left), i32::from(right), Calibration::defaults(source)),
+        };
+        let c = calibration;
+        [i32::from(self.slot), kind, axis, left, right, i32::from(c.min), i32::from(c.center),
+            i32::from(c.max), i32::from(c.deadzone), i32::from(c.unipolar),
+            i32::from(c.inverted), i32::from(c.zero_at_max)]
+    }
+
+    fn summary(self, source: usize, lang: i32) -> String {
+        let slot = tr(lang, "Slot", "Slot", "插槽", "插槽", "槽位");
+        let control = match self.control {
+            Control::Axis(axis, calibration) => {
+                let c = calibration.unwrap_or_else(|| Calibration::defaults(source));
+                let axis_name = ["X", "Y", "Z", "R", "U", "V"][usize::from(axis)];
+                let axis_label = tr(lang, "Axis", "Axis", "軸向", "軸向", "轴向");
+                let range = if c.unipolar == 1 {
+                    tr(lang, "Min / max", "Min / max", "最小／最大", "最小／最大", "最小／最大")
+                } else {
+                    tr(lang, "Min / center / max", "Min / centre / max", "最小／中心／最大", "最小／中心／最大", "最小／中心／最大")
+                };
+                let dead = tr(lang, "Dead zone", "Dead zone", "死區", "死區", "死区");
+                let polarity = if c.unipolar == 1 {
+                    tr(lang, "Unipolar", "Unipolar", "單極", "單極", "单极")
+                } else { tr(lang, "Bipolar", "Bipolar", "雙極", "雙極", "双极") };
+                let invert = if c.inverted == 1 && c.unipolar == 1 {
+                    tr(lang, "Negative direction", "Negative direction", "負方向", "負方向", "负方向")
+                } else if c.inverted == 1 {
+                    tr(lang, "Inverted", "Inverted", "反向", "反向", "反向")
+                } else { tr(lang, "Normal", "Normal", "正常", "正常", "正常") };
+                let zero = if c.zero_at_max == 1 {
+                    tr(lang, "Zero at max", "Zero at max", "最大值為零點", "最大值為零點", "最大值为零点")
+                } else if c.unipolar == 1 {
+                    tr(lang, "Zero at min", "Zero at min", "最小值為零點", "最小值為零點", "最小值为零点")
+                } else { tr(lang, "Center zero", "Centre zero", "中心零點", "中心零點", "中心零点") };
+                let limits = if c.unipolar == 1 { format!("{} / {}", c.min, c.max) }
+                    else { format!("{} / {} / {}", c.min, c.center, c.max) };
+                format!("{axis_label} {axis_name} · {range} {limits} · {dead} {}% · {polarity} · {invert} · {zero}",
+                    c.deadzone)
+            }
+            Control::Pov => tr(lang, "Direction pad (POV)", "Direction pad (POV)", "方向帽（POV）", "方向帽（POV）", "方向帽（POV）").to_string(),
+            Control::Buttons(left, right) => {
+                let l = tr(lang, "Left button", "Left button", "向左按鈕", "向左按鈕", "向左按钮");
+                let r = tr(lang, "Right button", "Right button", "向右按鈕", "向右按鈕", "向右按钮");
+                format!("{l} {} · {r} {}", u16::from(left) + 1, u16::from(right) + 1)
+            }
+        };
+        format!("{slot} {} · {control}", u16::from(self.slot) + 1)
+    }
+}
+
+fn applied_model(bindings: &[Option<Binding>; 14]) -> Vec<i32> {
+    let mut values = Vec::with_capacity(14 * 12);
+    for (source, binding) in bindings.iter().enumerate() {
+        values.extend_from_slice(&binding.map_or([-1; 12], |b| b.applied_values(source)));
+    }
+    values
 }
 
 #[derive(Clone, Copy)]
@@ -126,6 +242,8 @@ pub struct Devices {
     retiring: Option<JoinHandle<bool>>,
     cleanup_uncertain: bool,
     bindings: [Option<Binding>; 14],
+    drafts: [bool; 14],
+    rendered: Option<(i32, [Option<Binding>; 14], [bool; 14])>,
     pending: Option<Pending>,
     deferred: Option<Deferred>,
     opened: bool,
@@ -141,6 +259,7 @@ impl Default for Devices {
     fn default() -> Self {
         Self {
             worker: Worker::default(), retiring: None, cleanup_uncertain: false, bindings: [None; 14],
+            drafts: [false; 14], rendered: None,
             pending: None, deferred: None, opened: false, input: None, last_poll: None, active: false,
             blocked: false, lang: -1, notice: Notice::Ready,
         }
@@ -163,6 +282,16 @@ impl Devices {
             desk.set_devices(ModelRc::new(VecModel::from(labels)));
             self.lang = lang;
         }
+        let render_key = (lang, self.bindings, self.drafts);
+        if self.rendered != Some(render_key) {
+            let summaries: Vec<SharedString> = self.bindings.iter().enumerate()
+                .map(|(i, binding)| binding.map_or_else(SharedString::default, |b| b.summary(i, lang).into()))
+                .collect();
+            desk.set_applied_bindings(ModelRc::new(VecModel::from(applied_model(&self.bindings))));
+            desk.set_binding_summaries(ModelRc::new(VecModel::from(summaries)));
+            desk.set_binding_drafts(ModelRc::new(VecModel::from(self.drafts.to_vec())));
+            self.rendered = Some(render_key);
+        }
         let notice = if self.cleanup_uncertain { Notice::Restart } else { self.notice };
         let words = match notice {
             Notice::Ready => ["Select inputs and bind controllers.", "Select inputs and bind controllers.", "請選擇輸入並綁定控制器。", "請選擇輸入並綁定控制器。", "请选择输入并绑定控制器。"],
@@ -173,6 +302,7 @@ impl Devices {
             Notice::StopFirst => ["Stop Teach before changing or testing devices.", "Stop Teach before changing or testing devices.", "請先停止教學再變更或測試裝置。", "請先停止教學再變更或測試裝置。", "请先停止教学再更改或测试设备。"],
             Notice::Invalid => ["Invalid device binding.", "Invalid device binding.", "裝置綁定無效。", "裝置綁定無效。", "设备绑定无效。"],
             Notice::Canvas => ["Test keyboard and pointer input on the Teach canvas.", "Test keyboard and pointer input on the Teach canvas.", "請在教學畫布測試鍵盤及指標輸入。", "請在教學畫布測試鍵盤及指標輸入。", "请在教学画布测试键盘和指针输入。"],
+            Notice::Draft => ["Apply or discard the device changes before testing or starting Teach.", "Apply or discard the device changes before testing or starting Teach.", "測試或開始教學前，請先套用或捨棄裝置變更。", "測試或開始教學前，請先套用或捨棄裝置變更。", "测试或开始教学前，请先应用或放弃设备更改。"],
             Notice::Bound => ["Controller binding saved for this session.", "Controller binding saved for this session.", "已在本次工作階段儲存控制器綁定。", "已在本次工作階段儲存控制器綁定。", "已在本次会话保存控制器绑定。"],
             Notice::Restart => ["Controller cleanup could not be confirmed. Restart ShadowPlayer.", "Controller cleanup could not be confirmed. Restart ShadowPlayer.", "無法確認控制器已關閉。請重新啟動 ShadowPlayer。", "無法確認控制器已關閉。請重新啟動 ShadowPlayer。", "无法确认控制器已关闭。请重新启动 ShadowPlayer。"],
             Notice::Tested(_) => ["Controller test", "Controller test", "控制器測試", "控制器測試", "控制器测试"],
@@ -248,15 +378,43 @@ impl Devices {
 
     /// Handle only explicit device actions. Movement is owned by the shell.
     pub fn handle(&mut self, ui: &DeskWindow, op: &str, value: &str, _confirmed: bool) -> bool {
-        if !matches!(op, "device" | "device-bind" | "device-test") {
+        if !matches!(op, "device" | "device-bind" | "device-test" | "device-draft" | "device-restore") {
             return false;
         }
         let desk = ui.global::<Desk>();
         if !desk.get_consented() {
             return true;
         }
+        // User edits revoke any queued sample before it can reach Teach.
+        if op == "device-draft" {
+            if let Some(i) = index(value, 13) {
+                self.drafts[i] = true;
+                self.retire();
+                self.blocked = true;
+                self.notice = Notice::Draft;
+            } else {
+                // An unidentifiable edit must not leave a queued sample usable.
+                let selected = desk.get_selected_devices();
+                for i in 0..14 { if selected & (1_i32 << i) != 0 { self.drafts[i] = true; } }
+                self.retire();
+                self.blocked = true;
+                self.notice = Notice::Invalid;
+            }
+            self.render(ui);
+            return true;
+        }
         if desk.get_running() || desk.get_paused() {
             self.notice = Notice::StopFirst;
+            self.render(ui);
+            return true;
+        }
+        if op == "device-restore" {
+            if let Some(i) = index(value, 13) {
+                self.retire();
+                self.drafts[i] = false;
+                self.blocked = false;
+                self.notice = Notice::Ready;
+            } else { self.notice = Notice::Invalid; }
             self.render(ui);
             return true;
         }
@@ -279,16 +437,22 @@ impl Devices {
                 }
             }
             "device-bind" => {
-                if let Some((i, binding)) = Binding::parse(value) {
-                    self.bindings[i] = Some(binding);
-                    self.notice = Notice::Bound;
-                    self.blocked = false;
-                } else {
-                    self.notice = Notice::Invalid;
+                let source = value.split(',').next().and_then(|v| index(v, 13)).filter(|i| *i >= 4);
+                if let Some(i) = source { self.drafts[i] = true; }
+                match Binding::parse(value) {
+                    Some((i, binding)) if desk.get_selected_devices() & (1_i32 << i) != 0 => {
+                        self.bindings[i] = Some(binding);
+                        self.drafts[i] = false;
+                        self.notice = Notice::Bound;
+                        self.blocked = false;
+                    }
+                    _ => { self.notice = Notice::Invalid; }
                 }
             }
             "device-test" => {
                 match index(value, 13) {
+                    Some(i) if self.drafts[i] => self.notice = Notice::Draft,
+                    Some(i) if desk.get_selected_devices() & (1_i32 << i) == 0 => self.notice = Notice::Invalid,
                     Some(i) if i < 4 => self.notice = Notice::Canvas,
                     Some(i) => {
                         if let Some(binding) = self.bindings[i] {
@@ -384,6 +548,14 @@ impl Devices {
             self.retire();
             self.render(ui);
         }
+        if active && !self.blocked && !self.bindings_ready(desk.get_selected_devices()) {
+            self.blocked = true;
+            self.notice = if (0..14).any(|i| self.drafts[i] && desk.get_selected_devices() & (1_i32 << i) != 0) {
+                Notice::Draft
+            } else { Notice::Bind };
+            self.retire();
+            self.render(ui);
+        }
         if active && !self.cleanup_uncertain && !self.blocked && self.pending.is_none() && self.retiring.is_none() {
             let selected = desk.get_selected_devices() & DEVICE_MASK;
             let indices: Vec<usize> = (4..14).filter(|i| selected & (1_i32 << *i) != 0).collect();
@@ -414,6 +586,7 @@ impl Devices {
     /// Check explicit mappings only. Device availability still requires a fresh read.
     pub fn bindings_ready(&self, selected: i32) -> bool {
         selected >= 0 && selected & !DEVICE_MASK == 0
+            && (0..14).all(|i| selected & (1_i32 << i) == 0 || !self.drafts[i])
             && (4..14).all(|i| selected & (1_i32 << i) == 0 || self.bindings[i].is_some())
     }
 
@@ -451,8 +624,8 @@ mod control_map_tests {
     #[test]
     fn accepts_only_explicit_canonical_controls() {
         for (text, control) in [
-            ("4,0,0", Control::Axis(0)),
-            ("13,15,5", Control::Axis(5)),
+            ("4,0,0", Control::Axis(0, None)),
+            ("13,15,5", Control::Axis(5, None)),
             ("4,2,pov", Control::Pov),
             ("13,15,buttons,0,31", Control::Buttons(0, 31)),
         ] {
@@ -465,6 +638,68 @@ mod control_map_tests {
         ] {
             assert!(Binding::parse(text).is_none(), "{text}");
         }
+    }
+
+    #[test]
+    fn calibration_is_canonical_and_axis_only() {
+        let (i, binding) = Binding::parse("6,15,5,0,32767,65535,8,1,1,1").unwrap();
+        assert_eq!(binding.poll_value(i), serde_json::json!([6, 15, 5, 0, 32767, 65535, 8, 1, 1, 1]));
+        assert_eq!(binding.test_value(i), serde_json::json!({
+            "index": 6, "slot": 15, "axis": 5, "focused": true,
+            "calibration": [0, 32767, 65535, 8, 1, 1, 1]
+        }));
+        for value in [
+            "6,15,5,0,32767,65535,8,0,0,1", "6,15,5,0,0,65535,8,0,0,0",
+            "6,15,5,0,32767,65536,8,1,0,0", "6,15,5,0,32767,65535,100,1,0,0",
+            "6,15,5,0,32767,65535,08,1,0,0", "6,15,5,0,32767,65535,8,true,0,0",
+            "6,15,5,0,32767,65535,8,1,-1,0", "6,15,5,0,32767,65535,8,1, 0,0",
+            "6,15,pov,0,32767,65535,8,1,0,0", "6,15,buttons,0,1,0,32767,65535,8,1,0,0",
+        ] {
+            assert!(Binding::parse(value).is_none(), "{value}");
+        }
+        for i in 0..14 {
+            assert_eq!(Calibration::defaults(i).unipolar, u8::from(matches!(i, 6 | 7 | 8 | 11)));
+        }
+    }
+
+    #[test]
+    fn unipolar_uses_endpoints_and_models_preserve_every_applied_field() {
+        let (_, pedal) = Binding::parse("6,15,5,100,100,103,8,1,1,1").unwrap();
+        assert_eq!(pedal.applied_values(6), [15, 0, 5, -1, -1, 100, 101, 103, 8, 1, 1, 1]);
+        assert_eq!(pedal.poll_value(6), json!([6, 15, 5, 100, 101, 103, 8, 1, 1, 1]));
+        assert!(Binding::parse("6,0,0,65534,0,65535,8,1,0,0").is_none());
+        assert!(Binding::parse("4,0,0,100,100,103,8,0,0,0").is_none());
+        let (_, pov) = Binding::parse("6,0,pov").unwrap();
+        let (_, buttons) = Binding::parse("4,2,buttons,0,31").unwrap();
+        assert_eq!(pov.applied_values(6), [0, 1, -1, -1, -1, 0, 32767, 65535, 8, 1, 0, 0]);
+        assert_eq!(buttons.applied_values(4), [2, 2, -1, 0, 31, 0, 32767, 65535, 8, 0, 0, 0]);
+        let mut bindings = [None; 14];
+        bindings[4] = Some(buttons);
+        bindings[6] = Some(pedal);
+        let values = applied_model(&bindings);
+        assert_eq!(values.len(), 14 * 12);
+        for source in 0..14 {
+            let expected = bindings[source].map_or([-1; 12], |b| b.applied_values(source));
+            assert_eq!(&values[source * 12..(source + 1) * 12], &expected);
+        }
+        assert!(!pedal.summary(6, 0).contains("center"));
+        assert!(pedal.summary(6, 0).contains("Negative direction"));
+        assert!(buttons.summary(4, 0).contains("Right button 32"));
+        assert!(buttons.summary(4, 0).contains("Slot 3"));
+    }
+
+    #[test]
+    fn drafts_block_only_their_selected_source_and_preserve_applied_bindings() {
+        let mut devices = Devices::default();
+        let (_, binding) = Binding::parse("4,2,0,0,32767,65535,8,0,0,0").unwrap();
+        devices.bindings[4] = Some(binding);
+        devices.drafts[4] = true;
+        assert!(!devices.bindings_ready(1 << 4));
+        assert!(devices.bindings_ready(1));
+        assert_eq!(devices.bindings[4], Some(binding));
+        devices.drafts[4] = false;
+        assert!(devices.bindings_ready(1 << 4));
+        assert_eq!(devices.bindings[4], Some(binding));
     }
 
     #[test]

@@ -237,6 +237,9 @@ class LinuxEntryGuiTests(unittest.TestCase):
     # OpenAI-Codex_PackDirection: Check the entry point without dispatching input.
     def test_direction_entry_must_be_callable_without_being_invoked(self):
         key = "shadowplayer_worker.app.native_direction"
+        # OpenAI-Codex_LinuxEntryFixture: Supply the final gate only for this test.
+        visual = Mock(return_value=True)
+        self.modules[_VISUAL_CHECK] = SimpleNamespace(visual_bundle_ready=visual)
         dispatch = Mock(side_effect=AssertionError("direction dispatch must not run"))
         for name, module in (
             ("missing", None),
@@ -249,8 +252,16 @@ class LinuxEntryGuiTests(unittest.TestCase):
                     self.modules.pop(key, None)
                 else:
                     self.modules[key] = module
+                visual.reset_mock()
                 self.assertIs(self.entry._native_engine_is_ready(self.importer), name == "callable")
+                self.importer.reset_mock()
                 self.assertEqual(self._check(), _COMMIT if name == "callable" else None)
+                if name == "callable":
+                    self.assertEqual(self.importer.call_args_list[-1], call(_VISUAL_CHECK))
+                    visual.assert_called_once_with()
+                else:
+                    self.assertNotIn(call(_VISUAL_CHECK), self.importer.call_args_list)
+                    visual.assert_not_called()
                 dispatch.assert_not_called()
 
     def test_native_notice_has_a_separate_limit_without_relaxing_other_notices(self):

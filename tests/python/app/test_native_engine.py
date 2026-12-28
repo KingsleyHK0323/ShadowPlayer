@@ -1,4 +1,4 @@
-"""Synthetic local protocol tests. OpenAI-Codex_Engine, OpenAI-Codex_SourceExport."""
+"""Synthetic local protocol tests. OpenAI-Codex_Engine, OpenAI-Codex_SourceExport, OpenAI-Codex_FrameEmitter."""
 
 import hashlib
 import io
@@ -28,6 +28,56 @@ def rows():
 
 
 class NativeEngineTests(unittest.TestCase):
+    def test_rgb_frame_wire_bytes_and_following_json(self):
+        pixels = bytes((10, 0, 255, 13, 10, 0))
+        result = {"frame": (1 << 53) - 1, "width": 2, "height": 1, "rgb": pixels}
+        output = io.BytesIO()
+        with patch.object(engine._Engine, "handle", return_value=result) as handle:
+            status = engine.run_engine(io.BytesIO(request((1 << 64) - 1, "monitor_frame_rgb")
+                                                 + request(2, "stop")), output)
+        self.assertEqual(status, 0)
+        handle.assert_called_once_with("monitor_frame_rgb", {})
+        output.seek(0)
+        self.assertEqual(output.readline(),
+                         b"!sp-rgb-v1 18446744073709551615 9007199254740991 2 1 6\n")
+        self.assertEqual(output.read(6), pixels)
+        self.assertEqual(output.read(1), b"\n")
+        self.assertEqual(json.loads(output.readline()), {"id": 2, "ok": True, "result": {}})
+        self.assertEqual(output.read(), b"")
+
+    def test_rgb_invalid_results_never_fall_back_to_json_success(self):
+        valid = {"frame": 1, "width": 1, "height": 1, "rgb": bytes(3)}
+        invalid = (None, {}, {**valid, "extra": 0}, {**valid, "frame": True},
+                   {**valid, "frame": 1 << 53}, {**valid, "width": 961},
+                   {**valid, "height": 541}, {**valid, "rgb": "000000"},
+                   {**valid, "rgb": bytes(2)})
+        for result in invalid:
+            with self.subTest(result=result), patch.object(engine._Engine, "handle", return_value=result):
+                status, replies = exchange(request(1, "monitor_frame_rgb") + request(2, "stop"))
+                self.assertEqual(status, 0)
+                self.assertEqual(replies[0], {"id": 1, "ok": False, "error": "internal_error"})
+                self.assertTrue(replies[1]["ok"])
+        with patch.object(engine._Engine, "handle") as handle:
+            status, replies = exchange(request(1 << 64, "monitor_frame_rgb") + request(2, "stop"))
+        self.assertEqual(replies[0], {"id": 0, "ok": False, "error": "bad_request"})
+        handle.assert_not_called()
+
+    def test_rgb_partial_write_terminates_without_appending_an_error(self):
+        class BrokenOutput(io.BytesIO):
+            def write(self, data):
+                if self.tell():
+                    raise OSError("private detail")
+                return super().write(data[:12])
+
+        output = BrokenOutput()
+        result = {"frame": 1, "width": 1, "height": 1, "rgb": bytes((10, 0, 255))}
+        with patch.object(engine._Engine, "handle", return_value=result) as handle:
+            status = engine.run_engine(io.BytesIO(request(1, "monitor_frame_rgb")
+                                                 + request(2, "ping")), output)
+        self.assertEqual(status, 1)
+        self.assertEqual(output.getvalue(), b"!sp-rgb-v1 1")
+        handle.assert_called_once_with("monitor_frame_rgb", {})
+
     def test_ping_and_stop(self):
         status, replies = exchange(request(1, "ping") + request(2, "stop")
                                    + request(3, "ping"))

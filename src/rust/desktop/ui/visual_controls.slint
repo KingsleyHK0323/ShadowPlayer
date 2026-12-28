@@ -1,3 +1,4 @@
+// OpenAI-Codex_VisualKeyUI
 // Compact, explicit single-frame label review for the Monitor sidebar.
 // OpenAI-Codex_VS_Designer01
 import { Desk } from "state.slint";
@@ -43,6 +44,7 @@ export component VisualControls inherits VerticalLayout {
     callback capture-once();
     property <bool> expanded: false;
     property <bool> managing: false;
+    property <bool> key-teaching-open: false;
     property <string> label-draft: "";
     property <string> zip-path: "";
     property <int> selected-item: -1;
@@ -92,6 +94,7 @@ export component VisualControls inherits VerticalLayout {
         && root.zip-normalized.ends-with(".zip");
 
     function clear-unconfirmed-fields() {
+        root.key-teaching-open = false;
         root.label-draft = "";
         root.zip-path = "";
         root.selected-item = -1;
@@ -165,6 +168,74 @@ export component VisualControls inherits VerticalLayout {
             activated => {
                 if (root.frame-usable && root.label-usable) {
                     Desk.action("visual-add", root.label-draft);
+                }
+            }
+        }
+        DeskButton {
+            caption: root.key-teaching-open
+                ? Desk.tx("Hide direction examples", "Hide direction examples", "收起方向示範", "收起方向示範", "收起方向示范")
+                : Desk.tx("Teach a direction (optional)", "Teach a direction (optional)", "教學方向（選用）", "教學方向（選用）", "教学方向（可选）");
+            enabled: root.available;
+            selected: root.key-teaching-open;
+            activated => { if (root.available) { root.key-teaching-open = !root.key-teaching-open; } }
+        }
+        if root.key-teaching-open : VerticalLayout {
+            spacing: 6px;
+            Text {
+                text: Desk.tx("Focus the area below, then press Left or Right once without modifiers. Review the example before confirming. No keys are sent to the game.", "Focus the area below, then press Left or Right once without modifiers. Review the example before confirming. No keys are sent to the game.", "聚焦下方區域後，不按修飾鍵，實按一次向左或向右。檢閱後再確認。不會向遊戲送鍵。", "聚焦下方區域後，不按修飾鍵，實按一次向左或向右。檢閱後再確認。不會向遊戲送鍵。", "聚焦下方区域后，不按修饰键，实际按一次向左或向右。查看后再确认。不会向游戏发送按键。");
+                color: #a8bbc5;
+                font-size: 14px;
+                wrap: word-wrap;
+            }
+            Text {
+                text: Desk.tx("Enter a label and select a fresh single frame first. A direction suggestion needs two matching examples for both label and direction.", "Enter a label and select a fresh single frame first. A direction suggestion needs two matching examples for both label and direction.", "請先輸入標籤並選取新單張畫面。標籤及方向均需兩個相符示範才會提出方向建議。", "請先輸入標籤並選取新單張畫面。標籤及方向均需兩個相符示範才會提出方向建議。", "请先输入标签并选择新单帧。标签和方向均需两个相符示范才会提出方向建议。");
+                color: #a8bbc5;
+                font-size: 14px;
+                wrap: word-wrap;
+            }
+            // Recreate the focus target after expiry or confirmation; never retain a key.
+            if root.frame-usable && root.label-usable : key_capture := FocusScope {
+                min-height: max(52px, key_caption.preferred-height + 16px);
+                preferred-height: self.min-height;
+                accessible-role: button;
+                accessible-label: Desk.tx("Direction example input", "Direction example input", "方向示範輸入區", "方向示範輸入區", "方向示范输入区");
+                accessible-description: Desk.tx("Focus here and press Left or Right once to review an example.", "Focus here and press Left or Right once to review an example.", "聚焦後按一次向左或向右以檢閱示範。", "聚焦後按一次向左或向右以檢閱示範。", "聚焦后按一次向左或向右以查看示范。");
+                key-pressed(event) => {
+                    if (key_capture.has-focus && (event.text == Key.LeftArrow || event.text == Key.RightArrow)
+                        && !event.modifiers.alt && !event.modifiers.control
+                        && !event.modifiers.shift && !event.modifiers.meta) {
+                        if (!event.repeat && root.key-teaching-open && root.frame-usable && root.label-usable) {
+                            Desk.action(event.text == Key.LeftArrow ? "visual-key-left" : "visual-key-right", root.label-draft);
+                        }
+                        return accept;
+                    }
+                    if (key_capture.has-focus && (event.text == Key.Return || event.text == " ")) { return accept; }
+                    return reject;
+                }
+                Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    background: #101a21;
+                    border-width: key_capture.has-focus ? 2px : 1px;
+                    border-color: key_capture.has-focus ? #8eeaf1 : #354650;
+                    border-radius: 5px;
+                }
+                key_caption := Text {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: parent.height;
+                    text: key_capture.has-focus
+                        ? Desk.tx("Focused · press Left or Right", "Focused · press Left or Right", "已聚焦 · 按向左或向右", "已聚焦 · 按向左或向右", "已聚焦 · 按向左或向右")
+                        : Desk.tx("Focus here for Left or Right", "Focus here for Left or Right", "聚焦此處以按向左或向右", "聚焦此處以按向左或向右", "聚焦此处以按向左或向右");
+                    color: #eef5fa;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    width: parent.width;
+                    height: parent.height;
+                    clicked => { key_capture.focus(); }
                 }
             }
         }
@@ -264,7 +335,7 @@ export component VisualControls inherits VerticalLayout {
                 wrap: word-wrap;
             }
             Text {
-                text: Desk.tx("ZIP contains labels and numeric samples only. Export never overwrites a file.", "ZIP contains labels and numeric samples only. Export never overwrites a file.", "ZIP 僅含標籤與數值樣本。匯出不會覆寫檔案。", "ZIP 僅含標籤與數值樣本。匯出不會覆寫檔案。", "ZIP 仅含标签与数值样本。导出不会覆盖文件。");
+                text: Desk.tx("ZIP contains labels and numeric samples, including confirmed directions when used. Export never overwrites a file.", "ZIP contains labels and numeric samples, including confirmed directions when used. Export never overwrites a file.", "ZIP 包含標籤及數值樣本，使用方向教學時也包含已確認方向。匯出不會覆寫檔案。", "ZIP 包含標籤及數值樣本，使用方向教學時也包含已確認方向。匯出不會覆寫檔案。", "ZIP 包含标签和数值样本，使用方向教学时也包含已确认方向。导出不会覆盖文件。");
                 color: #a8bbc5;
                 font-size: 14px;
                 wrap: word-wrap;

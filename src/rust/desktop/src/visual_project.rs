@@ -1,9 +1,11 @@
 //! In-memory visual examples and explicitly confirmed, single-frame reading.
 //! OpenAI-Codex_SourceCode01
+//! OpenAI-Codex_VisualKeyControl
 
 use crate::{messages::tr, worker::Worker, Desk, DeskWindow};
 use serde_json::{json, Value};
 use slint::ComponentHandle;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 use std::time::{Duration, Instant};
@@ -148,6 +150,59 @@ fn uint(v: &Value, low: u64, high: u64) -> Option<u64> {
     v.as_u64().filter(|n| (low..=high).contains(n))
 }
 
+fn keyboard_direction(op: &str) -> Option<i64> {
+    match op {
+        "visual-key-left" => Some(-1),
+        "visual-key-right" => Some(1),
+        _ => None,
+    }
+}
+
+fn is_add(op: &str) -> bool {
+    op == "visual-add" || keyboard_direction(op).is_some()
+}
+
+// Stored examples contain numeric floats; booleans and all other values are rejected.
+fn keyboard_action(row: &Value) -> Option<i64> {
+    if row["input_source"].as_str() != Some("keyboard") { return None; }
+    let action = row["action"].as_f64()?;
+    if action == -1.0 { Some(-1) } else if action == 1.0 { Some(1) } else { None }
+}
+
+fn add_action_matches(row: &Value, op: &str) -> bool {
+    match keyboard_direction(op) {
+        Some(direction) => keyboard_action(row) == Some(direction),
+        None => op == "visual-add" && row["input_source"].as_str() == Some("no_action")
+            && row["action"].is_null(),
+    }
+}
+
+fn has_keyboard(rows: &[Value]) -> bool {
+    rows.iter().any(|row| keyboard_action(row).is_some())
+}
+
+fn direction_text(lang: i32, direction: i64) -> slint::SharedString {
+    if direction == -1 {
+        tr(lang, "Left", "Left", "向左", "向左", "向左")
+    } else {
+        tr(lang, "Right", "Right", "向右", "向右", "向右")
+    }
+}
+
+fn example_name(lang: i32, row: &Value, rows: &[Value]) -> slint::SharedString {
+    let id = row["example_id"].as_u64().unwrap_or(0);
+    let label = row["confirmed_label"].as_str().unwrap_or("");
+    let Some(direction) = keyboard_action(row) else { return format!("#{id} · {label}").into() };
+    let label_count = rows.iter().filter(|r| r["confirmed_label"].as_str() == Some(label)).count();
+    let key_count = rows.iter().filter(|r| r["confirmed_label"].as_str() == Some(label)
+        && keyboard_action(r) == Some(direction)).count();
+    let keyboard = tr(lang, "Keyboard", "Keyboard", "鍵盤", "鍵盤", "键盘");
+    let labels = tr(lang, "Label examples", "Label examples", "標籤樣本數", "標籤樣本數", "标签样本数");
+    let keys = tr(lang, "Keyboard examples", "Keyboard examples", "鍵盤樣本數", "鍵盤樣本數", "键盘样本数");
+    format!("#{id} · {label} · {keyboard}: {} · {labels}: {label_count} · {keys}: {key_count}",
+        direction_text(lang, direction)).into()
+}
+
 fn version_ok(v: &Value) -> bool {
     if v.is_null() { return true; }
     let Some(s) = v.as_str() else { return false };
@@ -191,7 +246,7 @@ fn examples_info(v: &Value) -> Option<(Vec<Value>, usize, bool)> {
         if !exact_keys(row, &["schema", "example_id", "feature", "label_id", "confirmed_label",
             "relative_time_ms", "segment_id", "action", "normalized_region", "input_source"])
             || row["schema"].as_str() != Some(EXAMPLE_SCHEMA) || !feature_ok(&row["feature"])
-            || !row["action"].is_null() || row["input_source"].as_str() != Some("no_action") { return None; }
+            || !(add_action_matches(row, "visual-add") || keyboard_action(row).is_some()) { return None; }
         let id = uint(&row["example_id"], 1, 2_147_483_647)?;
         let label_id = uint(&row["label_id"], 1, 2_147_483_647)?;
         let label = row["confirmed_label"].as_str()?;
@@ -235,6 +290,7 @@ enum Notice {
     Conflict,
     Insufficient,
     Supported { label: String, support: u64 },
+    KeyboardSupported { label: String, support: u64, direction: Option<(i64, u64)> },
 }
 
 fn notice_text(lang: i32, notice: &Notice) -> slint::SharedString {
@@ -257,11 +313,85 @@ fn notice_text(lang: i32, notice: &Notice) -> slint::SharedString {
         Notice::Unknown => tr(lang, "No supported label. Review the region and add independent examples.", "No supported label. Review the region and add independent examples.", "沒有可靠標籤。請檢查區域並新增獨立樣本。", "沒有可靠標籤。請檢查區域並新增獨立樣本。", "没有可靠标签。请检查区域并添加独立样本。"),
         Notice::Conflict => tr(lang, "Labels conflict. Review the examples and select a clear region.", "Labels conflict. Review the examples and select a clear region.", "標籤互相衝突。請檢查樣本並選取清晰區域。", "標籤互相衝突。請檢查樣本並選取清晰區域。", "标签互相冲突。请检查样本并选择清晰区域。"),
         Notice::Insufficient => tr(lang, "More independent examples are needed for each label.", "More independent examples are needed for each label.", "每個標籤都需要更多獨立樣本。", "每個標籤都需要更多獨立樣本。", "每个标签都需要更多独立样本。"),
+        Notice::KeyboardSupported { label, support, direction } => {
+            let labels = tr(lang, "Label support", "Label support", "標籤支持數", "標籤支持數", "标签支持数");
+            let actions = tr(lang, "Keyboard direction support", "Keyboard direction support",
+                "鍵盤方向支持數", "鍵盤方向支持數", "键盘方向支持数");
+            let direction = match direction {
+                Some((value, count)) => format!("{} ({count})", direction_text(lang, *value)),
+                None => tr(lang, "Not supported (0)", "Not supported (0)",
+                    "無足夠支持（0）", "無足夠支持（0）", "无足够支持（0）").to_string(),
+            };
+            format!("{label} · {labels}: {support} · {actions}: {direction}").into()
+        }
         Notice::Supported { label, support } => {
             let description = tr(lang, "Nearby examples before shape check", "Nearby examples before shape check",
                 "形狀檢查前的相近樣本", "形狀檢查前的相近樣本", "形状检查前的相近样本");
             format!("{label} · {description}: {support}").into()
         }
+    }
+}
+
+fn add_params(rows: &[Value], feature: &Value, region: Region, label: &str, op: &str) -> Value {
+    let mut params = json!({"examples": rows, "feature": feature, "region": region,
+        "label": label, "confirmed": true});
+    if let Some(direction) = keyboard_direction(op) {
+        params["input_source"] = json!("keyboard");
+        params["action"] = json!(direction);
+    }
+    params
+}
+
+fn read_params(rows: &[Value], feature: &Value, region: Region) -> Value {
+    let mut params = json!({"examples": rows, "feature": feature, "region": region, "confirmed": true});
+    if has_keyboard(rows) { params["action_source"] = json!("keyboard"); }
+    params
+}
+
+// The label and direction counts describe different subsets of the selected label.
+fn recognition_notice(result: &Value, rows: &[Value]) -> Option<Notice> {
+    let keyboard = has_keyboard(rows);
+    let keys: &[&str] = if keyboard {
+        &["status", "label", "support", "direction", "direction_support"]
+    } else {
+        &["status", "label", "support"]
+    };
+    if !exact_keys(result, keys) { return None; }
+    let status = result["status"].as_str()?;
+    let label = result["label"].as_str()?;
+    let support = uint(&result["support"], 0, rows.len() as u64)?;
+    let direction = if keyboard {
+        let count = uint(&result["direction_support"], 0, support)?;
+        if result["direction"].is_null() {
+            if count != 0 { return None; }
+            None
+        } else {
+            let value = result["direction"].as_i64()?;
+            if !matches!(value, -1 | 1) || count < 2 { return None; }
+            let matching = rows.iter().filter(|row| row["confirmed_label"].as_str() == Some(label)
+                && keyboard_action(row) == Some(value)).count() as u64;
+            if count > matching { return None; }
+            Some((value, count))
+        }
+    } else { None };
+    match status {
+        "supported" => {
+            let matching = rows.iter().filter(|row| row["confirmed_label"].as_str() == Some(label)).count() as u64;
+            if label.is_empty() || support < 2 || support > matching { return None; }
+            if keyboard {
+                Some(Notice::KeyboardSupported { label: label.to_owned(), support, direction })
+            } else {
+                Some(Notice::Supported { label: label.to_owned(), support })
+            }
+        }
+        "unknown" | "conflict" | "insufficient" if label.is_empty() && support == 0 && direction.is_none() => {
+            Some(match status {
+                "unknown" => Notice::Unknown,
+                "conflict" => Notice::Conflict,
+                _ => Notice::Insufficient,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -343,6 +473,7 @@ pub(super) struct VisualProject {
     ready: bool,
     dirty: bool,
     notice: Option<Notice>,
+    items_lang: Cell<Option<i32>>,
     revision: u64,
     scope: Option<Scope>,
     current: Option<VisualFrame>,
@@ -371,16 +502,11 @@ impl VisualProject {
         if desk.get_visual_fresh() != fresh { desk.set_visual_fresh(fresh); }
         if desk.get_visual_ready() != self.ready { desk.set_visual_ready(self.ready); }
         if desk.get_visual_dirty() != self.dirty { desk.set_visual_dirty(self.dirty); }
+        if items { self.items_lang.set(None); }
         if items || desk.get_visual_needed().is_empty() { self.refresh_language(ui); }
         if items {
             desk.set_visual_count(self.examples.len() as i32);
             desk.set_visual_labels(self.labels as i32);
-            let names: Vec<slint::SharedString> = self.examples.iter().map(|row| {
-                let id = row["example_id"].as_u64().unwrap_or(0);
-                let label = row["confirmed_label"].as_str().unwrap_or("");
-                format!("#{id} · {label}").into()
-            }).collect();
-            desk.set_visual_items(slint::ModelRc::new(slint::VecModel::from(names)));
         }
         if let Some([left, top, right, bottom]) = self.bounds {
             if desk.get_visual_left() != left as i32 { desk.set_visual_left(left as i32); }
@@ -398,6 +524,13 @@ impl VisualProject {
     pub(super) fn refresh_language(&self, ui: &DeskWindow) {
         let desk = ui.global::<Desk>();
         let lang = desk.get_lang();
+        // Keep the selected row intact when only the notice changes.
+        if self.items_lang.get() != Some(lang) {
+            let names: Vec<slint::SharedString> = self.examples.iter()
+                .map(|row| example_name(lang, row, &self.examples)).collect();
+            desk.set_visual_items(slint::ModelRc::new(slint::VecModel::from(names)));
+            self.items_lang.set(Some(lang));
+        }
         let result = self.notice.as_ref().map(|notice| notice_text(lang, notice)).unwrap_or_default();
         if desk.get_visual_result() != result { desk.set_visual_result(result); }
         let needed = needed_text(lang, &self.examples);
@@ -416,13 +549,13 @@ impl VisualProject {
 
     fn action_error(&self, op: &str, value: &str) -> Notice {
         match op {
-            "visual-add" if !label_ok(value) => Notice::LabelFormat,
-            "visual-add" if self.examples.len() >= MAX_EXAMPLES => Notice::Capacity,
+            op if is_add(op) && !label_ok(value) => Notice::LabelFormat,
+            op if is_add(op) && self.examples.len() >= MAX_EXAMPLES => Notice::Capacity,
             "visual-read" if !self.ready => Notice::NeedSamples,
             "visual-open" | "visual-export" if !absolute_zip(value) => Notice::PathRestricted,
             "visual-remove" => Notice::SelectSample,
             "visual-clear" | "visual-export" => Notice::NeedSamples,
-            "visual-add" | "visual-read" | "visual-bind" | "visual-select" => {
+            op if is_add(op) || matches!(op, "visual-read" | "visual-bind" | "visual-select") => {
                 if self.current.is_none() || (op != "visual-bind" && op != "visual-select" && !self.fresh()) {
                     Notice::SourceExpired
                 } else if self.region_here().is_none() {
@@ -532,14 +665,14 @@ impl VisualProject {
     }
 
     fn intent(&self, op: &str, value: &str) -> Intent {
-        let scoped = matches!(op, "visual-add" | "visual-read" | "visual-bind");
+        let scoped = is_add(op) || matches!(op, "visual-read" | "visual-bind");
         Intent { op: op.into(), value: value.into(), frame: if scoped { self.current.clone() } else { None },
             bounds: if scoped { self.bounds } else { None }, revision: self.revision }
     }
 
     fn valid_action(&self, op: &str, value: &str) -> bool {
         match op {
-            "visual-add" => label_ok(value) && self.examples.len() < MAX_EXAMPLES && self.fresh()
+            op if is_add(op) => label_ok(value) && self.examples.len() < MAX_EXAMPLES && self.fresh()
                 && self.region_here().is_some_and(|r| self.examples.is_empty() || (self.bound_here() && self.anchor_matches(r))),
             "visual-read" => value.is_empty() && self.ready && self.bound_here() && self.fresh()
                 && self.region_here().is_some_and(|r| self.anchor_matches(r)),
@@ -557,6 +690,12 @@ impl VisualProject {
         let desk = ui.global::<Desk>();
         let lang = desk.get_lang();
         let detail = match intent.op.as_str() {
+            "visual-key-left" | "visual-key-right" => tr(lang,
+                "Record the displayed keyboard direction with this label. No game input will be sent.",
+                "Record the displayed keyboard direction with this label. No game input will be sent.",
+                "將顯示的鍵盤方向與此標籤一同記錄，不會向遊戲傳送輸入。",
+                "將顯示的鍵盤方向與此標籤一同記錄，不會向遊戲傳送輸入。",
+                "将显示的键盘方向与此标签一同记录，不会向游戏发送输入。"),
             "visual-add" => tr(lang, "Add this label for the selected region of this single frame.",
                 "Add this label for the selected region of this single frame.",
                 "為此單幀所選區域新增此標籤。", "為此單幀所選區域新增此標籤。", "为此单帧所选区域添加此标签。"),
@@ -592,6 +731,8 @@ impl VisualProject {
                 let label = row["confirmed_label"].as_str().unwrap_or("");
                 text.push_str(&format!("\n#{id} · {label}"));
             }
+        } else if let Some(direction) = keyboard_direction(&intent.op) {
+            text.push_str(&format!("\n{} · {}", intent.value, direction_text(lang, direction)));
         } else if !intent.value.is_empty() {
             text.push_str(&format!("\n{}", intent.value));
         }
@@ -663,7 +804,7 @@ impl VisualProject {
         if self.armed.as_ref() != Some(&intent) { return None; }
         self.armed = None;
         match op {
-            "visual-add" | "visual-read" => {
+            op if is_add(op) || op == "visual-read" => {
                 let (Some(f), Some([l, t, r, b])) = (intent.frame.as_ref(), intent.bounds) else { return None };
                 let params = json!({"frame": f.frame, "width": f.width, "height": f.height,
                     "bounds": [l, t, r, b], "confirmed": true});
@@ -727,15 +868,14 @@ impl VisualProject {
         { return false; }
         let Some(request) = self.feature.take() else { return false };
         let feature = result["feature"].clone();
-        let params = if request.intent.op == "visual-add" {
+        let params = if is_add(&request.intent.op) {
             let label = request.intent.value.clone();
-            let params = json!({"examples": self.examples, "feature": feature, "region": region,
-                "label": label, "confirmed": true});
+            let params = add_params(&self.examples, &feature, region, &label, &request.intent.op);
             let kind = JobKind::Add { request, feature, region, label };
             if !self.submit("visual_add", params, kind) { self.fail(ui, false); return false; }
             return true;
         } else if request.intent.op == "visual-read" {
-            json!({"examples": self.examples, "feature": feature, "region": region, "confirmed": true})
+            read_params(&self.examples, &feature, region)
         } else { return false };
         if !self.submit("visual_recognize", params, JobKind::Read { request }) {
             self.fail(ui, false);
@@ -744,7 +884,7 @@ impl VisualProject {
         true
     }
 
-    fn add_result_matches(&self, rows: &[Value], feature: &Value, region: Region, label: &str) -> bool {
+    fn add_result_matches(&self, rows: &[Value], feature: &Value, region: Region, label: &str, op: &str) -> bool {
         if rows.len() != self.examples.len() + 1 || rows[..self.examples.len()] != self.examples[..] {
             return false;
         }
@@ -758,7 +898,7 @@ impl VisualProject {
         let old_label = self.examples.iter().find(|r| r["confirmed_label"].as_str() == Some(label))
             .and_then(|r| r["label_id"].as_u64());
         id > max_id && segment > max_segment && row["relative_time_ms"].as_u64() == Some(0)
-            && row["confirmed_label"].as_str() == Some(label) && &row["feature"] == feature
+            && add_action_matches(row, op) && row["confirmed_label"].as_str() == Some(label) && &row["feature"] == feature
             && old_label.map_or(label_id > max_label, |n| label_id == n)
             && read_region(&row["normalized_region"]).is_some_and(|r|
                 r.iter().zip(region).all(|(a, b)| (a - b).abs() <= 1e-12))
@@ -778,7 +918,7 @@ impl VisualProject {
         match job.kind {
             JobKind::Add { request, feature, region, label } => {
                 let Some((rows, labels, ready)) = Self::examples_reply(&result) else { return false };
-                if !self.add_result_matches(&rows, &feature, region, &label) { return false; }
+                if !self.add_result_matches(&rows, &feature, region, &label, &request.intent.op) { return false; }
                 let (Some(frame), Some(bounds)) = (request.intent.frame, request.intent.bounds) else { return false };
                 if !self.install(ui, rows, labels, ready, true) { return false; }
                 self.bound = Some((Scope::from(&frame), bounds));
@@ -787,26 +927,8 @@ impl VisualProject {
                 true
             }
             JobKind::Read { .. } => {
-                if !exact_keys(&result, &["status", "label", "support"]) { return false; }
-                let Some(status) = result["status"].as_str() else { return false };
-                let Some(label) = result["label"].as_str() else { return false };
-                let Some(support) = uint(&result["support"], 0, self.examples.len() as u64) else { return false };
-                match status {
-                    "supported" if support > 0 && self.examples.iter()
-                        .any(|r| r["confirmed_label"].as_str() == Some(label)) => {
-                        self.set_notice(ui, Notice::Supported { label: label.to_owned(), support });
-                    }
-                    "unknown" if label.is_empty() && support == 0 => {
-                        self.set_notice(ui, Notice::Unknown);
-                    }
-                    "conflict" if label.is_empty() && support == 0 => {
-                        self.set_notice(ui, Notice::Conflict);
-                    }
-                    "insufficient" if label.is_empty() && support == 0 => {
-                        self.set_notice(ui, Notice::Insufficient);
-                    }
-                    _ => return false,
-                }
+                let Some(notice) = recognition_notice(&result, &self.examples) else { return false };
+                self.set_notice(ui, notice);
                 true
             }
             JobKind::Remove { expected } => {
@@ -1026,6 +1148,122 @@ mod tests {
         assert_eq!(project.action_error("visual-add", ""), Notice::LabelFormat);
         assert_eq!(project.action_error("visual-export", "../bad.zip"), Notice::PathRestricted);
         assert_eq!(project.action_error("visual-read", ""), Notice::NeedSamples);
+    }
+
+    #[test]
+    fn keyboard_examples_require_exact_source_and_signed_numeric_action() {
+        let plain = row(1, 1, "Ready");
+        let mut key = row(2, 1, "Ready");
+        key["input_source"] = json!("keyboard");
+        key["action"] = json!(-1.0);
+        assert!(examples_info(&json!([plain.clone(), key.clone()])).is_some());
+        assert!(add_action_matches(&plain, "visual-add"));
+        assert!(!add_action_matches(&key, "visual-add"));
+        assert!(add_action_matches(&key, "visual-key-left"));
+        assert!(!add_action_matches(&key, "visual-key-right"));
+        for bad in [json!(true), json!(false), json!(0), json!(0.5), json!(null), json!("1")] {
+            let mut invalid = key.clone();
+            invalid["action"] = bad;
+            assert!(examples_info(&json!([invalid.clone()])).is_none());
+            assert!(!add_action_matches(&invalid, "visual-key-left"));
+        }
+        let mut invalid = key;
+        invalid["input_source"] = json!("mouse");
+        assert!(examples_info(&json!([invalid])).is_none());
+    }
+
+    #[test]
+    fn keyboard_list_keeps_labels_and_distinguishes_counts() {
+        let mut key = row(1, 1, "Ready");
+        key["input_source"] = json!("keyboard");
+        key["action"] = json!(-1.0);
+        let mut second = row(2, 1, "Ready");
+        second["input_source"] = json!("keyboard");
+        second["action"] = json!(1.0);
+        let rows = vec![key.clone(), second, row(3, 1, "Ready")];
+        for lang in 0..5 {
+            let name = example_name(lang, &key, &rows).to_string();
+            assert!(name.contains("Ready") && name.contains("3") && name.ends_with('1'));
+            let notice = Notice::KeyboardSupported { label: "Ready".into(), support: 3,
+                direction: Some((-1, 2)) };
+            let text = notice_text(lang, &notice).to_string();
+            assert!(text.contains("Ready") && text.contains('3') && text.ends_with("(2)"));
+        }
+        assert_eq!(example_name(0, &rows[2], &rows).to_string(), "#3 · Ready");
+    }
+
+    #[test]
+    fn keyboard_payloads_do_not_change_legacy_requests() {
+        let rows = vec![row(1, 1, "Ready")];
+        let feature = feature();
+        let region = [0.1, 0.1, 0.3, 0.3];
+        let plain = add_params(&rows, &feature, region, "Ready", "visual-add");
+        assert!(exact_keys(&plain, &["examples", "feature", "region", "label", "confirmed"]));
+        assert!(read_params(&rows, &feature, region).get("action_source").is_none());
+        for (op, direction) in [("visual-key-left", -1), ("visual-key-right", 1)] {
+            let params = add_params(&rows, &feature, region, "Ready", op);
+            assert_eq!(params["input_source"], json!("keyboard"));
+            assert_eq!(params["action"].as_i64(), Some(direction));
+            assert!(exact_keys(&params, &["examples", "feature", "region", "label",
+                "confirmed", "input_source", "action"]));
+        }
+        let mut mixed = rows;
+        let mut key = row(2, 1, "Ready");
+        key["input_source"] = json!("keyboard");
+        key["action"] = json!(1.0);
+        mixed.push(key);
+        assert_eq!(read_params(&mixed, &feature, region)["action_source"], json!("keyboard"));
+    }
+
+    #[test]
+    fn keyboard_read_checks_label_and_direction_support_separately() {
+        let mut rows = vec![row(1, 1, "Ready"), row(2, 1, "Ready"),
+            row(3, 1, "Ready"), row(4, 2, "Waiting"), row(5, 2, "Waiting")];
+        for row in &mut rows[..2] {
+            row["input_source"] = json!("keyboard");
+            row["action"] = json!(-1.0);
+        }
+        let good = json!({"status":"supported", "label":"Ready", "support":3,
+            "direction":-1, "direction_support":2});
+        assert_eq!(recognition_notice(&good, &rows), Some(Notice::KeyboardSupported {
+            label: "Ready".into(), support: 3, direction: Some((-1, 2))
+        }));
+        for (key, value) in [("direction", json!(true)), ("direction", json!(-1.0)),
+            ("direction", json!(1)), ("direction", json!(0)), ("direction_support", json!(3)),
+            ("direction_support", json!(true)), ("direction_support", json!(1)),
+            ("support", json!(1)), ("label", json!("Waiting"))] {
+            let mut bad = good.clone();
+            bad[key] = value;
+            assert!(recognition_notice(&bad, &rows).is_none(), "{key}");
+        }
+        let abstain = json!({"status":"supported", "label":"Ready", "support":3,
+            "direction":null, "direction_support":0});
+        assert!(recognition_notice(&abstain, &rows).is_some());
+        let unknown = json!({"status":"unknown", "label":"", "support":0,
+            "direction":null, "direction_support":0});
+        assert_eq!(recognition_notice(&unknown, &rows), Some(Notice::Unknown));
+        assert!(recognition_notice(&json!({"status":"supported", "label":"Ready", "support":3}), &rows).is_none());
+        assert!(recognition_notice(&good, &rows[2..]).is_none());
+    }
+
+    #[test]
+    fn keyboard_intents_share_all_frame_and_label_guards() {
+        let mut project = VisualProject::default();
+        project.current = Some(frame());
+        project.bounds = Some([20, 20, 80, 60]);
+        let intent = project.intent("visual-key-left", "Ready");
+        assert!(project.valid_action("visual-key-left", "Ready"));
+        assert!(project.valid_action("visual-key-right", "Ready"));
+        assert_ne!(intent.op, project.intent("visual-key-right", "Ready").op);
+        assert!(!project.valid_action("visual-key-left", " Ready"));
+        project.consumed = project.current.clone();
+        assert!(!project.valid_action("visual-key-left", "Ready"));
+        project.consumed = None;
+        project.bounds = Some([100, 20, 120, 60]);
+        assert!(!project.valid_action("visual-key-right", "Ready"));
+        project.bounds = Some([20, 20, 80, 60]);
+        project.revision += 1;
+        assert!(intent != project.intent("visual-key-left", "Ready"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 """Synthetic tests for the explicit local monitor contract.
 
-OpenAI-Codex_Monitor, OpenAI-Codex_VisualStill
+OpenAI-Codex_Monitor, OpenAI-Codex_VisualStill, OpenAI-Codex_FrameEmitter
 """
 
 from __future__ import annotations
@@ -373,6 +373,50 @@ class NativeMonitorTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     current.image.getpixel((0, 0))
                 self.assertEqual(len(backend.captures), 2)
+
+    def test_live_rgb_matches_legacy_masked_frame_and_does_not_retain_still(self):
+        self.sources()
+        self.authorize(region=[1, 1, 6, 4], masks=[[1, 0, 2, 2]])
+        legacy = self.monitor.handle("monitor_frame", {})
+        raw = self.monitor.handle("monitor_frame_rgb", {})
+        self.assertEqual((raw["width"], raw["height"]), (6, 4))
+        self.assertEqual(raw["frame"], legacy["frame"] + 1)
+        self.assertIs(type(raw["rgb"]), bytes)
+        self.assertEqual(raw["rgb"], bytes.fromhex(legacy["rgb"]))
+        self.assertEqual(raw["rgb"][3:9], bytes(6))
+        self.assertIsNone(self.monitor._still)
+        self.assertEqual(len(self.backends[-1].captures), 2)
+        self.assert_error("not_authorized", "monitor_visual_feature",
+                          self.feature_request(legacy))
+        self.assert_error("not_authorized", "monitor_frame_rgb", {})
+
+    def test_rgb_encoding_preserves_black_alpha_and_outward_masks(self):
+        for size in ((4, 2), (1000, 600)):
+            with self.subTest(size=size), Image.new("RGBA", size, (255, 10, 20, 128)) as image:
+                image.putpixel((0, 0), (255, 255, 255, 0))
+                masks = ((1, 0, 2, 1),)
+                legacy = monitor._encode_frame(image, masks, *size)
+                raw = monitor._encode_frame(image, masks, *size, raw=True)
+                self.assertEqual((raw["width"], raw["height"]),
+                                 (legacy["width"], legacy["height"]))
+                self.assertLessEqual(raw["width"], 960)
+                self.assertLessEqual(raw["height"], 540)
+                self.assertEqual(raw["rgb"], bytes.fromhex(legacy["rgb"]))
+                if size == (4, 2):
+                    self.assertEqual(raw["rgb"][:6], bytes(6))
+                    self.assertEqual(raw["rgb"][6:9], bytes((128, 5, 10)))
+
+    def test_rgb_requires_same_authority_and_empty_params(self):
+        self.assert_error("not_authorized", "monitor_frame_rgb", {})
+        self.sources()
+        self.authorize()
+        self.assert_error("invalid_request", "monitor_frame_rgb", {"retain": True})
+        self.assert_error("not_authorized", "monitor_frame_rgb", {})
+        self.sources()
+        self.authorize()
+        self.backends[-1].focus = None
+        self.assert_error("source_changed", "monitor_frame_rgb", {})
+        self.assertEqual(self.backends[-1].captures, [])
 
     def test_explicit_requests_only_and_stable_order(self):
         self.assertEqual(self.backends, [])

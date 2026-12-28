@@ -2,12 +2,13 @@
 //!
 //! OpenAI-Codex_native111_bridge
 //! OpenAI-Codex_native111_bridge_sync
+//! OpenAI-Codex_FrameWire
 
 use serde::Deserialize;
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -86,6 +87,7 @@ pub fn wait_for_engine_shutdown(timeout: Duration) -> bool {
 pub struct Reply {
     pub id: u64,
     pub result: Result<Value, String>,
+    pub frame_rgb: Option<Vec<u8>>,
 }
 
 struct Pending {
@@ -95,6 +97,7 @@ struct Pending {
     deadline: Instant,
     response_limit: usize,
     direction: Option<Arc<AtomicU8>>,
+    rgb: bool,
 }
 
 enum CommandMessage {
@@ -105,6 +108,7 @@ enum CommandMessage {
 
 trait Connection: Send {
     fn transact(&mut self, request: &Pending) -> Result<Value, String>;
+    fn take_frame_rgb(&mut self) -> Option<Vec<u8>> { None }
 }
 
 type Factory = Box<dyn FnMut() -> Result<Box<dyn Connection>, &'static str> + Send>;
@@ -118,6 +122,7 @@ pub struct Worker {
     active: Option<u64>,
     direction: Option<Arc<AtomicU8>>,
     transfer_apply: bool,
+    rgb_expected: Arc<AtomicU64>,
     next_id: u64,
     closed: bool,
 }
@@ -132,6 +137,7 @@ impl Default for Worker {
             active: None,
             direction: None,
             transfer_apply: false,
+            rgb_expected: Arc::new(AtomicU64::new(0)),
             next_id: 1,
             closed: false,
         }
@@ -171,13 +177,18 @@ impl Worker {
         if !valid_op(op) || !params.is_object() {
             return Err("invalid_request");
         }
+        let rgb = op == "monitor_frame_rgb";
+        if rgb && !params.as_object().is_some_and(|object| object.is_empty()) {
+            return Err("invalid_request");
+        }
         let id = self.next_id;
         let next = id.checked_add(1).ok_or("id_exhausted")?;
         let started = Instant::now();
         let bytes = encode_request(id, op, params)?;
         if self.sender.is_none() {
-            self.start(Box::new(|| {
-                PipeConnection::launch().map(|c| Box::new(c) as Box<dyn Connection>)
+            let rgb_expected = Arc::clone(&self.rgb_expected);
+            self.start(Box::new(move || {
+                PipeConnection::launch(Arc::clone(&rgb_expected)).map(|c| Box::new(c) as Box<dyn Connection>)
             }))?;
         }
         let timeout = operation_timeout(op);
@@ -189,6 +200,7 @@ impl Worker {
             deadline: started + timeout,
             response_limit: response_limit(op),
             direction: direction.clone(),
+            rgb,
         };
         self.sender.as_ref().ok_or("worker_unavailable")?
             .send(CommandMessage::Request(request))
@@ -221,7 +233,7 @@ impl Worker {
                     self.direction = None;
                     let code = if self.transfer_apply { "outcome_unknown" } else { "worker_unavailable" };
                     self.transfer_apply = false;
-                    return Some(Reply { id: active, result: Err(code.into()) });
+                    return Some(Reply { id: active, result: Err(code.into()), frame_rgb: None });
                 }
             }
         }
@@ -251,6 +263,7 @@ impl Worker {
             return;
         }
         self.token.store(true, Ordering::Release);
+        self.rgb_expected.store(0, Ordering::Release);
         if let Some(sender) = self.sender.as_ref() {
             let _ = sender.send(CommandMessage::Cancel(Arc::clone(&self.token)));
         }
@@ -304,7 +317,7 @@ fn supervise(
         if connection.as_ref().is_some_and(|(token, _)| !Arc::ptr_eq(token, &request.token)) {
             connection.take();
         }
-        let result = if Instant::now() >= request.deadline {
+        let mut result = if Instant::now() >= request.deadline {
             Err("request_timeout".into())
         } else {
             if connection.is_none() {
@@ -312,7 +325,7 @@ fn supervise(
                     Ok(engine) => connection = Some((Arc::clone(&request.token), engine)),
                     Err(code) => {
                         if !request.token.load(Ordering::Acquire) {
-                            let _ = replies.send(Reply { id: request.id, result: Err(code.into()) });
+                            let _ = replies.send(Reply { id: request.id, result: Err(code.into()), frame_rgb: None });
                         }
                         continue;
                     }
@@ -325,12 +338,18 @@ fn supervise(
             }
             connection.as_mut().expect("connection initialized").1.transact(&request)
         };
+        let frame_rgb = if request.rgb && result.is_ok() {
+            connection.as_mut().and_then(|(_, engine)| engine.take_frame_rgb())
+        } else { None };
+        if request.rgb && result.is_ok() && frame_rgb.is_none() {
+            result = Err("invalid_response".into());
+        }
         // A failed or cancelled exchange cannot leave a reusable pipe.
         if result.is_err() || request.token.load(Ordering::Acquire) {
             connection.take();
         }
         if !request.token.load(Ordering::Acquire)
-            && replies.send(Reply { id: request.id, result }).is_err()
+            && replies.send(Reply { id: request.id, result, frame_rgb }).is_err()
         {
             break;
         }
@@ -441,6 +460,10 @@ fn decode_reply(bytes: &[u8], expected: u64, limit: usize) -> Result<Result<Valu
 }
 
 fn read_frame<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, ()> {
+    read_delimited(reader, WORKSPACE_LIMIT)
+}
+
+fn read_delimited<R: BufRead>(reader: &mut R, limit: usize) -> Result<Vec<u8>, ()> {
     let mut frame = Vec::new();
     loop {
         let available = reader.fill_buf().map_err(|_| ())?;
@@ -449,7 +472,7 @@ fn read_frame<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, ()> {
         }
         let newline = available.iter().position(|&b| b == b'\n');
         let count = newline.unwrap_or(available.len());
-        if count > WORKSPACE_LIMIT.saturating_sub(frame.len()) {
+        if count > limit.saturating_sub(frame.len()) {
             return Err(());
         }
         frame.extend_from_slice(&available[..count]);
@@ -461,9 +484,96 @@ fn read_frame<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, ()> {
     }
 }
 
+const RGB_HEADER: &[u8] = b"!sp-rgb-v1";
+const RGB_HEADER_LIMIT: usize = 80;
+const RGB_LIMIT: usize = 1_555_200;
+const FRAME_MAX: u64 = (1u64 << 53) - 1;
+
+#[derive(Debug, PartialEq, Eq)]
+struct RgbFrame {
+    id: u64,
+    frame: u64,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WireFrame {
+    Line(Vec<u8>),
+    Rgb(RgbFrame),
+}
+
+fn positive_decimal(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+// Consume the one-use permit before allocating or reading any binary payload.
+fn read_wire_frame<R: BufRead>(reader: &mut R, expected: &AtomicU64) -> Result<WireFrame, ()> {
+    let first = *reader.fill_buf().map_err(|_| ())?.first().ok_or(())?;
+    if first != b'!' {
+        return read_frame(reader).map(WireFrame::Line);
+    }
+    let header = read_delimited(reader, RGB_HEADER_LIMIT)?;
+    if header.as_slice() == DIRECTION_FOCUS || header.as_slice() == DIRECTION_PRESS {
+        return Ok(WireFrame::Line(header));
+    }
+    let mut fields = header.split(|&byte| byte == b' ');
+    if fields.next() != Some(RGB_HEADER) { return Err(()); }
+    let id = positive_decimal(fields.next().ok_or(())?).ok_or(())?;
+    let frame = positive_decimal(fields.next().ok_or(())?).ok_or(())?;
+    let width = positive_decimal(fields.next().ok_or(())?).ok_or(())?;
+    let height = positive_decimal(fields.next().ok_or(())?).ok_or(())?;
+    let length = positive_decimal(fields.next().ok_or(())?).ok_or(())?;
+    if fields.next().is_some() || frame > FRAME_MAX || !(1..=960).contains(&width)
+        || !(1..=540).contains(&height) || length != width * height * 3
+        || length > RGB_LIMIT as u64
+    {
+        return Err(());
+    }
+    expected.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire).map_err(|_| ())?;
+    let mut pixels = vec![0; length as usize];
+    reader.read_exact(&mut pixels).map_err(|_| ())?;
+    let mut end = [0u8; 1];
+    reader.read_exact(&mut end).map_err(|_| ())?;
+    if end[0] != b'\n' { return Err(()); }
+    Ok(WireFrame::Rgb(RgbFrame { id, frame, width: width as u32, height: height as u32, pixels }))
+}
+
+// Hosted QA can exercise the exact wire reader without launching an engine.
+#[cfg(test)]
+pub(crate) fn decode_live_fixture(bytes: &[u8], id: u64) -> Option<Reply> {
+    if id == 0 { return None; }
+    let expected = AtomicU64::new(id);
+    let mut reader = std::io::Cursor::new(bytes);
+    let WireFrame::Rgb(frame) = read_wire_frame(&mut reader, &expected).ok()? else { return None };
+    if reader.position() != bytes.len() as u64 || expected.load(Ordering::Acquire) != 0 {
+        return None;
+    }
+    Some(Reply {
+        id,
+        result: Ok(serde_json::json!({"frame": frame.frame, "width": frame.width, "height": frame.height})),
+        frame_rgb: Some(frame.pixels),
+    })
+}
+
+struct RgbPermit {
+    expected: Arc<AtomicU64>,
+    id: u64,
+}
+
+impl Drop for RgbPermit {
+    fn drop(&mut self) {
+        let _ = self.expected.compare_exchange(self.id, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
 enum IoEvent {
     Written(bool),
-    Frame(Result<Vec<u8>, ()>),
+    Frame(Result<WireFrame, ()>),
 }
 
 struct OwnedChild {
@@ -490,10 +600,12 @@ struct PipeConnection {
     _child: OwnedChild,
     writes: mpsc::SyncSender<Vec<u8>>,
     events: mpsc::Receiver<IoEvent>,
+    rgb_expected: Arc<AtomicU64>,
+    frame_rgb: Option<Vec<u8>>,
 }
 
 impl PipeConnection {
-    fn launch() -> Result<Self, &'static str> {
+    fn launch(rgb_expected: Arc<AtomicU64>) -> Result<Self, &'static str> {
         let exe = std::env::current_exe().map_err(|_| "engine_unavailable")?;
         let dir = exe.parent().ok_or("engine_unavailable")?;
         #[cfg(windows)]
@@ -525,17 +637,18 @@ impl PipeConnection {
                 }
             }
         }).map_err(|_| "engine_unavailable")?;
+        let reader_expected = Arc::clone(&rgb_expected);
         thread::Builder::new().name("shadowplayer-engine-read".into()).spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
-                let frame = read_frame(&mut reader);
+                let frame = read_wire_frame(&mut reader, &reader_expected);
                 let failed = frame.is_err();
                 if events_tx.send(IoEvent::Frame(frame)).is_err() || failed {
                     break;
                 }
             }
         }).map_err(|_| "engine_unavailable")?;
-        Ok(Self { _child: owned, writes, events })
+        Ok(Self { _child: owned, writes, events, rgb_expected, frame_rgb: None })
     }
 }
 
@@ -543,7 +656,7 @@ impl PipeConnection {
 // At most one frame may wait for that acknowledgement.
 struct FrameOrder {
     write_pending: bool,
-    deferred: Option<Vec<u8>>,
+    deferred: Option<WireFrame>,
 }
 
 impl FrameOrder {
@@ -551,7 +664,7 @@ impl FrameOrder {
         Self { write_pending: true, deferred: None }
     }
 
-    fn accept(&mut self, event: IoEvent) -> Result<Option<Vec<u8>>, &'static str> {
+    fn accept(&mut self, event: IoEvent) -> Result<Option<WireFrame>, &'static str> {
         match event {
             IoEvent::Written(true) if self.write_pending => {
                 self.write_pending = false;
@@ -671,7 +784,10 @@ fn receive_frame(
 }
 
 impl Connection for PipeConnection {
+    fn take_frame_rgb(&mut self) -> Option<Vec<u8>> { self.frame_rgb.take() }
+
     fn transact(&mut self, request: &Pending) -> Result<Value, String> {
+        self.frame_rgb = None;
         // Unsolicited output, including a prior duplicate response, poisons the pipe.
         if !matches!(self.events.try_recv(), Err(mpsc::TryRecvError::Empty)) {
             return Err("invalid_response".into());
@@ -682,6 +798,14 @@ impl Connection for PipeConnection {
         if Instant::now() >= request.deadline {
             return Err("request_timeout".into());
         }
+        let _rgb_permit = if request.rgb {
+            if request.id == 0 || self.rgb_expected.compare_exchange(
+                0, request.id, Ordering::AcqRel, Ordering::Acquire,
+            ).is_err() { return Err("invalid_response".into()); }
+            Some(RgbPermit { expected: Arc::clone(&self.rgb_expected), id: request.id })
+        } else { None };
+        // Cancellation may race the permit installation.
+        if request.token.load(Ordering::Acquire) { return Err("cancelled".into()); }
         self.writes.try_send(request.bytes.clone()).map_err(|_| "pipe_error".to_string())?;
         let mut order = FrameOrder::new();
         let mut direction = request.direction.as_ref().map(|permit| {
@@ -698,7 +822,20 @@ impl Connection for PipeConnection {
             }
             match self.events.recv_timeout(TICK.min(deadline - now)) {
                 Ok(event) => {
-                    if let Some(bytes) = order.accept(event).map_err(str::to_owned)? {
+                    if let Some(frame) = order.accept(event).map_err(str::to_owned)? {
+                        if request.token.load(Ordering::Acquire) { return Err("cancelled".into()); }
+                        let bytes = match frame {
+                            WireFrame::Line(bytes) => bytes,
+                            WireFrame::Rgb(rgb) => {
+                                if !request.rgb || rgb.id != request.id {
+                                    return Err("invalid_response".into());
+                                }
+                                self.frame_rgb = Some(rgb.pixels);
+                                return Ok(serde_json::json!({
+                                    "frame": rgb.frame, "width": rgb.width, "height": rgb.height
+                                }));
+                            }
+                        };
                         match receive_frame(&bytes, request, &mut direction)? {
                             FrameAction::Send(answer) => {
                                 self.writes.try_send(answer.to_vec())
@@ -709,7 +846,11 @@ impl Connection for PipeConnection {
                                     deadline = Instant::now() + Duration::from_secs(30);
                                 }
                             }
-                            FrameAction::Complete(result) => return result,
+                            FrameAction::Complete(result) => {
+                                // A live success is binary only; JSON remains valid for errors.
+                                if request.rgb && result.is_ok() { return Err("invalid_response".into()); }
+                                return result;
+                            }
                         }
                     }
                 }
@@ -752,7 +893,7 @@ mod tests {
         worker.cancel();
         assert!(worker.busy());
         assert!(!worker.token.load(Ordering::Acquire));
-        sender.send(Reply { id: 1, result: Err("request_timeout".into()) }).unwrap();
+        sender.send(Reply { id: 1, result: Err("request_timeout".into()), frame_rgb: None }).unwrap();
         let reply = worker.poll().unwrap();
         assert_eq!(reply.result, Err("outcome_unknown".into()));
         assert!(!worker.busy());
@@ -766,6 +907,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             response_limit: RESPONSE_LIMIT,
             direction: permit,
+            rgb: false,
         }
     }
 
@@ -903,19 +1045,21 @@ mod tests {
             &request, &mut gate), Ok(FrameAction::Complete(Ok(_)))));
     }
 
+    fn line(bytes: &[u8]) -> WireFrame { WireFrame::Line(bytes.to_vec()) }
+
     #[test]
     fn pipe_order_accepts_flush_races_but_not_extra_frames_or_markers() {
         let mut order = FrameOrder::new();
-        assert_eq!(order.accept(IoEvent::Frame(Ok(DIRECTION_FOCUS.to_vec()))), Ok(None));
-        assert_eq!(order.accept(IoEvent::Written(true)), Ok(Some(DIRECTION_FOCUS.to_vec())));
+        assert_eq!(order.accept(IoEvent::Frame(Ok(line(DIRECTION_FOCUS)))), Ok(None));
+        assert_eq!(order.accept(IoEvent::Written(true)), Ok(Some(line(DIRECTION_FOCUS))));
         order.expect_write();
         assert_eq!(order.accept(IoEvent::Written(true)), Ok(None));
-        assert_eq!(order.accept(IoEvent::Frame(Ok(DIRECTION_PRESS.to_vec()))),
-            Ok(Some(DIRECTION_PRESS.to_vec())));
+        assert_eq!(order.accept(IoEvent::Frame(Ok(line(DIRECTION_PRESS)))),
+            Ok(Some(line(DIRECTION_PRESS))));
         order.expect_write();
-        assert_eq!(order.accept(IoEvent::Frame(Ok(b"{}".to_vec()))), Ok(None));
-        assert_eq!(order.accept(IoEvent::Frame(Ok(b"extra".to_vec()))), Err("pipe_error"));
-        assert_eq!(order.accept(IoEvent::Written(true)), Ok(Some(b"{}".to_vec())));
+        assert_eq!(order.accept(IoEvent::Frame(Ok(line(b"{}")))), Ok(None));
+        assert_eq!(order.accept(IoEvent::Frame(Ok(line(b"extra")))), Err("pipe_error"));
+        assert_eq!(order.accept(IoEvent::Written(true)), Ok(Some(line(b"{}"))));
         assert_eq!(order.accept(IoEvent::Written(true)), Err("pipe_error"));
         assert_eq!(order.accept(IoEvent::Written(false)), Err("pipe_error"));
         assert_eq!(order.accept(IoEvent::Frame(Err(()))), Err("pipe_error"));
@@ -1018,6 +1162,102 @@ mod tests {
         let mut oversized = vec![b'x'; WORKSPACE_LIMIT + 1];
         oversized.push(b'\n');
         assert!(read_frame(&mut Cursor::new(oversized)).is_err());
+    }
+
+    fn rgb_fixture(id: &str, frame: &str, width: &str, height: &str, length: &str, pixels: &[u8]) -> Vec<u8> {
+        let mut bytes = format!("!sp-rgb-v1 {id} {frame} {width} {height} {length}\n").into_bytes();
+        bytes.extend_from_slice(pixels);
+        bytes.push(b'\n');
+        bytes
+    }
+
+    #[test]
+    fn live_rgb_is_typed_bounded_and_preserves_all_bytes() {
+        let pixels = [0, b'\n', b'\r', 255, b'!', 0];
+        let bytes = rgb_fixture("7", "9007199254740991", "2", "1", "6", &pixels);
+        let reply = decode_live_fixture(&bytes, 7).unwrap();
+        assert_eq!(reply.id, 7);
+        assert_eq!(reply.result, Ok(json!({"frame": 9007199254740991u64, "width": 2, "height": 1})));
+        assert_eq!(reply.frame_rgb.as_deref(), Some(pixels.as_slice()));
+        assert!(decode_live_fixture(&bytes, 0).is_none());
+        assert!(decode_live_fixture(&bytes, 8).is_none());
+        for end in 0..bytes.len() {
+            assert!(decode_live_fixture(&bytes[..end], 7).is_none());
+        }
+        let mut extra = bytes.clone();
+        extra.extend_from_slice(b"{}\n");
+        assert!(decode_live_fixture(&extra, 7).is_none());
+        let mut wrong_end = bytes;
+        *wrong_end.last_mut().unwrap() = b'\r';
+        assert!(decode_live_fixture(&wrong_end, 7).is_none());
+    }
+
+    #[test]
+    fn live_rgb_rejects_bad_headers_before_reading_payload() {
+        for (id, frame, width, height, length) in [
+            ("0", "1", "1", "1", "3"), ("01", "1", "1", "1", "3"),
+            ("-1", "1", "1", "1", "3"), ("+1", "1", "1", "1", "3"),
+            ("18446744073709551616", "1", "1", "1", "3"),
+            ("1", "0", "1", "1", "3"), ("1", "9007199254740992", "1", "1", "3"),
+            ("1", "1", "0", "1", "3"), ("1", "1", "961", "1", "2883"),
+            ("1", "1", "1", "541", "1623"), ("1", "1", "1", "1", "2"),
+            ("1", "1", "1", "1", "03"), ("1", "1", "1", "1", "18446744073709551615"),
+        ] {
+            let bytes = rgb_fixture(id, frame, width, height, length, &[1, 2, 3]);
+            let mut reader = std::io::Cursor::new(bytes.as_slice());
+            assert!(read_wire_frame(&mut reader, &AtomicU64::new(1)).is_err());
+            assert!(reader.position() <= bytes.iter().position(|&byte| byte == b'\n').unwrap() as u64 + 1);
+        }
+        for header in [
+            b"!sp-rgb-v1 1 1 1 1 3 \n".as_slice(),
+            b"!sp-rgb-v1 1  1 1 1 3\n".as_slice(),
+            b"!sp-rgb-v1 1 1 1 1 3\r\n".as_slice(),
+            b"!sp-rgb-v2 1 1 1 1 3\n".as_slice(),
+        ] {
+            assert!(decode_live_fixture(header, 1).is_none());
+        }
+        let mut long = vec![b'!'; RGB_HEADER_LIMIT + 1];
+        long.push(b'\n');
+        assert!(decode_live_fixture(&long, 1).is_none());
+    }
+
+    #[test]
+    fn live_rgb_requires_one_live_id_and_never_accepts_json_success() {
+        let bytes = rgb_fixture("1", "1", "1", "1", "3", &[1, 2, 3]);
+        let expected = AtomicU64::new(0);
+        let mut reader = std::io::Cursor::new(bytes.as_slice());
+        assert!(read_wire_frame(&mut reader, &expected).is_err());
+        assert_eq!(reader.position(), b"!sp-rgb-v1 1 1 1 1 3\n".len() as u64);
+        expected.store(1, Ordering::Release);
+        let mut reader = std::io::Cursor::new(bytes.as_slice());
+        assert!(matches!(read_wire_frame(&mut reader, &expected), Ok(WireFrame::Rgb(_))));
+        assert_eq!(expected.load(Ordering::Acquire), 0);
+        let mut again = std::io::Cursor::new(bytes.as_slice());
+        assert!(read_wire_frame(&mut again, &expected).is_err());
+        let error = b"{\"id\":1,\"ok\":false,\"error\":\"cancelled\"}\n";
+        let mut reader = std::io::Cursor::new(error.as_slice());
+        let WireFrame::Line(line) = read_wire_frame(&mut reader, &expected).unwrap() else { panic!("expected JSON") };
+        assert_eq!(decode_reply(&line, 1, RESPONSE_LIMIT), Ok(Err("cancelled".into())));
+        assert!(decode_live_fixture(error, 1).is_none());
+        assert!(decode_live_fixture(b"{\"id\":1,\"ok\":true,\"result\":{}}\n", 1).is_none());
+    }
+
+    #[test]
+    fn live_rgb_cancel_and_permit_drop_revoke_the_reader() {
+        let mut worker = Worker::default();
+        worker.active = Some(1);
+        worker.rgb_expected.store(1, Ordering::Release);
+        let permit = RgbPermit { expected: Arc::clone(&worker.rgb_expected), id: 1 };
+        worker.cancel();
+        assert_eq!(worker.rgb_expected.load(Ordering::Acquire), 0);
+        let bytes = rgb_fixture("1", "1", "1", "1", "3", &[1, 2, 3]);
+        assert!(read_wire_frame(&mut std::io::Cursor::new(bytes), &worker.rgb_expected).is_err());
+        worker.rgb_expected.store(2, Ordering::Release);
+        drop(permit);
+        assert_eq!(worker.rgb_expected.load(Ordering::Acquire), 2);
+        drop(RgbPermit { expected: Arc::clone(&worker.rgb_expected), id: 2 });
+        assert_eq!(worker.rgb_expected.load(Ordering::Acquire), 0);
+        assert_eq!(worker.submit("monitor_frame_rgb", json!({"extra": true})), Err("invalid_request"));
     }
 
     struct Fake {
@@ -1229,6 +1469,7 @@ sys.stdout.buffer.flush()
             deadline,
             response_limit: RESPONSE_LIMIT,
             direction: Some(Arc::clone(&permit)),
+            rgb: false,
         };
         let mut worker = Worker::default();
         worker.active = Some(1);

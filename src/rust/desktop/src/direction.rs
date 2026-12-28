@@ -1,6 +1,7 @@
 //! One explicit direction confirmation and its bounded, non-retrying receipt.
 //! OpenAI-Codex_DirectionNative
 //! OpenAI-Codex_DirectionRevoke
+//! OpenAI-Codex_FrameWire
 
 use crate::messages::tr;
 use crate::worker::{Reply, Worker};
@@ -65,7 +66,7 @@ enum Outcome {
 }
 
 fn classify(id: u64, reply: Reply) -> Outcome {
-    if reply.id != id {
+    if reply.id != id || reply.frame_rgb.is_some() {
         return Outcome::Unknown;
     }
     let Ok(value) = reply.result else { return Outcome::Unknown };
@@ -303,7 +304,7 @@ mod tests {
 
     #[test]
     fn only_exact_receipts_are_reported() {
-        let reply = |id, result| Reply { id, result };
+        let reply = |id, result| Reply { id, result, frame_rgb: None };
         assert_eq!(classify(7, reply(7, Ok(json!({"status": "queued"})))), Outcome::Queued);
         assert_eq!(classify(7, reply(7, Ok(json!({"status": "rejected"})))), Outcome::Rejected);
         for value in [
@@ -314,5 +315,8 @@ mod tests {
         }
         assert_eq!(classify(7, reply(8, Ok(json!({"status": "queued"})))), Outcome::Unknown);
         assert_eq!(classify(7, reply(7, Err("private".into()))), Outcome::Unknown);
+        assert_eq!(classify(7, Reply {
+            id: 7, result: Ok(json!({"status": "queued"})), frame_rgb: Some(vec![0, 1, 2]),
+        }), Outcome::Unknown);
     }
 }

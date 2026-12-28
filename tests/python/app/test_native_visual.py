@@ -1,4 +1,4 @@
-"""Synthetic checks for local visual data. OpenAI-Codex_VisualNumbers."""
+"""Synthetic checks for local visual data. OpenAI-Codex_VisualNumbers, OpenAI-Codex_VisualKeyData."""
 
 from dataclasses import replace
 import hashlib
@@ -95,6 +95,100 @@ class NativeVisualTests(unittest.TestCase):
         conflict = self.add(conflict, self.vertical, "B")["examples"]
         self.assertEqual(self.recognize(conflict, self.vertical),
                          {"status": "conflict", "label": "", "support": 0})
+
+    def add_key(self, rows, descriptor, label, direction):
+        return self.call("visual_add", examples=rows, feature=descriptor, region=REGION,
+                         label=label, input_source="keyboard", action=direction)
+
+    def recognize_key(self, rows, descriptor):
+        return self.call("visual_recognize", examples=rows, feature=descriptor, region=REGION,
+                         action_source="keyboard")
+
+    def test_keyboard_pairs_and_exact_integer_actions(self):
+        params = {"examples": [], "feature": self.vertical, "region": REGION,
+                  "label": "Vertical", "confirmed": True}
+        for extra in ({"input_source": "keyboard"}, {"action": -1},
+                      {"input_source": "mouse", "action": -1},
+                      {"input_source": "no_action", "action": None},
+                      *({"input_source": "keyboard", "action": value}
+                        for value in (True, False, -1.0, 1.0, 0, None, "1", 2))):
+            with self.subTest(extra=extra), self.assertRaises(VisualError):
+                self.visual.handle("visual_add", {**params, **extra})
+        for direction in (-1, 1):
+            row = self.add_key([], self.vertical, "Vertical", direction)["examples"][0]
+            self.assertEqual(row["input_source"], "keyboard")
+            self.assertIs(type(row["action"]), float)
+            self.assertEqual(row["action"], float(direction))
+        for source, action in (("keyboard", 0), ("keyboard", True), ("keyboard", None),
+                               ("mouse", 1), ("unknown", None), ("no_action", 0)):
+            row = dict(self.add([], self.vertical, "Vertical")["examples"][0],
+                       input_source=source, action=action)
+            with self.subTest(source=source, action=action), self.assertRaises(VisualError):
+                self.recognize([row], self.vertical)
+        for source in (None, True, "mouse", "no_action", ""):
+            with self.subTest(source=source), self.assertRaises(VisualError):
+                self.call("visual_recognize", examples=[], feature=self.vertical,
+                          region=REGION, action_source=source)
+
+    def test_keyboard_support_is_separate_and_conflicts_abstain(self):
+        rows = []
+        for descriptor, label, direction in ((self.vertical, "Vertical", -1),
+                                             (self.vertical, "Vertical", -1),
+                                             (self.horizontal, "Horizontal", 1),
+                                             (self.horizontal, "Horizontal", 1)):
+            rows = self.add_key(rows, descriptor, label, direction)["examples"]
+        self.assertEqual(self.recognize_key(rows, self.vertical),
+                         {"status": "supported", "label": "Vertical", "support": 2,
+                          "direction": -1, "direction_support": 2})
+        self.assertEqual(self.recognize_key(rows, self.horizontal),
+                         {"status": "supported", "label": "Horizontal", "support": 2,
+                          "direction": 1, "direction_support": 2})
+        self.assertEqual(self.recognize(rows, self.vertical),
+                         {"status": "supported", "label": "Vertical", "support": 2})
+        rows = self.add(rows, self.vertical, "Vertical")["examples"]
+        self.assertEqual(self.recognize_key(rows, self.vertical)["direction_support"], 2)
+        rows = self.add_key(rows, self.vertical, "Vertical", 1)["examples"]
+        result = self.recognize_key(rows, self.vertical)
+        self.assertEqual((result["status"], result["label"], result["support"]),
+                         ("supported", "Vertical", 4))
+        self.assertEqual((result["direction"], result["direction_support"]), (None, 0))
+        self.assertIsNone(self.recognize_key(rows, self.other)["direction"])
+        self.assertEqual(self.recognize_key(rows[:3], self.vertical),
+                         {"status": "insufficient", "label": "", "support": 0,
+                          "direction": None, "direction_support": 0})
+
+    def test_keyboard_insufficient_and_label_conflict_do_not_infer_direction(self):
+        rows = self.add_key([], self.vertical, "A", -1)["examples"]
+        rows = self.add(rows, self.vertical, "A")["examples"]
+        rows = self.add(rows, self.horizontal, "B")["examples"]
+        rows = self.add(rows, self.horizontal, "B")["examples"]
+        self.assertEqual(self.recognize_key(rows, self.vertical),
+                         {"status": "supported", "label": "A", "support": 2,
+                          "direction": None, "direction_support": 0})
+        rows = self.add_key(rows, self.vertical, "C", 1)["examples"]
+        rows = self.add_key(rows, self.vertical, "C", 1)["examples"]
+        self.assertEqual(self.recognize_key(rows, self.vertical),
+                         {"status": "conflict", "label": "", "support": 0,
+                          "direction": None, "direction_support": 0})
+
+    def test_keyboard_visual_v6_round_trip_preserves_mixed_rows(self):
+        rows = self.add_key([], self.vertical, "Vertical", -1)["examples"]
+        rows = self.add_key(rows, self.vertical, "Vertical", -1)["examples"]
+        rows = self.add(rows, self.horizontal, "Horizontal")["examples"]
+        rows = self.add_key(rows, self.horizontal, "Horizontal", 1)["examples"]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder).absolute() / "keyboard.zip"
+            self.call("visual_export", path=str(path), examples=rows)
+            original = path.read_bytes()
+            loaded = self.call("visual_open", path=str(path))["examples"]
+            self.assertEqual(loaded, rows)
+            self.assertEqual([row["input_source"] for row in loaded],
+                             ["keyboard", "keyboard", "no_action", "keyboard"])
+            self.assertEqual([row["action"] for row in loaded], [-1.0, -1.0, None, 1.0])
+            self.assertEqual(self.recognize_key(loaded, self.vertical)["direction"], -1)
+            with self.assertRaises(VisualError):
+                self.call("visual_export", path=str(path), examples=loaded)
+            self.assertEqual(path.read_bytes(), original)
 
     def test_remove_exact_id_and_revalidate(self):
         rows = self.trained()

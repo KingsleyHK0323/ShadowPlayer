@@ -1,6 +1,6 @@
 """Explicit, local-only window monitoring for the native engine.
 
-OpenAI-Codex_Monitor, OpenAI-Codex_VisualStill
+OpenAI-Codex_Monitor, OpenAI-Codex_VisualStill, OpenAI-Codex_FrameEmitter
 """
 
 from __future__ import annotations
@@ -117,7 +117,7 @@ def _rectangle(value, width: int, height: int) -> tuple[int, int, int, int]:
     return x, y, x + w, y + h
 
 
-def _encode_frame(frame, masks, width: int, height: int) -> dict:
+def _encode_frame(frame, masks, width: int, height: int, *, raw=False) -> dict:
     from PIL import Image, ImageDraw
 
     if frame.size != (width, height):
@@ -145,7 +145,8 @@ def _encode_frame(frame, masks, width: int, height: int) -> dict:
         draw = ImageDraw.Draw(rgb)
         for x1, y1, x2, y2 in _project_masks(masks, width, height, out_width, out_height):
             draw.rectangle((x1, y1, x2 - 1, y2 - 1), fill=(0, 0, 0))
-        return {"width": out_width, "height": out_height, "rgb": rgb.tobytes().hex()}
+        pixels = rgb.tobytes()
+        return {"width": out_width, "height": out_height, "rgb": pixels if raw else pixels.hex()}
     finally:
         rgb.close()
 
@@ -310,7 +311,7 @@ class NativeMonitor:
         if check(target, (left, top, right, bottom), client_masks) is not True:
             raise MonitorError("source_changed")
 
-    def _read_frame(self, *, retain=False) -> dict:
+    def _read_frame(self, *, retain=False, raw=False) -> dict:
         self._clear_still()
         auth = self._authorization
         if auth is None:
@@ -325,7 +326,8 @@ class NativeMonitor:
             frame = _capture_masked(self._backend, auth.target, auth.rect, auth.masks)
             self._check(auth.target, auth.foreground)
             self._check_uncovered(auth.target, auth.rect, auth.masks)
-            result = _encode_frame(frame, auth.masks, auth.width, auth.height)
+            result = (_encode_frame(frame, auth.masks, auth.width, auth.height, raw=True) if raw
+                      else _encode_frame(frame, auth.masks, auth.width, auth.height))
             self._check(auth.target, auth.foreground)
             self._check_uncovered(auth.target, auth.rect, auth.masks)
         except MonitorError:
@@ -453,6 +455,8 @@ class NativeMonitor:
                     return self._authorize(params)
                 if op == "monitor_frame" and not params:
                     return self._read_frame()
+                if op == "monitor_frame_rgb" and not params:
+                    return self._read_frame(raw=True)
                 if op == "monitor_still" and not params:
                     return self._read_frame(retain=True)
                 if op == "monitor_visual_feature":

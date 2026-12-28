@@ -97,6 +97,7 @@ Snapshot 1.1.1 is an unpublished Rust/Slint candidate. Snapshot 1.1.0 remains th
 
 In **Teach**, select your inputs and bind each controller before starting. Choose its axis, direction hat or button pair. Start Signal Catch and provide fresh input before recording begins. After a pause, provide new input to resume. A release can record neutral when the source was previously held. Stop and train with at least 12 varied examples, then open **Imitate**.
 
+In **Teach**, review each selected device binding before starting. For an axis, open **Advanced calibration** to adjust its range, dead zone or one-way settings. **Reverse direction** changes the sign of movement. Apply the binding to use the changes, or discard the draft to keep the previous binding. Selected devices with unapplied changes cannot start a round or read a sample. <!-- OpenAI-Codex_native111_docs_j -->
 In **Learning data**, review the source of each example before exporting to a new ZIP. The opt-in v5 export retains exact per-row sources for the adopted model; older ZIPs remain readable. Loading a ZIP does not grant capture or input permission.
 
 Workspace edits remain drafts until saved. Save or discard them before switching or closing. In Game Monitor, use only the authorized source and a fresh frame for readback. Check for updates only with permission, then confirm the download and installer launch separately.
@@ -113,16 +114,16 @@ In **Settings**, allow automatic update checks only if you want them, or choose 
 
 ### Visual labels in Game Monitor
 
-For the unpublished 1.1.1 candidate, use a visible area you have permission to capture. Visual labels use local numeric features and your confirmed labels. They do not request AI services or send game input.
+For the unpublished 1.1.1 candidate, use a visible area you have permission to capture. Visual labels use local numeric features and your confirmed labels. The visual readout does not request AI services or send game input.
 
 1. Open **Game Monitor**, select the intended window and choose **Review permission**. Check the source, scope and masks before confirming. Stop or revoke access when finished.
 2. Open **Visual labels** and choose **Capture one frame**. Choose **Select area**, mark the same visible area each time and choose **Use visual area**. The area must be at least 16 × 16 pixels, at most 262,144 pixels in total, and clear of masks.
 3. Enter a label and choose **Review and add label**. Confirm the selected region and label. Capture a fresh frame for each example. Collect at least two examples for each of two labels at the same position.
-4. Capture a fresh frame and choose **Review readout**. A supported label includes its support count. Unknown or conflicting results need more clear, independent examples. No action is sent.
-5. Under **Manage labels and ZIP**, enter a full path to a new ZIP and choose **Export label ZIP**. Confirm the export. The visual-only v6 ZIP contains labels, bounded numeric features and region metadata, without image bytes or action demonstrations. Existing files are never overwritten. To reopen, choose **Open label ZIP**, review replacement of the current labels and link the imported labels to a newly authorized area before reading.
+4. To optionally teach a direction, open **Teach a direction** after entering a label and selecting a fresh frame. Focus the direction example input area in ShadowPlayer and press **Left** or **Right** once without modifiers. Review and confirm the example. A direction suggestion requires at least two matching keyboard examples agreeing on the label and direction. No keys are sent to the game by this teaching or readout flow.
+5. Capture a fresh frame and choose **Review readout**. A supported label includes its support count. A direction suggestion is read-only and requires fresh matching evidence. Unknown or conflicting results need more clear, independent examples.
+6. Under **Manage labels and ZIP**, enter a full path to a new ZIP and choose **Export label ZIP**. Confirm the export. The visual v6 ZIP can include confirmed keyboard directions with bounded numeric features and region metadata, without image bytes. Existing files are never overwritten. To reopen, choose **Open label ZIP**, review replacement of the current labels and link the imported labels to a newly authorized area before reading. Older visual examples without actions remain usable for label readout.
 
-Labels remain in memory until you export them. Watch for the unsaved-label warning before leaving or closing. Export first if you need to keep the labels. Loading a ZIP does not grant capture, AI or input permission. <!-- OpenAI-Codex_native111_docs_g -->
-
+Labels remain in memory until you export them. Watch for the unsaved-label warning before leaving or closing. Export first if you need to keep the labels. Loading a ZIP does not grant capture, AI or input permission. <!-- OpenAI-Codex_native111_docs_j -->
 ### Single direction and status details
 
 In **Game Monitor**, choose **List sources**, select the intended window and review permission. Stop any live preview, then choose **Capture one frame**. Open **Single direction** and select a direction to review. Check the window, direction and focus change in the prompt. Cancel is the default. Confirm only if you intend to send that one request while the frame is still valid.
@@ -141,7 +142,7 @@ In the native workspace, check the selected game folder and file before editing.
 
 In Teach, select and bind the intended input sources. Keyboard and pointer holds are tracked separately, and the shared pointer input cannot distinguish a mouse from a touchpad. Use the Home steps for first-run guidance and open status details for additional information. Review controls and permissions before starting an action.
 
-Update actions recheck the current local permission and profile identity before proceeding. Network checking, downloading and installer handoff still require their respective consent. A change in context can cancel a pending action. The synthetic frame-analysis measurements cover JSON decoding and analysis cost only. They exclude capture, I/O and display and do not establish game frame rate.
+Update actions recheck the current local permission and profile identity before proceeding. Network checking, downloading and installer handoff still require their respective consent. A change in context can cancel a pending action. The candidate carries bounded, masked RGB frame data through a local pipe for authorized live monitoring and analyzes it in the desktop. Synthetic comparisons measure JSON and RGB decoding and analysis cost only. They exclude capture, I/O and display and do not establish game frame rate or 360 Hz performance.
 
 These are candidate source changes. The 1.1.1 release, installation and upgrade acceptance, human usability, physical-device behavior and real-game performance remain unverified. AI assist remains Coming soon. <!-- OpenAI-Codex_native111_docs_f -->
 

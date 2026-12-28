@@ -6,6 +6,7 @@
 //! OpenAI-Codex_MonitorStatus
 //! OpenAI-Codex_DirectionIntegration
 //! OpenAI-Codex_DirectionRevocation
+//! OpenAI-Codex_FrameAnalysis
 
 use crate::cadence::{Cadence, Due, Rates, Stats};
 use crate::messages::tr;
@@ -257,27 +258,84 @@ fn nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn analyze(hex: &str, width: u32, height: u32, source: (u32, u32),
-    masks: &[Rect], previous: Option<&[u8]>, due: Due) -> Option<Analysis>
-{
+fn rgb_len(width: u32, height: u32, source: (u32, u32), masks: &[Rect]) -> Option<usize> {
     if width == 0 || height == 0 || width > 960 || height > 540
         || source.0 == 0 || source.1 == 0 || masks.len() > 64
         || masks.iter().any(|r| !r.valid(source.0, source.1))
     { return None; }
-    let bytes = (width as usize).checked_mul(height as usize)?.checked_mul(3)?;
+    (width as usize).checked_mul(height as usize)?.checked_mul(3)
+}
+
+// OpenAI-Codex_FrameAnalysis: preserve the legacy hex entry point for stills.
+fn analyze(hex: &str, width: u32, height: u32, source: (u32, u32),
+    masks: &[Rect], previous: Option<&[u8]>, due: Due) -> Option<Analysis>
+{
+    let bytes = rgb_len(width, height, source, masks)?;
     if hex.len() != bytes.checked_mul(2)? { return None; }
     let mut rgb = Vec::with_capacity(bytes);
     for pair in hex.as_bytes().chunks_exact(2) {
         rgb.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
     }
+    analyze_rgb(rgb, width, height, source, masks, previous, due)
+}
+
+// A span lies in one grid cell and on one side of the key boundary.
+fn span_cell(rgb: &[u8], previous: Option<&[u8]>, start: usize, end: usize) -> Cell {
+    let mut cell = Cell { pixels: ((end - start) / 3) as u64, ..Cell::default() };
+    if let Some(old) = previous {
+        for (pixel, prior) in rgb[start..end].chunks_exact(3).zip(old[start..end].chunks_exact(3)) {
+            let delta = pixel[0].abs_diff(prior[0])
+                .max(pixel[1].abs_diff(prior[1])).max(pixel[2].abs_diff(prior[2]));
+            cell.changed += if delta > 16 { 1 } else { 0 };
+            cell.intensity += u64::from(delta);
+        }
+    }
+    cell
+}
+
+fn add_cell(to: &mut Cell, cell: Cell) {
+    to.pixels += cell.pixels;
+    to.changed += cell.changed;
+    to.intensity += cell.intensity;
+}
+
+fn analyze_span(rgb: &[u8], previous: Option<&[u8]>, width: u32, y: u32,
+    mut x: u32, end: u32, cols: u32, row: usize, key_range: Option<(u32, u32)>,
+    key: &mut Cell, mut grid: Option<&mut [Cell]>)
+{
+    while x < end {
+        let mut right = end;
+        let col = if grid.is_some() {
+            let col = ((x + 1) * cols - 1) / width;
+            right = right.min((col + 1) * width / cols);
+            col as usize
+        } else { 0 };
+        let in_key = key_range.is_some_and(|(left, right)| x >= left && x < right);
+        if let Some((left, key_right)) = key_range {
+            if x < left { right = right.min(left); }
+            else if x < key_right { right = right.min(key_right); }
+        }
+        let start_byte = ((y * width + x) * 3) as usize;
+        let end_byte = ((y * width + right) * 3) as usize;
+        let cell = span_cell(rgb, previous, start_byte, end_byte);
+        if in_key { add_cell(key, cell); }
+        if let Some(ref mut cells) = grid { add_cell(&mut cells[row * cols as usize + col], cell); }
+        x = right;
+    }
+}
+
+fn analyze_rgb(mut rgb: Vec<u8>, width: u32, height: u32, source: (u32, u32),
+    masks: &[Rect], previous: Option<&[u8]>, due: Due) -> Option<Analysis>
+{
+    let bytes = rgb_len(width, height, source, masks)?;
+    if rgb.len() != bytes { return None; }
     let masks: Vec<_> = masks.iter().filter_map(|&r| projected_mask(r, source, (width, height))).collect();
-    let mut excluded = vec![false; (width * height) as usize];
+    // Preserve blacked-out previews while excluding masked pixels from counts.
     for r in &masks {
         for y in r.y..r.y + r.h {
-            let start = (y * width + r.x) as usize;
-            let end = start + r.w as usize;
-            excluded[start..end].fill(true);
-            rgb[start * 3..end * 3].fill(0);
+            let start = ((y * width + r.x) * 3) as usize;
+            let end = start + (r.w * 3) as usize;
+            rgb[start..end].fill(0);
         }
     }
     let previous = previous.filter(|p| p.len() == bytes);
@@ -286,44 +344,54 @@ fn analyze(hex: &str, width: u32, height: u32, source: (u32, u32),
     let mut grid = due.full.then(|| vec![Cell::default(); (cols * rows) as usize]);
     let mut key = Cell::default();
     let (x0, x1, y0, y1) = if due.full { (0, width, 0, height) }
-        else { (width / 4, width - width / 4, height / 4, height - height / 4) };
+        else if due.key { (width / 4, width - width / 4, height / 4, height - height / 4) }
+        else { (0, 0, 0, 0) };
     for y in y0..y1 {
-        for x in x0..x1 {
-            if excluded[(y * width + x) as usize] {
-                continue;
+        let row = (((y + 1) * rows - 1) / height) as usize;
+        let key_range = (due.key && y >= height / 4 && y < height - height / 4)
+            .then_some((width / 4, width - width / 4));
+        if masks.is_empty() {
+            analyze_span(&rgb, previous, width, y, x0, x1, cols, row, key_range,
+                &mut key, grid.as_deref_mut());
+            continue;
+        }
+        // Merge at most 64 row intervals without a full-frame exclusion bitmap.
+        let mut intervals = [(0u32, 0u32); 64];
+        let mut count = 0;
+        for r in &masks {
+            if y >= r.y && y < r.y + r.h {
+                intervals[count] = (r.x, r.x + r.w);
+                count += 1;
             }
-            let i = ((y * width + x) * 3) as usize;
-            let delta = previous.map_or(0, |p| {
-                (0..3).map(|c| rgb[i + c].abs_diff(p[i + c])).max().unwrap_or(0)
-            });
-            let cell = Cell { pixels: 1, changed: if delta > 16 { 1 } else { 0 }, intensity: u64::from(delta) };
-            // The key pass examines only the central half of the visible image.
-            if due.key && x >= width / 4 && x < width - width / 4
-                && y >= height / 4 && y < height - height / 4
-            {
-                key.pixels += cell.pixels;
-                key.changed += cell.changed;
-                key.intensity += cell.intensity;
+        }
+        intervals[..count].sort_unstable();
+        let mut cursor = x0;
+        for &(left, right) in &intervals[..count] {
+            if left >= x1 { break; }
+            if left > cursor {
+                analyze_span(&rgb, previous, width, y, cursor, left.min(x1), cols, row, key_range,
+                    &mut key, grid.as_deref_mut());
             }
-            if let Some(ref mut grid) = grid {
-                // Match half-open floor-boundary cells even for non-divisible sizes.
-                let col = (((x + 1) * cols - 1) / width).min(cols - 1);
-                let row = (((y + 1) * rows - 1) / height).min(rows - 1);
-                let g = &mut grid[(row * cols + col) as usize];
-                g.pixels += cell.pixels;
-                g.changed += cell.changed;
-                g.intensity += cell.intensity;
-            }
+            cursor = cursor.max(right).min(x1);
+            if cursor == x1 { break; }
+        }
+        if cursor < x1 {
+            analyze_span(&rgb, previous, width, y, cursor, x1, cols, row, key_range,
+                &mut key, grid.as_deref_mut());
         }
     }
     Some(Analysis { rgb: Arc::new(rgb), key, grid, compared: previous.is_some() })
 }
 
+enum FramePixels { Hex(String), Rgb(Vec<u8>) }
+
+
+
 struct Job {
     generation: u64,
     frame: u64,
     started_ns: u64,
-    hex: String,
+    pixels: FramePixels,
     size: (u32, u32),
     source: (u32, u32),
     masks: Vec<Rect>,
@@ -348,8 +416,13 @@ impl Analyzer {
             let (out, results) = mpsc::sync_channel(1);
             if std::thread::Builder::new().name("shadowplayer-monitor-analysis".into()).spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    let result = analyze(&job.hex, job.size.0, job.size.1, job.source,
-                        &job.masks, job.previous.as_deref().map(Vec::as_slice), job.due);
+                    let previous = job.previous.as_deref().map(Vec::as_slice);
+                    let result = match job.pixels {
+                        FramePixels::Hex(hex) => analyze(&hex, job.size.0, job.size.1, job.source,
+                            &job.masks, previous, job.due),
+                        FramePixels::Rgb(rgb) => analyze_rgb(rgb, job.size.0, job.size.1, job.source,
+                            &job.masks, previous, job.due),
+                    };
                     if out.send(Done { generation: job.generation, frame: job.frame,
                         started_ns: job.started_ns, due: job.due, result }).is_err() { break; }
                 }
@@ -492,7 +565,7 @@ impl Readers {
 }
 
 #[derive(Clone, Copy)]
-enum Request { Sources(u64), Authorize(u64), Frame(u64, u64), Visual(u64) }
+enum Request { Sources(u64), Authorize(u64), Frame(u64, u64, bool), Visual(u64) }
 
 struct Preview {
     generation: u64,
@@ -973,8 +1046,8 @@ impl Monitor {
         self.live = live;
         self.once = !live;
         ui.global::<Desk>().set_running(live);
-        let request = Request::Frame(self.generation, self.now());
-        let op = if live { "monitor_frame" } else { "monitor_still" };
+        let request = Request::Frame(self.generation, self.now(), live);
+        let op = if live { "monitor_frame_rgb" } else { "monitor_still" };
         if !self.submit(op, json!({}), request) {
             self.failed(ui);
         }
@@ -1017,7 +1090,7 @@ impl Monitor {
             if desk.get_page() != 1 || desk.get_confirming() || self.live || self.once
                 || self.busy() || self.request.is_some()
             { return true; }
-            if matches!(op, "visual-add" | "visual-read") && self.displayed_stamp.is_some()
+            if matches!(op, "visual-add" | "visual-read" | "visual-key-left" | "visual-key-right") && self.displayed_stamp.is_some()
                 && !still_available(self.displayed_stamp, self.consumed_still)
             {
                 Self::message(ui, MonitorText::VisualConsumed);
@@ -1028,7 +1101,7 @@ impl Monitor {
             if let Some(params) = self.visual.handle(ui, op, value, confirmed, frame.as_ref()) {
                 // The child may request one feature only after explicit confirmation.
                 let Some(frame) = frame else { self.visual.invalidate(ui); return true };
-                if !confirmed || !matches!(op, "visual-add" | "visual-read") {
+                if !confirmed || !matches!(op, "visual-add" | "visual-read" | "visual-key-left" | "visual-key-right") {
                     self.visual.invalidate(ui);
                     return true;
                 }
@@ -1224,7 +1297,10 @@ impl Monitor {
         if let Some(reply) = self.worker.poll() {
             if let Some((id, kind)) = self.request.take() {
                 if id != reply.id { self.failed(ui); return; }
-                let generation = match kind { Request::Sources(g) | Request::Authorize(g) | Request::Frame(g, _) | Request::Visual(g) => g };
+                let expects_rgb = matches!(kind, Request::Frame(_, _, true)) && reply.result.is_ok();
+                if reply.frame_rgb.is_some() != expects_rgb { self.failed(ui); return; }
+                let frame_rgb = reply.frame_rgb;
+                let generation = match kind { Request::Sources(g) | Request::Authorize(g) | Request::Frame(g, _, _) | Request::Visual(g) => g };
                 if generation == self.generation && desk.get_page() == 1 {
                     let Ok(mut value) = reply.result else { self.failed(ui); return };
                     match kind {
@@ -1269,7 +1345,7 @@ impl Monitor {
                                 _ => self.visual.invalidate(ui),
                             }
                         }
-                        Request::Frame(_, started_ns) => {
+                        Request::Frame(_, started_ns, live_request) => {
                             if !self.authorized || !(self.live || self.once) { return; }
                             let w = value.get("width").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
                             let h = value.get("height").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
@@ -1284,9 +1360,18 @@ impl Monitor {
                                 self.pending_visual = None;
                                 self.hide_reading_frame(ui);
                             }
-                            let hex = value.as_object_mut().and_then(|obj| obj.remove("rgb"))
-                                .and_then(|v| if let Value::String(s) = v { Some(s) } else { None });
-                            let Some(hex) = hex else { self.failed(ui); return };
+                            let pixels = if live_request {
+                                let Some(rgb) = frame_rgb else { self.failed(ui); return };
+                                if !value.as_object().is_some_and(|v| v.len() == 3)
+                                    || frame >= (1u64 << 53) || rgb.len() != (w as usize) * (h as usize) * 3
+                                { self.failed(ui); return; }
+                                FramePixels::Rgb(rgb)
+                            } else {
+                                let hex = value.as_object_mut().and_then(|obj| obj.remove("rgb"))
+                                    .and_then(|v| if let Value::String(s) = v { Some(s) } else { None });
+                                let Some(hex) = hex else { self.failed(ui); return };
+                                FramePixels::Hex(hex)
+                            };
                             if let Some(last) = self.last_frame {
                                 self.frame_gaps = self.frame_gaps.saturating_add(frame.saturating_sub(last).saturating_sub(1));
                             }
@@ -1303,7 +1388,7 @@ impl Monitor {
                                 let previous = self.previous.as_ref().filter(|(size, _)| *size == (w, h)
                                     && self.previous_started_ns.is_some_and(|t| frame_fresh(t, started_ns, self.once)))
                                     .map(|(_, rgb)| Arc::clone(rgb));
-                                let job = Job { generation: self.generation, frame, started_ns, hex, size: (w, h),
+                                let job = Job { generation: self.generation, frame, started_ns, pixels, size: (w, h),
                                     source, masks: self.scope.masks.clone(), previous, due };
                                 if !self.analyzer.submit(job) { self.failed(ui); return; }
                                 self.image_size = Some((w, h));
@@ -1384,8 +1469,8 @@ impl Monitor {
         if self.live && self.authorized && !self.busy() && self.request.is_none()
             && self.cadence.next_delay_ns(self.now()) == Some(0)
         {
-            let request = Request::Frame(self.generation, self.now());
-            if !self.submit("monitor_frame", json!({}), request) { self.failed(ui); }
+            let request = Request::Frame(self.generation, self.now(), true);
+            if !self.submit("monitor_frame_rgb", json!({}), request) { self.failed(ui); }
         }
     }
 }
@@ -1592,5 +1677,95 @@ mod reading_tests {
         assert!(readers.display(2, 11));
         assert!(readers.displayed.unwrap().serial > readers.bar_frame.unwrap());
         assert_eq!(readers.bar.read(&rgb, 40, 8, &[]), Ok(500));
+    }
+}
+
+// OpenAI-Codex_FrameAnalysis: compare against a per-pixel reference.
+#[cfg(test)]
+mod analysis_reference_tests {
+    use super::*;
+
+    fn reference(mut rgb: Vec<u8>, width: u32, height: u32, source: (u32, u32),
+        masks: &[Rect], previous: Option<&[u8]>, due: Due) -> (Vec<u8>, Cell, Option<Vec<Cell>>, bool)
+    {
+        let previous = previous.filter(|p| p.len() == rgb.len());
+        let cols = width.min(8);
+        let rows = height.min(6);
+        let mut grid = due.full.then(|| vec![Cell::default(); (cols * rows) as usize]);
+        let mut key = Cell::default();
+        for y in 0..height {
+            for x in 0..width {
+                let hidden = masks.iter().any(|r| {
+                    let left = u64::from(r.x) * u64::from(width) / u64::from(source.0);
+                    let top = u64::from(r.y) * u64::from(height) / u64::from(source.1);
+                    let right = (u64::from(r.x + r.w) * u64::from(width)
+                        + u64::from(source.0) - 1) / u64::from(source.0);
+                    let bottom = (u64::from(r.y + r.h) * u64::from(height)
+                        + u64::from(source.1) - 1) / u64::from(source.1);
+                    u64::from(x) >= left && u64::from(x) < right
+                        && u64::from(y) >= top && u64::from(y) < bottom
+                });
+                let i = ((y * width + x) * 3) as usize;
+                if hidden { rgb[i..i + 3].fill(0); continue; }
+                let delta = previous.map_or(0, |old| {
+                    (0..3).map(|c| rgb[i + c].abs_diff(old[i + c])).max().unwrap_or(0)
+                });
+                let cell = Cell { pixels: 1, changed: if delta > 16 { 1 } else { 0 },
+                    intensity: u64::from(delta) };
+                if due.key && x >= width / 4 && x < width - width / 4
+                    && y >= height / 4 && y < height - height / 4
+                { add_cell(&mut key, cell); }
+                if let Some(ref mut cells) = grid {
+                    let col = (0..cols).find(|&c| x >= c * width / cols && x < (c + 1) * width / cols).unwrap();
+                    let row = (0..rows).find(|&r| y >= r * height / rows && y < (r + 1) * height / rows).unwrap();
+                    add_cell(&mut cells[(row * cols + col) as usize], cell);
+                }
+            }
+        }
+        (rgb, key, grid, previous.is_some())
+    }
+
+    #[test]
+    fn raw_and_hex_match_pixel_reference_for_projected_overlapping_masks() {
+        let cases = [
+            (5, 3, (13, 11), vec![Rect { x: 1, y: 2, w: 5, h: 4 }, Rect { x: 4, y: 3, w: 5, h: 4 }]),
+            (17, 11, (30, 22), vec![Rect { x: 3, y: 1, w: 8, h: 9 }, Rect { x: 8, y: 4, w: 15, h: 12 }]),
+            (1, 1, (7, 9), vec![Rect { x: 6, y: 8, w: 1, h: 1 }]),
+            (9, 7, (9, 7), vec![]),
+        ];
+        for (width, height, source, masks) in cases {
+            let bytes = (width * height * 3) as usize;
+            let rgb: Vec<u8> = (0..bytes).map(|i| ((i * 37 + 19) % 256) as u8).collect();
+            let old: Vec<u8> = (0..bytes).map(|i| ((i * 13 + 2) % 256) as u8).collect();
+            let hex: String = rgb.iter().map(|b| format!("{b:02x}")).collect();
+            for previous in [None, Some(old.as_slice()), Some(&old[..1])] {
+                for due in [Due { key: true, full: true }, Due { key: true, full: false },
+                    Due { key: false, full: true }, Due::default()]
+                {
+                    let expected = reference(rgb.clone(), width, height, source, &masks, previous, due);
+                    let owned = rgb.clone();
+                    let address = owned.as_ptr();
+                    let raw = analyze_rgb(owned, width, height, source, &masks, previous, due).unwrap();
+                    assert_eq!(raw.rgb.as_ptr(), address);
+                    let legacy = analyze(&hex, width, height, source, &masks, previous, due).unwrap();
+                    for result in [raw, legacy] {
+                        assert_eq!(result.rgb.as_ref(), &expected.0);
+                        assert_eq!(result.key, expected.1);
+                        assert_eq!(result.grid, expected.2);
+                        assert_eq!(result.compared, expected.3);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_bad_dimensions_masks_and_rgb_length() {
+        let due = Due { key: true, full: true };
+        assert!(analyze_rgb(vec![0; 2], 1, 1, (1, 1), &[], None, due).is_none());
+        assert!(analyze_rgb(vec![0; 3], 0, 1, (1, 1), &[], None, due).is_none());
+        assert!(analyze_rgb(vec![0; 3], 1, 1, (0, 1), &[], None, due).is_none());
+        assert!(analyze_rgb(vec![0; 3], 1, 1, (1, 1), &[Rect { x: 1, y: 0, w: 1, h: 1 }], None, due).is_none());
+        assert!(analyze_rgb(vec![], 961, 1, (961, 1), &[], None, due).is_none());
     }
 }
