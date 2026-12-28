@@ -1,4 +1,5 @@
 # OpenAI-Codex
+# OpenAI-Codex_SourceCode01
 Set-StrictMode -Version Latest
 
 function Assert-GitHubHostedWindows {
@@ -103,6 +104,15 @@ function Get-ShadowPlayerRecoveryMsiPins {
         Length = [long]27680768
         Sha256 = '9c03aa6ac100a850a6c3666206223f2fe2fa7f18bbc8eedf5a6d1206e66d3ab8'
     }
+    [pscustomobject]@{
+        Version = '1.1.0'
+        ProductCode = '{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}'
+        ProductName = 'ShadowPlayer'
+        FileName = 'ShadowPlayer_1.1.0_x64_en-US.msi'
+        ResourceName = 'ShadowPlayer.Legacy110.msi'
+        Length = [long]28753920
+        Sha256 = 'a35265928fadafe6c6faaa51b659f4f818dc26e9578479bb89fd9562e38638a9'
+    }
 }
 
 function Read-ShadowPlayerManifest {
@@ -138,8 +148,8 @@ function Read-ShadowPlayerManifest {
     foreach ($requiredKey in @('schema','version','architecture','files')) {
         if (@($topKeys | Where-Object { $_ -ceq $requiredKey }).Count -ne 1) { throw 'The payload manifest uses incorrect field casing or omits a required field.' }
     }
-    if ([string]$manifest.schema -cne 'shadowplayer-windows-payload/1' -or [string]$manifest.version -cne '1.1.0' -or [string]$manifest.architecture -cne 'x64') {
-        throw 'The payload manifest must identify schema shadowplayer-windows-payload/1, version 1.1.0, and x64.'
+    if ([string]$manifest.schema -cne 'shadowplayer-windows-payload/1' -or [string]$manifest.version -cne '1.1.1' -or [string]$manifest.architecture -cne 'x64') {
+        throw 'The payload manifest must identify schema shadowplayer-windows-payload/1, version 1.1.1, and x64.'
     }
     if ($manifest.files -isnot [System.Collections.IList] -or $manifest.files -is [string] -or $manifest.files -is [System.Collections.IDictionary]) {
         throw 'The payload manifest files field must be a JSON array.'

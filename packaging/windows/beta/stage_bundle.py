@@ -8,8 +8,8 @@ import sys
 
 
 # OpenAI-Codex_SourceCode02
-DIST_NAME = "ShadowPlayer_1.1.0_x64"
-NOTICE_STAGE_NAME = "ShadowPlayer_1.1.0_x64_notices"
+DIST_NAME = "ShadowPlayer_1.1.1_x64"
+NOTICE_STAGE_NAME = "ShadowPlayer_1.1.1_x64_notices"
 MAX_COPY_BYTES = 2 * 1024 * 1024
 
 
@@ -93,3 +93,4 @@ if __name__ == "__main__":
 
 # OpenAI-Codex
 # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_snapshot111_identity

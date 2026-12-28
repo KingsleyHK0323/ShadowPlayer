@@ -67,10 +67,10 @@ def fixture():
         "draft": False, "prerelease": False, "assets": assets,
     }
     newer = deepcopy(release)
-    newer.update(id=99, tag_name="Snapshot-v1.1.0", name="Snapshot Version 1.1.0")
+    newer.update(id=99, tag_name="Snapshot-v1.1.1", name="Snapshot Version 1.1.1")
     for asset in newer["assets"]:
-        asset["name"] = asset["name"].replace("1.0.1", "1.1.0")
-        asset["browser_download_url"] = asset["browser_download_url"].replace("1.0.1", "1.1.0")
+        asset["name"] = asset["name"].replace("1.0.1", "1.1.1")
+        asset["browser_download_url"] = asset["browser_download_url"].replace("1.0.1", "1.1.1")
     responses = {
         verifier._RELEASES_API: json.dumps([newer, release]).encode("utf-8"),
         sums_url: sums, setup_url: setup,
@@ -240,9 +240,9 @@ class UnavailableUpdateBaselineTests(unittest.TestCase):
     def test_newer_available_release_does_not_change_historical_proof(self):
         _, responses, _ = fixture()
         newer = json.loads(responses[verifier._RELEASES_API])[0]
-        sums_url = verifier._DOWNLOAD_ROOT + "/Snapshot-v1.1.0/" + verifier._SUMS_NAME
+        sums_url = verifier._DOWNLOAD_ROOT + "/Snapshot-v1.1.1/" + verifier._SUMS_NAME
         sums = responses[verifier._DOWNLOAD_PREFIX + verifier._SUMS_NAME]
-        sums = sums.replace(b"1.0.1", b"1.1.0")
+        sums = sums.replace(b"1.0.1", b"1.1.1")
         for asset in newer["assets"]:
             if asset["name"] == verifier._SUMS_NAME:
                 asset.update(size=len(sums), digest="sha256:" + sha256(sums))
@@ -251,7 +251,7 @@ class UnavailableUpdateBaselineTests(unittest.TestCase):
         offer = updates.UpdateService(transport=current).check(
             "1.0.0", platform="windows", channel="snapshot", kind="setup", consent=True,
         )
-        self.assertEqual(offer.version, "1.1.0")
+        self.assertEqual(offer.version, "1.1.1")
         native = FakeTransport({verifier._RELEASES_API: releases})
         verifier._run_unavailable_proof(updates, native)
         self.assertEqual(native.calls, [verifier._RELEASES_API])

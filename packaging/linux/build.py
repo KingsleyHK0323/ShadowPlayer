@@ -6,6 +6,8 @@ from contextlib import ExitStack
 import gzip
 import hashlib
 import importlib.metadata
+import importlib.util
+import io
 import os
 from pathlib import Path, PurePosixPath
 import platform
@@ -21,8 +23,17 @@ import tempfile
 
 from dependencies import PINNED_WHEELS, PYTHON_VERSION
 
+# OpenAI-Codex_SourceCode04
+_guard_spec = importlib.util.spec_from_file_location(
+    "shadowplayer_linux_upgrade_guard", Path(__file__).with_name("upgrade_guard.py"),
+)
+if _guard_spec is None or _guard_spec.loader is None:
+    raise ImportError("The Linux upgrade guard is unavailable.")
+upgrade_guard = importlib.util.module_from_spec(_guard_spec)
+_guard_spec.loader.exec_module(upgrade_guard)
 
-VERSION = "1.1.0"
+
+VERSION = "1.1.1"
 PRODUCT_VERSION_LABEL = f"ShadowPlayer Snapshot v{VERSION}"
 ARCHITECTURE = "amd64"
 DEB_FILENAME = f"ShadowPlayer_{VERSION}_amd64.deb"
@@ -1843,7 +1854,24 @@ def _desktop_entry() -> bytes:
     return value.encode("utf-8")
 
 
-def _debian_package(app_root: Path, output_path: Path, work_root: Path) -> None:
+def _previous_deb_manifest():
+    """Read only the pinned original package supplied by the hosted build."""
+    try:
+        path = upgrade_guard.pinned_file(Path(os.environ["SHADOWPLAYER_PREVIOUS_DEB"]), "deb")
+        entries = upgrade_guard.read_deb_manifest(path)
+        upgrade_guard.pinned_file(path, "deb")
+        return entries
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        raise LinuxBuildError("The pinned previous Debian package could not be verified.") from None
+
+
+def _upgrade_guard_source() -> bytes:
+    return _read_regular(Path(__file__).with_name("upgrade_guard.py"), limit=128 * 1024)
+
+
+def _debian_package(app_root: Path, output_path: Path, work_root: Path, previous_manifest=None) -> None:
+    if not previous_manifest:
+        raise LinuxBuildError("A verified previous Debian package manifest is required.")
     package_root = work_root / "package-root"
     installed_root = package_root / "opt" / "shadowplayer"
     try:
@@ -1852,6 +1880,15 @@ def _debian_package(app_root: Path, output_path: Path, work_root: Path) -> None:
         raise LinuxBuildError("The Debian runtime payload could not be staged.") from None
     debian_control = package_root / "DEBIAN" / "control"
     debian_control.parent.mkdir()
+    guard_source = _upgrade_guard_source().decode("utf-8")
+    preinst = (
+        "#!/usr/bin/python3\n" + guard_source
+        + "\nimport sys\ntry:\n    deb_preinst(sys.argv[1:], " + repr(previous_manifest)
+        + ")\nexcept Exception:\n    print('ShadowPlayer installation stopped; "
+          "the existing installation was not approved for replacement.', file=sys.stderr)"
+          "\n    raise SystemExit(1)\n"
+    )
+    _write_exclusive(debian_control.parent / "preinst", preinst.encode("utf-8"), mode=0o755)
     dependency_workspace = work_root / "dependency-scan"
     dependency_workspace.mkdir()
     dependencies = _debian_dependencies(installed_root, dependency_workspace)
@@ -1871,6 +1908,7 @@ def _debian_package(app_root: Path, output_path: Path, work_root: Path) -> None:
         "Package: shadowplayer\n"
         f"Version: {VERSION}\n"
         f"Architecture: {ARCHITECTURE}\n"
+        "Pre-Depends: python3\n"
         "Maintainer: KingsleyHK0323 <kingsleygithub@outlook.com>\n"
         "Section: games\n"
         "Priority: optional\n"
@@ -1952,6 +1990,16 @@ def _write_tarball(app_root: Path, output_path: Path) -> None:
                     directory_info.gname = "root"
                     directory_info.mtime = 0
                     archive.addfile(directory_info)
+                    helper = _upgrade_guard_source() + (
+                        b'\nif __name__ == "__main__":\n    raise SystemExit(main_tar())\n'
+                    )
+                    helper_info = tarfile.TarInfo("ShadowPlayer/upgrade.py")
+                    helper_info.mode = 0o644
+                    helper_info.uid = helper_info.gid = 0
+                    helper_info.uname = helper_info.gname = "root"
+                    helper_info.mtime = 0
+                    helper_info.size = len(helper)
+                    archive.addfile(helper_info, io.BytesIO(helper))
                     for relative, path, kind, _size in entries:
                         member_name = "ShadowPlayer/" + relative
                         if not _safe_archive_name(member_name):
@@ -2022,6 +2070,7 @@ def _run_packager(source_root: Path, spec_dir: Path, commit: str,
     _require_build_tools()
     required = _required_inputs(source_root, spec_dir)
     _verify_pinned_distributions()
+    previous_manifest = _previous_deb_manifest()
     output_dir.mkdir(mode=0o755)
     with tempfile.TemporaryDirectory(prefix="shadowplayer-linux-build-", dir=runner_temp) as raw_work:
         work_root = Path(raw_work)
@@ -2055,7 +2104,7 @@ def _run_packager(source_root: Path, spec_dir: Path, commit: str,
         _write_exclusive(app_root / "LICENSE", license_data)
         _prepare_notices(app_root / "ThirdPartyNotices")
         _validate_payload(app_root, commit)
-        _debian_package(app_root, output_dir / DEB_FILENAME, work_root)
+        _debian_package(app_root, output_dir / DEB_FILENAME, work_root, previous_manifest)
         _write_tarball(app_root, output_dir / TAR_FILENAME)
     package_files = (output_dir / DEB_FILENAME, output_dir / TAR_FILENAME)
     lines = [f"{_sha256(path)}  {path.name}" for path in package_files]

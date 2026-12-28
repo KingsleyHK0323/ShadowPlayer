@@ -4,7 +4,7 @@ These checks inspect the integrated workflow and installer sources. Hosted
 installation remains responsible for exercising Windows Installer itself.
 """
 
-# OpenAI-Codex_SourceCode04
+# OpenAI-Codex_SourceCode04, OpenAI-Codex_snapshot111_qa
 
 import json
 from pathlib import Path
@@ -29,9 +29,20 @@ MSI_PINS = {
     ),
 }
 
+# OpenAI-Codex_snapshot111_qa: the published 1.1.0 baseline is separate from the two-file recovery archive.
+PUBLISHED_MSI_PINS = {
+    **MSI_PINS,
+    "110": (
+        "1.1.0",
+        "ShadowPlayer_1.1.0_x64_en-US.msi",
+        28753920,
+        "a35265928fadafe6c6faaa51b659f4f818dc26e9578479bb89fd9562e38638a9",
+    ),
+}
 SETUP_PINS = {
     "100": (27617336, "85894309e4244f8976af1a026dfc6efa164a10418754e9962e114c7aa349d245"),
     "101": (27695672, "d0e5cdebc3a0130d2b78f1d5b6f29137c78591b635af154f9950ea52849a1355"),
+    "110": (28777528, "36d4ef2cc40eefc25857ba4d3e9e766bce9d10028e237127c135195718f9439a"),
 }
 
 
@@ -61,7 +72,7 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
             offset = index + len(part)
 
     def test_original_msi_pins_agree_across_boundaries(self):
-        for number, (version, name, size, digest) in MSI_PINS.items():
+        for number, (version, name, size, digest) in PUBLISHED_MSI_PINS.items():
             with self.subTest(version=version):
                 self.assertIn(f"LEGACY_{number}_MSI_SHA256: '{digest}'", self.workflow)
                 self.assertIn(f"LEGACY_{number}_MSI_BYTES: '{size}'", self.workflow)
@@ -200,10 +211,45 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
                           "Assert-InstallerSourcePackage -SourceDirectory $missingSourceArchive")
         self.assertIn("Test-FreshOnlyRelatedProductRefusal", main)
 
-    def test_fresh_only_remains_explicit_and_full_mode_requires_both(self):
+    def test_110_scenarios_require_explicit_baseline_and_rollback_is_exe_only(self):
+        matrix = re.findall(
+            r"(?m)^\s+- \{ kind: (msi|exe), scenario: (v110-[a-z-]+) \}\s*$", self.workflow,
+        )
+        self.assertCountEqual(matrix, [
+            ("msi", "v110-upgrade"), ("exe", "v110-upgrade"),
+            ("msi", "v110-setup-upgrade"), ("exe", "v110-setup-upgrade"),
+            ("msi", "v110-missing-source-upgrade"), ("exe", "v110-missing-source-upgrade"),
+            ("exe", "v110-rollback"),
+        ])
+        for _, scenario in matrix:
+            with self.subTest(scenario=scenario):
+                self.assertIn(scenario, self.installed)
+        self.assertIn("($env:CANDIDATE_SCENARIO -ceq 'v110-rollback' -and $env:CANDIDATE_KIND -cne 'exe')", self.workflow)
+        self.assertIn("($isRollbackScenario -and $Kind -cne 'exe')", self.installed)
+        self.assertIn("PreviousMsiPath", self.installed)
+        self.assertIn("PreviousSetupPath", self.installed)
+        self.assertIn("LEGACY110", self.installed)
+        self.assertIn("{47DD1F1D-A22F-4F54-B5A1-E988830FD13F}", self.installed)
+        self.assertIn("{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}", self.installed)
+        baseline = self.step("Download pinned Snapshot 1.1.0 test baseline")
+        self.assertIn("startsWith(matrix.scenario, 'v110-')", baseline)
+        for kind in ("MSI", "SETUP"):
+            self.assertIn(f"$env:LEGACY_110_{kind}_SHA256", baseline)
+            self.assertIn(f"$env:LEGACY_110_{kind}_BYTES", baseline)
+        self.assertIn("'-PreviousMsiPath'", self.step("Test the selected installer in this disposable hosted runner"))
+        for evidence in (
+            "Assert-InstalledPayloadMatchesMsi", "$lockedFileError", "rollbackSeen=YES",
+            "$restoredCache -cne $cachePath", "Assert-SyntheticLearningSnapshotPreserved",
+            "SHADOWPLAYER_V110_ROLLBACK_OK kind=exe",
+        ):
+            self.assertIn(evidence, self.installed)
+        self.assertIn("Test-UnknownRelatedUpgradeRefusal", self.installed)
+
+    def test_fresh_only_remains_explicit_and_full_mode_requires_all(self):
         self.assertIn("DefaultParameterSetName = 'Upgrade'", self.build)
         self.assertIn("ParameterSetName = 'Upgrade')][string]$PreviousMsiPath", self.build)
         self.assertIn("ParameterSetName = 'Upgrade')][string]$PreviousSnapshotMsiPath", self.build)
+        self.assertIn("ParameterSetName = 'Upgrade')][string]$Previous110MsiPath", self.build)
         self.assertIn("ParameterSetName = 'Fresh')][switch]$FreshOnly", self.build)
         self.assertIn("if (-not $isFreshOnly) { $recoveryPins = @(Get-ShadowPlayerRecoveryMsiPins) }", self.build)
         self.assertIn("Assert-RecoveryMsiBytes", self.build)
@@ -215,4 +261,5 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
         full = self.step("Build the onedir payload and validate its manifest")
         self.assertIn("-PreviousMsiPath", full)
         self.assertIn("-PreviousSnapshotMsiPath", full)
+        self.assertIn("-Previous110MsiPath", full)
         self.assertNotIn("-FreshOnly", full)

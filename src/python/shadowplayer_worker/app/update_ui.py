@@ -62,8 +62,21 @@ _OFFER_DETAILS = (
 )
 
 
+# OpenAI-Codex_SourceCode02: warn before the 1.1.1 installer is opened.
+_UPGRADE_111_WARNING = (
+    "This upgrade replaces the verified older ShadowPlayer program. After a successful upgrade, confirm on first start whether to remove verified old ShadowPlayer data "
+    "for this account. Back up your learning data and settings before installing. No backup is created automatically."
+)
+
+
 # Each row is en-US, en-GB, zh-HK, zh-TW, zh-CN.
 MESSAGES = {
+    # OpenAI-Codex_SourceCode02
+    _UPGRADE_111_WARNING: (
+        _UPGRADE_111_WARNING, _UPGRADE_111_WARNING,
+        "此升級會取代已核實的舊 ShadowPlayer 程式。升級成功後，首次啟動時請確認是否移除本帳戶已核實的舊 ShadowPlayer 資料。安裝前請備份學習資料及設定。程式不會自動備份。",
+        "此升級會取代已驗證的舊 ShadowPlayer 程式。升級成功後，首次啟動時請確認是否移除此帳戶已驗證的舊 ShadowPlayer 資料。安裝前請備份學習資料與設定。程式不會自動備份。",
+        "此升级会替换已验证的旧 ShadowPlayer 程序。升级成功后，首次启动时请确认是否移除此账户已验证的旧 ShadowPlayer 数据。安装前请备份学习数据和设置。程序不会自动备份。"),
     _UPDATE_NETWORK_BUSY: (
         _UPDATE_NETWORK_BUSY,
         _UPDATE_NETWORK_BUSY,
@@ -625,6 +638,8 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
         code = locale_code()
         details = translate(_OFFER_DETAILS, code).format(*offer_details(offer))
         message = f"{details}\n\n{translate(question, code)}"
+        if action in ("Download", "Open installer") and offer.tag == "Snapshot-v1.1.1":
+            message = f"{details}\n\n{translate(_UPGRADE_111_WARNING, code)}\n\n{translate(question, code)}"
         return modal(lambda: _ask_package_confirmation(
             window, translate("Software updates", code), message,
             action_text=translate(action, code), no_text=translate("No", code),

@@ -21,7 +21,7 @@ from shadowplayer_worker.privacy.verified_storage import write_verified_exclusiv
 NOTICE_VERSION = "2026-12-16-r1"
 NOTICE_LAST_UPDATED = "2026-12-16"
 # OpenAI-Codex_SourceCode01, OpenAI-Codex_SourceCode03, OpenAI-Codex_SourceCode05
-PRODUCT_VERSION_LABEL = "ShadowPlayer Snapshot v1.1.0"
+PRODUCT_VERSION_LABEL = "ShadowPlayer Snapshot v1.1.1"
 DEVELOPMENT_BUILD_LABEL = "Development build from source checkout"
 ACCEPTANCE_BUILD_LABEL = "Acceptance build"
 BUILD_SOURCE_UNVERIFIED_LABEL = "Build source not verified"
@@ -402,3 +402,4 @@ def _storage_path_disclosure(filename: str) -> str:
 
 # Signature: OpenAI-Codex_LinuxData
 # Signature: OpenAI-Codex_LinuxCore
+# OpenAI-Codex_snapshot111_identity

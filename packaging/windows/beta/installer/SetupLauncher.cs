@@ -15,9 +15,16 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("ShadowPlayer Setup")]
 [assembly: AssemblyCompany("KingsleyHK0323")]
 [assembly: AssemblyProduct("ShadowPlayer")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
-[assembly: AssemblyInformationalVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
+[assembly: AssemblyInformationalVersion("1.1.1.0")]
+
+#if MSI_PREFLIGHT
+internal static class ShadowPlayerMsiPreflight
+{
+    private static int Main() { return SetupLauncher.RunMsiPreflight(); }
+}
+#endif
 
 internal static class SetupLauncher
 {
@@ -32,10 +39,10 @@ internal static class SetupLauncher
     private sealed class FreshOnlyRelatedProductException : Exception { }
 #endif
     private const string UpgradeCode = "{4A5315AC-1648-50E0-A775-EA9B27AE5C70}";
-    private const string CurrentProductCode = "{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}";
+    private const string CurrentProductCode = "{47DD1F1D-A22F-4F54-B5A1-E988830FD13F}";
     private const string CurrentPackageCode = "@@CURRENT_MSI_PACKAGE_CODE@@";
-    private const string CurrentProductVersion = "1.1.0";
-    private const string CurrentMsiFileName = "ShadowPlayer_1.1.0_x64_en-US.msi";
+    private const string CurrentProductVersion = "1.1.1";
+    private const string CurrentMsiFileName = "ShadowPlayer_1.1.1_x64_en-US.msi";
     private const string ExpectedPublisher = "KingsleyHK0323";
     private const uint UserUnmanagedContext = 2;
     private const uint MsiErrorSuccess = 0;
@@ -58,6 +65,11 @@ internal static class SetupLauncher
         "1.0.1", "ShadowPlayer", "ShadowPlayer_1.0.1_x64_en-US.msi",
         "ShadowPlayer.Legacy101.msi", 27680768L,
         "9c03aa6ac100a850a6c3666206223f2fe2fa7f18bbc8eedf5a6d1206e66d3ab8");
+    private static readonly RecoveryMsi Legacy110 = new RecoveryMsi(
+        "{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}", "@@LEGACY110_PACKAGE_CODE@@",
+        "1.1.0", "ShadowPlayer", "ShadowPlayer_1.1.0_x64_en-US.msi",
+        "ShadowPlayer.Legacy110.msi", 28753920L,
+        "a35265928fadafe6c6faaa51b659f4f818dc26e9578479bb89fd9562e38638a9");
 #endif
     private const string CurrentMsiSourceFailureMessage =
         "Setup could not verify its installer source. Keep the existing ShadowPlayer installation and data in place and contact support before retrying.";
@@ -188,10 +200,17 @@ internal static class SetupLauncher
         {
             if (!Environment.Is64BitOperatingSystem || !IsWindows10OrLater())
             {
-                ShowMessage("ShadowPlayer Snapshot v1.1.0 requires 64-bit Windows 10 or later.", "Unsupported Windows version", MessageBoxIcon.Error, silent); // OpenAI-Codex_SourceCode01
+                ShowMessage("ShadowPlayer Snapshot v1.1.1 requires 64-bit Windows 10 or later.", "Unsupported Windows version", MessageBoxIcon.Error, silent); // OpenAI-Codex_SourceCode01
                 return UnsupportedOperatingSystem;
             }
 
+            if (!silent && MessageBox.Show(
+                "Back up any ShadowPlayer data you want to keep before installing. An eligible previous version will be replaced. Choose Cancel to leave it unchanged.",
+                "ShadowPlayer Setup", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.OK)
+            {
+                return 1602;
+            }
             RecoveryMsi legacy = SelectRecoveryMsi();
             string setupPath = Assembly.GetExecutingAssembly().Location;
             temporaryDirectory = CreateUniqueDirectory(Path.GetTempPath(), "ShadowPlayerSetup-");
@@ -344,6 +363,23 @@ internal static class SetupLauncher
         }
     }
 
+#if MSI_PREFLIGHT
+    internal static int RunMsiPreflight()
+    {
+        try
+        {
+#if FRESH_ONLY
+            if (SelectRecoveryMsi() != null) { return 1; }
+#else
+            RecoveryMsi legacy = SelectRecoveryMsi();
+            if (legacy != null) { VerifyDirectMsiSource(legacy); }
+#endif
+            return 0;
+        }
+        catch (Exception) { return 1; }
+    }
+#endif
+
     private static bool IsWindows10OrLater()
     {
         var version = new RtlOsVersionInfo();
@@ -417,6 +453,7 @@ internal static class SetupLauncher
         uint first = MsiEnumRelatedProductsW(UpgradeCode, 0, 0, productCode);
         if (first == MsiErrorNoMoreItems)
         {
+            VerifyUninstallRegistrations(null);
             return null;
         }
         if (first != MsiErrorSuccess
@@ -427,6 +464,7 @@ internal static class SetupLauncher
         }
 
         string registeredProduct = productCode.ToString();
+        VerifyUninstallRegistrations(registeredProduct);
         if (string.Equals(registeredProduct, CurrentProductCode, StringComparison.OrdinalIgnoreCase))
         {
             VerifyInstalledProduct(CurrentProductCode, CurrentPackageCode, CurrentProductVersion, "ShadowPlayer");
@@ -450,6 +488,10 @@ internal static class SetupLauncher
         else if (string.Equals(registeredProduct, Legacy101.ProductCode, StringComparison.OrdinalIgnoreCase))
         {
             legacy = Legacy101;
+        }
+        else if (string.Equals(registeredProduct, Legacy110.ProductCode, StringComparison.OrdinalIgnoreCase))
+        {
+            legacy = Legacy110;
         }
         if (legacy == null)
         {
@@ -509,6 +551,72 @@ internal static class SetupLauncher
         return value.ToString();
     }
 
+    // Reject ambiguous registrations without changing registry data or inspecting user folders.
+    private static void VerifyUninstallRegistrations(string expectedProduct)
+    {
+        foreach (Microsoft.Win32.RegistryHive hive in new[] {
+            Microsoft.Win32.RegistryHive.CurrentUser, Microsoft.Win32.RegistryHive.LocalMachine })
+        {
+            foreach (Microsoft.Win32.RegistryView view in new[] {
+                Microsoft.Win32.RegistryView.Registry64, Microsoft.Win32.RegistryView.Registry32 })
+            {
+                using (Microsoft.Win32.RegistryKey root = Microsoft.Win32.RegistryKey.OpenBaseKey(hive, view))
+                using (Microsoft.Win32.RegistryKey uninstall = root.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Uninstall", false))
+                {
+                    if (uninstall == null) { continue; }
+                    foreach (string name in uninstall.GetSubKeyNames())
+                    {
+                        using (Microsoft.Win32.RegistryKey entry = uninstall.OpenSubKey(name, false))
+                        {
+                            if (entry == null) { throw new InvalidOperationException(RelatedProductFailureMessage); }
+                            string displayName = entry.GetValue("DisplayName", null,
+                                Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+                            if (string.IsNullOrEmpty(displayName) ||
+                                !(string.Equals(displayName, "ShadowPlayer", StringComparison.OrdinalIgnoreCase) ||
+                                  displayName.StartsWith("ShadowPlayer ", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                continue;
+                            }
+                            if (hive != Microsoft.Win32.RegistryHive.CurrentUser ||
+                                string.IsNullOrEmpty(expectedProduct) ||
+                                !string.Equals(name, expectedProduct, StringComparison.OrdinalIgnoreCase))
+                            {
+                                throw new InvalidOperationException(RelatedProductFailureMessage);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+#if !FRESH_ONLY
+    // Direct MSI launches cannot restore missing sources. Fail before the MSI transaction starts.
+    private static void VerifyDirectMsiSource(RecoveryMsi legacy)
+    {
+        var directory = new StringBuilder(32768);
+        uint length = (uint)directory.Capacity;
+        uint result = MsiSourceListEnumSourcesW(legacy.ProductCode, null, UserUnmanagedContext,
+            MsiSourceTypeNetwork | MsiSourceListProduct, 0, directory, ref length);
+        if (result != MsiErrorSuccess || length >= (uint)directory.Capacity ||
+            length != (uint)directory.Length || !Path.IsPathRooted(directory.ToString()))
+        {
+            throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
+        }
+        string sourceDirectory = Path.GetFullPath(directory.ToString().TrimEnd('\\'));
+        string drive = Path.GetPathRoot(sourceDirectory);
+        if (drive == null || drive.Length != 3 || drive[1] != ':' ||
+            new DriveInfo(drive).DriveType != DriveType.Fixed)
+        {
+            throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
+        }
+        VerifyRegisteredSource(legacy, sourceDirectory);
+        using (FileStream source = OpenVerifiedMsiSource(Path.Combine(sourceDirectory, legacy.FileName),
+            legacy.Length, legacy.Sha256, LegacyMsiSourceFailureMessage)) { }
+    }
+#endif
+
     private static void WriteHostedSourceEvidence(RecoveryMsi legacy, FileStream sourceLock)
     {
         string evidence;
@@ -524,6 +632,10 @@ internal static class SetupLauncher
         else if (sourceLock != null && object.ReferenceEquals(legacy, Legacy101))
         {
             evidence = "SHADOWPLAYER_SETUP_SOURCE_READY=LEGACY101\n";
+        }
+        else if (sourceLock != null && object.ReferenceEquals(legacy, Legacy110))
+        {
+            evidence = "SHADOWPLAYER_SETUP_SOURCE_READY=LEGACY110\n";
         }
 #endif
         else

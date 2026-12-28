@@ -20,7 +20,7 @@ import tarfile
 
 AUTHOR = "OpenAI-Codex_LinuxPack"
 REPOSITORY = "KingsleyHK0323/ShadowPlayer"
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 ARTIFACTS = {
     "deb": f"ShadowPlayer_{VERSION}_amd64.deb",
     "tar": f"ShadowPlayer_{VERSION}_linux-x86_64.tar.gz",

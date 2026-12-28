@@ -1,9 +1,8 @@
-# ShadowPlayer Snapshot Version 1.1.0 — Linux x86-64 Packaging
+# ShadowPlayer — Linux x86-64 Packaging
 
-This folder defines the Ubuntu 24.04 x86-64 PyInstaller one-folder payload and
-the free GitHub-hosted build procedure. It does not establish that a package
-has been built, tested, installed, or released. The planned release title is
-**Snapshot Version 1.1.0** with tag `Snapshot-v1.1.0`.
+Snapshot 1.1.1 is an unpublished source-development candidate. The published Snapshot 1.1.0 remains the available release. The 1.1.0 artifact and inventory details below are historical baseline references until the candidate interfaces and hosted checks are confirmed.
+
+For the candidate, use dpkg through the package manager for the verified DEB, or explicitly select and verify the extracted tar.gz directory. Do not scan drives or remove unrelated installations or user files. Back up workspaces and exports before installation. No automatic backup is created by successful cleanup. <!-- OpenAI-Codex_snapshot111_docs -->
 
 ## Hosted build
 

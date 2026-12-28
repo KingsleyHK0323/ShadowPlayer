@@ -10,6 +10,7 @@ param(
     [Parameter(Mandatory = $true)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedManifestSha256,
     [Parameter(Mandatory = $true, ParameterSetName = 'Upgrade')][string]$PreviousMsiPath,
     [Parameter(Mandatory = $true, ParameterSetName = 'Upgrade')][string]$PreviousSnapshotMsiPath,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Upgrade')][string]$Previous110MsiPath,
     [Parameter(Mandatory = $true, ParameterSetName = 'Fresh')][switch]$FreshOnly
 )
 
@@ -21,12 +22,12 @@ Assert-GitHubHostedWindows
 
 $productName = 'ShadowPlayer'
 $manufacturer = 'KingsleyHK0323'
-$productVersion = '1.1.0'
+$productVersion = '1.1.1'
 $architecture = 'x64'
 $upgradeCode = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
-$productCode = '{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}'
-$msiFileName = 'ShadowPlayer_1.1.0_x64_en-US.msi'
-$setupFileName = 'ShadowPlayer_1.1.0_x64-setup.exe'
+$productCode = '{47DD1F1D-A22F-4F54-B5A1-E988830FD13F}'
+$msiFileName = 'ShadowPlayer_1.1.1_x64_en-US.msi'
+$setupFileName = 'ShadowPlayer_1.1.1_x64-setup.exe'
 $isFreshOnly = $PSCmdlet.ParameterSetName -ceq 'Fresh'
 if ($isFreshOnly -and -not $FreshOnly) { throw 'Fresh mode must be explicitly enabled.' }
 $recoveryPins = @()
@@ -103,14 +104,15 @@ $recoveryPaths = @()
 if (-not $isFreshOnly) {
     $recoveryPaths = @(
         (Get-CanonicalPath $PreviousMsiPath),
-        (Get-CanonicalPath $PreviousSnapshotMsiPath)
+        (Get-CanonicalPath $PreviousSnapshotMsiPath),
+        (Get-CanonicalPath $Previous110MsiPath)
     )
-    if ($recoveryPaths[0] -ieq $recoveryPaths[1]) { throw 'Recovery MSI inputs must be separate files.' }
+    if (@($recoveryPaths | Sort-Object -Unique).Count -ne 3) { throw 'Recovery MSI inputs must be separate files.' }
     for ($recoveryIndex = 0; $recoveryIndex -lt $recoveryPins.Count; $recoveryIndex++) {
         $recoveryPath = $recoveryPaths[$recoveryIndex]
         if ($recoveryPath -ieq $runnerTemp -or -not (Test-PathWithin -Parent $runnerTemp -Child $recoveryPath) -or
             -not (Test-Path -LiteralPath $recoveryPath -PathType Leaf)) {
-            throw 'Both recovery MSI files must be regular files inside RUNNER_TEMP.'
+            throw 'All three recovery MSI files must be regular files inside RUNNER_TEMP.'
         }
         Assert-RecoveryMsiBytes -SourcePath $recoveryPath -Pin $recoveryPins[$recoveryIndex] -RequireOriginalFileName
     }
@@ -202,7 +204,7 @@ try {
                 Get-RecoveryMsiPackageCode -Installer $installer -SourcePath $recoveryStages[$recoveryIndex] -Pin $recoveryPins[$recoveryIndex]
             }
         )
-        if ($recoveryPackageCodes[0] -ceq $recoveryPackageCodes[1]) { throw 'Recovery MSI PackageCodes must be different.' }
+        if (@($recoveryPackageCodes | Sort-Object -Unique).Count -ne 3) { throw 'Recovery MSI PackageCodes must be different.' }
     }
     $database = $installer.OpenDatabase($msiWorkPath, 3)
     $summary = $database.SummaryInformation(20)
@@ -223,6 +225,8 @@ try {
         'CREATE TABLE `Registry` (`Registry` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL, `Name` CHAR(255), `Value` CHAR(255), `Component_` CHAR(72) NOT NULL PRIMARY KEY `Registry`)',
         'CREATE TABLE `CreateFolder` (`Directory_` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Directory_`, `Component_`)',
         'CREATE TABLE `Shortcut` (`Shortcut` CHAR(72) NOT NULL, `Directory_` CHAR(72) NOT NULL, `Name` CHAR(128) NOT NULL, `Component_` CHAR(72) NOT NULL, `Target` CHAR(72) NOT NULL, `Arguments` CHAR(255), `Description` CHAR(255), `Hotkey` SHORT, `Icon_` CHAR(72), `IconIndex` SHORT, `ShowCmd` SHORT, `WkDir` CHAR(72), `DisplayResourceDLL` CHAR(255), `DisplayResourceId` LONG, `DescriptionResourceDLL` CHAR(255), `DescriptionResourceId` LONG PRIMARY KEY `Shortcut`)',
+        'CREATE TABLE `Binary` (`Name` CHAR(72) NOT NULL, `Data` OBJECT NOT NULL PRIMARY KEY `Name`)',
+        'CREATE TABLE `CustomAction` (`Action` CHAR(72) NOT NULL, `Type` SHORT NOT NULL, `Source` CHAR(72), `Target` CHAR(255) PRIMARY KEY `Action`)',
         'CREATE TABLE `LaunchCondition` (`Condition` CHAR(255) NOT NULL, `Description` CHAR(255) NOT NULL PRIMARY KEY `Condition`)',
         'CREATE TABLE `AppSearch` (`Property` CHAR(72) NOT NULL, `Signature_` CHAR(72) NOT NULL PRIMARY KEY `Property`, `Signature_`)',
         'CREATE TABLE `RegLocator` (`Signature_` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL, `Name` CHAR(255), `Type` SHORT NOT NULL PRIMARY KEY `Signature_`)',
@@ -238,8 +242,36 @@ try {
 
     do { $packageCode = [Guid]::NewGuid().ToString('B').ToUpperInvariant() }
     while ($packageCode -ceq $productCode -or $packageCode -ceq $upgradeCode -or $recoveryPackageCodes -ccontains $packageCode)
-    $secureProperties = if ($isFreshOnly) { 'SPOLDER;SPNEWER' } else { 'SPPREVIOUS;SPPREVIOUS101;SPOLDER;SPNEWER' }
+    # Compile a read-only identity and source check for direct MSI launches as well as Setup.
+    # The action runs before InstallInitialize and never removes or changes user data. OpenAI-Codex_SourceCode01
+    $preflightSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'SetupLauncher.cs'), [Text.Encoding]::UTF8)
+    $preflightValues = [ordered]@{
+        '@@EMBEDDED_MSI_SHA256@@' = ('0' * 64)
+        '@@CURRENT_MSI_PACKAGE_CODE@@' = $packageCode
+    }
+    if (-not $isFreshOnly) {
+        $preflightValues.Add('@@LEGACY100_PACKAGE_CODE@@', $recoveryPackageCodes[0])
+        $preflightValues.Add('@@LEGACY101_PACKAGE_CODE@@', $recoveryPackageCodes[1])
+        $preflightValues.Add('@@LEGACY110_PACKAGE_CODE@@', $recoveryPackageCodes[2])
+    }
+    foreach ($entry in $preflightValues.GetEnumerator()) {
+        $placeholder = '"' + $entry.Key + '"'
+        if (([regex]::Matches($preflightSource, [regex]::Escape($placeholder))).Count -ne 1) {
+            throw 'Preflight source must contain exactly one of each MSI identity placeholder.'
+        }
+        $preflightSource = $preflightSource.Replace($placeholder, '"' + $entry.Value + '"')
+    }
+    $preflightSourcePath = Join-Path $workRoot 'Preflight.generated.cs'
+    $preflightPath = Join-Path $workRoot 'ShadowPlayerPreflight.exe'
+    [IO.File]::WriteAllText($preflightSourcePath, $preflightSource, [Text.UTF8Encoding]::new($false))
+    $preflightDefines = if ($isFreshOnly) { '/define:MSI_PREFLIGHT,FRESH_ONLY' } else { '/define:MSI_PREFLIGHT' }
+    & $compiler /nologo /target:winexe /main:ShadowPlayerMsiPreflight /platform:x64 /optimize+ /warnaserror+ $preflightDefines "/out:$preflightPath" /reference:System.dll /reference:System.Core.dll /reference:System.Security.dll /reference:System.Windows.Forms.dll $preflightSourcePath | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $preflightPath -PathType Leaf)) { throw 'The MSI preflight compiler failed.' }
+    $preflightSha = Get-Sha256Hex -Path $preflightPath
+
+    $secureProperties = if ($isFreshOnly) { 'SPOLDER;SPNEWER' } else { 'SPPREVIOUS;SPPREVIOUS101;SPPREVIOUS110;SPOLDER;SPNEWER' }
     $properties = @(
+        @('ShadowPlayerPreflightSha256',$preflightSha),
         @('ProductCode',$productCode),
         @('ProductLanguage','1033'),
         @('ProductName',$productName),
@@ -255,6 +287,7 @@ try {
     if (-not $isFreshOnly) {
         Add-MsiRow -Installer $installer -Database $database -Table 'Upgrade' -Columns $upgradeColumns -Values @($upgradeCode,'1.0.0','1.0.0','1033',768,'ALL','SPPREVIOUS')
         Add-MsiRow -Installer $installer -Database $database -Table 'Upgrade' -Columns $upgradeColumns -Values @($upgradeCode,'1.0.1','1.0.1','1033',768,'ALL','SPPREVIOUS101')
+        Add-MsiRow -Installer $installer -Database $database -Table 'Upgrade' -Columns $upgradeColumns -Values @($upgradeCode,'1.1.0','1.1.0','1033',768,'ALL','SPPREVIOUS110')
     }
     Add-MsiRow -Installer $installer -Database $database -Table 'Upgrade' -Columns $upgradeColumns -Values @($upgradeCode,$null,$productVersion,$null,2,$null,'SPOLDER')
     Add-MsiRow -Installer $installer -Database $database -Table 'Upgrade' -Columns $upgradeColumns -Values @($upgradeCode,$productVersion,$null,$null,258,$null,'SPNEWER')
@@ -262,7 +295,7 @@ try {
     foreach ($row in $plan.Directories) {
         Add-MsiRow -Installer $installer -Database $database -Table 'Directory' -Columns @('Directory','Directory_Parent','DefaultDir') -Values @($row.Id,$row.ParentId,$row.DefaultDir)
     }
-    Add-MsiRow -Installer $installer -Database $database -Table 'Feature' -Columns @('Feature','Feature_Parent','Title','Description','Display','Level','Directory_','Attributes') -Values @('MainFeature',$null,'ShadowPlayer','ShadowPlayer Snapshot v1.1.0',1,1,'APPROOT',0) # OpenAI-Codex_SourceCode01
+    Add-MsiRow -Installer $installer -Database $database -Table 'Feature' -Columns @('Feature','Feature_Parent','Title','Description','Display','Level','Directory_','Attributes') -Values @('MainFeature',$null,'ShadowPlayer','ShadowPlayer Snapshot v1.1.1',1,1,'APPROOT',0) # OpenAI-Codex_SourceCode01
     Add-MsiRow -Installer $installer -Database $database -Table 'AppSearch' -Columns @('Property','Signature_') -Values @('SPWINDOWSBUILD','WindowsBuildSignature')
     Add-MsiRow -Installer $installer -Database $database -Table 'RegLocator' -Columns @('Signature_','Root','Key','Name','Type') -Values @('WindowsBuildSignature',2,'SOFTWARE\Microsoft\Windows NT\CurrentVersion','CurrentBuildNumber',18)
 
@@ -286,21 +319,29 @@ try {
     Add-MsiRow -Installer $installer -Database $database -Table 'Shortcut' -Columns @('Shortcut','Directory_','Name','Component_','Target','Arguments','Description','Hotkey','Icon_','IconIndex','ShowCmd','WkDir','DisplayResourceDLL','DisplayResourceId','DescriptionResourceDLL','DescriptionResourceId') -Values @('ShadowPlayerStartMenu','STARTMENUDIR',$shortcutName,$shortcutComponent,'[APPROOT]ShadowPlayer.exe',$null,'ShadowPlayer',$null,$null,$null,1,'APPROOT',$null,$null,$null,$null)
 
     Add-MsiRow -Installer $installer -Database $database -Table 'Media' -Columns @('DiskId','LastSequence','DiskPrompt','Cabinet','VolumeLabel','Source') -Values @(1,$plan.Files.Count,$null,('#' + $cabinetName),$null,$null)
-    Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)','ShadowPlayer Snapshot v1.1.0 requires 64-bit Windows 10 or later. Removal of an existing installation remains available.')
+    Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)','ShadowPlayer Snapshot v1.1.1 requires 64-bit Windows 10 or later. Removal of an existing installation remains available.')
     if ($isFreshOnly) {
         Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('Installed OR (NOT SPOLDER AND NOT SPNEWER)','This fresh-only package cannot change another ShadowPlayer installation. Use the verified upgrade package.')
     }
     else {
-        $knownPreviousCondition = ('(NOT SPPREVIOUS OR SPPREVIOUS="{0}") AND (NOT SPPREVIOUS101 OR SPPREVIOUS101="{1}") AND NOT (SPPREVIOUS AND SPPREVIOUS101)' -f $recoveryPins[0].ProductCode, $recoveryPins[1].ProductCode)
-        $allPreviousCondition = '(NOT SPOLDER AND NOT SPPREVIOUS AND NOT SPPREVIOUS101) OR (SPPREVIOUS AND SPOLDER=SPPREVIOUS) OR (SPPREVIOUS101 AND SPOLDER=SPPREVIOUS101)'
-        $removePreviousCondition = ('NOT Installed AND NOT SPNEWER AND ((SPPREVIOUS="{0}" AND NOT SPPREVIOUS101 AND SPOLDER=SPPREVIOUS) OR (SPPREVIOUS101="{1}" AND NOT SPPREVIOUS AND SPOLDER=SPPREVIOUS101))' -f $recoveryPins[0].ProductCode, $recoveryPins[1].ProductCode)
-        Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @($knownPreviousCondition,'Only one supported ShadowPlayer 1.0.0 or Snapshot v1.0.1 installation can be upgraded by this package.')
+        $knownPreviousConditions = @(
+            ('(NOT SPPREVIOUS OR SPPREVIOUS="{0}")' -f $recoveryPins[0].ProductCode),
+            ('(NOT SPPREVIOUS101 OR SPPREVIOUS101="{0}")' -f $recoveryPins[1].ProductCode),
+            ('(NOT SPPREVIOUS110 OR SPPREVIOUS110="{0}")' -f $recoveryPins[2].ProductCode),
+            'NOT (SPPREVIOUS AND SPPREVIOUS101) AND NOT (SPPREVIOUS AND SPPREVIOUS110) AND NOT (SPPREVIOUS101 AND SPPREVIOUS110)'
+        )
+        $allPreviousCondition = '(NOT SPOLDER AND NOT SPPREVIOUS AND NOT SPPREVIOUS101 AND NOT SPPREVIOUS110) OR (SPPREVIOUS AND SPOLDER=SPPREVIOUS) OR (SPPREVIOUS101 AND SPOLDER=SPPREVIOUS101) OR (SPPREVIOUS110 AND SPOLDER=SPPREVIOUS110)'
+        $removePreviousCondition = 'NOT Installed AND NOT SPNEWER AND ((SPPREVIOUS AND SPOLDER=SPPREVIOUS) OR (SPPREVIOUS101 AND SPOLDER=SPPREVIOUS101) OR (SPPREVIOUS110 AND SPOLDER=SPPREVIOUS110))'
+        foreach ($condition in $knownPreviousConditions) {
+            Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @($condition,'Only one supported ShadowPlayer 1.0.0, 1.0.1 or 1.1.0 installation can be upgraded by this package.')
+        }
         Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @($allPreviousCondition,'An unknown or additional older ShadowPlayer installation is present.')
         Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('Installed OR NOT SPNEWER','A ShadowPlayer installation of this version or newer is already present.')
 
     }
+    Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('Installed OR (NOT DISABLEROLLBACK AND NOT RollbackDisabled)','Windows Installer rollback must be enabled before installing or upgrading ShadowPlayer.')
     $executeRows = @(
-        @('AppSearch',$null,50),@('FindRelatedProducts',$null,60),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),
+        @('AppSearch',$null,50),@('FindRelatedProducts',$null,60),@('LaunchConditions',$null,100),@('ShadowPlayerPreflight','NOT Installed',110),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),
         @('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('ProcessComponents',$null,1600),
         @('UnpublishComponents',$null,1700),@('UnpublishFeatures',$null,1800),@('RemoveRegistryValues',$null,2600),@('RemoveShortcuts',$null,3200),
         @('RemoveFiles',$null,3500),@('RemoveFolders',$null,3600),@('CreateFolders',$null,3700),@('InstallFiles',$null,4000),
@@ -319,7 +360,7 @@ try {
     foreach ($row in $uiRows) { Add-MsiRow -Installer $installer -Database $database -Table 'InstallUISequence' -Columns @('Action','Condition','Sequence') -Values $row }
 
     $dialogs = @(
-        @('WelcomeDlg',50,50,370,190,3,'ShadowPlayer Setup','InstallButton','InstallButton','CancelButton'),
+        @('WelcomeDlg',50,50,370,190,3,'ShadowPlayer Setup','CancelButton','CancelButton','CancelButton'),
         @('MaintenanceDlg',50,50,370,190,3,'ShadowPlayer Maintenance','RepairButton','RepairButton','CancelButton'),
         @('ProgressDlg',50,50,370,160,17,'ShadowPlayer Setup','CancelButton',$null,'CancelButton'),
         @('ExitDialog',50,50,370,190,3,'ShadowPlayer Setup','ExitButton','ExitButton','ExitButton'),
@@ -329,7 +370,7 @@ try {
     )
     foreach ($row in $dialogs) { Add-MsiRow -Installer $installer -Database $database -Table 'Dialog' -Columns @('Dialog','HCentering','VCentering','Width','Height','Attributes','Title','Control_First','Control_Default','Control_Cancel') -Values $row }
     $controls = @(
-        @('WelcomeDlg','WelcomeText','Text',20,20,330,65,3,$null,'This setup installs ShadowPlayer Snapshot v1.1.0 for the current Windows user.',$null,$null),
+        @('WelcomeDlg','WelcomeText','Text',20,20,330,100,3,$null,'This installs ShadowPlayer Snapshot v1.1.1 for this Windows user. Back up any data you want to keep before continuing. An eligible previous version will be replaced. Choose Cancel to leave it unchanged.',$null,$null),
         @('WelcomeDlg','InstallButton','PushButton',220,150,70,20,3,$null,'&Install','CancelButton',$null),
         @('WelcomeDlg','CancelButton','PushButton',300,150,55,20,3,$null,'Cancel','InstallButton',$null),
         @('MaintenanceDlg','MaintenanceText','Text',20,20,330,55,3,$null,'Choose repair or removal for this user installation.',$null,$null),
@@ -370,6 +411,15 @@ try {
     Add-MsiRow -Installer $installer -Database $database -Table 'EventMapping' -Columns @('Dialog_','Control_','Event','Attribute') -Values @('ProgressDlg','ProgressBar','SetProgress','Progress')
 
     Add-MsiStream -Installer $installer -Database $database -Name $cabinetName -Path $cabinetPath
+    Add-MsiRow -Installer $installer -Database $database -Table 'CustomAction' -Columns @('Action','Type','Source') -Values @('ShadowPlayerPreflight',2,'ShadowPlayerPreflight')
+    $binaryView = $database.OpenView('INSERT INTO `Binary` (`Name`, `Data`) VALUES (?, ?)')
+    $binaryRecord = $installer.CreateRecord(2)
+    try {
+        $binaryRecord.StringData(1) = 'ShadowPlayerPreflight'
+        $binaryRecord.SetStream(2, $preflightPath)
+        [void]$binaryView.Execute($binaryRecord)
+    }
+    finally { Release-ComReference $binaryRecord; [void]$binaryView.Close(); Release-ComReference $binaryView }
     $summary = $database.SummaryInformation(20)
     $summary.Property(1) = 0
     $summary.Property(3) = $productName
@@ -402,6 +452,7 @@ try {
     if (-not $isFreshOnly) {
         $launcherValues.Add('@@LEGACY100_PACKAGE_CODE@@', $recoveryPackageCodes[0])
         $launcherValues.Add('@@LEGACY101_PACKAGE_CODE@@', $recoveryPackageCodes[1])
+        $launcherValues.Add('@@LEGACY110_PACKAGE_CODE@@', $recoveryPackageCodes[2])
     }
     $generatedSource = $source
     foreach ($entry in $launcherValues.GetEnumerator()) {

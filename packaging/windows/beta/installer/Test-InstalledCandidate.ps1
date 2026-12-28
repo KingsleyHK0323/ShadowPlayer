@@ -3,6 +3,8 @@
 # OpenAI-Codex_Provider35: Verify Setup-based upgrades and persisted MSI sources without exposing paths.
 # OpenAI-Codex_SourceCode01: Verify both published upgrade baselines for Snapshot v1.1.0.
 # OpenAI-Codex_SourceCode02
+# OpenAI-Codex_SourceCode03: Verify Snapshot 1.1.1 upgrades from the pinned 1.1.0 release.
+# OpenAI-Codex_SourceCode03: verify ownership of newly created synthetic fixtures.
 # Verify the installed main window in a separate synthetic profile on fresh installs.
 [CmdletBinding()]
 param(
@@ -10,7 +12,7 @@ param(
     [Parameter(Mandatory = $true)][ValidateSet('msi','exe')][string]$Kind,
     [Parameter(Mandatory = $true)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$MsiSha256,
     [Parameter(Mandatory = $true)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$SetupSha256,
-    [ValidateSet('fresh','upgrade','setup-upgrade','snapshot-upgrade','snapshot-setup-upgrade','missing-source-upgrade','snapshot-missing-source-upgrade')][string]$Scenario = 'fresh',
+    [ValidateSet('fresh','upgrade','setup-upgrade','snapshot-upgrade','snapshot-setup-upgrade','missing-source-upgrade','snapshot-missing-source-upgrade','v110-upgrade','v110-missing-source-upgrade','v110-setup-upgrade','v110-rollback')][string]$Scenario = 'fresh',
     [string]$PreviousMsiPath,
     [string]$PreviousSetupPath
 )
@@ -19,10 +21,10 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Import-Module ([IO.Path]::Combine($PSScriptRoot, 'WindowsCandidate.MsiTools.psm1')) -Force -ErrorAction Stop
-$expectedProductCode = '{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}'
+$expectedProductCode = '{47DD1F1D-A22F-4F54-B5A1-E988830FD13F}'
 $expectedUpgradeCode = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
-$expectedVersion = '1.1.0'
-$expectedPeVersion = '1.1.0.0'
+$expectedVersion = '1.1.1'
+$expectedPeVersion = '1.1.1.0'
 $publishedBaselines = @{
     '1.0.0' = @{
         ProductCode = '{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}'
@@ -33,6 +35,17 @@ $publishedBaselines = @{
         SetupName = 'ShadowPlayer_1.0.0_x64-setup.exe'
         SetupLength = 27617336
         SetupSha256 = '85894309e4244f8976af1a026dfc6efa164a10418754e9962e114c7aa349d245'
+    }
+    # OpenAI-Codex_SourceCode03: Pin the published 1.1.0 fresh-only artifacts.
+    '1.1.0' = @{
+        ProductCode = '{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}'
+        ProductName = 'ShadowPlayer'
+        MsiName = 'ShadowPlayer_1.1.0_x64_en-US.msi'
+        MsiLength = 28753920
+        MsiSha256 = 'a35265928fadafe6c6faaa51b659f4f818dc26e9578479bb89fd9562e38638a9'
+        SetupName = 'ShadowPlayer_1.1.0_x64-setup.exe'
+        SetupLength = 28777528
+        SetupSha256 = '36d4ef2cc40eefc25857ba4d3e9e766bce9d10028e237127c135195718f9439a'
     }
     '1.0.1' = @{
         ProductCode = '{88286D65-1B19-4DE5-9623-CD172180311A}'
@@ -45,7 +58,7 @@ $publishedBaselines = @{
         SetupSha256 = 'd0e5cdebc3a0130d2b78f1d5b6f29137c78591b635af154f9950ea52849a1355'
     }
 }
-$guardedProductCodes = @($expectedProductCode, $publishedBaselines['1.0.0'].ProductCode, $publishedBaselines['1.0.1'].ProductCode)
+$guardedProductCodes = @($expectedProductCode, $publishedBaselines['1.0.0'].ProductCode, $publishedBaselines['1.0.1'].ProductCode, $publishedBaselines['1.1.0'].ProductCode)
 $registrationInteropSource = @'
 using System;
 using System.Collections.Generic;
@@ -53,6 +66,66 @@ using System.Runtime.InteropServices;
 using System.Text;
 
 namespace ShadowPlayerBeta {
+    // OpenAI-Codex_SourceCode03: set only the owner of newly created synthetic fixtures.
+    public static class SyntheticFixtureOwner {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FileInformation {
+            public uint Attributes, CreatedLow, CreatedHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateFileW(string path, uint access, uint share, IntPtr security,
+            uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(IntPtr handle, out FileInformation info);
+        [DllImport("advapi32.dll")]
+        private static extern uint GetSecurityInfo(IntPtr handle, int type, uint flags, out IntPtr owner,
+            IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr descriptor);
+        [DllImport("advapi32.dll")]
+        private static extern uint SetSecurityInfo(IntPtr handle, int type, uint flags, IntPtr owner,
+            IntPtr group, IntPtr dacl, IntPtr sacl);
+        [DllImport("advapi32.dll")] private static extern bool EqualSid(IntPtr first, IntPtr second);
+        [DllImport("kernel32.dll")] private static extern IntPtr LocalFree(IntPtr memory);
+        [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+
+        private static bool HasOwner(IntPtr handle, IntPtr expected) {
+            IntPtr owner, descriptor;
+            uint result = GetSecurityInfo(handle, 1, 1, out owner, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out descriptor);
+            if (result != 0 || descriptor == IntPtr.Zero) throw new InvalidOperationException("Fixture owner query failed.");
+            try { return owner != IntPtr.Zero && EqualSid(owner, expected); }
+            finally { LocalFree(descriptor); }
+        }
+
+        public static void SetAndVerify(string path, bool directory) {
+            using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent()) {
+                var sid = identity.User;
+                if (sid == null) throw new InvalidOperationException("Fixture owner identity is unavailable.");
+                byte[] bytes = new byte[sid.BinaryLength];
+                sid.GetBinaryForm(bytes, 0);
+                var pinned = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+                try {
+                    uint flags = 0x00200000U | (directory ? 0x02000000U : 0U);
+                    IntPtr handle = CreateFileW(path, 0x000A0080U, 3, IntPtr.Zero, 3, flags, IntPtr.Zero);
+                    if (handle == new IntPtr(-1)) throw new InvalidOperationException("Fixture owner handle could not be opened.");
+                    try {
+                        FileInformation info;
+                        if (!GetFileInformationByHandle(handle, out info) || (info.Attributes & 0x400U) != 0
+                            || ((info.Attributes & 0x10U) != 0) != directory
+                            || (!directory && info.Links != 1))
+                            throw new InvalidOperationException("Fixture owner target is not an ordinary item.");
+                        IntPtr expected = pinned.AddrOfPinnedObject();
+                        if (!HasOwner(handle, expected)) {
+                            if (SetSecurityInfo(handle, 1, 1, expected, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero) != 0)
+                                throw new InvalidOperationException("Fixture owner assignment failed.");
+                        }
+                        if (!HasOwner(handle, expected))
+                            throw new InvalidOperationException("Fixture owner did not match the current token.");
+                    } finally { CloseHandle(handle); }
+                } finally { pinned.Free(); }
+            }
+        }
+    }
+
     public sealed class MsiProductQueryResult {
         public uint ErrorCode { get; private set; }
         public string Value { get; private set; }
@@ -64,7 +137,8 @@ namespace ShadowPlayerBeta {
     }
 
     public static class CurrentUserMsiRegistration {
-        private const string CandidateProductCode = "{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}";
+        private const string CandidateProductCode = "{47DD1F1D-A22F-4F54-B5A1-E988830FD13F}";
+        private const string Previous110ProductCode = "{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}";
         private const string Previous100ProductCode = "{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}";
         private const string Previous101ProductCode = "{88286D65-1B19-4DE5-9623-CD172180311A}";
         private const uint UserUnmanagedContext = 2;
@@ -101,6 +175,7 @@ namespace ShadowPlayerBeta {
         }
         public static MsiProductQueryResult Query(string productCode, string property) {
             if ((!String.Equals(productCode, CandidateProductCode, StringComparison.Ordinal) &&
+                 !String.Equals(productCode, Previous110ProductCode, StringComparison.Ordinal) &&
                  !String.Equals(productCode, Previous100ProductCode, StringComparison.Ordinal) &&
                  !String.Equals(productCode, Previous101ProductCode, StringComparison.Ordinal)) ||
                 (!String.Equals(property, "State", StringComparison.Ordinal) &&
@@ -427,6 +502,9 @@ function New-SyntheticLearningSnapshot {
 
 function Assert-SyntheticLearningSnapshotPreserved {
     param([Parameter(Mandatory = $true)][object[]]$Records)
+    if ($null -ne (Get-Variable -Name externalCanaries -Scope Script -ErrorAction SilentlyContinue)) {
+        Assert-SyntheticExternalCanaries -Records $script:externalCanaries
+    }
     if ($Records.Count -ne 2) {
         throw 'Synthetic learning files were missing, invalid, or changed during installed-candidate validation.'
     }
@@ -470,6 +548,43 @@ function Assert-SyntheticLearningSnapshotPreserved {
         }
     }
 }
+# OpenAI-Codex_SourceCode03: Keep simulated external workspace and export files outside the install tree.
+function New-SyntheticExternalCanaries {
+    param([Parameter(Mandatory = $true)][string]$TemporaryRoot)
+    $root = Get-CanonicalPath $TemporaryRoot
+    Assert-NoReparseAncestors -Path $root
+    $directory = Join-Path $root ('ShadowPlayer-ExternalCanaries-' + [Guid]::NewGuid().ToString('N'))
+    if (-not (Test-PathWithin -Parent $root -Child $directory) -or (Test-Path -LiteralPath $directory)) {
+        throw 'Synthetic external data directory is not new.'
+    }
+    [void](New-Item -ItemType Directory -Path $directory -ErrorAction Stop)
+    Assert-NoReparseAncestors -Path $directory
+    $records = @()
+    foreach ($name in @('selected-workspace.json','selected-export.zip')) {
+        $path = Join-Path $directory $name
+        $bytes = [Text.Encoding]::UTF8.GetBytes('ShadowPlayer hosted synthetic external canary: ' + $name)
+        $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try { $stream.Write($bytes,0,$bytes.Length) } finally { $stream.Dispose() }
+        Assert-NoReparseAncestors -Path $path
+        $records += [pscustomobject]@{ Path = $path; Length = [long]$bytes.Length; Sha256 = (Get-Sha256Hex -Path $path) }
+    }
+    return $records
+}
+
+function Assert-SyntheticExternalCanaries {
+    param([AllowEmptyCollection()][object[]]$Records)
+    if ($Records.Count -eq 0) { return }
+    if ($Records.Count -ne 2) { throw 'Synthetic external canary inventory changed.' }
+    foreach ($record in $Records) {
+        Assert-NoReparseAncestors -Path $record.Path
+        $item = Get-Item -LiteralPath $record.Path -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or [long]$item.Length -ne $record.Length -or
+            (Get-Sha256Hex -Path $record.Path) -cne $record.Sha256) {
+            throw 'Synthetic external workspace or export canary changed.'
+        }
+    }
+}
+
 function Get-MsiPropertyMap {
     param([Parameter(Mandatory = $true)]$Database)
     $map = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
@@ -489,14 +604,14 @@ function Get-ProductState {
 function Get-CurrentUserMsiProductQuery {
     param(
         [Parameter(Mandatory = $true)][ValidateSet('State','InstalledProductName','VersionString','Publisher','InstallSource','LocalPackage')][string]$Property,
-        [ValidateSet('{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode = $script:expectedProductCode
+        [ValidateSet('{47DD1F1D-A22F-4F54-B5A1-E988830FD13F}','{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode = $script:expectedProductCode
     )
     try { return [ShadowPlayerBeta.CurrentUserMsiRegistration]::Query($ProductCode,$Property) }
     catch { throw 'Windows Installer current-user registration query failed.' }
 }
 
 function Assert-CurrentUserMsiProductAbsent {
-    param([ValidateSet('{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode = $script:expectedProductCode)
+    param([ValidateSet('{47DD1F1D-A22F-4F54-B5A1-E988830FD13F}','{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode = $script:expectedProductCode)
     $query = Get-CurrentUserMsiProductQuery -Property 'State' -ProductCode $ProductCode
     if ([uint32]$query.ErrorCode -ne [uint32]1605) {
         throw 'A guarded product code is present for this user or its absence could not be verified; refusing to change an existing product.'
@@ -506,7 +621,7 @@ function Assert-CurrentUserMsiProductAbsent {
 function Get-CurrentUserMsiProductValue {
     param(
         [Parameter(Mandatory = $true)][ValidateSet('State','InstalledProductName','VersionString','Publisher','InstallSource','LocalPackage')][string]$Property,
-        [ValidateSet('{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode = $script:expectedProductCode
+        [ValidateSet('{47DD1F1D-A22F-4F54-B5A1-E988830FD13F}','{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode = $script:expectedProductCode
     )
     $query = Get-CurrentUserMsiProductQuery -Property $Property -ProductCode $ProductCode
     if ([uint32]$query.ErrorCode -ne [uint32]0) { throw 'Windows Installer did not return the required current-user product identity.' }
@@ -554,7 +669,7 @@ function Assert-InstallerSourcePackage {
 
 function Assert-ProductInstallerSource {
     param(
-        [Parameter(Mandatory = $true)][ValidateSet('{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode,
+        [Parameter(Mandatory = $true)][ValidateSet('{47DD1F1D-A22F-4F54-B5A1-E988830FD13F}','{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode,
         [Parameter(Mandatory = $true)][string]$ExpectedSourceDirectory,
         [Parameter(Mandatory = $true)][string]$FileName,
         [Parameter(Mandatory = $true)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedSha256,
@@ -640,6 +755,23 @@ function Set-MinimalWindowsChildEnvironment {
     $environment['TMP'] = $TemporaryDirectory
 }
 
+# OpenAI-Codex_SourceCode03: call only immediately after creating a named synthetic fixture item.
+function Set-InstalledFixtureOwner {
+    param([string]$ProfileRoot, [string]$CreatedPath, [bool]$Directory)
+    $rootPath = Get-CanonicalPath $ProfileRoot
+    $itemPath = Get-CanonicalPath $CreatedPath
+    if (-not (Test-PathWithin -Parent $rootPath -Child $itemPath)) {
+        throw 'Synthetic fixture ownership is outside its new profile.'
+    }
+    Assert-NoReparseAncestors -Path $itemPath
+    $item = Get-Item -LiteralPath $itemPath -Force -ErrorAction Stop
+    if ($item.PSIsContainer -ne $Directory -or $item.LinkType) {
+        throw 'Synthetic fixture ownership requires an ordinary item.'
+    }
+    [ShadowPlayerBeta.SyntheticFixtureOwner]::SetAndVerify($itemPath, $Directory)
+    Assert-NoReparseAncestors -Path $itemPath
+}
+
 function New-InstalledGuiProfile {
     param([Parameter(Mandatory = $true)][string]$WorkingDirectory)
 
@@ -650,6 +782,7 @@ function New-InstalledGuiProfile {
     }
     Assert-NoReparseAncestors -Path $profileRoot
     [void](New-Item -ItemType Directory -Path $profileRoot -ErrorAction Stop)
+    Set-InstalledFixtureOwner -ProfileRoot $profileRoot -CreatedPath $profileRoot -Directory $true
     Assert-NoReparseAncestors -Path $profileRoot
 
     # Limit only the newly created test directory to the disposable runner account.
@@ -673,6 +806,7 @@ function New-InstalledGuiProfile {
     $temporaryDirectory = Join-Path $profileRoot 'Temp'
     foreach ($directory in @($localAppData,$roamingAppData,$temporaryDirectory)) {
         [void](New-Item -ItemType Directory -Path $directory -ErrorAction Stop)
+        Set-InstalledFixtureOwner -ProfileRoot $profileRoot -CreatedPath $directory -Directory $true
         Assert-NoReparseAncestors -Path $directory
     }
     $appState = Join-Path $localAppData 'ShadowPlayer'
@@ -758,7 +892,7 @@ function Test-InstalledFirstRunNotice {
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = New-InstalledGuiStartInfo -ExecutablePath $ExecutablePath -IsolatedProfile $isolatedProfile
     $started = $false
-    $expectedTitle = 'ShadowPlayer Snapshot v1.1.0 — Terms, privacy and data use'
+    $expectedTitle = 'ShadowPlayer Snapshot v1.1.1 — Terms, privacy and data use'
     $noticeWindow = $null
     try {
         if (-not $process.Start()) { throw 'The installed GUI process did not start.' }
@@ -837,11 +971,14 @@ function Test-InstalledReturningHome {
 
     $isolatedProfile = New-InstalledGuiProfile -WorkingDirectory $WorkingDirectory
     [void](New-Item -ItemType Directory -Path $isolatedProfile.AppState -ErrorAction Stop)
+    Set-InstalledFixtureOwner -ProfileRoot $isolatedProfile.Root -CreatedPath $isolatedProfile.AppState -Directory $true
     Assert-NoReparseAncestors -Path $isolatedProfile.AppState
     # These records describe a synthetic returning visitor in this disposable job only.
+    # OpenAI-Codex_SourceCode03: the exact completion receipt distinguishes a returning visitor.
     $fixtures = @(
         @{ Path = $isolatedProfile.Notice; Text = '{"version":"2026-12-16-r1"}' },
-        @{ Path = $isolatedProfile.Preferences; Text = '{"schema":"shadowplayer-app-preferences/1","storage_consent":false,"update_check_permission":false}' }
+        @{ Path = $isolatedProfile.Preferences; Text = '{"schema":"shadowplayer-app-preferences/1","storage_consent":false,"update_check_permission":false}' },
+        @{ Path = (Join-Path $isolatedProfile.AppState 'upgrade-reset-1.1.1.json'); Text = '{"schema":"shadowplayer-upgrade-reset/1","version":"1.1.1"}' }
     )
     $encoding = [Text.UTF8Encoding]::new($false, $true)
     foreach ($fixture in $fixtures) {
@@ -849,6 +986,7 @@ function Test-InstalledReturningHome {
         $stream = [IO.File]::Open($fixture.Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() }
         finally { $stream.Dispose() }
+        Set-InstalledFixtureOwner -ProfileRoot $isolatedProfile.Root -CreatedPath $fixture.Path -Directory $false
         Assert-NoReparseAncestors -Path $fixture.Path
         $fixture['Sha256'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
         if ((Get-Sha256Hex -Path $fixture.Path) -cne $fixture.Sha256) {
@@ -1487,6 +1625,126 @@ function Test-FreshOnlyRelatedProductRefusal {
     }
 }
 
+# OpenAI-Codex_SourceCode03: exercise an unknown related product without touching user data.
+function Test-UnknownRelatedUpgradeRefusal {
+    param([Parameter(Mandatory = $true)][ValidateSet('msi','exe')][string]$Kind,
+          [Parameter(Mandatory = $true)][string]$MsiPath,
+          [Parameter(Mandatory = $true)][string]$SetupPath,
+          [Parameter(Mandatory = $true)][string]$MsiExec,
+          [Parameter(Mandatory = $true)][string]$RunnerDirectory,
+          [Parameter(Mandatory = $true)][string]$InstallRoot,
+          [Parameter(Mandatory = $true)][object[]]$Snapshot)
+    Assert-HostedCandidateTestEnvironment
+    if ($env:GITHUB_JOB -cne 'installed-candidate' -or $Scenario -cne 'v110-upgrade' -or
+        $env:CANDIDATE_SCENARIO -cne $Scenario -or $env:CANDIDATE_KIND -cne $Kind -or
+        $env:UPGRADE_BASELINE_MODE -cne 'archive' -or
+        [ShadowPlayerBeta.CurrentUserMsiRegistration]::SingleRelatedProduct() -or
+        (Test-Path -LiteralPath $InstallRoot)) {
+        throw 'Unknown-product refusal requires a clean matching hosted upgrade job.'
+    }
+    $directory = Join-Path $RunnerDirectory ('ShadowPlayerUnknownRelated-' + [Guid]::NewGuid().ToString('N'))
+    if (Test-Path -LiteralPath $directory) { throw 'The synthetic fixture directory already exists.' }
+    [void](New-Item -ItemType Directory -Path $directory -ErrorAction Stop)
+    Assert-NoReparseAncestors -Path $directory
+    $created = @(New-SyntheticRelatedMsi -Directory $directory -Version '1.0.9')
+    if ($created.Count -ne 1 -or $created[0] -isnot [Collections.IDictionary]) {
+        throw 'The synthetic fixture did not return one identity.'
+    }
+    $fixture = $created[0]
+    foreach ($field in @('Product','Package','Name','Version','RegistryPath','Marker','MsiPath','MsiHash','SentinelPath','SentinelHash')) {
+        if (-not $fixture.Contains($field) -or $fixture[$field] -isnot [string] -or [string]::IsNullOrWhiteSpace($fixture[$field])) {
+            throw 'The synthetic fixture identity is incomplete.'
+        }
+    }
+    if ($fixture.Count -ne 10 -or $fixture.Version -cne '1.0.9' -or $fixture.Marker -cnotmatch '^[0-9a-f]{32}$' -or
+        $fixture.Product -cnotmatch '^\{[0-9A-F-]{36}\}$' -or $fixture.Product -cin $guardedProductCodes -or
+        $fixture.RegistryPath -cne ('Software\ShadowPlayerHostedSynthetic\' + $fixture.Marker) -or
+        $fixture.MsiPath -cne (Join-Path $directory ('synthetic-' + $fixture.Marker + '.msi')) -or
+        $fixture.SentinelPath -cne (Join-Path $directory ('synthetic-' + $fixture.Marker + '.txt')) -or
+        $fixture.MsiHash -cnotmatch '^[0-9A-Fa-f]{64}$' -or $fixture.SentinelHash -cnotmatch '^[0-9A-Fa-f]{64}$' -or
+        (Get-ProductState -ProductCode $fixture.Product) -ne -1 -or
+        [ShadowPlayerBeta.CurrentUserMsiRegistration]::SingleRelatedProduct()) {
+        throw 'The synthetic fixture identity is invalid or already registered.'
+    }
+    $attempted = $false
+    try {
+        $fixtureLog = Join-Path $directory 'fixture-install.log'
+        $attempted = $true
+        $code = Get-InstallerReturnCode -Executable $MsiExec -Arguments @('/i',$fixture.MsiPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$fixtureLog) -WorkingDirectory $RunnerDirectory
+        if ($code -notin @(0,3010)) { throw 'The synthetic related product could not be installed.' }
+        Assert-SyntheticRelatedIdentity -Fixture $fixture
+        Assert-SyntheticLearningSnapshotPreserved -Records $Snapshot
+        if ($Kind -ceq 'msi') {
+            $installer = New-WindowsInstallerCom
+            $database = $null
+            try {
+                $database = $installer.OpenDatabase($MsiPath,0)
+                $conditions = @(Read-MsiRows -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') | Where-Object {
+                    $_.Condition -cmatch '\bSPOLDER\b' -and $_.Condition -cmatch '\bSPPREVIOUS110\b' -and -not [string]::IsNullOrWhiteSpace([string]$_.Description)
+                })
+                if ($conditions.Count -ne 1) { throw 'The MSI unknown-product launch condition is not uniquely identifiable.' }
+                $refusalDescription = [string]$conditions[0].Description
+            }
+            finally {
+                if ($null -ne $database) { Release-ComReference $database }
+                Release-ComReference $installer
+            }
+            $refusalLog = Join-Path $directory 'candidate-refusal.log'
+            $code = Get-InstallerReturnCode -Executable $MsiExec -Arguments @('/i',$MsiPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$refusalLog) -WorkingDirectory $RunnerDirectory
+            if ($code -ne 1603 -or -not (Test-Path -LiteralPath $refusalLog -PathType Leaf)) {
+                throw 'The MSI did not reject the unknown related product.'
+            }
+            Assert-NoReparseAncestors -Path $refusalLog
+            $logItem = Get-Item -LiteralPath $refusalLog -Force
+            if ($logItem.Length -le 0 -or $logItem.Length -gt 16777216) { throw 'The refusal log exceeds the test bound.' }
+            $logText = [IO.File]::ReadAllText($refusalLog)
+            if (-not $logText.Contains($refusalDescription) -or $logText -notmatch 'Action ended[^\r\n]*:\s*LaunchConditions\.\s*Return value 3\.') {
+                throw 'The MSI did not report its unknown-product launch condition.'
+            }
+        }
+        else {
+            $logRoot = Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA 'KingsleyHK0323') 'ShadowPlayer') 'InstallerLogs'
+            Assert-NoReparseAncestors -Path $logRoot
+            $priorNames = @()
+            if (Test-Path -LiteralPath $logRoot -PathType Container) {
+                $priorNames = @(Get-ChildItem -LiteralPath $logRoot -Filter 'Setup-*.msi.log' -File -Force | ForEach-Object { $_.Name })
+                if ($priorNames.Count -gt 256) { throw 'The private installer log inventory exceeds the test bound.' }
+            }
+            $code = Get-InstallerReturnCode -Executable $SetupPath -Arguments @('--ci-silent') -WorkingDirectory $RunnerDirectory
+            if ($code -ne 2) { throw 'Setup did not reject the unknown related product.' }
+            if (Test-Path -LiteralPath $logRoot -PathType Container) {
+                Assert-NoReparseAncestors -Path $logRoot
+                $newLogs = @(Get-ChildItem -LiteralPath $logRoot -Filter 'Setup-*.msi.log' -File -Force | Where-Object { $_.Name -cnotin $priorNames })
+                if ($newLogs.Count -ne 0) { throw 'Setup started Windows Installer for an unknown related product.' }
+            }
+        }
+        Assert-SyntheticRelatedIdentity -Fixture $fixture
+        Assert-GuardedProductAbsent -ProductCode $expectedProductCode
+        if (Test-Path -LiteralPath $InstallRoot) { throw 'The candidate directory appeared after refusal.' }
+        Assert-SyntheticLearningSnapshotPreserved -Records $Snapshot
+    }
+    finally {
+        if ($attempted -and (Get-ProductState -ProductCode $fixture.Product) -ne -1) {
+            # Never uninstall an identity that no longer matches this exact fixture.
+            Assert-SyntheticRelatedIdentity -Fixture $fixture
+            $removeLog = Join-Path $directory 'fixture-remove.log'
+            $removeCode = Get-InstallerReturnCode -Executable $MsiExec -Arguments @('/x',$fixture.Product,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$removeLog) -WorkingDirectory $RunnerDirectory
+            if ($removeCode -notin @(0,3010) -or (Get-ProductState -ProductCode $fixture.Product) -ne -1) {
+                throw 'The exact synthetic fixture could not be removed.'
+            }
+            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($fixture.RegistryPath,$false)
+            try {
+                if ($null -ne $key -and $null -ne $key.GetValue('Identity')) { throw 'The synthetic registry marker remains.' }
+            }
+            finally { if ($null -ne $key) { $key.Dispose() } }
+        }
+    }
+    if ([ShadowPlayerBeta.CurrentUserMsiRegistration]::SingleRelatedProduct()) {
+        throw 'A related product remains after the synthetic refusal check.'
+    }
+    Assert-SyntheticLearningSnapshotPreserved -Records $Snapshot
+}
+
 function Get-UserUninstallKey {
     param([Parameter(Mandatory = $true)][string]$ProductCode)
     $keyPath = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + $ProductCode
@@ -1503,7 +1761,7 @@ function Assert-UserUninstallEntryAbsent {
 
 function Assert-Registration {
     param(
-        [Parameter(Mandatory = $true)][ValidateSet('{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode,
+        [Parameter(Mandatory = $true)][ValidateSet('{47DD1F1D-A22F-4F54-B5A1-E988830FD13F}','{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode,
         [Parameter(Mandatory = $true)][string]$ExpectedName,
         [Parameter(Mandatory = $true)][string]$ExpectedVersion
     )
@@ -2257,11 +2515,15 @@ function Get-SetupHandoffLocalPath {
 }
 
 function Get-HostedSetupHandoff {
+    # OpenAI-Codex_SourceCode03: bind each hosted download to its fixed scenario and baseline mode.
     param([string]$RunnerDirectory, [string]$ArtifactRoot, [string]$MsiDigest, [string]$SetupDigest)
     Assert-HostedCandidateTestEnvironment
     if ($env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_JOB -cne 'installed-candidate' -or
         $env:RUNNER_ARCH -cne 'X64' -or $env:CANDIDATE_KIND -cne 'exe' -or
-        $env:CANDIDATE_SCENARIO -cne 'snapshot-setup-upgrade' -or
+        $env:CANDIDATE_SCENARIO -cne $Scenario -or
+        ($Scenario -ceq 'snapshot-setup-upgrade' -and $env:UPGRADE_BASELINE_MODE -cne 'published') -or
+        ($Scenario -ceq 'v110-setup-upgrade' -and $env:UPGRADE_BASELINE_MODE -cnotin @('archive','published')) -or
+        $Scenario -cnotin @('snapshot-setup-upgrade','v110-setup-upgrade') -or $Kind -cne 'exe' -or
         $env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or $env:CANDIDATE_SOURCE_SHA -cne $env:GITHUB_SHA -or
         $env:GITHUB_RUN_ID -cnotmatch '\A[1-9][0-9]{0,19}\z' -or
         $env:GITHUB_RUN_ATTEMPT -cnotmatch '\A[1-9][0-9]{0,7}\z' -or
@@ -2273,7 +2535,8 @@ function Get-HostedSetupHandoff {
     if (-not $verifiedRunner.Equals($RunnerDirectory, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'The Setup handoff temporary directory changed.'
     }
-    $fixedArtifacts = [IO.Path]::Combine($verifiedRunner, 'candidate-exe-snapshot-setup-upgrade')
+    $artifactKey = if ($Scenario -ceq 'snapshot-setup-upgrade') { 'candidate-exe-snapshot-setup-upgrade' } else { 'candidate-exe-v110-setup-upgrade' }
+    $fixedArtifacts = [IO.Path]::Combine($verifiedRunner, $artifactKey)
     if (-not $ArtifactRoot.Equals($fixedArtifacts, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'The Setup handoff artifact directory does not match this scenario.'
     }
@@ -2317,7 +2580,7 @@ function Invoke-HostedSetupHandoff {
     Set-MinimalWindowsChildEnvironment -StartInfo $startInfo -TemporaryDirectory $Handoff.Runner
     foreach ($name in @('GITHUB_ACTIONS','GITHUB_REPOSITORY','GITHUB_REF','GITHUB_EVENT_NAME','GITHUB_JOB',
             'GITHUB_SHA','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','RUNNER_ENVIRONMENT','RUNNER_OS','RUNNER_ARCH','ImageOS',
-            'CANDIDATE_KIND','CANDIDATE_SCENARIO','CANDIDATE_SOURCE_SHA','CANDIDATE_PRIMARY_SHA256','CANDIDATE_SECONDARY_SHA256')) {
+            'CANDIDATE_KIND','CANDIDATE_SCENARIO','UPGRADE_BASELINE_MODE','CANDIDATE_SOURCE_SHA','CANDIDATE_PRIMARY_SHA256','CANDIDATE_SECONDARY_SHA256')) {
         $startInfo.Environment[$name] = [Environment]::GetEnvironmentVariable($name)
     }
     $startInfo.Environment['RUNNER_TEMP'] = $Handoff.Runner
@@ -2570,16 +2833,26 @@ if ($checksumLines.Count -ne 2 -or $checksumLines[0] -cne $expectedChecksumLines
     throw 'SHA256SUMS.txt does not match the two supplied artifact hashes and names.'
 }
 
-$isSetupUpgradeScenario = $Scenario -in @('setup-upgrade','snapshot-setup-upgrade')
-$isMissingSourceScenario = $Scenario -in @('missing-source-upgrade','snapshot-missing-source-upgrade')
+$isSetupUpgradeScenario = $Scenario -in @('setup-upgrade','snapshot-setup-upgrade','v110-setup-upgrade')
+$isMissingSourceScenario = $Scenario -in @('missing-source-upgrade','snapshot-missing-source-upgrade','v110-missing-source-upgrade')
+$is110Scenario = $Scenario -in @('v110-upgrade','v110-missing-source-upgrade','v110-setup-upgrade','v110-rollback')
+$isRollbackScenario = $Scenario -ceq 'v110-rollback'
+if ($is110Scenario) {
+    Assert-HostedCandidateTestEnvironment
+    if ($env:GITHUB_JOB -cne 'installed-candidate' -or $env:CANDIDATE_SCENARIO -cne $Scenario -or
+        $env:CANDIDATE_KIND -cne $Kind -or $env:UPGRADE_BASELINE_MODE -cnotin @('published','archive') -or
+        ($isRollbackScenario -and $Kind -cne 'exe')) {
+        throw 'The 1.1.0 upgrade scenarios require the matching hosted archive job.'
+    }
+}
 if ($isMissingSourceScenario) {
     Assert-HostedCandidateTestEnvironment
     if ($env:GITHUB_JOB -cne 'installed-candidate' -or $env:CANDIDATE_SCENARIO -cne $Scenario -or
-        $env:UPGRADE_BASELINE_MODE -cne 'archive') {
+        (-not $is110Scenario -and $env:UPGRADE_BASELINE_MODE -cne 'archive')) {
         throw 'Missing-source upgrades require the matching hosted installed-candidate archive scenario.'
     }
 }
-$useDownloadedSetup = $env:GITHUB_EVENT_NAME -ceq 'push' -and $Kind -ieq 'exe' -and $Scenario -ieq 'snapshot-setup-upgrade'
+$useDownloadedSetup = $env:GITHUB_EVENT_NAME -ceq 'push' -and $Kind -ieq 'exe' -and $Scenario -cin @('snapshot-setup-upgrade','v110-setup-upgrade')
 $isUpgradeScenario = $Scenario -ine 'fresh'
 $baselineVersion = $null
 $baseline = $null
@@ -2587,7 +2860,7 @@ $previousMsiCanonicalPath = $null
 $previousSetupCanonicalPath = $null
 $previousPackageCode = $null
 if ($isUpgradeScenario) {
-    $baselineVersion = if ($Scenario -in @('snapshot-upgrade','snapshot-setup-upgrade','snapshot-missing-source-upgrade')) { '1.0.1' } else { '1.0.0' }
+    $baselineVersion = if ($is110Scenario) { '1.1.0' } elseif ($Scenario -in @('snapshot-upgrade','snapshot-setup-upgrade','snapshot-missing-source-upgrade')) { '1.0.1' } else { '1.0.0' }
     $baseline = $publishedBaselines[$baselineVersion]
     $previousMsiCanonicalPath = Get-VerifiedBaselineArtifactPath -Path $PreviousMsiPath -FileName $baseline.MsiName `
         -ExpectedLength $baseline.MsiLength -ExpectedSha256 $baseline.MsiSha256 `
@@ -2661,6 +2934,9 @@ $systemPath = [Environment]::GetFolderPath([Environment+SpecialFolder]::System)
 $msiexecPath = Join-Path $systemPath 'msiexec.exe'
 if (-not (Test-Path -LiteralPath $msiexecPath -PathType Leaf)) { throw 'Windows Installer executable is unavailable.' }
 $snapshotFiles = New-SyntheticLearningSnapshot -TemporaryRoot $runnerTemp
+# OpenAI-Codex_SourceCode03: Canaries model user-selected paths without accessing real user data.
+$script:externalCanaries = @()
+if ($is110Scenario) { $script:externalCanaries = @(New-SyntheticExternalCanaries -TemporaryRoot $runnerTemp) }
 $logPath = Join-Path $runnerTemp ('ShadowPlayer-' + $Kind + '-' + [Guid]::NewGuid().ToString('N') + '.msi.log')
 $previousLogPath = Join-Path $runnerTemp ('ShadowPlayer-previous-' + [Guid]::NewGuid().ToString('N') + '.msi.log')
 $failure = $null
@@ -2723,8 +2999,23 @@ try {
         $currentStep = "synthetic learning snapshot after v$baselineVersion baseline install"
         Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
         if ($isSetupUpgradeScenario) {
-            $currentStep = 'published Setup extraction cleanup check'
-            Assert-PreviousSetupExtractionWasRemoved -RunnerTemporaryDirectory $runnerTemp -Baseline $baseline
+            if ($is110Scenario) {
+                # OpenAI-Codex_SourceCode03: 1.1.0 Setup registers a persistent, pinned MSI source.
+                $currentStep = 'published 1.1.0 Setup persisted source check'
+                $baselineSourceDirectory = Get-PersistedInstallerSourceDirectory -Sha256 $baseline.MsiSha256
+                Assert-ProductInstallerSource -ProductCode $baseline.ProductCode -ExpectedSourceDirectory $baselineSourceDirectory -FileName $baseline.MsiName -ExpectedSha256 $baseline.MsiSha256 -ExpectedLength $baseline.MsiLength
+                $baselineInstaller = New-WindowsInstallerCom
+                try {
+                    if ([string]$baselineInstaller.ProductInfo($baseline.ProductCode,'PackageCode') -cne $previousPackageCode) {
+                        throw 'The registered 1.1.0 package code differs from the pinned MSI.'
+                    }
+                }
+                finally { Release-ComReference $baselineInstaller }
+            }
+            else {
+                $currentStep = 'published Setup extraction cleanup check'
+                Assert-PreviousSetupExtractionWasRemoved -RunnerTemporaryDirectory $runnerTemp -Baseline $baseline
+            }
             $currentStep = 'published Windows Installer managed cache check'
             $legacyCachePresent = Test-PreviousProductManagedCachePresent -ProductCode $baseline.ProductCode
         }
@@ -2751,10 +3042,78 @@ try {
                 -FileName $baseline.MsiName -ExpectedSha256 $baseline.MsiSha256 -ExpectedLength $baseline.MsiLength
         }
         foreach ($publishedBaseline in $publishedBaselines.Values) {
+            if ($is110Scenario -and $isSetupUpgradeScenario -and $publishedBaseline.ProductCode -ceq $baseline.ProductCode) {
+                continue
+            }
             Assert-LegacyInstallerSourceAbsent -Baseline $publishedBaseline
         }
     }
 
+    if ($isRollbackScenario) {
+        # OpenAI-Codex_SourceCode03: a read lease on the test-owned executable can force an
+        # installer failure without changing either MSI or adding a product test hook.
+        $currentStep = 'rollback baseline payload and cache check'
+        $oldPayload = @(Get-InstalledPayloadMapFromMsi -MsiPath $previousMsiCanonicalPath -TemporaryRoot $runnerTemp)
+        Assert-InstalledPayloadMatchesMsi -InstallRoot $installRoot -PayloadMap $oldPayload
+        $cachePath = Get-CurrentUserMsiProductValue -ProductCode $baseline.ProductCode -Property 'LocalPackage'
+        [void](Test-PreviousProductManagedCachePresent -ProductCode $baseline.ProductCode)
+        $cacheHash = Get-Sha256Hex -Path $cachePath
+        $logRoot = Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA 'KingsleyHK0323') 'ShadowPlayer') 'InstallerLogs'
+        Assert-NoReparseAncestors -Path $logRoot
+        $priorLogs = @()
+        if (Test-Path -LiteralPath $logRoot -PathType Container) {
+            $priorLogs = @(Get-ChildItem -LiteralPath $logRoot -Filter 'Setup-*.msi.log' -File -Force)
+            if ($priorLogs.Count -gt 256) { throw 'The private installer log inventory exceeds the test bound.' }
+        }
+        $priorNames = @($priorLogs | ForEach-Object { $_.Name })
+        Assert-NoReparseAncestors -Path $guiPath
+        $lease = [IO.File]::Open($guiPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            $currentStep = 'candidate Setup rollback attempt'
+            $installReturnCode = Get-InstallerReturnCode -Executable $setupPath -Arguments @('--ci-silent') -WorkingDirectory $runnerTemp
+            if ((Get-ProductState -ProductCode $productCode) -ne -1) { $installedByThisTest = $true }
+        }
+        finally { $lease.Dispose() }
+        if ($installReturnCode -ne 1603 -or $installedByThisTest) {
+            throw 'The locked baseline did not produce a failed candidate installation.'
+        }
+        $currentStep = 'rollback evidence check'
+        Assert-NoReparseAncestors -Path $logRoot
+        $newLogs = @(Get-ChildItem -LiteralPath $logRoot -Filter 'Setup-*.msi.log' -File -Force | Where-Object { $_.Name -cnotin $priorNames })
+        if ($newLogs.Count -ne 1 -or $newLogs[0].Name -cnotmatch '^Setup-[0-9]{8}-[0-9]{6}-[0-9a-f]{32}\.msi\.log$') {
+            throw 'The failed candidate did not produce one identifiable private MSI log.'
+        }
+        $logItem = $newLogs[0]
+        Assert-NoReparseAncestors -Path $logItem.FullName
+        if ($logItem.Length -le 0 -or $logItem.Length -gt 16777216) { throw 'The private MSI log is outside the test bound.' }
+        $logText = [IO.File]::ReadAllText($logItem.FullName)
+        $diagnostic = Get-MsiFailureSummary -Path $logItem.FullName
+        $lockedFileError = $false
+        foreach ($errorLine in [regex]::Matches($logText, '(?im)\bError (?:1306|1310|1321)\b[^\r\n]*')) {
+            if ($errorLine.Value.Contains($guiPath, [StringComparison]::OrdinalIgnoreCase)) { $lockedFileError = $true }
+        }
+        if (-not $lockedFileError -or -not $logText.Contains($productCode) -or $diagnostic -notmatch 'rollbackSeen=YES' -or
+            $diagnostic -notmatch '^firstFailureAction=(?!NOT_FOUND)[A-Za-z][A-Za-z0-9_]*;') {
+            throw 'The failed candidate did not prove a Windows Installer rollback.'
+        }
+        $currentStep = 'restored baseline identity and payload check'
+        Assert-GuardedProductAbsent -ProductCode $productCode
+        Assert-Registration -ProductCode $baseline.ProductCode -ExpectedName $baseline.ProductName -ExpectedVersion $baselineVersion
+        Assert-ProductInstallerSource -ProductCode $baseline.ProductCode -ExpectedSourceDirectory ([IO.Path]::GetDirectoryName($previousMsiCanonicalPath)) -FileName $baseline.MsiName -ExpectedSha256 $baseline.MsiSha256 -ExpectedLength $baseline.MsiLength
+        [void](Test-PreviousProductManagedCachePresent -ProductCode $baseline.ProductCode)
+        $restoredCache = Get-CurrentUserMsiProductValue -ProductCode $baseline.ProductCode -Property 'LocalPackage'
+        if ($restoredCache -cne $cachePath -or (Get-Sha256Hex -Path $restoredCache) -cne $cacheHash) {
+            throw 'The baseline managed cache changed during rollback.'
+        }
+        Assert-InstalledPayloadMatchesMsi -InstallRoot $installRoot -PayloadMap $oldPayload
+        Assert-Shortcut -ShortcutPath $shortcutPath -ExpectedTarget $guiPath -ExpectedDescription 'ShadowPlayer'
+        Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+        $currentStep = 'restored baseline executable self-check'
+        $selfCheckExitCode = Get-InstallerReturnCode -Executable $guiPath -Arguments @('--self-check') -WorkingDirectory $runnerTemp
+        if ($selfCheckExitCode -ne 0) { throw 'The restored baseline self-check failed.' }
+        Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+    }
+    else {
     # OpenAI-Codex_SourceCode03: verify the source remains absent immediately before the real upgrade.
     if ($isMissingSourceScenario) {
         $currentStep = 'missing baseline source pre-upgrade check'
@@ -2776,6 +3135,9 @@ try {
             'snapshot-setup-upgrade' { 'LEGACY101' }
             'missing-source-upgrade' { 'LEGACY100' }
             'snapshot-missing-source-upgrade' { 'LEGACY101' }
+            'v110-upgrade' { 'LEGACY110' }
+            'v110-missing-source-upgrade' { 'LEGACY110' }
+            'v110-setup-upgrade' { 'LEGACY110' }
         }
         $setupSourceEvidenceVerified = $false
         $startInfo = [Diagnostics.ProcessStartInfo]::new()
@@ -2931,10 +3293,19 @@ try {
 
     $currentStep = 'unexpected persisted legacy MSI source check'
     foreach ($publishedBaseline in $publishedBaselines.Values) {
-        if ($Kind -eq 'exe' -and $isUpgradeScenario -and $publishedBaseline.ProductCode -ceq $baseline.ProductCode) {
+        if ($isUpgradeScenario -and $publishedBaseline.ProductCode -ceq $baseline.ProductCode -and
+            ($Kind -eq 'exe' -or ($is110Scenario -and $isSetupUpgradeScenario))) {
+            if ($is110Scenario -and $isSetupUpgradeScenario) {
+                $registeredLegacySource = Get-PersistedInstallerSourceDirectory -Sha256 $baseline.MsiSha256
+                Assert-InstallerSourcePackage -SourceDirectory $registeredLegacySource -FileName $baseline.MsiName -ExpectedSha256 $baseline.MsiSha256 -ExpectedLength $baseline.MsiLength
+            }
             continue
         }
         Assert-LegacyInstallerSourceAbsent -Baseline $publishedBaseline
+    }
+    if ($is110Scenario) {
+        $currentStep = 'candidate managed cache check'
+        [void](Test-PreviousProductManagedCachePresent -ProductCode $productCode)
     }
     $currentStep = 'installed directory and dependency check'
     if (-not (Test-Path -LiteralPath $guiPath -PathType Leaf) -or -not (Test-Path -LiteralPath $practicePath -PathType Leaf) -or
@@ -3024,6 +3395,7 @@ try {
         $currentStep = 'synthetic learning snapshot after returning-visitor UI check'
         Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
     }
+    }
 }
 catch {
     $failureStage = $currentStep
@@ -3110,6 +3482,22 @@ if ($null -ne $cleanupFailure) {
     Write-Output ($cleanupSummary + ' No manual file deletion was attempted.')
     exit 1
 }
+if ($Scenario -ceq 'v110-upgrade') {
+    Test-UnknownRelatedUpgradeRefusal -Kind $Kind -MsiPath $msiPath -SetupPath $setupPath -MsiExec $msiexecPath -RunnerDirectory $runnerTemp -InstallRoot $installRoot -Snapshot $snapshotFiles
+    Write-Output ("SHADOWPLAYER_UNKNOWN_RELATED_REFUSAL_OK kind={0}" -f $Kind.ToLowerInvariant())
+}
+# OpenAI-Codex_SourceCode03: recheck the immutable published inputs after the hosted scenario.
+if ($is110Scenario) {
+    [void](Get-VerifiedBaselineArtifactPath -Path $previousMsiCanonicalPath -FileName $baseline.MsiName -ExpectedLength $baseline.MsiLength -ExpectedSha256 $baseline.MsiSha256 -RunnerTemporaryDirectory $runnerTemp -CandidateDirectory $artifactRoot)
+    if ($isSetupUpgradeScenario) {
+        [void](Get-VerifiedBaselineArtifactPath -Path $previousSetupCanonicalPath -FileName $baseline.SetupName -ExpectedLength $baseline.SetupLength -ExpectedSha256 $baseline.SetupSha256 -RunnerTemporaryDirectory $runnerTemp -CandidateDirectory $artifactRoot)
+    }
+    Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+}
+if ($isRollbackScenario) {
+    Write-Output 'SHADOWPLAYER_V110_ROLLBACK_OK kind=exe'
+    return
+}
 # OpenAI-Codex_SourceCode03: run refusal cases only after the normal install and removal succeeded.
 if ($env:GITHUB_JOB -ceq 'installed-fresh') {
     $script:freshRefusalPhase = 'preflight'
@@ -3132,7 +3520,7 @@ if ($env:GITHUB_JOB -ceq 'installed-fresh') {
     }
     Write-Output ("SHADOWPLAYER_FRESH_ONLY_REFUSAL_OK kind={0}" -f $Kind.ToLowerInvariant())
 }
-if ($useDownloadedSetup) { Write-Output 'CANDIDATE_SETUP_DOWNLOAD_USED scenario=snapshot-setup-upgrade' }
+if ($useDownloadedSetup) { Write-Output ("CANDIDATE_SETUP_DOWNLOAD_USED scenario={0}" -f $Scenario) }
 Write-Output 'SHADOWPLAYER_SNAPSHOT_FILES_PRESERVED'
 Write-Output 'SHADOWPLAYER_HOSTED_FIRST_RUN_UI_CANCEL_PASS'
 if ($Scenario -ceq 'fresh') { Write-Output 'WINDOWS_INSTALLED_HOME_OK' }

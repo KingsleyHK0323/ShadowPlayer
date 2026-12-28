@@ -1,8 +1,30 @@
-# ShadowPlayer Snapshot v1.1.0 — Windows Packaging
+# ShadowPlayer — Windows Packaging
 
 Maintained by OpenAI-Codex.
 
-The unpublished ShadowPlayer Snapshot v1.1.0 candidate builds unsigned per-user Windows x64 MSI and Setup EXE packages. In default full mode, Setup embeds the exact candidate MSI and two independently verified predecessor MSIs. A separate `-FreshOnly` build embeds no predecessor recovery resources. Use the repository's public GitHub-hosted `windows-2025` Source_Code job with PowerShell 7.2 or later. Accepted `ImageOS` values are `win25` and `win25-vs2026`. Installation remains per-user without elevation. The historical v1.0.0 and Snapshot v1.0.1 releases currently provide only checksum lists. <!-- OpenAI-Codex --> <!-- OpenAI-Codex_SourceCode02 -->
+## Snapshot 1.1.1 candidate inputs
+
+The intended full build adds the pinned published 1.1.0 MSI through -Previous110MsiPath alongside -PreviousMsiPath and -PreviousSnapshotMsiPath for the archived original 1.0.0 and 1.0.1 MSIs. Verify the real published 1.1.0 EXE and MSI identities in acceptance. The separate -FreshOnly build excludes all predecessor inputs and recovery resources.
+
+Stop for unverified 0.0.1, another account, ambiguous identity, or an unrecognized or unknown version. No package may scan drives or remove unrecognized data. The user can cancel, and must back up before installation. If retention is declined, the intended first-use cleanup after successful installation is limited to recognized current-account ShadowPlayer-owned data. It creates no automatic backup on success and excludes user-selected workspaces, exports, other accounts and installer caches. Acceptance is pending. <!-- OpenAI-Codex_snapshot111_docs -->
+
+
+Snapshot 1.1.1 is an unpublished source-development candidate. The published 1.1.0 EXE and MSI support fresh installation only. The new goal is fresh installation and automatic replacement of recognized same-account versions. The historical 1.1.0 build details below remain baseline reference material. <!-- OpenAI-Codex_snapshot111_docs -->
+
+For the intended full build, supply all three independently pinned MSI paths to `Build-WindowsCandidate.ps1`. Use a new output directory.
+
+```powershell
+pwsh -NoProfile -NonInteractive -File packaging/windows/beta/installer/Build-WindowsCandidate.ps1 `
+  -PayloadRoot "<clean onedir directory>" `
+  -ManifestPath "<external manifest file>" `
+  -OutputDirectory "<new output directory>" `
+  -ExpectedManifestSha256 "<64 hexadecimal characters>" `
+  -PreviousMsiPath "<absolute path to the verified original 1.0.0 MSI>" `
+  -PreviousSnapshotMsiPath "<absolute path to the verified original 1.0.1 MSI>" `
+  -Previous110MsiPath "<absolute path to the verified published 1.1.0 MSI>"
+```
+
+For the isolated fresh-only build, use `-FreshOnly` and omit all three previous MSI parameters. This output cannot be used to validate replacement of an installed version.
 
 ## Inputs
 

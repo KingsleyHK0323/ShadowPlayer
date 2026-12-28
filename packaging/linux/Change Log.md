@@ -1,5 +1,10 @@
 # Change Log
 
+## 1.1.1 — Unpublished source-development candidate
+
+- Document the intended fresh-install and recognized-version replacement scope. Use the package manager for a verified DEB or an explicitly selected, verified extracted directory. Preserve user-selected workspaces and exports. Hosted package and upgrade acceptance remain pending. <!-- OpenAI-Codex_snapshot111_docs -->
+
+
 ## 1.1.0 — Linux packaging candidate (unreleased)
 
 - Bundle the native frame-grid library built offline with the hosted Rust toolchain and require the GUI self-check. <!-- OpenAI-Codex_SourceCode02 -->

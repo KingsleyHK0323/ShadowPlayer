@@ -263,6 +263,31 @@ def _read(transport, url, limit, cancel):
     return b"".join(chunks)
 
 
+# OpenAI-Codex_SourceCode02: identify the published fresh-only Windows payloads.
+_FRESH_WINDOWS_DIGESTS = frozenset({
+    "36d4ef2cc40eefc25857ba4d3e9e766bce9d10028e237127c135195718f9439a",
+    "a35265928fadafe6c6faaa51b659f4f818dc26e9578479bb89fd9562e38638a9",
+    "90bbec8edd220fe650d137b0faac8214bd05f6bbfe762596670dc1e4a5e5a17c",
+})
+
+
+def _blocked_windows_snapshot(tag, platform, *, release_id=None, assets=(), sha256=None):
+    if platform != "windows":
+        return False
+    # OpenAI-Codex_SourceCode02: reject known payloads even if relabelled under another tag.
+    # OpenAI-Codex_SourceCode02: the published Windows snapshot is always fresh-only.
+    if tag == "Snapshot-v1.1.0":
+        return True
+    if isinstance(sha256, str) and sha256.lower() in _FRESH_WINDOWS_DIGESTS:
+        return True
+    return any(
+        isinstance(asset, dict) and isinstance(asset.get("digest"), str)
+        and asset["digest"].startswith("sha256:")
+        and asset["digest"][7:].lower() in _FRESH_WINDOWS_DIGESTS
+        for asset in assets
+    )
+
+
 def _names(version, platform, kind):
     if platform == "windows" and kind in ("setup", "msi"):
         return (f"ShadowPlayer_{version}_x64-setup.exe" if kind == "setup"
@@ -721,6 +746,9 @@ class UpdateService:
                          "ShadowPlayer 1.0.0 testing Version" if version == "1.0.0"
                          else f"ShadowPlayer {version}")
                 titles = (title, "Snapshot Version 1.1.0") if tag == "Snapshot-v1.1.0" else (title,)
+                if tag == "Snapshot-v1.1.1":
+                    # OpenAI-Codex_SourceCode02: accept the exact Snapshot release titles.
+                    titles = (title, "Snapshot Version 1.1.1", "ShadowPlayer Snapshot v1.1.1")
                 promotion = parsed == current and channel == "snapshot" and not snapshot
                 if (release.get("name") not in titles or parsed < current
                         or parsed == current and not promotion
@@ -734,6 +762,9 @@ class UpdateService:
                 name, sums_name = _names(version, platform, kind)
                 kinds = ("setup", "msi") if platform == "windows" else ("deb", "tar")
                 names = tuple(_names(version, platform, k)[0] for k in kinds)
+                # Reject the published fresh-only tag before inspecting or fetching any assets.
+                if _blocked_windows_snapshot(tag, platform):
+                    return _while_active(cancel, lambda: UpdateCheckResult(None, True))
                 assets = release.get("assets")
                 if not isinstance(assets, list) or len(assets) > 50:
                     _fail()
@@ -746,6 +777,9 @@ class UpdateService:
                         if n in found:
                             _fail()
                         found[n] = _asset(asset, tag, n)
+                # Do not fall back to an older release after the published fresh-only snapshot.
+                if _blocked_windows_snapshot(tag, platform, release_id=release.get("id"), assets=assets):
+                    return _while_active(cancel, lambda: UpdateCheckResult(None, True))
                 if len(found) != 3:
                     # OpenAI-Codex_SourceCode02: eligible candidates include Snapshot promotions.
                     newer_packages_unavailable = True
@@ -774,6 +808,8 @@ class UpdateService:
 
     def _validate_offer(self, offer):
         if type(offer) is not Offer:
+            _fail()
+        if _blocked_windows_snapshot(offer.tag, offer.platform, sha256=offer.sha256):
             _fail()
         _version(offer.version)
         name, _ = _names(offer.version, offer.platform, offer.kind)

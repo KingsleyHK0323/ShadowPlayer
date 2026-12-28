@@ -36,7 +36,7 @@ import time
 
 REPOSITORY = "KingsleyHK0323/ShadowPlayer"
 EXPECTED_NOTICE_TITLE_PARTS = (
-    "ShadowPlayer Snapshot v1.1.0",
+    "ShadowPlayer Snapshot v1.1.1",
     "Terms, privacy and data use",
 )
 EXPECTED_NOTICE_TITLE = " — ".join(EXPECTED_NOTICE_TITLE_PARTS)
@@ -44,7 +44,9 @@ EXPECTED_HOME_TITLE = "ShadowPlayer"
 PRACTICE_WINDOW_TITLE = "ShadowPlayer Practice"
 APP_WINDOW_CLASSES = frozenset(("Shadowplayer", "ShadowPlayer"))
 PREFERENCE_SCHEMA = "shadowplayer-app-preferences/1"
-PROFILE_FILENAMES = ("notice-acceptance.json", "app-preferences.json")
+# OpenAI-Codex_SourceCode04: Match the installed upgrade receipt exactly.
+_RECEIPT_BYTES = b'{"schema":"shadowplayer-upgrade-reset/1","version":"1.1.1"}'
+PROFILE_FILENAMES = ("notice-acceptance.json", "app-preferences.json", "upgrade-reset-1.1.1.json")
 MAX_APP_CLIENTS = 64
 MAX_HOME_NODES = 512
 MAX_HOME_DEPTH = 24
@@ -393,16 +395,28 @@ def _returning_settings_snapshot(settings: Path, filenames: tuple[str, ...]) -> 
     return tuple(_profile_file_signature(settings / name) for name in filenames)
 
 
-def _seed_returning_settings(settings: Path, documents: dict[str, dict]) -> tuple:
+def _seed_returning_settings(settings: Path, documents: dict[str, dict | bytes]) -> tuple:
     _require(tuple(documents) == PROFILE_FILENAMES, "returning_settings_contract")
     _require(_private_profile_directory(settings), "returning_settings_identity")
     with os.scandir(settings) as files:
         _require(next(files, None) is None, "returning_settings_not_empty")
+    payloads = {}
     for filename, document in documents.items():
+        if filename == "upgrade-reset-1.1.1.json":
+            _require(type(document) is bytes and document == _RECEIPT_BYTES, "returning_settings_contract")
+            payloads[filename] = document
+        else:
+            _require(type(document) is dict, "returning_settings_contract")
+            payloads[filename] = json.dumps(document, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    for filename, payload in payloads.items():
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         with os.fdopen(os.open(settings / filename, flags, 0o600), "wb") as stream:
-            stream.write(json.dumps(document, ensure_ascii=True, separators=(",", ":")).encode("ascii"))
-    return _returning_settings_snapshot(settings, tuple(documents))
+            _require(stream.write(payload) == len(payload), "returning_settings_identity")
+    snapshot = _returning_settings_snapshot(settings, tuple(payloads))
+    _require(all(signature[2] == len(payload) and signature[-1] == hashlib.sha256(payload).digest()
+                 for signature, payload in zip(snapshot, payloads.values(), strict=True)),
+             "returning_settings_identity")
+    return snapshot
 
 
 def _new_returning_profile(runner_temp: Path, environment: dict[str, str]) -> tuple:
@@ -440,6 +454,7 @@ def _new_returning_profile(runner_temp: Path, environment: dict[str, str]) -> tu
             "app-preferences.json": {
                 "schema": PREFERENCE_SCHEMA, "storage_consent": False, "update_check_permission": False,
             },
+            "upgrade-reset-1.1.1.json": _RECEIPT_BYTES,
         }
         initial = _seed_returning_settings(settings, documents)
         _require(notice_is_current(settings / "notice-acceptance.json")

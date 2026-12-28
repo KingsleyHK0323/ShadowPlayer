@@ -556,7 +556,7 @@ class FakeCompositeNaming:
 
 
 def _x11_client(*, include_ewmh=True, wm_frame_matches=False, existing_pid=None,
-                notice_title="ShadowPlayer Snapshot v1.1.0 — Terms, privacy and data use"):
+                notice_title="ShadowPlayer Snapshot v1.1.1 — Terms, privacy and data use"):
     display = FakeXDisplay()
     root = FakeXWindow(display, 1, 0)
     frame = FakeXWindow(
@@ -1126,3 +1126,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_DualFix03_SC01
 # Signature: OpenAI-Codex_DualFix04_SC01
 # Signature: OpenAI-Codex_SourceCode04_Snap110Linux01
+# OpenAI-Codex_snapshot111_identity

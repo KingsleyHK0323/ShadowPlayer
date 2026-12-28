@@ -769,7 +769,7 @@ class NoticeStorageTests(unittest.TestCase):
         self.assertIn("revokes existing capture and AI access", body)
         self.assertIn("tries one fixed key-down/key-up pair", body)
         self.assertIn("does not retry, and does not restart capture or AI access", body)
-        self.assertIn("ShadowPlayer Snapshot v1.1.0", body)  # OpenAI-Codex_SourceCode01, OpenAI-Codex_SourceCode05
+        self.assertIn("ShadowPlayer Snapshot v1.1.1", body)  # OpenAI-Codex_SourceCode01, OpenAI-Codex_SourceCode05
         self.assertIn("Development build from source checkout · Build source not verified", body)
         self.assertIn("A missing action remains unknown and distinct from an observed 0.0 action.", body)
         self.assertIn("The fixed on-screen Imitate pane presents each bounded direction as one attempt.", body)
@@ -853,7 +853,7 @@ class DialogMockTests(unittest.TestCase):
         startup_titles = set()
         for code, suffix in expected_suffixes.items():
             with self.subTest(code=code):
-                title = f"ShadowPlayer Snapshot v1.1.0 — {suffix}"
+                title = f"ShadowPlayer Snapshot v1.1.1 — {suffix}"
                 tk = FakeTk(lambda root: root.bindings["<Escape>"](None))
                 ttk = FakeTtk()
                 open_link = Mock()
@@ -1717,3 +1717,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_LinuxCore
 # Signature: OpenAI-Codex_SourceCode04
 # Signature: OpenAI-Codex_SourceCode03
+# OpenAI-Codex_snapshot111_identity

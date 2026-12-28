@@ -1406,9 +1406,9 @@ class DesktopShellGeometryTests(unittest.TestCase):
 
     def test_current_snapshot_identity_reaches_both_update_entry_points(self):
         # OpenAI-Codex_SourceCode03, OpenAI-Codex_SourceCode05: use the candidate label for both platform adapters.
-        self.assertEqual(desktop_shell.privacy_notice.PRODUCT_VERSION_LABEL, "ShadowPlayer Snapshot v1.1.0")
+        self.assertEqual(desktop_shell.privacy_notice.PRODUCT_VERSION_LABEL, "ShadowPlayer Snapshot v1.1.1")
         self.assertEqual(desktop_shell.update_identity(desktop_shell.privacy_notice.PRODUCT_VERSION_LABEL),
-                         ("1.1.0", "snapshot"))
+                         ("1.1.1", "snapshot"))
         for platform, update_platform_name in (("win32", "windows"), ("linux", "linux")):
             with self.subTest(platform=platform):
                 ui = Mock()
@@ -1420,11 +1420,11 @@ class DesktopShellGeometryTests(unittest.TestCase):
                         permission_current=permission_current, language=None,
                     )
                 ui.open_update_dialog.assert_called_once_with(
-                    parent, current_version="1.1.0", platform=update_platform_name,
+                    parent, current_version="1.1.1", platform=update_platform_name,
                     channel="snapshot", language=None,
                 )
                 ui.check_on_startup.assert_called_once_with(
-                    parent, current_version="1.1.0", platform=update_platform_name,
+                    parent, current_version="1.1.1", platform=update_platform_name,
                     channel="snapshot", permission=False, on_permission=on_permission,
                     permission_current=permission_current, language=None,
                 )
@@ -1647,3 +1647,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_SC01d
 
 # Signature: OpenAI-Codex_SC01f
+# OpenAI-Codex_snapshot111_identity

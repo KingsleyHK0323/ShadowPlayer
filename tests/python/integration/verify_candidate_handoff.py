@@ -25,14 +25,16 @@ REPOSITORY = "KingsleyHK0323/ShadowPlayer"
 RELEASES_API = f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=100"
 DOWNLOAD_ROOT = f"https://github.com/{REPOSITORY}/releases/download"
 CURRENT_TAG = "Snapshot-v1.0.1"
-CANDIDATE_TAG = "Snapshot-v1.1.0"
-CANDIDATE_VERSION = "1.1.0"
+CANDIDATE_TAG = "Snapshot-v1.1.1"
+CANDIDATE_VERSION = "1.1.1"
 PACKAGE_LIMIT = 1024 * 1024 * 1024
 SHA256 = re.compile(r"[0-9a-f]{64}")
 REPARSE_POINT = 0x400
 PREPARE_WINDOWS_SETUP = "--prepare-windows-setup"
 CHECK_WINDOWS_SETUP = "--check-windows-setup"
-WINDOWS_SETUP_ARTIFACTS = "candidate-exe-snapshot-setup-upgrade"
+# OpenAI-Codex_SourceCode02: only these hosted upgrade artifacts are accepted.
+WINDOWS_SETUP_ARTIFACTS = "candidate-exe-v110-setup-upgrade"
+WINDOWS_SNAPSHOT_SETUP_ARTIFACTS = "candidate-exe-snapshot-setup-upgrade"
 WINDOWS_SETUP_DIRECTORY = "shadowplayer-windows-update"
 WINDOWS_PRIVATE_PREFIX = ".shadowplayer-update-"
 WINDOWS_PRIVATE_SUFFIX = re.compile(r"[a-z0-9_]{8}")
@@ -59,12 +61,12 @@ class PackageSet:
 
 
 WINDOWS = PackageSet(
-    "windows", "build", "shadowplayer-installers", "ShadowPlayer_1.1.0_x64_en-US.msi",
-    "ShadowPlayer_1.1.0_x64-setup.exe", "SHA256SUMS.txt", ("setup",),
+    "windows", "build", "shadowplayer-installers", "ShadowPlayer_1.1.1_x64_en-US.msi",
+    "ShadowPlayer_1.1.1_x64-setup.exe", "SHA256SUMS.txt", ("setup",),
 )
 LINUX = PackageSet(
-    "linux", "linux-exchange-package", "shadowplayer-linux-dist", "ShadowPlayer_1.1.0_amd64.deb",
-    "ShadowPlayer_1.1.0_linux-x86_64.tar.gz", "SHA256SUMS-linux-x86_64.txt", ("deb", "tar"),
+    "linux", "linux-exchange-package", "shadowplayer-linux-dist", "ShadowPlayer_1.1.1_amd64.deb",
+    "ShadowPlayer_1.1.1_linux-x86_64.tar.gz", "SHA256SUMS-linux-x86_64.txt", ("deb", "tar"),
 )
 
 
@@ -156,7 +158,7 @@ class LocalTransport:
         self._selected = selected
         self._routes = (RELEASES_API, checksum.url, selected.url)
         release = {
-            "tag_name": CANDIDATE_TAG, "name": "Snapshot Version 1.1.0",
+            "tag_name": CANDIDATE_TAG, "name": "Snapshot Version 1.1.1",
             "draft": False, "prerelease": False,
             "assets": [asset.metadata() for asset in (*packages.values(), checksum)],
         }
@@ -187,9 +189,9 @@ def _expect_consent_denial(updates, operation):
     raise ProofError("The updater accepted a refused operation.")
 
 
-def _check_offer(updates, service, config, kind, transport, expected, handoff_started):
+def _check_offer(updates, service, config, kind, transport, expected, handoff_started, *, current_tag=CURRENT_TAG):
     def check(consent):
-        return service.check(CURRENT_TAG, platform=config.platform, channel="snapshot",
+        return service.check(current_tag, platform=config.platform, channel="snapshot",
                              kind=kind, consent=consent)
 
     _expect_consent_denial(updates, lambda: check(False))
@@ -423,6 +425,11 @@ def _verify(updates, config, runner_temp, run, hashes, *, retain_linux_deb=False
     receipts = []
     for kind in config.kinds:
         asset = packages[config.primary if kind == "deb" else config.secondary]
+        # OpenAI-Codex_SourceCode02: prove the 1.1.0 upgrade boundary independently.
+        previous_transport = LocalTransport(root, packages, checksum, sums, asset)
+        previous_service = updates.UpdateService(transport=previous_transport)
+        _check_offer(updates, previous_service, config, kind, previous_transport, asset, lambda: False,
+                     current_tag="Snapshot-v1.1.0")
         transport = LocalTransport(root, packages, checksum, sums, asset)
         selected = _prove(updates, runner_temp, config, kind, transport, asset)
         if kind in ("setup", "deb"):
@@ -483,6 +490,16 @@ def _windows_setup_toolchain(environment, runner_temp, executable, script, argv_
     return workspace
 
 
+def _windows_setup_artifacts(scenario):
+    _require(type(scenario) is str)
+    artifacts = {
+        "snapshot-setup-upgrade": WINDOWS_SNAPSHOT_SETUP_ARTIFACTS,
+        "v110-setup-upgrade": WINDOWS_SETUP_ARTIFACTS,
+    }
+    _require(scenario in artifacts)
+    return artifacts[scenario]
+
+
 def _windows_setup_inputs(environment, *, platform, os_name, isolated, no_bytecode, argv,
                           executable, script, version):
     _require(platform == "win32" and os_name == "nt" and isolated and no_bytecode and len(argv) == 2)
@@ -492,9 +509,10 @@ def _windows_setup_inputs(environment, *, platform, os_name, isolated, no_byteco
         "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_EVENT_NAME": "push",
         "GITHUB_REF": "refs/heads/Source_Code", "GITHUB_JOB": "installed-candidate",
         "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_ARCH": "X64", "RUNNER_OS": "Windows",
-        "CANDIDATE_KIND": "exe", "CANDIDATE_SCENARIO": "snapshot-setup-upgrade",
+        "CANDIDATE_KIND": "exe",
     }
     _require(all(environment.get(name) == value for name, value in expected.items()))
+    _windows_setup_artifacts(environment.get("CANDIDATE_SCENARIO"))
     receipt = environment.get("CANDIDATE_SETUP_FILE_RECEIPT")
     _require((receipt is None) if mode == PREPARE_WINDOWS_SETUP else bool(receipt))
     runner_temp, run, hashes = _run_inputs(environment)
@@ -544,9 +562,9 @@ def _retained_windows_setup(runner_temp, run, suffix):
     return path
 
 
-def _prepare_windows_setup(updates, runner_temp, run, hashes):
+def _prepare_windows_setup(updates, runner_temp, run, hashes, *, scenario):
     _require(updates.RELEASES_API == RELEASES_API and updates.DOWNLOAD_ROOT == DOWNLOAD_ROOT)
-    root = runner_temp / WINDOWS_SETUP_ARTIFACTS
+    root = runner_temp / _windows_setup_artifacts(scenario)
     packages, checksum, sums = _read_artifacts(root, WINDOWS, hashes)
     asset = packages[WINDOWS.secondary]
     transport = LocalTransport(root, packages, checksum, sums, asset)
@@ -559,9 +577,9 @@ def _prepare_windows_setup(updates, runner_temp, run, hashes):
     return _windows_setup_receipt(run, asset, suffix, identity)
 
 
-def _check_windows_setup(runner_temp, run, hashes, receipt):
+def _check_windows_setup(runner_temp, run, hashes, receipt, *, scenario):
     suffix = _windows_setup_receipt_suffix(receipt, run, hashes[1])
-    packages, _, _ = _read_artifacts(runner_temp / WINDOWS_SETUP_ARTIFACTS, WINDOWS, hashes)
+    packages, _, _ = _read_artifacts(runner_temp / _windows_setup_artifacts(scenario), WINDOWS, hashes)
     path = _retained_windows_setup(runner_temp, run, suffix)
     asset, identity = _measure_identity(path)
     _require(asset == packages[WINDOWS.secondary]
@@ -596,9 +614,9 @@ def main():
             )
             if mode == PREPARE_WINDOWS_SETUP:
                 updates = _import_updates(workspace / "src" / "python", installed_setup=True)
-                receipts = [_prepare_windows_setup(updates, runner_temp, run, hashes)]
+                receipts = [_prepare_windows_setup(updates, runner_temp, run, hashes, scenario=os.environ["CANDIDATE_SCENARIO"])]
             else:
-                receipts = [_check_windows_setup(runner_temp, run, hashes, receipt)]
+                receipts = [_check_windows_setup(runner_temp, run, hashes, receipt, scenario=os.environ["CANDIDATE_SCENARIO"])]
         else:
             inputs = _host_inputs(os.environ, sys.platform, sys.flags.isolated, sys.flags.dont_write_bytecode, sys.argv)
             source = Path(__file__).absolute().parents[3] / "src" / "python"

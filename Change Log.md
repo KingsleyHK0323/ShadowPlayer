@@ -1,5 +1,12 @@
 # Change Log
 
+## Snapshot 1.1.1 — Unpublished source-development candidate
+
+- Target fresh Windows installation and automatic replacement of recognized same-account versions, including 1.1.0. Published 1.1.0 Setup and MSI remain fresh-only. The candidate does not require a separate 1.1.0 upgrade package.
+- Plan first-use cleanup of recognized current-account ShadowPlayer-owned data only when retention is declined. Back up before installation. Successful cleanup creates no automatic backup; workspaces, exports, other accounts and installer caches remain outside its scope.
+- Require verified historical MSI archives and the published 1.1.0 EXE/MSI identities for upgrade validation. Full acceptance remains pending. AI assist remains Coming soon. <!-- OpenAI-Codex_snapshot111_docs -->
+
+
 ## 2026-12-28 — Snapshot Version 1.1.0
 
 [Snapshot Version 1.1.0](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.1.0) is the latest published Snapshot, tagged `Snapshot-v1.1.0`. Version 1.0.1 Public Beta has not been published. Earlier Snapshot v1.0.1 remains in the release history. Physical devices, external games and live AI require separate verification. <!-- OpenAI-Codex_SourceCode04 --> <!-- OpenAI-Codex_SourceCode05 -->

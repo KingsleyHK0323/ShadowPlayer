@@ -1,6 +1,6 @@
-# ShadowPlayer Snapshot v1.1.0 — Windows Bundle
+# ShadowPlayer — Windows Bundle
 
-This folder defines the Windows x64 PyInstaller payload for the unpublished ShadowPlayer Snapshot v1.1.0 candidate. The GUI and the first-party practice child remain separate executables in one payload. The planned GitHub Release title is `Snapshot Version 1.1.0` and the planned tag is `Snapshot-v1.1.0`. Both are reserved for a separately authorized release after the required acceptance checks pass. The historical `v1.0.0` and `Snapshot-v1.0.1` releases are separate builds and currently provide only checksum lists. <!-- OpenAI-Codex_SourceCode02 -->
+Snapshot 1.1.1 is an unpublished source-development candidate. Its goal is fresh installation and automatic replacement of recognized same-account versions, including the published 1.1.0. The published 1.1.0 Windows EXE and MSI are fresh-only. The 1.1.0 payload and build details below are retained as baseline documentation. <!-- OpenAI-Codex_snapshot111_docs -->
 
 ## Payload layout
 
@@ -42,13 +42,13 @@ The following v1.0.0 asset paths are historical records. The installer links are
 - ShadowPlayer_1.0.0_x64-setup.exe: https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/ShadowPlayer_1.0.0_x64-setup.exe
 - SHA256SUMS.txt: https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/v1.0.0/SHA256SUMS.txt
 
-## Snapshot v1.1.0 candidate upgrade and validation
+## Snapshot 1.1.1 candidate upgrade and validation
 
-The planned Windows files are `ShadowPlayer_1.1.0_x64-setup.exe` and `ShadowPlayer_1.1.0_x64_en-US.msi`. The default full build requires both verified predecessor MSIs. Archive QA plans ten cases across both candidate formats, using fresh installs, normal upgrades from each original MSI, and upgrades after installing a test copy of each MSI and removing its source while retaining the managed cache. Archive QA does not run either original Setup EXE. A separate `-FreshOnly` build and package check covers clean installation, launch and removal with both formats. It has no predecessor recovery resources and cannot upgrade an existing installation. Hosted QA may recover the exact predecessor MSIs from the pinned same-repository run only when both historical releases match their checksum-only records. The verified QA archive is not a public download. See the [installer contract](installer/README.md) for details. <!-- OpenAI-Codex_SourceCode05 -->
+The candidate aims to replace recognized versions during installation. Preserve the original v1.0.0 and Snapshot v1.0.1 MSIs as verified archives and verify the real published 1.1.0 Setup EXE and MSI. These are distinct identities. Do not publish a separate 1.1.0 upgrade package. Stop for 0.0.1 without verified identity, another account, or an unrecognized or unknown version.
 
-Archive updater QA compares the unique public Snapshot v1.0.1 record and requires no offer, download or execution. In full published acceptance on an official `Source_Code` push, only the `exe` / `snapshot-setup-upgrade` case uses a private Setup copy downloaded by the updater from the verified local build artifacts through a test transport. The check verifies SHA-256 and file identity under a read lease, then starts that same copy with `--ci-silent` on the disposable GitHub-hosted Windows runner. The other nine cases and manual dispatch keep their existing install paths. Full acceptance must start from the real predecessor Setup EXEs and verify the complete updater handoff and receipt. Publication remains blocked without that evidence. The candidate remains unsigned and unpublished. <!-- OpenAI-Codex_SourceCode03, OpenAI-Codex_SourceCode05 -->
+Back up complete workspaces, databases and exports before installing. The user can cancel. If the user declines retention, the planned first-use cleanup after successful installation is limited to recognized ShadowPlayer-owned data in the current account. Successful cleanup does not automatically retain a backup. User-selected workspaces, exports, other accounts and system installer caches are excluded. Do not scan drives or remove unverified data.
 
-For an authorized full-mode upgrade, back up the complete workspace before closing ShadowPlayer. The verified Setup may restore the matching predecessor source for one exact current-user installation. If Windows Installer still prompts, use only an already retained, verified original MSI. Stop if it is unavailable. Hosted QA may use the separately verified MSI recovery archive under the installer contract. Original Setup EXEs and the published updater handoff remain independently required. Follow the [Windows candidate and source-recovery guide](ReleaseInstructions.md#snapshot-version-110--windows-candidate-guide). <!-- OpenAI-Codex_SourceCode05 -->
+The full Windows candidate build requires the three pinned predecessor MSI inputs. Keep the separate -FreshOnly build isolated from all predecessor inputs. Hosted acceptance must verify the actual installation and updater handoff paths before any release claim. See the [candidate guide](ReleaseInstructions.md#snapshot-111--windows-candidate-guide). <!-- OpenAI-Codex_snapshot111_docs -->
 
 ## Published Snapshot v1.0.1 installation and user-file preservation
 

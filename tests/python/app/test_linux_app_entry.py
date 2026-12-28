@@ -121,7 +121,7 @@ class LinuxAppEntryTests(unittest.TestCase):
     def test_startup_notice_registration_failure_is_not_accepted(self):
         window = Mock()
         # OpenAI-Codex_SourceCode03: a valid notice title cannot override native rejection.
-        window.title.return_value = "ShadowPlayer Snapshot v1.1.0 — Terms, privacy and data use"
+        window.title.return_value = "ShadowPlayer Snapshot v1.1.1 — Terms, privacy and data use"
         adapter = SimpleNamespace(register_tk_window=Mock(return_value=False))
         self.assertFalse(notice_ui._register_startup_window(adapter, window))
         adapter.register_tk_window.assert_called_once_with(window, window.title.return_value)
@@ -449,3 +449,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_LinuxCore
 # Signature: OpenAI-Codex_SourceCode03
 # Signature: OpenAI-Codex_SourceCode04_Snap110Linux01
+# OpenAI-Codex_snapshot111_identity

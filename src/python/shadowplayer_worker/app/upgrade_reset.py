@@ -1,0 +1,922 @@
+"""Bounded, consented reset of current-account application state. OpenAI-Codex_SourceCode05."""
+
+from __future__ import annotations
+
+import ctypes
+from dataclasses import dataclass
+from datetime import date
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import uuid
+
+
+_RECEIPT = "upgrade-reset-1.1.1.json"
+_JOURNAL = "upgrade-reset-1.1.1.pending.json"
+_NAMES = ("app-preferences.json", "notice-acceptance.json")
+_LABELS = ("App preferences and recent-project references", "Remembered startup notice decision")
+_RECEIPT_BYTES = b'{"schema":"shadowplayer-upgrade-reset/1","version":"1.1.1"}'
+_LIMIT = 16 * 1024
+_HEX = re.compile(r"[0-9a-f]{64}\Z")
+_NOTICE = re.compile(r"(\d{4}-\d{2}-\d{2})(?:-r[1-9]\d*)?\Z")
+_LANGUAGES = {"en-GB", "en-US", "zh-HK", "zh-TW", "zh-CN"}
+
+
+class ResetError(Exception):
+    """The reset cannot be completed without risking unrelated data."""
+
+
+@dataclass(frozen=True)
+class _File:
+    identity: tuple[int, ...]
+    data: bytes
+
+    def item(self, name):
+        return _Item(name, self.identity, hashlib.sha256(self.data).hexdigest())
+
+
+@dataclass(frozen=True)
+class _Item:
+    name: str
+    identity: tuple[int, ...]
+    digest: str
+
+
+@dataclass(frozen=True)
+class ResetPlan:
+    """Opaque plan; show only categories, never paths or preference values."""
+
+    directory: Path
+    directory_identity: tuple[int, ...] | None
+    items: tuple[_Item, ...]
+    completed: bool
+    journal: _Item | None = None
+    read_only: bool = False
+
+    @property
+    def categories(self):
+        return tuple(_LABELS[_NAMES.index(item.name)] for item in self.items)
+
+
+def _json(data):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ResetError("Duplicate state fields.")
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=unique,
+                          parse_constant=lambda _: (_ for _ in ()).throw(ResetError("Invalid number.")))
+    except (UnicodeError, ValueError, RecursionError) as error:
+        raise ResetError("Unrecognized state format.") from error
+
+
+def _encode(value):
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def _valid_state(name, data):
+    value = _json(data)
+    if type(value) is not dict:
+        return False
+    if name == _NAMES[1]:
+        # A revoked notice is a valid legacy state, but never an accepted notice.
+        if value == {"version": None}:
+            return True
+        if set(value) != {"version"} or type(value["version"]) is not str:
+            return False
+        match = _NOTICE.fullmatch(value["version"])
+        if not match:
+            return False
+        try:
+            return date.fromisoformat(match.group(1)).isoformat() == match.group(1)
+        except ValueError:
+            return False
+    if name != _NAMES[0] or value.get("schema") != "shadowplayer-app-preferences/1":
+        return False
+    allowed = {"schema", "storage_consent", "update_check_permission", "sidebar_mode",
+               "recent_projects", "display_language"}
+    if not set(value) <= allowed or type(value.get("storage_consent")) is not bool:
+        return False
+    if "update_check_permission" in value and type(value["update_check_permission"]) is not bool:
+        return False
+    if not value["storage_consent"]:
+        return not (set(value) & {"sidebar_mode", "recent_projects", "display_language"})
+    if value.get("sidebar_mode") not in ("quick_links", "recent_projects"):
+        return False
+    if "display_language" in value and (type(value["display_language"]) is not str or value["display_language"] not in _LANGUAGES):
+        return False
+    rows = value.get("recent_projects")
+    if type(rows) is not list or len(rows) > 10:
+        return False
+    for row in rows:
+        if (type(row) is not dict or set(row) != {"path", "name", "sample_count", "updated_at"}
+                or type(row["path"]) is not str or not 0 < len(row["path"]) <= 2048
+                or row["path"].startswith(("\\", "//")) or not Path(row["path"]).is_absolute()
+                or Path(row["path"]).suffix.lower() != ".zip"
+                or type(row["name"]) is not str or row["name"] != Path(row["path"]).name[:128]
+                or type(row["sample_count"]) is not int or not 0 <= row["sample_count"] <= 2048
+                or type(row["updated_at"]) is not str or len(row["updated_at"]) > 64):
+            return False
+    return True
+
+
+def _profile_directory():
+    if sys.platform == "linux":
+        from shadowplayer_worker.privacy.linux_storage import linux_state_directory
+
+        return linux_state_directory()
+    if sys.platform == "win32":
+        win = _Windows()
+        base = win.local_app_data()
+        configured = os.environ.get("LOCALAPPDATA")
+        if not configured or os.path.normcase(os.path.normpath(configured)) != os.path.normcase(str(base)):
+            raise ResetError("The local application data path is inconsistent.")
+        return base / "ShadowPlayer"
+    raise ResetError("Unsupported desktop platform.")
+
+
+def _require_standard_user():
+    if sys.platform == "win32":
+        if _Windows().elevated:
+            raise ResetError("Close ShadowPlayer and start it without administrator privileges.")
+    elif sys.platform == "linux":
+        if (os.getuid() == 0 or os.geteuid() != os.getuid()
+                or os.getegid() != os.getgid()):
+            raise ResetError("Start ShadowPlayer as your normal desktop user.")
+        try:
+            with open("/proc/self/status", encoding="ascii") as stream:
+                caps = [line.split(":", 1)[1].strip() for line in stream
+                        if line.startswith(("CapEff:", "CapPrm:", "CapAmb:"))]
+            if len(caps) != 3 or any(int(value, 16) for value in caps):
+                raise ResetError("Privileged launches cannot reset application data.")
+        except (OSError, ValueError) as error:
+            raise ResetError("The current privilege level could not be verified.") from error
+    else:
+        raise ResetError("Unsupported desktop platform.")
+
+class _Windows:
+    """Pin directory ancestors and operate on verified Windows file handles."""
+
+    def __init__(self):
+        from ctypes import wintypes as w
+
+        self.w = w
+        self.k = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.a = ctypes.WinDLL("advapi32", use_last_error=True)
+        self.s = ctypes.WinDLL("shell32", use_last_error=True)
+        p = ctypes.c_void_p
+        d = w.DWORD
+        h = w.HANDLE
+
+        def bind(lib, name, args, result):
+            function = getattr(lib, name)
+            function.argtypes = args
+            function.restype = result
+            return function
+
+        self.open = bind(self.k, "CreateFileW", [w.LPCWSTR, d, d, p, d, d, h], h)
+        self.close = bind(self.k, "CloseHandle", [h], w.BOOL)
+        self.info = bind(self.k, "GetFileInformationByHandle", [h, p], w.BOOL)
+        self.read_file = bind(self.k, "ReadFile", [h, p, d, p, p], w.BOOL)
+        self.set_info = bind(self.k, "SetFileInformationByHandle", [h, ctypes.c_int, p, d], w.BOOL)
+        self.drive_type = bind(self.k, "GetDriveTypeW", [w.LPCWSTR], w.UINT)
+        self.security = bind(self.a, "GetSecurityInfo", [h, ctypes.c_int, d, p, p, p, p, p], d)
+        self.local_free = bind(self.k, "LocalFree", [p], p)
+        self.equal_sid = bind(self.a, "EqualSid", [p, p], w.BOOL)
+        well_known = bind(self.a, "IsWellKnownSid", [p, ctypes.c_int], w.BOOL)
+        self.folder = bind(self.s, "SHGetFolderPathW", [h, ctypes.c_int, h, d, w.LPWSTR], ctypes.c_long)
+        current = bind(self.k, "GetCurrentProcess", [], h)()
+        token = h()
+        open_token = bind(self.a, "OpenProcessToken", [h, d, p], w.BOOL)
+        token_info = bind(self.a, "GetTokenInformation", [h, ctypes.c_int, p, d, p], w.BOOL)
+        if not open_token(current, 0x0008, ctypes.byref(token)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            elevation = d()
+            length = d()
+            if not token_info(token, 20, ctypes.byref(elevation), ctypes.sizeof(elevation), ctypes.byref(length)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.elevated = bool(elevation.value)
+            token_info(token, 1, None, 0, ctypes.byref(length))
+            if not length.value or length.value > 65536:
+                raise ResetError("The current account identity could not be verified.")
+            self.sid_buffer = ctypes.create_string_buffer(length.value)
+            if not token_info(token, 1, self.sid_buffer, length, ctypes.byref(length)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.sid = ctypes.cast(self.sid_buffer, ctypes.POINTER(p))[0]
+            self.elevated = self.elevated or any(well_known(self.sid, kind) for kind in (22, 23, 24))
+        finally:
+            self.close(token)
+
+        class Info(ctypes.Structure):
+            _fields_ = [("attributes", d), ("created", w.FILETIME), ("accessed", w.FILETIME),
+                        ("written", w.FILETIME), ("volume", d), ("size_high", d),
+                        ("size_low", d), ("links", d), ("index_high", d), ("index_low", d)]
+
+        self.Info = Info
+
+    def local_app_data(self):
+        buffer = ctypes.create_unicode_buffer(32768)
+        if self.folder(None, 0x1C, None, 0, buffer) != 0:
+            raise ResetError("The local application data folder is unavailable.")
+        path = Path(buffer.value)
+        if not path.is_absolute() or len(path.anchor) != 3 or self.drive_type(path.anchor) != 3:
+            raise ResetError("A fixed local application data folder is required.")
+        return path
+
+    def open_handle(self, path, directory, exclusive=False, *, write=True):
+        access = (0x80 if directory else 0x80000000 | (0x00010000 if write else 0)) | 0x00020000
+        share = (0 if exclusive else 3) if directory else 1
+        flags = 0x00200000 | (0x02000000 if directory else 0)
+        handle = self.open(str(path), access, share, None, 3, flags, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return handle
+
+    def details(self, handle, directory, owned):
+        info = self.Info()
+        if not self.info(handle, ctypes.byref(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if (info.attributes & 0x400 or bool(info.attributes & 0x10) != directory
+                or not (info.index_high or info.index_low)
+                or (not directory and (info.links != 1 or info.size_high or info.size_low > _LIMIT))):
+            raise ResetError("A state path is linked, unsupported, or too large.")
+        if owned:
+            owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+            result = self.security(handle, 1, 1, ctypes.byref(owner), None, None, None, ctypes.byref(descriptor))
+            if result:
+                raise OSError(result, "Cannot verify state ownership.")
+            try:
+                if not owner.value or not self.equal_sid(owner, self.sid):
+                    raise ResetError("State is not owned by the current account.")
+            finally:
+                self.local_free(descriptor)
+        return (int(info.volume), int(info.index_high), int(info.index_low))
+
+    def read_handle(self, handle):
+        identity = self.details(handle, False, True)
+        info = self.Info()
+        if not self.info(handle, ctypes.byref(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        remaining = int(info.size_low)
+        chunks = []
+        while remaining:
+            buffer = ctypes.create_string_buffer(min(remaining, 4096))
+            count = self.w.DWORD()
+            if not self.read_file(handle, buffer, len(buffer), ctypes.byref(count), None) or not count.value:
+                raise ResetError("State could not be read completely.")
+            chunks.append(buffer.raw[:count.value])
+            remaining -= count.value
+        if self.details(handle, False, True) != identity:
+            raise ResetError("State identity changed.")
+        return _File(identity, b"".join(chunks))
+
+    def rename(self, handle, destination):
+        raw = str(destination).encode("utf-16-le")
+
+        class Rename(ctypes.Structure):
+            _fields_ = [("replace", ctypes.c_ubyte), ("root", self.w.HANDLE),
+                        ("length", self.w.DWORD), ("name", ctypes.c_wchar * 1)]
+
+        offset = Rename.name.offset
+        buffer = ctypes.create_string_buffer(offset + len(raw))
+        record = ctypes.cast(buffer, ctypes.POINTER(Rename)).contents
+        record.replace = 0
+        record.root = None
+        record.length = len(raw)
+        ctypes.memmove(ctypes.addressof(buffer) + offset, raw, len(raw))
+        if not self.set_info(handle, 3, buffer, len(buffer)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def delete(self, handle):
+        flag = ctypes.c_ubyte(1)
+        if not self.set_info(handle, 4, ctypes.byref(flag), ctypes.sizeof(flag)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+class _Store:
+    """Operate only on direct children of a pinned, current-account directory."""
+
+    def __init__(self, directory, create=False):
+        self.directory = Path(directory)
+        if not self.directory.is_absolute() or ".." in self.directory.parts:
+            raise ResetError("An absolute state directory is required.")
+        self.win = _Windows() if os.name == "nt" else None
+        self.handles = []
+        self.fd = None
+        self.identity = None
+        self.create = create
+        self.created = False
+
+    def __enter__(self):
+        try:
+            if self.win:
+                self._open_windows()
+            else:
+                self._open_posix()
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def __exit__(self, *_):
+        if self.win:
+            for handle in reversed(self.handles):
+                self.win.close(handle)
+            self.handles.clear()
+        elif self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def _open_windows(self):
+        current = Path(self.directory.anchor)
+        parts = self.directory.parts[1:]
+        for index in range(len(parts) + 1):
+            if index:
+                current /= parts[index - 1]
+            try:
+                handle = self.win.open_handle(current, True, index == len(parts))
+            except FileNotFoundError:
+                if index != len(parts):
+                    raise
+                if not self.create:
+                    return
+                os.mkdir(current)
+                self.created = True
+                handle = self.win.open_handle(current, True, index == len(parts))
+            self.handles.append(handle)
+            identity = self.win.details(handle, True, index == len(parts))
+        self.identity = identity
+
+    def _open_posix(self):
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open("/", flags)
+        try:
+            parts = self.directory.parts[1:]
+            for index, part in enumerate(parts):
+                try:
+                    child = os.open(part, flags, dir_fd=fd)
+                except FileNotFoundError:
+                    final = index == len(parts) - 1
+                    if not self.create:
+                        return
+                    default_config = (part == ".config" and
+                                      self.directory.parent == Path.home() / ".config" and
+                                      index == len(parts) - 2)
+                    if not final and not default_config:
+                        raise
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                    if final:
+                        self.created = True
+                    child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o022:
+                raise ResetError("The state directory is not controlled by the current account.")
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.identity = (info.st_dev, info.st_ino)
+            self.fd, fd = fd, None
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def _check_directory(self):
+        if self.win or self.identity is None:
+            return
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open("/", flags)
+        try:
+            for part in self.directory.parts[1:]:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != self.identity:
+                raise ResetError("The state directory changed after review.")
+        finally:
+            os.close(fd)
+
+    def _path(self, name):
+        if (type(name) is not str or not re.fullmatch(r"[a-z0-9.-]{1,110}", name)
+                or name in (".", "..")):
+            raise ResetError("Invalid state filename.")
+        return self.directory / name
+
+    def read(self, name):
+        path = self._path(name)
+        if self.identity is None:
+            return None
+        self._check_directory()
+        if self.win:
+            try:
+                handle = self.win.open_handle(path, False, write=False)
+            except FileNotFoundError:
+                return None
+            try:
+                return self.win.read_handle(handle)
+            finally:
+                self.win.close(handle)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+        except FileNotFoundError:
+            return None
+        try:
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                    or before.st_uid != os.geteuid() or stat.S_IMODE(before.st_mode) & 0o022
+                    or not 0 <= before.st_size <= _LIMIT):
+                raise ResetError("A state file is linked, unsupported, or not privately controlled.")
+            chunks = []
+            remaining = before.st_size
+            while remaining:
+                chunk = os.read(fd, min(remaining, 4096))
+                if not chunk:
+                    raise ResetError("State could not be read completely.")
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            after = os.fstat(fd)
+            if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                    after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                raise ResetError("State changed while it was being read.")
+            return _File((before.st_dev, before.st_ino), b"".join(chunks))
+        finally:
+            os.close(fd)
+
+    def _verify(self, name, item):
+        file = self.read(name)
+        if file is None or file.item(item.name) != item:
+            raise ResetError("A state file changed after review.")
+        return file
+
+    def _posix_rename(self, source, destination):
+        self._check_directory()
+        libc = ctypes.CDLL(None, use_errno=True)
+        try:
+            rename = libc.renameat2
+        except AttributeError as error:
+            raise ResetError("Atomic no-replace rename is unavailable.") from error
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+        if rename(self.fd, os.fsencode(source), self.fd, os.fsencode(destination), 1):
+            number = ctypes.get_errno()
+            raise OSError(number, os.strerror(number))
+        os.fsync(self.fd)
+        self._check_directory()
+
+    def move(self, source, destination, item):
+        source_path, destination_path = self._path(source), self._path(destination)
+        if self.win:
+            handle = self.win.open_handle(source_path, False)
+            try:
+                if self.win.read_handle(handle).item(item.name) != item:
+                    raise ResetError("A state file changed before moving.")
+                self.win.rename(handle, destination_path)
+            finally:
+                self.win.close(handle)
+        else:
+            self._verify(source, item)
+            self._posix_rename(source, destination)
+            try:
+                self._verify(destination, item)
+            except (OSError, ResetError):
+                # Never remove an unexpected file; restore its original name without replacement.
+                self._posix_rename(destination, source)
+                raise
+
+    def remove(self, name, item):
+        path = self._path(name)
+        if self.win:
+            handle = self.win.open_handle(path, False)
+            try:
+                if self.win.read_handle(handle).item(item.name) != item:
+                    raise ResetError("A state file changed before removal.")
+                self.win.delete(handle)
+            finally:
+                self.win.close(handle)
+        else:
+            self._verify(name, item)
+            os.unlink(name, dir_fd=self.fd)
+            os.fsync(self.fd)
+            self._check_directory()
+
+    def create_file(self, name, data):
+        self._check_directory()
+        self._path(name)
+        if len(data) > _LIMIT:
+            raise ResetError("State metadata is too large.")
+        temporary = "reset-" + uuid.uuid4().hex + ".tmp"
+        path = self._path(temporary)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        if self.win:
+            fd = os.open(path, flags, 0o600)
+        else:
+            fd = os.open(temporary, flags | os.O_NOFOLLOW, 0o600, dir_fd=self.fd)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        file = self.read(temporary)
+        if file is None or file.data != data:
+            raise ResetError("New state metadata could not be verified.")
+        item = file.item(temporary)
+        try:
+            self.move(temporary, name, item)
+        finally:
+            remaining = self.read(temporary)
+            if remaining is not None and remaining.item(temporary) == item:
+                self.remove(temporary, item)
+
+def _stage(transaction, index):
+    return "stage-" + transaction + "-" + str(index)
+
+
+def _journal_items(data):
+    document = _json(data)
+    if (type(document) is not dict or set(document) != {"schema", "transaction", "items"}
+            or document["schema"] != "shadowplayer-upgrade-reset-journal/1"
+            or type(document["transaction"]) is not str
+            or not re.fullmatch(r"[0-9a-f]{32}", document["transaction"])
+            or type(document["items"]) is not list or not 1 <= len(document["items"]) <= len(_NAMES)):
+        raise ResetError("An unrecognized reset journal requires review.")
+    items = []
+    for row in document["items"]:
+        if (type(row) is not dict or set(row) != {"name", "identity", "sha256"}
+                or row["name"] not in _NAMES or type(row["identity"]) is not list
+                or len(row["identity"]) not in (2, 3)
+                or any(type(number) is not int or number < 0 for number in row["identity"])
+                or type(row["sha256"]) is not str or not _HEX.fullmatch(row["sha256"])):
+            raise ResetError("An unrecognized reset journal requires review.")
+        items.append(_Item(row["name"], tuple(row["identity"]), row["sha256"]))
+    if tuple(item.name for item in items) != tuple(name for name in _NAMES if any(
+            item.name == name for item in items)):
+        raise ResetError("The reset journal contains duplicate or unordered entries.")
+    return document["transaction"], tuple(items)
+
+
+def _receipt(store):
+    file = store.read(_RECEIPT)
+    if file is not None and file.data != _RECEIPT_BYTES:
+        raise ResetError("An unrecognized completion receipt requires review.")
+    return file
+
+
+def _recover(store):
+    journal = store.read(_JOURNAL)
+    if journal is None:
+        return
+    transaction, items = _journal_items(journal.data)
+    committed = _receipt(store) is not None
+    for index, item in enumerate(items):
+        staged_name = _stage(transaction, index)
+        staged = store.read(staged_name)
+        if staged is not None and (staged.item(item.name) != item or not _valid_state(item.name, staged.data)):
+            raise ResetError("A staged state file changed. Preserve it for review.")
+        if committed:
+            if staged is not None:
+                store.remove(staged_name, item)
+        else:
+            original = store.read(item.name)
+            if staged is None:
+                if original is None or original.item(item.name).digest != item.digest:
+                    raise ResetError("The original state could not be restored safely.")
+            elif original is not None:
+                raise ResetError("A replacement state file prevents safe restoration.")
+            else:
+                store.move(staged_name, item.name, item)
+    store.remove(_JOURNAL, journal.item(_JOURNAL))
+
+
+def _rollback_committed(store, transaction, items, originals, journal_data):
+    # Keep the journal until every original is back. Never replace a new file.
+    journal = store.read(_JOURNAL)
+    if journal is None:
+        store.create_file(_JOURNAL, journal_data)
+    elif journal.data != journal_data:
+        raise ResetError("The reset journal changed during recovery.")
+    receipt = _receipt(store)
+    if receipt is not None:
+        store.remove(_RECEIPT, receipt.item(_RECEIPT))
+    for index, item in enumerate(items):
+        staged_name = _stage(transaction, index)
+        staged = store.read(staged_name)
+        original = store.read(item.name)
+        if staged is not None:
+            if staged.item(item.name) != item or original is not None:
+                raise ResetError("A changed state file prevents safe restoration.")
+            store.move(staged_name, item.name, item)
+        elif original is None:
+            store.create_file(item.name, originals[index].data)
+        elif original.item(item.name).digest != item.digest:
+            raise ResetError("A changed state file prevents safe restoration.")
+    journal = store.read(_JOURNAL)
+    if journal is None or journal.data != journal_data:
+        raise ResetError("The reset journal changed during recovery.")
+    store.remove(_JOURNAL, journal.item(_JOURNAL))
+
+
+def _pending_plan(store, journal):
+    """Inspect an interrupted transaction without changing any file."""
+    transaction, items = _journal_items(journal.data)
+    committed = _receipt(store) is not None
+    for index, item in enumerate(items):
+        staged = store.read(_stage(transaction, index))
+        if staged is not None and (
+            staged.item(item.name) != item or not _valid_state(item.name, staged.data)
+        ):
+            raise ResetError("A staged state file changed. Preserve it for review.")
+        if not committed:
+            original = store.read(item.name)
+            if staged is not None and original is not None:
+                raise ResetError("A replacement state file prevents safe recovery.")
+            if staged is None and (
+                original is None or original.item(item.name).digest != item.digest
+                or not _valid_state(item.name, original.data)
+            ):
+                raise ResetError("The original state could not be verified.")
+    for name in _NAMES:
+        if all(item.name != name for item in items) and store.read(name) is not None:
+            raise ResetError("Additional state prevents safe recovery.")
+    return ResetPlan(store.directory, store.identity, items, False, journal.item(_JOURNAL))
+
+
+def _inspect(store):
+    if store.identity is None:
+        return ResetPlan(store.directory, None, (), False)
+    journal = store.read(_JOURNAL)
+    if journal is not None:
+        return _pending_plan(store, journal)
+    if _receipt(store) is not None:
+        return ResetPlan(store.directory, store.identity, (), True)
+    items = []
+    for name in _NAMES:
+        file = store.read(name)
+        if file is not None:
+            try:
+                valid = _valid_state(name, file.data)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ResetError("An unrecognized state file requires review.") from error
+            if not valid:
+                raise ResetError("An unrecognized state file requires review.")
+            items.append(file.item(name))
+    return ResetPlan(store.directory, store.identity, tuple(items), False)
+
+
+def _prepare_directory(directory):
+    with _Store(directory) as store:
+        return _inspect(store)
+
+
+def _complete_directory(plan, confirmed):
+    if not isinstance(plan, ResetPlan) or type(confirmed) is not bool or plan.read_only:
+        raise ResetError("An explicit writable reset decision is required.")
+    if plan.items and not confirmed:
+        return False
+    with _Store(plan.directory, create=True) as store:
+        actual = _inspect(store)
+        # An absent directory may have been created by this operation only.
+        if plan.directory_identity is None:
+            if not store.created or actual.items or actual.completed:
+                raise ResetError("The state directory changed after review.")
+        elif actual != plan:
+            raise ResetError("The state changed after review.")
+        if plan.journal is not None:
+            if not confirmed:
+                return False
+            store._verify(_JOURNAL, plan.journal)
+            _recover(store)
+            actual = _inspect(store)
+            if actual.completed:
+                return True
+            if tuple((item.name, item.digest) for item in actual.items) != tuple(
+                (item.name, item.digest) for item in plan.items
+            ):
+                raise ResetError("The recovered state changed after review.")
+        if actual.completed:
+            return True
+        if not actual.items:
+            store.create_file(_RECEIPT, _RECEIPT_BYTES)
+            if _receipt(store) is None:
+                raise ResetError("The completion receipt could not be verified.")
+            return True
+        if not confirmed:
+            return False
+
+        transaction = uuid.uuid4().hex
+        journal = {
+            "schema": "shadowplayer-upgrade-reset-journal/1", "transaction": transaction,
+            "items": [{"name": item.name, "identity": list(item.identity), "sha256": item.digest}
+                      for item in actual.items],
+        }
+        journal_data = _encode(journal)
+        originals = tuple(store._verify(item.name, item) for item in actual.items)
+        store.create_file(_JOURNAL, journal_data)
+        try:
+            for index, item in enumerate(actual.items):
+                store.move(item.name, _stage(transaction, index), item)
+            for index, item in enumerate(actual.items):
+                store._verify(_stage(transaction, index), item)
+                if store.read(item.name) is not None:
+                    raise ResetError("A state file was recreated during reset.")
+            store.create_file(_RECEIPT, _RECEIPT_BYTES)
+            if _receipt(store) is None:
+                raise ResetError("The completion receipt could not be verified.")
+        except BaseException:
+            # The journal is retained if recovery cannot prove every identity.
+            _recover(store)
+            raise
+        try:
+            _recover(store)
+        except BaseException:
+            _rollback_committed(store, transaction, actual.items, originals, journal_data)
+            raise
+        return True
+
+
+def _startup_profile_directory():
+    """Resolve a normal write target or a separately restricted Windows read target."""
+    if sys.platform != "win32":
+        _require_standard_user()
+        return _profile_directory(), False
+    win = _Windows()
+    known = win.local_app_data()
+    configured = os.environ.get("LOCALAPPDATA")
+    if not configured or configured.startswith(("\\", "//")):
+        raise ResetError("The local application data path is unavailable.")
+    base = Path(configured)
+    if (not base.is_absolute() or ".." in base.parts or len(base.anchor) != 3
+            or win.drive_type(base.anchor) != 3):
+        raise ResetError("A fixed local application data path is required.")
+    same = os.path.normcase(os.path.normpath(configured)) == os.path.normcase(str(known))
+    return base / "ShadowPlayer", win.elevated or not same
+
+
+def _read_only_state(directory):
+    # The environment base must itself be owned by the current account.
+    with _Store(directory.parent) as base:
+        if base.identity is None:
+            raise ResetError("The local application data folder could not be verified.")
+    with _Store(directory) as store:
+        plan = _inspect(store)
+        if plan.items or plan.journal is not None:
+            raise ResetError("Existing state requires a normal, verified reset.")
+        preferences = {"storage_consent": False, "sidebar_mode": "quick_links",
+                       "recent_projects": [], "display_language": None, "notice_current": False}
+        if plan.completed:
+            for name in _NAMES:
+                file = store.read(name)
+                if file is None:
+                    continue
+                if not _valid_state(name, file.data):
+                    raise ResetError("Unrecognized read-only state.")
+                value = _json(file.data)
+                if name == _NAMES[0]:
+                    if value.get("update_check_permission") is True:
+                        raise ResetError("Network-enabled state cannot be used in read-only mode.")
+                    preferences = {
+                        "storage_consent": False,
+                        "sidebar_mode": value.get("sidebar_mode", "quick_links"),
+                        "recent_projects": [],
+                        "display_language": value.get("display_language"),
+                        "notice_current": False,
+                    }
+                else:
+                    from shadowplayer_worker.privacy.privacy_notice import NOTICE_VERSION
+
+                    if value["version"] != NOTICE_VERSION:
+                        raise ResetError("An unrecognized notice requires a normal account.")
+                    preferences["notice_current"] = True
+        else:
+            # A receipt is required before any existing state can be used here.
+            if any(store.read(name) is not None for name in _NAMES):
+                raise ResetError("Unreceipted state requires a normal account.")
+        return ResetPlan(directory, store.identity, (), plan.completed, read_only=True), preferences
+
+
+def read_only_preferences(plan):
+    """Return only non-network display choices, never project paths or consent."""
+    directory, restricted = _startup_profile_directory()
+    if not restricted or not isinstance(plan, ResetPlan) or not plan.read_only or plan.directory != directory:
+        raise ResetError("The read-only profile does not match this account.")
+    actual, preferences = _read_only_state(directory)
+    if actual != plan:
+        raise ResetError("The read-only profile changed.")
+    return preferences
+
+
+def prepare_upgrade_reset():
+    """Inspect without creating a receipt or recovering a journal."""
+    directory, restricted = _startup_profile_directory()
+    if restricted:
+        return _read_only_state(directory)[0]
+    _require_standard_user()
+    return _prepare_directory(directory)
+
+
+def ensure_upgrade_receipt():
+    """Create the receipt only immediately before an explicitly requested write."""
+    _require_standard_user()
+    plan = prepare_upgrade_reset()
+    if plan.read_only or plan.items:
+        raise ResetError("A normal, completed reset is required before writing.")
+    return complete_upgrade_reset(plan, confirmed=False)
+
+
+def complete_upgrade_reset(plan, *, confirmed=False):
+    """Apply only a still-current plan; cancellation never removes state."""
+    _require_standard_user()
+    if not isinstance(plan, ResetPlan) or plan.read_only or plan.directory != _profile_directory():
+        raise ResetError("The reset plan does not match the current account.")
+    return _complete_directory(plan, confirmed)
+
+
+def _prompt_reset(plan):
+    import tkinter as tk
+    from tkinter import ttk
+
+    root = tk.Tk()
+    root.withdraw()
+    accepted = False
+    try:
+        dialog = tk.Toplevel(root)
+        dialog.title("ShadowPlayer 1.1.1 - Clear local settings")
+        body = ttk.Frame(dialog, padding=16)
+        body.pack(fill="both", expand=True)
+        items = "\n".join("- " + label for label in plan.categories)
+        message = (
+            "ShadowPlayer 1.1.1 cannot determine the version that wrote these files.\n"
+            "The following current-account data will be cleared:\n\n" + items +
+            "\n\nBack up any data you need before continuing. Workspace files, exports, "
+            "installer caches and other accounts are kept."
+        )
+        ttk.Label(body, text=message, justify="left", wraplength=460).pack(fill="x")
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(16, 0))
+
+        def cancel(_event=None):
+            dialog.destroy()
+
+        def clear():
+            nonlocal accepted
+            accepted = True
+            dialog.destroy()
+
+        cancel_button = ttk.Button(buttons, text="Cancel", command=cancel, default="active")
+        cancel_button.pack(side="right")
+        ttk.Button(buttons, text="Clear and continue", command=clear).pack(side="right", padx=(0, 8))
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+        dialog.bind("<Escape>", cancel)
+        dialog.bind("<Return>", cancel)
+        dialog.wait_visibility()
+        dialog.grab_set()
+        cancel_button.focus_set()
+        root.wait_window(dialog)
+        return accepted is True
+    finally:
+        root.destroy()
+
+
+def _show_reset_error():
+    import tkinter as tk
+    from tkinter import messagebox
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        messagebox.showerror(
+            "ShadowPlayer 1.1.1 - Local settings",
+            "Local settings could not be safely verified or reset. No further startup "
+            "steps will run. Keep your files and review the ShadowPlayer settings "
+            "directory before trying again.", parent=root,
+        )
+    finally:
+        root.destroy()
+
+
+def run_upgrade_reset():
+    """Frozen desktop adapter. Source, practice and self-check entry points do not call it."""
+    if (getattr(sys, "frozen", False) is not True
+            or Path(sys.executable).name.casefold() not in ("shadowplayer.exe", "shadowplayer")):
+        return True
+    try:
+        plan = prepare_upgrade_reset()
+        if plan.items and not _prompt_reset(plan):
+            return False
+        if plan.read_only or not plan.items:
+            return True
+        return complete_upgrade_reset(plan, confirmed=True)
+    except Exception:
+        try:
+            _show_reset_error()
+        except Exception:
+            pass  # A missing desktop must not admit startup.
+        return False

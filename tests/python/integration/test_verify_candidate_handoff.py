@@ -70,6 +70,29 @@ class CandidateHandoffTests(unittest.TestCase):
                 self.assertEqual({file.name: file.read_bytes() for file in root.iterdir()}, original)
                 self.assertEqual(list(runner.iterdir()), [root])
 
+    # OpenAI-Codex_SourceCode02: retain the old handoff and verify the 1.1.0 upgrade.
+    def test_candidate_accepts_110_but_not_itself_or_a_newer_install(self):
+        for config in (proof.WINDOWS, proof.LINUX):
+            with self.subTest(platform=config.platform), tempfile.TemporaryDirectory() as temp:
+                runner = Path(temp).resolve()
+                root, hashes = self.fixture(runner, config)
+                packages, checksum, sums = proof._read_artifacts(root, config, hashes)
+                asset = packages[config.secondary]
+                kind = "setup" if config is proof.WINDOWS else "tar"
+                for current in (proof.CURRENT_TAG, "Snapshot-v1.1.0"):
+                    transport = proof.LocalTransport(root, packages, checksum, sums, asset)
+                    service = update_service.UpdateService(transport=transport)
+                    offer = proof._check_offer(update_service, service, config, kind, transport, asset,
+                                               lambda: False, current_tag=current)
+                    self.assertEqual((offer.tag, offer.version), ("Snapshot-v1.1.1", "1.1.1"))
+                    self.assertEqual(transport.requests, 2)
+                for current in (proof.CANDIDATE_TAG, "Snapshot-v1.1.2"):
+                    transport = proof.LocalTransport(root, packages, checksum, sums, asset)
+                    service = update_service.UpdateService(transport=transport)
+                    self.assertIsNone(service.check(current, platform=config.platform, channel="snapshot",
+                                                    kind=kind, consent=True))
+                    self.assertEqual(transport.requests, 1)
+
     def test_only_hosted_deb_retention_passes_the_run_and_attempt_to_native_proof(self):
         for config in (proof.WINDOWS, proof.LINUX):
             with (self.subTest(platform=config.platform), tempfile.TemporaryDirectory() as temp,
@@ -315,7 +338,7 @@ class CandidateHandoffTests(unittest.TestCase):
             "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/Source_Code",
             "GITHUB_JOB": "installed-candidate", "RUNNER_ENVIRONMENT": "github-hosted",
             "RUNNER_ARCH": "X64", "RUNNER_OS": "Windows",
-            "CANDIDATE_KIND": "exe", "CANDIDATE_SCENARIO": "snapshot-setup-upgrade",
+            "CANDIDATE_KIND": "exe", "CANDIDATE_SCENARIO": "v110-setup-upgrade",
             "GITHUB_SHA": self.run_identity[0], "CANDIDATE_SOURCE_SHA": self.run_identity[0],
             "GITHUB_RUN_ID": self.run_identity[1], "GITHUB_RUN_ATTEMPT": self.run_identity[2],
             "RUNNER_TEMP": str(runner),
@@ -330,10 +353,14 @@ class CandidateHandoffTests(unittest.TestCase):
             args = dict(platform="win32", os_name="nt", isolated=1, no_bytecode=1,
                         argv=["probe", proof.PREPARE_WINDOWS_SETUP], executable="pinned",
                         script="probe", version=(3, 14, 11))
-            self.assertEqual(proof._windows_setup_inputs(env, **args),
-                             (toolchain.return_value, runner, self.run_identity, hashes, None))
+            for scenario in ("snapshot-setup-upgrade", "v110-setup-upgrade"):
+                with self.subTest(scenario=scenario):
+                    self.assertEqual(proof._windows_setup_inputs(
+                        {**env, "CANDIDATE_SCENARIO": scenario}, **args),
+                        (toolchain.return_value, runner, self.run_identity, hashes, None))
             cases = (
                 ("GITHUB_JOB", "build"), ("CANDIDATE_KIND", "msi"), ("CANDIDATE_SCENARIO", "setup-upgrade"),
+                ("CANDIDATE_SCENARIO", "snapshot-setup-upgrade/.."), ("CANDIDATE_SCENARIO", "v110-upgrade"),
                 ("GITHUB_EVENT_NAME", "workflow_dispatch"), ("GITHUB_REF", "refs/heads/Website"),
                 ("GITHUB_REPOSITORY", "other/ShadowPlayer"), ("RUNNER_ENVIRONMENT", "self-hosted"),
                 ("RUNNER_ARCH", "ARM64"), ("RUNNER_OS", "Linux"), ("GITHUB_RUN_ATTEMPT", "02"),
@@ -374,9 +401,17 @@ class CandidateHandoffTests(unittest.TestCase):
                 proof._windows_setup_receipt_suffix(receipt + extra, run, asset.sha256)
 
     def test_windows_setup_prepare_and_check_bind_to_one_retained_file_without_second_download(self):
+        for scenario, artifacts in (("snapshot-setup-upgrade", "candidate-exe-snapshot-setup-upgrade"),
+                                    ("v110-setup-upgrade", "candidate-exe-v110-setup-upgrade")):
+            with self.subTest(scenario=scenario):
+                self._assert_windows_setup_prepare_and_check(scenario, artifacts)
+
+    # OpenAI-Codex_SourceCode02: bind both published scenarios to their own artifact directory.
+    def _assert_windows_setup_prepare_and_check(self, scenario, artifacts):
+        self.assertEqual(proof._windows_setup_artifacts(scenario), artifacts)
         with tempfile.TemporaryDirectory() as temp:
             runner = Path(temp).resolve()
-            root, hashes = self.fixture(runner, proof.WINDOWS, directory_name=proof.WINDOWS_SETUP_ARTIFACTS)
+            root, hashes = self.fixture(runner, proof.WINDOWS, directory_name=proof._windows_setup_artifacts(scenario))
             original = {file.name: file.read_bytes() for file in root.iterdir()}
             destination = proof._windows_setup_destination(runner, self.run_identity[1:])
             private = destination / ".shadowplayer-update-a1b2_c3d"
@@ -399,7 +434,7 @@ class CandidateHandoffTests(unittest.TestCase):
 
             with (patch.object(update_service.HttpTransport, "open", side_effect=AssertionError("Network used")),
                   patch.object(proof, "_prove_native", side_effect=fake_native) as native):
-                receipt = proof._prepare_windows_setup(update_service, runner, self.run_identity, hashes)
+                receipt = proof._prepare_windows_setup(update_service, runner, self.run_identity, hashes, scenario=scenario)
                 native.assert_called_once()
             self.assertEqual({file.name: file.read_bytes() for file in root.iterdir()}, original)
             self.assertEqual(receipt.split("|")[:7], [
@@ -408,29 +443,30 @@ class CandidateHandoffTests(unittest.TestCase):
             with (patch.object(proof, "_windows_write_open_error", return_value=32) as write_probe,
                   patch.object(proof.LocalTransport, "open", side_effect=AssertionError("Repeated download")),
                   patch.object(update_service.UpdateService, "install", side_effect=AssertionError("Install used"))):
-                self.assertEqual(proof._check_windows_setup(runner, self.run_identity, hashes, receipt),
+                self.assertEqual(proof._check_windows_setup(runner, self.run_identity, hashes, receipt, scenario=scenario),
                                  "CANDIDATE_SETUP_IDENTITY_OK")
                 write_probe.assert_called_once_with(target)
                 fields = receipt.split("|")
                 fields[8] = str(int(fields[8]) + 1)
                 with self.assertRaises(proof.ProofError):
-                    proof._check_windows_setup(runner, self.run_identity, hashes, "|".join(fields))
+                    proof._check_windows_setup(runner, self.run_identity, hashes, "|".join(fields), scenario=scenario)
                 (private / "unexpected").write_bytes(b"extra")
                 with self.assertRaises(proof.ProofError):
-                    proof._check_windows_setup(runner, self.run_identity, hashes, receipt)
+                    proof._check_windows_setup(runner, self.run_identity, hashes, receipt, scenario=scenario)
                 (private / "unexpected").unlink()
                 with patch.object(proof, "_windows_write_open_error", return_value=None):
                     with self.assertRaises(proof.ProofError):
-                        proof._check_windows_setup(runner, self.run_identity, hashes, receipt)
+                        proof._check_windows_setup(runner, self.run_identity, hashes, receipt, scenario=scenario)
                 (root / proof.WINDOWS.primary).write_bytes(b"tampered")
                 with self.assertRaises(proof.ProofError):
-                    proof._check_windows_setup(runner, self.run_identity, hashes, receipt)
+                    proof._check_windows_setup(runner, self.run_identity, hashes, receipt, scenario=scenario)
 
     @unittest.skipUnless(sys.platform == "win32" and os.name == "nt", "Requires Windows sharing and file identity.")
     def test_windows_setup_native_proof_retains_download_and_requires_live_read_lease(self):
+        scenario = "v110-setup-upgrade"
         with tempfile.TemporaryDirectory() as temp:
             runner = Path(temp).resolve()
-            root, hashes = self.fixture(runner, proof.WINDOWS, directory_name=proof.WINDOWS_SETUP_ARTIFACTS)
+            root, hashes = self.fixture(runner, proof.WINDOWS, directory_name=proof._windows_setup_artifacts(scenario))
             original = root / proof.WINDOWS.secondary
             download = update_service.UpdateService.download
             observed = []
@@ -443,35 +479,35 @@ class CandidateHandoffTests(unittest.TestCase):
             with (patch.object(update_service.HttpTransport, "open", side_effect=AssertionError("Network used")),
                   patch.object(update_service.subprocess, "Popen", side_effect=AssertionError("Process launched")),
                   patch.object(update_service.UpdateService, "download", capture_download)):
-                receipt = proof._prepare_windows_setup(update_service, runner, self.run_identity, hashes)
+                receipt = proof._prepare_windows_setup(update_service, runner, self.run_identity, hashes, scenario=scenario)
                 self.assertEqual(len(observed), 1)
                 path, identity = observed[0]
                 self.assertEqual(proof._identity(path.lstat()), identity)
                 self.assertFalse(os.path.samefile(original, path))
                 with self.assertRaises(proof.ProofError):
-                    proof._check_windows_setup(runner, self.run_identity, hashes, receipt)
+                    proof._check_windows_setup(runner, self.run_identity, hashes, receipt, scenario=scenario)
                 with ExitStack() as leases:
                     pin = update_service._windows_path_locker()
                     for directory in reversed(path.parents):
                         pin(directory, leases, directory=True)
                     pin(path, leases, directory=False)
-                    self.assertEqual(proof._check_windows_setup(runner, self.run_identity, hashes, receipt),
+                    self.assertEqual(proof._check_windows_setup(runner, self.run_identity, hashes, receipt, scenario=scenario),
                                      "CANDIDATE_SETUP_IDENTITY_OK")
                 with self.assertRaisesRegex(proof.ProofError, "download directory already exists"):
-                    proof._prepare_windows_setup(update_service, runner, self.run_identity, hashes)
+                    proof._prepare_windows_setup(update_service, runner, self.run_identity, hashes, scenario=scenario)
                 self.assertEqual(len(observed), 1)
 
                 hard_link = runner / "synthetic-hard-link"
                 os.link(path, hard_link)
                 with self.assertRaises(proof.ProofError):
-                    proof._check_windows_setup(runner, self.run_identity, hashes, receipt)
+                    proof._check_windows_setup(runner, self.run_identity, hashes, receipt, scenario=scenario)
                 hard_link.unlink()
                 # Keep the original allocated to rule out reuse of its file ID.
                 original_download = runner / "synthetic-original-download"
                 path.replace(original_download)
                 path.write_bytes(original_download.read_bytes())
                 with self.assertRaises(proof.ProofError):
-                    proof._check_windows_setup(runner, self.run_identity, hashes, receipt)
+                    proof._check_windows_setup(runner, self.run_identity, hashes, receipt, scenario=scenario)
 
     @unittest.skipUnless(sys.platform == "win32" and os.name == "nt", "Requires native Windows paths.")
     def test_windows_setup_guard_rejects_unpinned_python_script_and_hard_link(self):
@@ -504,6 +540,7 @@ class CandidateHandoffTests(unittest.TestCase):
     def test_windows_setup_main_emits_only_one_line_and_never_imports_updater_when_checking(self):
         for mode in (proof.PREPARE_WINDOWS_SETUP, proof.CHECK_WINDOWS_SETUP):
             with (self.subTest(mode=mode), patch.object(proof.sys, "argv", ["probe", mode]),
+                  patch.dict(proof.os.environ, {"CANDIDATE_SCENARIO": "v110-setup-upgrade"}),
                   patch.object(proof, "_windows_setup_inputs",
                                return_value=(Path("source"), Path("temp"), self.run_identity, (), "receipt")),
                   patch.object(proof, "_import_updates") as import_updates,

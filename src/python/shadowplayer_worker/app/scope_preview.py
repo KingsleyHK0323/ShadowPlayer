@@ -6301,6 +6301,35 @@ def main(argv=None, *, _dpi_context_active=False):
     ui_test_screen2 = startup_options.ui_test_screen2
     if sys.platform not in ("win32", "linux"):
         raise SystemExit("Scope preview requires Windows or Linux")
+    profile_read_only = False
+    read_only_preferences = {}
+    frozen_desktop = getattr(sys, "frozen", False) is True and not ui_test_screen2
+    if frozen_desktop:
+        # OpenAI-Codex_SourceCode05: inspect before consent; write only after an explicit decision.
+        from shadowplayer_worker.app.upgrade_reset import (
+            ensure_upgrade_receipt, prepare_upgrade_reset, read_only_preferences as load_read_only_preferences,
+            run_upgrade_reset,
+        )
+
+        if not run_upgrade_reset():
+            return 0
+        try:
+            profile_plan = prepare_upgrade_reset()
+            if profile_plan.read_only:
+                read_only_preferences = load_read_only_preferences(profile_plan)
+                profile_read_only = True
+        except Exception:
+            return 0
+
+    def ensure_profile_write():
+        if profile_read_only:
+            return False
+        if not frozen_desktop:
+            return True
+        try:
+            return ensure_upgrade_receipt() is True
+        except Exception:
+            return False
     import tkinter as tk
     from tkinter import ttk, messagebox, simpledialog, filedialog
     from tkinter import font as tkfont
@@ -6453,12 +6482,15 @@ def main(argv=None, *, _dpi_context_active=False):
         notice_path = None
     # Fail closed for the whole session when Linux state storage cannot be trusted.
     # OpenAI-Codex_SourceCode03
+    if profile_read_only:
+        notice_path = None
     linux_storage_disabled = sys.platform == "linux" and notice_path is None
     notice_storage_warning = False
     notice_accepted_this_session = False
-    if not notice_is_current(notice_path):
+    if ((profile_read_only and not read_only_preferences.get("notice_current", False))
+            or (not profile_read_only and not notice_is_current(notice_path))):
         # OpenAI-Codex_SourceCode03
-        notice_options = {"storage_available": False} if linux_storage_disabled else {}
+        notice_options = {"storage_available": False} if linux_storage_disabled or profile_read_only else {}
         try:
             accepted, remember_notice = run_startup_notice(
                 registered_tk if registered_tk is not None else tk, ttk, webbrowser.open,
@@ -6470,11 +6502,14 @@ def main(argv=None, *, _dpi_context_active=False):
             return 0
         notice_accepted_this_session = True
         if sys.platform != "linux":
-            decision = complete_notice_decision(notice_path, True, remember_notice)
-            notice_storage_warning = remember_notice and not decision.persistence_succeeded
+            if remember_notice and not ensure_profile_write():
+                notice_storage_warning = True
+            else:
+                decision = complete_notice_decision(notice_path, True, remember_notice)
+                notice_storage_warning = remember_notice and not decision.persistence_succeeded
 
     preferences_file = None
-    if not ui_test_screen2 and not linux_storage_disabled:
+    if not ui_test_screen2 and not linux_storage_disabled and not profile_read_only:
         try:
             _, preferences_file = _platform_local_storage_paths(
                 sys.platform,
@@ -6509,6 +6544,8 @@ def main(argv=None, *, _dpi_context_active=False):
             notice_storage_warning = remember_notice
         elif remember_notice:
             try:
+                if not ensure_profile_write():
+                    raise OSError("The profile is not writable.")
                 _ensure_platform_state_directory(
                     sys.platform,
                     ensure_private_directory=linux_ensure_private_directory,
@@ -6525,6 +6562,7 @@ def main(argv=None, *, _dpi_context_active=False):
             complete_notice_decision(notice_path, True, False)
 
     persisted_language = (
+        read_only_preferences.get("display_language") if profile_read_only else
         load_saved_display_language(preferences_file) if preferences_file is not None else None
     )
     _apply_saved_startup_language(
@@ -6614,7 +6652,7 @@ def main(argv=None, *, _dpi_context_active=False):
             except tk.TclError:
                 pass
 
-    saved_preferences = load_app_preferences(preferences_file)
+    saved_preferences = read_only_preferences if profile_read_only else load_app_preferences(preferences_file)
     home_panel_mode = tk.StringVar(value=saved_preferences["sidebar_mode"])
     home_storage_consent = tk.BooleanVar(value=saved_preferences["storage_consent"])
     recent_learning_projects = [
@@ -6626,7 +6664,7 @@ def main(argv=None, *, _dpi_context_active=False):
     )
 
     def persist_configured_preferences(sidebar_mode, storage_consent, projects, **options):
-        if preferences_file is None:
+        if preferences_file is None or not ensure_profile_write():
             return False
         if sys.platform == "linux":
             linux_require_local_path(preferences_file)
@@ -6646,7 +6684,7 @@ def main(argv=None, *, _dpi_context_active=False):
         )
 
     def save_update_permission(value):
-        if not update_state.active or type(value) is not bool:
+        if profile_read_only or not update_state.active or type(value) is not bool:
             return False
         if value is True and update_state.permission is None:
             # OpenAI-Codex_SourceCode01: the modal can process shutdown or a Settings change.
@@ -6931,7 +6969,7 @@ def main(argv=None, *, _dpi_context_active=False):
     desktop_shell.responsive_pair(home_center, home_subnav, home_body, footer=home_feedback_label)
 
     home_update_button = ttk.Button(
-        home_right, command=lambda: open_update_settings(root, platform=sys.platform, language=None),
+        home_right, command=lambda: None if profile_read_only else open_update_settings(root, platform=sys.platform, language=None),
     )
     home_update_button.pack(fill="x", pady=(0, 6))
     desktop_shell.localize(home_update_button, "Check for updates…", language.current())
@@ -19727,8 +19765,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 return
             if not is_current():
                 return
-            if (withdraw_notice and not linux_storage_disabled
-                    and invalidate_notice_decision(notice_path) is not True):
+            if (withdraw_notice and (profile_read_only or (not linux_storage_disabled
+                    and (not ensure_profile_write() or invalidate_notice_decision(notice_path) is not True)))):
                 messagebox.showerror(
                     "Notice decision unchanged",
                     "The local decision could not be invalidated safely. ShadowPlayer will stay open.",
@@ -19940,7 +19978,7 @@ def main(argv=None, *, _dpi_context_active=False):
             variable=consent,
         )
         storage_choice.pack(anchor="w", pady=(6, 2))
-        if linux_storage_disabled:
+        if linux_storage_disabled or profile_read_only:
             storage_choice.state(["disabled"])
         ttk.Label(
             preferences,
@@ -19959,7 +19997,7 @@ def main(argv=None, *, _dpi_context_active=False):
             variable=update_choice, command=mark_update_choice,
         )
         automatic_updates_choice.pack(anchor="w", pady=(6, 2))
-        if linux_storage_disabled:
+        if linux_storage_disabled or profile_read_only:
             automatic_updates_choice.state(["disabled"])
         ttk.Label(
             preferences, text=update_text(
@@ -19973,7 +20011,7 @@ def main(argv=None, *, _dpi_context_active=False):
         ).pack(anchor="w")
         manage_updates = ttk.Button(
             preferences, text=update_text("Check for updates and manage automatic checks…", language.current()),
-            command=lambda: open_update_settings(dialog, platform=sys.platform, language=None),
+            command=lambda: None if profile_read_only else open_update_settings(dialog, platform=sys.platform, language=None),
             takefocus=True,
         )
         manage_updates.pack(anchor="w", pady=(4, 0))
@@ -26225,7 +26263,7 @@ def main(argv=None, *, _dpi_context_active=False):
     show_home_panel()
     show_page("home")
     refresh_content_skip()
-    if not ui_test_screen2 and not linux_storage_disabled:
+    if not ui_test_screen2 and not linux_storage_disabled and not profile_read_only:
         update_state.attach(start_update_check(
             root, platform=sys.platform, permission=update_state.permission,
             on_permission=save_update_permission, permission_current=update_state.allowed,

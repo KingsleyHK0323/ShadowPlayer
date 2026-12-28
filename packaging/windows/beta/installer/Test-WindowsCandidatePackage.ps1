@@ -18,15 +18,16 @@ if ($PSBoundParameters.ContainsKey('FreshOnly') -and -not $FreshOnly) { throw 'F
 Import-Module ([IO.Path]::Combine($PSScriptRoot, 'WindowsCandidate.MsiTools.psm1')) -Force -ErrorAction Stop
 Assert-GitHubHostedWindows
 
-$msiFileName = 'ShadowPlayer_1.1.0_x64_en-US.msi'
-$setupFileName = 'ShadowPlayer_1.1.0_x64-setup.exe'
+$msiFileName = 'ShadowPlayer_1.1.1_x64_en-US.msi'
+$setupFileName = 'ShadowPlayer_1.1.1_x64-setup.exe'
 $productName = 'ShadowPlayer'
-$productVersion = '1.1.0'
+$productVersion = '1.1.1'
 $manufacturer = 'KingsleyHK0323'
-$productCode = '{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}'
+$productCode = '{47DD1F1D-A22F-4F54-B5A1-E988830FD13F}'
 $upgradeCode = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
 $previousProductCode = '{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}'
 $previousSnapshotProductCode = '{88286D65-1B19-4DE5-9623-CD172180311A}'
+$previous110ProductCode = '{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}'
 $recoveryPins = @()
 if (-not $FreshOnly) { $recoveryPins = @(Get-ShadowPlayerRecoveryMsiPins) }
 $fatalErrorInstruction = 'Setup could not complete. If an upgrade cannot verify or find the previous ShadowPlayer source, cancel and use the verified ShadowPlayer Setup EXE containing the recovery sources. For other failures, review the Windows Installer message and local log.'
@@ -116,7 +117,7 @@ function Assert-SetupEmbeddedLegacyMsis {
         if ($resourceNames.Count -ne 0) { throw 'Fresh-only Setup must contain no recovery resources.' }
         return
     }
-    if ($recoveryPins.Count -ne 2 -or $resourceNames.Count -ne $recoveryPins.Count) { throw 'Setup must contain exactly the two pinned recovery MSI resources.' }
+    if ($recoveryPins.Count -ne 3 -or $resourceNames.Count -ne $recoveryPins.Count) { throw 'Setup must contain exactly the three pinned recovery MSI resources.' }
     foreach ($pin in $recoveryPins) {
         $matches = @($resourceNames | Where-Object { [string]$_ -ceq $pin.ResourceName })
         if ($matches.Count -ne 1) { throw "Setup recovery MSI resource for $($pin.Version) is missing or duplicated." }
@@ -190,7 +191,7 @@ try {
     )) {
         if (-not $properties.ContainsKey($pair[0]) -or $properties[$pair[0]] -cne $pair[1]) { throw "MSI property mismatch: $($pair[0])" }
     }
-    $expectedSecureProperties = if ($FreshOnly) { 'SPOLDER;SPNEWER' } else { 'SPPREVIOUS;SPPREVIOUS101;SPOLDER;SPNEWER' }
+    $expectedSecureProperties = if ($FreshOnly) { 'SPOLDER;SPNEWER' } else { 'SPPREVIOUS;SPPREVIOUS101;SPPREVIOUS110;SPOLDER;SPNEWER' }
     if (-not $properties.ContainsKey('SecureCustomProperties') -or
         $properties['SecureCustomProperties'] -cne $expectedSecureProperties) {
         throw 'MSI must secure exactly the expected related-product detection properties.'
@@ -210,7 +211,22 @@ try {
     }
 
     $tables = @(Read-MsiRows -Database $database -Table '_Tables' -Columns @('Name') | ForEach-Object { [string]$_.Name })
-    if (@($tables | Where-Object { $_ -ceq 'CustomAction' }).Count -gt 0) { throw 'MSI custom actions are not allowed.' }
+    # Only the synchronous, read-only identity preflight is permitted. Open its stream as data.
+    if (-not ($tables -ccontains 'CustomAction') -or -not ($tables -ccontains 'Binary')) { throw 'MSI preflight tables are missing.' }
+    $customActions = @(Read-MsiRows -Database $database -Table 'CustomAction' -Columns @('Action','Type','Source','Target'))
+    $binaryRows = @(Read-MsiRows -Database $database -Table 'Binary' -Columns @('Name'))
+    if ($customActions.Count -ne 1 -or [string]$customActions[0].Action -cne 'ShadowPlayerPreflight' -or
+        [int]$customActions[0].Type -ne 2 -or [string]$customActions[0].Source -cne 'ShadowPlayerPreflight' -or
+        [string]$customActions[0].Target -cne '' -or $binaryRows.Count -ne 1 -or
+        [string]$binaryRows[0].Name -cne 'ShadowPlayerPreflight') { throw 'Unexpected MSI custom action or binary.' }
+    $preflightFile = Join-Path $tempWork 'verified-preflight.exe'
+    Export-MsiStream -Installer $installer -Database $database -Name 'Binary.ShadowPlayerPreflight' -Destination $preflightFile
+    if (-not $properties.ContainsKey('ShadowPlayerPreflightSha256') -or
+        [string]$properties['ShadowPlayerPreflightSha256'] -cnotmatch '^[0-9a-f]{64}$' -or
+        (Get-Sha256Hex -Path $preflightFile) -cne [string]$properties['ShadowPlayerPreflightSha256']) {
+        throw 'MSI preflight binary digest does not match its build identity.'
+    }
+    Assert-CandidatePeIdentity -Path $preflightFile -Description 'ShadowPlayer Setup'
     $errorDialogRows = @(Read-MsiRows -Database $database -Table 'Dialog' -Columns @('Dialog','Width','Height','Attributes','Control_First','Control_Default','Control_Cancel') | Where-Object { [string]$_.Dialog -ceq 'ErrorDialog' })
     if ($errorDialogRows.Count -ne 1 -or [int]$errorDialogRows[0].Width -ne 450 -or [int]$errorDialogRows[0].Height -ne 150 -or
         [int]$errorDialogRows[0].Attributes -ne 65539 -or [string]$errorDialogRows[0].Control_First -cne 'ErrorText' -or
@@ -218,6 +234,13 @@ try {
         throw 'MSI ErrorDialog must be a visible modal error-style dialog that starts with ErrorText.'
     }
     $controlRows = @(Read-MsiRows -Database $database -Table 'Control' -Columns @('Dialog_','Control','Type','Attributes','Text','Control_Next','X','Y','Width','Height'))
+    $welcome = @($controlRows | Where-Object { [string]$_.Dialog_ -ceq 'WelcomeDlg' -and [string]$_.Control -ceq 'WelcomeText' })
+    $welcomeDialog = @(Read-MsiRows -Database $database -Table 'Dialog' -Columns @('Dialog','Control_First','Control_Default','Control_Cancel') | Where-Object { [string]$_.Dialog -ceq 'WelcomeDlg' })
+    if ($welcome.Count -ne 1 -or [string]$welcome[0].Text -cne 'This installs ShadowPlayer Snapshot v1.1.1 for this Windows user. Back up any data you want to keep before continuing. An eligible previous version will be replaced. Choose Cancel to leave it unchanged.' -or
+        $welcomeDialog.Count -ne 1 -or [string]$welcomeDialog[0].Control_First -cne 'CancelButton' -or
+        [string]$welcomeDialog[0].Control_Default -cne 'CancelButton' -or [string]$welcomeDialog[0].Control_Cancel -cne 'CancelButton') {
+        throw 'The backup warning and default cancellation must be present before installation.'
+    }
     $errorControlRows = @($controlRows | Where-Object { [string]$_.Dialog_ -ceq 'ErrorDialog' })
     $expectedErrorControls = @('ErrorText','ErrorAbort','ErrorCancel','ErrorIgnore','ErrorNo','ErrorOk','ErrorRetry','ErrorYes')
     if ($errorControlRows.Count -ne $expectedErrorControls.Count) { throw 'MSI ErrorDialog must contain exactly ErrorText and its seven decision buttons.' }
@@ -245,15 +268,16 @@ try {
     ))
     if ($FreshOnly) {
         $expectedUpgradeRows = @(
-            @('SPOLDER',$null,'1.1.0',$null,2,$null),
-            @('SPNEWER','1.1.0',$null,$null,258,$null)
+            @('SPOLDER',$null,'1.1.1',$null,2,$null),
+            @('SPNEWER','1.1.1',$null,$null,258,$null)
         )
     } else {
         $expectedUpgradeRows = @(
             @('SPPREVIOUS','1.0.0','1.0.0','1033',768,'ALL'),
             @('SPPREVIOUS101','1.0.1','1.0.1','1033',768,'ALL'),
-            @('SPOLDER',$null,'1.1.0',$null,2,$null),
-            @('SPNEWER','1.1.0',$null,$null,258,$null)
+            @('SPPREVIOUS110','1.1.0','1.1.0','1033',768,'ALL'),
+            @('SPOLDER',$null,'1.1.1',$null,2,$null),
+            @('SPNEWER','1.1.1',$null,$null,258,$null)
         )
     }
     if ($upgradeRows.Count -ne $expectedUpgradeRows.Count) {
@@ -396,14 +420,19 @@ try {
     if ($FreshOnly) {
         $expectedLaunchConditions = @(
             'VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)',
-            'Installed OR (NOT SPOLDER AND NOT SPNEWER)'
+            'Installed OR (NOT SPOLDER AND NOT SPNEWER)',
+            'Installed OR (NOT DISABLEROLLBACK AND NOT RollbackDisabled)'
         )
     } else {
         $expectedLaunchConditions = @(
             'VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)',
-            ('(NOT SPPREVIOUS OR SPPREVIOUS="{0}") AND (NOT SPPREVIOUS101 OR SPPREVIOUS101="{1}") AND NOT (SPPREVIOUS AND SPPREVIOUS101)' -f $previousProductCode, $previousSnapshotProductCode),
-            '(NOT SPOLDER AND NOT SPPREVIOUS AND NOT SPPREVIOUS101) OR (SPPREVIOUS AND SPOLDER=SPPREVIOUS) OR (SPPREVIOUS101 AND SPOLDER=SPPREVIOUS101)',
-            'Installed OR NOT SPNEWER'
+            ('(NOT SPPREVIOUS OR SPPREVIOUS="{0}")' -f $previousProductCode),
+            ('(NOT SPPREVIOUS101 OR SPPREVIOUS101="{0}")' -f $previousSnapshotProductCode),
+            ('(NOT SPPREVIOUS110 OR SPPREVIOUS110="{0}")' -f $previous110ProductCode),
+            'NOT (SPPREVIOUS AND SPPREVIOUS101) AND NOT (SPPREVIOUS AND SPPREVIOUS110) AND NOT (SPPREVIOUS101 AND SPPREVIOUS110)',
+            '(NOT SPOLDER AND NOT SPPREVIOUS AND NOT SPPREVIOUS101 AND NOT SPPREVIOUS110) OR (SPPREVIOUS AND SPOLDER=SPPREVIOUS) OR (SPPREVIOUS101 AND SPOLDER=SPPREVIOUS101) OR (SPPREVIOUS110 AND SPOLDER=SPPREVIOUS110)',
+            'Installed OR NOT SPNEWER',
+            'Installed OR (NOT DISABLEROLLBACK AND NOT RollbackDisabled)'
         )
     }
     $launchConditionSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -421,9 +450,9 @@ try {
         if (-not $executeSequences.Add([int]$row.Sequence)) { throw 'MSI execute sequence contains duplicate sequence numbers.' }
     }
     if ($FreshOnly) {
-    $orderedActions = @('AppSearch','FindRelatedProducts','LaunchConditions','InstallValidate','InstallInitialize','ProcessComponents','RemoveRegistryValues','RemoveShortcuts','RemoveFiles','RemoveFolders','CreateFolders','InstallFiles','CreateShortcuts','WriteRegistryValues','RegisterProduct','InstallFinalize')
+    $orderedActions = @('AppSearch','FindRelatedProducts','LaunchConditions','ShadowPlayerPreflight','InstallValidate','InstallInitialize','ProcessComponents','RemoveRegistryValues','RemoveShortcuts','RemoveFiles','RemoveFolders','CreateFolders','InstallFiles','CreateShortcuts','WriteRegistryValues','RegisterProduct','InstallFinalize')
     } else {
-        $orderedActions = @('AppSearch','FindRelatedProducts','LaunchConditions','InstallValidate','InstallInitialize','RemoveExistingProducts','ProcessComponents','RemoveRegistryValues','RemoveShortcuts','RemoveFiles','RemoveFolders','CreateFolders','InstallFiles','CreateShortcuts','WriteRegistryValues','RegisterProduct','InstallFinalize')
+        $orderedActions = @('AppSearch','FindRelatedProducts','LaunchConditions','ShadowPlayerPreflight','InstallValidate','InstallInitialize','RemoveExistingProducts','ProcessComponents','RemoveRegistryValues','RemoveShortcuts','RemoveFiles','RemoveFolders','CreateFolders','InstallFiles','CreateShortcuts','WriteRegistryValues','RegisterProduct','InstallFinalize')
     }
     foreach ($required in $orderedActions) { if (-not $executeMap.ContainsKey($required)) { throw "MSI execute sequence is missing $required." } }
     for ($index = 1; $index -lt $orderedActions.Count; $index++) {
@@ -438,7 +467,7 @@ try {
         }
     } else {
         $removePreviousRows = @($executeRows | Where-Object { [string]$_.Action -ceq 'RemoveExistingProducts' })
-        $expectedRemoveCondition = ('NOT Installed AND NOT SPNEWER AND ((SPPREVIOUS="{0}" AND NOT SPPREVIOUS101 AND SPOLDER=SPPREVIOUS) OR (SPPREVIOUS101="{1}" AND NOT SPPREVIOUS AND SPOLDER=SPPREVIOUS101))' -f $previousProductCode, $previousSnapshotProductCode)
+        $expectedRemoveCondition = 'NOT Installed AND NOT SPNEWER AND ((SPPREVIOUS AND SPOLDER=SPPREVIOUS) OR (SPPREVIOUS101 AND SPOLDER=SPPREVIOUS101) OR (SPPREVIOUS110 AND SPOLDER=SPPREVIOUS110))'
         if ($executeMap['AppSearch'] -ne 50 -or $executeMap['LaunchConditions'] -ne 100 -or
             $executeMap['FindRelatedProducts'] -ne 60 -or
             $executeMap['InstallInitialize'] -ne 1500 -or $executeMap['ProcessComponents'] -ne 1600 -or
@@ -447,6 +476,9 @@ try {
             throw 'MSI execute sequence must find related products before launch conditions and remove only the one known previous product during a fresh install.'
         }
     }
+    $preflightRows = @($executeRows | Where-Object { [string]$_.Action -ceq 'ShadowPlayerPreflight' })
+    if ($preflightRows.Count -ne 1 -or [string]$preflightRows[0].Condition -cne 'NOT Installed' -or
+        $executeMap['ShadowPlayerPreflight'] -ne 110) { throw 'MSI preflight must run once before the installation transaction.' }
     $uiRows = @(Read-MsiRows -Database $database -Table 'InstallUISequence' -Columns @('Action','Condition','Sequence'))
     $uiMap = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
     $uiSequences = [Collections.Generic.HashSet[int]]::new()
@@ -454,6 +486,7 @@ try {
         $uiMap.Add([string]$row.Action,[int]$row.Sequence)
         if (-not $uiSequences.Add([int]$row.Sequence)) { throw 'MSI UI sequence contains duplicate sequence numbers.' }
     }
+    if ($uiMap.ContainsKey('ShadowPlayerPreflight')) { throw 'MSI preflight must run only in the execute sequence.' }
     if ($FreshOnly -and $uiMap.ContainsKey('RemoveExistingProducts')) {
         throw 'Fresh-only MSI UI must not remove existing products.'
     }

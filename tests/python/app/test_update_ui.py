@@ -2366,6 +2366,71 @@ class UpdateUITests(unittest.TestCase):
                                     for prompt in self.package_confirmation.call_args_list))
                 self.button(cancel_text).invoke()
 
+    # OpenAI-Codex_SourceCode02: installation requires a separate, localized review.
+    def test_snapshot_111_install_warns_before_launch_in_each_language(self):
+        warnings = {
+            "en-US": ("This upgrade replaces the verified older ShadowPlayer program. After a successful upgrade, confirm on first start whether to remove verified old ShadowPlayer data "
+                      "for this account. Back up your learning data and settings before installing. No backup is created automatically."),
+            "en-GB": ("This upgrade replaces the verified older ShadowPlayer program. After a successful upgrade, confirm on first start whether to remove verified old ShadowPlayer data "
+                      "for this account. Back up your learning data and settings before installing. No backup is created automatically."),
+            "zh-HK": ("此升級會取代已核實的舊 ShadowPlayer 程式。升級成功後，首次啟動時請確認是否移除本帳戶已核實的舊 ShadowPlayer 資料。"
+                      "安裝前請備份學習資料及設定。程式不會自動備份。"),
+            "zh-TW": ("此升級會取代已驗證的舊 ShadowPlayer 程式。升級成功後，首次啟動時請確認是否移除此帳戶已驗證的舊 ShadowPlayer 資料。"
+                      "安裝前請備份學習資料與設定。程式不會自動備份。"),
+            "zh-CN": ("此升级会替换已验证的旧 ShadowPlayer 程序。升级成功后，首次启动时请确认是否移除此账户已验证的旧 ShadowPlayer 数据。"
+                      "安装前请备份学习数据和设置。程序不会自动备份。"),
+        }
+        self.offer.tag, self.offer.version = "Snapshot-v1.1.1", "1.1.1"
+        for language, warning in warnings.items():
+            with self.subTest(language=language):
+                self.root.widgets.clear()
+                self.ask.reset_mock()
+                self.service.reset_mock()
+                self.ask.side_effect = [True, False, True]
+                window = ui.open_update_dialog(
+                    self.root, current_version="Snapshot-v1.1.0", platform="windows", channel="snapshot",
+                    language=language, service=self.service, kind="setup", _offer=self.offer,
+                )
+                window.run_idle()
+                self.button(ui.translate("Download", language)).invoke()
+                window.tick()
+                install = self.button(ui.translate("Open installer", language))
+                install.invoke()
+                self.service.install.assert_not_called()
+                install.invoke()
+                self.service.install.assert_called_once()
+                self.assertIs(self.service.install.call_args.args[0], self.verified)
+                self.assertIs(self.service.install.call_args.kwargs["consent"], True)
+                prompts = self.ask.call_args_list
+                self.assertEqual(len(prompts), 3)
+                self.assertIn(warning, prompts[0].args[1])
+                for prompt in prompts[1:]:
+                    self.assertIn(warning, prompt.args[1])
+                    self.assertEqual(prompt.kwargs["default"], "no")
+                self.button(ui.translate("Cancel", language)).invoke()
+
+    # OpenAI-Codex_SourceCode02: MSI downloads are installed manually after this review.
+    def test_snapshot_111_manual_msi_warns_before_download(self):
+        self.offer.tag, self.offer.version, self.offer.kind = "Snapshot-v1.1.1", "1.1.1", "msi"
+        window = ui.open_update_dialog(
+            self.root, current_version="Snapshot-v1.1.0", platform="windows", channel="snapshot",
+            language="en-US", service=self.service, kind="msi", _offer=self.offer,
+        )
+        window.run_idle()
+        self.ask.return_value = False
+        self.button("Download").invoke()
+        self.service.download.assert_not_called()
+        self.ask.return_value = True
+        self.button("Download").invoke()
+        window.tick()
+        self.service.download.assert_called_once()
+        self.service.install.assert_not_called()
+        self.assertEqual(len(self.ask.call_args_list), 2)
+        for prompt in self.ask.call_args_list:
+            self.assertIn("Back up your learning data and settings before installing.", prompt.args[1])
+            self.assertEqual(prompt.kwargs["default"], "no")
+        self.button("Cancel").invoke()
+
     def test_installer_review_cannot_dispatch_after_revocation_or_closing(self):
         for interruption in ("revoke", "close"):
             with self.subTest(interruption=interruption):

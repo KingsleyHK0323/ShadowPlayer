@@ -13,9 +13,9 @@ import sys
 
 
 # OpenAI-Codex_SourceCode02
-VERSION = "1.1.0"
-NOTICE_STAGE_NAME = "ShadowPlayer_1.1.0_x64_notices"
-UPSTREAM_LICENSE_STAGE_NAME = "ShadowPlayer_1.1.0_x64_licenses"
+VERSION = "1.1.1"
+NOTICE_STAGE_NAME = "ShadowPlayer_1.1.1_x64_notices"
+UPSTREAM_LICENSE_STAGE_NAME = "ShadowPlayer_1.1.1_x64_licenses"
 EXPECTED_PYTHON_VERSION = "3.14.11"
 EXPECTED_PYINSTALLER_VERSION = "6.22.3"
 EXPECTED_TCL_VERSION = "9.0"
@@ -266,3 +266,4 @@ if __name__ == "__main__":
 
 # OpenAI-Codex
 # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_snapshot111_identity

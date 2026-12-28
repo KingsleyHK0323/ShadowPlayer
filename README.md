@@ -41,6 +41,11 @@
 
 ## Download
 
+**Snapshot 1.1.1 is an unpublished source-development candidate.** Published Snapshot 1.1.0 Windows Setup and MSI support fresh installation only. The 1.1.1 goal is fresh installation and automatic replacement of recognized earlier versions in the same installation flow, including 1.1.0. No separate 1.1.0 upgrade package is planned. This behavior still requires acceptance verification.
+
+Back up your learning data and workspace before installing and cancel if you want to keep the current installation. The proposed 1.1.1 first-use cleanup removes only recognized ShadowPlayer-owned data for the current account after a successful installation when the user chooses not to retain it. Successful cleanup does not automatically create a backup. User-selected workspaces, exports, other accounts and system installer caches are excluded. Stop for an unverified 0.0.1 installation, another account, or an unrecognized or unknown version. <!-- OpenAI-Codex_snapshot111_docs -->
+
+
 The [latest release](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.1.0) is **Snapshot Version 1.1.0** (`Snapshot-v1.1.0`). The [release archive](https://github.com/KingsleyHK0323/ShadowPlayer/releases) retains earlier releases. Version 1.0.1 Public Beta has not been published.
 
 **Both Windows installers support fresh installation only. After downloading, an upgrade is blocked if another installation is present. The message is “A different ShadowPlayer installation was found and left unchanged.” Keep your existing version and learning data. Switching to the MSI will not upgrade it either. Wait for a compatible upgrade package.**

@@ -1,4 +1,4 @@
-# OpenAI-Codex_SourceCode01
+# OpenAI-Codex_SourceCode01, OpenAI-Codex_snapshot111_qa
 """Offline contracts for pinned Windows upgrade recovery."""
 
 import datetime as dt
@@ -245,6 +245,41 @@ class PublishedPinTests(unittest.TestCase):
                 self.assertEqual(expected, (int(length.group(1)), digest.group(1)))
                 self.assertEqual(recovery.LEGACY[name], expected)
 
+
+    def test_published_110_is_pinned_without_extending_the_recovery_archive(self):
+        root = Path(__file__).resolve().parents[3]
+        workflow = (root / ".github" / "workflows" / "windows-beta.yml").read_text(encoding="utf-8")
+        installer = root / "packaging" / "windows" / "beta" / "installer"
+        installed = (installer / "Test-InstalledCandidate.ps1").read_text(encoding="utf-8")
+        pins = (installer / "WindowsCandidate.MsiTools.psm1").read_text(encoding="utf-8")
+        self.assertEqual(set(recovery.LEGACY), {
+            "ShadowPlayer_1.0.0_x64_en-US.msi", "ShadowPlayer_1.0.1_x64_en-US.msi",
+        })
+        start = installed.index("'1.1.0' = @{")
+        baseline = installed[start:installed.index("\n    }", start)]
+        pin_start = pins.index("Version = '1.1.0'")
+        pin_110 = pins[pin_start:pins.index("\n    }", pin_start)]
+        for value in (
+            "{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}",
+            "ShadowPlayer_1.1.0_x64_en-US.msi", "28753920",
+            "a35265928fadafe6c6faaa51b659f4f818dc26e9578479bb89fd9562e38638a9",
+        ):
+            self.assertIn(value, baseline)
+            self.assertIn(value, pin_110)
+        self.assertIn("ShadowPlayer.Legacy110.msi", pin_110)
+        for kind, size, digest in (
+            ("MSI", 28753920, "a35265928fadafe6c6faaa51b659f4f818dc26e9578479bb89fd9562e38638a9"),
+            ("SETUP", 28777528, "36d4ef2cc40eefc25857ba4d3e9e766bce9d10028e237127c135195718f9439a"),
+        ):
+            with self.subTest(kind=kind):
+                self.assertIn(str(size), baseline)
+                self.assertIn(digest, baseline)
+                self.assertIn(f"LEGACY_110_{kind}_BYTES: '{size}'", workflow)
+                self.assertIn(f"LEGACY_110_{kind}_SHA256: '{digest}'", workflow)
+        self.assertIn("ShadowPlayer_1.1.0_x64-setup.exe", baseline)
+        self.assertIn("https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/", workflow)
+        self.assertIn("959411565", workflow)
+        self.assertIn("959411573", workflow)
 
 def pin(data):
     return len(data), hashlib.sha256(data).hexdigest()
