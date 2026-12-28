@@ -2,6 +2,10 @@
 
 ## Snapshot 1.1.1 — Unpublished source-development candidate <!-- OpenAI-Codex_native111_docs_k -->
 
+- Verify the registration of a recognized Windows MSI for the current account and the installed main executable before replacement. Stop if the identity or file contents cannot be verified. Back up personal data separately. First-use cleanup is limited to listed, recognized app state for the current account and excludes user workspaces, exports, other accounts and installer caches. Upgrade acceptance remains unverified. <!-- OpenAI-Codex_native111_docs_m -->
+
+- Refresh current status and status details when switching among the five display languages. Esc cancels confirmations, prioritizes stopping busy or authorized sessions, and closes language or status panels when idle. AI assist remains Coming soon. <!-- OpenAI-Codex_native111_docs_m -->
+
 - Add candidate device calibration controls with reverse direction, advanced range settings and explicit apply or discard of drafts before use. <!-- OpenAI-Codex_native111_docs_j -->
 - Carry bounded, masked RGB frames through the local monitor pipe for authorized live analysis. Synthetic JSON and RGB comparisons measure decoding and analysis only and do not establish capture rate or game performance. <!-- OpenAI-Codex_native111_docs_j -->
 - Add optional single-frame visual examples with explicitly confirmed left or right keyboard demonstrations in the app. Read-only direction suggestions require fresh matching evidence and at least two agreeing keyboard examples; visual v6 ZIPs retain optional directions and older no-action examples remain usable. No game input is sent by visual teaching or readout. Acceptance remains unverified and AI assist remains Coming soon. <!-- OpenAI-Codex_native111_docs_j -->

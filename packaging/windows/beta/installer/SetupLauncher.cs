@@ -59,17 +59,23 @@ internal static class SetupLauncher
         "{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}", "@@LEGACY100_PACKAGE_CODE@@",
         "1.0.0", "ShadowPlayer 1.0.0 Public Beta", "ShadowPlayer_1.0.0_x64_en-US.msi",
         "ShadowPlayer.Legacy100.msi", 27602944L,
-        "bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35");
+        "bef6dfde795932b2c0be699cfa3cd49c07d99117c0499ecd227a491635f40b35",
+        "@@LEGACY100_EXE_COMPONENT@@", "@@LEGACY100_EXE_MARKER@@",
+        "@@LEGACY100_EXE_BYTES@@", "@@LEGACY100_EXE_SHA256@@");
     private static readonly RecoveryMsi Legacy101 = new RecoveryMsi(
         "{88286D65-1B19-4DE5-9623-CD172180311A}", "@@LEGACY101_PACKAGE_CODE@@",
         "1.0.1", "ShadowPlayer", "ShadowPlayer_1.0.1_x64_en-US.msi",
         "ShadowPlayer.Legacy101.msi", 27680768L,
-        "9c03aa6ac100a850a6c3666206223f2fe2fa7f18bbc8eedf5a6d1206e66d3ab8");
+        "9c03aa6ac100a850a6c3666206223f2fe2fa7f18bbc8eedf5a6d1206e66d3ab8",
+        "@@LEGACY101_EXE_COMPONENT@@", "@@LEGACY101_EXE_MARKER@@",
+        "@@LEGACY101_EXE_BYTES@@", "@@LEGACY101_EXE_SHA256@@");
     private static readonly RecoveryMsi Legacy110 = new RecoveryMsi(
         "{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}", "@@LEGACY110_PACKAGE_CODE@@",
         "1.1.0", "ShadowPlayer", "ShadowPlayer_1.1.0_x64_en-US.msi",
         "ShadowPlayer.Legacy110.msi", 28753920L,
-        "a35265928fadafe6c6faaa51b659f4f818dc26e9578479bb89fd9562e38638a9");
+        "a35265928fadafe6c6faaa51b659f4f818dc26e9578479bb89fd9562e38638a9",
+        "@@LEGACY110_EXE_COMPONENT@@", "@@LEGACY110_EXE_MARKER@@",
+        "@@LEGACY110_EXE_BYTES@@", "@@LEGACY110_EXE_SHA256@@");
 #endif
     private const string CurrentMsiSourceFailureMessage =
         "Setup could not verify its installer source. Keep the existing ShadowPlayer installation and data in place and contact support before retrying.";
@@ -89,9 +95,14 @@ internal static class SetupLauncher
         public readonly string ResourceName;
         public readonly long Length;
         public readonly string Sha256;
+        public readonly string ExecutableComponent;
+        public readonly string ExecutableMarker;
+        public readonly string ExecutableLength;
+        public readonly string ExecutableSha256;
 
         public RecoveryMsi(string productCode, string packageCode, string version, string productName,
-                           string fileName, string resourceName, long length, string sha256)
+                           string fileName, string resourceName, long length, string sha256,
+                           string executableComponent, string executableMarker, string executableLength, string executableSha256)
         {
             ProductCode = productCode;
             PackageCode = packageCode;
@@ -101,6 +112,10 @@ internal static class SetupLauncher
             ResourceName = resourceName;
             Length = length;
             Sha256 = sha256;
+            ExecutableComponent = executableComponent;
+            ExecutableMarker = executableMarker;
+            ExecutableLength = executableLength;
+            ExecutableSha256 = executableSha256;
         }
     }
 
@@ -510,6 +525,7 @@ internal static class SetupLauncher
         }
 
         VerifyInstalledProduct(legacy.ProductCode, legacy.PackageCode, legacy.Version, legacy.ProductName);
+        VerifyLegacyExecutable(legacy);
         if (!string.Equals(ReadSourceListPackageName(legacy.ProductCode), legacy.FileName, StringComparison.Ordinal))
         {
             throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
@@ -601,6 +617,74 @@ internal static class SetupLauncher
             }
         }
     }
+
+#if !FRESH_ONLY
+    // OpenAI-Codex_BaselineIdentity: Check the registered marker and the fixed installed file separately.
+    private const string LegacyExecutableFailureMessage =
+        "The previous ShadowPlayer executable could not be verified. Keep the installation and data in place; do not continue with this upgrade.";
+
+    [DllImport("msi.dll", EntryPoint = "MsiQueryComponentStateW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern uint MsiQueryComponentStateW(
+        string productCode, string userSid, uint context, string componentCode, out int state);
+
+    private static void VerifyLegacyExecutable(RecoveryMsi legacy)
+    {
+        try
+        {
+            Guid component;
+            long expectedLength;
+            if (!Guid.TryParseExact(legacy.ExecutableComponent, "B", out component) || component == Guid.Empty
+                || !System.Text.RegularExpressions.Regex.IsMatch(legacy.ExecutableMarker, @"\AR_[0-9A-F]{32}\z")
+                || !System.Text.RegularExpressions.Regex.IsMatch(legacy.ExecutableSha256, @"\A[0-9a-f]{64}\z")
+                || !long.TryParse(legacy.ExecutableLength, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out expectedLength)
+                || expectedLength <= 0 || expectedLength > 536870912L)
+            {
+                throw new InvalidDataException();
+            }
+            int state;
+            if (MsiQueryComponentStateW(legacy.ProductCode, null, UserUnmanagedContext,
+                legacy.ExecutableComponent, out state) != MsiErrorSuccess || state != 3)
+            {
+                throw new InvalidDataException();
+            }
+            using (Microsoft.Win32.RegistryKey root = Microsoft.Win32.RegistryKey.OpenBaseKey(
+                Microsoft.Win32.RegistryHive.CurrentUser, Microsoft.Win32.RegistryView.Registry64))
+            using (Microsoft.Win32.RegistryKey key = root.OpenSubKey(
+                @"Software\KingsleyHK0323\ShadowPlayer\1.0.0\Components", false))
+            {
+                if (key == null || key.GetValueKind(legacy.ExecutableMarker) != Microsoft.Win32.RegistryValueKind.String
+                    || !string.Equals(key.GetValue(legacy.ExecutableMarker, null,
+                        Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames) as string, "1", StringComparison.Ordinal))
+                {
+                    throw new InvalidDataException();
+                }
+            }
+            string local = Environment.GetFolderPath(
+                Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify);
+            if (string.IsNullOrEmpty(local) || !Path.IsPathRooted(local)) { throw new InvalidDataException(); }
+            string executable = Path.GetFullPath(Path.Combine(local, "Programs", "ShadowPlayer", "ShadowPlayer.exe"));
+            EnsureNoReparseAncestors(executable);
+            FileAttributes attributes = File.GetAttributes(executable);
+            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+            {
+                throw new InvalidDataException();
+            }
+            // FileShare.Read permits the existing rollback fixture's read lock.
+            using (var stream = new FileStream(executable, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                EnsureNoReparseAncestors(executable);
+                if (stream.Length != expectedLength
+                    || !string.Equals(HashStream(stream), legacy.ExecutableSha256, StringComparison.Ordinal))
+                {
+                    throw new InvalidDataException();
+                }
+            }
+        }
+        catch (Exception) { throw new InvalidOperationException(LegacyExecutableFailureMessage); }
+    }
+#endif
 
 #if !FRESH_ONLY
     // Direct MSI launches cannot restore missing sources. Fail before the MSI transaction starts.

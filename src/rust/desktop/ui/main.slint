@@ -306,6 +306,11 @@ export component DeskWindow inherits Window {
     // Window focus changes are handled by the native host.
     property <bool> confirming: Desk.confirming;
     property <bool> status-open: false;
+    // Read-only panel state for accessibility and host inspection.
+    out property <bool> language-panel-open: root.language_open;
+    out property <bool> status-panel-open: root.status-open;
+    out property <bool> shell-focus-ready: shell_focus.has-focus;
+    out property <bool> language-trigger-focused: language_trigger.keyboard-focused;
     property <int> status-page: Desk.page;
     property <bool> status-profile-ready: Desk.profile-ready;
     property <bool> status-reset-required: Desk.reset-required;
@@ -361,6 +366,18 @@ export component DeskWindow inherits Window {
                 if (!event.repeat) {
                     if (Desk.confirming) {
                         Desk.action("confirm", "no");
+                    } else if (Desk.busy || Desk.running || Desk.authorized || Desk.paused) {
+                        // Safety takes priority over open panels.
+                        if (root.language_open || root.status-open) {
+                            root.language_open = false;
+                            root.status-open = false;
+                            root.restore-shell-focus();
+                        }
+                        Desk.action("stop", "");
+                    } else if (root.language_open) {
+                        root.close-language();
+                    } else if (root.status-open) {
+                        root.close-status();
                     } else if (!root.workspace-allowed) {
                         Desk.action("decline", "");
                     } else {
@@ -382,13 +399,14 @@ export component DeskWindow inherits Window {
                 background: #141c22;
                 HorizontalLayout {
                     padding: 6px;
-                    spacing: 8px;
+                    spacing: 0px;
                     Image {
                         width: 36px;
                         height: 36px;
                         source: @image-url("art/brand.svg");
                         image-fit: contain;
                     }
+                    Rectangle { width: 8px; background: transparent; }
                     Text {
                         text: "ShadowPlayer";
                         color: #eef5fa;
@@ -397,14 +415,18 @@ export component DeskWindow inherits Window {
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
-                    if !Desk.confirming: DeskButton {
-                        width: 112px;
+                    Rectangle { width: 8px; background: transparent; }
+                    language_trigger := DeskButton {
+                        width: Desk.confirming ? 0px : 112px;
+                        visible: !Desk.confirming;
+                        enabled: !Desk.confirming;
                         caption: Desk.tx("Language", "Language", "語言", "語言", "语言");
                         activated => {
-                                         if (root.language_open) { root.close-language(); }
-                                         else { root.language_open = true; }
-                                     }
+                            if (root.language_open) { root.close-language(); }
+                            else { root.status-open = false; root.language_open = true; }
+                        }
                     }
+                    if !Desk.confirming: Rectangle { width: 8px; background: transparent; }
                     DeskButton {
                         width: 112px;
                         caption: Desk.tx("Stop · Esc", "Stop · Esc", "停止 · Esc", "停止 · Esc", "停止 · Esc");

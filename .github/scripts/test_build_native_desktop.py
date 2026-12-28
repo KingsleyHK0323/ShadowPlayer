@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import os
 import stat
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -412,6 +413,99 @@ class UpstreamEvidenceTests(unittest.TestCase):
             self.assertEqual(len(pin["sha256"]), 64)
             self.assertEqual(len(pin["crate_sha256"]), 64)
             self.assertTrue(pin["url"].startswith("https://github.com/"))
+
+
+# OpenAI-Codex_NoticeFormatM
+class NativeNoticeReceiverTests(unittest.TestCase):
+    @staticmethod
+    def load_module(name, path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_generated_notices_match_receivers(self):
+        root = Path(__file__).resolve().parents[2]
+        windows = self.load_module("notice_stage_bundle", root / "packaging/windows/beta/stage_bundle.py")
+        linux_dir = root / "packaging/linux"
+        dependencies = self.load_module("dependencies", linux_dir / "dependencies.py")
+        with patch.dict(sys.modules, {"dependencies": dependencies}):
+            linux = self.load_module("notice_linux_build", linux_dir / "build.py")
+
+        raw = "Synthetic upstream license \t\r\nCopyright example  \r\n"
+        encoded = raw.encode("utf-8")
+        pin = {"repository": "https://github.com/example/nom", "url": "https://github.com/example/nom/LICENSE",
+               "size": len(encoded), "sha256": hashlib.sha256(encoded).hexdigest(),
+               "spdx": "MIT", "crate_sha256": "a" * 64}
+        nom = {"name": "nom", "version": "7.1.3", "source": build.CRATES_IO,
+               "license": "MIT", "repository": pin["repository"]}
+        slint = {"name": "slint", "version": "1.0.0", "source": build.CRATES_IO,
+                 "license": build.SLINT_LICENSE}
+        desktop = {"name": "shadowplayer-desktop", "version": "1.1.1", "source": None}
+        locked = {("nom", "7.1.3"): "a" * 64, ("slint", "1.0.0"): "b" * 64}
+        document = {"schema": 1, "modifiedBy": "OpenAI-Codex_native111_notice_evidence",
+                    "texts": {"nom@7.1.3": raw}}
+        with patch.dict(build.NOTICE_PINS, {"nom@7.1.3": pin}, clear=True), \
+                patch.object(build, "validate_package_targets"), \
+                patch.object(build, "license_files", return_value=[("LICENSE", "Slint license \t\r")]), \
+                patch.object(build, "pinned_local_license", return_value=[("LICENSE", raw)]):
+            evidence = build.validate_notice_evidence(document, {"nom": nom}, locked)
+            result = build.notices([desktop, slint, nom], locked, Path("."), Path("."), evidence)
+            with self.assertRaises(ValueError):
+                build.validate_notice_evidence(document | {"texts": {"nom@7.1.3": raw.rstrip()}},
+                                             {"nom": nom}, locked)
+
+        self.assertIn("Selected Slint licensing reference: LicenseRef-Slint-Royalty-free-2.0\n", result)
+        self.assertNotIn("LicenseRef-Slint-Royalty-free-2.0.\n", result)
+        self.assertIn("slint 1.0.0\n", result)
+        self.assertIn("Copyright example\n", result)
+        for value in (pin["sha256"], pin["crate_sha256"], pin["url"]):
+            self.assertIn(value, result)
+        self.assertNotIn("\r", result)
+        self.assertTrue(result.endswith("\n") and not result.endswith("\n\n"))
+        self.assertFalse(any(line.endswith((" ", "\t")) for line in result.splitlines()))
+
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory).resolve()
+            notice = temp / "shadowplayer-native-notices.txt"
+            notice.write_bytes(result.encode("utf-8"))
+            windows.validate_native_notices(notice)
+            executable = temp / "shadowplayer-package-target/release/shadowplayer-desktop"
+            executable.parent.mkdir(parents=True)
+            header = bytearray(64)
+            header[:6] = b"\x7fELF\x02\x01"
+            header[16:18] = (2).to_bytes(2, "little")
+            header[18:20] = (62).to_bytes(2, "little")
+            executable.write_bytes(header)
+            app = temp / "app"
+            (app / "ThirdPartyNotices").mkdir(parents=True)
+            environment = {"SHADOWPLAYER_NATIVE_DESKTOP": str(executable),
+                           "SHADOWPLAYER_NATIVE_NOTICES": str(notice),
+                           "SHADOWPLAYER_NATIVE_DESKTOP_SHA256": hashlib.sha256(header).hexdigest(),
+                           "SHADOWPLAYER_NATIVE_NOTICES_SHA256": hashlib.sha256(notice.read_bytes()).hexdigest()}
+            with patch.dict(os.environ, environment):
+                linux._stage_native_desktop(app, temp)
+            self.assertEqual((app / "ThirdPartyNotices/shadowplayer-native-notices.txt").read_bytes(),
+                             notice.read_bytes())
+            for broken in (result.replace("2.0\n", "2.0.\n"), result + "\n",
+                           result.replace("slint 1.0.0\n", "slint invalid\n")):
+                notice.write_bytes(broken.encode("utf-8"))
+                with self.subTest(broken=broken[:80]), self.assertRaises(windows.BundleStageError):
+                    windows.validate_native_notices(notice)
+            for index, broken in enumerate((result.replace("\n", "\r\n"),
+                                             result.replace("Copyright example", "Copyright\0example"),
+                                             result.replace("Copyright example", "Copyright example "))):
+                notice.write_bytes(broken.encode("utf-8"))
+                environment["SHADOWPLAYER_NATIVE_NOTICES_SHA256"] = hashlib.sha256(notice.read_bytes()).hexdigest()
+                bad_app = temp / f"bad-{index}"
+                (bad_app / "ThirdPartyNotices").mkdir(parents=True)
+                with patch.dict(os.environ, environment), self.assertRaises(linux.LinuxBuildError):
+                    linux._stage_native_desktop(bad_app, temp)
+
+    def test_invalid_notice_data_is_rejected(self):
+        for text in ("bad\0text", "\ud800"):
+            with self.subTest(text=repr(text)), self.assertRaises((ValueError, UnicodeError)):
+                build.canonical_notice_text(text)
 
 
 if __name__ == "__main__":

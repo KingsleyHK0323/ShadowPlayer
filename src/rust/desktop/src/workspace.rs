@@ -2,6 +2,7 @@
 //!
 //! OpenAI-Codex_native111_workspace
 //! OpenAI-Codex_SourceCode01
+//! OpenAI-Codex_WorkspaceStatus
 
 use crate::{messages::tr, worker::Worker, Desk, DeskWindow};
 use serde::Deserialize;
@@ -281,8 +282,7 @@ fn reset_record_draft(ui: &DeskWindow) {
 }
 
 fn record_draft_blocked(ui: &DeskWindow) {
-    let lang = ui.global::<Desk>().get_lang();
-    set_status(ui, true, tr(lang,
+    set_status(ui, true, |lang| tr(lang,
         "Save or discard the current record draft before changing the workspace selection.",
         "Save or discard the current record draft before changing the workspace selection.",
         "切換工作區選取項目前，請先儲存或捨棄目前的記錄草稿。",
@@ -421,15 +421,48 @@ fn needs_confirmation(op: &str, dirty: bool) -> bool {
         | "record-create" | "record-save" | "record-delete" | "reload-file") || dirty
 }
 
-fn set_status(ui: &DeskWindow, error: bool, message: slint::SharedString) {
+// OpenAI-Codex_WorkspaceStatus
+fn zip_status(lang: i32, has_base: bool, has_extra: bool, version: u64, bytes: u64, sha256: &str) -> slint::SharedString {
+    let label = if has_base {
+        tr(lang, "ZIP validated. Base model ready to adopt.", "ZIP validated. Base model ready to adopt.",
+            "ZIP 已驗證。基礎模型可供採用。", "ZIP 已驗證。基礎模型可供採用。", "ZIP 已验证。基础模型可供采用。")
+    } else {
+        tr(lang, "ZIP inspected. No base model was adopted.", "ZIP inspected. No base model was adopted.",
+            "ZIP 已檢視。沒有採用基礎模型。", "ZIP 已檢視。沒有採用基礎模型。", "ZIP 已检查。未采用基础模型。")
+    };
+    let extra = if has_extra {
+        tr(lang, "Additional data remains in the original ZIP.", "Additional data remains in the original ZIP.",
+            "額外資料保留於原始 ZIP。", "額外資料保留於原始 ZIP。", "额外数据保留在原始 ZIP。")
+    } else { slint::SharedString::default() };
+    format!("{label} {extra} · v{version} · {bytes} B · SHA-256 {sha256}").into()
+}
+
+fn workspace_status(lang: i32, changed: bool, warning: Option<&str>) -> slint::SharedString {
+    if let Some(warning) = warning {
+        return match warning {
+            "file_list_truncated" => tr(lang, "The file list was truncated.", "The file list was truncated.", "檔案清單已截短。", "檔案清單已截短。", "文件列表已截断。"),
+            "scan_failed" | "open_failed" => tr(lang, "The workspace could not be fully read.", "The workspace could not be fully read.", "無法完整讀取工作區。", "無法完整讀取工作區。", "无法完整读取工作区。"),
+            "recovery_unavailable" => tr(lang, "Recovery information is unavailable.", "Recovery information is unavailable.", "復原資訊無法使用。", "復原資訊無法使用。", "恢复信息不可用。"),
+            "step_unavailable" => tr(lang, "The operation completed, but its step could not be recorded.", "The operation completed, but its step could not be recorded.", "操作已完成，但無法記錄步驟。", "操作已完成，但無法記錄步驟。", "操作已完成，但无法记录步骤。"),
+            "confirmation_required" => tr(lang, "Confirmation was required. No change was made.", "Confirmation was required. No change was made.", "需要確認，未作變更。", "需要確認，未作更改。", "需要确认，未作更改。"),
+            _ => tr(lang, "Workspace warning. Check the current state.", "Workspace warning. Check the current state.", "工作區警告。請核對目前狀態。", "工作區警告。請核對目前狀態。", "工作区警告。请核对当前状态。"),
+        };
+    }
+    if changed {
+        tr(lang, "Workspace updated.", "Workspace updated.", "工作區已更新。", "工作區已更新。", "工作区已更新。")
+    } else {
+        tr(lang, "Workspace ready.", "Workspace ready.", "工作區已就緒。", "工作區已就緒。", "工作区已就绪。")
+    }
+}
+
+fn set_status(ui: &DeskWindow, error: bool, render: impl Fn(i32) -> slint::SharedString) {
     let desk = ui.global::<Desk>();
     desk.set_error(error);
-    desk.set_status(message);
+    crate::messages::publish_status(ui, render);
 }
 
 fn failed(ui: &DeskWindow) {
-    let lang = ui.global::<Desk>().get_lang();
-    set_status(ui, true, tr(lang,
+    set_status(ui, true, |lang| tr(lang,
         "Workspace operation failed. Reopen the folder to verify its current state before retrying.",
         "Workspace operation failed. Your draft is retained. Reopen the same folder to verify its state before saving.",
         "工作區操作失敗。草稿已保留。儲存前請重新開啟同一資料夾以核對狀態。",
@@ -438,8 +471,7 @@ fn failed(ui: &DeskWindow) {
 }
 
 fn refused(ui: &DeskWindow) {
-    let lang = ui.global::<Desk>().get_lang();
-    set_status(ui, true, tr(lang,
+    set_status(ui, true, |lang| tr(lang,
         "This action is unavailable. Check the selection and workspace state.",
         "This action is unavailable. Check the selection and workspace state.",
         "此操作無法使用。請核對選取項目與工作區狀態。",
@@ -639,8 +671,7 @@ impl Workspace {
 
     fn failed(&self, ui: &DeskWindow) {
         if self.record_editing() && (self.record_draft_active || self.dirty()) {
-            let lang = ui.global::<Desk>().get_lang();
-            set_status(ui, true, tr(lang,
+            set_status(ui, true, |lang| tr(lang,
                 "The database draft is retained. Copy it elsewhere before discarding it, then reopen the database manually.",
                 "The database draft is retained. Copy it elsewhere before discarding it, then reopen the database manually.",
                 "資料庫草稿已保留。請先複製到其他位置，再捨棄草稿並手動重新開啟資料庫。",
@@ -808,7 +839,7 @@ impl Workspace {
             desk.set_dirty(self.dirty());
             if desk.get_page() == 5 {
                 let lang = desk.get_lang();
-                set_status(ui, true, tr(lang,
+                set_status(ui, true, |lang| tr(lang,
                     "Copy outcome is unknown. Reopen the workspace and inspect the destination before trying again.",
                     "Copy outcome is unknown. Reopen the workspace and inspect the destination before trying again.",
                     "複製結果不明。重試前請重新開啟工作區並檢查目的地。",
@@ -849,14 +880,14 @@ impl Workspace {
                 desk.set_can_save(self.can_save());
                 if self.draft.len() > MAX_DOCUMENT {
                     let lang = desk.get_lang();
-                    set_status(ui, true, tr(lang,
+                    set_status(ui, true, |lang| tr(lang,
                         "The draft exceeds the 4 MiB document limit. Your draft is retained.",
                         "The draft exceeds the 4 MiB document limit. Your draft is retained.",
                         "草稿超出 4 MiB 文件上限。草稿已保留。", "草稿超出 4 MiB 文件上限。草稿已保留。",
                         "草稿超出 4 MiB 文档上限。草稿已保留。"));
                 } else if previously_oversized {
                     let lang = desk.get_lang();
-                    set_status(ui, false, tr(lang,
+                    set_status(ui, false, |lang| tr(lang,
                         "The draft is within the document limit.", "The draft is within the document limit.",
                         "草稿已符合文件大小上限。", "草稿已符合文件大小上限。", "草稿已符合文档大小上限。"));
                 }
@@ -963,8 +994,7 @@ impl Workspace {
             return true;
         }
         if op == "reload-file" && (self.dirty() || self.record_draft_active || ui.global::<Desk>().get_record_dirty()) {
-            let lang = ui.global::<Desk>().get_lang();
-            set_status(ui, true, tr(lang,
+            set_status(ui, true, |lang| tr(lang,
                 "Save or discard the current draft before reloading the file.",
                 "Save or discard the current draft before reloading the file.",
                 "重新載入檔案前，請先儲存或捨棄目前的草稿。",
@@ -1074,8 +1104,7 @@ impl Workspace {
                 });
             }
             Err("request_too_large") => {
-                let lang = ui.global::<Desk>().get_lang();
-                set_status(ui, true, tr(lang,
+                set_status(ui, true, |lang| tr(lang,
                     "The draft exceeds the transfer limit. Your draft is retained.",
                     "The draft exceeds the transfer limit. Your draft is retained.",
                     "草稿超出傳輸上限。草稿已保留。", "草稿超出傳輸上限。草稿已保留。",
@@ -1151,20 +1180,8 @@ impl Workspace {
                         rows: loaded.rows, sha256: loaded.sha256.clone(), path: pending.value,
                     });
                 }
-                let lang = ui.global::<Desk>().get_lang();
-                let label = if self.loaded.is_some() {
-                    tr(lang, "ZIP validated. Base model ready to adopt.", "ZIP validated. Base model ready to adopt.",
-                        "ZIP 已驗證。基礎模型可供採用。", "ZIP 已驗證。基礎模型可供採用。", "ZIP 已验证。基础模型可供采用。")
-                } else {
-                    tr(lang, "ZIP inspected. No base model was adopted.", "ZIP inspected. No base model was adopted.",
-                        "ZIP 已檢視。沒有採用基礎模型。", "ZIP 已檢視。沒有採用基礎模型。", "ZIP 已检查。未采用基础模型。")
-                };
-                let extra = if loaded.extra {
-                    tr(lang, "Additional data remains in the original ZIP.", "Additional data remains in the original ZIP.",
-                        "額外資料保留於原始 ZIP。", "額外資料保留於原始 ZIP。", "额外数据保留在原始 ZIP。")
-                } else { slint::SharedString::default() };
-                set_status(ui, false, format!("{label} {extra} · v{} · {} B · SHA-256 {}",
-                    loaded.version, loaded.bytes, loaded.sha256).into());
+                let has_base = self.loaded.is_some();
+                set_status(ui, false, |lang| zip_status(lang, has_base, loaded.extra, loaded.version, loaded.bytes, &loaded.sha256));
             } else {
                 self.zip_worker.cancel();
                 self.zip_failed(ui);
@@ -1176,8 +1193,7 @@ impl Workspace {
                 && result.get("bytes").and_then(Value::as_u64).is_some_and(|n| n > 0)
                 && result.get("sha256").and_then(Value::as_str).is_some_and(valid_digest);
             if valid {
-                let lang = ui.global::<Desk>().get_lang();
-                set_status(ui, false, tr(lang, "Local ZIP exported.", "Local ZIP exported.",
+                set_status(ui, false, |lang| tr(lang, "Local ZIP exported.", "Local ZIP exported.",
                     "本機 ZIP 已匯出。", "本機 ZIP 已匯出。", "本地 ZIP 已导出。"));
             } else {
                 self.zip_worker.cancel();
@@ -1250,8 +1266,7 @@ impl Workspace {
                 self.invalidate(ui);
                 self.failed(ui);
             } else {
-                let lang = ui.global::<Desk>().get_lang();
-                set_status(ui, true, tr(lang,
+                set_status(ui, true, |lang| tr(lang,
                     "Invalid JSON or JSONL. No write was attempted. Correct the retained draft and save again.",
                     "Invalid JSON or JSONL. No write was attempted. Correct the retained draft and save again.",
                     "JSON 或 JSONL 格式無效。未嘗試寫入。請修正已保留的草稿後再儲存。",
@@ -1300,8 +1315,7 @@ impl Workspace {
             self.session_valid = true;
             self.recovery_active = disk_changed;
             self.publish(ui);
-            let lang = ui.global::<Desk>().get_lang();
-            let message = if disk_changed {
+            set_status(ui, false, |lang| if disk_changed {
                 tr(lang, "The disk text changed. Review it beside your retained draft before saving.",
                     "The disk text changed. Review it beside your retained draft before saving.",
                     "磁碟原文已變更。儲存前請與保留的草稿並列核對。",
@@ -1312,8 +1326,7 @@ impl Workspace {
                     "Document reopened. Your draft is retained.",
                     "文件已重新開啟，草稿已保留。", "文件已重新開啟，草稿已保留。",
                     "文档已重新打开，草稿已保留。")
-            };
-            set_status(ui, false, message);
+            });
             return;
         }
         if pending.op == "review-recovery" {
@@ -1334,8 +1347,7 @@ impl Workspace {
             self.snapshot = Some(snapshot);
             self.recovery_active = !reviewed;
             self.publish(ui);
-            let lang = ui.global::<Desk>().get_lang();
-            set_status(ui, !reviewed, if reviewed {
+            set_status(ui, !reviewed, |lang| if reviewed {
                 tr(lang, "Draft retained. Review is complete; saving still requires confirmation.",
                     "Draft retained. Review is complete; saving still requires confirmation.",
                     "草稿已保留。核對已完成，儲存仍須確認。", "草稿已保留。核對已完成，儲存仍須確認。",
@@ -1366,8 +1378,7 @@ impl Workspace {
         {
             self.worker.cancel();
             self.invalidate(ui);
-            let lang = ui.global::<Desk>().get_lang();
-            set_status(ui, true, tr(lang,
+            set_status(ui, true, |lang| tr(lang,
                 "The save response could not be verified. Your draft is retained. Check the file before reopening.",
                 "The save response could not be verified. Your draft is retained. Check the file before reopening.",
                 "無法核實儲存回覆。草稿已保留，重新開啟前請先核對檔案。",
@@ -1379,8 +1390,7 @@ impl Workspace {
             match record_result(&pending.op, self.snapshot.as_ref(), &snapshot) {
                 Some(true) => true,
                 Some(false) => {
-                    let lang = ui.global::<Desk>().get_lang();
-                    set_status(ui, true, tr(lang,
+                    set_status(ui, true, |lang| tr(lang,
                         "No record change was reported. Your draft is retained.",
                         "No record change was reported. Your draft is retained.",
                         "未回報記錄變更。草稿已保留。", "未回報記錄變更。草稿已保留。",
@@ -1407,26 +1417,9 @@ impl Workspace {
             reset_record_draft(ui);
         }
         self.publish(ui);
-        let lang = ui.global::<Desk>().get_lang();
         if transfer_result.is_some() && ui.global::<Desk>().get_page() != 5 { return; }
-        let message = if changed {
-            tr(lang, "Workspace updated.", "Workspace updated.", "工作區已更新。", "工作區已更新。", "工作区已更新。")
-        } else {
-            tr(lang, "Workspace ready.", "Workspace ready.", "工作區已就緒。", "工作區已就緒。", "工作区已就绪。")
-        };
-        if let Some(warning) = self.snapshot.as_ref().and_then(|s| s.warning.as_deref()) {
-            let message = match warning {
-                "file_list_truncated" => tr(lang, "The file list was truncated.", "The file list was truncated.", "檔案清單已截短。", "檔案清單已截短。", "文件列表已截断。"),
-                "scan_failed" | "open_failed" => tr(lang, "The workspace could not be fully read.", "The workspace could not be fully read.", "無法完整讀取工作區。", "無法完整讀取工作區。", "无法完整读取工作区。"),
-                "recovery_unavailable" => tr(lang, "Recovery information is unavailable.", "Recovery information is unavailable.", "復原資訊無法使用。", "復原資訊無法使用。", "恢复信息不可用。"),
-                "step_unavailable" => tr(lang, "The operation completed, but its step could not be recorded.", "The operation completed, but its step could not be recorded.", "操作已完成，但無法記錄步驟。", "操作已完成，但無法記錄步驟。", "操作已完成，但无法记录步骤。"),
-                "confirmation_required" => tr(lang, "Confirmation was required. No change was made.", "Confirmation was required. No change was made.", "需要確認，未作變更。", "需要確認，未作變更。", "需要确认，未作更改。"),
-                _ => tr(lang, "Workspace warning. Check the current state.", "Workspace warning. Check the current state.", "工作區警告。請核對目前狀態。", "工作區警告。請核對目前狀態。", "工作区警告。请核对当前状态。"),
-            };
-            set_status(ui, true, message);
-        } else {
-            set_status(ui, false, message);
-        }
+        let warning = self.snapshot.as_ref().and_then(|s| s.warning.as_deref());
+        set_status(ui, warning.is_some(), |lang| workspace_status(lang, changed, warning));
     }
 
     /// Cancel only in-flight work. An interrupted workspace cannot reuse its old indices.
@@ -1458,8 +1451,7 @@ impl Workspace {
                 self.worker.cancel();
                 self.invalidate(ui);
             }
-            let lang = ui.global::<Desk>().get_lang();
-            let message = if zip {
+            set_status(ui, true, |lang| if zip {
                 tr(lang, "ZIP operation stopped. Check the destination before retrying an export.",
                     "ZIP operation stopped. Check the destination before retrying an export.",
                     "ZIP 操作已停止。重試匯出前請核對目的地。", "ZIP 操作已停止。重試匯出前請核對目的地。", "ZIP 操作已停止。重试导出前请核对目标位置。")
@@ -1469,14 +1461,12 @@ impl Workspace {
                     "工作區操作已停止。草稿已保留。如有需要請先複製草稿，再重新開啟資料夾核對操作。",
                     "工作區操作已停止。草稿已保留。如有需要請先複製草稿，再重新開啟資料夾核對操作。",
                     "工作区操作已停止。草稿已保留。如有需要请先复制草稿，再重新打开文件夹核对操作。")
-            };
-            set_status(ui, true, message);
+            });
         }
         if retained_draft && self.record_editing() {
             self.failed(ui);
         } else if retained_draft && !had_pending {
-            let lang = ui.global::<Desk>().get_lang();
-            set_status(ui, true, tr(lang,
+            set_status(ui, true, |lang| tr(lang,
                 "Workspace stopped. Your draft is retained. Reopen the same folder to check the file.",
                 "Workspace stopped. Your draft is retained. Reopen the same folder to check the file.",
                 "工作區已停止，草稿已保留。請重新開啟同一資料夾以核對檔案。",
@@ -1540,8 +1530,7 @@ impl Workspace {
         self.loaded = None;
         self.loaded_origin = None;
         self.handoff_origin = None;
-        let lang = ui.global::<Desk>().get_lang();
-        set_status(ui, true, tr(lang,
+        set_status(ui, true, |lang| tr(lang,
             "ZIP operation failed. The current model is unchanged. Verify the original ZIP and destination before retrying.",
             "ZIP operation failed. The current model is unchanged. Verify the original ZIP and destination before retrying.",
             "ZIP 操作失敗。目前模型未變更。重試前請核對原始 ZIP 與目的地。",
@@ -1573,6 +1562,26 @@ pub fn self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_status_rebuilds_translations_without_changing_zip_metadata() {
+        let sha = "a1".repeat(32);
+        let expected = ["Workspace updated.", "Workspace updated.", "工作區已更新。", "工作區已更新。", "工作区已更新。"];
+        for lang in 0..5 {
+            assert_eq!(workspace_status(lang, true, None).to_string(), expected[lang as usize]);
+            assert_ne!(workspace_status(lang, true, None), workspace_status(lang, false, None));
+            assert_eq!(workspace_status(lang, true, Some("scan_failed")),
+                workspace_status(lang, false, Some("open_failed")));
+            assert_ne!(workspace_status(lang, true, Some("unknown")), workspace_status(lang, true, None));
+            for (base, extra) in [(true, true), (true, false), (false, true), (false, false)] {
+                let text = zip_status(lang, base, extra, 8, 12345, &sha).to_string();
+                assert!(text.contains("v8 · 12345 B · SHA-256 "));
+                assert!(text.ends_with(&sha));
+            }
+        }
+        assert_eq!(workspace_status(99, true, None), workspace_status(0, true, None));
+        assert_eq!(zip_status(-1, true, true, 8, 12345, &sha), zip_status(0, true, true, 8, 12345, &sha));
+    }
 
     #[test]
     fn editor_newlines_are_equivalent_only_for_json_documents() {

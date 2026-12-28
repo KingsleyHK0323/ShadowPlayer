@@ -55,6 +55,104 @@ if ((Test-PathWithin -Parent $payloadFullPath -Child $outputFullPath) -or (Test-
 }
 if (Test-PathWithin -Parent $payloadFullPath -Child $manifest.FullPath) { throw 'ManifestPath must remain external to PayloadRoot.' }
 
+# OpenAI-Codex_BaselineIdentity: Resolve only the authored, pinned legacy executable.
+function Get-LegacyMsiRow {
+    param([object[]]$Rows, [string]$Column, [string]$Value)
+    $found = @($Rows | Where-Object { [string]$_.$Column -ceq $Value })
+    if ($found.Count -ne 1) { throw "Legacy MSI has an ambiguous $Column entry." }
+    return $found[0]
+}
+
+function Get-RecoveryExecutableIdentity {
+    param($Installer, [string]$SourcePath, $Pin, [string]$WorkRoot, [string]$ExpandPath)
+    $database = $null
+    try {
+        $database = $Installer.OpenDatabase($SourcePath, 0)
+        $files = @(Read-MsiRows -Database $database -Table 'File' -Columns @('File','Component_','FileName','FileSize','Attributes','Sequence'))
+        $components = @(Read-MsiRows -Database $database -Table 'Component' -Columns @('Component','ComponentId','Directory_','Attributes','KeyPath'))
+        $registry = @(Read-MsiRows -Database $database -Table 'Registry' -Columns @('Registry','Root','Key','Name','Value','Component_'))
+        $directories = @(Read-MsiRows -Database $database -Table 'Directory' -Columns @('Directory','Directory_Parent','DefaultDir'))
+        $media = @(Read-MsiRows -Database $database -Table 'Media' -Columns @('DiskId','LastSequence','Cabinet'))
+        $namedFiles = @($files | Where-Object { (([string]$_.FileName).Split('|'))[-1] -ieq 'ShadowPlayer.exe' })
+        if ($namedFiles.Count -ne 1) { throw 'Legacy MSI must contain one ShadowPlayer.exe.' }
+        $file = $namedFiles[0]
+        $names = ([string]$file.FileName).Split('|')
+        $fileId = 'F_' + (Get-Sha256TextHex -Text 'file|ShadowPlayer.exe').Substring(0, 32).ToUpperInvariant()
+        $shortName = 'F' + (Get-Sha256TextHex -Text 'short-file|ShadowPlayer.exe').Substring(0, 7).ToUpperInvariant() + '.EXE'
+        $componentKey = 'C_' + (Get-Sha256TextHex -Text 'component-key|ShadowPlayer.exe').Substring(0, 32).ToUpperInvariant()
+        $componentId = New-DeterministicGuid -Seed 'component|ShadowPlayer.exe'
+        $marker = 'R_' + (Get-Sha256TextHex -Text 'component-registry|ShadowPlayer.exe').Substring(0, 32).ToUpperInvariant()
+        if ($names.Count -ne 2 -or $names[0] -cne $shortName -or $names[1] -cne 'ShadowPlayer.exe' -or
+            [string]$file.File -cne $fileId -or [string]$file.Component_ -cne $componentKey -or
+            [string]$file.Attributes -cne '512' -or [string]$file.FileSize -cnotmatch '^[1-9][0-9]{0,8}$' -or
+            [long]$file.FileSize -gt 536870912 -or [string]$file.Sequence -cnotmatch '^[1-9][0-9]{0,8}$') {
+            throw 'Legacy executable File table identity or size is invalid.'
+        }
+        $component = Get-LegacyMsiRow -Rows $components -Column 'Component' -Value $componentKey
+        $key = Get-LegacyMsiRow -Rows $registry -Column 'Registry' -Value $marker
+        if ([string]$component.ComponentId -cne $componentId -or [string]$component.Directory_ -cne 'APPROOT' -or
+            [string]$component.Attributes -cne '260' -or [string]$component.KeyPath -cne $marker -or
+            [string]$key.Component_ -cne $componentKey -or [string]$key.Root -cne '1' -or
+            [string]$key.Key -cne 'Software\KingsleyHK0323\ShadowPlayer\1.0.0\Components' -or
+            [string]$key.Name -cne $marker -or [string]$key.Value -cne '1') {
+            throw 'Legacy executable component or registry key path is invalid.'
+        }
+        foreach ($expected in @(
+            @('APPROOT','USERPROGRAMS','SHADOW~1|ShadowPlayer'),
+            @('USERPROGRAMS','LocalAppDataFolder','PROGRA~1|Programs'),
+            @('LocalAppDataFolder','TARGETDIR','.')
+        )) {
+            $directory = Get-LegacyMsiRow -Rows $directories -Column 'Directory' -Value $expected[0]
+            if ([string]$directory.Directory_Parent -cne $expected[1] -or
+                [string]$directory.DefaultDir -cne $expected[2]) {
+                throw 'Legacy executable directory chain is invalid.'
+            }
+        }
+        if ($media.Count -ne 1 -or [string]$media[0].DiskId -cne '1' -or
+            [string]$media[0].Cabinet -cne '#ShadowPlayerPayload.cab' -or
+            [string]$media[0].LastSequence -cnotmatch '^[1-9][0-9]{0,8}$' -or
+            [long]$file.Sequence -gt [long]$media[0].LastSequence) {
+            throw 'Legacy executable cabinet mapping is invalid.'
+        }
+        $extractRoot = Join-Path $WorkRoot ('legacy-executable-' + $Pin.Version)
+        if (Test-Path -LiteralPath $extractRoot) { throw 'Legacy extraction directory already exists.' }
+        [void][IO.Directory]::CreateDirectory($extractRoot)
+        Assert-NoReparseAncestors -Path $extractRoot
+        $cabPath = Join-Path $extractRoot 'payload.cab'
+        $destination = Join-Path $extractRoot 'file'
+        [void][IO.Directory]::CreateDirectory($destination)
+        Export-MsiStream -Installer $Installer -Database $database -Name 'ShadowPlayerPayload.cab' -Destination $cabPath
+        & $ExpandPath ("-F:" + $fileId) $cabPath $destination | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Legacy executable cabinet extraction failed.' }
+        $extracted = @(Get-ChildItem -LiteralPath $destination -Force)
+        if ($extracted.Count -ne 1 -or $extracted[0].PSIsContainer -or $extracted[0].LinkType -or
+            $extracted[0].Name -cne $fileId -or [long]$extracted[0].Length -ne [long]$file.FileSize) {
+            throw 'Legacy executable cabinet output does not match the File table.'
+        }
+        Assert-NoReparseAncestors -Path $extracted[0].FullName
+        return [pscustomobject]@{
+            Component = $componentId
+            Marker = $marker
+            Length = ([long]$file.FileSize).ToString([Globalization.CultureInfo]::InvariantCulture)
+            Sha256 = Get-Sha256Hex -Path $extracted[0].FullName
+        }
+    }
+    finally { Release-ComReference $database }
+}
+
+function Add-LegacyExecutableValues {
+    param([System.Collections.IDictionary]$Values, [object[]]$Executables)
+    $prefixes = @('LEGACY100','LEGACY101','LEGACY110')
+    if ($Executables.Count -ne $prefixes.Count) { throw 'All legacy executable identities are required.' }
+    for ($index = 0; $index -lt $prefixes.Count; $index++) {
+        $identity = $Executables[$index]
+        $Values.Add(('@@{0}_EXE_COMPONENT@@' -f $prefixes[$index]), [string]$identity.Component)
+        $Values.Add(('@@{0}_EXE_MARKER@@' -f $prefixes[$index]), [string]$identity.Marker)
+        $Values.Add(('@@{0}_EXE_BYTES@@' -f $prefixes[$index]), [string]$identity.Length)
+        $Values.Add(('@@{0}_EXE_SHA256@@' -f $prefixes[$index]), [string]$identity.Sha256)
+    }
+}
+
 function Assert-RecoveryMsiBytes {
     param([string]$SourcePath, $Pin, [switch]$RequireOriginalFileName)
     Assert-NoReparseAncestors -Path $SourcePath
@@ -206,6 +304,14 @@ try {
         )
         if (@($recoveryPackageCodes | Sort-Object -Unique).Count -ne 3) { throw 'Recovery MSI PackageCodes must be different.' }
     }
+    $recoveryExecutables = @()
+    if (-not $isFreshOnly) {
+        $recoveryExecutables = @(
+            for ($recoveryIndex = 0; $recoveryIndex -lt $recoveryPins.Count; $recoveryIndex++) {
+                Get-RecoveryExecutableIdentity -Installer $installer -SourcePath $recoveryStages[$recoveryIndex] -Pin $recoveryPins[$recoveryIndex] -WorkRoot $workRoot -ExpandPath $expand
+            }
+        )
+    }
     $database = $installer.OpenDatabase($msiWorkPath, 3)
     $summary = $database.SummaryInformation(20)
     $summary.Property(1) = 0
@@ -253,6 +359,7 @@ try {
         $preflightValues.Add('@@LEGACY100_PACKAGE_CODE@@', $recoveryPackageCodes[0])
         $preflightValues.Add('@@LEGACY101_PACKAGE_CODE@@', $recoveryPackageCodes[1])
         $preflightValues.Add('@@LEGACY110_PACKAGE_CODE@@', $recoveryPackageCodes[2])
+        Add-LegacyExecutableValues -Values $preflightValues -Executables $recoveryExecutables
     }
     foreach ($entry in $preflightValues.GetEnumerator()) {
         $placeholder = '"' + $entry.Key + '"'
@@ -472,6 +579,7 @@ try {
         $launcherValues.Add('@@LEGACY100_PACKAGE_CODE@@', $recoveryPackageCodes[0])
         $launcherValues.Add('@@LEGACY101_PACKAGE_CODE@@', $recoveryPackageCodes[1])
         $launcherValues.Add('@@LEGACY110_PACKAGE_CODE@@', $recoveryPackageCodes[2])
+        Add-LegacyExecutableValues -Values $launcherValues -Executables $recoveryExecutables
     }
     $generatedSource = $source
     foreach ($entry in $launcherValues.GetEnumerator()) {

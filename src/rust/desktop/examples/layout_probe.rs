@@ -223,10 +223,42 @@ fn inspect(ui: &DeskWindow, case: Case, expected_scale: f32, evidence: Option<&P
     Ok(hash)
 }
 
+// OpenAI-Codex_KeyboardPanels: Inject keys into Slint only, never the host OS.
+fn dispatch_probe_key(ui: &DeskWindow, text: &str) {
+    ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.into() });
+    ui.window().dispatch_event(WindowEvent::KeyReleased { text: text.into() });
+}
+
+#[derive(Clone, Copy)]
+enum KeyboardPhase {
+    TabFocused,
+    Opened,
+    Dismissed,
+    RetabFocused,
+    Reopened,
+    Stopped,
+}
+
+fn restore_keyboard(ui: &DeskWindow, probe: &mut Probe, actions: &Rc<RefCell<Vec<(String, String)>>>) {
+    if let Some((running, paused)) = probe.keyboard_state.take() {
+        let desk = ui.global::<Desk>();
+        desk.set_running(running);
+        desk.set_paused(paused);
+    }
+    actions.borrow_mut().clear();
+}
+
+fn keyboard_fail(ui: &DeskWindow, probe: &mut Probe, actions: &Rc<RefCell<Vec<(String, String)>>>,
+                 code: &'static str, case: Case) {
+    restore_keyboard(ui, probe, actions);
+    fail(probe, code, case);
+}
+
 enum Phase {
     Configure,
     Inspect(Case),
     CheckAction(Case),
+    Keyboard(Case, KeyboardPhase),
 }
 
 // Only fixed codes are reported. Callback values never leave the probe.
@@ -272,6 +304,7 @@ struct Probe {
     result: Option<Result<usize, (&'static str, Case)>>,
     escape_failures: Vec<(EscapeFailure, Case)>,
     terminal: Option<(&'static str, Case)>,
+    keyboard_state: Option<(bool, bool)>,
 }
 
 fn fail(probe: &mut Probe, code: &'static str, case: Case) {
@@ -346,6 +379,7 @@ fn main() {
         result: None,
         escape_failures: Vec::new(),
         terminal: None,
+        keyboard_state: None,
     }));
     let weak = ui.as_weak();
     let state = probe.clone();
@@ -400,9 +434,102 @@ fn main() {
                 }
                 state.previous = Some((case, hash));
                 actions.borrow_mut().clear();
+                if scale == 1.0 && !case.wide && case.language == 0 && case.view == 0 {
+                    if !ui.get_shell_focus_ready() {
+                        fail(&mut state, "keyboard-shell-focus", case);
+                        return;
+                    }
+                    if ui.get_language_panel_open() || ui.get_status_panel_open() {
+                        fail(&mut state, "keyboard-initial-panel", case);
+                        return;
+                    }
+                    state.keyboard_state = Some((desk.get_running(), desk.get_paused()));
+                    dispatch_probe_key(&ui, "\t");
+                    state.phase = Phase::Keyboard(case, KeyboardPhase::TabFocused);
+                    return;
+                }
                 ui.window().dispatch_event(WindowEvent::KeyPressed { text: "\u{1b}".into() });
                 ui.window().dispatch_event(WindowEvent::KeyReleased { text: "\u{1b}".into() });
                 state.phase = Phase::CheckAction(case);
+            }
+            Phase::Keyboard(case, step) => {
+                let desk = ui.global::<Desk>();
+                if !matches!(step, KeyboardPhase::Stopped) {
+                    if !actions.borrow().is_empty() {
+                        keyboard_fail(&ui, &mut state, &actions, "keyboard-unexpected-action", case);
+                        return;
+                    }
+                    if state.keyboard_state != Some((desk.get_running(), desk.get_paused()))
+                        || desk.get_confirming() || !desk.get_consented()
+                        || desk.get_page() != 0 || desk.get_lang() != 0
+                    {
+                        keyboard_fail(&ui, &mut state, &actions, "keyboard-context-changed", case);
+                        return;
+                    }
+                }
+                match step {
+                    KeyboardPhase::TabFocused | KeyboardPhase::RetabFocused => {
+                        if ui.get_language_panel_open() || ui.get_status_panel_open() {
+                            keyboard_fail(&ui, &mut state, &actions, "keyboard-tab-panel", case);
+                        } else if !ui.get_language_trigger_focused() {
+                            keyboard_fail(&ui, &mut state, &actions, "keyboard-language-focus", case);
+                        } else {
+                            dispatch_probe_key(&ui, "\n");
+                            state.phase = Phase::Keyboard(case, if matches!(step, KeyboardPhase::TabFocused) {
+                                KeyboardPhase::Opened
+                            } else { KeyboardPhase::Reopened });
+                        }
+                    }
+                    KeyboardPhase::Opened => {
+                        if !ui.get_language_panel_open() || ui.get_status_panel_open() {
+                            keyboard_fail(&ui, &mut state, &actions, "keyboard-open-state", case);
+                        } else {
+                            dispatch_probe_key(&ui, "\u{1b}");
+                            state.phase = Phase::Keyboard(case, KeyboardPhase::Dismissed);
+                        }
+                    }
+                    KeyboardPhase::Dismissed => {
+                        if ui.get_language_panel_open() || ui.get_status_panel_open() {
+                            keyboard_fail(&ui, &mut state, &actions, "keyboard-dismiss-state", case);
+                        } else if !ui.get_shell_focus_ready() {
+                            keyboard_fail(&ui, &mut state, &actions, "keyboard-restore-focus", case);
+                        } else {
+                            dispatch_probe_key(&ui, "\t");
+                            state.phase = Phase::Keyboard(case, KeyboardPhase::RetabFocused);
+                        }
+                    }
+                    KeyboardPhase::Reopened => {
+                        if !ui.get_language_panel_open() || ui.get_status_panel_open() {
+                            keyboard_fail(&ui, &mut state, &actions, "keyboard-reopen-state", case);
+                        } else {
+                            desk.set_running(true);
+                            desk.set_paused(false);
+                            dispatch_probe_key(&ui, "\u{1b}");
+                            state.phase = Phase::Keyboard(case, KeyboardPhase::Stopped);
+                        }
+                    }
+                    KeyboardPhase::Stopped => {
+                        let failure = {
+                            let events = actions.borrow();
+                            if events.len() != 1 { Some("keyboard-stop-count") }
+                            else if events[0].0 != "stop" || !events[0].1.is_empty() {
+                                Some("keyboard-stop-action")
+                            } else if desk.get_running() || !desk.get_paused() {
+                                Some("keyboard-stop-running")
+                            } else if ui.get_language_panel_open() || ui.get_status_panel_open() {
+                                Some("keyboard-stop-panel")
+                            } else { None }
+                        };
+                        restore_keyboard(&ui, &mut state, &actions);
+                        if let Some(code) = failure {
+                            fail(&mut state, code, case);
+                        } else {
+                            // Continue the original Escape check with the original synthetic state.
+                            dispatch_probe_key(&ui, "\u{1b}");
+                            state.phase = Phase::CheckAction(case);
+                        }
+                    }
+                }
             }
             Phase::CheckAction(case) => {
                 let expected = case.escape_action();

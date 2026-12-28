@@ -2,8 +2,19 @@
 //! OpenAI-Codex_native111_disclosure.
 //! OpenAI-Codex_ProfileLocale.
 //! OpenAI-Codex_UpdateSuccess.
+//! OpenAI-Codex_LiveStatus
 
-use slint::SharedString;
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+
+// Render immediately without retaining the closure or its inputs.
+fn status_variants(render: impl Fn(i32) -> SharedString) -> Vec<SharedString> {
+    (0..5).map(render).collect()
+}
+
+pub fn publish_status(ui: &crate::DeskWindow, render: impl Fn(i32) -> SharedString) {
+    let variants = status_variants(render);
+    ui.global::<crate::Desk>().set_status_variants(ModelRc::new(VecModel::from(variants)));
+}
 
 pub fn tr(lang: i32, us: &str, gb: &str, hk: &str, tw: &str, cn: &str) -> SharedString {
     match lang {
@@ -106,6 +117,18 @@ https://polyformproject.org/licenses/noncommercial/1.0.0",
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_variants_render_each_language_once_in_order() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let variants = status_variants(|lang| {
+            calls.borrow_mut().push(lang);
+            format!("status-{lang}").into()
+        });
+        assert_eq!(*calls.borrow(), vec![0, 1, 2, 3, 4]);
+        assert_eq!(variants.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            vec!["status-0", "status-1", "status-2", "status-3", "status-4"]);
+    }
 
     #[test]
     fn profile_messages_and_notice_use_current_language() {

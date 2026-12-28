@@ -2,6 +2,7 @@
 //! OpenAI-Codex_DirectionNative
 //! OpenAI-Codex_DirectionRevoke
 //! OpenAI-Codex_FrameWire
+//! OpenAI-Codex_LiveStatus
 
 use crate::messages::tr;
 use crate::worker::{Reply, Worker};
@@ -192,8 +193,7 @@ impl DirectionGate {
         if !waiting.visible || desk.get_page() != 1 || desk.get_confirming() {
             return;
         }
-        let lang = desk.get_lang();
-        let text = match outcome {
+        crate::messages::publish_status(ui, |lang| match outcome {
             Outcome::Queued => tr(lang,
                 "Direction request queued. Window action is not confirmed.",
                 "Direction request queued. Window action is not confirmed.",
@@ -212,8 +212,7 @@ impl DirectionGate {
                 "方向結果不明。提出新要求前請檢查目標。",
                 "方向結果不明。提出新要求前請檢查目標。",
                 "方向结果不明。提出新请求前请检查目标。"),
-        };
-        desk.set_status(text);
+        });
     }
 }
 

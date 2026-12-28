@@ -11,6 +11,7 @@
 //! OpenAI-Codex_WorkspaceLifecycle
 //! OpenAI-Codex_DirectionRevocation
 //! OpenAI-Codex_CanvasSession
+//! OpenAI-Codex_LiveStatus
 //! OpenAI-Codex_InputFlow
 
 #[path = "canvas_input.rs"]
@@ -57,8 +58,7 @@ struct Shell {
 }
 
 fn say(ui: &DeskWindow, us: &str, gb: &str, hk: &str, tw: &str, cn: &str) {
-    let desk = ui.global::<Desk>();
-    desk.set_status(tr(desk.get_lang(), us, gb, hk, tw, cn));
+    crate::messages::publish_status(ui, |lang| tr(lang, us, gb, hk, tw, cn));
 }
 
 fn confirmation_is_current(confirming: bool, pending: bool, answer: &str) -> bool {

@@ -1,6 +1,7 @@
 //! Hosted first-journey probe. This example is not included in product bundles.
 //! OpenAI-Codex_JourneyProbe
 //! OpenAI-Codex_JourneyKeys
+//! OpenAI-Codex_JourneyLanguage
 
 #[path = "../src/cadence.rs"]
 mod cadence;
@@ -51,6 +52,7 @@ enum Phase {
     ResumeInput,
     StopTeach,
     Training,
+    TrainingLanguage,
     ImitatePage,
     ImitateStart,
     Imitating,
@@ -60,6 +62,7 @@ enum Phase {
     CancelExport,
     ExportAgain,
     Exporting,
+    ExportLanguage,
     LoadPrompt,
     Loading,
     Exiting,
@@ -74,9 +77,11 @@ impl Phase {
             Self::Paused | Self::PauseHold | Self::Resume | Self::ResumeHold
             | Self::ResumeInput => "pause",
             Self::StopTeach | Self::Training => "training",
+            Self::TrainingLanguage => "training_language",
             Self::ImitatePage | Self::ImitateStart | Self::Imitating | Self::StopImitate => "imitate",
             Self::Workspace | Self::ExportPrompt | Self::CancelExport
             | Self::ExportAgain | Self::Exporting => "export",
+            Self::ExportLanguage => "export_language",
             Self::LoadPrompt | Self::Loading => "load",
             Self::Exiting => "exit",
         }
@@ -84,7 +89,8 @@ impl Phase {
 
     fn timeout(self) -> Duration {
         Duration::from_secs(match self {
-            Self::Profile | Self::Training | Self::Exporting | Self::Loading => 40,
+            Self::Profile | Self::Training | Self::TrainingLanguage | Self::Exporting
+            | Self::ExportLanguage | Self::Loading => 40,
             _ => 15,
         })
     }
@@ -230,6 +236,78 @@ fn tap_key(ui: &DeskWindow, key: &str) {
     key_event(ui, key, false);
 }
 
+// These are the independently expected user-visible messages from the production flows.
+const TRAINING_STATUS: [&str; 5] = [
+    "Training complete.", "Training complete.", "訓練完成。", "訓練完成。", "训练完成。",
+];
+const EXPORT_STATUS: [&str; 5] = [
+    "Local ZIP exported.", "Local ZIP exported.", "本機 ZIP 已匯出。", "本機 ZIP 已匯出。", "本地 ZIP 已导出。",
+];
+
+struct LanguageCheck {
+    original: i32,
+    next: usize,
+    awaiting: bool,
+    stable: bool,
+    samples: i32,
+    hits: i32,
+    rounds: i32,
+    zip: Option<Vec<u8>>,
+}
+
+fn journey_zip_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
+    if plain_file(path) != Ok(true) { return Err("export_file"); }
+    let length = fs::metadata(path).map_err(|_| "export_file")?.len();
+    // The hosted journey uses a small synthetic model.
+    if length > 64 * 1024 * 1024 { return Err("export_file"); }
+    let bytes = fs::read(path).map_err(|_| "export_file")?;
+    if bytes.len() as u64 != length { return Err("export_file"); }
+    Ok(bytes)
+}
+
+impl LanguageCheck {
+    fn new(ui: &DeskWindow, zip: Option<Vec<u8>>) -> Result<Self, &'static str> {
+        let desk = ui.global::<Desk>();
+        let original = desk.get_lang();
+        if !(0..5).contains(&original) || !desk.get_trained() || desk.get_busy()
+            || desk.get_running() || desk.get_confirming() || desk.get_error()
+        { return Err("language_state"); }
+        Ok(Self { original, next: 0, awaiting: false, stable: false,
+            samples: desk.get_samples(), hits: desk.get_hits(), rounds: desk.get_rounds(), zip })
+    }
+
+    fn step(&mut self, ui: &DeskWindow, path: &Path) -> Result<bool, &'static str> {
+        let desk = ui.global::<Desk>();
+        if desk.get_busy() { return Ok(false); }
+        if !desk.get_trained() || desk.get_running() || desk.get_confirming() || desk.get_error()
+            || desk.get_samples() != self.samples || desk.get_hits() != self.hits
+            || desk.get_rounds() != self.rounds
+        { return Err("language_state"); }
+        let target = if self.next < 5 { self.next as i32 } else { self.original };
+        if !self.awaiting {
+            action(ui, "language", &target.to_string());
+            self.awaiting = true;
+            self.stable = false;
+            return Ok(false);
+        }
+        let expected = if self.zip.is_some() { &EXPORT_STATUS } else { &TRAINING_STATUS };
+        if desk.get_lang() != target || desk.get_status().to_string() != expected[target as usize] {
+            self.stable = false;
+            return Ok(false);
+        }
+        // Observe the same result on two timer ticks before advancing.
+        if !self.stable { self.stable = true; return Ok(false); }
+        if let Some(expected) = self.zip.as_ref() {
+            if journey_zip_bytes(path)? != *expected { return Err("language_export"); }
+        }
+        if self.next == 5 { return Ok(true); }
+        self.next += 1;
+        self.awaiting = false;
+        self.stable = false;
+        Ok(false)
+    }
+}
+
 struct Journey {
     mode: Mode,
     phase: Phase,
@@ -242,6 +320,7 @@ struct Journey {
     completed: bool,
     load_confirmed: bool,
     held: Option<&'static str>,
+    language_check: Option<LanguageCheck>,
 }
 
 impl Journey {
@@ -249,7 +328,7 @@ impl Journey {
         let now = Instant::now();
         Self { mode, phase: Phase::Profile, started: now, entered: now, zip,
             count: 0, x: 0.0, failure: None, completed: false, load_confirmed: false,
-            held: None }
+            held: None, language_check: None }
     }
 
     fn go(&mut self, phase: Phase) {
@@ -294,6 +373,13 @@ impl Journey {
         self.completed = true;
         self.go(Phase::Exiting);
         action(ui, "exit", "");
+    }
+
+    fn begin_language(&mut self, ui: &DeskWindow, phase: Phase, zip: Option<Vec<u8>>) {
+        match LanguageCheck::new(ui, zip) {
+            Ok(check) => { self.language_check = Some(check); self.go(phase); }
+            Err(code) => self.fail(ui, code),
+        }
     }
 
     fn step(&mut self, ui: &DeskWindow) {
@@ -415,10 +501,28 @@ impl Journey {
                 action(ui, "train", "");
             }
             Phase::Training => {
-                if desk.get_trained() && !desk.get_busy() {
-                    self.go(Phase::ImitatePage);
-                    action(ui, "page", "3");
+                if desk.get_trained() && !desk.get_busy()
+                    && desk.get_status().to_string() == "Training complete."
+                {
+                    self.begin_language(ui, Phase::TrainingLanguage, None);
                 } else if desk.get_error() { self.fail(ui, "training"); }
+            }
+            Phase::TrainingLanguage | Phase::ExportLanguage => {
+                let result = self.language_check.as_mut().ok_or("language_state")
+                    .and_then(|check| check.step(ui, &self.zip));
+                match result {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        self.language_check = None;
+                        if self.phase == Phase::TrainingLanguage {
+                            self.go(Phase::ImitatePage);
+                            action(ui, "page", "3");
+                        } else {
+                            self.finish(ui);
+                        }
+                    }
+                    Err(code) => self.fail(ui, code),
+                }
             }
             Phase::ImitatePage => {
                 if desk.get_page() != 3 || desk.get_busy() || !desk.get_trained() { return; }
@@ -476,8 +580,10 @@ impl Journey {
             Phase::Exporting => {
                 if desk.get_busy() || desk.get_confirming() { return; }
                 if desk.get_status().to_string() == "Local ZIP exported." {
-                    if plain_file(&self.zip) != Ok(true) { self.fail(ui, "export_file"); return; }
-                    self.finish(ui);
+                    match journey_zip_bytes(&self.zip) {
+                        Ok(bytes) => self.begin_language(ui, Phase::ExportLanguage, Some(bytes)),
+                        Err(code) => self.fail(ui, code),
+                    }
                 } else if desk.get_error() { self.fail(ui, "export"); }
             }
             Phase::LoadPrompt => {

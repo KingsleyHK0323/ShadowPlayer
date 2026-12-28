@@ -5,6 +5,7 @@
 # OpenAI-Codex_SourceCode02
 # OpenAI-Codex_SourceCode03: Verify Snapshot 1.1.1 upgrades from the pinned 1.1.0 release.
 # OpenAI-Codex_SourceCode03: Verify the installed native desktop, engine and Practice.
+# OpenAI-Codex_RejectModifiedBaseline: verify hosted pre-transaction executable refusal.
 # OpenAI-Codex_SourceCode03: verify ownership of newly created synthetic fixtures.
 # Verify the installed main window in a separate synthetic profile on fresh installs.
 # OpenAI-Codex_InstalledFlow: verify the installed journey only in the fresh hosted job.
@@ -96,6 +97,17 @@ namespace ShadowPlayerBeta {
             if (result != 0 || descriptor == IntPtr.Zero) throw new InvalidOperationException("Fixture owner query failed.");
             try { return owner != IntPtr.Zero && EqualSid(owner, expected); }
             finally { LocalFree(descriptor); }
+        }
+
+        // OpenAI-Codex_RejectModifiedBaseline: identify only the ordinary file held by this handle.
+        public static string Identity(System.IO.FileStream stream) {
+            FileInformation info;
+            if (!GetFileInformationByHandle(stream.SafeFileHandle.DangerousGetHandle(), out info)
+                || (info.Attributes & 0x410U) != 0 || info.Links != 1
+                || (info.IndexHigh == 0 && info.IndexLow == 0))
+                throw new InvalidOperationException("Hosted fixture file identity is unavailable.");
+            return string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:X8}:{1:X8}:{2:X8}",
+                info.Volume, info.IndexHigh, info.IndexLow);
         }
 
         public static void SetAndVerify(string path, bool directory) {
@@ -423,6 +435,78 @@ function Get-MsiFailureSummary {
             $launchConditionState,$spWindowsBuildState,$versionNt64State,$fatalText,$failureCodeText,$rollbackCodeText,$storageAccessDeniedText)
     }
     catch { return 'diagnostics-unavailable' }
+}
+
+# OpenAI-Codex_RejectModifiedBaseline: proofs are bounded and tied to an open ordinary file.
+function Get-HostedBaselineFileProof {
+    param([Parameter(Mandatory = $true)][string]$Path, [long]$MaximumLength = 536870912)
+    Assert-NoReparseAncestors -Path $Path
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $identity = [ShadowPlayerBeta.SyntheticFixtureOwner]::Identity($stream)
+        $length = $stream.Length
+        if ($length -lt 0 -or $length -gt $MaximumLength) { throw 'Hosted file exceeds the proof bound.' }
+        $digest = [Convert]::ToHexString($hash.ComputeHash($stream)).ToLowerInvariant()
+        Assert-NoReparseAncestors -Path $Path
+        return [pscustomobject]@{ Identity = $identity; Length = $length; Sha256 = $digest }
+    }
+    finally { $hash.Dispose(); $stream.Dispose() }
+}
+
+function Get-HostedZeroDigest {
+    param([Parameter(Mandatory = $true)][long]$Length)
+    if ($Length -lt 0 -or $Length -gt 536870912) { throw 'Invalid synthetic length.' }
+    $hash = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+    $zeros = [byte[]]::new(65536)
+    try {
+        $remaining = $Length
+        while ($remaining -gt 0) {
+            $count = [int][Math]::Min([long]$zeros.Length, $remaining)
+            $hash.AppendData($zeros, 0, $count)
+            $remaining -= $count
+        }
+        return [Convert]::ToHexString($hash.GetHashAndReset()).ToLowerInvariant()
+    }
+    finally { $hash.Dispose() }
+}
+
+function Get-HostedSetupLogInventory {
+    param([Parameter(Mandatory = $true)][string]$LogRoot)
+    Assert-NoReparseAncestors -Path $LogRoot
+    $inventory = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    if (-not (Test-Path -LiteralPath $LogRoot -PathType Container)) { return ,$inventory }
+    $logs = @(Get-ChildItem -LiteralPath $LogRoot -Filter 'Setup-*.msi.log' -File -Force)
+    if ($logs.Count -gt 256) { throw 'Hosted Setup log inventory exceeds the test bound.' }
+    foreach ($log in $logs) {
+        if ($log.Name -cnotmatch '^Setup-[0-9]{8}-[0-9]{6}-[0-9a-f]{32}\.msi\.log$') {
+            throw 'Unexpected hosted Setup log name.'
+        }
+        $proof = Get-HostedBaselineFileProof -Path $log.FullName -MaximumLength 16777216
+        $inventory.Add($log.Name, ('{0}:{1}:{2}' -f $proof.Identity,$proof.Length,$proof.Sha256))
+    }
+    return ,$inventory
+}
+
+function Assert-HostedRollbackBaseline {
+    param([hashtable]$Baseline, [string]$Version, [string]$PackageCode, [string]$SourceDirectory,
+        [string]$CachePath, [string]$CacheHash, [string]$InstallRoot, [object[]]$PayloadMap)
+    Assert-Registration -ProductCode $Baseline.ProductCode -ExpectedName $Baseline.ProductName -ExpectedVersion $Version
+    Assert-ProductInstallerSource -ProductCode $Baseline.ProductCode -ExpectedSourceDirectory $SourceDirectory `
+        -FileName $Baseline.MsiName -ExpectedSha256 $Baseline.MsiSha256 -ExpectedLength $Baseline.MsiLength
+    [void](Test-PreviousProductManagedCachePresent -ProductCode $Baseline.ProductCode)
+    $currentCache = Get-CurrentUserMsiProductValue -ProductCode $Baseline.ProductCode -Property 'LocalPackage'
+    if ($currentCache -cne $CachePath -or (Get-Sha256Hex -Path $currentCache) -cne $CacheHash) {
+        throw 'The hosted baseline managed cache changed.'
+    }
+    $installer = New-WindowsInstallerCom
+    try {
+        if ([string]$installer.ProductInfo($Baseline.ProductCode,'PackageCode') -cne $PackageCode) {
+            throw 'The hosted baseline package registration changed.'
+        }
+    }
+    finally { Release-ComReference $installer }
+    Assert-InstalledPayloadMatchesMsi -InstallRoot $InstallRoot -PayloadMap $PayloadMap
 }
 
 function Assert-HostedCandidateTestEnvironment {
@@ -2269,7 +2353,7 @@ function Get-InstalledPayloadMapFromMsi {
             $relativePath = if ($relativeDirectory.Length -eq 0) { $fileName.Substring($separator + 1) } else { $relativeDirectory + '/' + $fileName.Substring($separator + 1) }
             $cab = $cabByKey[$fileId]
             if ([long]$cab.Length -ne [long]$file.FileSize) { throw 'MSI cabinet file size does not match the File table' }
-            [void]$expected.Add([pscustomobject]@{ Path = $relativePath; Size = [long]$file.FileSize; Sha256 = (Get-Sha256Hex -Path $cab.FullName) })
+            [void]$expected.Add([pscustomobject]@{ Path = $relativePath; Size = [long]$file.FileSize; Sha256 = (Get-Sha256Hex -Path $cab.FullName); Marker = $registryId })
         }
         return $expected.ToArray()
     }
@@ -3676,6 +3760,166 @@ try {
         $selfCheckExitCode = Get-InstallerReturnCode -Executable $guiPath -Arguments @('--self-check') -WorkingDirectory $runnerTemp
         if ($selfCheckExitCode -ne 0) { throw 'The restored baseline self-check failed.' }
         Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+        # OpenAI-Codex_RejectModifiedBaseline: this runs only after a proven hosted rollback.
+        $currentStep = 'modified baseline refusal fixture'
+        Assert-HostedCandidateTestEnvironment
+        if ($Scenario -cne 'v110-rollback' -or $Kind -cne 'exe' -or $baselineVersion -cne '1.1.0' -or
+            $env:GITHUB_JOB -cne 'installed-candidate' -or $env:CANDIDATE_SCENARIO -cne $Scenario -or
+            $env:CANDIDATE_KIND -cne $Kind) { throw 'Modified-baseline proof requires the matching hosted rollback job.' }
+        $expectedRoot = Get-CanonicalPath (Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'ShadowPlayer')
+        $expectedGui = Get-CanonicalPath (Join-Path $expectedRoot 'ShadowPlayer.exe')
+        if (-not [StringComparer]::OrdinalIgnoreCase.Equals((Get-CanonicalPath $installRoot), $expectedRoot) -or
+            -not [StringComparer]::OrdinalIgnoreCase.Equals((Get-CanonicalPath $guiPath), $expectedGui)) {
+            throw 'The hosted baseline installation path is not the expected per-user path.'
+        }
+        [void](Get-VerifiedBaselineArtifactPath -Path $previousMsiCanonicalPath -FileName $baseline.MsiName `
+            -ExpectedLength $baseline.MsiLength -ExpectedSha256 $baseline.MsiSha256 `
+            -RunnerTemporaryDirectory $runnerTemp -CandidateDirectory $artifactRoot)
+        if ((Get-VerifiedMsiPackageCode -Path $previousMsiCanonicalPath -ExpectedName $baseline.ProductName `
+            -ExpectedVersion $baselineVersion -ExpectedProductCode $baseline.ProductCode `
+            -ExpectedUpgradeCode $expectedUpgradeCode) -cne $previousPackageCode) {
+            throw 'The hosted baseline MSI identity changed.'
+        }
+        $baselineProofArgs = @{
+            Baseline = $baseline; Version = $baselineVersion; PackageCode = $previousPackageCode
+            SourceDirectory = [IO.Path]::GetDirectoryName($previousMsiCanonicalPath)
+            CachePath = $cachePath; CacheHash = $cacheHash; InstallRoot = $installRoot; PayloadMap = $oldPayload
+        }
+        Assert-HostedRollbackBaseline @baselineProofArgs
+        $mainEntries = @($oldPayload | Where-Object { $_.Path -ceq 'ShadowPlayer.exe' })
+        if ($mainEntries.Count -ne 1 -or $mainEntries[0].Marker -cnotmatch '^R_[0-9A-F]{32}$' -or
+            [long]$mainEntries[0].Size -le 0 -or [long]$mainEntries[0].Size -gt 536870912) {
+            throw 'The pinned MSI did not identify one bounded main executable and marker.'
+        }
+        $mainEntry = $mainEntries[0]
+        function Assert-HostedMainMarker {
+            $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser,
+                [Microsoft.Win32.RegistryView]::Registry64)
+            try {
+                $key = $root.OpenSubKey('Software\KingsleyHK0323\ShadowPlayer\1.0.0\Components', $false)
+                if ($null -eq $key) { throw 'The hosted baseline component registration is missing.' }
+                try {
+                    if ($key.GetValueKind([string]$mainEntry.Marker) -ne [Microsoft.Win32.RegistryValueKind]::String -or
+                        [string]$key.GetValue([string]$mainEntry.Marker, $null,
+                            [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -cne '1') {
+                        throw 'The hosted baseline component registration changed.'
+                    }
+                }
+                finally { $key.Dispose() }
+            }
+            finally { $root.Dispose() }
+        }
+        Assert-HostedMainMarker
+        $originalProof = Get-HostedBaselineFileProof -Path $guiPath
+        if ($originalProof.Length -ne [long]$mainEntry.Size -or $originalProof.Sha256 -cne [string]$mainEntry.Sha256) {
+            throw 'The hosted baseline executable differs from the pinned MSI.'
+        }
+        $logsBefore = Get-HostedSetupLogInventory -LogRoot $logRoot
+        if ((Get-Sha256Hex -Path $setupPath) -cne $SetupSha256.ToLowerInvariant()) {
+            throw 'The hosted candidate Setup changed.'
+        }
+        # A new sibling directory keeps all moves on the installation volume without overwriting.
+        $isolation = Get-CanonicalPath (Join-Path ([IO.Path]::GetDirectoryName($expectedRoot)) (
+            'ShadowPlayer-Hosted-Identity-' + [Guid]::NewGuid().ToString('N')))
+        Assert-NoReparseAncestors -Path $isolation
+        if (Test-Path -LiteralPath $isolation) { throw 'The hosted isolation directory already exists.' }
+        New-Item -ItemType Directory -Path $isolation -ErrorAction Stop | Out-Null
+        Assert-NoReparseAncestors -Path $isolation
+        $backup = Join-Path $isolation 'backup.bin'
+        $original = Join-Path $isolation 'original.bin'
+        $quarantine = Join-Path $isolation 'replacement.bin'
+        $inputStream = [IO.File]::Open($guiPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            if ([ShadowPlayerBeta.SyntheticFixtureOwner]::Identity($inputStream) -cne $originalProof.Identity) {
+                throw 'The hosted baseline executable identity changed.'
+            }
+            $outputStream = [IO.File]::Open($backup, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $inputStream.CopyTo($outputStream); $outputStream.Flush($true) }
+            finally { $outputStream.Dispose() }
+        }
+        finally { $inputStream.Dispose() }
+        $backupProof = Get-HostedBaselineFileProof -Path $backup
+        $beforeMove = Get-HostedBaselineFileProof -Path $guiPath
+        if ($backupProof.Length -ne $originalProof.Length -or $backupProof.Sha256 -cne $originalProof.Sha256 -or
+            $beforeMove.Identity -cne $originalProof.Identity -or $beforeMove.Sha256 -cne $originalProof.Sha256) {
+            throw 'The hosted executable backup or original changed.'
+        }
+        $originalMoved = $false
+        $replacementIdentity = $null
+        try {
+            [IO.File]::Move($guiPath, $original)
+            $originalMoved = $true
+            $movedProof = Get-HostedBaselineFileProof -Path $original
+            if ($movedProof.Identity -cne $originalProof.Identity -or $movedProof.Sha256 -cne $originalProof.Sha256) {
+                throw 'The isolated original could not be verified.'
+            }
+            $replacement = [IO.File]::Open($guiPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            try {
+                $replacementIdentity = [ShadowPlayerBeta.SyntheticFixtureOwner]::Identity($replacement)
+                $replacement.SetLength($originalProof.Length)
+                $replacement.Flush($true)
+            }
+            finally { $replacement.Dispose() }
+            $replacementProof = Get-HostedBaselineFileProof -Path $guiPath
+            if ($replacementProof.Identity -cne $replacementIdentity -or $replacementProof.Length -ne $originalProof.Length -or
+                $replacementProof.Sha256 -cne (Get-HostedZeroDigest -Length $originalProof.Length) -or
+                $replacementProof.Sha256 -ceq $originalProof.Sha256) {
+                throw 'The synthetic non-executable replacement was not verified.'
+            }
+            $currentStep = 'modified baseline Setup refusal'
+            if ((Get-Sha256Hex -Path $setupPath) -cne $SetupSha256.ToLowerInvariant()) { throw 'The hosted candidate Setup changed.' }
+            $refusalCode = Get-InstallerReturnCode -Executable $setupPath -Arguments @('--ci-silent','--backup-confirmed') -WorkingDirectory $runnerTemp
+            if ($refusalCode -ne 2) {
+                if ((Get-ProductState -ProductCode $productCode) -ne -1) { $installedByThisTest = $true }
+                throw 'The modified baseline was not refused with SetupFailure before MSI execution.'
+            }
+            $logsAfter = Get-HostedSetupLogInventory -LogRoot $logRoot
+            if ($logsAfter.Count -ne $logsBefore.Count) { throw 'Setup created a log after rejecting the modified baseline.' }
+            foreach ($name in $logsBefore.Keys) {
+                if (-not $logsAfter.ContainsKey($name) -or $logsAfter[$name] -cne $logsBefore[$name]) {
+                    throw 'The hosted Setup log inventory changed during rejection.'
+                }
+            }
+            Assert-Registration -ProductCode $baseline.ProductCode -ExpectedName $baseline.ProductName -ExpectedVersion $baselineVersion
+            Assert-GuardedProductAbsent -ProductCode $productCode
+            Assert-HostedMainMarker
+            Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+        }
+        finally {
+            if ($originalMoved) {
+                # Move only the exact zero-filled file created above. Never overwrite an unknown occupant.
+                if (Test-Path -LiteralPath $guiPath) {
+                    if ([string]::IsNullOrEmpty($replacementIdentity)) { throw 'Unknown executable occupant; the original remains isolated.' }
+                    $observed = Get-HostedBaselineFileProof -Path $guiPath
+                    if ($observed.Identity -cne $replacementIdentity -or $observed.Length -gt $originalProof.Length -or
+                        $observed.Sha256 -cne (Get-HostedZeroDigest -Length $observed.Length)) {
+                        throw 'Unknown executable occupant; the original remains isolated.'
+                    }
+                    [IO.File]::Move($guiPath, $quarantine)
+                    $quarantined = Get-HostedBaselineFileProof -Path $quarantine
+                    if ($quarantined.Identity -cne $observed.Identity -or $quarantined.Sha256 -cne $observed.Sha256) {
+                        throw 'The isolated synthetic replacement changed.'
+                    }
+                }
+                $restore = Get-HostedBaselineFileProof -Path $original
+                if ($restore.Identity -cne $originalProof.Identity -or $restore.Length -ne $originalProof.Length -or
+                    $restore.Sha256 -cne $originalProof.Sha256) { throw 'The isolated original changed; restoration stopped.' }
+                [IO.File]::Move($original, $guiPath)
+                $restored = Get-HostedBaselineFileProof -Path $guiPath
+                if ($restored.Identity -cne $originalProof.Identity -or $restored.Length -ne $originalProof.Length -or
+                    $restored.Sha256 -cne $originalProof.Sha256) { throw 'The restored original failed its byte proof.' }
+            }
+        }
+        $currentStep = 'modified baseline restored state check'
+        $backupAfter = Get-HostedBaselineFileProof -Path $backup
+        if ($backupAfter.Identity -cne $backupProof.Identity -or $backupAfter.Sha256 -cne $originalProof.Sha256) {
+            throw 'The hosted executable backup changed.'
+        }
+        Assert-HostedRollbackBaseline @baselineProofArgs
+        Assert-HostedMainMarker
+        Assert-GuardedProductAbsent -ProductCode $productCode
+        Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+        if ((Get-Sha256Hex -Path $setupPath) -cne $SetupSha256.ToLowerInvariant()) { throw 'The hosted candidate Setup changed.' }
     }
     else {
     # OpenAI-Codex_SourceCode03: verify the source remains absent immediately before the real upgrade.
@@ -4077,6 +4321,7 @@ if ($is110Scenario) {
     Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
 }
 if ($isRollbackScenario) {
+    Write-Output 'SHADOWPLAYER_MODIFIED_BASELINE_REFUSAL_OK kind=exe'
     Write-Output 'SHADOWPLAYER_V110_ROLLBACK_OK kind=exe'
     return
 }

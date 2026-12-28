@@ -7,6 +7,7 @@
 //! OpenAI-Codex_DirectionIntegration
 //! OpenAI-Codex_DirectionRevocation
 //! OpenAI-Codex_FrameAnalysis
+//! OpenAI-Codex_LiveStatus
 
 use crate::cadence::{Cadence, Due, Rates, Stats};
 use crate::messages::tr;
@@ -174,10 +175,6 @@ impl MonitorText {
     }
     fn matches(self, text: &str) -> bool {
         self.words().iter().any(|word| *word == text)
-    }
-    fn from_status(text: &str) -> Option<Self> {
-        [Self::AccessEnded, Self::ScopeChanged, Self::RevokedList, Self::Revoked, Self::SingleExpired, Self::LiveExpired, Self::LiveResumed, Self::Authorized, Self::Listing, Self::NoSources, Self::SourcesListed, Self::WindowSelected, Self::DirectionRefused, Self::DirectionUnknown, Self::DirectionWaiting, Self::VisualConsumed, Self::Ready, Self::Stopped, Self::FocusLost]
-            .into_iter().find(|message| message.matches(text))
     }
     fn from_reading(text: &str) -> Option<Self> {
         [Self::ReadRefused, Self::Taught, Self::SingleExpired]
@@ -719,8 +716,7 @@ impl Monitor {
     }
 
     fn message(ui: &DeskWindow, message: MonitorText) {
-        let desk = ui.global::<Desk>();
-        desk.set_status(message.render(desk.get_lang()));
+        crate::messages::publish_status(ui, |lang| message.render(lang));
     }
 
     pub fn refresh_language(&self, ui: &DeskWindow) {
@@ -728,9 +724,6 @@ impl Monitor {
         let desk = ui.global::<Desk>();
         if desk.get_page() != 1 { return; }
         let lang = desk.get_lang();
-        if let Some(message) = MonitorText::from_status(desk.get_status().as_str()) {
-            desk.set_status(message.render(lang));
-        }
         if let Some(message) = MonitorText::from_reading(desk.get_reading_result().as_str()) {
             desk.set_reading_result(message.render(lang));
         }

@@ -8,6 +8,8 @@ export component DeskButton inherits Rectangle {
     in property <bool> selected: false;
     in property <bool> enabled: true;
     callback activated();
+    // Expose actual keyboard focus for read-only inspection.
+    out property <bool> keyboard-focused: focus_scope.has-focus;
     property <string> down-key: "";
     changed enabled => { if (!root.enabled) { root.down-key = ""; } }
     min-height: 44px;

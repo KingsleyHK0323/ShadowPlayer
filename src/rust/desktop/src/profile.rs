@@ -2,12 +2,13 @@
 //! OpenAI-Codex_UpdateController
 //! OpenAI-Codex_UpdateSuccess.
 //! OpenAI-Codex_ProfileLocale
+//! OpenAI-Codex_LiveStatus
 
 use crate::messages::{self, tr};
 use crate::worker::Worker;
 use crate::{Desk, DeskWindow};
 use serde_json::{json, Value};
-use slint::{ComponentHandle, SharedString};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::path::{Component, PathBuf};
 #[cfg(target_os = "linux")]
 use std::path::Path;
@@ -66,8 +67,11 @@ struct Published {
 
 // A translated status may only replace the text this controller still owns.
 // An explicit new message can claim the status area again.
-fn status_write(previous: Option<&Published>, next: &Published, current: &SharedString) -> (bool, bool) {
-    let owned = previous.is_some_and(|old| old.status_owned && &old.status == current);
+fn status_write(previous: Option<&Published>, next: &Published, current: &SharedString,
+                profile_variant: bool) -> (bool, bool) {
+    // Only the single-row profile model can still be ours, even if another
+    // page happens to display identical text in its five-row model.
+    let owned = profile_variant && previous.is_some_and(|old| old.status_owned && &old.status == current);
     let changed = previous.map_or(true, |old| old.status_revision != next.status_revision);
     if changed {
         if !next.status.is_empty() { (true, true) } else { (owned, false) }
@@ -500,15 +504,19 @@ impl Profile {
             let manual = if offer.manual_only { format!("\n{RELEASES_PAGE}") } else { String::new() };
             format!("{}\n{} · {} bytes\nSHA-256 {}{}", offer.url, offer.version, offer.bytes, offer.sha256, manual)
         }).unwrap_or_default().as_str().into();
+        let old = self.published.as_ref();
+        // Reuse the rendered profile message until its revision or language changes.
+        let status = old.filter(|p| p.status_revision == self.status_revision && p.lang == self.lang)
+            .map(|p| p.status.clone())
+            .unwrap_or_else(|| self.status_message.map(|message| messages::profile_status(self.lang, message)).unwrap_or_default());
         let mut state = Published {
             ready: self.ready, accepted: self.ready && self.accepted && !self.reset,
             reset: self.reset, updates: self.updates && self.accepted && !self.read_only,
             remember: self.remember, available: self.available, downloaded: self.downloaded,
             manual: self.offer.as_ref().is_some_and(|offer| offer.manual_only),
-            lang: self.lang, status: self.status_message.map(|message| messages::profile_status(self.lang, message)).unwrap_or_default(), info,
+            lang: self.lang, status, info,
             status_revision: self.status_revision, status_owned: false,
         };
-        let old = self.published.as_ref();
         let desk = ui.global::<Desk>();
         if old.map_or(true, |x| x.ready != state.ready) { desk.set_profile_ready(state.ready); }
         if old.map_or(true, |x| x.accepted != state.accepted) { desk.set_consented(state.accepted); }
@@ -523,8 +531,13 @@ impl Profile {
             desk.set_lang(state.lang);
             desk.set_notice_text(messages::notice_text(state.lang));
         }
-        let (write_status, owns_status) = status_write(old, &state, &desk.get_status());
-        if write_status { desk.set_status(state.status.clone()); }
+        let profile_variant = desk.get_status_variants().row_count() == 1;
+        let (write_status, owns_status) = status_write(old, &state, &desk.get_status(), profile_variant);
+        if write_status {
+            // A fixed row keeps get_status stable until this controller rechecks
+            // ownership, even when Desk.lang changes first.
+            desk.set_status_variants(ModelRc::new(VecModel::from(vec![state.status.clone()])));
+        }
         state.status_owned = owns_status;
         self.published = Some(state);
     }
@@ -1344,9 +1357,9 @@ mod tests {
                 status: messages::profile_status(lang, message),
                 status_revision: 1, lang, ..Default::default()
             };
-            assert_eq!(status_write(Some(&old), &next, &old.status), (true, true));
+            assert_eq!(status_write(Some(&old), &next, &old.status, true), (true, true));
             let other: SharedString = "Another page".into();
-            assert_eq!(status_write(Some(&old), &next, &other), (false, false));
+            assert_eq!(status_write(Some(&old), &next, &other, true), (false, false));
         }
     }
 
@@ -1360,20 +1373,22 @@ mod tests {
             status: messages::profile_status(3, messages::ProfileMessage::NoUpdates),
             status_revision: 1, lang: 3, ..Default::default()
         };
-        assert_eq!(status_write(Some(&old), &next, &old.status), (true, true));
+        assert_eq!(status_write(Some(&old), &next, &old.status, true), (true, true));
+        // Another page may publish the same text in a five-row model.
+        assert_eq!(status_write(Some(&old), &next, &old.status, false), (false, false));
         let other: SharedString = "Another page".into();
-        assert_eq!(status_write(Some(&old), &next, &other), (false, false));
+        assert_eq!(status_write(Some(&old), &next, &other, true), (false, false));
         let displaced = Published { status_owned: false, ..next };
         let later = Published {
             status: messages::profile_status(4, messages::ProfileMessage::NoUpdates),
             status_revision: 1, lang: 4, ..Default::default()
         };
-        assert_eq!(status_write(Some(&displaced), &later, &displaced.status), (false, false));
+        assert_eq!(status_write(Some(&displaced), &later, &displaced.status, true), (false, false));
         let explicit = Published { status_revision: 2, ..later };
-        assert_eq!(status_write(Some(&displaced), &explicit, &other), (true, true));
+        assert_eq!(status_write(Some(&displaced), &explicit, &other, true), (true, true));
         let cleared = Published { status_revision: 3, ..Default::default() };
-        assert_eq!(status_write(Some(&displaced), &cleared, &other), (false, false));
-        assert_eq!(status_write(Some(&old), &cleared, &old.status), (true, false));
+        assert_eq!(status_write(Some(&displaced), &cleared, &other, true), (false, false));
+        assert_eq!(status_write(Some(&old), &cleared, &old.status, true), (true, false));
     }
 
     #[test]

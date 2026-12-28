@@ -151,7 +151,7 @@ def safe_license_text(path: Path, package_root: Path) -> str:
     require(path.stat().st_size <= 1024 * 1024, "License text exceeds size limit")
     text = path.read_text(encoding="utf-8")
     require(bool(text.strip()) and not contains_private_text(text), "Unsafe license text")
-    return text.strip()
+    return text
 
 
 def license_files(package: dict, registry_root: Path) -> list[tuple[str, str]]:
@@ -340,12 +340,22 @@ def pinned_local_license(package: dict, registry_root: Path, label: str) -> list
     return license_files(package, registry_root)
 
 
+# OpenAI-Codex_NoticeFormatM
+def canonical_notice_text(text: str) -> str:
+    """Normalize output whitespace only after upstream evidence is verified."""
+    require(isinstance(text, str) and "\0" not in text, "Invalid notice text")
+    text.encode("utf-8", errors="strict")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = "\n".join(line.rstrip(" \t") for line in text.split("\n"))
+    return text.rstrip("\n") + "\n"
+
+
 def notices(packages: list, locked: dict[tuple[str, str], str], registry_root: Path,
             desktop: Path, evidence: dict) -> str:
     sections = [
         "ShadowPlayer native desktop — third-party technical notices",
         "Slint is developed by SixtyFPS GmbH and contributors.",
-        f"Selected Slint licensing reference: {SLINT_LICENSE}.",
+        f"Selected Slint licensing reference: {SLINT_LICENSE}",
         "This inventory records dependency metadata and bundled license texts.",
     ]
     seen = set()
@@ -410,7 +420,11 @@ def notices(packages: list, locked: dict[tuple[str, str], str], registry_root: P
         sections.append(f"Verified upstream evidence: {label}\n{pin['url']}\n"
                         f"SPDX: {pin['spdx']}\nCrates.io SHA256: {pin['crate_sha256']}\n"
                         f"License SHA256: {pin['sha256']}\n{evidence[label]}")
-    result = "\n\n".join(sections) + "\n"
+    result = canonical_notice_text("\n\n".join(sections) + "\n")
+    require(result.startswith("ShadowPlayer native desktop — third-party technical notices\n")
+            and f"Selected Slint licensing reference: {SLINT_LICENSE}\n" in result
+            and re.search(r"(?m)^slint [0-9][A-Za-z0-9.+-]*$", result) is not None,
+            "Invalid native notice format")
     require(len(result.encode("utf-8")) <= 32 * 1024 * 1024 and not contains_private_text(result),
             "Notices exceed limits or contain private paths")
     return result

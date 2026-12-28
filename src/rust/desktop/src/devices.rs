@@ -724,7 +724,11 @@ impl Drop for Devices {
 
 #[cfg(test)]
 mod control_map_tests {
-    use super::{read_value, Binding, Control, Deferred, Devices, Pending, Request, INPUT_AGE, START_LIMIT};
+    // OpenAI-Codex_DeviceImport: Import the calibration and applied-model test targets.
+    use super::{
+        applied_model, read_value, Binding, Calibration, Control, Deferred, Devices, Pending, Request,
+        INPUT_AGE, START_LIMIT,
+    };
     use serde_json::json;
     use std::time::Instant;
 

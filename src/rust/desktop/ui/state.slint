@@ -2,6 +2,7 @@
 // OpenAI-Codex_VisualRegion
 // Shared desktop state and localization contract.
 // OpenAI-Codex_native111_controlsync
+// OpenAI-Codex_LiveStatus
 export global Desk {
     in-out property <int> page: 0;
     in-out property <int> lang: 0;
@@ -34,7 +35,12 @@ export global Desk {
     in-out property <string> transfer-review: "";
     in-out property <string> transfer-item: "";
     in-out property <bool> downloaded: false;
-    in-out property <string> status;
+    // Each window owns its model. Profile messages use one fixed row; other
+    // messages use five rows and follow the current language reactively.
+    in-out property <[string]> status-variants: [];
+    in-out property <string> status: status-variants.length == 5
+        ? status-variants[(lang >= 0 && lang < 5) ? lang : 0]
+        : status-variants.length == 1 ? status-variants[0] : "";
     in-out property <string> notice-text;
     in-out property <string> info;
     in-out property <string> target-name;

@@ -327,3 +327,44 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
         self.assertIn("-PreviousSnapshotMsiPath", full)
         self.assertIn("-Previous110MsiPath", full)
         self.assertNotIn("-FreshOnly", full)
+
+    def test_legacy_executable_is_bound_to_verified_msi_tables(self):
+        # OpenAI-Codex_BaselineIdentity: inspect the authored registry key path.
+        for evidence in (
+            "-Table 'File'", "-Table 'Component'", "-Table 'Registry'",
+            "-Table 'Directory'", "-Table 'Media'", "'#ShadowPlayerPayload.cab'",
+            "'file|ShadowPlayer.exe'", "'short-file|ShadowPlayer.exe'", "'component|ShadowPlayer.exe'",
+            "'component-registry|ShadowPlayer.exe'", "'APPROOT'",
+            "'Software\\KingsleyHK0323\\ShadowPlayer\\1.0.0\\Components'",
+            "$component.KeyPath", "$key.Component_", "$key.Root", "$key.Name", "$key.Value",
+            "$file.FileSize", "536870912", "Export-MsiStream",
+            '("-F:" + $fileId)', "Get-Sha256Hex -Path $extracted[0].FullName",
+        ):
+            self.assertIn(evidence, self.build)
+        self.assert_order(self.build, "Assert-RecoveryMsiBytes", "Get-RecoveryMsiPackageCode",
+                          "Get-RecoveryExecutableIdentity -Installer", "$database = $installer.OpenDatabase")
+        for destination in ("$preflightValues", "$launcherValues"):
+            self.assertIn(f"Add-LegacyExecutableValues -Values {destination}", self.build)
+        for version in ("100", "101", "110"):
+            for field in ("COMPONENT", "MARKER", "BYTES", "SHA256"):
+                self.assertEqual(self.setup.count(f'"@@LEGACY{version}_EXE_{field}@@"'), 1)
+
+    def test_legacy_executable_check_is_read_only_and_precedes_removal(self):
+        # The same pre-removal selection runs in Setup and the MSI preflight.
+        check = self.setup[self.setup.index("private static void VerifyLegacyExecutable("):]
+        check = check[:check.index("#endif")]
+        for evidence in (
+            "MsiQueryComponentStateW", "UserUnmanagedContext", "state != 3",
+            "RegistryHive.CurrentUser", "RegistryView.Registry64", "RegistryValueKind.String",
+            'as string, "1"', 'Path.Combine(local, "Programs", "ShadowPlayer", "ShadowPlayer.exe")',
+            "EnsureNoReparseAncestors(executable)", "FileAttributes.ReparsePoint",
+            "FileMode.Open, FileAccess.Read, FileShare.Read", "stream.Length != expectedLength",
+            "HashStream(stream)", "LegacyExecutableFailureMessage",
+        ):
+            self.assertIn(evidence, check)
+        self.assertNotIn("FileAccess.Write", check)
+        self.assert_order(self.setup,
+                          "VerifyInstalledProduct(legacy.ProductCode, legacy.PackageCode",
+                          "VerifyLegacyExecutable(legacy)", "ReadSourceListPackageName(legacy.ProductCode)")
+        self.assertIn("@('ShadowPlayerPreflight','NOT Installed',110)", self.build)
+        self.assertIn("@('RemoveExistingProducts',$removePreviousCondition,1550)", self.build)
