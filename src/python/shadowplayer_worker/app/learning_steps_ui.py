@@ -35,6 +35,7 @@ class LearningStepsView:
 
     def __init__(self, owner, root, game_id, history):
         self.owner = owner
+        self._closed = False
         self.root = root
         self.game_id = game_id
         self.history = history
@@ -156,6 +157,8 @@ class LearningStepsView:
         return "\n".join(lines)
 
     def refresh(self):
+        if self._closed:
+            return
         scope = {"Draft": "draft", "Saved": "saved"}.get(self.scope_var.get())
         history = self.history.for_game(self.game_id, scope=scope)
         self.tree.delete(*self.tree.get_children(""))
@@ -189,6 +192,8 @@ class LearningStepsView:
         self._show_details(self._format_step(step))
 
     def _selection_changed(self, _event=None):
+        if self._closed:
+            return
         selected = self.tree.selection()
         if not selected:
             return
@@ -199,9 +204,16 @@ class LearningStepsView:
         if step is not None:
             self._show_step(step)
 
+    # OpenAI-Codex_SourceCode04: Close only this view, retaining the session history.
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
         if self.tab in self.owner.editor_tabs.tabs():
             self.owner.editor_tabs.forget(self.tab)
-        self.owner.step_views.pop(self.game_id, None)
+        if self.owner.step_views.get(self.game_id) is self:
+            self.owner.step_views.pop(self.game_id)
+        if self.frame.winfo_exists():
+            self.frame.destroy()
         self.owner._last_editor_tab = self.owner.editor_tabs.select()
         self.owner._editor_tab_changed()

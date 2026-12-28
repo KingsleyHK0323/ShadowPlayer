@@ -108,6 +108,10 @@ class FakeWidget:
         return None
 
     def destroy(self):
+        notebook = self.parent
+        if isinstance(notebook, FakeNotebook) and notebook.children.get(self.name) is self:
+            notebook.forget(self)
+            notebook.children.pop(self.name)
         self.destroyed = True
 
     def winfo_exists(self):
@@ -392,6 +396,9 @@ class FakeNotebook(FakeWidget):
 
     def add(self, widget, text=""):
         key = str(widget)
+        if isinstance(widget, FakeWidget):
+            widget.parent = self
+            self.children[key] = widget
         self.labels[key] = text
         self.current = key
 
@@ -907,7 +914,7 @@ class LearningWorkspaceDatabaseUITests(unittest.TestCase):
         panel.editor_tabs.add(editor)
         state = {
             "document": workspace.open_document(root, path),
-            "editor": editor, "validation": FakeVariable(), "tab": str(editor), "dirty": True,
+            "editor": editor, "frame": editor, "validation": FakeVariable(), "tab": str(editor), "dirty": True,
         }
         panel.documents[path] = state
         panel.states_by_tab[state["tab"]] = state
@@ -4680,6 +4687,106 @@ class WorkspacePresentationTests(unittest.TestCase):
                     ("en-GB", "zh-HK", "zh-TW", "zh-CN"), translations,
                 ):
                     self.assertEqual(workspace_ui._workspace_label(key, code), expected)
+
+
+# OpenAI-Codex_SourceCode04: Model notebook ownership and late editor callbacks without Tk.
+class WorkspaceOwnedFrameLifecycleTests(unittest.TestCase):
+    def make_panel(self):
+        panel = workspace_ui.LearningWorkspacePanel.__new__(workspace_ui.LearningWorkspacePanel)
+        panel.tk = panel.ttk = FakeToolkit
+        panel.shell = FakeDialog()
+        panel.editor_tabs = FakeNotebook()
+        panel.documents, panel.states_by_tab = {}, {}
+        panel.database_panels, panel.step_views = {}, {}
+        panel.active_root = Path("synthetic")
+        panel._root_display_label = lambda root: root.name
+        panel._update_controls = Mock()
+        panel._show_workspace_pane = Mock()
+        panel._sync_dirty = Mock()
+        panel._record_draft_step = Mock()
+        panel._editor_tab_changed = Mock()
+        panel._set_status = Mock()
+        return panel
+
+    def open_text(self, panel, name):
+        path = panel.active_root / name
+        panel._create_editor(SimpleNamespace(path=path, root=panel.active_root, text="{}"))
+        return panel.documents[panel._key(path)]
+
+    def test_text_and_placeholder_frames_close_without_late_callbacks(self):
+        panel = self.make_panel()
+        panel._show_empty_editor()
+        placeholder = panel._empty_editor_frame
+        first = self.open_text(panel, "first.json")
+        self.assertTrue(placeholder.destroyed)
+        second = self.open_text(panel, "second.jsonl")
+        panel.editor_tabs.select(first["tab"])
+        first["editor"].insert("1.0", "draft")
+        token = first["draft_step_after_id"]
+        late_callback = panel.shell.timers[token][1]
+        cancelled = SimpleNamespace(resolve=Mock(return_value=False))
+        panel._close_current_tab(cancelled)
+        cancelled.resolve.assert_called_once()
+        self.assertFalse(first["frame"].destroyed)
+        self.assertIn(token, panel.shell.timers)
+        approved = SimpleNamespace(resolve=Mock(return_value=True))
+        panel._close_current_tab(approved)
+        approved.resolve.assert_called_once()
+        self.assertTrue(first["frame"].destroyed)
+        self.assertNotIn(token, panel.shell.timers)
+        self.assertFalse(second["frame"].destroyed)
+        late_callback()
+        panel._record_draft_step.assert_not_called()
+        reopened = self.open_text(panel, "first.json")
+        panel._close_state_now(first)
+        self.assertIs(panel.documents[panel._key(reopened["document"].path)], reopened)
+        self.assertFalse(reopened["frame"].destroyed)
+        panel._close_state_now(reopened)
+        panel._close_state_now(second)
+        for _ in range(3):
+            empty = panel._empty_editor_frame
+            state = self.open_text(panel, "repeat.json")
+            self.assertTrue(empty.destroyed)
+            panel._close_state_now(state)
+            self.assertTrue(state["frame"].destroyed)
+            self.assertEqual(tuple(panel.editor_tabs.children), (panel.empty_tab_id,))
+
+    def test_database_and_steps_destroy_only_approved_owned_frames(self):
+        panel = self.make_panel()
+        root = panel.active_root
+        with (
+            patch.object(database_ui.LearningDatabaseEditor, "_build"),
+            patch.object(database_ui.LearningDatabaseEditor, "refresh_rows"),
+            patch.object(steps_ui.LearningStepsView, "_build"),
+            patch.object(steps_ui.LearningStepsView, "refresh"),
+        ):
+            database = database_ui.LearningDatabaseEditor(panel, root, root / "data.sqlite3", None, Mock())
+            view = steps_ui.LearningStepsView(panel, root, "game", None)
+        key = panel._key(database.path)
+        panel.database_panels[key] = database
+        panel.step_views[view.game_id] = view
+        database._row_close_guard = Mock(return_value=False)
+        self.assertFalse(database.close())
+        database._row_close_guard.assert_called_once()
+        self.assertFalse(database.frame.destroyed)
+        self.assertIn(database.tab, panel.editor_tabs.tabs())
+        self.assertIs(panel.database_panels[key], database)
+        database._row_close_guard = Mock(return_value=True)
+        self.assertTrue(database.close())
+        self.assertTrue(database.frame.destroyed)
+        self.assertFalse(view.frame.destroyed)
+        self.assertNotIn(key, panel.database_panels)
+        changed = panel._editor_tab_changed.call_count
+        self.assertTrue(database.close())
+        self.assertEqual(panel._editor_tab_changed.call_count, changed)
+        view.close()
+        self.assertTrue(view.frame.destroyed)
+        self.assertNotIn(view.game_id, panel.step_views)
+        changed = panel._editor_tab_changed.call_count
+        view.close()
+        view.refresh()
+        view._selection_changed()
+        self.assertEqual(panel._editor_tab_changed.call_count, changed)
 
 
 class WorkspaceTextEditorInteractionTests(unittest.TestCase):

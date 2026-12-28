@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass
 from inspect import Parameter, signature
 from math import isfinite
 from queue import Empty, Full, Queue
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 
 from shadowplayer_worker.devices.input_devices import SOURCE_SHARED_POINTER, SOURCE_STYLUS, SOURCE_TOUCHSCREEN
 
@@ -1048,6 +1048,7 @@ class SignalCatchSession:
         return observation.dx + observation.relative_velocity_x * lookahead
 
 
+# OpenAI-Codex_SourceCode03: retire the owned worker without blocking Tk.
 class CanvasCaptureWorker:
     """Capture only a requested canvas handle without blocking the Tk event loop."""
 
@@ -1059,8 +1060,11 @@ class CanvasCaptureWorker:
         self._results = Queue(maxsize=1)
         self._lock = Lock()
         self._thread = None
+        self._wake = Event()
         self._generation = 0
         self._busy = False
+        self._retiring = False
+        self._closed = False
 
     @staticmethod
     def _capture_window(window_handle, _expected_size=None):
@@ -1074,6 +1078,17 @@ class CanvasCaptureWorker:
         if callable(close):
             close()
 
+    @classmethod
+    def _release_discarded_frame(cls, frame):
+        # OpenAI-Codex_SourceCode03: cleanup must not interrupt window shutdown.
+        try:
+            cls._close_frame(frame)
+        except Exception:
+            try:
+                print("Signal Catch frame cleanup failed.", file=sys.stderr)
+            except Exception:
+                pass
+
     def request(self, window_handle, expected_size=None):
         if expected_size is not None and (
                 type(expected_size) is not tuple or len(expected_size) != 2
@@ -1082,9 +1097,10 @@ class CanvasCaptureWorker:
                 or expected_size[0] * expected_size[1] > 16_777_216):
             raise ValueError("Expected canvas size is invalid")
         with self._lock:
-            if self._busy:
+            if self._closed or self._busy:
                 return False
             self._busy = True
+            self._retiring = False
             generation = self._generation
             if self._thread is None:
                 self._thread = Thread(target=self._run, daemon=True)
@@ -1099,6 +1115,7 @@ class CanvasCaptureWorker:
             except Full:
                 self._busy = False
                 return False
+            self._wake.set()
             return True
 
     @property
@@ -1118,24 +1135,50 @@ class CanvasCaptureWorker:
             return None
 
     def invalidate(self):
+        """Discard this generation and retire the idle worker; allow a later request."""
+        self._retire(permanent=False)
+
+    def close(self):
+        """Permanently reject requests and wake the worker without joining it."""
+        self._retire(permanent=True)
+
+    def _retire(self, *, permanent):
+        frames = []
         with self._lock:
+            if self._closed:
+                return
+            self._closed = permanent
             self._generation += 1
+            self._retiring = True
+            self._wake.set()
             while True:
                 try:
                     result = self._results.get_nowait()
                 except Empty:
                     break
-                self._close_frame(result[1])
+                frames.append(result[1])
+        for frame in frames:
+            self._release_discarded_frame(frame)
 
     def _run(self):
         while True:
-            generation, window_handle, expected_size = self._requests.get()
+            self._wake.wait()
             with self._lock:
-                current = generation == self._generation
-                if not current:
+                self._wake.clear()
+                try:
+                    request = self._requests.get_nowait()
+                except Empty:
+                    if self._closed or self._retiring:
+                        self._thread = None
+                        return
+                    continue
+                generation, window_handle, expected_size = request
+                if self._closed or generation != self._generation:
                     self._busy = False
-            if not current:
-                continue
+                    if self._closed or self._retiring:
+                        self._thread = None
+                        return
+                    continue
 
             frame = None
             error = None
@@ -1145,8 +1188,10 @@ class CanvasCaptureWorker:
                 else:
                     frame = self._capture(window_handle, expected_size)
                     if frame is None or getattr(frame, "size", None) != expected_size:
-                        self._close_frame(frame)
-                        frame = None
+                        try:
+                            self._close_frame(frame)
+                        finally:
+                            frame = None
                         raise ValueError("Canvas capture size did not match the current widget")
             except Exception as caught:
                 error = f"{type(caught).__name__}: {caught}"
@@ -1154,18 +1199,27 @@ class CanvasCaptureWorker:
 
             discard = False
             with self._lock:
-                self._busy = False
-                if generation != self._generation:
+                if self._closed or generation != self._generation:
                     discard = True
                 else:
                     try:
-                        self._results.put_nowait(
-                            (generation, frame, captured_at, error)
-                        )
+                        self._results.put_nowait((generation, frame, captured_at, error))
                     except Full:
                         discard = True
-            if discard:
-                self._close_frame(frame)
+                if not discard:
+                    frame = None
+                    self._busy = False
+            if not discard:
+                continue
+            self._release_discarded_frame(frame)
+            frame = None
+            with self._lock:
+                self._busy = False
+                retiring = self._closed or self._retiring
+                if retiring:
+                    self._thread = None
+            if retiring:
+                return
 
 
 @dataclass
@@ -2378,9 +2432,14 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
         return True
 
     def close():
-        stop("Window closed", supplement_reason="close")
-        if standalone:
-            root.destroy()
+        try:
+            stop("Window closed", supplement_reason="close")
+        finally:
+            try:
+                capture_worker.close()
+            finally:
+                if standalone:
+                    root.destroy()
 
     def transfer(export):
         nonlocal policy
@@ -2567,6 +2626,11 @@ def main(parent=None, policy=None, *, embedded_mode=None, policy_changed=None,
     if embedded_mode == "Teach":
         canvas.bind("<Motion>", record_canvas_motion)
         canvas.bind("<Leave>", cancel_canvas_shared_pointer)
+    def close_canvas_capture(event):
+        if event.widget is canvas:
+            capture_worker.close()
+
+    canvas.bind("<Destroy>", close_canvas_capture, add="+")
     canvas.bind("<FocusOut>", lambda _: stop(
         "Focus lost. Start a new round.", supplement_reason="focus",
     ))
@@ -2602,3 +2666,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_Training49
 # Signature: OpenAI-Codex_SourceCode05
 # Signature: OpenAI-Codex_SourceCode04
+# Signature: OpenAI-Codex_SourceCode03

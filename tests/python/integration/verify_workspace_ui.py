@@ -1362,6 +1362,48 @@ def verify_row_draft_close(
 
 
 # OpenAI-Codex_SourceCode04
+# OpenAI-Codex_SourceCode05: inspect only the synthetic workspace's existing tabs.
+def snapshot_workspace_tab(panel, tab):
+    notebook = panel.editor_tabs
+    tabs = notebook.tabs()
+    require(tab in tabs, "workspace_lifetime_tab_missing")
+    return {
+        "tab": tab,
+        "widgets": tuple(walk_widgets(notebook.nametowidget(tab))),
+        "other_tabs": tuple(item for item in tabs if item != tab),
+        "documents": {
+            key: (state, state["document"], panel._editor_text(state), panel._is_dirty(state))
+            for key, state in panel.documents.items() if state["tab"] != tab
+        },
+        "databases": {key: view for key, view in panel.database_panels.items() if view.tab != tab},
+        "steps": {key: view for key, view in panel.step_views.items() if view.tab != tab},
+    }
+
+
+def require_workspace_tab_released(panel, snapshot):
+    notebook = panel.editor_tabs
+    require(all(not widget.winfo_exists() for widget in snapshot["widgets"]),
+            "workspace_lifetime_widgets_survived")
+    tabs = notebook.tabs()
+    if snapshot["other_tabs"]:
+        require(tabs == snapshot["other_tabs"], "workspace_lifetime_other_tabs_changed")
+    else:
+        require(len(tabs) == 1 and tabs[0] == panel.empty_tab_id
+                and tabs[0] != snapshot["tab"], "workspace_lifetime_empty_tab_missing")
+    require({str(child) for child in notebook.winfo_children()} == set(tabs),
+            "workspace_lifetime_hidden_tabs_remain")
+    require(set(panel.documents) == set(snapshot["documents"])
+            and set(panel.database_panels) == set(snapshot["databases"])
+            and set(panel.step_views) == set(snapshot["steps"]), "workspace_lifetime_owners_changed")
+    for key, (state, document, text, dirty) in snapshot["documents"].items():
+        require(panel.documents[key] is state and state["document"] is document
+                and panel._editor_text(state) == text and panel._is_dirty(state) == dirty,
+                "workspace_lifetime_other_draft_changed")
+    require(all(panel.database_panels[key] is view for key, view in snapshot["databases"].items())
+            and all(panel.step_views[key] is view for key, view in snapshot["steps"].items()),
+            "workspace_lifetime_other_views_changed")
+
+
 def verify_sqlite_pending_app_close(root, panel, database_panel, dialogs, unchanged) -> None:
     """Check the real row indicator and leave the approved draft open until actual close."""
     require(
@@ -2613,8 +2655,28 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             "cancelled_jsonl_creation_changed_workspace",
         )
 
+        empty_widgets = tuple(walk_widgets(panel.editor_tabs.nametowidget(panel.empty_tab_id)))
         file_a = create_editor_file(panel, dialogs, root, "events.jsonl")
         state_a = panel.documents[panel._key(file_a)]
+        require(all(not widget.winfo_exists() for widget in empty_widgets),
+                "workspace_lifetime_old_empty_widgets_survived")
+        # Closing the last clean editor recreates one placeholder; reopening removes it.
+        for _ in range(2):
+            before_lifetime_steps = (tuple(history.for_game(game_a)), tuple(history.for_game(game_b)))
+            closing = snapshot_workspace_tab(panel, state_a["tab"])
+            click(panel.action_buttons["Close tab"], root, "workspace_lifetime_text_close_unreachable")
+            require_workspace_tab_released(panel, closing)
+            empty_widgets = tuple(walk_widgets(panel.editor_tabs.nametowidget(panel.empty_tab_id)))
+            select_file(panel, root_a, file_a, root, "workspace_lifetime_text_row_missing")
+            click(panel.action_buttons["Open selected"], root, "workspace_lifetime_text_open_unreachable")
+            state_a = panel.documents[panel._key(file_a)]
+            require(all(not widget.winfo_exists() for widget in empty_widgets)
+                    and {str(child) for child in panel.editor_tabs.winfo_children()}
+                    == set(panel.editor_tabs.tabs()), "workspace_lifetime_empty_widgets_survived")
+            require(panel._editor_text(state_a) == "" and not panel._is_dirty(state_a)
+                    and file_a.read_bytes() == b""
+                    and before_lifetime_steps == (tuple(history.for_game(game_a)), tuple(history.for_game(game_b))),
+                    "workspace_lifetime_reopen_changed_data")
         click(panel.action_buttons["Steps"], root, "steps_button_unreachable")
         view_a = panel.step_views[game_a]
         require(panel.editor_tabs.select() == view_a.tab, "steps_view_not_opened")
@@ -2704,6 +2766,20 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             "failed_save_created_successful_write_step",
         )
         require("Save failed" in panel.status_var.get(), "failed_save_not_reported")
+
+        # Cancel must retain the same dirty editor, its text, and its on-disk version.
+        require(panel._current_state() is state_a and panel._is_dirty(state_a),
+                "workspace_lifetime_dirty_fixture_missing")
+        dirty_widgets = tuple(walk_widgets(panel.editor_tabs.nametowidget(state_a["tab"])))
+        before_cancel_steps = (tuple(history.for_game(game_a)), tuple(history.for_game(game_b)))
+        dialogs.expect_unsaved_answer("Unsaved learning data", None)
+        click(panel.action_buttons["Close tab"], root, "workspace_lifetime_cancel_close_unreachable")
+        require(panel._current_state() is state_a and state_a["tab"] in panel.editor_tabs.tabs()
+                and all(widget.winfo_exists() for widget in dirty_widgets)
+                and panel._editor_text(state_a) == second_text and panel._is_dirty(state_a)
+                and file_a.read_bytes() == bytes_before_failed_save
+                and before_cancel_steps == (tuple(history.for_game(game_a)), tuple(history.for_game(game_b))),
+                "workspace_lifetime_cancel_changed_draft")
 
         dialogs.expect_unsaved_answer("Unsaved learning data", False)
         file_json = create_editor_file(panel, dialogs, root, "profile.json")
@@ -3099,9 +3175,16 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             "sqlite_reload_failed",
         )
 
+        closing_database = snapshot_workspace_tab(panel, database_panel.tab)
+        before_database_close_steps = (tuple(history.for_game(game_a)), tuple(history.for_game(game_b)))
+        database_before_close = database_path.read_bytes()
         click(find_button(database_panel.frame, "Close tab", stage="sqlite_close_tab"), root,
               "sqlite_close_tab_button_unreachable")
         require(database_key not in panel.database_panels, "sqlite_tab_did_not_close")
+        require_workspace_tab_released(panel, closing_database)
+        require(database_path.read_bytes() == database_before_close
+                and before_database_close_steps == (tuple(history.for_game(game_a)), tuple(history.for_game(game_b))),
+                "workspace_lifetime_database_close_changed_data")
         select_root(panel, root_a, root)
         require(panel.active_root == root_a, "sqlite_reopen_game_root_not_active")
         select_file(panel, root_a, database_path, root, "workspace_sqlite_reopen_row_missing_or_ambiguous")
@@ -3137,6 +3220,19 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             and any(row[1] == "edit_draft" and row[3] == "draft" for row in visible_a),
             "json_draft_and_saved_steps_not_visible",
         )
+        current_steps = panel.step_views[game_a]
+        closing_steps = snapshot_workspace_tab(panel, current_steps.tab)
+        before_steps_close = (tuple(history.for_game(game_a)), tuple(history.for_game(game_b)))
+        click(find_button(current_steps.frame, "Close Steps", stage="workspace_lifetime_steps_close"), root,
+              "workspace_lifetime_steps_close_unreachable")
+        require_workspace_tab_released(panel, closing_steps)
+        require(before_steps_close == (tuple(history.for_game(game_a)), tuple(history.for_game(game_b))),
+                "workspace_lifetime_steps_close_changed_history")
+        select_root(panel, root_a, root)
+        click(panel.action_buttons["Steps"], root, "workspace_lifetime_steps_reopen_unreachable")
+        require(rows_in_steps_view(panel.step_views[game_a]) == visible_a
+                and before_steps_close == (tuple(history.for_game(game_a)), tuple(history.for_game(game_b))),
+                "workspace_lifetime_steps_reopen_changed_history")
         select_root(panel, root_b, root)
         click(panel.action_buttons["Steps"], root, "steps_button_unreachable")
         visible_b = rows_in_steps_view(panel.step_views[game_b])
@@ -3277,7 +3373,12 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             ) == 1,
             "reconnected_json_save_step_missing",
         )
+        closing_json = snapshot_workspace_tab(panel, reopened_json["tab"])
         click(panel.action_buttons["Close tab"], root, "reconnected_json_close_button_unreachable")
+        require_workspace_tab_released(panel, closing_json)
+        require(file_json.read_bytes() == edited_profile_text.encode("utf-8")
+                and len(fresh_history.for_game(game_a)) == saved_reconnect_step_count,
+                "workspace_lifetime_saved_close_changed_data")
         select_root(panel, root_a, root)
         select_file(panel, root_a, file_json, root, "workspace_reconnect_root_a_saved_json_after_close_row_missing_or_ambiguous")
         click(panel.action_buttons["Open selected"], root, "saved_json_reopen_button_unreachable")

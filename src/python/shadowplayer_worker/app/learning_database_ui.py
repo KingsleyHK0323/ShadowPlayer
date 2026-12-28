@@ -28,6 +28,7 @@ class LearningDatabaseEditor:
 
     def __init__(self, owner, root, path, document, on_step):
         self.owner = owner
+        self._closed = False
         self.root = root
         self.path = Path(path)
         self.document = document
@@ -179,6 +180,8 @@ class LearningDatabaseEditor:
         self.details.configure(state="disabled")
 
     def _selection_changed(self, _event=None):
+        if self._closed:
+            return
         try:
             row = self._selection()
         except (ValueError, TypeError):
@@ -191,6 +194,8 @@ class LearningDatabaseEditor:
         )
 
     def refresh_rows(self):
+        if self._closed:
+            return
         rows = self.document.rows
         page_count = max(1, (len(rows) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
         self.page = min(max(0, self.page), page_count - 1)
@@ -783,12 +788,20 @@ class LearningDatabaseEditor:
                 _workspace_error_text(str(error)),
             ))
 
+    # OpenAI-Codex_SourceCode04: Release the owned frame only after draft approval.
     def close(self):
+        if self._closed:
+            return True
         if not self.request_close_row_form():
             return False
+        self._closed = True
         if self.tab in self.owner.editor_tabs.tabs():
             self.owner.editor_tabs.forget(self.tab)
-        self.owner.database_panels.pop(self.owner._key(self.path), None)
+        key = self.owner._key(self.path)
+        if self.owner.database_panels.get(key) is self:
+            self.owner.database_panels.pop(key)
+        if self.frame.winfo_exists():
+            self.frame.destroy()
         self.owner._last_editor_tab = self.owner.editor_tabs.select()
         self.owner._editor_tab_changed()
         return True

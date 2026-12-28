@@ -1266,6 +1266,7 @@ class LearningWorkspacePanel:
         ).pack(anchor="w")
         self.editor_tabs.add(frame, text="No file open")
         self.empty_tab_id = str(frame)
+        self._empty_editor_frame = frame
 
     def _set_details(self, text):
         """Update the bounded read-only details view without changing workspace data."""
@@ -1342,10 +1343,15 @@ class LearningWorkspacePanel:
         return "break"
 
     def _remove_empty_editor(self):
+        # OpenAI-Codex_SourceCode04: Destroy only the placeholder owned by this panel.
         empty = getattr(self, "empty_tab_id", None)
+        frame = getattr(self, "_empty_editor_frame", None)
+        self.empty_tab_id = None
+        self._empty_editor_frame = None
         if empty and empty in self.editor_tabs.tabs():
             self.editor_tabs.forget(empty)
-        self.empty_tab_id = None
+        if frame is not None and str(frame) == empty and frame.winfo_exists():
+            frame.destroy()
 
     def _key(self, path):
         return os.path.normcase(str(path))
@@ -3177,6 +3183,8 @@ class LearningWorkspacePanel:
         self.documents[self._key(document.path)] = state
 
         def update_numbers(*_args):
+            if self.states_by_tab.get(state["tab"]) is not state:
+                return
             count = max(1, int(editor.index("end-1c").split(".")[0]))
             numbers.configure(state="normal")
             numbers.delete("1.0", "end")
@@ -3185,7 +3193,7 @@ class LearningWorkspacePanel:
             numbers.yview_moveto(editor.yview()[0])
 
         def changed(_event=None):
-            if not editor.edit_modified():
+            if self.states_by_tab.get(state["tab"]) is not state or not editor.edit_modified():
                 return
             editor.edit_modified(False)
             state["draft_revision"] = state.get("draft_revision", 0) + 1
@@ -3259,7 +3267,7 @@ class LearningWorkspacePanel:
 
         def record_group():
             state["draft_step_after_id"] = None
-            if state["tab"] not in self.states_by_tab:
+            if self.states_by_tab.get(state["tab"]) is not state:
                 return
             self._record_draft_step(state)
 
@@ -3475,14 +3483,21 @@ class LearningWorkspacePanel:
         return True
 
     def _close_state_now(self, state):
+        key = self._key(state["document"].path)
+        if self.documents.get(key) is not state:
+            return
         self._dismiss_editor_context_menu(state["editor"])
         if getattr(self, "_validation_status_state", None) is state:
             self._validation_status_state = None
         self._cancel_draft_step_timer(state)
-        self.documents.pop(self._key(state["document"].path), None)
+        self.documents.pop(key, None)
         self.states_by_tab.pop(state["tab"], None)
         if state["tab"] in self.editor_tabs.tabs():
             self.editor_tabs.forget(state["tab"])
+        # Notebook.forget does not destroy the owned frame or its children.
+        frame = state["frame"]
+        if frame.winfo_exists():
+            frame.destroy()
         self._show_empty_editor()
         self._update_controls()
 

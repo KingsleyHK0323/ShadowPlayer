@@ -3,6 +3,7 @@
 OpenAI-Codex_vision; supplement inputs by OpenAI-Codex_beta_teach_inputs;
 transactional controller by OpenAI-Codex_beta_controller; joystick conflict regression by OpenAI-Codex_Source_Code_01.
 OpenAI-Codex_SourceCode04
+OpenAI-Codex_SourceCode03
 """
 
 import ast
@@ -10,8 +11,10 @@ import io
 import sys
 import time
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
-from threading import Event
+from queue import Queue
+from threading import Event, Thread
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -1936,6 +1939,7 @@ class CaptureWorkerTests(unittest.TestCase):
             return frame
 
         worker = play.CanvasCaptureWorker(capture=capture)
+        self.addCleanup(worker.close)
         self.assertTrue(worker.request(919, (480, 300)))
         deadline = time.monotonic() + 1
         result = None
@@ -1963,6 +1967,7 @@ class CaptureWorkerTests(unittest.TestCase):
                 closed.set()
 
         worker = play.CanvasCaptureWorker(capture=lambda _xid, _size: Frame())
+        self.addCleanup(worker.close)
         self.assertTrue(worker.request(920, (480, 300)))
         deadline = time.monotonic() + 1
         result = None
@@ -1995,6 +2000,7 @@ class CaptureWorkerTests(unittest.TestCase):
             return frame
 
         worker = play.CanvasCaptureWorker(capture)
+        self.addCleanup(worker.close)
         self.assertTrue(worker.request(73))
         self.assertTrue(started.wait(1))
         worker.invalidate()
@@ -2011,6 +2017,7 @@ class CaptureWorkerTests(unittest.TestCase):
         worker = play.CanvasCaptureWorker(
             lambda _handle: (_ for _ in ()).throw(OSError("synthetic capture fault"))
         )
+        self.addCleanup(worker.close)
         self.assertTrue(worker.request(91))
 
         deadline = time.monotonic() + 1
@@ -2024,6 +2031,220 @@ class CaptureWorkerTests(unittest.TestCase):
         self.assertIsNone(result[1])
         self.assertIn("OSError: synthetic capture fault", result[3])
         worker.invalidate()
+
+
+    def test_close_wakes_idle_worker_and_rejects_further_requests(self):
+        class Results(Queue):
+            def __init__(self):
+                super().__init__(maxsize=1)
+                self.ready = Event()
+
+            def put_nowait(self, item):
+                super().put_nowait(item)
+                self.ready.set()
+
+        worker = play.CanvasCaptureWorker(lambda _handle: None)
+        worker._results = Results()
+        self.addCleanup(worker.close)
+        self.assertTrue(worker.request(1))
+        self.assertTrue(worker._results.ready.wait(1))
+        thread = worker._thread
+        worker.close()
+        generation = worker.generation
+        worker.close()
+        self.assertEqual(worker.generation, generation)
+        self.assertFalse(worker.request(2))
+        thread.join(1)
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(worker.poll())
+
+    def test_close_discards_a_full_request_queue_without_capturing(self):
+        pending = []
+        capture = Mock()
+
+        class DeferredThread:
+            def __init__(self, *, target, daemon):
+                pending.append(target)
+
+            def start(self):
+                pass
+
+        worker = play.CanvasCaptureWorker(capture)
+        self.addCleanup(worker.close)
+        with patch.object(play, "Thread", DeferredThread):
+            self.assertTrue(worker.request(1))
+            self.assertTrue(worker._requests.full())
+            worker.close()
+        thread = Thread(target=pending[0], daemon=True)
+        thread.start()
+        thread.join(1)
+        self.assertFalse(thread.is_alive())
+        capture.assert_not_called()
+        self.assertFalse(worker.request(2))
+        self.assertIsNone(worker.poll())
+
+    def test_close_during_capture_releases_the_late_frame_once(self):
+        started, release = Event(), Event()
+
+        class Frame:
+            closes = 0
+
+            def close(self):
+                self.closes += 1
+
+        frame = Frame()
+
+        def capture(_handle):
+            started.set()
+            if not release.wait(2):
+                raise TimeoutError("Synthetic capture was not released")
+            return frame
+
+        worker = play.CanvasCaptureWorker(capture)
+        self.addCleanup(worker.close)
+        self.addCleanup(release.set)
+        self.assertTrue(worker.request(1))
+        self.assertTrue(started.wait(1))
+        thread = worker._thread
+        worker.close()
+        worker.close()
+        self.assertTrue(thread.is_alive())
+        self.assertFalse(worker.request(2))
+        release.set()
+        thread.join(1)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(frame.closes, 1)
+        self.assertIsNone(worker.poll())
+
+    def test_invalidate_drains_results_and_allows_a_new_round(self):
+        class Results(Queue):
+            def __init__(self):
+                super().__init__(maxsize=1)
+                self.ready = Event()
+
+            def put_nowait(self, item):
+                super().put_nowait(item)
+                self.ready.set()
+
+        class Frame:
+            closes = 0
+
+            def close(self):
+                self.closes += 1
+
+        frames = []
+
+        def capture(_handle):
+            frame = Frame()
+            frames.append(frame)
+            return frame
+
+        worker = play.CanvasCaptureWorker(capture)
+        results = Results()
+        worker._results = results
+        self.addCleanup(worker.close)
+        self.assertTrue(worker.request(1))
+        self.assertTrue(results.ready.wait(1))
+        first_thread = worker._thread
+        worker.invalidate()
+        first_thread.join(1)
+        self.assertFalse(first_thread.is_alive())
+        self.assertEqual(frames[0].closes, 1)
+        self.assertIsNone(worker.poll())
+        results.ready.clear()
+        self.assertTrue(worker.request(2))
+        self.assertTrue(results.ready.wait(1))
+        result = worker.poll()
+        self.assertIs(result[1], frames[1])
+        self.assertIsNone(result[3])
+        worker._close_frame(result[1])
+        second_thread = worker._thread
+        worker.close()
+        second_thread.join(1)
+        self.assertFalse(second_thread.is_alive())
+        self.assertEqual([frame.closes for frame in frames], [1, 1])
+
+    def test_canvas_destroy_closes_only_the_owned_capture(self):
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        main = next(node for node in ast.parse(source).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        callback = next(node for node in main.body
+                        if isinstance(node, ast.FunctionDef) and node.name == "close_canvas_capture")
+        bindings = [node for node in main.body if isinstance(node, ast.Expr)
+                    and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Attribute)
+                    and node.value.func.attr == "bind"
+                    and isinstance(node.value.func.value, ast.Name)
+                    and node.value.func.value.id == "canvas"]
+        self.assertTrue(any(
+            len(node.value.args) >= 2
+            and isinstance(node.value.args[0], ast.Constant)
+            and node.value.args[0].value == "<Destroy>"
+            and isinstance(node.value.args[1], ast.Name)
+            and node.value.args[1].id == callback.name for node in bindings
+        ))
+        canvas, worker = object(), Mock()
+        scope = {"canvas": canvas, "capture_worker": worker}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[callback], type_ignores=[])),
+                     "<canvas-destroy>", "exec"), scope)
+        scope[callback.name](SimpleNamespace(widget=object()))
+        worker.close.assert_not_called()
+        scope[callback.name](SimpleNamespace(widget=canvas))
+        worker.close.assert_called_once_with()
+
+
+    def test_discard_cleanup_is_unlocked_and_idempotent(self):
+        # OpenAI-Codex_SourceCode03: cleanup failures cannot retain or reclose frames.
+        for operation in ("invalidate", "close"):
+            with self.subTest(operation=operation):
+                worker = play.CanvasCaptureWorker(lambda _handle: None)
+                self.addCleanup(worker.close)
+                acquired = []
+
+                class Frame:
+                    def close(self):
+                        locked = worker._lock.acquire(blocking=False)
+                        acquired.append(locked)
+                        if locked:
+                            worker._lock.release()
+                        raise ValueError("private synthetic detail")
+
+                worker._results.put_nowait((worker.generation, Frame(), 0, None))
+                output = io.StringIO()
+                with redirect_stderr(output):
+                    getattr(worker, operation)()
+                    worker.close()
+                    worker.close()
+                self.assertEqual(acquired, [True])
+                self.assertEqual(output.getvalue(), "Signal Catch frame cleanup failed.\n")
+                self.assertFalse(worker.request(1))
+                self.assertIsNone(worker.poll())
+
+    def test_window_close_preserves_stop_failure_after_frame_cleanup_error(self):
+        source = Path(play.__file__).read_text(encoding="utf-8")
+        main = next(node for node in ast.parse(source).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        callback = next(node for node in main.body
+                        if isinstance(node, ast.FunctionDef) and node.name == "close")
+        failure = RuntimeError("synthetic stop failure")
+        stop, root = Mock(side_effect=failure), Mock()
+        worker = play.CanvasCaptureWorker(lambda _handle: None)
+        self.addCleanup(worker.close)
+        frame = Mock()
+        frame.close.side_effect = ValueError("private synthetic detail")
+        worker._results.put_nowait((worker.generation, frame, 0, None))
+        scope = {"stop": stop, "capture_worker": worker, "standalone": True, "root": root}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[callback], type_ignores=[])),
+                     "<window-close>", "exec"), scope)
+        output = io.StringIO()
+        with redirect_stderr(output), self.assertRaises(RuntimeError) as raised:
+            scope["close"]()
+        self.assertIs(raised.exception, failure)
+        root.destroy.assert_called_once_with()
+        stop.assert_called_once_with("Window closed", supplement_reason="close")
+        worker.close()
+        frame.close.assert_called_once_with()
+        self.assertEqual(output.getvalue(), "Signal Catch frame cleanup failed.\n")
 
 
 class TeachLabelEvidenceTests(unittest.TestCase):

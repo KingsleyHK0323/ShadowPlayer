@@ -16485,6 +16485,82 @@ class PreviewThumbnailOwnershipTests(unittest.TestCase):
         self.assertEqual(thumbnails, {})
         self.assertEqual(results.get_nowait(), (2, None, None, "failure"))
 
+    def test_stop_during_thumbnail_releases_late_capture_and_thumbnail_once(self):
+        import textwrap
+
+        # OpenAI-Codex_SourceCode01: Model an interleaved stop without Tk or a blocking lock.
+        class CheckedLock:
+            def __init__(self):
+                self.lock = Lock()
+
+            def __enter__(self):
+                if not self.lock.acquire(blocking=False):
+                    raise AssertionError("Preview cleanup must not wait for thumbnail work")
+                return self
+
+            def __exit__(self, *_args):
+                self.lock.release()
+
+        tree = ast.parse(inspect.getsource(scope_module.main))
+        functions = {node.name: node for node in ast.walk(tree)
+                     if isinstance(node, ast.FunctionDef)}
+        source = (
+            "def factory():\n"
+            "    preview_stop_event = stop_event\n"
+            "    preview_generation = 7\n"
+            "    preview_running = True\n"
+            "    def publish_preview(entry, event, thumbnail=None):\n"
+            "        return publish_preview_entry(results, preview_lock, entry, event, "
+            "lambda: preview_generation, thumbnails=thumbnails, thumbnail=thumbnail)\n"
+            + textwrap.indent(ast.unparse(functions["stop_monitoring"]), "    ") + "\n"
+            + textwrap.indent(ast.unparse(functions["monitor_frames"]), "    ") + "\n"
+            + "    return stop_monitoring, monitor_frames, "
+              "lambda: (preview_generation, preview_running)\n"
+        )
+        results, thumbnails, stop_event = Queue(maxsize=1), {}, Event()
+        image, thumbnail = Mock(), Mock()
+        stamp = SimpleNamespace(captured_at_monotonic=1.0)
+
+        def capture(*_args, on_captured):
+            on_captured()
+            return image
+
+        clock = SimpleNamespace(astimezone=lambda: SimpleNamespace(isoformat=lambda **_kwargs: "fixture"))
+        namespace = dict(
+            stop_event=stop_event, results=results, preview_lock=CheckedLock(),
+            thumbnails=thumbnails, preview_results=results, preview_thumbnails=thumbnails,
+            preview_display_size=[(320, 180)], numeric_selection_epoch=[0],
+            publish_preview_entry=publish_preview_entry, foreground_scope_is_current=lambda *_args: True,
+            authorized_monitor_snapshot=Mock(side_effect=capture),
+            make_preview_capture_stamp=lambda *_args: stamp, monotonic=lambda: 1.0,
+            datetime=SimpleNamespace(now=lambda: clock), _wait_preview_cadence=Mock(return_value=False),
+            _close_preview_thumbnail=scope_module._close_preview_thumbnail,
+            stop_worker_for_scope_error=Mock(), cancel_visual_mouse_click=Mock(),
+            preview_poll_loop=SimpleNamespace(cancel=Mock()), discard_preview_results=Mock(),
+            cancel_signal_analysis=Mock(), clear_frame_search=Mock(), update_monitor_buttons=Mock(),
+        )
+        exec(compile(source, "<synthetic preview stop>", "exec"), namespace)
+        stop, monitor, state = namespace["factory"]()
+
+        def stop_while_rendering(_image, _size):
+            stop()
+            self.assertTrue(stop_event.is_set())
+            self.assertEqual(state(), (8, False))
+            return thumbnail
+
+        namespace["_make_preview_thumbnail"] = Mock(side_effect=stop_while_rendering)
+        monitor(object(), (0, 0, 800, 400), (), 0, 7, stop_event)
+        namespace["stop_worker_for_scope_error"].assert_not_called()
+        namespace["authorized_monitor_snapshot"].assert_called_once()
+        namespace["_make_preview_thumbnail"].assert_called_once_with(image, (320, 180))
+        namespace["cancel_signal_analysis"].assert_called_once_with()
+        namespace["clear_frame_search"].assert_called_once()
+        namespace["_wait_preview_cadence"].assert_called_once()
+        image.close.assert_called_once_with()
+        thumbnail.close.assert_called_once_with()
+        self.assertTrue(results.empty())
+        self.assertEqual(thumbnails, {})
+
     def test_preview_worker_prepares_thumbnail_and_ui_closes_it(self):
         tree = ast.parse(inspect.getsource(scope_module.main))
         functions = {node.name: node for node in ast.walk(tree)
