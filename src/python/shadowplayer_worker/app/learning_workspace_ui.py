@@ -643,6 +643,28 @@ class _ManualTreeSelection:
         self.timer = None
 
 
+# OpenAI-Codex_SourceCode03
+@dataclass(frozen=True, eq=False)
+class _WorkspaceEditorBinding:
+    tab: str
+    root: Path
+    path: Path | None
+    kind: str
+    owner: object
+    document: object
+    revision: int
+
+
+@dataclass(frozen=True, eq=False)
+class _WorkspaceEditorSwitch:
+    source: _WorkspaceEditorBinding
+    target: _WorkspaceEditorBinding
+    source_text: str | None
+    source_row: tuple | None
+    target_row: tuple | None
+    target_text: str | None
+
+
 @dataclass(frozen=True)
 class _WorkspaceRootSwitch:
     previous: _ManualTreeSelection
@@ -650,6 +672,7 @@ class _WorkspaceRootSwitch:
     views: tuple
     focus: tuple | None
     editor_tab: str
+    editor_switch: _WorkspaceEditorSwitch | None = None
 
 
 class _WorkspaceTreeRefresh:
@@ -681,6 +704,8 @@ class _WorkspaceTreeRefresh:
                 and tuple(self.tree.selection()) == self.root_switch.previous.iids
                 and self.tree.focus() == self.root_switch.previous.focus
                 and owner.editor_tabs.select() == self.root_switch.editor_tab
+                and (self.root_switch.editor_switch is None
+                     or owner._workspace_editor_switch_current(self.root_switch.editor_switch))
             ))
         )
 
@@ -1911,6 +1936,198 @@ class LearningWorkspacePanel:
                 and not self.import_in_progress and not self.selection_mode_var.get()):
             button.invoke()
 
+    # OpenAI-Codex_SourceCode03: Bind only existing, registered editor views.
+    def _workspace_editor_binding(self, tab):
+        if not tab or tab not in self.editor_tabs.tabs():
+            return None
+        state = self.states_by_tab.get(tab)
+        if state is not None:
+            document = state["document"]
+            if (document.root not in self.roots
+                    or self.documents.get(self._key(document.path)) is not state):
+                return None
+            return _WorkspaceEditorBinding(
+                tab, document.root, document.path, "text", state, document, state.get("draft_revision", 0),
+            )
+        panel = self._database_panel_for_tab(tab)
+        if panel is not None and panel.root in self.roots:
+            return _WorkspaceEditorBinding(tab, panel.root, panel.path, "database", panel, panel.document, 0)
+        view = self._steps_view_for_tab(tab)
+        if view is not None and view.root in self.roots:
+            return _WorkspaceEditorBinding(tab, view.root, None, "steps", view, None, 0)
+        return None
+
+    @staticmethod
+    def _same_workspace_editor_view(left, right):
+        return (
+            left is not None and right is not None
+            and (left.tab, left.root, left.path, left.kind) == (right.tab, right.root, right.path, right.kind)
+            and left.owner is right.owner and left.document is right.document
+        )
+
+    def _same_workspace_editor_binding(self, left, right):
+        return self._same_workspace_editor_view(left, right) and left.revision == right.revision
+
+    @staticmethod
+    def _workspace_editor_row(binding):
+        return binding.owner._row_form_snapshot() if binding.kind == "database" else None
+
+    def _workspace_editor_switch_current(self, switch, *, exact=False):
+        source, target = switch.source, switch.target
+        if (self.active_root != source.root or self._last_editor_tab != source.tab
+                or self.editor_tabs.select() != source.tab
+                or not self._same_workspace_editor_binding(source, self._workspace_editor_binding(source.tab))
+                or not self._same_workspace_editor_binding(target, self._workspace_editor_binding(target.tab))):
+            return False
+        if exact:
+            for binding, text in ((source, switch.source_text), (target, switch.target_text)):
+                if binding.kind == "text" and self._editor_text(binding.owner) != text:
+                    return False
+            for binding, saved in ((source, switch.source_row), (target, switch.target_row)):
+                if binding.kind == "database":
+                    current = self._workspace_editor_row(binding)
+                    # An absent form is itself a snapshot, including (None, None).
+                    if (saved is None or current is None or current[0] is not saved[0]
+                            or current[1] != saved[1]):
+                        return False
+        return True
+
+    def _select_workspace_editor_silently(self, tab):
+        previous = self._tab_switching
+        try:
+            if tab not in self.editor_tabs.tabs():
+                return False
+            self._tab_switching = True
+            self.editor_tabs.select(tab)
+            return self.editor_tabs.select() == tab
+        except self.tk.TclError:
+            return False
+        finally:
+            self._tab_switching = previous
+
+    def _select_programmatic_editor(self, tab):
+        # Existing open/create paths retain their original selection behavior.
+        tab = str(tab)
+        if self.editor_tabs.select() != tab:
+            self._programmatic_editor_tab = tab
+        try:
+            self.editor_tabs.select(tab)
+        except Exception:
+            self._programmatic_editor_tab = None
+            raise
+
+    def _workspace_editor_restore_guard(self, source, target):
+        # OpenAI-Codex_SourceCode03: restoring the view must not require an unchanged draft.
+        notebook, root = self.editor_tabs, self.active_root
+
+        def current():
+            return (
+                self.editor_tabs is notebook and self.active_root == root
+                and self._last_editor_tab == source.tab and notebook.select() == target.tab
+                and self._same_workspace_editor_view(source, self._workspace_editor_binding(source.tab))
+                and self._same_workspace_editor_view(target, self._workspace_editor_binding(target.tab))
+            )
+
+        return current
+
+    def _confirm_workspace_editor_switch(self, source, target):
+        def confirm(confirmation):
+            def current():
+                return (
+                    confirmation.current() and self._last_editor_tab == source.tab
+                    and self.editor_tabs.select() == target.tab
+                    and self._same_workspace_editor_binding(source, self._workspace_editor_binding(source.tab))
+                    and self._same_workspace_editor_binding(target, self._workspace_editor_binding(target.tab))
+                )
+
+            if not current():
+                return False
+            if source.kind != "text" or not self._is_dirty(source.owner):
+                return current()
+            answer = self.messagebox.askyesnocancel(
+                "Unsaved learning data",
+                "Switch editor tabs? Yes saves this file; No keeps its unsaved draft in the current tab; Cancel stays here.",
+                parent=self._parent(), default="cancel",
+            )
+            if (answer is not True and answer is not False) or not current():
+                return False
+            if answer is True:
+                key = self._key(source.path)
+                state, document, editor, tab, text = confirmation.text_drafts[key]
+                if not self._save_state(state, before_commit=current):
+                    return False
+                saved = state["document"]
+                if (saved.path != document.path or saved.root != document.root
+                        or workspace.normalize_newlines(saved.text) != workspace.normalize_newlines(text)):
+                    return confirmation.changed()
+                confirmation.text_drafts[key] = (state, saved, editor, tab, text)
+                source_after_save = self._workspace_editor_binding(source.tab)
+                if source_after_save is None or source_after_save.owner is not source.owner:
+                    return False
+                return (
+                    confirmation.current()
+                    and self._same_workspace_editor_binding(target, self._workspace_editor_binding(target.tab))
+                )
+            return current()
+
+        return self._run_draft_action(confirm)
+
+    def _start_workspace_editor_switch(self, previous_tab, selected_tab):
+        if (not previous_tab or previous_tab == selected_tab or self.scope_var.get() != "Current root"):
+            return False
+        source = self._workspace_editor_binding(previous_tab)
+        target = self._workspace_editor_binding(selected_tab)
+        if source is None or target is None or source.root != self.active_root or source.root == target.root:
+            return False
+
+        selection_current = self._workspace_editor_restore_guard(source, target)
+
+        def restore_if_owned():
+            try:
+                if selection_current():
+                    self._select_workspace_editor_silently(previous_tab)
+            except self.tk.TclError:
+                pass  # The notebook was destroyed during confirmation.
+
+        if self.tree_refresh_in_progress:
+            self.cancel_tree_refresh()
+            restore_if_owned()
+            return True
+        if not self._confirm_workspace_editor_switch(source, target):
+            restore_if_owned()
+            return True
+
+        # A successful save may replace the source document before the switch starts.
+        try:
+            source_after = self._workspace_editor_binding(previous_tab)
+            valid = (
+                source_after is not None and source_after.owner is source.owner
+                and self._same_workspace_editor_binding(target, self._workspace_editor_binding(selected_tab))
+                and self.active_root == source.root and self._last_editor_tab == previous_tab
+                and self.editor_tabs.select() == selected_tab
+            )
+        except self.tk.TclError:
+            return True
+        if not valid:
+            restore_if_owned()
+            return True
+        source = source_after
+        if not self._select_workspace_editor_silently(previous_tab):
+            return True
+        switch = _WorkspaceEditorSwitch(
+            source, target, self._editor_text(source.owner) if source.kind == "text" else None,
+            self._workspace_editor_row(source), self._workspace_editor_row(target),
+            self._editor_text(target.owner) if target.kind == "text" else None,
+        )
+        if not self._workspace_editor_switch_current(switch, exact=True):
+            return True
+        view = (target.root, target.path, False) if target.path is not None else (target.root, target.root, True)
+        root_switch = _WorkspaceRootSwitch(
+            _ManualTreeSelection(self), target.root, (view,), view, previous_tab, switch,
+        )
+        self._start_tree_refresh(root_switch)
+        return True
+
     def _editor_tab_changed(self, _event=None):
         menu = getattr(self, "_editor_context_menu_widget", None)
         if menu is not None:
@@ -1932,24 +2149,35 @@ class LearningWorkspacePanel:
             return
         selected_tab = self.editor_tabs.select()
         previous_tab = self._last_editor_tab
+        programmatic_tab = getattr(self, "_programmatic_editor_tab", None)
+        self._programmatic_editor_tab = None
         if self._root_switch_in_progress:
-            original_tab = self._tree_refresh.root_switch.editor_tab
+            root_switch = self._tree_refresh.root_switch
+            original_tab = root_switch.editor_tab
             if selected_tab != original_tab and original_tab in self.editor_tabs.tabs():
-                self._restore_editor_tab(original_tab)
+                if root_switch.editor_switch is not None:
+                    self.cancel_tree_refresh()
+                    self._select_workspace_editor_silently(original_tab)
+                else:
+                    self._restore_editor_tab(original_tab)
+            return
+        if programmatic_tab != selected_tab and self._start_workspace_editor_switch(previous_tab, selected_tab):
             return
         previous_state = self.states_by_tab.get(previous_tab)
         if (selected_tab != previous_tab and previous_state is not None
                 and self._is_dirty(previous_state)):
-            answer = self.messagebox.askyesnocancel(
-                "Unsaved learning data",
-                "Switch editor tabs? Yes saves this file; No keeps its unsaved draft in the current tab; Cancel stays here.",
-                parent=self._parent(), default="cancel",
-            )
-            if answer is None:
-                self._restore_editor_tab(previous_tab)
+            source = self._workspace_editor_binding(previous_tab)
+            target = self._workspace_editor_binding(selected_tab)
+            if source is None or source.owner is not previous_state or target is None:
                 return
-            if answer and not self._save_state(previous_state):
-                self._restore_editor_tab(previous_tab)
+            selection_current = self._workspace_editor_restore_guard(source, target)
+            if not self._confirm_workspace_editor_switch(source, target):
+                # A stale dialog must neither save nor take over a later selection.
+                try:
+                    if selection_current():
+                        self._select_workspace_editor_silently(previous_tab)
+                except self.tk.TclError:
+                    pass  # The notebook was destroyed during confirmation.
                 return
         self._last_editor_tab = selected_tab
         state = self._current_state()
@@ -2488,6 +2716,9 @@ class LearningWorkspacePanel:
             saved_checks = frozenset(self.checked_paths)
             saved_view = (self.path_by_iid, self.kind_by_iid, self._unavailable_tree_dates,
                           self.root_iid_by_path, self._unreadable_root_keys)
+        editor_switch = root_switch.editor_switch if root_switch is not None else None
+        saved_editor_path = self.editor_path_var.get() if editor_switch is not None else None
+        saved_last_tab = self._last_editor_tab if editor_switch is not None else None
         if not detached:
             tree.delete(*tree.get_children(""))
 
@@ -2558,6 +2789,8 @@ class LearningWorkspacePanel:
                     raise workspace.WorkspaceConflict("The workspace view changed during refresh.")
                 if import_context is not None and not import_context.current(self):
                     raise workspace.WorkspaceConflict("The workspace view changed during import.")
+                if editor_switch is not None and not self._workspace_editor_switch_current(editor_switch, exact=True):
+                    raise workspace.WorkspaceConflict("The editor changed during the workspace switch.")
                 # Expose all of the prepared rows together. A stale scan never replaces the live tree.
                 tree.set_children("", *root_iids.values())
                 installed = True
@@ -2596,6 +2829,15 @@ class LearningWorkspacePanel:
                 state = "normal" if self.selection_mode_var.get() and tree.selection() else "disabled"
                 self.toggle_row_button.configure(state=state)
             self._update_controls()
+            if editor_switch is not None:
+                target = editor_switch.target
+                if not self._select_workspace_editor_silently(target.tab):
+                    raise workspace.WorkspaceConflict("The target editor is no longer available.")
+                self._last_editor_tab = target.tab
+                self.editor_path_var.set(
+                    f"Steps · {self._root_display_label(target.root)}" if target.kind == "steps" else
+                    f"{self._root_display_label(target.root)} · {target.path.relative_to(target.root).as_posix()}"
+                )
             if import_context is not None:
                 yield
                 while batch := tuple(islice(old_rows, 64)):
@@ -2611,6 +2853,16 @@ class LearningWorkspacePanel:
                     tree.focus(focused_iid)
                     if root_switch is not None:
                         self._publish_active_root(root_switch.previous.root)
+                    if editor_switch is not None:
+                        source, target = editor_switch.source, editor_switch.target
+                        current_source = self._workspace_editor_binding(source.tab)
+                        selected_tab = self.editor_tabs.select()
+                        if self._same_workspace_editor_binding(source, current_source):
+                            if selected_tab == target.tab:
+                                self._select_workspace_editor_silently(source.tab)
+                            if self.editor_tabs.select() == source.tab:
+                                self._last_editor_tab = saved_last_tab
+                                self.editor_path_var.set(saved_editor_path)
                     installed = False
             raise
         finally:
@@ -2936,6 +3188,7 @@ class LearningWorkspacePanel:
             if not editor.edit_modified():
                 return
             editor.edit_modified(False)
+            state["draft_revision"] = state.get("draft_revision", 0) + 1
             self._sync_dirty(state)
             update_numbers()
             self._schedule_draft_step(state)
@@ -2961,7 +3214,7 @@ class LearningWorkspacePanel:
         relative_name = document.path.relative_to(document.root).as_posix()
         tab_title = f"{self._root_display_label(document.root)} · {relative_name}"
         self.editor_tabs.add(frame, text=tab_title)
-        self.editor_tabs.select(frame)
+        self._select_programmatic_editor(frame)
         self._show_workspace_pane("editor")
         self._sync_dirty(state)
         self._update_controls()
@@ -3042,6 +3295,7 @@ class LearningWorkspacePanel:
         editor.delete("1.0", "end")
         editor.insert("1.0", value)
         editor.edit_modified(False)
+        state["draft_revision"] = state.get("draft_revision", 0) + 1
         if reloaded_document is not None:
             state["document"] = reloaded_document
             state.pop("validated_text", None)
@@ -3916,7 +4170,7 @@ class LearningWorkspacePanel:
             return
         key = self._key(path)
         if key in self.documents:
-            self.editor_tabs.select(self.documents[key]["tab"])
+            self._select_programmatic_editor(self.documents[key]["tab"])
             return
         document = workspace.open_document(root, path)
         self._create_editor(document)
@@ -3928,7 +4182,7 @@ class LearningWorkspacePanel:
         key = self._key(document.path)
         existing = self.database_panels.get(key)
         if existing is not None:
-            self.editor_tabs.select(existing.tab)
+            self._select_programmatic_editor(existing.tab)
             self._show_workspace_pane("editor")
             return existing
         self._remove_empty_editor()
@@ -3940,7 +4194,7 @@ class LearningWorkspacePanel:
             ),
         )
         self.database_panels[key] = panel
-        self.editor_tabs.select(panel.tab)
+        self._select_programmatic_editor(panel.tab)
         self._show_workspace_pane("editor")
         self._last_editor_tab = panel.tab
         self._editor_tab_changed()
@@ -4012,14 +4266,14 @@ class LearningWorkspacePanel:
             history_module = self._steps_api()
             existing = self.step_views.get(game_id)
             if existing is not None:
-                self.editor_tabs.select(existing.tab)
+                self._select_programmatic_editor(existing.tab)
                 self._show_workspace_pane("editor")
                 return
             self._remove_empty_editor()
             from shadowplayer_worker.app.learning_steps_ui import LearningStepsView
             view = LearningStepsView(self, root, game_id, self.step_history)
             self.step_views[game_id] = view
-            self.editor_tabs.select(view.tab)
+            self._select_programmatic_editor(view.tab)
             self._show_workspace_pane("editor")
             self._last_editor_tab = view.tab
             self._editor_tab_changed()

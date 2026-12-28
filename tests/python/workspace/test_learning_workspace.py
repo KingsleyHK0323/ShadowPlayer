@@ -1507,7 +1507,8 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertIn("open_document", calls)
         self.assertIn("diff_text", calls)
 
-    def test_unsaved_tab_cancel_keeps_draft_and_restores_previous_tab(self):
+    def _registered_tab_switch_panel(self, *, scope="All open roots"):
+        # OpenAI-Codex_SourceCode01: register both editors for real switch validation.
         class FakeEditor:
             def __init__(self, text):
                 self.text = text
@@ -1518,28 +1519,114 @@ class LearningWorkspaceTests(unittest.TestCase):
         class FakeTabs:
             def __init__(self):
                 self.current = "new-tab"
+                self.selections = []
 
-            def select(self):
+            def select(self, tab=None):
+                if tab is not None:
+                    self.current = tab
+                    self.selections.append(tab)
                 return self.current
 
+            def tabs(self):
+                return ("old-tab", "new-tab")
+
         panel = object.__new__(LearningWorkspacePanel)
-        first_editor = FakeEditor("unsaved draft")
-        document = SimpleNamespace(text="saved text")
-        panel.states_by_tab = {"old-tab": {"editor": first_editor, "document": document}}
+        panel.tk = SimpleNamespace(TclError=RuntimeError)
+        panel.shell = SimpleNamespace(winfo_exists=lambda: True)
+        panel.active_root = self.root
+        panel.roots = [self.root]
+        panel.scope_var = SimpleNamespace(get=lambda: scope)
+        panel.selection_mode_var = SimpleNamespace(get=lambda: False)
+        panel.tree = SimpleNamespace(selection=lambda: ())
+        panel.path_by_iid = {}
         panel.editor_tabs = FakeTabs()
         panel._last_editor_tab = "old-tab"
         panel._tab_switching = False
-        panel.messagebox = SimpleNamespace(askyesnocancel=lambda *args, **kwargs: None)
+        panel._confirming_pending_changes = False
+        panel.database_panels = {}
+        panel.step_views = {}
+        panel.states_by_tab = {}
+        panel.documents = {}
+        for tab, filename, saved_text, draft in (
+            ("old-tab", "old.json", "saved text", "unsaved draft"),
+            ("new-tab", "new.json", "other text", "other text"),
+        ):
+            document = SimpleNamespace(
+                root=self.root, path=self.root / filename, text=saved_text, snapshot="original",
+            )
+            state = {
+                "tab": tab, "document": document, "editor": FakeEditor(draft),
+                "draft_revision": 0, "validation": SimpleNamespace(set=Mock()),
+            }
+            panel.states_by_tab[tab] = state
+            panel.documents[panel._key(document.path)] = state
+        prompt = Mock(return_value=None)
+        panel.messagebox = SimpleNamespace(askyesnocancel=prompt)
         panel._parent = lambda: None
-        restored = []
-        panel._restore_editor_tab = restored.append
+        panel._set_status = Mock()
+        panel._record_draft_step = Mock()
+        panel._record_step = Mock()
+        panel._sync_dirty = Mock()
+        panel._update_controls = Mock()
+        panel._steps_api = lambda: SimpleNamespace(text_snapshots=lambda *_args, **_kwargs: ("before", "after"))
+        panel.editor_path_var = SimpleNamespace(set=Mock())
+        panel.path_var = SimpleNamespace(set=Mock())
+        return panel, prompt
+
+    def test_unsaved_tab_cancel_keeps_draft_and_restores_previous_tab(self):
+        panel, prompt = self._registered_tab_switch_panel()
+        first_editor = panel.states_by_tab["old-tab"]["editor"]
+        restored = panel.editor_tabs.selections
 
         panel._editor_tab_changed()
 
+        prompt.assert_called_once_with(
+            "Unsaved learning data",
+            "Switch editor tabs? Yes saves this file; No keeps its unsaved draft in the current tab; Cancel stays here.",
+            parent=None, default="cancel",
+        )
         self.assertEqual(first_editor.text, "unsaved draft")
         self.assertEqual(restored, ["old-tab"])
         self.assertEqual(panel._last_editor_tab, "old-tab")
+        panel._record_step.assert_not_called()
 
+    def test_same_root_tab_confirmation_rejects_changed_draft(self):
+        panel, prompt = self._registered_tab_switch_panel(scope="Current root")
+        editor = panel.states_by_tab["old-tab"]["editor"]
+
+        def change_draft(*_args, **_kwargs):
+            editor.text = "newer draft"
+            return True
+
+        prompt.side_effect = change_draft
+        with patch.object(workspace_api, "save_document") as save:
+            panel._editor_tab_changed()
+        prompt.assert_called_once()
+        save.assert_not_called()
+        panel._record_step.assert_not_called()
+        self.assertEqual(editor.text, "newer draft")
+        self.assertEqual(panel.editor_tabs.select(), "old-tab")
+        self.assertEqual(panel._last_editor_tab, "old-tab")
+
+    def test_same_root_tab_confirmation_saves_unchanged_draft_and_switches(self):
+        panel, prompt = self._registered_tab_switch_panel(scope="Current root")
+        state = panel.states_by_tab["old-tab"]
+        document = state["document"]
+        saved = SimpleNamespace(
+            root=self.root, path=document.path, text="unsaved draft", snapshot="saved", backup_path=None,
+        )
+        prompt.return_value = True
+        with patch.object(workspace_api, "save_document", return_value=saved) as save:
+            panel._editor_tab_changed()
+        prompt.assert_called_once()
+        save.assert_called_once_with(self.root, document, "unsaved draft")
+        panel._record_step.assert_called_once_with(
+            "save_text", self.root, "old.json", "before", "after", scope="saved", count=1,
+        )
+        self.assertIs(state["document"], saved)
+        state["validation"].set.assert_called_once()
+        self.assertEqual(panel.editor_tabs.select(), "new-tab")
+        self.assertEqual(panel._last_editor_tab, "new-tab")
     def test_close_or_page_leave_cancel_preserves_multiple_drafts(self):
         class FakeEditor:
             def __init__(self, text):

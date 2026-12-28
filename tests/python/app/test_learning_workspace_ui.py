@@ -3037,6 +3037,290 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                         panel.refresh_tree.assert_not_called()
                         panel.tree.selection_set.assert_not_called()
 
+    # OpenAI-Codex_SourceCode02: register real tab controllers without building Tk widgets.
+    def _tab_transaction_panel(self, directory):
+        panel, first, second, _old_iid, _target, source, editor, document = (
+            self._two_root_switch_panel(directory)
+        )
+        panel.ttk = FakeToolkit
+        panel.editor_path_var = FakeVariable()
+        panel.messagebox = SimpleNamespace(askyesnocancel=Mock(return_value=False))
+        panel._tab_switching = False
+        panel._record_step = Mock()
+        panel.step_views = {}
+        panel.database_panels = {}
+        panel.states_by_tab = {}
+        tabs = {}
+        second_source = second / "target.json"
+        second_source.write_text("{}", encoding="utf-8")
+        editor.name = ".tab-source-text"
+        second_editor = FakeText()
+        second_editor.name = ".tab-target-text"
+        second_editor.insert("1.0", "{}")
+        second_document = workspace.open_document(second, second_source)
+        panel.documents = {}
+        for root, path, text_editor, text_document in (
+            (first, source, editor, document),
+            (second, second_source, second_editor, second_document),
+        ):
+            panel.editor_tabs.add(text_editor)
+            tab = str(text_editor)
+            state = {"document": text_document, "editor": text_editor, "tab": tab,
+                     "validation": FakeVariable(), "dirty": root == first,
+                     "draft_step_before": text_editor.get()}
+            panel.documents[panel._key(path)] = state
+            panel.states_by_tab[tab] = state
+            tabs[root, "text"] = tab
+
+        # Only widget construction is bypassed; tab identity and root ownership are real.
+        with (patch.object(database_ui.LearningDatabaseEditor, "_build"),
+              patch.object(database_ui.LearningDatabaseEditor, "refresh_rows"),
+              patch.object(steps_ui.LearningStepsView, "_build"),
+              patch.object(steps_ui.LearningStepsView, "refresh")):
+            for root in (first, second):
+                path = root / "data.sqlite3"
+                database = store.create_database(root, path)
+                db_panel = database_ui.LearningDatabaseEditor(panel, root, path, database, Mock())
+                panel.database_panels[panel._key(path)] = db_panel
+                tabs[root, "database"] = db_panel.tab
+                game_id = store.game_identity(root)
+                steps_view = steps_ui.LearningStepsView(panel, root, game_id, None)
+                panel.step_views[game_id] = steps_view
+                tabs[root, "steps"] = steps_view.tab
+        return panel, first, second, source, editor, tabs
+
+    # OpenAI-Codex_SourceCode02: enter through the notebook event, not a switch helper.
+    def test_registered_tab_switch_commits_only_after_the_current_root_scan(self):
+        for old_kind, target_kind in (
+            ("text", "text"), ("text", "database"), ("text", "steps"),
+            ("database", "text"), ("steps", "database"),
+        ):
+            with self.subTest(old=old_kind, target=target_kind), tempfile.TemporaryDirectory() as directory:
+                panel, first, second, source, editor, tabs = self._tab_transaction_panel(directory)
+                old_tab, target_tab = tabs[first, old_kind], tabs[second, target_kind]
+                panel.editor_tabs.select(old_tab)
+                panel._last_editor_tab = old_tab
+                old_paths = panel.path_by_iid
+                old_rows = panel.tree.get_children("")
+                old_selection, old_focus = panel.tree.selection(), panel.tree.focus()
+                old_state = panel.documents[panel._key(source)]
+                draft = editor.get()
+                disk = {Path(key): Path(key).read_bytes() for key in panel.database_panels}
+                disk[source] = source.read_bytes()
+                pending = []
+
+                def defer(*, target, args, daemon):
+                    return SimpleNamespace(start=lambda: pending.append(lambda: target(*args)))
+
+                with (patch.object(workspace_ui, "Thread", side_effect=defer) as worker,
+                      patch.object(workspace_ui, "_scan_workspace_tree",
+                                   wraps=workspace_ui._scan_workspace_tree) as scan):
+                    panel.editor_tabs.select(target_tab)
+                    panel._editor_tab_changed()
+                    self.assertTrue(panel.tree_refresh_in_progress)
+                    worker.assert_called_once()
+                    scan.assert_not_called()
+                    self.assertEqual(panel.editor_tabs.select(), old_tab)
+                    self.assertEqual(panel.active_root, first)
+                    self.assertIs(panel.path_by_iid, old_paths)
+                    self.assertEqual(panel.tree.get_children(""), old_rows)
+                    self.assertEqual(panel.tree.selection(), old_selection)
+                    self.assertEqual(panel.tree.focus(), old_focus)
+                    self.assertIs(panel.documents[panel._key(source)], old_state)
+                    self.assertEqual(editor.get(), draft)
+                    panel._record_step.assert_not_called()
+
+                    pending.pop()()
+                    scan.assert_called_once()
+                    self.assertEqual(scan.call_args.args[0], (second,))
+                    panel.shell.run_next_timer()
+
+                self.assertFalse(panel.tree_refresh_in_progress)
+                self.assertEqual(panel.editor_tabs.select(), target_tab)
+                self.assertEqual(panel.active_root, second)
+                self.assertEqual(panel.path_var.get(), str(second))
+                expected_path = {"text": second / "target.json", "database": second / "data.sqlite3",
+                                 "steps": second}[target_kind]
+                expected_view = (second, expected_path, target_kind == "steps")
+                self.assertEqual(panel._selected_views(), (expected_view,))
+                self.assertEqual(panel.path_by_iid[panel.tree.focus()], expected_view)
+                # OpenAI-Codex_SourceCode02: both roots remain visible; only the active root is scanned.
+                root_ids = tuple(panel.root_iid_by_path[panel._key(root)] for root in (first, second))
+                self.assertEqual(panel.tree.get_children(""), root_ids)
+                for root, iid in zip((first, second), root_ids):
+                    self.assertEqual(panel.path_by_iid[iid], (root, root, True))
+                self.assertEqual(panel.tree.get_children(root_ids[0]), ())
+                self.assertTrue(panel.tree.get_children(root_ids[1]))
+                items = tuple(view for view in panel.path_by_iid.values() if view[1] != view[0])
+                self.assertTrue(items)
+                self.assertTrue(all(view[0] == second for view in items))
+                if target_kind != "steps":
+                    self.assertIn(expected_view, items)
+                self.assertIs(panel.documents[panel._key(source)], old_state)
+                self.assertEqual(editor.get(), draft)
+                for path, contents in disk.items():
+                    self.assertEqual(path.read_bytes(), contents)
+                panel._record_step.assert_not_called()
+
+    def test_registered_tab_switch_rejects_late_or_failed_publication(self):
+        for reason in ("cancel", "target_closed", "old_edited", "target_edited", "source_row_changed", "target_row_changed",
+                       "source_row_opened", "target_row_opened", "publish_error"):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                panel, first, second, source, editor, tabs = self._tab_transaction_panel(directory)
+                source_row = reason.startswith("source_row_")
+                row_case = source_row or reason.startswith("target_row_")
+                old_kind = "database" if source_row else "text"
+                target_kind = "text" if source_row or reason == "target_edited" else "database"
+                old_tab, target_tab = tabs[first, old_kind], tabs[second, target_kind]
+                panel.editor_tabs.select(old_tab)
+                panel._last_editor_tab = old_tab
+                old_paths = panel.path_by_iid
+                old_rows = panel.tree.get_children("")
+                old_selection, old_focus = panel.tree.selection(), panel.tree.focus()
+                old_state = panel.documents[panel._key(source)]
+                row_text, row_dialog = FakeVariable("draft"), FakeDialog()
+                if row_case:
+                    row_root = first if source_row else second
+                    db = panel.database_panels[panel._key(row_root / "data.sqlite3")]
+                    row_reader = lambda: (row_text.get(),)
+                    if reason.endswith("_changed"):
+                        db._row_dialog = row_dialog
+                        db._row_draft_fields = row_reader
+                        db._row_draft_baseline = (row_dialog, row_reader, ("",))
+                    else:
+                        self.assertEqual(db._row_form_snapshot(), (None, None))
+                pending, injected = [], []
+                set_children = panel.tree.set_children
+
+                def defer(*, target, args, daemon):
+                    return SimpleNamespace(start=lambda: pending.append(lambda: target(*args)))
+
+                def fail_once(parent, *children):
+                    set_children(parent, *children)
+                    if not injected:
+                        injected.append(True)
+                        raise RuntimeError("Synthetic tab publication failure")
+
+                with (patch.object(workspace_ui, "Thread", side_effect=defer),
+                      patch.object(panel.tree, "set_children", side_effect=fail_once)
+                      if reason == "publish_error" else patch.object(panel.tree, "set_children", wraps=set_children)):
+                    panel.editor_tabs.select(target_tab)
+                    panel._editor_tab_changed()
+                    self.assertTrue(panel.tree_refresh_in_progress)
+                    _delay, late_poll = next(iter(panel.shell.timers.values()))
+                    pending.pop()()  # The result is ready but has not been published.
+                    if reason == "cancel":
+                        panel._escape_tree_refresh(SimpleNamespace(widget=panel.tree))
+                    elif reason == "target_closed":
+                        panel.editor_tabs.forget(target_tab)
+                    elif reason == "old_edited":
+                        editor.insert("end", " ")
+                    elif reason == "target_edited":
+                        # OpenAI-Codex_SourceCode02: reject edits even without a revision update.
+                        target_state = panel.states_by_tab[target_tab]
+                        target_editor = target_state["editor"]
+                        target_before = target_editor.get()
+                        target_revision = target_state.get("draft_revision", 0)
+                        target_editor.insert("end", " ")
+                    elif row_case:
+                        if reason.endswith("_opened"):
+                            db._row_dialog = row_dialog
+                            db._row_draft_fields = row_reader
+                            db._row_draft_baseline = (row_dialog, row_reader, ("",))
+                        row_text.set("new row draft")
+                    expected_draft = editor.get()
+                    panel.shell.run_next_timer()
+                    late_poll()  # A previously dispatched callback must not change newer state.
+
+                self.assertFalse(panel.tree_refresh_in_progress)
+                self.assertEqual(injected, [True] if reason == "publish_error" else [])
+                self.assertEqual(panel.active_root, first)
+                self.assertEqual(panel.editor_tabs.select(), old_tab)
+                self.assertEqual(target_tab in panel.editor_tabs.tabs(), reason != "target_closed")
+                self.assertIs(panel.path_by_iid, old_paths)
+                self.assertEqual(panel.tree.get_children(""), old_rows)
+                self.assertEqual(panel.tree.selection(), old_selection)
+                self.assertEqual(panel.tree.focus(), old_focus)
+                self.assertIs(panel.documents[panel._key(source)], old_state)
+                self.assertEqual(editor.get(), expected_draft)
+                if reason == "target_edited":
+                    self.assertIs(panel.states_by_tab[target_tab], target_state)
+                    self.assertEqual(target_before, "{}")
+                    self.assertEqual(target_editor.get(), target_before + " ")
+                    self.assertEqual(target_state.get("draft_revision", 0), target_revision)
+                    self.assertEqual((second / "target.json").read_bytes(), b"{}")
+                if row_case:
+                    self.assertIs(db._row_dialog, row_dialog)
+                    self.assertEqual(db._row_form_snapshot(), (row_dialog, ("new row draft",)))
+                    self.assertTrue(db.has_unsaved_row_draft())
+                self.assertEqual(source.read_bytes(), b"{}")
+                panel._record_step.assert_not_called()
+
+    # OpenAI-Codex_SourceCode02: a later user selection owns the notebook.
+    def test_registered_tab_switch_declined_or_changed_during_confirmation_never_starts(self):
+        for reason in ("cancel", "edit", "target_closed", "third_tab"):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                panel, first, second, source, editor, tabs = self._tab_transaction_panel(directory)
+                old_tab, target_tab = tabs[first, "text"], tabs[second, "steps"]
+                third_tab = tabs[first, "steps"]
+                panel.editor_tabs.select(old_tab)
+                panel._last_editor_tab = old_tab
+                paths = panel.path_by_iid
+
+                def answer(*_args, **options):
+                    self.assertEqual(options["default"], "cancel")
+                    if reason == "edit":
+                        editor.insert("end", " ")
+                    elif reason == "target_closed":
+                        panel.editor_tabs.forget(target_tab)
+                    elif reason == "third_tab":
+                        panel.editor_tabs.select(third_tab)
+                    return None if reason == "cancel" else False
+
+                panel.messagebox.askyesnocancel = answer
+                with patch.object(workspace_ui, "Thread") as worker:
+                    panel.editor_tabs.select(target_tab)
+                    panel._editor_tab_changed()
+                    if reason == "third_tab":
+                        self.assertEqual(panel.editor_tabs.select(), third_tab)
+                        panel.messagebox.askyesnocancel = Mock(return_value=False)
+                        panel._editor_tab_changed()  # Deliver the later notebook event.
+                    worker.assert_not_called()
+                self.assertFalse(panel.tree_refresh_in_progress)
+                self.assertEqual(panel.editor_tabs.select(), third_tab if reason == "third_tab" else old_tab)
+                if reason == "third_tab":
+                    self.assertEqual(panel._last_editor_tab, third_tab)
+                self.assertEqual(panel.active_root, first)
+                self.assertIs(panel.path_by_iid, paths)
+                self.assertEqual(editor.get(), '{"draft": true}' + (" " if reason == "edit" else ""))
+                self.assertEqual(source.read_bytes(), b"{}")
+                panel._record_step.assert_not_called()
+
+
+    def test_registered_tabs_in_same_root_or_all_roots_need_no_new_scan(self):
+        for scope, same_root in (("Current root", True), ("All open roots", False)):
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as directory:
+                panel, first, second, source, editor, tabs = self._tab_transaction_panel(directory)
+                panel.scope_var.set(scope)
+                old_tab = tabs[first, "text"]
+                target_root = first if same_root else second
+                target_tab = tabs[target_root, "steps"]
+                panel.editor_tabs.select(old_tab)
+                panel._last_editor_tab = old_tab
+                paths = panel.path_by_iid
+                draft = editor.get()
+                with (patch.object(workspace_ui, "Thread") as worker,
+                      patch.object(workspace_ui, "_scan_workspace_tree") as scan):
+                    panel.editor_tabs.select(target_tab)
+                    panel._editor_tab_changed()
+                    worker.assert_not_called()
+                    scan.assert_not_called()
+                self.assertEqual(panel.editor_tabs.select(), target_tab)
+                self.assertEqual(panel.active_root, target_root)
+                self.assertIs(panel.path_by_iid, paths)
+                self.assertEqual(editor.get(), draft)
+                self.assertEqual(source.read_bytes(), b"{}")
+                panel._record_step.assert_not_called()
     def test_programmatic_cross_root_selection_still_publishes_synchronously(self):
         with tempfile.TemporaryDirectory() as directory:
             panel, _first, second, _old_iid, target_iid, *_ = self._two_root_switch_panel(directory)

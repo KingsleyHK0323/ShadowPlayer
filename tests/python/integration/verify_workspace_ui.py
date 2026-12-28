@@ -458,6 +458,190 @@ def _read_synthetic_workspace(root_path):
             state.finished.set()
 
 
+# OpenAI-Codex_SourceCode05: the worker receives no Tk objects.
+_workspace_tab_probe = None
+
+
+def _scan_synthetic_tab(roots, options, **kwargs):
+    from threading import get_ident
+
+    probe = _workspace_tab_probe
+    require(probe is not None, "workspace_tab_probe_missing")
+    try:
+        roots = tuple(roots)
+        probe.calls.append(roots)
+        require(get_ident() != probe.ui_thread and roots == (probe.target_root,)
+                and len(probe.calls) == 1, "workspace_tab_worker_invalid")
+        probe.entered.set()
+        require(probe.release.wait(2.0), "workspace_tab_release_timeout")
+        return probe.real_scan(roots, options, **kwargs)
+    except Exception:
+        probe.failed = True
+        raise
+    finally:
+        probe.finished.set()
+
+
+def verify_workspace_open_tab_switch(root, panel, documents, history, protected):
+    """Check a real Current root tab transition while its synthetic scan is parked."""
+    from threading import Event, get_ident
+    from types import SimpleNamespace
+    import tkinter as tk
+
+    from shadowplayer_worker.app import learning_workspace_ui
+
+    global _workspace_tab_probe
+    first, second = documents
+    initial_root, _, initial_state, _, _ = second
+    target_root, _, target_state, _, _ = first
+    protected_root, protected_path, protected_state, protected_game, draft_text, saved_text = protected
+    deadline = time.monotonic() + 3.0
+
+    def await_tk(predicate, marker):
+        done = tk.BooleanVar(master=root, value=False)
+        timer = failure = None
+
+        def poll():
+            nonlocal timer, failure
+            timer = None
+            try:
+                require(time.monotonic() < deadline, marker)
+                if predicate():
+                    done.set(True)
+                else:
+                    timer = root.after(25, poll)
+            except Exception as error:
+                failure = error
+                done.set(True)
+
+        def on_destroy(event):
+            if event.widget is root:
+                done.set(True)
+
+        binding = root.bind("<Destroy>", on_destroy, add="+")
+        timer = root.after(0, poll)
+        try:
+            root.wait_variable(done)
+        finally:
+            try:
+                if timer is not None:
+                    root.after_cancel(timer)
+                root.unbind("<Destroy>", binding)
+            except tk.TclError:
+                pass
+            poll = done = None
+        require(root.winfo_exists(), "workspace_tab_root_destroyed")
+        if failure is not None:
+            raise failure
+
+    def selected(document):
+        game_root, _path, state, _game, _text = document
+        return (panel._current_state() is state and panel.editor_tabs.select() == state["tab"]
+                and panel.active_root == game_root and not panel.tree_refresh_in_progress)
+
+    # OpenAI-Codex_SourceCode05: the current filter must expose both JSON and JSONL files.
+    require(_workspace_tab_probe is None and panel._tree_scan_options() == ("", "all", "name", "Current root")
+            and not panel.selection_mode_var.get() and selected(second) and root.grab_current() is None,
+            "workspace_tab_fixture_not_ready")
+    require(protected_root == target_root and protected_state is not target_state
+            and protected_state["tab"] in panel.editor_tabs.tabs()
+            and panel.documents.get(panel._key(protected_path)) is protected_state
+            and protected_state["document"].root == protected_root
+            and protected_state["document"].path == protected_path
+            and panel._is_dirty(protected_state) and panel._editor_text(protected_state) == draft_text
+            and protected_path.read_bytes() == saved_text.encode("utf-8"),
+            "workspace_tab_dirty_fixture_missing")
+    for game_root, path, state, _game, text in documents:
+        require(panel.documents.get(panel._key(path)) is state and state["tab"] in panel.editor_tabs.tabs()
+                and state["document"].root == game_root and state["document"].path == path
+                and not panel._is_dirty(state) and panel._editor_text(state) == text
+                and path.read_bytes() == text.encode("utf-8"), "workspace_tab_document_not_clean")
+
+    def snapshot():
+        tracked = tuple((_game_root, path, state, game) for _game_root, path, state, game, _text in documents)
+        tracked += ((protected_root, protected_path, protected_state, protected_game),)
+        return tuple(
+            (id(panel.documents.get(panel._key(path))), id(state), id(state["document"]),
+             panel._editor_text(state), panel._is_dirty(state), path.read_bytes(), tuple(history.for_game(game)))
+            for _game_root, path, state, game in tracked
+        )
+
+    before = snapshot()
+    old_paths = panel.path_by_iid
+    old_selection, old_focus = panel.tree.selection(), panel.tree.focus()
+    probe = SimpleNamespace(
+        ui_thread=get_ident(), target_root=target_root, real_scan=learning_workspace_ui._scan_workspace_tree,
+        entered=Event(), release=Event(), finished=Event(), calls=[], failed=False,
+    )
+    pulses = []
+    pulse_timer = None
+    pulse_done = Event()
+    pulse_failed = False
+
+    def pulse():
+        nonlocal pulse_timer, pulse_failed
+        pulse_timer = None
+        try:
+            pulses.append(
+                panel._current_state() is initial_state and panel.active_root == initial_root
+                and panel.editor_tabs.select() == initial_state["tab"]
+                and panel.path_by_iid is old_paths and panel.tree.selection() == old_selection
+                and panel.tree.focus() == old_focus and root.grab_current() is None
+                and not probe.finished.is_set() and not probe.release.is_set() and snapshot() == before
+            )
+            if len(pulses) == 2:
+                pulse_done.set()
+            else:
+                pulse_timer = root.after(25, pulse)
+        except Exception:
+            pulse_failed = True
+            pulse_done.set()
+
+    def committed(document):
+        game_root, path, _state, _game, _text = document
+        return selected(document) and panel._selected_view() == (game_root, path, False)
+
+    completed = False
+    _workspace_tab_probe = probe
+    try:
+        with patch.object(learning_workspace_ui, "_scan_workspace_tree", new=_scan_synthetic_tab):
+            panel.editor_tabs.select(target_state["tab"])
+            await_tk(lambda: probe.entered.is_set() or probe.failed, "workspace_tab_worker_not_started")
+            require(probe.entered.is_set() and not probe.failed, "workspace_tab_worker_invalid")
+            pulse_timer = root.after(0, pulse)
+            try:
+                await_tk(pulse_done.is_set, "workspace_tab_heartbeat_timeout")
+                require(not pulse_failed and pulses == [True, True] and snapshot() == before
+                        and probe.calls == [(target_root,)], "workspace_tab_pending_changed")
+            finally:
+                if pulse_timer is not None:
+                    root.after_cancel(pulse_timer)
+                    pulse_timer = None
+                probe.release.set()
+            await_tk(lambda: probe.finished.is_set() and committed(first), "workspace_tab_commit_timeout")
+            require(not probe.failed and probe.calls == [(target_root,)] and snapshot() == before,
+                    "workspace_tab_commit_changed_data")
+
+        panel.editor_tabs.select(initial_state["tab"])
+        await_tk(lambda: committed(second), "workspace_tab_return_timeout")
+        require(snapshot() == before and panel.scope_var.get() == "Current root"
+                and root.grab_current() is None, "workspace_tab_return_changed_data")
+        completed = True
+    finally:
+        probe.release.set()
+        try:
+            if pulse_timer is not None:
+                root.after_cancel(pulse_timer)
+            if not completed and root.winfo_exists() and time.monotonic() < deadline:
+                await_tk(lambda: (not probe.entered.is_set() or probe.finished.is_set())
+                         and not panel.tree_refresh_in_progress, "workspace_tab_cleanup_timeout")
+                if not selected(second) and initial_state["tab"] in panel.editor_tabs.tabs():
+                    panel.editor_tabs.select(initial_state["tab"])
+                    await_tk(lambda: selected(second), "workspace_tab_cleanup_restore_timeout")
+        finally:
+            _workspace_tab_probe = None
+
+
 def verify_workspace_responsive_analysis(root, panel, root_path, other_root, file_path, state, history, game_id):
     """Exercise the real workspace button with a parked read and a later successful read."""
     from threading import Event, get_ident
@@ -2593,6 +2777,13 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         require(
             not dialogs.unsaved_answers,
             "dirty_editor_switch_did_not_use_expected_cancel_answer",
+        )
+
+        # OpenAI-Codex_SourceCode05: switch the already-open documents without selecting tree roots.
+        verify_workspace_open_tab_switch(
+            root, panel, ((root_a, file_json, state_json, game_a, profile_text),
+                          (root_b, file_b, state_b, game_b, second_game_text)), history,
+            (root_a, file_a, state_a, game_a, second_text, first_text),
         )
 
         workspace = learning_workspace_ui.workspace
