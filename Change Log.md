@@ -3,7 +3,7 @@
 ## Snapshot 1.1.1 — Unpublished source-development candidate
 
 - Target fresh Windows installation and automatic replacement of recognized same-account versions, including 1.1.0. Published 1.1.0 Setup and MSI remain fresh-only. The candidate does not require a separate 1.1.0 upgrade package.
-- Plan first-use cleanup of recognized current-account ShadowPlayer-owned data only when retention is declined. Back up before installation. Successful cleanup creates no automatic backup; workspaces, exports, other accounts and installer caches remain outside its scope.
+- Plan first-use cleanup of recognized current-account ShadowPlayer-owned data only when retention is declined. Recognize three historical notice versions and a revoked decision. Leave unknown state unchanged for review. Back up before installation. Workspaces, exports, other accounts and installer caches remain outside the cleanup scope.
 - Require verified historical MSI archives and the published 1.1.0 EXE/MSI identities for upgrade validation. Full acceptance remains pending. AI assist remains Coming soon. <!-- OpenAI-Codex_snapshot111_docs -->
 
 
@@ -14,7 +14,8 @@
 - Expose target and measured analysis rates separately. Custom targets accept 30–360 Hz with full-frame analysis no higher than key sampling.
 - Add the native Slint information view and a bounded, on-demand Python engine bridge. The candidate package stages the native desktop, engine and Practice helper with third-party notices.
 - Add local single-frame bar and digit readback controls with user-selected regions, explicit sample confirmation and mask checks. Compilation and human acceptance remain pending.
-- Plan hosted Windows and Linux package, install and self-check validation. Physical devices, external games, published-installer upgrades and full acceptance remain unverified. <!-- OpenAI-Codex_native111_packdocs -->
+- Refine Home guidance and practice controls for the 12-sample, stop, train, imitate and export sequence. Adjust keyboard focus visibility and navigation.
+- Plan hosted Windows and Linux package, install and self-check validation. Published-installer upgrades, human use, physical devices, high-frequency measurements and full acceptance remain unverified. <!-- OpenAI-Codex_native111_packdocs -->
 
 ## 2026-12-28 — Snapshot Version 1.1.0
 

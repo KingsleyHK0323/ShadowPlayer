@@ -901,27 +901,35 @@ class NoticeStagingTests(unittest.TestCase):
                     )
             self.assertFalse((runner_temp / prepare_bundle.NOTICE_STAGE_NAME).exists())
 
+    # OpenAI-Codex_native111_package_contract: resolve synthetic roots before constructing inputs.
     def test_cargo_hardlink_is_copied_but_linked_notice_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
-            runner = Path(temporary) / "runner"
+            runner = Path(temporary).resolve(strict=True) / "runner"
             payload = runner / "ShadowPlayerDist" / stage_bundle.DIST_NAME
             payload.mkdir(parents=True)
             (payload / "ShadowPlayerEngine.exe").write_bytes(native_pe())
+            notice_source = runner / stage_bundle.NOTICE_STAGE_NAME / "ThirdPartyNotices"
+            notice_source.mkdir(parents=True)
+            (notice_source / "README.txt").write_bytes(b"notices")
             native = native_stage_inputs(runner)
             desktop = native["native_desktop"]
             os.link(desktop, desktop.with_name("cargo-artifact.exe"))
             stage_bundle.stage_payload(SOURCE_ROOT, runner, **native)
+            self.assertEqual((payload / "ThirdPartyNotices" / "README.txt").read_bytes(), b"notices")
             self.assertEqual((payload / "ShadowPlayer.exe").read_bytes(), native_pe())
             self.assertEqual((payload / "ShadowPlayer.exe").stat().st_nlink, 1)
         with tempfile.TemporaryDirectory() as temporary:
-            runner = Path(temporary) / "runner"
+            runner = Path(temporary).resolve(strict=True) / "runner"
             payload = runner / "ShadowPlayerDist" / stage_bundle.DIST_NAME
             payload.mkdir(parents=True)
             (payload / "ShadowPlayerEngine.exe").write_bytes(native_pe())
+            notice_source = runner / stage_bundle.NOTICE_STAGE_NAME / "ThirdPartyNotices"
+            notice_source.mkdir(parents=True)
+            (notice_source / "README.txt").write_bytes(b"notices")
             native = native_stage_inputs(runner)
             notices = native["native_notices"]
             os.link(notices, notices.with_name("linked-notices.txt"))
-            with self.assertRaises(stage_bundle.BundleStageError):
+            with self.assertRaisesRegex(stage_bundle.BundleStageError, "A native build input is not a bounded regular file"):
                 stage_bundle.stage_payload(SOURCE_ROOT, runner, **native)
 
     def test_native_notice_limit_is_separate_from_ordinary_notices(self):
@@ -938,7 +946,7 @@ class NoticeStagingTests(unittest.TestCase):
     def test_native_inputs_reject_wrong_identity_paths_and_formats_before_staging(self):
         for fault in ("digest", "uppercase", "path", "pe", "notice", "missing"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
+                root = Path(temporary).resolve(strict=True)
                 runner = root / "runner"
                 payload = runner / "ShadowPlayerDist" / stage_bundle.DIST_NAME
                 payload.mkdir(parents=True)
@@ -958,14 +966,22 @@ class NoticeStagingTests(unittest.TestCase):
                     native["native_notices_sha256"] = hashlib.sha256(b"not a notice\n").hexdigest()
                 else:
                     native["native_notices"] = None
-                with self.assertRaises(stage_bundle.BundleStageError):
+                message = {
+                    "digest": "The native build input does not match its SHA-256.",
+                    "uppercase": "The native build identity is missing or invalid.",
+                    "path": "The native build input is outside its fixed location.",
+                    "pe": "The native executable is not a PE file.",
+                    "notice": "The native notices have an invalid format.",
+                    "missing": "The native build identity is missing or invalid.",
+                }[fault]
+                with self.assertRaisesRegex(stage_bundle.BundleStageError, re.escape(message)):
                     stage_bundle.stage_payload(SOURCE_ROOT, runner, **native)
                 self.assertFalse((payload / "ShadowPlayer.exe").exists())
                 self.assertFalse((payload / "ThirdPartyNotices").exists())
 
     def test_stage_payload_copies_project_license_and_notice_directory_exclusively(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve(strict=True)
             runner_temp = root / "runner"
             payload = runner_temp / "ShadowPlayerDist" / "ShadowPlayer_1.1.1_x64"
             notice_source = runner_temp / stage_bundle.NOTICE_STAGE_NAME / "ThirdPartyNotices"
@@ -983,7 +999,7 @@ class NoticeStagingTests(unittest.TestCase):
             self.assertEqual((payload / "ShadowPlayer.exe").read_bytes(), native_pe())
             self.assertEqual((payload / "ThirdPartyNotices" / stage_bundle.NATIVE_NOTICE_NAME).read_bytes(),
                              native_notice())
-            with self.assertRaises(stage_bundle.BundleStageError):
+            with self.assertRaisesRegex(stage_bundle.BundleStageError, "The native desktop target already exists"):
                 stage_bundle.stage_payload(source_root, runner_temp, **native)
 
 

@@ -241,6 +241,10 @@ export component DeskWindow inherits Window {
             return reject;
         }
         VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
             spacing: 0px;
             Rectangle {
                 height: 56px;
@@ -281,15 +285,21 @@ export component DeskWindow inherits Window {
                     padding: 4px;
                     spacing: 4px;
                     Row {
-                    DeskButton { caption: Desk.tx("English (US)", "English (US)", "English (US)", "English (US)", "English (US)"); activated => { Desk.action("language", "0"); language_open = false; } }
-                    DeskButton { caption: Desk.tx("English (UK)", "English (UK)", "English (UK)", "English (UK)", "English (UK)"); activated => { Desk.action("language", "1"); language_open = false; } }
-                    DeskButton { caption: Desk.tx("Chinese (Hong Kong)", "Chinese (Hong Kong)", "繁體中文（香港）", "繁體中文（香港）", "繁體中文（香港）"); activated => { Desk.action("language", "2"); language_open = false; } }
+                    DeskButton { caption: Desk.tx("English (US)", "English (US)", "English (US)", "English (US)", "English (US)"); enabled: !root.language-save-wait; selected: Desk.lang == 0; activated => { root.choose_language(0); } }
+                    DeskButton { caption: Desk.tx("English (UK)", "English (UK)", "English (UK)", "English (UK)", "English (UK)"); enabled: !root.language-save-wait; selected: Desk.lang == 1; activated => { root.choose_language(1); } }
+                    DeskButton { caption: Desk.tx("Chinese (Hong Kong)", "Chinese (Hong Kong)", "繁體中文（香港）", "繁體中文（香港）", "繁體中文（香港）"); enabled: !root.language-save-wait; selected: Desk.lang == 2; activated => { root.choose_language(2); } }
                     }
                     Row {
-                    DeskButton { caption: Desk.tx("Chinese (Taiwan)", "Chinese (Taiwan)", "繁體中文（台灣）", "繁體中文（台灣）", "繁體中文（台灣）"); activated => { Desk.action("language", "3"); language_open = false; } }
-                    DeskButton { caption: Desk.tx("Chinese (Simplified)", "Chinese (Simplified)", "簡體中文", "簡體中文", "简体中文"); activated => { Desk.action("language", "4"); language_open = false; } }
+                    DeskButton { caption: Desk.tx("Chinese (Taiwan)", "Chinese (Taiwan)", "繁體中文（台灣）", "繁體中文（台灣）", "繁體中文（台灣）"); enabled: !root.language-save-wait; selected: Desk.lang == 3; activated => { root.choose_language(3); } }
+                    DeskButton { caption: Desk.tx("Chinese (Simplified)", "Chinese (Simplified)", "簡體中文", "簡體中文", "简体中文"); enabled: !root.language-save-wait; selected: Desk.lang == 4; activated => { root.choose_language(4); } }
                     }
                 }
+            }
+            if root.language_open && !Desk.confirming && root.language-save-wait: Text {
+                text: Desk.tx("Language preferences cannot be saved while the profile is busy or not ready. Try again when it is ready.", "Language preferences cannot be saved while the profile is busy or not ready. Try again when it is ready.", "帳戶設定忙碌或尚未就緒時無法儲存語言偏好。請在就緒後重試。", "帳戶設定忙碌或尚未就緒時無法儲存語言偏好。請在就緒後重試。", "账户设置忙碌或尚未就绪时无法保存语言偏好。请在就绪后重试。");
+                color: #ffca72;
+                font-size: 14px;
+                wrap: word-wrap;
             }
             if Desk.confirming: ConfirmationPage { vertical-stretch: 1; }
             if !Desk.confirming && !root.workspace-allowed: ConsentPage {
@@ -331,5 +341,17 @@ export component DeskWindow inherits Window {
     }
     init => { if (!Desk.confirming) { shell_focus.focus(); } }
     property <bool> language_open: false;
+    property <bool> language-save-wait: Desk.consented && Desk.remember-preferences &&
+        !Desk.reset-required && (!Desk.profile-ready || Desk.busy);
+    function choose_language(language: int) {
+        if (!root.language-save-wait) {
+            Desk.action("language", "\{language}");
+            if (Desk.consented && Desk.remember-preferences && Desk.profile-ready &&
+                !Desk.reset-required && !Desk.busy) {
+                Desk.action("preferences", Desk.preference-payload(true));
+            }
+            language_open = false;
+        }
+    }
 }
-// OpenAI-Codex_DesignFix01
+// OpenAI-Codex_HomeGuidance

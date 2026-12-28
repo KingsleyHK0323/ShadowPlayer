@@ -30,8 +30,9 @@ export component ConsentPage inherits Rectangle {
     scroll := ScrollView {
         width: parent.width;
         height: parent.height;
-        viewport-width: self.width;
-        viewport-height: max(self.height, content.preferred-height);
+        // OpenAI-Codex_native111_consent_surface: Use the current ScrollView content properties.
+        content-width: self.width;
+        content-height: max(self.height, content.preferred-height);
         content := VerticalLayout {
             width: scroll.width - 16px;
             padding: 16px;
@@ -104,11 +105,40 @@ export component ConsentPage inherits Rectangle {
                     selected: root.notice-open;
                     activated => { root.notice-open = !root.notice-open; }
                 }
-                if root.notice-open: Text {
-                    text: Desk.notice-text;
-                    color: #eef5fa;
-                    font-size: 14px;
-                    wrap: word-wrap;
+                if root.notice-open: VerticalLayout {
+                    spacing: 8px;
+                    SettingsText {
+                        text: Desk.tx("Select text with the mouse or keyboard. Press Ctrl+C to copy.", "Select text with the mouse or keyboard. Press Ctrl+C to copy.", "可用滑鼠或鍵盤選取文字，按 Ctrl+C 複製。", "使用滑鼠或鍵盤選取文字，按 Ctrl+C 複製。", "可用鼠标或键盘选择文字，按 Ctrl+C 复制。");
+                    }
+                    notice-panel := Rectangle {
+                        min-height: max(144px, notice-measure.preferred-height + 24px);
+                        preferred-height: self.min-height;
+                        background: #101a20;
+                        border-width: notice-input.has-focus ? 2px : 1px;
+                        border-color: notice-input.has-focus ? #8eeaf1 : #354650;
+                        border-radius: 5px;
+                        notice-measure := Text {
+                            width: parent.width - 24px;
+                            text: Desk.notice-text;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                            visible: false;
+                        }
+                        notice-input := TextInput {
+                            x: 12px;
+                            y: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height - 24px;
+                            text: Desk.notice-text;
+                            color: #eef5fa;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                            single-line: false;
+                            read-only: true;
+                            vertical-alignment: top;
+                            accessible-label: Desk.tx("Full notice", "Full notice", "完整告示", "完整告知", "完整告知");
+                        }
+                    }
                 }
                 CheckBox {
                     text: Desk.tx("I have read and agree to the terms and privacy notice", "I have read and agree to the terms and privacy notice", "我已閱讀並同意條款及私隱告示", "我已閱讀並同意條款及隱私告知", "我已阅读并同意条款及隐私告知");

@@ -10530,7 +10530,7 @@ class ScopeTests(unittest.TestCase):
                          "visual cancel", "stale visual", "workspace cancel", "stale workspace",
                          "import active", "import starts during notice", "import starts during learning",
                          "import starts during workspace", "workspace replaced during notice",
-                         "storage failed", "success"):
+                         "read only", "write denied", "storage failed", "success"):
             with self.subTest(scenario=scenario):
                 calls = []
                 draft = "unsaved synthetic draft"
@@ -10552,6 +10552,8 @@ class ScopeTests(unittest.TestCase):
                     "visual_projects": visual_projects,
                     "frame_search_page_revision": 4,
                     "linux_storage_disabled": False,
+                    "profile_read_only": scenario == "read only",
+                    "ensure_profile_write": Mock(return_value=scenario != "write denied"),
                     "root": root,
                     "tk": SimpleNamespace(TclError=RuntimeError),
                     "workspace_panel": workspace,
@@ -10641,6 +10643,8 @@ class ScopeTests(unittest.TestCase):
                     self.assertEqual(visual.examples, self._visual_checkpoint_rows(
                         "Menu" if scenario == "visual cancel" else "Edited",
                     ))
+                elif scenario in ("read only", "write denied"):
+                    self.assertEqual(calls, ["notice", "workspace"])
                 elif scenario in ("workspace cancel", "stale workspace", "import starts during workspace"):
                     self.assertEqual(calls, ["notice", "workspace"])
                 else:
@@ -10653,11 +10657,14 @@ class ScopeTests(unittest.TestCase):
                     namespace["close_app"].assert_called_once_with(skip_unsaved=True)
                 else:
                     namespace["close_app"].assert_not_called()
-                if scenario == "storage failed":
-                    namespace["invalidate_notice_decision"].assert_called_once_with(notice_path)
+                if scenario in ("storage failed", "read only", "write denied"):
                     namespace["messagebox"].showerror.assert_called_once()
                 else:
                     namespace["messagebox"].showerror.assert_not_called()
+                if scenario in ("storage failed", "success", "write denied"):
+                    namespace["ensure_profile_write"].assert_called_once_with()
+                else:
+                    namespace["ensure_profile_write"].assert_not_called()
                 if scenario not in ("storage failed", "success"):
                     namespace["invalidate_notice_decision"].assert_not_called()
                 self.assertEqual(namespace["close_confirmation_active"], [False])
@@ -16694,3 +16701,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_LinuxCore
 # Signature: OpenAI-Codex_SourceCode04
 # Signature: OpenAI-Codex_SourceCode05
+# Signature: OpenAI-Codex_native111_startup_qa

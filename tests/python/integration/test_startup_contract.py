@@ -14,7 +14,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 def _load_real_startup_modules():
@@ -136,21 +136,56 @@ class WindowsStartupContractTests(unittest.TestCase):
         with _guard_startup(
             modules, notice_response=(False, False), windows_factory=_forbid_windows_adapter,
         ) as guarded:
-            self.assertEqual(modules.entry_gui.main([]), 0)
+            with patch.object(sys, "argv", ["entry_gui"]):
+                self.assertEqual(modules.entry_gui.main(), 2)
+            # The console engine must reject implicit or unsupported launches.
+            for arguments in ([], ["--unsupported"], ["--native-engine", "--check"]):
+                with self.subTest(arguments=arguments):
+                    self.assertEqual(modules.entry_gui.main(arguments), 2)
+            guarded.startup_notice.assert_not_called()
+            guarded.user32_loader.assert_not_called()
+            guarded.path_reader.assert_not_called()
+            guarded.windows_adapter.assert_not_called()
             self.assertEqual(modules.scope_preview.main([]), 0)
-            self.assertEqual(modules.entry_gui.main(["--unsupported"]), 2)
 
-        self.assertEqual(guarded.startup_notice.call_count, 2)
-        self.assertEqual(guarded.path_reader.call_count, 2)
-        self.assertEqual(guarded.current_reader.call_count, 2)
+        self.assertEqual(guarded.startup_notice.call_count, 1)
+        self.assertEqual(guarded.path_reader.call_count, 1)
+        self.assertEqual(guarded.current_reader.call_count, 1)
         guarded.current_reader.assert_any_call(guarded.notice_path_token)
         guarded.decision_writer.assert_not_called()
         guarded.windows_adapter.assert_not_called()
         guarded.link_opener.assert_not_called()
         guarded.tk_constructor.assert_not_called()
         guarded.toplevel_constructor.assert_not_called()
-        self.assertEqual(guarded.user32_loader.call_count, 2)
-        self._assert_dpi_context_restored(modules, guarded.dpi.calls, 2)
+        self.assertEqual(guarded.user32_loader.call_count, 1)
+        self._assert_dpi_context_restored(modules, guarded.dpi.calls, 1)
+
+    def test_engine_routes_only_explicit_arguments_without_legacy_ui(self):
+        modules = self._load()
+        run_engine = Mock(return_value=7)
+        engine_module = SimpleNamespace(run_engine=run_engine)
+        with _guard_startup(
+            modules, notice_response=(False, False), windows_factory=_forbid_windows_adapter,
+        ) as guarded, patch.object(modules.scope_preview, "main", side_effect=_forbid_window) as legacy, \
+                patch.dict(sys.modules, {"shadowplayer_worker.app.native_engine": engine_module}), \
+                patch.object(modules.entry_gui, "_runtime_self_check", side_effect=(True, False)) as check:
+            self.assertEqual(modules.entry_gui.main(["--check"]), 0)
+            self.assertEqual(modules.entry_gui.main(["--self-check"]), 2)
+            run_engine.assert_not_called()
+            self.assertEqual(modules.entry_gui.main(["--native-engine"]), 7)
+            self.assertEqual(check.call_count, 2)
+            run_engine.assert_called_once_with()
+            legacy.assert_not_called()
+        guarded.startup_notice.assert_not_called()
+        guarded.path_reader.assert_not_called()
+        guarded.current_reader.assert_not_called()
+        guarded.decision_writer.assert_not_called()
+        guarded.user32_loader.assert_not_called()
+        guarded.windows_adapter.assert_not_called()
+        guarded.link_opener.assert_not_called()
+        guarded.tk_constructor.assert_not_called()
+        guarded.toplevel_constructor.assert_not_called()
+        self._assert_dpi_context_restored(modules, guarded.dpi.calls, 0)
 
     def test_unremembered_acceptance_stops_at_windows_constructor_seam(self):
         modules = self._load()
@@ -181,4 +216,4 @@ class WindowsStartupContractTests(unittest.TestCase):
         self._assert_dpi_context_restored(modules, guarded.dpi.calls, 1)
 
 
-# OpenAI-Codex
+# Signature: OpenAI-Codex_native111_startup_qa

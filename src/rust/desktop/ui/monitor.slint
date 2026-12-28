@@ -1,3 +1,4 @@
+// OpenAI-Codex_PracticeAccess
 // OpenAI-Codex_Design02
 // OpenAI-Codex_ReadbackUI
 // OpenAI-Codex_DesignFix02
@@ -56,7 +57,14 @@ export component MonitorPage inherits Rectangle {
     property <int> page-number: Desk.page;
     property <image> preview-frame: Desk.preview;
     changed preview-frame => { root.reset-reader-draft(); }
-    property <bool> reader-usable: root.permission && Desk.reading-ready && !Desk.busy && !Desk.confirming;
+    property <bool> selection-usable: root.permission && !Desk.busy && !Desk.confirming;
+    property <bool> reader-usable: root.selection-usable && Desk.reading-ready;
+    changed selection-usable => {
+        if (!root.selection-usable && root.selecting) {
+            root.selecting = false;
+            root.draft = false;
+        }
+    }
     changed page-number => { root.reset-reader-draft(); }
     changed reader-usable => { if (!root.reader-usable) { root.reset-reader-draft(); } }
     function reset-reader-draft() {
@@ -121,7 +129,7 @@ export component MonitorPage inherits Rectangle {
         root.draft = false;
     }
     function apply-selection() {
-        if (root.permission && root.draft && root.valid-box && (root.selection-kind == 1 || root.selection-kind == 2)) {
+        if (root.selection-usable && root.draft && root.valid-box && (root.selection-kind == 1 || root.selection-kind == 2)) {
             let left = floor(root.box-left);
             let top = floor(root.box-top);
             let width = floor(root.box-right - root.box-left);
@@ -132,7 +140,7 @@ export component MonitorPage inherits Rectangle {
         }
     }
     function center-selection() {
-        if (root.permission && root.selection-kind != 0) {
+        if (root.selection-usable && root.selection-kind != 0) {
             let iw = Desk.preview.width;
             let ih = Desk.preview.height;
             if (iw >= 2 && ih >= 2) {
@@ -145,7 +153,7 @@ export component MonitorPage inherits Rectangle {
         }
     }
     function nudge(dx: float, dy: float, resize: bool) {
-        if (root.permission && root.draft) {
+        if (root.selection-usable && root.draft) {
             let iw = Desk.preview.width;
             let ih = Desk.preview.height;
             if (resize) {
@@ -209,7 +217,7 @@ export component MonitorPage inherits Rectangle {
                     preview-box := Rectangle {
                         x: 0px; y: 0px;
                         width: root.width < 900px ? parent.width : max(1px, parent.width - 298px);
-                        height: root.width < 900px ? max(230px, min(root.width * 0.58, 420px)) : max(300px, root.height - 140px);
+                        height: root.width < 900px ? max(160px, min(root.height * 0.38, 300px)) : max(300px, root.height - 140px);
                         background: #101a21;
                         border-color: #26323b;
                         border-width: 1px;
@@ -250,7 +258,7 @@ export component MonitorPage inherits Rectangle {
                                 border-color: #8eeaf1;
                             }
                             drag-area := TouchArea {
-                                enabled: root.selection-kind != 0;
+                                enabled: root.selection-usable && root.selection-kind != 0;
                                 changed pressed => {
                                     if (drag-area.pressed && root.selection-kind != 0) {
                                         root.start-x = min(picture.image-w / 1px, max(0, drag-area.mouse-x / picture.scale-factor / 1px));
@@ -311,8 +319,7 @@ export component MonitorPage inherits Rectangle {
                                 label: Desk.tx("List sources", "List sources", "列出來源", "列出來源", "列出来源");
                                 invoke => { root.sources-open = !root.sources-open; if (root.sources-open) { Desk.action("sources", ""); } }
                             }
-                            if root.sources-open : ScrollView {
-                                height: min(180px, max(44px, Desk.sources.length * 48px));
+                            if root.sources-open : VerticalLayout {
                                 VerticalLayout {
                                     spacing: 4px;
                                     for source[index] in Desk.sources : DeskButton {
@@ -579,12 +586,12 @@ export component MonitorPage inherits Rectangle {
                                 spacing: 8px;
                                 DeskButton {
                                     label: Desk.tx("Select region", "Select region", "選取範圍", "選取範圍", "选择范围");
-                                    available: Desk.authorized;
+                                    available: root.selection-usable;
                                     invoke => { root.reset-reader-draft(); root.reset-selection(); root.selection-kind = 1; }
                                 }
                                 DeskButton {
                                     label: Desk.tx("Draw mask", "Draw mask", "繪製遮罩", "繪製遮罩", "绘制遮罩");
-                                    available: Desk.authorized;
+                                    available: root.selection-usable;
                                     invoke => { root.reset-reader-draft(); root.reset-selection(); root.selection-kind = 2; }
                                 }
                                 if root.selection-kind != 0 : Text {
@@ -595,6 +602,7 @@ export component MonitorPage inherits Rectangle {
                                 }
                                 if root.selection-kind == 1 || root.selection-kind == 2 : DeskButton {
                                     label: Desk.tx("Start with center box", "Start with centre box", "使用中央方框", "使用中央方框", "使用中央方框");
+                                    available: root.selection-usable;
                                     invoke => { root.center-selection(); }
                                 }
                                 if root.draft : VerticalLayout {
@@ -603,10 +611,12 @@ export component MonitorPage inherits Rectangle {
                                         spacing: 4px;
                                         DeskButton {
                                             label: Desk.tx("Left", "Left", "向左", "向左", "向左");
+                                            available: root.selection-usable;
                                             invoke => { root.nudge(-1, 0, false); }
                                         }
                                         DeskButton {
                                             label: Desk.tx("Right", "Right", "向右", "向右", "向右");
+                                            available: root.selection-usable;
                                             invoke => { root.nudge(1, 0, false); }
                                         }
                                     }
@@ -614,10 +624,12 @@ export component MonitorPage inherits Rectangle {
                                         spacing: 4px;
                                         DeskButton {
                                             label: Desk.tx("Up", "Up", "向上", "向上", "向上");
+                                            available: root.selection-usable;
                                             invoke => { root.nudge(0, -1, false); }
                                         }
                                         DeskButton {
                                             label: Desk.tx("Down", "Down", "向下", "向下", "向下");
+                                            available: root.selection-usable;
                                             invoke => { root.nudge(0, 1, false); }
                                         }
                                     }
@@ -625,17 +637,19 @@ export component MonitorPage inherits Rectangle {
                                         spacing: 4px;
                                         DeskButton {
                                             label: Desk.tx("Shrink", "Shrink", "縮小", "縮小", "缩小");
+                                            available: root.selection-usable;
                                             invoke => { root.nudge(-1, -1, true); }
                                         }
                                         DeskButton {
                                             label: Desk.tx("Grow", "Grow", "放大", "放大", "放大");
+                                            available: root.selection-usable;
                                             invoke => { root.nudge(1, 1, true); }
                                         }
                                     }
                                 }
                                 if root.selection-kind == 1 || root.selection-kind == 2 : DeskButton {
                                     label: Desk.tx("Apply selection", "Apply selection", "套用選區", "套用選區", "应用选区");
-                                    available: root.draft;
+                                    available: root.selection-usable && root.draft && root.valid-box;
                                     invoke => { root.apply-selection(); }
                                 }
                                 if root.selection-kind == 1 || root.selection-kind == 2 : DeskButton {

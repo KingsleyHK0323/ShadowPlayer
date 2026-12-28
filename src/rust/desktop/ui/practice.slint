@@ -1,3 +1,4 @@
+// OpenAI-Codex_PracticeAccess
 // OpenAI-Codex_Design02
 // OpenAI-Codex_DesignFix02
 import { Desk } from "state.slint";
@@ -260,6 +261,21 @@ export component PracticePage inherits Rectangle {
                 invoke => { root.release-input(); Desk.action("stop", ""); }
             }
         }
+        Text {
+            text: Desk.paused
+                ? Desk.tx("Paused", "Paused", "已暫停", "已暫停", "已暂停")
+                : root.inputs-open && Desk.running
+                    ? Desk.tx("Controls suspended while input devices are open", "Controls suspended while input devices are open", "輸入裝置面板開啟時控制已暫停", "輸入裝置面板開啟時控制已暫停", "输入设备面板打开时控制已暂停")
+                    : Desk.running
+                        ? Desk.tx("Running", "Running", "進行中", "進行中", "进行中")
+                        : Desk.trained
+                            ? Desk.tx("Training ready", "Training ready", "訓練已就緒", "訓練已就緒", "训练已就绪")
+                            : Desk.tx("Not trained", "Not trained", "尚未訓練", "尚未訓練", "尚未训练");
+            color: Desk.paused || (root.inputs-open && Desk.running) ? #ffce8d : #a8bbc5;
+            font-size: 15px;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
         ScrollView {
             VerticalLayout {
                 width: root.width - 32px;
@@ -272,9 +288,15 @@ export component PracticePage inherits Rectangle {
                     font-size: 14px;
                     wrap: word-wrap;
                 }
+                if root.teaching && root.selected(0) : Text {
+                    text: Desk.tx("Tab to the play area, then hold Left or Right.", "Tab to the play area, then hold Left or Right.", "按 Tab 聚焦遊戲區，再按住左右方向鍵。", "按 Tab 聚焦遊戲區，再按住左右方向鍵。", "按 Tab 聚焦游戏区，再按住左右方向键。");
+                    color: #a8bbc5;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
                 arena-focus := FocusScope {
                     accessible-label: Desk.tx("Signal Catch play area", "Signal Catch play area", "Signal Catch 遊戲區", "Signal Catch 遊戲區", "Signal Catch 游戏区");
-                    min-height: 180px;
+                    accessible-role: text;
                     height: min(max(root.width * 0.50, 180px), 400px);
                     changed has-focus => {
                         if (!arena-focus.has-focus) { root.clear-arena-input(); }
@@ -399,8 +421,7 @@ export component PracticePage inherits Rectangle {
                             font-size: 14px;
                             wrap: word-wrap;
                         }
-                        if Desk.devices.length > 0 : ScrollView {
-                            height: min(220px, Desk.devices.length * 50px);
+                        if Desk.devices.length > 0 : VerticalLayout {
                             VerticalLayout {
                                 width: root.width - 48px;
                                 spacing: 4px;
@@ -431,8 +452,7 @@ export component PracticePage inherits Rectangle {
                                 font-size: 14px;
                                 wrap: word-wrap;
                             }
-                            ScrollView {
-                                height: min(160px, Desk.devices.length * 50px);
+                            VerticalLayout {
                                 VerticalLayout {
                                     width: root.width - 48px;
                                     spacing: 4px;
@@ -544,18 +564,6 @@ export component PracticePage inherits Rectangle {
                     wrap: word-wrap;
                 }
                 Text {
-                    text: Desk.paused
-                        ? Desk.tx("Paused", "Paused", "已暫停", "已暫停", "已暂停")
-                        : Desk.running
-                            ? Desk.tx("Running", "Running", "進行中", "進行中", "进行中")
-                            : Desk.trained
-                                ? Desk.tx("Training ready", "Training ready", "訓練已就緒", "訓練已就緒", "训练已就绪")
-                                : Desk.tx("Not trained", "Not trained", "尚未訓練", "尚未訓練", "尚未训练");
-                    color: Desk.running && !Desk.paused ? #8eeaf1 : #a8bbc5;
-                    font-size: 15px;
-                    font-weight: 600;
-                }
-                Text {
                     text: Desk.status;
                     color: #a8bbc5;
                     font-size: 14px;
@@ -568,17 +576,18 @@ export component PracticePage inherits Rectangle {
                         if root.teaching : DeskButton {
                             primary: true;
                             label: Desk.tx("Teach", "Teach", "示範", "示範", "示范");
+                            available: !Desk.busy && !Desk.confirming && !Desk.running && !Desk.paused;
                             invoke => { root.release-input(); Desk.action("teach", ""); }
                         }
                         if !root.teaching : DeskButton {
                             primary: true;
                             label: Desk.tx("Imitate", "Imitate", "模仿", "模仿", "模仿");
-                            available: Desk.trained && !Desk.busy;
+                            available: Desk.trained && !Desk.busy && !Desk.confirming && !Desk.running && !Desk.paused;
                             invoke => { root.release-input(); Desk.action("imitate", ""); }
                         }
                         if root.teaching : DeskButton {
                             label: Desk.tx("Train", "Train", "訓練", "訓練", "训练");
-                            available: Desk.samples >= 12 && !Desk.busy;
+                            available: Desk.samples >= 12 && !Desk.busy && !Desk.confirming;
                             invoke => { root.release-input(); Desk.action("train", ""); }
                         }
                     }
@@ -589,7 +598,10 @@ export component PracticePage inherits Rectangle {
                             invoke => { root.release-input(); Desk.action("stop", ""); }
                         }
                         DeskButton {
-                            label: Desk.tx("Pause", "Pause", "暫停", "暫停", "暂停");
+                            label: Desk.paused
+                                ? Desk.tx("Resume", "Resume", "繼續", "繼續", "继续")
+                                : Desk.tx("Pause", "Pause", "暫停", "暫停", "暂停");
+                            available: (Desk.running || Desk.paused) && !Desk.busy && !Desk.confirming;
                             invoke => { root.release-input(); Desk.action("pause", ""); }
                         }
                     }

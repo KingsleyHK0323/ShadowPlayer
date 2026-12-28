@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
-from datetime import date
 import hashlib
 import json
 import os
@@ -21,8 +20,10 @@ _NAMES = ("app-preferences.json", "notice-acceptance.json")
 _LABELS = ("App preferences and recent-project references", "Remembered startup notice decision")
 _RECEIPT_BYTES = b'{"schema":"shadowplayer-upgrade-reset/1","version":"1.1.1"}'
 _LIMIT = 16 * 1024
+# OpenAI-Codex_KnownState: allow ten maximally escaped paths, names and timestamps.
+_PREFERENCES_LIMIT = 320 * 1024
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
-_NOTICE = re.compile(r"(\d{4}-\d{2}-\d{2})(?:-r[1-9]\d*)?\Z")
+_NOTICE_VERSIONS = frozenset(("2026-12-13", "2026-12-13-r1", "2026-12-16-r1"))
 _LANGUAGES = {"en-GB", "en-US", "zh-HK", "zh-TW", "zh-CN"}
 
 
@@ -82,7 +83,17 @@ def _encode(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
+def _file_limit(name):
+    # Staged files and exclusive temporary copies may contain a full preference file.
+    if (name == _NAMES[0] or re.fullmatch(r"stage-[0-9a-f]{32}-[01]", name)
+            or re.fullmatch(r"reset-[0-9a-f]{32}\.tmp", name)):
+        return _PREFERENCES_LIMIT
+    return _LIMIT
+
+
 def _valid_state(name, data):
+    if len(data) > (_PREFERENCES_LIMIT if name == _NAMES[0] else _LIMIT):
+        return False
     value = _json(data)
     if type(value) is not dict:
         return False
@@ -92,13 +103,7 @@ def _valid_state(name, data):
             return True
         if set(value) != {"version"} or type(value["version"]) is not str:
             return False
-        match = _NOTICE.fullmatch(value["version"])
-        if not match:
-            return False
-        try:
-            return date.fromisoformat(match.group(1)).isoformat() == match.group(1)
-        except ValueError:
-            return False
+        return value["version"] in _NOTICE_VERSIONS
     if name != _NAMES[0] or value.get("schema") != "shadowplayer-app-preferences/1":
         return False
     allowed = {"schema", "storage_consent", "update_check_permission", "sidebar_mode",
@@ -161,6 +166,34 @@ def _require_standard_user():
             raise ResetError("The current privilege level could not be verified.") from error
     else:
         raise ResetError("Unsupported desktop platform.")
+
+class _RenameInfo(ctypes.Structure):
+    # FILE_RENAME_INFO uses native pointer alignment and a UTF-16 filename.
+    _fields_ = [("flags", ctypes.c_uint32), ("root", ctypes.c_void_p),
+                ("length", ctypes.c_uint32), ("name", ctypes.c_uint16 * 1)]
+
+
+def _rename_buffer(destination):
+    # OpenAI-Codex_KnownState: include a terminating WCHAR outside FileNameLength.
+    destination = Path(destination)
+    if (not destination.is_absolute() or ".." in destination.parts or "\0" in str(destination)
+            or not re.fullmatch(r"[a-z0-9.-]{1,110}", destination.name)
+            or destination.name.endswith(".")
+            or re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", destination.name)):
+        raise ResetError("An absolute state destination is required.")
+    raw = str(destination).encode("utf-16-le")
+    if len(raw) > 65534:
+        raise ResetError("The state destination is too long.")
+    size = max(ctypes.sizeof(_RenameInfo), _RenameInfo.name.offset + len(raw) + 2)
+    alignment = ctypes.sizeof(ctypes.c_size_t)
+    buffer = (ctypes.c_size_t * ((size + alignment - 1) // alignment))()
+    info = _RenameInfo.from_buffer(buffer)
+    info.flags = 0  # Never replace an existing destination.
+    info.root = None
+    info.length = len(raw)
+    ctypes.memmove(ctypes.addressof(buffer) + _RenameInfo.name.offset, raw, len(raw))
+    return buffer, size
+
 
 class _Windows:
     """Pin directory ancestors and operate on verified Windows file handles."""
@@ -241,13 +274,13 @@ class _Windows:
             raise ctypes.WinError(ctypes.get_last_error())
         return handle
 
-    def details(self, handle, directory, owned):
+    def details(self, handle, directory, owned, limit=_LIMIT):
         info = self.Info()
         if not self.info(handle, ctypes.byref(info)):
             raise ctypes.WinError(ctypes.get_last_error())
         if (info.attributes & 0x400 or bool(info.attributes & 0x10) != directory
                 or not (info.index_high or info.index_low)
-                or (not directory and (info.links != 1 or info.size_high or info.size_low > _LIMIT))):
+                or (not directory and (info.links != 1 or info.size_high or info.size_low > limit))):
             raise ResetError("A state path is linked, unsupported, or too large.")
         if owned:
             owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
@@ -261,8 +294,8 @@ class _Windows:
                 self.local_free(descriptor)
         return (int(info.volume), int(info.index_high), int(info.index_low))
 
-    def read_handle(self, handle):
-        identity = self.details(handle, False, True)
+    def read_handle(self, handle, limit=_LIMIT):
+        identity = self.details(handle, False, True, limit)
         info = self.Info()
         if not self.info(handle, ctypes.byref(info)):
             raise ctypes.WinError(ctypes.get_last_error())
@@ -275,25 +308,17 @@ class _Windows:
                 raise ResetError("State could not be read completely.")
             chunks.append(buffer.raw[:count.value])
             remaining -= count.value
-        if self.details(handle, False, True) != identity:
+        if self.details(handle, False, True, limit) != identity:
             raise ResetError("State identity changed.")
         return _File(identity, b"".join(chunks))
 
     def rename(self, handle, destination):
-        raw = str(destination).encode("utf-16-le")
-
-        class Rename(ctypes.Structure):
-            _fields_ = [("replace", ctypes.c_ubyte), ("root", self.w.HANDLE),
-                        ("length", self.w.DWORD), ("name", ctypes.c_wchar * 1)]
-
-        offset = Rename.name.offset
-        buffer = ctypes.create_string_buffer(offset + len(raw))
-        record = ctypes.cast(buffer, ctypes.POINTER(Rename)).contents
-        record.replace = 0
-        record.root = None
-        record.length = len(raw)
-        ctypes.memmove(ctypes.addressof(buffer) + offset, raw, len(raw))
-        if not self.set_info(handle, 3, buffer, len(buffer)):
+        destination = Path(destination)
+        if (not destination.is_absolute() or len(destination.anchor) != 3
+                or self.drive_type(destination.anchor) != 3):
+            raise ResetError("A fixed local state destination is required.")
+        buffer, size = _rename_buffer(destination)
+        if not self.set_info(handle, 3, buffer, size):
             raise ctypes.WinError(ctypes.get_last_error())
 
     def delete(self, handle):
@@ -370,12 +395,32 @@ class _Store:
                     default_config = (part == ".config" and
                                       self.directory.parent == Path.home() / ".config" and
                                       index == len(parts) - 2)
-                    if not final and not default_config:
+                    configured = os.environ.get("XDG_CONFIG_HOME")
+                    xdg_base = Path(configured) if configured else None
+                    xdg_target = (xdg_base is not None and xdg_base.is_absolute()
+                                  and ".." not in xdg_base.parts
+                                  and self.directory == xdg_base / "ShadowPlayer")
+                    if not final and not default_config and not xdg_target:
                         raise
+                    parent = os.fstat(fd)
+                    if parent.st_uid != os.geteuid() or stat.S_IMODE(parent.st_mode) & 0o022:
+                        raise ResetError("The new state directory parent is not controlled by this account.")
                     os.mkdir(part, 0o700, dir_fd=fd)
                     if final:
                         self.created = True
                     child = os.open(part, flags, dir_fd=fd)
+                    try:
+                        from shadowplayer_worker.privacy.linux_storage import require_local_path
+
+                        created_path = Path(*self.directory.parts[:index + 2])
+                        require_local_path(created_path)
+                        named, opened = os.stat(created_path, follow_symlinks=False), os.fstat(child)
+                        if ((named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)
+                                or opened.st_uid != os.geteuid() or stat.S_IMODE(opened.st_mode) & 0o077):
+                            raise ResetError("The new state directory changed or is not private.")
+                    except BaseException:
+                        os.close(child)
+                        raise
                 os.close(fd)
                 fd = child
             info = os.fstat(fd)
@@ -423,7 +468,7 @@ class _Store:
             except FileNotFoundError:
                 return None
             try:
-                return self.win.read_handle(handle)
+                return self.win.read_handle(handle, _file_limit(name))
             finally:
                 self.win.close(handle)
         try:
@@ -434,7 +479,7 @@ class _Store:
             before = os.fstat(fd)
             if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
                     or before.st_uid != os.geteuid() or stat.S_IMODE(before.st_mode) & 0o022
-                    or not 0 <= before.st_size <= _LIMIT):
+                    or not 0 <= before.st_size <= _file_limit(name)):
                 raise ResetError("A state file is linked, unsupported, or not privately controlled.")
             chunks = []
             remaining = before.st_size
@@ -478,7 +523,7 @@ class _Store:
         if self.win:
             handle = self.win.open_handle(source_path, False)
             try:
-                if self.win.read_handle(handle).item(item.name) != item:
+                if self.win.read_handle(handle, _file_limit(source)).item(item.name) != item:
                     raise ResetError("A state file changed before moving.")
                 self.win.rename(handle, destination_path)
             finally:
@@ -498,7 +543,7 @@ class _Store:
         if self.win:
             handle = self.win.open_handle(path, False)
             try:
-                if self.win.read_handle(handle).item(item.name) != item:
+                if self.win.read_handle(handle, _file_limit(name)).item(item.name) != item:
                     raise ResetError("A state file changed before removal.")
                 self.win.delete(handle)
             finally:
@@ -512,7 +557,7 @@ class _Store:
     def create_file(self, name, data):
         self._check_directory()
         self._path(name)
-        if len(data) > _LIMIT:
+        if len(data) > _file_limit(name):
             raise ResetError("State metadata is too large.")
         temporary = "reset-" + uuid.uuid4().hex + ".tmp"
         path = self._path(temporary)

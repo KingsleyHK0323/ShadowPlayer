@@ -1140,7 +1140,11 @@ class AppWiringTests(unittest.TestCase):
         self.assertIsInstance(profile_write.body[0], ast.If)
         self.assertTrue(expression(profile_write.body[0].test, "profile_read_only"))
         self.assertTrue(returns(profile_write.body[0], "False"))
-        preferences_gate = branch(main.body, "not ui_test_screen2 and not linux_storage_disabled and not profile_read_only")
+        preferences_gate = one([
+            item for item in main.body if isinstance(item, ast.If)
+            and expression(item.test, "not ui_test_screen2 and not linux_storage_disabled and not profile_read_only")
+            and calls(item, "_platform_local_storage_paths")
+        ], "preference path resolution gate")
         self.assertEqual(len(calls(preferences_gate, "_platform_local_storage_paths")), 1)
         self.assertLess(main.body.index(gate), main.body.index(preferences_gate))
         self.assertLess(main.body.index(preferences_gate), main.body.index(linux))
@@ -1166,6 +1170,10 @@ class AppWiringTests(unittest.TestCase):
         def expression(node, source):
             return ast.dump(node) == ast.dump(ast.parse(source, mode="eval").body)
 
+        # The retained review implementation must fail closed while AI assist is unavailable.
+        self.assertIsInstance(inspect.body[0], ast.If)
+        self.assertTrue(expression(inspect.body[0].test, "not AI_ASSIST_AVAILABLE"))
+        self.assertIsInstance(inspect.body[0].body[0], ast.Return)
         def call_named(node, name):
             return [n for n in ast.walk(node) if isinstance(n, ast.Call)
                     and (expression(n.func, name) if "." in name else
@@ -1504,8 +1512,13 @@ class AppWiringTests(unittest.TestCase):
         self.assertTrue(call_named(send, "request_reading_reference_is_current"))
         sends = call_named(send, "request_client.inspect")
         self.assertEqual(len(sends), 1)
-        authorize = next(n for n in send.body if isinstance(n, ast.FunctionDef)
-                         and n.name == "authorize_after_preflight")
+        authorizers = [n for n in ast.walk(send) if isinstance(n, ast.FunctionDef)
+                       and n.name == "authorize_after_preflight"]
+        self.assertEqual(len(authorizers), 1)
+        authorize = authorizers[0]
+        transactions = [n for n in send.body if isinstance(n, ast.Try) and authorize in n.body]
+        self.assertEqual(len(transactions), 1)
+        self.assertIn(sends[0], list(ast.walk(transactions[0])))
         authorize_transport = call_named(authorize, "authorize_ai_transport")
         self.assertEqual(len(authorize_transport), 1)
         mailbox_send = call_named(authorize, "mailbox.authorize_send")
@@ -1514,6 +1527,8 @@ class AppWiringTests(unittest.TestCase):
         self.assertTrue(any(k.arg == "authorize_send" and expression(k.value, "authorize_after_preflight")
                             for k in sends[0].keywords))
         self.assertTrue(call_named(authorize, "ai_send_gate.revoke"))
+        self.assertTrue(call_named(authorize, "send_scope_is_current"))
+        self.assertTrue(call_named(authorize, "request_reading_reference_is_current"))
         self.assertTrue(any(k.arg == "confirmed" and expression(k.value, "True")
                             for k in sends[0].keywords))
         self.assertTrue(any(k.arg == "prepared_request" and expression(k.value, "prepared_request")
@@ -1531,6 +1546,15 @@ class AppWiringTests(unittest.TestCase):
                          "wait_options['local_signal_wait_selection'] = local_signal_wait_selection")
         self.assertLess(offer_to_worker.lineno, sends[0].lineno)
 
+        # Coming soon is displayed only in the unavailable branch; legacy controls remain unmounted.
+        coming_soon = [n for n in main.body if isinstance(n, ast.If)
+                       and expression(n.test, "not AI_ASSIST_AVAILABLE")
+                       and call_named(n, "ai_coming_soon.pack")]
+        self.assertEqual(len(coming_soon), 1)
+        self.assertTrue(any(isinstance(n, ast.Assign)
+                            and expression(n.value, 'ttk.Frame(ai_content, style="Panel.TFrame")')
+                            and any(isinstance(t, ast.Name) and t.id == "ai_content" for t in n.targets)
+                            for n in coming_soon[0].body))
         # Window selection, first-use notice and per-request vision consent stay separate.
         allow = functions["allow"]
         self.assertFalse(any(isinstance(n, ast.Name) and n.id == "vision_scope_reviewed"
@@ -1596,6 +1620,7 @@ class AppWiringTests(unittest.TestCase):
                 "transport_first_check_bypassed", "transport_second_check_bypassed",
                 "transport_revoke_removed", "pending_mask_guard_bypassed", "capture_precheck_bypassed",
                 "capture_postcheck_bypassed", "capture_close_removed", "send_callback_bypassed",
+                "unavailable_ai_guard_bypassed",
                 "window_confirmation_bypassed",
                 "window_confirmation_stale_selection_allowed"):
             altered = copy.deepcopy(original)
@@ -1727,6 +1752,8 @@ class AppWiringTests(unittest.TestCase):
                     guard = next(n for n in statements if isinstance(n, ast.If)
                                  and ast.unparse(n.test) == "not foreground_scope_is_current(api, target, application_pid)")
                     guard.test = ast.Constant(value=False)
+            elif mutation == "unavailable_ai_guard_bypassed":
+                inspect.body[0].test = ast.Constant(value=False)
             elif mutation == "send_callback_bypassed":
                 request_once = next(n for n in ast.walk(inspect) if isinstance(n, ast.FunctionDef)
                                     and n.name == "request_once")
@@ -1824,7 +1851,9 @@ class AppWiringTests(unittest.TestCase):
             elif mutation == "preference_read_bypassed":
                 gate = next(item for item in main.body if isinstance(item, ast.If)
                             and "not ui_test_screen2" in ast.unparse(item.test)
-                            and "not profile_read_only" in ast.unparse(item.test))
+                            and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                                    and call.func.id == "_platform_local_storage_paths"
+                                    for call in ast.walk(item)))
                 gate.test = ast.Constant(value=True)
             else:
                 saved = next(item for item in main.body if isinstance(item, ast.Assign)

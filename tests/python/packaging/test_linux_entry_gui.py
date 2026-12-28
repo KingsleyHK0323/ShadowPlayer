@@ -230,28 +230,40 @@ class LinuxEntryGuiTests(unittest.TestCase):
                 self.modules[key] = module
 
     def test_native_notice_has_a_separate_limit_without_relaxing_other_notices(self):
+        # OpenAI-Codex_native111_package_contract: use an unpatched entry for real file checks.
+        entry = _load_linux_entry()
         from tempfile import TemporaryDirectory
         with TemporaryDirectory() as raw:
-            root = Path(raw)
+            root = Path(raw).resolve(strict=True)
             (root / "LICENSE").write_bytes(b"license")
             notices = root / "ThirdPartyNotices"
             notices.mkdir()
             for name in ("README.txt", "Python-License", "Tcl-x", "Tk-x", "Pillow-x",
                          "PyInstaller-x", "python-xlib-x", "six-x"):
                 (notices / name).write_bytes(b"x")
-            native = notices / self.entry.NATIVE_NOTICE_NAME
-            native.write_bytes((self.entry.NATIVE_NOTICE_HEADER + "notice\n").encode("utf-8"))
-            with (patch.object(self.entry, "MAX_NOTICE_FILE_BYTES", 4),
-                  patch.object(self.entry, "MAX_NOTICE_TOTAL_BYTES", 8),
-                  patch.object(self.entry, "MAX_NATIVE_NOTICE_BYTES", 128)):
-                self.assertTrue(self.entry._notice_is_ready(root))
+            native = notices / entry.NATIVE_NOTICE_NAME
+            native.write_bytes((entry.NATIVE_NOTICE_HEADER + "notice\n").encode("utf-8"))
+            with (patch.object(entry, "MAX_NOTICE_FILE_BYTES", 4),
+                  patch.object(entry, "MAX_NOTICE_TOTAL_BYTES", 8),
+                  patch.object(entry, "MAX_NATIVE_NOTICE_BYTES", 128)):
+                self.assertTrue(entry._notice_is_ready(root))
+                with patch.object(entry, "MAX_NOTICE_TOTAL_BYTES", 7):
+                    self.assertFalse(entry._notice_is_ready(root))
+                with patch.object(entry, "MAX_NOTICE_FILES", 7):
+                    self.assertFalse(entry._notice_is_ready(root))
+                valid = native.read_bytes()
+                for invalid in (valid[:-1], valid + b"bad \n", valid + b"\0\n",
+                                valid.replace(b"\n", b"\r\n"), b"\xff\n"):
+                    native.write_bytes(invalid)
+                    self.assertFalse(entry._notice_is_ready(root))
+                native.write_bytes(valid)
                 (notices / "other").write_bytes(b"x" * 5)
-                self.assertFalse(self.entry._notice_is_ready(root))
+                self.assertFalse(entry._notice_is_ready(root))
                 (notices / "other").unlink()
                 native.write_bytes(b"n" * 129)
-                self.assertFalse(self.entry._notice_is_ready(root))
+                self.assertFalse(entry._notice_is_ready(root))
                 native.unlink()
-                self.assertFalse(self.entry._notice_is_ready(root))
+                self.assertFalse(entry._notice_is_ready(root))
 
 
 # Signature: OpenAI-Codex_LinuxPack

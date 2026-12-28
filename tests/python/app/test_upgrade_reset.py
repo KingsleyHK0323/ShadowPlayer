@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -84,7 +85,7 @@ class UpgradeResetTests(unittest.TestCase):
                 result = set_owner(handle, 1, 1, win.sid, None, None, None)
                 if result:
                     raise ctypes.WinError(result)
-            win.details(handle, directory, True)
+            win.details(handle, directory, True, reset._file_limit(path.name))
         finally:
             if handle is not None:
                 win.close(handle)
@@ -129,11 +130,11 @@ class UpgradeResetTests(unittest.TestCase):
         self.assertEqual(self.prefs_path.read_bytes(), self.preferences)
         self.assertEqual(self.notice_path.read_bytes(), self.notice)
         self.assertFalse(self.receipt.exists())
-        self.write_fixture(self.notice_path, b'{"version":"2026-12-15-r1"}')
+        self.write_fixture(self.notice_path, b'{"version":"2026-12-13-r1"}')
         with self.assertRaises(reset.ResetError):
             reset._complete_directory(plan, True)
         self.assertEqual(self.prefs_path.read_bytes(), self.preferences)
-        self.assertEqual(self.notice_path.read_bytes(), b'{"version":"2026-12-15-r1"}')
+        self.assertEqual(self.notice_path.read_bytes(), b'{"version":"2026-12-13-r1"}')
         self.assertFalse(self.receipt.exists())
 
     def test_confirm_only_known_files_and_never_repeat(self):
@@ -187,6 +188,92 @@ class UpgradeResetTests(unittest.TestCase):
                     reset._prepare_directory(self.directory)
                 self.assertEqual(path.read_bytes(), data)
                 path.unlink()
+
+    # OpenAI-Codex_KnownState: verify the native rename layout without opening a file.
+    def test_rename_buffer_has_aligned_terminated_utf16_filename(self):
+        destination = self.root / "\U0001f600" / "state.json"
+        buffer, size = reset._rename_buffer(destination)
+        info = reset._RenameInfo.from_buffer(buffer)
+        offset = reset._RenameInfo.name.offset
+        raw = str(destination).encode("utf-16-le")
+        self.assertEqual(ctypes.addressof(buffer) % ctypes.alignment(reset._RenameInfo), 0)
+        self.assertEqual(info.flags, 0)
+        self.assertIsNone(info.root)
+        self.assertEqual(info.length, len(raw))
+        self.assertGreaterEqual(size, offset + len(raw) + 2)
+        self.assertEqual(ctypes.string_at(ctypes.addressof(buffer) + offset, len(raw) + 2),
+                         raw + b"\x00\x00")
+        for invalid in (Path("relative.json"), self.root / ".." / "state.json",
+                        self.root / "bad name.json", self.root / "con.json", self.root / "state."):
+            with self.subTest(invalid=invalid), self.assertRaises(reset.ResetError):
+                reset._rename_buffer(invalid)
+
+    def test_only_published_notice_versions_can_be_reset(self):
+        for version in ("2026-12-13", "2026-12-13-r1", "2026-12-16-r1", None):
+            with self.subTest(version=version):
+                data = reset._encode({"version": version})
+                self.write_fixture(self.notice_path, data)
+                plan = reset._prepare_directory(self.directory)
+                self.assertEqual(tuple(item.name for item in plan.items), (reset._NAMES[1],))
+                self.assertFalse(reset._complete_directory(plan, False))
+                self.assertEqual(self.notice_path.read_bytes(), data)
+                self.assertFalse(self.journal.exists())
+                self.assertFalse(self.receipt.exists())
+        for data in (b'{"version":"2099-01-01-r1"}', b'{"version":"2026-12-13-r2"}',
+                     b'{"version":"2026-12-16"}', b'{"version":"2026-12-16-r2"}',
+                     b'{"version":"2026-12-16-r1","extra":true}', b'{"version":'):
+            with self.subTest(data=data):
+                self.write_fixture(self.notice_path, data)
+                with self.assertRaises(reset.ResetError):
+                    reset._prepare_directory(self.directory)
+                self.assertEqual(self.notice_path.read_bytes(), data)
+                self.assertFalse(self.journal.exists())
+                self.assertFalse(self.receipt.exists())
+
+    def test_maximum_preferences_are_restored_without_loss(self):
+        prefix = str(self.root) + os.sep
+        path = prefix + "\U0001f600" * (2048 - len(prefix) - 4) + ".zip"
+        row = {"path": path, "name": Path(path).name[:128], "sample_count": 2048,
+               "updated_at": "\U0001f600" * 64}
+        value = reset._json(self.preferences)
+        value["recent_projects"] = [row.copy() for _ in range(10)]
+        data = reset._encode(value)
+        self.assertEqual(len(path), 2048)
+        self.assertGreater(len(data), reset._LIMIT)
+        self.assertLessEqual(len(data), reset._PREFERENCES_LIMIT)
+        self.write_fixture(self.prefs_path, data)
+        self.write_fixture(self.notice_path, self.notice)
+        plan = reset._prepare_directory(self.directory)
+        original_move = reset._Store.move
+
+        def fail_notice(store, source, destination, item):
+            if source == reset._NAMES[1]:
+                raise OSError("synthetic failure")
+            return original_move(store, source, destination, item)
+
+        with mock.patch.object(reset._Store, "move", fail_notice):
+            with self.assertRaises(OSError):
+                reset._complete_directory(plan, True)
+        self.assertEqual(self.prefs_path.read_bytes(), data)
+        self.assertEqual(self.notice_path.read_bytes(), self.notice)
+        self.assertFalse(self.journal.exists())
+        self.assertFalse(self.receipt.exists())
+        self.assertTrue(reset._complete_directory(reset._prepare_directory(self.directory), True))
+        self.assertEqual(self.receipt.read_bytes(), reset._RECEIPT_BYTES)
+
+    @unittest.skipUnless(sys.platform == "linux", "XDG applies to Linux.")
+    def test_missing_xdg_parents_are_created_only_for_explicit_write(self):
+        base = self.root / "new" / "nested" / "config"
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(base)}):
+            plan = reset.prepare_upgrade_reset()
+            self.assertFalse(base.exists())
+            self.assertIsNone(plan.directory_identity)
+            self.assertTrue(reset.ensure_upgrade_receipt())
+            self.assertEqual((base / "ShadowPlayer" / reset._RECEIPT).read_bytes(),
+                             reset._RECEIPT_BYTES)
+            for directory in (base.parent.parent, base.parent, base, base / "ShadowPlayer"):
+                self.assertEqual(directory.stat().st_uid, os.geteuid())
+                self.assertEqual(stat.S_IMODE(directory.stat().st_mode) & 0o077, 0)
 
     def test_failure_before_commit_restores_both_originals(self):
         self.write_state()
@@ -274,7 +361,7 @@ class UpgradeResetTests(unittest.TestCase):
             reset._read_only_state(self.directory)
         self.assertFalse(self.receipt.exists())
         self.write_fixture(self.receipt, reset._RECEIPT_BYTES)
-        self.write_fixture(self.notice_path, b'{"version":"2026-12-15-r1"}')
+        self.write_fixture(self.notice_path, b'{"version":"2026-12-13-r1"}')
         with self.assertRaises(reset.ResetError):
             reset._read_only_state(self.directory)  # Old notice version remains untrusted here.
         from shadowplayer_worker.privacy.privacy_notice import NOTICE_VERSION
