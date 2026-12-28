@@ -33,8 +33,8 @@ CHECKSUM_MAX_BYTES = 64 * 1024
 HTTP_TIMEOUT_SECONDS = 12
 API_PATH_LATEST = "/releases/latest"
 API_PATH_LIST = "/releases?per_page=100"
-SNAPSHOT_102_TAG = "Snapshot-v1.0.2"
-SNAPSHOT_102_DISPLAY_TITLE = "Snapshot Version 1.0.2"
+SNAPSHOT_110_TAG = "Snapshot-v1.1.0"
+SNAPSHOT_110_DISPLAY_TITLE = "Snapshot Version 1.1.0"
 
 IDENTITIES = {
     "Snapshot-v1.0.1": ("Snapshot v1.0.1", "1.0.1", "snapshot", "ShadowPlayer_1.0.1_x64-setup.exe", "ShadowPlayer_1.0.1_x64_en-US.msi"),
@@ -89,7 +89,7 @@ def _identity(tag: str, title: object) -> dict[str, str | None]:
     channel = "snapshot" if snapshot else "release"
     expected_title = f"Snapshot v{version}" if snapshot else f"ShadowPlayer {version}"
     accepted_title = title == expected_title or (
-        tag == SNAPSHOT_102_TAG and title == SNAPSHOT_102_DISPLAY_TITLE
+        tag == SNAPSHOT_110_TAG and title == SNAPSHOT_110_DISPLAY_TITLE
     )
     if not accepted_title:
         raise ReleaseDataError(f"The allowlisted release title does not match tag {tag}.")
@@ -180,17 +180,30 @@ def _build_assets(
     if not isinstance(raw_assets, list) or len(raw_assets) > 50:
         raise ReleaseDataError("The release asset list is missing or exceeds its item limit.")
     found: dict[str, dict[str, object]] = {}
+    seen_ids: set[int] = set()
+    seen_names: set[str] = set()
     for raw in raw_assets:
         if not isinstance(raw, dict):
             raise ReleaseDataError("A release asset record is malformed.")
         name = raw.get("name")
         if not isinstance(name, str):
             raise ReleaseDataError("A release asset has an invalid filename.")
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}", name) is None:
+            raise ReleaseDataError("A release asset has an unsafe filename.")
+        asset_id = raw.get("id")
+        if (type(asset_id) is int and asset_id in seen_ids) or name in seen_names:
+            raise ReleaseDataError("A release has duplicate asset IDs or filenames.")
+        if type(asset_id) is int:
+            seen_ids.add(asset_id)
+        seen_names.add(name)
+        metadata = _asset_metadata(raw, tag, name)
         if name not in kinds:
+            if name.lower().endswith((".exe", ".msi")):
+                raise ReleaseDataError("A release has an unexpected installer filename.")
             continue
         if name in found:
             raise ReleaseDataError("A release has duplicate allowlisted asset filenames.")
-        found[name] = _asset_metadata(raw, tag, name)
+        found[name] = metadata
 
     output: dict[str, dict[str, object]] = {}
     for name in (setup, msi):
@@ -222,7 +235,7 @@ def _build_assets(
         for name in (setup, msi):
             item = output.get(name)
             if item is None:
-                raise ReleaseDataError("SHA256SUMS.txt lists an installer absent from the release.")
+                continue
             if item["sha256"] is not None and item["sha256"] != rows[name]:
                 raise ReleaseDataError(f"The GitHub digest and SHA256SUMS.txt disagree for {name}.")
             item["sha256"] = rows[name]
@@ -241,6 +254,12 @@ def _build_assets(
             "kind": "checksums",
         }
 
+    # A partial installer pair cannot be offered as a complete download.
+    # The checksum asset remains validated for historical records.
+    # OpenAI-Codex_GitHubREPOManager01
+    if setup not in output or msi not in output:
+        output.pop(setup, None)
+        output.pop(msi, None)
     ordered = [output[name] for name in (setup, msi, "SHA256SUMS.txt") if name in output]
     verified = setup in output and msi in output and checksum_valid
     return ordered, verified
@@ -387,8 +406,8 @@ def _atom_bytes(releases: list[dict[str, object]]) -> bytes:
         tag = _tag(record["tag"])
         if channel == "snapshot" and isinstance(version, str):
             title = (
-                SNAPSHOT_102_DISPLAY_TITLE
-                if tag == SNAPSHOT_102_TAG and version == "1.0.2"
+                SNAPSHOT_110_DISPLAY_TITLE
+                if tag == SNAPSHOT_110_TAG and version == "1.1.0"
                 else f"Snapshot v{version}"
             )
         elif channel == "release" and isinstance(version, str):

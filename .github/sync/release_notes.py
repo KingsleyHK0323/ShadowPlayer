@@ -192,6 +192,9 @@ def validate_release(value: Any, label: str, *, require_available: bool) -> Dict
         names.add(asset["name"])
         assets.append(asset)
 
+    if ("setup" in kinds) != ("msi" in kinds):
+        raise ReleaseNotesError(label + ".assets must not contain a partial installer pair.")
+
     verified = release["verified"]
     if not isinstance(verified, bool):
         raise ReleaseNotesError(label + ".verified must be a boolean.")
@@ -386,8 +389,8 @@ def _snapshot_display_title(release: Dict[str, Any]) -> Optional[str]:
         or release["tag"] != "Snapshot-v" + version
     ):
         return None
-    if release["tag"] == "Snapshot-v1.0.2":
-        return "Snapshot Version 1.0.2"
+    if release["tag"] == "Snapshot-v1.1.0":
+        return "Snapshot Version 1.1.0"
     return "Snapshot v" + version
 
 

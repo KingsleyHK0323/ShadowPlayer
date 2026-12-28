@@ -1,6 +1,7 @@
 """Offline boundary and consistency tests for the Pages output verifier."""
 
 # Modified by: OpenAI-Codex_verify_pages45
+# OpenAI-Codex_GitHubREPOManager01
 
 from __future__ import annotations
 
@@ -367,6 +368,13 @@ class GeneratedMetadataTests(unittest.TestCase):
         )
         _write_release_outputs(self.root, snapshot)
         verify_output._validate_release_outputs(self.root)
+
+    def test_release_metadata_rejects_partial_installer_pair(self) -> None:
+        latest = _release_record(verified=False)
+        latest["assets"].pop(1)
+        _write_release_outputs(self.root, latest)
+        with self.assertRaises(verify_output.VerificationError):
+            verify_output._validate_release_outputs(self.root)
 
     def test_legacy_channel_keeps_download_fields_null(self) -> None:
         legacy = _release_record(

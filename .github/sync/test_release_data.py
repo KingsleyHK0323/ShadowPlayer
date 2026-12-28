@@ -85,8 +85,8 @@ def _release(tag: str = "v1.0.0", release_id: int = 100, *, include_sums: bool =
 
 # OpenAI-Codex_GitHubREPOManager02
 def _dual_platform_snapshot() -> tuple[dict[str, object], bytes]:
-    tag = "Snapshot-v1.0.2"
-    record, sums = _release(tag, 102)
+    tag = "Snapshot-v1.1.0"
+    record, sums = _release(tag, 110)
     linux_assets = [
         {
             "id": asset_id,
@@ -96,14 +96,14 @@ def _dual_platform_snapshot() -> tuple[dict[str, object], bytes]:
             "digest": "sha256:" + _checksum(digest),
         }
         for asset_id, name, size, digest in (
-            (1024, "ShadowPlayer_1.0.2_amd64.deb", 4096, "c"),
-            (1025, "ShadowPlayer_1.0.2_linux-x86_64.tar.gz", 8192, "d"),
+            (1024, "ShadowPlayer_1.1.0_amd64.deb", 4096, "c"),
+            (1025, "ShadowPlayer_1.1.0_linux-x86_64.tar.gz", 8192, "d"),
             (1026, "SHA256SUMS-linux-x86_64.txt", 213, "e"),
         )
     ]
     return {
         **record,
-        "name": "Snapshot Version 1.0.2",
+        "name": "Snapshot Version 1.1.0",
         "assets": [*record["assets"], *linux_assets],
     }, sums
 
@@ -203,6 +203,61 @@ class ReleaseDataTests(unittest.TestCase):
         with self.assertRaisesRegex(release_data.ReleaseDataError, "size"):
             _build(200, altered, [altered], {"v1.0.0": sums})
 
+    def test_missing_installers_preserve_identity_without_fallback(self) -> None:
+        for tag in ("v1.0.0", "Snapshot-v1.0.1", "latest", "Snapshot-v1.1.0"):
+            for missing in ((0,), (1,), (0, 1)):
+                with self.subTest(tag=tag, missing=missing):
+                    record, sums = _release(tag, 110)
+                    record["assets"] = [asset for index, asset in enumerate(record["assets"]) if index not in missing]
+                    older, older_sums = _release("v9.9.9", 999)
+                    older["published_at"] = "2026-12-19T12:00:00Z"
+                    outputs = _build(200, record, [record, older], {tag: sums, "v9.9.9": older_sums})
+                    latest = json.loads(outputs["data/latest-release.json"])
+                    version = json.loads(outputs["version.json"])
+                    self.assertEqual(latest["tag"], tag)
+                    self.assertFalse(latest["verified"])
+                    self.assertEqual([asset["kind"] for asset in latest["assets"]], ["checksums"])
+                    self.assertIsNone(version["downloadUrl"])
+                    self.assertIsNone(version["sha256"])
+                    self.assertIn(tag.encode("ascii"), outputs["releases.atom"])
+
+    def test_missing_pair_still_validates_present_assets_and_manifest(self) -> None:
+        record, sums = _release("Snapshot-v1.1.0", 110)
+        record["assets"].pop(1)
+        tag = record["tag_name"]
+        for field, value in (("browser_download_url", "https://example.invalid/setup.exe"),
+                             ("digest", "sha256:" + _checksum("c")), ("size", 0)):
+            with self.subTest(field=field):
+                altered = {**record, "assets": [dict(asset) for asset in record["assets"]]}
+                altered["assets"][0][field] = value
+                with self.assertRaises(release_data.ReleaseDataError):
+                    _build(200, altered, [altered], {tag: sums})
+        altered = {**record, "assets": [dict(asset) for asset in record["assets"]]}
+        malformed = sums.replace(b"ShadowPlayer_1.1.0", b"ShadowPlayer_9.9.9")
+        altered["assets"][-1]["digest"] = "sha256:" + hashlib.sha256(malformed).hexdigest()
+        altered["assets"][-1]["size"] = len(malformed)
+        with self.assertRaises(release_data.ReleaseDataError):
+            _build(200, altered, [altered], {tag: malformed})
+
+    def test_historical_release_rejects_duplicate_asset_identity(self) -> None:
+        latest, latest_sums = _release("Snapshot-v1.1.0", 110)
+        older, older_sums = _release("v1.0.0", 100)
+        older["published_at"] = "2026-12-19T12:00:00Z"
+        older["assets"][1]["id"] = older["assets"][0]["id"]
+        with self.assertRaisesRegex(release_data.ReleaseDataError, "duplicate asset"):
+            _build(200, latest, [latest, older], {"Snapshot-v1.1.0": latest_sums, "v1.0.0": older_sums})
+
+    def test_unlisted_assets_still_require_safe_metadata(self) -> None:
+        record, sums = _dual_platform_snapshot()
+        tag = record["tag_name"]
+        for field, value in (("browser_download_url", "https://example.invalid/package"),
+                             ("digest", "sha256:invalid"), ("size", 0)):
+            with self.subTest(field=field):
+                altered = {**record, "assets": [dict(asset) for asset in record["assets"]]}
+                altered["assets"][-1][field] = value
+                with self.assertRaises(release_data.ReleaseDataError):
+                    _build(200, altered, [altered], {tag: sums})
+
     def test_missing_checksum_is_explicitly_unverified(self) -> None:
         record, _ = _release(include_sums=False)
         outputs = _build(200, record, [record])
@@ -249,34 +304,34 @@ class ReleaseDataTests(unittest.TestCase):
         with self.assertRaisesRegex(release_data.ReleaseDataError, "title"):
             release_data._identity("v1.0.0", "ShadowPlayer 1.0.0 Public Beta")
 
-    def test_snapshot_102_accepts_both_exact_titles_with_one_atom_display_title(self) -> None:
-        tag = "Snapshot-v1.0.2"
-        record, sums = _release(tag, 102)
+    def test_snapshot_110_accepts_both_exact_titles_with_one_atom_display_title(self) -> None:
+        tag = "Snapshot-v1.1.0"
+        record, sums = _release(tag, 110)
         historical, historical_sums = _release("Snapshot-v1.0.1", 101)
         checksums = {tag: sums, "Snapshot-v1.0.1": historical_sums}
         outputs_by_title = []
-        for title in ("Snapshot Version 1.0.2", "Snapshot v1.0.2"):
+        for title in ("Snapshot Version 1.1.0", "Snapshot v1.1.0"):
             with self.subTest(title=title):
                 listed = {**record, "name": title}
                 outputs = _build(200, listed, [listed, historical], checksums)
                 outputs_by_title.append(outputs)
                 latest = json.loads(outputs["data/latest-release.json"])
                 version = json.loads(outputs["version.json"])
-                self.assertEqual((latest["tag"], latest["version"], latest["channel"]), (tag, "1.0.2", "snapshot"))
+                self.assertEqual((latest["tag"], latest["version"], latest["channel"]), (tag, "1.1.0", "snapshot"))
                 self.assertTrue(latest["verified"])
                 self.assertEqual(
                     [asset["name"] for asset in latest["assets"]],
-                    ["ShadowPlayer_1.0.2_x64-setup.exe", "ShadowPlayer_1.0.2_x64_en-US.msi", "SHA256SUMS.txt"],
+                    ["ShadowPlayer_1.1.0_x64-setup.exe", "ShadowPlayer_1.1.0_x64_en-US.msi", "SHA256SUMS.txt"],
                 )
-                self.assertEqual(version["downloadUrl"], release_data._asset_url(tag, "ShadowPlayer_1.0.2_x64-setup.exe"))
+                self.assertEqual(version["downloadUrl"], release_data._asset_url(tag, "ShadowPlayer_1.1.0_x64-setup.exe"))
                 self.assertEqual(version["sha256"], _checksum("a"))
                 atom = outputs["releases.atom"]
-                self.assertIn(b"<title>Snapshot Version 1.0.2</title>", atom)
+                self.assertIn(b"<title>Snapshot Version 1.1.0</title>", atom)
                 self.assertIn(b"<title>Snapshot v1.0.1</title>", atom)
-                self.assertNotIn(b"<title>Snapshot v1.0.2</title>", atom)
+                self.assertNotIn(b"<title>Snapshot v1.1.0</title>", atom)
         self.assertEqual(outputs_by_title[0], outputs_by_title[1])
 
-    def test_snapshot_102_dual_platform_asset_order_preserves_all_documents(self) -> None:
+    def test_snapshot_110_dual_platform_asset_order_preserves_all_documents(self) -> None:
         record, sums = _dual_platform_snapshot()
         tag = record["tag_name"]
         assets = record["assets"]
@@ -292,16 +347,16 @@ class ReleaseDataTests(unittest.TestCase):
         self.assertEqual(
             [(asset["name"], asset["sha256"]) for asset in latest["assets"]],
             [
-                ("ShadowPlayer_1.0.2_x64-setup.exe", _checksum("a")),
-                ("ShadowPlayer_1.0.2_x64_en-US.msi", _checksum("b")),
+                ("ShadowPlayer_1.1.0_x64-setup.exe", _checksum("a")),
+                ("ShadowPlayer_1.1.0_x64_en-US.msi", _checksum("b")),
                 ("SHA256SUMS.txt", hashlib.sha256(sums).hexdigest()),
             ],
         )
         self.assertEqual(version["downloadUrl"], latest["assets"][0]["url"])
         self.assertEqual(version["sha256"], _checksum("a"))
-        self.assertIn(b"<title>Snapshot Version 1.0.2</title>", expected["releases.atom"])
+        self.assertIn(b"<title>Snapshot Version 1.1.0</title>", expected["releases.atom"])
 
-    def test_snapshot_102_rejects_linux_asset_mismatches_in_either_response(self) -> None:
+    def test_snapshot_110_rejects_linux_asset_mismatches_in_either_response(self) -> None:
         record, sums = _dual_platform_snapshot()
         tag = record["tag_name"]
         assets = record["assets"]
@@ -334,7 +389,7 @@ class ReleaseDataTests(unittest.TestCase):
                     with self.assertRaisesRegex(release_data.ReleaseDataError, "metadata differs"):
                         _build(200, latest, [listed], {tag: sums})
 
-    def test_snapshot_102_rejects_duplicate_linux_assets_even_in_both_responses(self) -> None:
+    def test_snapshot_110_rejects_duplicate_linux_assets_even_in_both_responses(self) -> None:
         record, sums = _dual_platform_snapshot()
         tag = record["tag_name"]
         assets = record["assets"]
@@ -350,30 +405,30 @@ class ReleaseDataTests(unittest.TestCase):
                     with self.assertRaisesRegex(release_data.ReleaseDataError, "duplicate asset"):
                         _build(200, latest, [listed], {tag: sums})
 
-    def test_snapshot_102_title_exception_is_exact_and_does_not_cross_tags(self) -> None:
+    def test_snapshot_110_title_exception_is_exact_and_does_not_cross_tags(self) -> None:
         rejected = (
-            ("Snapshot-v1.0.2", "snapshot Version 1.0.2"),
-            ("Snapshot-v1.0.2", "Snapshot version 1.0.2"),
-            ("Snapshot-v1.0.2", "Snapshot Versoin 1.0.2"),
-            ("Snapshot-v1.0.2", "Snapshot Version 1.0.2 "),
-            ("Snapshot-v1.0.2", "Snapshot Version 1.0.3"),
-            ("Snapshot-v1.0.2", "ShadowPlayer 1.0.2"),
+            ("Snapshot-v1.1.0", "snapshot Version 1.1.0"),
+            ("Snapshot-v1.1.0", "Snapshot version 1.1.0"),
+            ("Snapshot-v1.1.0", "Snapshot Versoin 1.1.0"),
+            ("Snapshot-v1.1.0", "Snapshot Version 1.1.0 "),
+            ("Snapshot-v1.1.0", "Snapshot Version 1.0.3"),
+            ("Snapshot-v1.1.0", "ShadowPlayer 1.1.0"),
             ("Snapshot-v1.0.1", "Snapshot Version 1.0.1"),
             ("Snapshot-v1.0.3", "Snapshot Version 1.0.3"),
-            ("Snapshot-v1.0.3", "Snapshot Version 1.0.2"),
-            ("v1.0.2", "Snapshot Version 1.0.2"),
+            ("Snapshot-v1.0.3", "Snapshot Version 1.1.0"),
+            ("v1.1.0", "Snapshot Version 1.1.0"),
         )
         for tag, title in rejected:
             with self.subTest(tag=tag, title=title):
                 with self.assertRaisesRegex(release_data.ReleaseDataError, "title"):
                     release_data._identity(tag, title)
-        unknown = release_data._identity("snapshot-v1.0.2", "Snapshot Version 1.0.2")
+        unknown = release_data._identity("snapshot-v1.1.0", "Snapshot Version 1.1.0")
         self.assertEqual(unknown, {"version": None, "channel": "unknown", "setup": None, "msi": None})
 
-    def test_snapshot_102_new_title_preserves_publication_and_metadata_checks(self) -> None:
-        tag = "Snapshot-v1.0.2"
-        old_title_record, sums = _release(tag, 102)
-        new_title_record = {**old_title_record, "name": "Snapshot Version 1.0.2"}
+    def test_snapshot_110_new_title_preserves_publication_and_metadata_checks(self) -> None:
+        tag = "Snapshot-v1.1.0"
+        old_title_record, sums = _release(tag, 110)
+        new_title_record = {**old_title_record, "name": "Snapshot Version 1.1.0"}
         with self.assertRaisesRegex(release_data.ReleaseDataError, "metadata differs"):
             _build(200, new_title_record, [old_title_record], {tag: sums})
 
@@ -383,7 +438,7 @@ class ReleaseDataTests(unittest.TestCase):
                 with self.assertRaisesRegex(release_data.ReleaseDataError, "public stable"):
                     _build(200, unpublished, [unpublished], {tag: sums})
 
-        wrong_page = {**new_title_record, "html_url": "https://example.invalid/releases/tag/Snapshot-v1.0.2"}
+        wrong_page = {**new_title_record, "html_url": "https://example.invalid/releases/tag/Snapshot-v1.1.0"}
         with self.assertRaisesRegex(release_data.ReleaseDataError, "page URL"):
             _build(200, wrong_page, [wrong_page], {tag: sums})
 

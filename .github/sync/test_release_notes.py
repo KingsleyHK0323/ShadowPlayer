@@ -170,6 +170,17 @@ class ReleaseDataTests(unittest.TestCase):
         with self.assertRaises(ReleaseNotesError):
             validate_release(bad, "release", require_available=True)
 
+    def test_unverified_partial_installer_pair_is_rejected(self):
+        for missing in (0, 1):
+            with self.subTest(missing=missing):
+                record = release(verified=False)
+                record["assets"].pop(missing)
+                with self.assertRaises(ReleaseNotesError):
+                    validate_release(record, "release", require_available=True)
+        record = release(verified=False)
+        record["assets"] = [record["assets"][2]]
+        self.assertFalse(validate_release(record, "release", require_available=True)["verified"])
+
     def test_rejects_uppercase_sha256(self):
         bad = release()
         bad["assets"][0]["sha256"] = "A" * 64
@@ -201,7 +212,7 @@ class ReleaseDataTests(unittest.TestCase):
     def test_verified_snapshot_titles_match_in_readme_and_changelog(self):
         for version, title in (
             ("1.0.1", "Snapshot v1.0.1"),
-            ("1.0.2", "Snapshot Version 1.0.2"),
+            ("1.1.0", "Snapshot Version 1.1.0"),
             ("2.3.4", "Snapshot v2.3.4"),
         ):
             with self.subTest(version=version):
@@ -218,10 +229,10 @@ class ReleaseDataTests(unittest.TestCase):
 
     def test_snapshot_title_requires_verified_matching_canonical_metadata(self):
         for tag, version, verified in (
-            ("Snapshot-v1.0.2", "1.0.2", False),
-            ("Snapshot-v1.0.3", "1.0.2", True),
-            ("snapshot-v1.0.2", "1.0.2", True),
-            ("Snapshot-v01.0.2", "01.0.2", True),
+            ("Snapshot-v1.1.0", "1.1.0", False),
+            ("Snapshot-v1.0.3", "1.1.0", True),
+            ("snapshot-v1.1.0", "1.1.0", True),
+            ("Snapshot-v01.1.0", "01.1.0", True),
             ("Snapshot-v1000.0.2", "1000.0.2", True),
         ):
             with self.subTest(tag=tag, version=version, verified=verified):
@@ -240,7 +251,7 @@ class ReleaseDataTests(unittest.TestCase):
             ("v1.0.0", "1.0.0", "release", "1.0.0", "v1.0.0"),
             ("latest", "0.0.1", "legacy", "0.0.1", "v0.0.1"),
             ("preview", None, "unknown", "preview", "preview"),
-            ("Snapshot-v1.0.2", "1.0.2", "release", "1.0.2", "v1.0.2"),
+            ("Snapshot-v1.1.0", "1.1.0", "release", "1.1.0", "v1.1.0"),
         ):
             with self.subTest(tag=tag, channel=channel):
                 record = release(tag=tag, channel=channel)
