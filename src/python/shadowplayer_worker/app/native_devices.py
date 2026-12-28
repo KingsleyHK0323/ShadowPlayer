@@ -1,0 +1,139 @@
+"""Consent-scoped local controller sampling for the native desktop.
+
+OpenAI-Codex_Inputs
+"""
+
+from __future__ import annotations
+
+import sys
+
+from shadowplayer_worker.devices.input_devices import (
+    JOYSTICK_AXES,
+    JOYSTICK_SOURCES,
+    SUPPORTED_SOURCES,
+    JoystickBinding,
+    JoystickReading,
+    combine_controls,
+    map_joystick_reading,
+)
+
+
+def _integer(value, low, high):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError("invalid_device_request")
+    return value
+
+
+def _keys(params, *names):
+    if type(params) is not dict or set(params) != set(names):
+        raise ValueError("invalid_device_request")
+
+
+def _binding(index, slot, axis):
+    index = _integer(index, 4, len(SUPPORTED_SOURCES) - 1)
+    slot = _integer(slot, 0, 15)
+    axis = _integer(axis, 0, len(JOYSTICK_AXES) - 1)
+    return index, JoystickBinding(
+        JOYSTICK_SOURCES[index - 4], slot, JOYSTICK_AXES[axis],
+        left_button=None, right_button=None, use_pov=False,
+    )
+
+
+class NativeDevices:
+    """Own only explicitly selected slots. No backend is opened during construction."""
+
+    def __init__(self, *, backend=None):
+        self._backend = backend
+        self._polling = False
+
+    def _get_backend(self):
+        if self._backend is None:
+            if sys.platform == "win32":
+                from shadowplayer_worker.devices.input_devices import WinMMJoystickBackend
+                self._backend = WinMMJoystickBackend()
+            elif sys.platform.startswith("linux"):
+                from shadowplayer_worker.devices.linux_inputs import LinuxJoystickBackend
+                self._backend = LinuxJoystickBackend()
+            else:
+                raise ValueError("device_backend_unavailable")
+        return self._backend
+
+    def close(self):
+        backend, self._backend = self._backend, None
+        self._polling = False
+        if backend is not None:
+            close = getattr(backend, "close", None)
+            if callable(close):
+                close()
+
+    def _read(self, bindings):
+        backend = self._get_backend()
+        readings, statuses = backend.poll(
+            tuple(binding.slot for _, binding in bindings), enabled=True, focused=True,
+        )
+        states = []
+        values = []
+        for index, binding in bindings:
+            reading = readings.get(binding.slot)
+            status = statuses.get(binding.slot)
+            axis = JOYSTICK_AXES.index(binding.axis)
+            if not isinstance(reading, JoystickReading) or type(status) is not str or not (
+                status == "connected" or status.startswith("connected (")
+            ):
+                states.append([index, "unavailable"])
+            elif reading.axis_available is not None and not reading.axis_available[axis]:
+                states.append([index, "axis_unavailable"])
+            else:
+                values.append(map_joystick_reading(binding, reading))
+                states.append([index, "connected"])
+        value = combine_controls(values) if len(values) == len(bindings) and values else None
+        return {"value": value, "states": states}
+
+    def _poll(self, params):
+        _keys(params, "selected", "bindings", "focused")
+        selected = _integer(params["selected"], 0, (1 << len(SUPPORTED_SOURCES)) - 1)
+        if type(params["focused"]) is not bool or type(params["bindings"]) is not list:
+            raise ValueError("invalid_device_request")
+        if len(params["bindings"]) > len(JOYSTICK_SOURCES):
+            raise ValueError("invalid_device_request")
+        bindings = []
+        seen = set()
+        for entry in params["bindings"]:
+            if type(entry) is not list or len(entry) != 3:
+                raise ValueError("invalid_device_request")
+            index, binding = _binding(*entry)
+            if index in seen or not selected & (1 << index):
+                raise ValueError("invalid_device_request")
+            seen.add(index)
+            bindings.append((index, binding))
+        expected = {i for i in range(4, len(SUPPORTED_SOURCES)) if selected & (1 << i)}
+        if not params["focused"] or not expected:
+            self.close()
+            return {"value": None, "states": []}
+        if seen != expected:
+            self.close()
+            return {"value": None, "states": [[i, "unbound"] for i in sorted(expected - seen)]}
+        self._polling = True
+        return self._read(sorted(bindings, key=lambda item: item[0]))
+
+    def _test(self, params):
+        _keys(params, "index", "slot", "axis", "focused")
+        if type(params["focused"]) is not bool or not params["focused"] or self._polling:
+            raise ValueError("invalid_device_request")
+        binding = _binding(params["index"], params["slot"], params["axis"])
+        try:
+            return self._read([binding])
+        finally:
+            self.close()
+
+    def handle(self, op: str, params: dict) -> dict:
+        """Read only selected axes during Teach or one explicitly requested test."""
+        try:
+            if op == "devices_poll":
+                return self._poll(params)
+            if op == "devices_test":
+                return self._test(params)
+            raise ValueError("invalid_device_request")
+        except (ValueError, TypeError, AttributeError, OSError, RuntimeError):
+            self.close()
+            raise ValueError("invalid_device_request") from None

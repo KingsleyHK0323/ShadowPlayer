@@ -1,0 +1,451 @@
+"""Local, bounded learning workspace sessions. OpenAI-Codex_WorkspaceData."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+
+from shadowplayer_worker.workspace import learning_workspace as workspace
+from shadowplayer_worker.workspace import learning_workspace_steps as steps
+from shadowplayer_worker.workspace import learning_workspace_store as store
+
+_PAGE_SIZE = 100
+_REQUEST_LIMIT = 1024 * 1024
+_DOCUMENT_LIMIT = workspace.MAX_DATA_BYTES
+_FILE_LIST_JSON_LIMIT = 1024 * 1024
+_ROOT_LIST_JSON_LIMIT = 256 * 1024
+_INDEX = re.compile(r"0|[1-9][0-9]{0,8}", re.ASCII)
+_OPS = frozenset({
+    "root_open", "root_create", "root_switch", "files", "file_open", "new_json",
+    "save", "discard", "edit", "trash", "restore", "db", "db_page", "record",
+    "record_create", "record_save", "record_delete",
+})
+
+
+def _require(condition):
+    if not condition:
+        raise ValueError("workspace_request")
+
+
+def _json_size(value):
+    return len(json.dumps(value, ensure_ascii=False, allow_nan=False,
+                          separators=(",", ":")).encode("utf-8"))
+
+
+def _index(value, length):
+    _require(_INDEX.fullmatch(value) is not None)
+    index = int(value)
+    _require(index < length)
+    return index
+
+
+def _absolute(value):
+    _require(value and "\x00" not in value and not value.startswith(("//", "\\\\")))
+    path = Path(value)
+    _require(path.is_absolute() and ".." not in path.parts)
+    return path
+
+
+def _row_document(row):
+    document = json.dumps({"label": row.label, "kind": row.kind,
+                           "payload": json.loads(row.payload)},
+                          ensure_ascii=False, allow_nan=False, indent=2)
+    _require(len(document.encode("utf-8")) <= _DOCUMENT_LIMIT)
+    return document
+
+
+def _record_fields(text):
+    _require(not workspace.validate_document_text(text, ".json"))
+    fields = json.loads(text)
+    _require(type(fields) is dict and set(fields) == {"label", "kind", "payload"})
+    return fields
+
+
+class NativeWorkspace:
+    """Own selected roots, editor drafts and bounded in-memory Steps for one session."""
+
+    def __init__(self):
+        self._roots = []
+        self._root_index = -1
+        self._files = []
+        self._document = None
+        self._database = None
+        self._draft = ""
+        self._record_id = None
+        self._page = 0
+        self._history = steps.StepHistory()
+        self._restore_target = None
+        self._warning = ""
+        self._closed = False
+
+    def close(self):
+        """Drop session state without writing drafts or touching user files."""
+        self._closed = True
+        self._roots.clear()
+        self._files.clear()
+        self._document = self._database = None
+        self._draft = ""
+        self._record_id = None
+        self._restore_target = None
+        self._history = steps.StepHistory()
+        self._root_index = -1
+        self._page = 0
+        self._warning = ""
+
+    def _root(self):
+        _require(0 <= self._root_index < len(self._roots))
+        root = self._roots[self._root_index]
+        # Revalidate the selected identity before using any child path.
+        _require(store.register_game_root(root) == root)
+        return root
+
+    def _dirty(self):
+        return (self._document is not None
+                and workspace.normalize_newlines(self._draft)
+                != workspace.normalize_newlines(self._document.text))
+
+    def _clean_required(self):
+        _require(not self._dirty())
+
+    def _clear_editor(self):
+        self._document = self._database = None
+        self._draft = ""
+        self._record_id = None
+        self._page = 0
+
+    def _editor_path(self):
+        if self._document is not None:
+            return self._document.path
+        if self._database is not None:
+            return self._database.path
+        return None
+
+    def _refresh(self):
+        root = self._root()
+        self._files = []
+        self._restore_target = None
+        try:
+            listing = workspace.scan_workspace(root)
+            entries = workspace.sort_entries(listing.entries)
+            size = 2
+            for entry in entries:
+                if entry.is_directory or entry.path.suffix.casefold() not in {".json", ".jsonl", ".sqlite3"}:
+                    continue
+                cost = _json_size(entry.relative) + 1
+                if size + cost > _FILE_LIST_JSON_LIMIT:
+                    self._warning = "file_list_truncated"
+                    break
+                self._files.append(entry.relative)
+                size += cost
+            if listing.truncated:
+                self._warning = "file_list_truncated"
+        except (OSError, ValueError):
+            self._files = []
+            self._warning = "scan_failed"
+        try:
+            removed = workspace.list_recoverable_deletions(root)
+            if removed:
+                first = removed[0]
+                self._restore_target = (first["bucket_id"], first["relative_path"], first["deleted_ns"])
+        except (OSError, ValueError, KeyError):
+            self._warning = self._warning or "recovery_unavailable"
+
+    def _step(self, action, root, target, pair, *, scope="saved"):
+        try:
+            self._history.record(store.game_identity(root), action, target,
+                                 before=pair[0], after=pair[1], scope=scope, count=1)
+        except (OSError, ValueError):
+            # A reporting failure must not turn a completed write into a failed operation.
+            self._warning = self._warning or "step_unavailable"
+
+    def _relative(self, path):
+        return path.relative_to(self._root()).as_posix()
+
+    def _open(self, relative):
+        root = self._root()
+        workspace._reject_sensitive_relative(Path(relative))
+        path = workspace.resolve_in_root(root, relative)
+        suffix = path.suffix.casefold()
+        if suffix == ".sqlite3":
+            document = store.open_database(root, path)
+            self._clear_editor()
+            self._database = document
+        else:
+            _require(suffix in {".json", ".jsonl"})
+            document = workspace.open_document(root, path)
+            _require(len(document.text.encode("utf-8")) <= _DOCUMENT_LIMIT)
+            self._clear_editor()
+            self._document = document
+            self._draft = document.text
+
+    def _set_draft(self, value, *, record=True):
+        _require(self._document is not None)
+        _require(len(value.encode("utf-8")) <= _DOCUMENT_LIMIT)
+        workspace.ensure_formatted_document_fits(self._document, value)
+        if workspace.normalize_newlines(value) == workspace.normalize_newlines(self._draft):
+            return False
+        before = self._draft
+        self._draft = value
+        if record:
+            pair = steps.text_snapshots(before, value, jsonl=self._document.path.suffix.casefold() == ".jsonl")
+            self._step("edit_draft", self._document.root, self._relative(self._document.path),
+                       pair, scope="draft")
+        return True
+
+    def _row(self):
+        _require(self._database is not None and self._record_id is not None)
+        row = next((row for row in self._database.rows if row.id == self._record_id), None)
+        _require(row is not None)
+        return row
+
+    def _snapshot(self, changed=False):
+        path = self._editor_path()
+        name = self._relative(path) if path is not None else ""
+        file_index = self._files.index(name) if name in self._files else -1
+        records = []
+        record_index = -1
+        more = False
+        document = self._draft if self._document is not None else ""
+        if self._database is not None:
+            start = self._page * _PAGE_SIZE
+            page_rows = self._database.rows[start:start + _PAGE_SIZE]
+            records = [f"{row.id}: {row.label} ({row.kind})" for row in page_rows]
+            more = start + _PAGE_SIZE < len(self._database.rows)
+            for index, row in enumerate(page_rows):
+                if row.id == self._record_id:
+                    record_index = index
+                    document = _row_document(row)
+                    break
+        history = ()
+        if self._root_index >= 0:
+            try:
+                history = self._history.for_game(store.game_identity(self._roots[self._root_index]))
+            except (OSError, ValueError):
+                pass
+        result = {
+            "roots": [str(root) for root in self._roots],
+            "root_index": self._root_index,
+            "files": list(self._files),
+            "file_index": file_index,
+            "file_name": name,
+            "document": document,
+            "steps": [f"{item.number}: {item.action} | {item.target} | {item.scope}" for item in history],
+            "records": records,
+            "record_index": record_index,
+            "record_page": self._page,
+            "more_records": more,
+            "can_save": self._dirty(),
+            "dirty": self._dirty(),
+            "workspace_path": str(self._roots[self._root_index]) if self._root_index >= 0 else "",
+            "changed": changed,
+        }
+        if self._warning:
+            result["warning"] = self._warning
+        if self._restore_target is not None:
+            result["restore_target"] = self._restore_target[1]
+        return result
+
+    def _select_root(self, root):
+        self._clean_required()
+        if root in self._roots:
+            index = self._roots.index(root)
+            if index == self._root_index:
+                return False
+        else:
+            _require(_json_size([str(item) for item in (*self._roots, root)]) <= _ROOT_LIST_JSON_LIMIT)
+            root = store.register_game_root(root, self._roots)
+            self._roots.append(root)
+            index = len(self._roots) - 1
+        self._root_index = index
+        self._clear_editor()
+        self._refresh()
+        return True
+
+    def _save(self, value):
+        _require(self._document is not None)
+        previous = self._document
+        _require(len(value.encode("utf-8")) <= _DOCUMENT_LIMIT)
+        workspace.ensure_formatted_document_fits(previous, value)
+        if workspace.validate_document_text(value, previous.path.suffix):
+            # Validation is known to precede all writes. Keep the previous snapshot.
+            self._warning = "invalid_document"
+            return False
+        if workspace.normalize_newlines(value) == workspace.normalize_newlines(previous.text):
+            self._draft = previous.text
+            return False
+        # Commit the editor state only after validation and the atomic save succeed.
+        saved = workspace.save_document(self._root(), previous, value)
+        self._document = saved
+        self._draft = saved.text
+        if saved.snapshot == previous.snapshot:
+            return False
+        pair = steps.text_snapshots(previous.text, saved.text,
+                                    jsonl=saved.path.suffix.casefold() == ".jsonl")
+        self._step("save_text", saved.root, self._relative(saved.path), pair)
+        self._refresh()
+        return True
+
+    def _database_change(self, op, value):
+        _require(self._database is not None)
+        previous = self._database
+        old_row = None if op == "record_create" else self._row()
+        if op == "record_delete":
+            updated = store.delete_record(previous, old_row.id)
+            new_row = None
+            action = "database_row_delete"
+        else:
+            fields = _record_fields(value)
+            _require(len(json.dumps(fields, ensure_ascii=False, allow_nan=False, indent=2)
+                         .encode("utf-8")) <= _DOCUMENT_LIMIT)
+            if op == "record_create":
+                updated = store.insert_record(previous, **fields)
+                new_row = updated.rows[-1]
+                action = "database_row_insert"
+            else:
+                updated = store.update_record(previous, old_row.id, **fields)
+                new_row = next(row for row in updated.rows if row.id == old_row.id)
+                action = "database_row_update"
+        if updated.rows == previous.rows:
+            return False
+        self._database = updated
+        self._record_id = new_row.id if new_row is not None else None
+        if self._record_id is not None:
+            position = next(i for i, row in enumerate(updated.rows) if row.id == self._record_id)
+            self._page = position // _PAGE_SIZE
+        else:
+            self._page = min(self._page, max(0, (len(updated.rows) - 1) // _PAGE_SIZE))
+        pair = steps.row_snapshots(old_row, new_row)
+        self._step(action, updated.root, self._relative(updated.path), pair)
+        self._refresh()
+        return True
+
+    def handle(self, op: str, params: dict) -> dict:
+        _require(not self._closed and type(op) is str and op.startswith("workspace_"))
+        action = op[len("workspace_"):]
+        _require(action in _OPS and type(params) is dict and set(params) == {"value", "confirmed"})
+        value, confirmed = params["value"], params["confirmed"]
+        _require(type(value) is str and type(confirmed) is bool and "\x00" not in value)
+        limit = _DOCUMENT_LIMIT if action in {"edit", "save"} else _REQUEST_LIMIT
+        _require(len(value.encode("utf-8")) <= limit)
+        self._warning = ""
+        if action in {"root_create", "new_json", "save", "discard", "trash", "restore",
+                      "record_create", "record_save", "record_delete"} and not confirmed:
+            self._warning = "confirmation_required"
+            return self._snapshot()
+        changed = False
+        if action in {"files", "discard", "trash", "restore", "db", "record_delete"}:
+            _require(value == "")
+        if action == "root_open":
+            root = store.register_game_root(_absolute(value))
+            changed = self._select_root(root)
+        elif action == "root_create":
+            self._clean_required()
+            path = _absolute(value)
+            _require(bool(path.name))
+            _require(_json_size([str(item) for item in (*self._roots, path)]) <= _ROOT_LIST_JSON_LIMIT)
+            root = store.create_game_root(path.parent, path.name, self._roots)
+            changed = self._select_root(root)
+            pair = steps.path_snapshots(((None, "."),))
+            self._step("create_game_folder", root, ".", pair)
+        elif action == "root_switch":
+            index = _index(value, len(self._roots))
+            if index != self._root_index:
+                self._clean_required()
+                store.register_game_root(self._roots[index])
+                self._root_index = index
+                self._clear_editor()
+                self._refresh()
+                changed = True
+        elif action == "files":
+            self._refresh()
+        elif action == "file_open":
+            relative = self._files[_index(value, len(self._files))]
+            if self._editor_path() is None or self._relative(self._editor_path()) != relative:
+                self._clean_required()
+                self._open(relative)
+                changed = True
+        elif action == "new_json":
+            self._clean_required()
+            root = self._root()
+            path = Path(value)
+            _require(not path.is_absolute() and not path.drive and ".." not in path.parts
+                     and "\\" not in value and path.suffix.casefold() in {".json", ".jsonl"})
+            workspace._reject_sensitive_relative(path)
+            folder = workspace.resolve_in_root(root, path.parent)
+            content = "{}\n" if path.suffix.casefold() == ".json" else ""
+            created = workspace.create_file(root, folder, path.name, content)
+            self._step("create_file", root, created.relative_to(root).as_posix(),
+                       (steps.file_snapshot(path.as_posix(), present=False, size_bytes=None),
+                        steps.file_snapshot(path.as_posix(), present=True, size_bytes=len(content.encode("utf-8")))))
+            self._clear_editor()
+            try:
+                self._open(created.relative_to(root).as_posix())
+            except (OSError, ValueError):
+                self._warning = "open_failed"
+            warning = self._warning
+            self._refresh()
+            self._warning = self._warning or warning
+            changed = True
+        elif action == "edit":
+            changed = self._set_draft(value)
+        elif action == "save":
+            changed = self._save(value)
+        elif action == "discard":
+            if self._dirty():
+                self._draft = self._document.text
+                changed = True
+        elif action == "trash":
+            self._clean_required()
+            root = self._root()
+            path = self._editor_path()
+            _require(path is not None)
+            relative = self._relative(path)
+            plan = workspace.plan_recovery(root, (path,))
+            current = (workspace.open_document(root, path) if self._document is not None
+                       else store.open_database(root, path))
+            previous = self._document if self._document is not None else self._database
+            _require(current.snapshot == previous.snapshot)
+            workspace.trash_entries(root, (path,), expected=plan)
+            self._clear_editor()
+            self._step("move_to_recovery", root, relative, steps.path_snapshots(((relative, None),)))
+            self._refresh()
+            changed = True
+        elif action == "restore":
+            root = self._root()
+            _require(self._restore_target is not None)
+            expected = self._restore_target
+            removed = workspace.list_recoverable_deletions(root)
+            _require(bool(removed))
+            first = removed[0]
+            _require((first["bucket_id"], first["relative_path"], first["deleted_ns"]) == expected)
+            workspace.restore_recoverable_item(root, expected[0], expected[1])
+            self._step("restore_recovery_item", root, expected[1],
+                       steps.path_snapshots(((None, expected[1]),)))
+            self._refresh()
+            changed = True
+        elif action == "db":
+            _require(self._database is not None)
+        elif action == "db_page":
+            _require(self._database is not None and value in {"-1", "1"})
+            page = self._page + int(value)
+            last = max(0, (len(self._database.rows) - 1) // _PAGE_SIZE)
+            if 0 <= page <= last and page != self._page:
+                self._page = page
+                self._record_id = None
+                changed = True
+        elif action == "record":
+            _require(self._database is not None)
+            start = self._page * _PAGE_SIZE
+            page_rows = self._database.rows[start:start + _PAGE_SIZE]
+            row = page_rows[_index(value, len(page_rows))]
+            _row_document(row)
+            changed = self._record_id != row.id
+            self._record_id = row.id
+        elif action in {"record_create", "record_save", "record_delete"}:
+            changed = self._database_change(action, value)
+        return self._snapshot(changed)
+
+
+# OpenAI-Codex_WorkspaceData

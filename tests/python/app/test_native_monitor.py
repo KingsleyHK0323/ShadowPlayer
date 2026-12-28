@@ -1,0 +1,252 @@
+"""Synthetic tests for the explicit local monitor contract.
+
+OpenAI-Codex_Monitor
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+from shadowplayer_worker.app import native_monitor as monitor
+
+
+@dataclass(frozen=True)
+class Target:
+    handle: int
+    pid: int
+    title: str
+    size: tuple[int, int]
+    geometry: tuple[int, int] = (0, 0)
+
+
+class Backend:
+    def __init__(self):
+        self.first = Target(1, 10, "Alpha", (8, 6))
+        self.second = Target(2, 20, "Beta", (8, 6))
+        self.focus = Target(3, 30, "Foreground", (8, 6))
+        self.windows = [self.second, self.first]
+        self.captures = []
+        self.closed = False
+        self.uncovered = True
+        self.after_capture = None
+        self.last_image = None
+
+    def targets(self):
+        return self.windows
+
+    def identify(self, handle):
+        return next((target for target in self.windows if target.handle == handle), None)
+
+    def foreground_target(self):
+        return self.focus
+
+    def scope_uncovered(self, target, rect, masks):
+        return self.uncovered
+
+    def close(self):
+        self.closed = True
+
+    def capture(self, target, rect, masks):
+        self.captures.append((target, rect, masks))
+        if self.after_capture is not None:
+            self.after_capture()
+        width, height = target.size
+        if rect is not None:
+            width, height = rect[2] - rect[0], rect[3] - rect[1]
+        self.last_image = Image.new("RGB", (width, height), (255, 10, 20))
+        return self.last_image
+
+
+def capture(backend, target, rect, masks):
+    return backend.capture(target, rect, masks)
+
+
+class NativeMonitorTests(unittest.TestCase):
+    def setUp(self):
+        self.backends = []
+
+        def factory():
+            backend = Backend()
+            self.backends.append(backend)
+            return backend
+
+        self.monitor = monitor.NativeMonitor(backend_factory=factory)
+        self.same = patch.object(monitor, "_same_target", side_effect=lambda a, b: a is not None and a == b)
+        self.capture = patch.object(monitor, "_capture_masked", side_effect=capture)
+        self.same.start()
+        self.capture.start()
+        self.addCleanup(self.same.stop)
+        self.addCleanup(self.capture.stop)
+        self.addCleanup(self.monitor.close)
+
+    def sources(self):
+        return self.monitor.handle("monitor_sources", {})
+
+    def authorize(self, **overrides):
+        params = {"index": 0, "region": None, "masks": [], "confirmed": True}
+        params.update(overrides)
+        return self.monitor.handle("monitor_authorize", params)
+
+    def assert_error(self, code, op, params):
+        with self.assertRaises(monitor.MonitorError) as caught:
+            self.monitor.handle(op, params)
+        self.assertEqual(caught.exception.code, code)
+        self.assertEqual(str(caught.exception), code)
+
+    def test_explicit_requests_only_and_stable_order(self):
+        self.assertEqual(self.backends, [])
+        self.assertEqual(self.sources(), {"sources": ["Alpha", "Beta"]})
+        backend = self.backends[-1]
+        self.assertEqual(backend.captures, [])
+        self.assertEqual(self.authorize(), {"name": "Alpha", "width": 8, "height": 6})
+        self.assertEqual(backend.captures, [])
+        first = self.monitor.handle("monitor_frame", {})
+        second = self.monitor.handle("monitor_frame", {})
+        self.assertEqual((first["frame"], second["frame"]), (1, 2))
+        self.assertEqual(set(first), {"width", "height", "rgb", "frame"})
+        self.assertEqual(len(bytes.fromhex(first["rgb"])), 8 * 6 * 3)
+        self.assertEqual(len(backend.captures), 2)
+
+    def test_relisting_and_revoke_close_and_invalidate(self):
+        self.sources()
+        previous = self.backends[-1]
+        self.authorize()
+        self.sources()
+        self.assertTrue(previous.closed)
+        self.assert_error("not_authorized", "monitor_frame", {})
+        self.sources()
+        backend = self.backends[-1]
+        self.authorize()
+        self.assertEqual(self.monitor.handle("monitor_revoke", {}), {})
+        self.assertTrue(backend.closed)
+        self.assert_error("not_authorized", "monitor_frame", {})
+
+    def test_duplicate_names_are_not_selectable(self):
+        backend = Backend()
+        backend.windows.append(Target(4, 40, "alpha", (8, 6)))
+        self.monitor._factory = lambda: backend
+        self.assertEqual(self.sources(), {"sources": ["Beta"]})
+        self.assertEqual(backend.captures, [])
+
+    def test_region_and_masks_use_relative_half_open_bounds(self):
+        self.sources()
+        backend = self.backends[-1]
+        self.assertEqual(self.authorize(region=[2, 1, 4, 3], masks=[[1, 0, 2, 2]]),
+                         {"name": "Alpha", "width": 4, "height": 3})
+        result = self.monitor.handle("monitor_frame", {})
+        self.assertEqual(backend.captures[0][1:], ((2, 1, 6, 4), ((1, 0, 3, 2),)))
+        pixels = bytes.fromhex(result["rgb"])
+        self.assertEqual(pixels[3:9], bytes(6))
+        self.assertEqual(pixels[0:3], bytes((255, 10, 20)))
+        with self.assertRaises(ValueError):
+            backend.last_image.getpixel((0, 0))
+
+    def test_invalid_requests_revoke_without_capture(self):
+        for changes in (
+            {"confirmed": False}, {"confirmed": 1}, {"index": True},
+            {"index": -1}, {"index": 2}, {"region": [0, 0, 0, 1]},
+            {"region": [0, 0, 9, 1]}, {"region": [0, 0, True, 1]},
+            {"masks": [[0, 0, 9, 1]]}, {"masks": [[0, 0, 1, 1]] * 65},
+            {"masks": None},
+        ):
+            with self.subTest(changes=changes):
+                self.sources()
+                backend = self.backends[-1]
+                self.authorize()
+                with self.assertRaises(monitor.MonitorError) as caught:
+                    self.authorize(**changes)
+                self.assertEqual(caught.exception.code, "invalid_request")
+                self.assertTrue(backend.closed)
+                self.assertEqual(backend.captures, [])
+                self.assert_error("not_authorized", "monitor_frame", {})
+
+    def test_focus_identity_and_geometry_changes_revoke(self):
+        for change in ("focus", "pid", "geometry", "covered"):
+            with self.subTest(change=change):
+                self.sources()
+                backend = self.backends[-1]
+                self.authorize()
+                if change == "focus":
+                    backend.focus = None
+                elif change == "pid":
+                    backend.windows[1] = Target(1, 99, "Alpha", (8, 6))
+                elif change == "geometry":
+                    backend.windows[1] = Target(1, 10, "Alpha", (8, 6), (1, 0))
+                else:
+                    backend.uncovered = False
+                self.assert_error("source_changed", "monitor_frame", {})
+                self.assertEqual(backend.captures, [])
+                self.assertTrue(backend.closed)
+
+    def test_change_during_capture_discards_image(self):
+        self.sources()
+        backend = self.backends[-1]
+        self.authorize()
+        backend.after_capture = lambda: setattr(backend, "focus", None)
+        self.assert_error("source_changed", "monitor_frame", {})
+        self.assertTrue(backend.closed)
+        with self.assertRaises(ValueError):
+            backend.last_image.getpixel((0, 0))
+
+    def test_change_during_encoding_never_returns_pixels(self):
+        self.sources()
+        backend = self.backends[-1]
+        self.authorize()
+        encode = monitor._encode_frame
+
+        def changed(*args):
+            result = encode(*args)
+            backend.focus = None
+            return result
+
+        with patch.object(monitor, "_encode_frame", side_effect=changed):
+            self.assert_error("source_changed", "monitor_frame", {})
+        self.assertTrue(backend.closed)
+        with self.assertRaises(ValueError):
+            backend.last_image.getpixel((0, 0))
+
+    def test_capture_exception_is_bounded_and_revokes(self):
+        self.sources()
+        backend = self.backends[-1]
+        self.authorize()
+        with patch.object(monitor, "_capture_masked", side_effect=RuntimeError("private detail")):
+            self.assert_error("capture_failed", "monitor_frame", {})
+        self.assertTrue(backend.closed)
+        self.assert_error("not_authorized", "monitor_frame", {})
+
+    def test_scaled_masks_cover_outward_and_output_is_bounded(self):
+        with Image.new("RGB", (1920, 1080), (255, 10, 20)) as image:
+            result = monitor._encode_frame(image, ((1, 1, 5, 5),), 1920, 1080)
+        self.assertEqual((result["width"], result["height"]), (960, 540))
+        pixels = bytes.fromhex(result["rgb"])
+        self.assertEqual(len(pixels), 960 * 540 * 3)
+        for y in range(3):
+            for x in range(3):
+                start = (y * 960 + x) * 3
+                self.assertEqual(pixels[start:start + 3], bytes(3))
+        self.assertNotEqual(pixels[300:303], bytes(3))
+
+    def test_close_is_idempotent_and_cannot_reopen(self):
+        self.sources()
+        backend = self.backends[-1]
+        self.authorize()
+        self.monitor.close()
+        self.monitor.close()
+        self.assertTrue(backend.closed)
+        self.assert_error("closed", "monitor_sources", {})
+        self.assertEqual(len(self.backends), 1)
+
+    def test_unknown_operations_and_extra_parameters_fail_closed(self):
+        self.sources()
+        self.authorize()
+        self.assert_error("invalid_request", "monitor_frame", {"extra": True})
+        self.assert_error("not_authorized", "monitor_frame", {})
+        self.assert_error("invalid_request", "unknown", {})
+
+
+if __name__ == "__main__":
+    unittest.main()

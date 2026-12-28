@@ -1,0 +1,337 @@
+"""Synthetic local protocol tests. OpenAI-Codex_Engine."""
+
+import hashlib
+import io
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from shadowplayer_worker.app import native_engine as engine
+
+
+def request(identifier, op, **params):
+    return (json.dumps({"id": identifier, "op": op, "params": params},
+                       ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n")
+
+
+def exchange(data):
+    output = io.BytesIO()
+    status = engine.run_engine(io.BytesIO(data), output)
+    return status, [json.loads(line) for line in output.getvalue().splitlines()]
+
+
+def rows():
+    return [[float(i), float(i), 10.0, (-1, 0.25, 1)[i % 3]] for i in range(12)]
+
+
+class NativeEngineTests(unittest.TestCase):
+    def test_ping_and_stop(self):
+        status, replies = exchange(request(1, "ping") + request(2, "stop")
+                                   + request(3, "ping"))
+        self.assertEqual(status, 0)
+        self.assertEqual(replies, [
+            {"id": 1, "ok": True, "result": {"version": "1.1.1"}},
+            {"id": 2, "ok": True, "result": {}},
+        ])
+
+    def test_training_preserves_control_types_and_relative_time(self):
+        samples = rows()
+        for row in samples:
+            row[0] += 30
+        status, replies = exchange(request(1, "train", rows=samples))
+        self.assertEqual(status, 0)
+        trained = replies[0]["result"]["rows"]
+        self.assertEqual(trained, rows())
+        self.assertIs(type(trained[0][3]), int)
+        self.assertIs(type(trained[1][3]), float)
+
+    def test_training_rejects_invalid_and_unready_rows(self):
+        invalid = [
+            ([[0, 1, -1, 0]], "bad_params"),
+            ([[0, 1, 1, True]], "bad_params"),
+            ([[0, 1, 1, 2]], "bad_params"),
+            ([[1, 1, 1, 0], [0, 1, 1, 1]], "bad_params"),
+            ([[0, 1, 1, 0]] * 2049, "bad_params"),
+            ([], "training_not_ready"),
+            ([[float(i), 1, 1, 0] for i in range(12)], "training_not_ready"),
+        ]
+        for samples, error in invalid:
+            with self.subTest(error=error, count=len(samples)):
+                status, replies = exchange(request(1, "train", rows=samples))
+                self.assertEqual(status, 0)
+                self.assertEqual(replies[0], {"id": 1, "ok": False, "error": error})
+
+    def test_invalid_messages_do_not_dispatch_and_stream_recovers(self):
+        data = (b'{"id":1,"id":2,"op":"profile_get","params":{}}\n'
+                b'{"id":3,"op":"devices_list","params":{"x":NaN}}\n'
+                b'{"id":4,"op":"monitor_get","params":{"x":1e999}}\n'
+                b'{"id":5,"op":"workspace_open","params":{"x":1,"x":2}}\n'
+                b'{"id":true,"op":"update_check","params":{}}\n'
+                b'{"id":6,"op":"profile_get","params":[]}\n'
+                b'\xff\n' + request(7, "ping"))
+        with patch.object(engine.importlib, "import_module") as imported:
+            status, replies = exchange(data)
+        imported.assert_not_called()
+        self.assertEqual(status, 0)
+        self.assertEqual([reply["error"] for reply in replies[:-1]], ["bad_request"] * 7)
+        self.assertEqual(replies[-1]["id"], 7)
+        self.assertTrue(replies[-1]["ok"])
+
+    def test_oversized_request_is_drained(self):
+        with patch.object(engine, "MAX_REQUEST_BYTES", 64):
+            status, replies = exchange(b"x" * 300 + b"\n" + request(2, "ping"))
+        self.assertEqual(status, 0)
+        self.assertEqual(replies[0], {"id": 0, "ok": False, "error": "request_too_large"})
+        self.assertTrue(replies[1]["ok"])
+
+    def test_delegates_are_lazy_reused_and_closed_on_stop(self):
+        calls = []
+        closed = []
+
+        class Delegate:
+            def handle(self, op, params):
+                calls.append((op, params))
+                return {"accepted": True}
+
+            def close(self):
+                closed.append(True)
+
+        operations = [
+            ("workspace_list", "native_workspace", "NativeWorkspace"),
+            ("monitor_status", "native_monitor", "NativeMonitor"),
+            ("update_status", "native_update", "NativeUpdate"),
+            ("profile_list", "native_profile", "NativeProfile"),
+            ("devices_list", "native_devices", "NativeDevices"),
+        ]
+        data = b"".join(request(i + 1, op) for i, (op, _, _) in enumerate(operations))
+        data += request(6, "profile_get") + request(7, "stop")
+
+        def load(name, package):
+            self.assertEqual(package, engine.__package__)
+            for _, module, class_name in operations:
+                if name == "." + module:
+                    return SimpleNamespace(**{class_name: Delegate})
+            self.fail("Unexpected module")
+
+        with patch.object(engine.importlib, "import_module", side_effect=load) as imported:
+            status, replies = exchange(data)
+        self.assertEqual(status, 0)
+        self.assertTrue(all(reply["ok"] for reply in replies))
+        self.assertEqual(imported.call_count, len(operations))
+        self.assertEqual([op for op, _ in calls], [op for op, _, _ in operations] + ["profile_get"])
+        self.assertEqual(len(closed), len(operations))
+
+    def test_eof_and_delegate_failure_do_not_expose_details(self):
+        closed = []
+
+        class Delegate:
+            def handle(self, op, params):
+                raise ValueError("private detail")
+
+            def close(self):
+                closed.append(True)
+
+        with patch.object(engine.importlib, "import_module",
+                          return_value=SimpleNamespace(NativeDevices=Delegate)):
+            status, replies = exchange(request(1, "devices_list"))
+        self.assertEqual(status, 0)
+        self.assertEqual(replies, [{"id": 1, "ok": False, "error": "delegate_error"}])
+        self.assertEqual(closed, [True])
+
+    def test_close_failure_and_response_limit(self):
+        class Delegate:
+            def handle(self, op, params):
+                return {"value": "x" * 1024}
+
+            def close(self):
+                raise ValueError("private detail")
+
+        with patch.object(engine, "MAX_RESPONSE_BYTES", 256), patch.object(
+                engine.importlib, "import_module",
+                return_value=SimpleNamespace(NativeProfile=Delegate)):
+            status, replies = exchange(request(1, "profile_get") + request(2, "stop"))
+        self.assertEqual(status, 1)
+        self.assertEqual(replies, [
+            {"id": 1, "ok": False, "error": "response_too_large"},
+            {"id": 2, "ok": False, "error": "close_failed"},
+        ])
+
+    def test_zip_round_trip_and_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).absolute() / "synthetic.zip"
+            status, replies = exchange(request(1, "export_zip", rows=rows(), path=str(path)))
+            self.assertEqual(status, 0)
+            self.assertTrue(replies[0]["ok"])
+            original = path.read_bytes()
+            self.assertEqual(replies[0]["result"], {
+                "bytes": len(original), "sha256": hashlib.sha256(original).hexdigest(),
+            })
+            _, replies = exchange(request(2, "load_zip", path=str(path))
+                                  + request(3, "export_zip", rows=rows(), path=str(path)))
+            self.assertEqual(replies[0]["result"]["rows"], rows())
+            self.assertEqual(replies[1]["error"], "io_error")
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_invalid_zip_and_relative_path_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).absolute() / "invalid.zip"
+            path.write_bytes(b"not an archive")
+            _, replies = exchange(request(1, "load_zip", path=str(path))
+                                  + request(2, "load_zip", path="relative.zip"))
+            self.assertEqual(replies[0]["error"], "invalid_zip")
+            self.assertEqual(replies[1]["error"], "bad_params")
+
+
+    def test_historical_zip_preserves_exact_bytes_and_rejects_changed_rows(self):
+        from shadowplayer_worker.learning.learning_package import prepare_package_preview
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).absolute()
+            original = root / "original.zip"
+            copy = root / "copy.zip"
+            preview = prepare_package_preview(
+                engine._policy(rows()), source_category="manual_keyboard",
+                consent_scope="this_local_export_only",
+            )
+            original.write_bytes(preview.data)
+            digest = hashlib.sha256(preview.data).hexdigest()
+            altered = rows()
+            altered[0][3] = -1.0
+            data = (request(1, "load_zip", path=str(original))
+                    + request(2, "export_zip", rows=altered, path=str(root / "bad.zip"),
+                              original_sha256=digest)
+                    + request(3, "export_zip", rows=rows(), path=str(copy), original_sha256=digest)
+                    + request(4, "export_zip", rows=rows(), path=str(copy), original_sha256=digest))
+            status, replies = exchange(data)
+            self.assertEqual(status, 0)
+            self.assertEqual(replies[0]["result"]["version"], 4)
+            self.assertEqual(replies[0]["result"]["sha256"], digest)
+            self.assertEqual(replies[0]["result"]["bytes"], len(preview.data))
+            self.assertTrue(replies[0]["result"]["extra"])
+            self.assertEqual(replies[1]["error"], "original_mismatch")
+            self.assertTrue(replies[2]["ok"])
+            self.assertEqual(replies[3]["error"], "io_error")
+            self.assertEqual(copy.read_bytes(), preview.data)
+            self.assertEqual(original.read_bytes(), preview.data)
+            self.assertFalse((root / "bad.zip").exists())
+
+    def test_failed_or_non_base_load_keeps_adopted_original(self):
+        from shadowplayer_worker.learning.learning_package import prepare_package_preview
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).absolute()
+            source, bad, extra = root / "source.zip", root / "bad.zip", root / "extra.zip"
+            preview = prepare_package_preview(
+                engine._policy(rows()), source_category="manual_pointer",
+                consent_scope="this_local_export_only",
+            )
+            source.write_bytes(preview.data)
+            bad.write_bytes(b"not a zip")
+            extra.write_bytes(preview.data)
+            session = engine._Engine()
+            self.addCleanup(session.close)
+            loaded = session.handle("load_zip", {"path": str(source)})
+            params = {"rows": loaded["rows"], "path": str(root / "copy.zip"),
+                      "original_sha256": loaded["sha256"]}
+            with self.assertRaises(engine.EngineError):
+                session.handle("load_zip", {"path": str(bad)})
+            # Isolate a validated archive whose summary contains no base model.
+            with patch.object(engine, "_base_summary", return_value=([], True)):
+                summary = session.handle("load_zip", {"path": str(extra)})
+            self.assertEqual(summary["rows"], [])
+            self.assertTrue(summary["extra"])
+            source.write_bytes(b"changed")
+            with self.assertRaises(engine.EngineError):
+                session.handle("export_zip", params)
+            self.assertFalse((root / "copy.zip").exists())
+            source.write_bytes(preview.data)
+            exported = session.handle("export_zip", params)
+            self.assertEqual(exported, {"bytes": len(preview.data), "sha256": loaded["sha256"]})
+            self.assertEqual((root / "copy.zip").read_bytes(), preview.data)
+
+    def test_explicit_original_is_revalidated_without_a_session_cache(self):
+        from shadowplayer_worker.learning.learning_package import prepare_package_preview
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).absolute()
+            source, destination = root / "source.zip", root / "copy.zip"
+            preview = prepare_package_preview(
+                engine._policy(rows()), source_category="manual_keyboard",
+                consent_scope="this_local_export_only",
+            )
+            source.write_bytes(preview.data)
+            digest = hashlib.sha256(preview.data).hexdigest()
+            params = {"rows": rows(), "path": str(destination), "original_path": str(source),
+                      "original_sha256": digest}
+            session = engine._Engine()
+            self.addCleanup(session.close)
+            for update in ({"original_sha256": "0" * 64}, {"path": str(source)},
+                           {"rows": rows()[:-1]}, {"original_path": "relative.zip"}):
+                with self.subTest(update=tuple(update)), self.assertRaises(engine.EngineError):
+                    session.handle("export_zip", dict(params, **update))
+                self.assertFalse(destination.exists())
+                self.assertEqual(source.read_bytes(), preview.data)
+            source.write_bytes(b"changed")
+            with self.assertRaises(engine.EngineError):
+                session.handle("export_zip", params)
+            self.assertFalse(destination.exists())
+            source.write_bytes(preview.data)
+            result = session.handle("export_zip", params)
+            self.assertEqual(result, {"bytes": len(preview.data), "sha256": digest})
+            self.assertEqual(destination.read_bytes(), preview.data)
+            self.assertIsNone(session._loaded)
+            with self.assertRaises(engine.EngineError):
+                session.handle("export_zip", params)
+            self.assertEqual(destination.read_bytes(), preview.data)
+
+    def test_workspace_limits_allow_utf8_and_escaped_documents_only_in_workspace(self):
+        class Echo:
+            def handle(self, op, params):
+                return {"value": params["value"]}
+
+            def close(self):
+                pass
+
+        values = (" " * (4 * 1024 * 1024), '"' * (4 * 1024 * 1024),
+                  "漢" * (4 * 1024 * 1024 // 3))
+        with patch.object(engine.importlib, "import_module",
+                          return_value=SimpleNamespace(NativeWorkspace=Echo)):
+            for value in values:
+                with self.subTest(kind=value[0]):
+                    status, replies = exchange(request(1, "workspace_save", value=value))
+                    self.assertEqual(status, 0)
+                    self.assertEqual(replies[0], {"id": 1, "ok": True, "result": {"value": value}})
+                    _, rejected = exchange(request(2, "ping", value=value) + request(3, "ping"))
+                    self.assertEqual(rejected[0]["error"], "request_too_large")
+                    self.assertTrue(rejected[1]["ok"])
+        with patch.object(engine, "MAX_WORKSPACE_REQUEST_BYTES", 128):
+            _, replies = exchange(b"x" * 300 + b"\n" + request(4, "ping"))
+        self.assertEqual(replies[0]["error"], "request_too_large")
+        self.assertTrue(replies[1]["ok"])
+
+    def test_workspace_response_limit_is_separate_and_utf8(self):
+        value = "漢" * 100
+        with patch.object(engine, "MAX_RESPONSE_BYTES", 128):
+            ordinary = engine._encode_response(1, result={"value": value})
+            workspace = engine._encode_response(1, result={"value": value}, workspace=True)
+        self.assertEqual(json.loads(ordinary)["error"], "response_too_large")
+        self.assertIn(value.encode("utf-8"), workspace)
+        self.assertEqual(json.loads(workspace)["result"]["value"], value)
+
+    def test_visual_only_summary_has_no_numeric_base(self):
+        from shadowplayer_worker.learning.learning_package import BundleProvenance, LearningBundle
+
+        provenance = BundleProvenance("unknown", "unknown", "3.14", (), ())
+        project = LearningBundle(None, None, (), (), (object(),), provenance)
+        self.assertEqual(engine._base_summary(project), ([], True))
+        with self.assertRaises(engine.EngineError) as rejected:
+            engine._export_original({"rows": [], "path": "unused.zip",
+                                     "original_sha256": "0" * 64},
+                                    engine._LoadedZip(Path("unused.zip"), b"", "0" * 64, "[]"))
+        self.assertEqual(rejected.exception.code, "unsupported_content")
+
+
+# OpenAI-Codex_Engine

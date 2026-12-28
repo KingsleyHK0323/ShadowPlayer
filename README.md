@@ -91,9 +91,27 @@ See the [release sync guide](docs/release-sync.md) for how the summary is genera
 
 </details>
 
+## Native desktop development
+
+The 1.1.1 native desktop is unpublished, in-development source. Published Snapshot 1.1.0 Windows Setup and MSI remain fresh-install only. Native source and hosted CI are the current scope. Packaging and full acceptance remain pending.
+
+The native desktop uses Rust and Slint 1.19.1 for the interface and local coordination. The UI includes Made with Slint and the built-in AboutSlint view. The Rust shell starts the Python engine on demand through a bounded local line protocol. Python retains workspace and SQLite operations. The previous Python/Tk interface and .NET/C# host remain available for comparison. The native shell has its own UI and does not use the C# host for its interface.
+
+### Try the candidate
+
+1. In a native development build, read the first-run notice and choose whether to remember the decision. Choose a display language from English (US), English (UK), Traditional Chinese (Hong Kong or Taiwan), or Simplified Chinese (China).
+2. On Home, open Teach, then select Teach to start Signal Catch. Focus the play area and move the paddle with the selected input. Collect at least 12 varied examples, then select Train. Opening the page alone does not start recording.
+3. Open Imitate and start only after a model is ready. Stop the session when finished. This walkthrough covers the built-in Signal Catch canvas. It does not establish control of an external game.
+4. In Learning data, open or create a game workspace to work with JSON, JSONL and SQLite. Review changes before saving. Export a learning ZIP to a new file and keep workspace backups separately. Loading an older ZIP does not grant capture or input permission or automatically enable another strategy.
+5. In Game Monitor, list and select a supported window, review the capture permission, then authorize it. Set the region and masks before taking a frame or starting live preview. Stop and reauthorize if the source changes. AI assist remains Coming soon.
+
+Settings offers target key-sampling and full-frame analysis presets from 30 / 30 to 360 / 180 Hz. Custom values range from 30 to 360 Hz, with full-frame analysis no higher than key sampling. These are targets. Measured rates are displayed separately and depend on the system.
+
+The native source is under `src/rust/desktop`. The [native desktop workflow](.github/workflows/desktop-native.yml) checks the locked Rust build and UI smoke path on hosted runners. Its lock acquisition path supplies a Cargo lockfile before locked acceptance. Packaging and installer validation are a later step. Local UI, physical devices, external games and full release acceptance still require separate verification. <!-- OpenAI-Codex_native111_guide -->
+
 ## Quick start
 
-These controls use the English (US) labels. The whole exercise uses the built-in game, with no AI account or external game required.
+These controls describe the published Snapshot 1.1.0 interface and use English (US) labels. The whole exercise uses the built-in game, with no AI account or external game required.
 
 ### Teach Signal Catch
 
@@ -144,7 +162,7 @@ See the [learning files guide](docs/learning-files.md) for ZIP review and replac
 
 ## Source and testing
 
-The [`Source_Code` branch](https://github.com/KingsleyHK0323/ShadowPlayer/tree/Source_Code) contains the Python worker, desktop UI and .NET host. From the root of a source checkout, run the mock application to create and verify a synthetic demonstration in a new file.
+The [`Source_Code` branch](https://github.com/KingsleyHK0323/ShadowPlayer/tree/Source_Code) contains the Python worker, the native Rust/Slint desktop candidate and the earlier .NET host. See Native desktop development for the candidate boundary and hosted workflow. From the root of a source checkout, run the mock application to create and verify a synthetic demonstration in a new file.
 
 ```powershell
 python src/python/shadowplayer_worker/mock_app.py --record-demonstration .\demonstration.jsonl

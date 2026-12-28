@@ -1,0 +1,337 @@
+import { AboutSlint, ScrollView } from "std-widgets.slint";
+import { Desk } from "state.slint";
+import { HomePage, DeskButton } from "home.slint";
+import { MonitorPage } from "monitor.slint";
+import { PracticePage } from "practice.slint";
+import { WorkspacePage } from "workspace.slint";
+import { SettingsPage } from "settings.slint";
+import { ConsentPage } from "consent.slint";
+export { Desk }
+
+component PageLinks inherits Rectangle {
+    in property <int> item;
+    in property <string> caption;
+    min-height: 44px;
+    preferred-height: 44px;
+    background: transparent;
+    DeskButton {
+        width: parent.width;
+        height: parent.height;
+        caption: root.caption;
+        selected: Desk.page == root.item;
+        activated => { Desk.action("page", "\{root.item}"); }
+    }
+}
+
+component PageNavigation inherits Rectangle {
+    in property <bool> compact;
+    background: #10171d;
+    min-height: compact ? 100px : 0px;
+    if !root.compact: VerticalLayout {
+        padding: 6px;
+        spacing: 2px;
+        PageLinks { item: 0; caption: Desk.tx("Home", "Home", "首頁", "首頁", "首页"); }
+        PageLinks { item: 1; caption: Desk.tx("Game Monitor", "Game Monitor", "遊戲監察", "遊戲監控", "游戏监控"); }
+        PageLinks { item: 2; caption: Desk.tx("Teach", "Teach", "示範教學", "示範教學", "示范教学"); }
+        PageLinks { item: 3; caption: Desk.tx("Imitate", "Imitate", "模仿", "模仿", "模仿"); }
+        PageLinks { item: 4; caption: Desk.tx("AI assist", "AI assist", "AI 輔助", "AI 輔助", "AI 辅助"); }
+        PageLinks { item: 5; caption: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据"); }
+        Rectangle { height: 1px; background: #26323b; }
+        PageLinks { item: 6; caption: Desk.tx("Settings", "Settings", "設定", "設定", "设置"); }
+        PageLinks { item: 7; caption: Desk.tx("About", "About", "關於", "關於", "关于"); }
+        Rectangle { vertical-stretch: 1; background: transparent; }
+    }
+    if root.compact: GridLayout {
+        padding: 4px;
+        spacing: 4px;
+        Row {
+            PageLinks { item: 0; caption: Desk.tx("Home", "Home", "首頁", "首頁", "首页"); }
+            PageLinks { item: 1; caption: Desk.tx("Game Monitor", "Game Monitor", "遊戲監察", "遊戲監控", "游戏监控"); }
+            PageLinks { item: 2; caption: Desk.tx("Teach", "Teach", "示範教學", "示範教學", "示范教学"); }
+            PageLinks { item: 3; caption: Desk.tx("Imitate", "Imitate", "模仿", "模仿", "模仿"); }
+        }
+        Row {
+            PageLinks { item: 4; caption: Desk.tx("AI assist", "AI assist", "AI 輔助", "AI 輔助", "AI 辅助"); }
+            PageLinks { item: 5; caption: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据"); }
+            PageLinks { item: 6; caption: Desk.tx("Settings", "Settings", "設定", "設定", "设置"); }
+            PageLinks { item: 7; caption: Desk.tx("About", "About", "關於", "關於", "关于"); }
+        }
+    }
+}
+
+// Confirmation replaces the workspace so hidden controls cannot receive input.
+component ConfirmationPage inherits Rectangle {
+    background: #0c1014;
+    init => { cancel_focus.focus(); }
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        Text {
+            text: Desk.prompt;
+            color: #eef5fa;
+            font-size: 23px;
+            font-weight: 700;
+            wrap: word-wrap;
+        }
+        confirm_scroll := ScrollView {
+            vertical-stretch: 1;
+            viewport-width: self.width;
+            viewport-height: max(self.height, confirm_text.preferred-height);
+            confirm_text := VerticalLayout {
+                width: confirm_scroll.width;
+                height: self.preferred-height;
+                Text {
+                    text: Desk.prompt-detail;
+                    color: #a8bbc5;
+                    font-size: 16px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            cancel_focus := FocusScope {
+                min-height: 44px;
+                preferred-height: 44px;
+                accessible-role: button;
+                accessible-label: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消");
+                key-pressed(event) => {
+                    if (event.text == Key.Return || event.text == " ") {
+                        Desk.action("confirm", "no");
+                        return accept;
+                    }
+                    return reject;
+                }
+                Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    background: cancel_touch.has-hover ? #24343d : #141c22;
+                    border-radius: 5px;
+                    border-width: cancel_focus.has-focus ? 2px : 1px;
+                    border-color: cancel_focus.has-focus ? #eef5fa : #26323b;
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消");
+                        color: #eef5fa;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    cancel_touch := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        clicked => { Desk.action("confirm", "no"); }
+                    }
+                }
+            }
+            DeskButton {
+                caption: Desk.confirm-label;
+                primary: true;
+                activated => { Desk.action("confirm", "yes"); }
+            }
+        }
+    }
+}
+
+component AboutPage inherits Rectangle {
+    background: #0c1014;
+    VerticalLayout {
+        padding: 20px;
+        spacing: 12px;
+        Text {
+            text: Desk.tx("About ShadowPlayer", "About ShadowPlayer", "關於 ShadowPlayer", "關於 ShadowPlayer", "关于 ShadowPlayer");
+            color: #eef5fa;
+            font-size: 24px;
+            font-weight: 700;
+            wrap: word-wrap;
+        }
+        Text {
+            text: Desk.tx("ShadowPlayer Snapshot 1.1.1", "ShadowPlayer Snapshot 1.1.1", "ShadowPlayer Snapshot 1.1.1", "ShadowPlayer Snapshot 1.1.1", "ShadowPlayer Snapshot 1.1.1");
+            color: #eef5fa;
+            wrap: word-wrap;
+        }
+        Text {
+            text: Desk.tx("KingsleyHK0323 · PolyForm Noncommercial", "KingsleyHK0323 · PolyForm Noncommercial", "KingsleyHK0323 · PolyForm Noncommercial", "KingsleyHK0323 · PolyForm Noncommercial", "KingsleyHK0323 · PolyForm Noncommercial");
+            color: #a8bbc5;
+            wrap: word-wrap;
+        }
+        Text {
+            text: Desk.tx("Made with Slint", "Made with Slint", "使用 Slint 製作", "使用 Slint 製作", "使用 Slint 制作");
+            color: #a8bbc5;
+            wrap: word-wrap;
+        }
+        AboutSlint { }
+        Rectangle { vertical-stretch: 1; background: transparent; }
+    }
+}
+
+component DeskContent inherits Rectangle {
+    background: #0c1014;
+    if Desk.page == 0: home_scroll := ScrollView {
+        viewport-width: self.width;
+        viewport-height: max(self.height, home_content.preferred-height);
+        home_content := HomePage {
+            width: home_scroll.width;
+            height: self.preferred-height;
+        }
+    }
+    if Desk.page == 1: MonitorPage { }
+    if Desk.page == 2 || Desk.page == 3: PracticePage { }
+    if Desk.page == 4: VerticalLayout {
+        padding: 20px;
+        spacing: 12px;
+        Text {
+            text: Desk.tx("AI assist", "AI assist", "AI 輔助", "AI 輔助", "AI 辅助");
+            color: #eef5fa;
+            font-size: 24px;
+            font-weight: 700;
+        }
+        Text {
+            text: Desk.tx("Coming soon", "Coming soon", "即將推出", "即將推出", "即将推出");
+            color: #a8bbc5;
+            wrap: word-wrap;
+        }
+        Rectangle { vertical-stretch: 1; background: transparent; }
+    }
+    if Desk.page == 5: WorkspacePage { }
+    if Desk.page == 6: SettingsPage { }
+    if Desk.page == 7: AboutPage { }
+}
+
+export component DeskWindow inherits Window {
+    title: root.workspace-allowed ? "ShadowPlayer" :
+           Desk.reset-required ? Desk.tx("ShadowPlayer Snapshot v1.1.1 — Reset terms, privacy and data use",
+                                         "ShadowPlayer Snapshot v1.1.1 — Reset terms, privacy and data use",
+                                         "ShadowPlayer Snapshot v1.1.1 — 重設條款、私隱及資料使用",
+                                         "ShadowPlayer Snapshot v1.1.1 — 重設條款、隱私與資料使用",
+                                         "ShadowPlayer Snapshot v1.1.1 — 重置条款、隐私和数据使用") :
+           Desk.tx("ShadowPlayer Snapshot v1.1.1 — Terms, privacy and data use",
+                   "ShadowPlayer Snapshot v1.1.1 — Terms, privacy and data use",
+                   "ShadowPlayer Snapshot v1.1.1 — 條款、私隱及資料使用",
+                   "ShadowPlayer Snapshot v1.1.1 — 條款、隱私與資料使用",
+                   "ShadowPlayer Snapshot v1.1.1 — 条款、隐私和数据使用");
+    icon: @image-url("art/brand.svg");
+    preferred-width: 1200px;
+    preferred-height: 760px;
+    min-width: 720px;
+    min-height: 480px;
+    background: #0c1014;
+    // The platform window keeps its native decorations.
+    changed active => {
+        if (!root.active) { Desk.action("blur", ""); }
+    }
+    property <bool> confirming: Desk.confirming;
+    property <bool> workspace-allowed: Desk.consented && !Desk.reset-required;
+    changed confirming => {
+        if (root.confirming) { language_open = false; }
+        else { shell_focus.focus(); }
+    }
+    shell_focus := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (Desk.confirming) {
+                    Desk.action("confirm", "no");
+                } else if (!Desk.consented) {
+                    Desk.action("decline", "");
+                } else {
+                    Desk.action("stop", "");
+                }
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            spacing: 0px;
+            Rectangle {
+                height: 56px;
+                background: #141c22;
+                HorizontalLayout {
+                    padding: 6px;
+                    spacing: 8px;
+                    Image {
+                        width: 36px;
+                        height: 36px;
+                        source: @image-url("art/brand.svg");
+                        image-fit: contain;
+                    }
+                    Text {
+                        text: "ShadowPlayer";
+                        color: #eef5fa;
+                        font-size: 19px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    if !Desk.confirming: DeskButton {
+                        width: 112px;
+                        caption: Desk.tx("Language", "Language", "語言", "語言", "语言");
+                        activated => { language_open = !language_open; }
+                    }
+                    DeskButton {
+                        width: 112px;
+                        caption: Desk.tx("Stop · Esc", "Stop · Esc", "停止 · Esc", "停止 · Esc", "停止 · Esc");
+                        activated => { Desk.action("stop", ""); }
+                    }
+                }
+            }
+            if root.language_open && !Desk.confirming: Rectangle {
+                height: 100px;
+                background: #141c22;
+                GridLayout {
+                    padding: 4px;
+                    spacing: 4px;
+                    Row {
+                    DeskButton { caption: Desk.tx("English (US)", "English (US)", "English (US)", "English (US)", "English (US)"); activated => { Desk.action("language", "0"); language_open = false; } }
+                    DeskButton { caption: Desk.tx("English (UK)", "English (UK)", "English (UK)", "English (UK)", "English (UK)"); activated => { Desk.action("language", "1"); language_open = false; } }
+                    DeskButton { caption: Desk.tx("Chinese (Hong Kong)", "Chinese (Hong Kong)", "繁體中文（香港）", "繁體中文（香港）", "繁體中文（香港）"); activated => { Desk.action("language", "2"); language_open = false; } }
+                    }
+                    Row {
+                    DeskButton { caption: Desk.tx("Chinese (Taiwan)", "Chinese (Taiwan)", "繁體中文（台灣）", "繁體中文（台灣）", "繁體中文（台灣）"); activated => { Desk.action("language", "3"); language_open = false; } }
+                    DeskButton { caption: Desk.tx("Chinese (Simplified)", "Chinese (Simplified)", "簡體中文", "簡體中文", "简体中文"); activated => { Desk.action("language", "4"); language_open = false; } }
+                    }
+                }
+            }
+            if Desk.confirming: ConfirmationPage { vertical-stretch: 1; }
+            if !Desk.confirming && !root.workspace-allowed: ConsentPage {
+                vertical-stretch: 1;
+            }
+            if !Desk.confirming && root.workspace-allowed && root.width < 900px: PageNavigation {
+                compact: true;
+                height: 100px;
+            }
+            if !Desk.confirming && root.workspace-allowed: Rectangle {
+                vertical-stretch: 1;
+                background: #0c1014;
+                HorizontalLayout {
+                    spacing: 0px;
+                    if root.width >= 900px: PageNavigation {
+                        min-width: 196px;
+                        max-width: 196px;
+                    }
+                    DeskContent { horizontal-stretch: 1; }
+                }
+            }
+            Rectangle {
+                height: 36px;
+                background: #141c22;
+                Text {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: parent.height;
+                    text: Desk.busy ? Desk.tx("Please wait", "Please wait", "請稍候", "請稍候", "请稍候") + " · " + Desk.status : Desk.status;
+                    accessible-label: Desk.status;
+                    color: #a8bbc5;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+    init => { if (!Desk.confirming) { shell_focus.focus(); } }
+    property <bool> language_open: false;
+}
+// OpenAI-Codex_Design01

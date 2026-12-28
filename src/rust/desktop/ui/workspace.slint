@@ -1,0 +1,553 @@
+// OpenAI-Codex_WorkspaceUI
+import { Desk } from "state.slint";
+import { ScrollView } from "std-widgets.slint";
+
+component WorkButton inherits FocusScope {
+    in property <string> label;
+    in property <bool> available: true;
+    in property <bool> selected: false;
+    in property <bool> allow-while-blocked: false;
+    property <bool> usable: root.available && (root.allow-while-blocked || (!Desk.busy && !Desk.confirming));
+    callback invoke();
+    min-height: max(44px, caption.preferred-height + 12px);
+    min-width: 80px;
+    accessible-role: button;
+    accessible-label: root.label;
+    Rectangle {
+        background: !root.usable ? #182128 : hit.pressed ? #31515a : hit.has-hover ? #223b43 : root.selected ? #21414a : #182229;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #eef5fa : root.selected ? #8eeaf1 : #354650;
+        border-radius: 5px;
+    }
+    caption := Text {
+        x: 8px;
+        width: parent.width - 16px;
+        text: root.label;
+        color: root.available ? #eef5fa : #81949e;
+        font-size: 14px;
+        font-weight: 600;
+        wrap: word-wrap;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    hit := TouchArea {
+        enabled: root.usable;
+        clicked => { root.focus(); root.invoke(); }
+    }
+    key-pressed(event) => {
+        if (root.usable && (event.text == " " || event.text == Key.Return)) {
+            root.invoke();
+            return accept;
+        }
+        return reject;
+    }
+}
+
+component WorkField inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    callback edit(string);
+    height: 44px;
+    background: #101a21;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? #8eeaf1 : #354650;
+    border-radius: 5px;
+    input := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.value;
+        color: #eef5fa;
+        font-size: 15px;
+        single-line: true;
+        read-only: Desk.busy || Desk.confirming;
+        vertical-alignment: center;
+        accessible-label: root.label;
+        edited => { if (!Desk.busy && !Desk.confirming) { root.edit(self.text); } }
+    }
+}
+
+export component WorkspacePage inherits Rectangle {
+    background: #0c1014;
+    // Local navigation and input drafts never update Desk directly.
+    property <int> section: 0;
+    property <int> zip-mode: 0;
+    property <bool> folder-form: false;
+    property <bool> new-file-form: false;
+    property <string> folder-path: "";
+    property <string> new-name: "";
+    property <string> zip-path: "";
+    property <string> buffer: Desk.document;
+    property <string> incoming: Desk.document;
+    property <int> file-selection: Desk.file-index;
+    property <int> root-selection: Desk.root-index;
+    changed incoming => { root.buffer = root.incoming; }
+    changed file-selection => { root.buffer = Desk.document; }
+    changed root-selection => { root.buffer = Desk.document; }
+
+    property <bool> has-file: Desk.file-index >= 0;
+    property <bool> database: root.has-file && (Desk.file-name.ends-with(".db") || Desk.file-name.ends-with(".sqlite") || Desk.file-name.ends-with(".sqlite3") || Desk.file-name.ends-with(".DB") || Desk.file-name.ends-with(".SQLITE") || Desk.file-name.ends-with(".SQLITE3"));
+    property <bool> json-file: root.has-file && (Desk.file-name.ends-with(".json") || Desk.file-name.ends-with(".jsonl") || Desk.file-name.ends-with(".JSON") || Desk.file-name.ends-with(".JSONL"));
+    property <bool> new-record: false;
+    property <string> record-source: !root.new-record && Desk.record-index >= 0 && Desk.record-index < Desk.records.length ? Desk.records[Desk.record-index] : "";
+    property <string> record-buffer: "";
+    property <bool> record-draft: root.new-record || root.record-buffer != root.record-source;
+    property <int> selected-record: Desk.record-index;
+    property <int> record-count: Desk.records.length;
+    changed record-source => {
+        if (!root.new-record) { root.record-buffer = root.record-source; }
+    }
+    changed selected-record => {
+        root.new-record = false;
+        root.record-buffer = root.record-source;
+    }
+    changed record-count => {
+        if (root.new-record) {
+            root.new-record = false;
+            root.record-buffer = root.record-source;
+        }
+    }
+    function cancel-record() {
+        root.new-record = false;
+        root.record-buffer = root.record-source;
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        Text {
+            text: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据");
+            color: #eef5fa;
+            font-size: 24px;
+            font-weight: 700;
+        }
+        Text {
+            text: Desk.status;
+            color: #a8bbc5;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        if Desk.confirming : Rectangle {
+            background: #302519;
+            border-color: #ffce8d;
+            border-width: 1px;
+            border-radius: 5px;
+            height: prompt-copy.preferred-height + 20px;
+            prompt-copy := Text {
+                x: 10px;
+                width: parent.width - 20px;
+                text: Desk.prompt + "\n" + Desk.prompt-detail;
+                color: #ffce8d;
+                font-size: 14px;
+                wrap: word-wrap;
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            WorkButton {
+                label: Desk.tx("Files", "Files", "檔案", "檔案", "文件");
+                selected: root.section == 0;
+                available: !root.record-draft;
+                invoke => { root.section = 0; }
+            }
+            WorkButton {
+                label: Desk.tx("Database", "Database", "資料庫", "資料庫", "数据库");
+                selected: root.section == 1;
+                available: root.database && !root.record-draft;
+                invoke => { root.section = 1; Desk.action("db", ""); }
+            }
+            WorkButton {
+                label: Desk.tx("Steps", "Steps", "步驟", "步驟", "步骤");
+                selected: root.section == 2;
+                available: !root.record-draft;
+                invoke => { root.section = 2; }
+            }
+        }
+        ScrollView {
+            VerticalLayout {
+                width: root.width - 32px;
+                spacing: 12px;
+                if root.section == 0 : VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: Desk.tx("ZIP packages", "ZIP packages", "ZIP 資料包", "ZIP 資料包", "ZIP 数据包");
+                        color: #eef5fa;
+                        font-size: 17px;
+                        font-weight: 600;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        WorkButton {
+                            label: Desk.tx("Load ZIP", "Load ZIP", "載入 ZIP", "載入 ZIP", "载入 ZIP");
+                            selected: root.zip-mode == 1;
+                            available: !root.record-draft;
+                            invoke => { root.zip-mode = root.zip-mode == 1 ? 0 : 1; root.zip-path = ""; }
+                        }
+                        WorkButton {
+                            label: Desk.tx("Export ZIP", "Export ZIP", "匯出 ZIP", "匯出 ZIP", "导出 ZIP");
+                            selected: root.zip-mode == 2;
+                            available: !root.record-draft;
+                            invoke => { root.zip-mode = root.zip-mode == 2 ? 0 : 2; root.zip-path = ""; }
+                        }
+                    }
+                    if root.zip-mode != 0 : VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: root.zip-mode == 1
+                                ? Desk.tx("Existing ZIP path", "Existing ZIP path", "現有 ZIP 路徑", "現有 ZIP 路徑", "现有 ZIP 路径")
+                                : Desk.tx("New ZIP path", "New ZIP path", "新 ZIP 路徑", "新 ZIP 路徑", "新 ZIP 路径");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                        }
+                        WorkField {
+                            label: Desk.tx("Full ZIP path", "Full ZIP path", "完整 ZIP 路徑", "完整 ZIP 路徑", "完整 ZIP 路径");
+                            value: root.zip-path;
+                            edit(value) => { root.zip-path = value; }
+                        }
+                        WorkButton {
+                            label: root.zip-mode == 1
+                                ? Desk.tx("Load", "Load", "載入", "載入", "载入")
+                                : Desk.tx("Export", "Export", "匯出", "匯出", "导出");
+                            available: root.zip-path != "" && !Desk.busy;
+                            invoke => { Desk.action(root.zip-mode == 1 ? "load" : "export", root.zip-path); }
+                        }
+                    }
+                    Rectangle { height: 1px; background: #26323b; }
+                    Text {
+                        text: Desk.tx("Game workspaces", "Game workspaces", "遊戲工作區", "遊戲工作區", "游戏工作区");
+                        color: #eef5fa;
+                        font-size: 17px;
+                        font-weight: 600;
+                    }
+                    if Desk.roots.length == 0 : Text {
+                        text: Desk.tx("No workspace selected. Open or create a game folder.", "No workspace selected. Open or create a game folder.", "尚未選擇工作區。請開啟或建立遊戲資料夾。", "尚未選擇工作區。請開啟或建立遊戲資料夾。", "尚未选择工作区。请打开或创建游戏文件夹。");
+                        color: #a8bbc5;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                    if Desk.roots.length > 0 : ScrollView {
+                        height: min(160px, Desk.roots.length * 52px);
+                        VerticalLayout {
+                            width: root.width - 40px;
+                            spacing: 4px;
+                            for folder[index] in Desk.roots : WorkButton {
+                                label: folder;
+                                selected: index == Desk.root-index;
+                                available: !Desk.busy;
+                                invoke => { Desk.action("root-switch", "\{index}"); }
+                            }
+                        }
+                    }
+                    WorkButton {
+                        label: root.folder-form
+                            ? Desk.tx("Hide folder input", "Hide folder input", "收起資料夾輸入", "收起資料夾輸入", "收起文件夹输入")
+                            : Desk.tx("Open or create folder", "Open or create folder", "開啟或建立資料夾", "開啟或建立資料夾", "打开或创建文件夹");
+                        invoke => { root.folder-form = !root.folder-form; }
+                    }
+                    if root.folder-form : VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: Desk.tx("Absolute folder path", "Absolute folder path", "資料夾絕對路徑", "資料夾絕對路徑", "文件夹绝对路径");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                        }
+                        WorkField {
+                            label: Desk.tx("Absolute folder path", "Absolute folder path", "資料夾絕對路徑", "資料夾絕對路徑", "文件夹绝对路径");
+                            value: root.folder-path;
+                            edit(value) => { root.folder-path = value; }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            WorkButton {
+                                label: Desk.tx("Open folder", "Open folder", "開啟資料夾", "開啟資料夾", "打开文件夹");
+                                available: root.folder-path != "" && !Desk.busy;
+                                invoke => { Desk.action("root-open", root.folder-path); }
+                            }
+                            WorkButton {
+                                label: Desk.tx("Create folder", "Create folder", "建立資料夾", "建立資料夾", "创建文件夹");
+                                available: root.folder-path != "" && !Desk.busy;
+                                invoke => { Desk.action("root-create", root.folder-path); }
+                            }
+                        }
+                    }
+                    if Desk.root-index >= 0 : Text {
+                        text: Desk.workspace-path;
+                        color: #a8bbc5;
+                        font-size: 14px;
+                        wrap: char-wrap;
+                    }
+                    if Desk.root-index >= 0 : HorizontalLayout {
+                        spacing: 8px;
+                        WorkButton {
+                            label: Desk.tx("Refresh files", "Refresh files", "重新整理檔案", "重新整理檔案", "刷新文件");
+                            available: !Desk.busy;
+                            invoke => { Desk.action("files", ""); }
+                        }
+                        WorkButton {
+                            label: Desk.tx("New JSON", "New JSON", "新增 JSON", "新增 JSON", "新增 JSON");
+                            available: !Desk.busy;
+                            invoke => { root.new-file-form = !root.new-file-form; }
+                        }
+                    }
+                    if root.new-file-form && Desk.root-index >= 0 : VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: Desk.tx("Relative file name", "Relative file name", "相對檔名", "相對檔名", "相对文件名");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                        }
+                        WorkField {
+                            label: Desk.tx("Relative file name", "Relative file name", "相對檔名", "相對檔名", "相对文件名");
+                            value: root.new-name;
+                            edit(value) => { root.new-name = value; }
+                        }
+                        WorkButton {
+                            label: Desk.tx("Create JSON file", "Create JSON file", "建立 JSON 檔案", "建立 JSON 檔案", "创建 JSON 文件");
+                            available: root.new-name != "" && !Desk.busy;
+                            invoke => { Desk.action("new-json", root.new-name); }
+                        }
+                    }
+                    if Desk.root-index >= 0 && Desk.files.length == 0 : Text {
+                        text: Desk.tx("No files in this workspace.", "No files in this workspace.", "此工作區沒有檔案。", "此工作區沒有檔案。", "此工作区没有文件。");
+                        color: #a8bbc5;
+                        font-size: 14px;
+                    }
+                    if Desk.files.length > 0 : ScrollView {
+                        height: min(220px, Desk.files.length * 52px);
+                        VerticalLayout {
+                            width: root.width - 40px;
+                            spacing: 4px;
+                            for file[index] in Desk.files : WorkButton {
+                                label: file;
+                                selected: index == Desk.file-index;
+                                available: !Desk.busy;
+                                invoke => { Desk.action("file-open", "\{index}"); }
+                            }
+                        }
+                    }
+                    if root.has-file : Rectangle { height: 1px; background: #26323b; }
+                    if root.json-file : VerticalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: Desk.file-name;
+                            color: #eef5fa;
+                            font-size: 17px;
+                            font-weight: 600;
+                            wrap: char-wrap;
+                        }
+                        if Desk.dirty : Text {
+                            text: Desk.tx("Unsaved changes", "Unsaved changes", "有未儲存的變更", "有未儲存的變更", "有未保存的更改");
+                            color: #ffce8d;
+                            font-size: 14px;
+                        }
+                        Rectangle {
+                            height: 240px;
+                            background: #101a21;
+                            border-width: editor.has-focus ? 2px : 1px;
+                            border-color: editor.has-focus ? #8eeaf1 : #354650;
+                            border-radius: 5px;
+                            editor := TextInput {
+                                x: 10px; y: 10px;
+                                width: parent.width - 20px;
+                                height: parent.height - 20px;
+                                text: root.buffer;
+                                color: #eef5fa;
+                                font-size: 15px;
+                                single-line: false;
+                                read-only: Desk.busy || Desk.confirming;
+                                wrap: char-wrap;
+                                vertical-alignment: top;
+                                accessible-label: Desk.tx("JSON document", "JSON document", "JSON 原文", "JSON 原文", "JSON 原文");
+                                edited => {
+                                    if (!Desk.busy && !Desk.confirming) {
+                                        root.buffer = self.text;
+                                        Desk.action("edit", root.buffer);
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            WorkButton {
+                                label: Desk.tx("Save", "Save", "儲存", "儲存", "保存");
+                                selected: true;
+                                available: Desk.can-save && Desk.dirty && !Desk.busy;
+                                invoke => { Desk.action("save", root.buffer); }
+                            }
+                            WorkButton {
+                                label: Desk.tx("Discard", "Discard", "捨棄變更", "捨棄變更", "放弃更改");
+                                available: Desk.dirty && !Desk.busy;
+                                invoke => { Desk.action("discard", ""); }
+                            }
+                        }
+                    }
+                    if root.database : WorkButton {
+                        label: Desk.tx("Open database records", "Open database records", "開啟資料庫記錄", "開啟資料庫記錄", "打开数据库记录");
+                        available: !Desk.busy;
+                        invoke => { root.section = 1; Desk.action("db", ""); }
+                    }
+                    if root.has-file : HorizontalLayout {
+                        spacing: 8px;
+                        WorkButton {
+                            label: Desk.tx("Move to trash", "Move to trash", "移至回收筒", "移至垃圾桶", "移至回收站");
+                            available: !Desk.busy;
+                            invoke => { Desk.action("trash", ""); }
+                        }
+                    }
+                    WorkButton {
+                        label: Desk.tx("Restore from trash", "Restore from trash", "從回收筒還原", "從垃圾桶還原", "从回收站还原");
+                        available: !Desk.busy;
+                        invoke => { Desk.action("restore", ""); }
+                    }
+                }
+                if root.section == 1 : VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: Desk.file-name;
+                        color: #eef5fa;
+                        font-size: 17px;
+                        font-weight: 600;
+                        wrap: char-wrap;
+                    }
+                    Text {
+                        text: Desk.tx("Records", "Records", "記錄", "記錄", "记录");
+                        color: #a8bbc5;
+                        font-size: 14px;
+                    }
+                    if Desk.records.length == 0 : Text {
+                        text: Desk.tx("No records on this page.", "No records on this page.", "此頁沒有記錄。", "此頁沒有記錄。", "此页没有记录。");
+                        color: #a8bbc5;
+                        font-size: 14px;
+                    }
+                    if Desk.records.length > 0 : ScrollView {
+                        height: min(240px, Desk.records.length * 56px);
+                        VerticalLayout {
+                            width: root.width - 40px;
+                            spacing: 4px;
+                            for record[index] in Desk.records : HorizontalLayout {
+                                spacing: 8px;
+                                WorkButton {
+                                    label: "\{index + 1}";
+                                    selected: index == Desk.record-index;
+                                    available: !root.record-draft && !Desk.busy;
+                                    invoke => { Desk.action("record", "\{index}"); }
+                                }
+                                Text {
+                                    text: record;
+                                    color: #a8bbc5;
+                                    font-size: 14px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        WorkButton {
+                            label: Desk.tx("Previous", "Previous", "上一頁", "上一頁", "上一页");
+                            available: Desk.record-page > 0 && !root.record-draft && !Desk.busy;
+                            invoke => { Desk.action("db-page", "-1"); }
+                        }
+                        WorkButton {
+                            label: Desk.tx("Next", "Next", "下一頁", "下一頁", "下一页");
+                            available: Desk.more-records && !root.record-draft && !Desk.busy;
+                            invoke => { Desk.action("db-page", "1"); }
+                        }
+                    }
+                    WorkButton {
+                        label: Desk.tx("New record", "New record", "新增記錄", "新增記錄", "新增记录");
+                        available: !root.record-draft && !Desk.busy;
+                        invoke => { root.new-record = true; root.record-buffer = "{}"; }
+                    }
+                    if root.new-record || Desk.record-index >= 0 : VerticalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: root.new-record
+                                ? Desk.tx("New record JSON", "New record JSON", "新記錄 JSON", "新記錄 JSON", "新记录 JSON")
+                                : Desk.tx("Record JSON", "Record JSON", "記錄 JSON", "記錄 JSON", "记录 JSON");
+                            color: #eef5fa;
+                            font-size: 16px;
+                            font-weight: 600;
+                        }
+                        Rectangle {
+                            height: 180px;
+                            background: #101a21;
+                            border-width: record-editor.has-focus ? 2px : 1px;
+                            border-color: record-editor.has-focus ? #8eeaf1 : #354650;
+                            border-radius: 5px;
+                            record-editor := TextInput {
+                                x: 10px; y: 10px;
+                                width: parent.width - 20px;
+                                height: parent.height - 20px;
+                                text: root.record-buffer;
+                                color: #eef5fa;
+                                font-size: 15px;
+                                single-line: false;
+                                wrap: char-wrap;
+                                vertical-alignment: top;
+                                accessible-label: Desk.tx("Record JSON", "Record JSON", "記錄 JSON", "記錄 JSON", "记录 JSON");
+                                edited => { if (!Desk.busy && !Desk.confirming) { root.record-buffer = self.text; } }
+                            }
+                        }
+                        if root.record-draft : Text {
+                            text: Desk.tx("Record draft has unsaved changes.", "Record draft has unsaved changes.", "記錄草稿尚未儲存。", "記錄草稿尚未儲存。", "记录草稿尚未保存。");
+                            color: #ffce8d;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            WorkButton {
+                                label: Desk.tx("Save record", "Save record", "儲存記錄", "儲存記錄", "保存记录");
+                                selected: true;
+                                available: root.record-draft && root.record-buffer != "" && !Desk.busy;
+                                invoke => { Desk.action(root.new-record ? "record-create" : "record-save", root.record-buffer); }
+                            }
+                            WorkButton {
+                                allow-while-blocked: true;
+                                label: Desk.tx("Cancel draft", "Cancel draft", "取消草稿", "取消草稿", "取消草稿");
+                                available: root.record-draft;
+                                invoke => { root.cancel-record(); }
+                            }
+                        }
+                        WorkButton {
+                            label: Desk.tx("Delete record", "Delete record", "刪除記錄", "刪除記錄", "删除记录");
+                            available: !root.record-draft && !root.new-record && Desk.record-index >= 0 && !Desk.busy;
+                            invoke => { Desk.action("record-delete", ""); }
+                        }
+                    }
+                }
+                if root.section == 2 : VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: Desk.tx("Completed steps", "Completed steps", "已完成步驟", "已完成步驟", "已完成步骤");
+                        color: #eef5fa;
+                        font-size: 17px;
+                        font-weight: 600;
+                    }
+                    if Desk.steps.length == 0 : Text {
+                        text: Desk.tx("No completed steps yet.", "No completed steps yet.", "尚未有已完成的步驟。", "尚未有已完成的步驟。", "尚无已完成的步骤。");
+                        color: #a8bbc5;
+                        font-size: 14px;
+                    }
+                    for step[index] in Desk.steps : Rectangle {
+                        height: step-text.preferred-height + 16px;
+                        background: #111a20;
+                        border-color: #26323b;
+                        border-width: 1px;
+                        border-radius: 5px;
+                        step-text := Text {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            text: "\{index + 1} · \{step}";
+                            color: #eef5fa;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

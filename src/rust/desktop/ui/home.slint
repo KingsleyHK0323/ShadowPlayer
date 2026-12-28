@@ -1,0 +1,174 @@
+import { Desk } from "state.slint";
+
+// Shared controls keep keyboard focus and selection independently visible.
+export component DeskButton inherits Rectangle {
+    in property <string> caption;
+    in property <bool> primary: false;
+    in property <bool> selected: false;
+    in property <bool> enabled: true;
+    callback activated();
+    min-height: 44px;
+    preferred-height: 44px;
+    border-radius: 5px;
+    background: !root.enabled ? #182027 : root.primary ? #8eeaf1 :
+                touch.has-hover ? #24343d : root.selected ? #1a3038 : #141c22;
+    border-width: focus_scope.has-focus ? 2px : 1px;
+    border-color: focus_scope.has-focus ? #eef5fa : root.selected ? #8eeaf1 : #26323b;
+    focus_scope := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        accessible-role: button;
+        accessible-label: root.caption;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+        Text {
+            x: 10px;
+            width: parent.width - 20px;
+            height: parent.height;
+            text: root.caption;
+            color: !root.enabled ? #a8bbc5 : root.primary ? #0c1014 : #eef5fa;
+            font-size: 14px;
+            font-weight: root.primary || root.selected ? 600 : 400;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+        touch := TouchArea {
+            width: parent.width;
+            height: parent.height;
+            enabled: root.enabled;
+            clicked => {
+                focus_scope.focus();
+                root.activated();
+            }
+        }
+    }
+}
+
+component HomeStep inherits Rectangle {
+    in property <string> heading;
+    in property <string> description;
+    in property <string> button-caption;
+    in property <string> destination;
+    in property <bool> available: true;
+    background: #141c22;
+    border-width: 1px;
+    border-color: #26323b;
+    border-radius: 6px;
+    preferred-height: body.preferred-height + 24px;
+    body := VerticalLayout {
+        x: 12px;
+        y: 12px;
+        width: parent.width - 24px;
+        height: self.preferred-height;
+        spacing: 8px;
+        Text {
+            text: root.heading;
+            color: #8eeaf1;
+            font-size: 17px;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+        Text {
+            text: root.description;
+            color: #a8bbc5;
+            font-size: 14px;
+            wrap: word-wrap;
+            vertical-stretch: 1;
+        }
+        DeskButton {
+            caption: root.button-caption;
+            enabled: root.available;
+            activated => { Desk.action("page", root.destination); }
+        }
+    }
+}
+
+export component HomePage inherits Rectangle {
+    background: #0c1014;
+    preferred-height: content.preferred-height + 32px;
+    content := VerticalLayout {
+        x: 16px;
+        y: 16px;
+        width: parent.width - 32px;
+        height: self.preferred-height;
+        spacing: 12px;
+        Text {
+            text: Desk.tx("Welcome to ShadowPlayer", "Welcome to ShadowPlayer", "歡迎使用 ShadowPlayer", "歡迎使用 ShadowPlayer", "欢迎使用 ShadowPlayer");
+            color: #eef5fa;
+            font-size: 27px;
+            font-weight: 700;
+            wrap: word-wrap;
+        }
+        Text {
+            text: Desk.tx("Try Signal Catch locally. Choose a step to open its page; recording starts only when you choose Start Teach.",
+                          "Try Signal Catch locally. Choose a step to open its page; recording starts only when you choose Start Teach.",
+                          "在本機試用 Signal Catch。選擇步驟以開啟頁面，按「開始示範教學」後才會記錄。",
+                          "在本機試用 Signal Catch。選擇步驟以開啟頁面，按「開始示範教學」後才會記錄。",
+                          "在本地试用 Signal Catch。选择步骤以打开页面，按“开始示范教学”后才会记录。");
+            color: #a8bbc5;
+            font-size: 16px;
+            wrap: word-wrap;
+        }
+        if root.width >= 650px: HorizontalLayout {
+            spacing: 8px;
+            HomeStep {
+                heading: Desk.tx("1 · Teach", "1 · Teach", "1 · 示範教學", "1 · 示範教學", "1 · 示范教学");
+                description: Desk.tx("Play a round to record your actions.", "Play a round to record your actions.", "遊玩一輪，記錄你的操作。", "遊玩一輪，記錄你的操作。", "游玩一轮，记录你的操作。");
+                button-caption: Desk.tx("Open Teach", "Open Teach", "開啟示範教學", "開啟示範教學", "打开示范教学");
+                destination: "2";
+            }
+            HomeStep {
+                heading: Desk.tx("2 · Imitate", "2 · Imitate", "2 · 模仿", "2 · 模仿", "2 · 模仿");
+                description: Desk.tx("Review the ready model on the practice canvas.", "Review the ready model on the practice canvas.", "在練習畫布檢視已就緒的模型。", "在練習畫布檢視已就緒的模型。", "在练习画布查看已就绪的模型。");
+                button-caption: Desk.tx("Open Imitate", "Open Imitate", "開啟模仿", "開啟模仿", "打开模仿");
+                destination: "3";
+                available: Desk.trained;
+            }
+            HomeStep {
+                heading: Desk.tx("3 · Export ZIP", "3 · Export ZIP", "3 · 匯出 ZIP", "3 · 匯出 ZIP", "3 · 导出 ZIP");
+                description: Desk.tx("Review your learning data and choose what to export.", "Review your learning data and choose what to export.", "檢視學習資料並選擇匯出內容。", "檢視學習資料並選擇匯出內容。", "查看学习数据并选择导出内容。");
+                button-caption: Desk.tx("Open Learning data", "Open Learning data", "開啟學習資料", "開啟學習資料", "打开学习数据");
+                destination: "5";
+            }
+        }
+        if root.width < 650px: VerticalLayout {
+            spacing: 8px;
+            HomeStep {
+                heading: Desk.tx("1 · Teach", "1 · Teach", "1 · 示範教學", "1 · 示範教學", "1 · 示范教学");
+                description: Desk.tx("Play a round to record your actions.", "Play a round to record your actions.", "遊玩一輪，記錄你的操作。", "遊玩一輪，記錄你的操作。", "游玩一轮，记录你的操作。");
+                button-caption: Desk.tx("Open Teach", "Open Teach", "開啟示範教學", "開啟示範教學", "打开示范教学");
+                destination: "2";
+            }
+            HomeStep {
+                heading: Desk.tx("2 · Imitate", "2 · Imitate", "2 · 模仿", "2 · 模仿", "2 · 模仿");
+                description: Desk.tx("Review the ready model on the practice canvas.", "Review the ready model on the practice canvas.", "在練習畫布檢視已就緒的模型。", "在練習畫布檢視已就緒的模型。", "在练习画布查看已就绪的模型。");
+                button-caption: Desk.tx("Open Imitate", "Open Imitate", "開啟模仿", "開啟模仿", "打开模仿");
+                destination: "3";
+                available: Desk.trained;
+            }
+            HomeStep {
+                heading: Desk.tx("3 · Export ZIP", "3 · Export ZIP", "3 · 匯出 ZIP", "3 · 匯出 ZIP", "3 · 导出 ZIP");
+                description: Desk.tx("Review your learning data and choose what to export.", "Review your learning data and choose what to export.", "檢視學習資料並選擇匯出內容。", "檢視學習資料並選擇匯出內容。", "查看学习数据并选择导出内容。");
+                button-caption: Desk.tx("Open Learning data", "Open Learning data", "開啟學習資料", "開啟學習資料", "打开学习数据");
+                destination: "5";
+            }
+        }
+        DeskButton {
+            caption: Desk.details ? Desk.tx("Hide details", "Hide details", "收起詳情", "收合詳情", "收起详情") :
+                                    Desk.tx("Show details", "Show details", "顯示詳情", "顯示詳情", "显示详情");
+            activated => { Desk.action("details", ""); }
+        }
+        if Desk.details: Text {
+            text: Desk.info;
+            color: #a8bbc5;
+            wrap: word-wrap;
+        }
+    }
+}
+// OpenAI-Codex_Design01

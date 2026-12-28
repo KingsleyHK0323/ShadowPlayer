@@ -1,0 +1,687 @@
+//! Explicitly authorized, local-only Monitor controller and bounded frame analysis.
+//! OpenAI-Codex_Capture
+
+use crate::cadence::{Cadence, Due, Rates, Stats};
+use crate::messages::tr;
+use crate::worker::Worker;
+use crate::{Desk, DeskWindow};
+use serde_json::{json, Value};
+use slint::ComponentHandle;
+use std::sync::{mpsc, Arc};
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rect { x: u32, y: u32, w: u32, h: u32 }
+
+impl Rect {
+    fn valid(self, w: u32, h: u32) -> bool {
+        self.w > 0 && self.h > 0 && self.x < w && self.y < h
+            && self.w <= w - self.x && self.h <= h - self.y
+    }
+    fn value(self) -> Value { json!([self.x, self.y, self.w, self.h]) }
+    fn intersect(self, other: Self) -> Option<Self> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let r = (self.x + self.w).min(other.x + other.w);
+        let b = (self.y + self.h).min(other.y + other.h);
+        (x < r && y < b).then_some(Self { x, y, w: r.saturating_sub(x), h: b.saturating_sub(y) })
+    }
+}
+
+fn parse_rect(value: &str, width: u32, height: u32) -> Option<Rect> {
+    let mut parts = value.split(',');
+    let mut next = || {
+        let s = parts.next()?;
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        s.parse::<u32>().ok()
+    };
+    let rect = Rect { x: next()?, y: next()?, w: next()?, h: next()? };
+    if parts.next().is_some() || !rect.valid(width, height) { return None; }
+    Some(rect)
+}
+
+// Selection coordinates are in the displayed, reduced image. Round outward
+// when mapping to the authorized region so a mask never loses edge pixels.
+fn project_to_source(r: Rect, image: (u32, u32), source: (u32, u32)) -> Option<Rect> {
+    let (iw, ih) = image;
+    let (sw, sh) = source;
+    if !r.valid(iw, ih) || sw == 0 || sh == 0 { return None; }
+    let floor = |n: u32, a: u32, b: u32| (u64::from(n) * u64::from(a) / u64::from(b)) as u32;
+    let ceil = |n: u32, a: u32, b: u32| {
+        ((u64::from(n) * u64::from(a) + u64::from(b) - 1) / u64::from(b)) as u32
+    };
+    let x = floor(r.x, sw, iw);
+    let y = floor(r.y, sh, ih);
+    let right = ceil(r.x + r.w, sw, iw);
+    let bottom = ceil(r.y + r.h, sh, ih);
+    Some(Rect { x, y, w: right - x, h: bottom - y })
+}
+
+fn projected_mask(r: Rect, source: (u32, u32), image: (u32, u32)) -> Option<Rect> {
+    project_to_source(r, source, image)
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Cell { pixels: u64, changed: u64, intensity: u64 }
+
+#[derive(Debug)]
+struct Analysis {
+    rgb: Arc<Vec<u8>>,
+    key: Cell,
+    grid: Option<Vec<Cell>>,
+    compared: bool,
+}
+
+fn nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn analyze(hex: &str, width: u32, height: u32, source: (u32, u32),
+    masks: &[Rect], previous: Option<&[u8]>, due: Due) -> Option<Analysis>
+{
+    if width == 0 || height == 0 || width > 960 || height > 540
+        || source.0 == 0 || source.1 == 0 || masks.len() > 64
+        || masks.iter().any(|r| !r.valid(source.0, source.1))
+    { return None; }
+    let bytes = (width as usize).checked_mul(height as usize)?.checked_mul(3)?;
+    if hex.len() != bytes.checked_mul(2)? { return None; }
+    let mut rgb = Vec::with_capacity(bytes);
+    for pair in hex.as_bytes().chunks_exact(2) {
+        rgb.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    let masks: Vec<_> = masks.iter().filter_map(|&r| projected_mask(r, source, (width, height))).collect();
+    let mut excluded = vec![false; (width * height) as usize];
+    for r in &masks {
+        for y in r.y..r.y + r.h {
+            let start = (y * width + r.x) as usize;
+            let end = start + r.w as usize;
+            excluded[start..end].fill(true);
+            rgb[start * 3..end * 3].fill(0);
+        }
+    }
+    let previous = previous.filter(|p| p.len() == bytes);
+    let cols = width.min(8);
+    let rows = height.min(6);
+    let mut grid = due.full.then(|| vec![Cell::default(); (cols * rows) as usize]);
+    let mut key = Cell::default();
+    let (x0, x1, y0, y1) = if due.full { (0, width, 0, height) }
+        else { (width / 4, width - width / 4, height / 4, height - height / 4) };
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if excluded[(y * width + x) as usize] {
+                continue;
+            }
+            let i = ((y * width + x) * 3) as usize;
+            let delta = previous.map_or(0, |p| {
+                (0..3).map(|c| rgb[i + c].abs_diff(p[i + c])).max().unwrap_or(0)
+            });
+            let cell = Cell { pixels: 1, changed: if delta > 16 { 1 } else { 0 }, intensity: u64::from(delta) };
+            // The key pass examines only the central half of the visible image.
+            if due.key && x >= width / 4 && x < width - width / 4
+                && y >= height / 4 && y < height - height / 4
+            {
+                key.pixels += cell.pixels;
+                key.changed += cell.changed;
+                key.intensity += cell.intensity;
+            }
+            if let Some(ref mut grid) = grid {
+                // Match half-open floor-boundary cells even for non-divisible sizes.
+                let col = (((x + 1) * cols - 1) / width).min(cols - 1);
+                let row = (((y + 1) * rows - 1) / height).min(rows - 1);
+                let g = &mut grid[(row * cols + col) as usize];
+                g.pixels += cell.pixels;
+                g.changed += cell.changed;
+                g.intensity += cell.intensity;
+            }
+        }
+    }
+    Some(Analysis { rgb: Arc::new(rgb), key, grid, compared: previous.is_some() })
+}
+
+struct Job {
+    generation: u64,
+    frame: u64,
+    hex: String,
+    size: (u32, u32),
+    source: (u32, u32),
+    masks: Vec<Rect>,
+    previous: Option<Arc<Vec<u8>>>,
+    due: Due,
+}
+
+struct Done { generation: u64, frame: u64, due: Due, result: Option<Analysis> }
+
+#[derive(Default)]
+struct Analyzer {
+    sender: Option<mpsc::SyncSender<Job>>,
+    receiver: Option<mpsc::Receiver<Done>>,
+    pending: bool,
+}
+
+impl Analyzer {
+    fn submit(&mut self, job: Job) -> bool {
+        if self.pending { return false; }
+        if self.sender.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<Job>(1);
+            let (out, results) = mpsc::sync_channel(1);
+            if std::thread::Builder::new().name("shadowplayer-monitor-analysis".into()).spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let result = analyze(&job.hex, job.size.0, job.size.1, job.source,
+                        &job.masks, job.previous.as_deref().map(Vec::as_slice), job.due);
+                    if out.send(Done { generation: job.generation, frame: job.frame,
+                        due: job.due, result }).is_err() { break; }
+                }
+            }).is_err() { return false; }
+            self.sender = Some(tx);
+            self.receiver = Some(results);
+        }
+        if self.sender.as_ref().is_some_and(|tx| tx.try_send(job).is_ok()) {
+            self.pending = true;
+            true
+        } else { false }
+    }
+
+    fn poll(&mut self) -> Option<Done> {
+        if !self.pending { return None; }
+        match self.receiver.as_ref()?.try_recv() {
+            Ok(done) => { self.pending = false; Some(done) }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = false;
+                self.release();
+                Some(Done { generation: 0, frame: 0, due: Due::default(), result: None })
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        // Keep the receiver until the sole in-flight job has returned.
+        self.sender.take();
+        if !self.pending { self.receiver.take(); }
+    }
+}
+
+#[derive(Default)]
+struct Scope {
+    name: String,
+    region: Option<Rect>,
+    masks: Vec<Rect>,
+    size: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Copy)]
+enum Request { Sources(u64), Authorize(u64), Frame(u64) }
+
+pub struct Monitor {
+    worker: Worker,
+    analyzer: Analyzer,
+    rates: Rates,
+    cadence: Cadence,
+    origin: Instant,
+    generation: u64,
+    request: Option<(u64, Request)>,
+    sources: Vec<String>,
+    index: Option<usize>,
+    scope: Scope,
+    authorized: bool,
+    live: bool,
+    once: bool,
+    details: bool,
+    image_size: Option<(u32, u32)>,
+    previous: Option<((u32, u32), Arc<Vec<u8>>)>,
+    pending_preview: Option<((u32, u32), Arc<Vec<u8>>)>,
+    last_preview_ns: Option<u64>,
+    last_grid: Option<Vec<Cell>>,
+    frame_gaps: u64,
+    paint_skips: u64,
+    last_frame: Option<u64>,
+}
+
+impl Default for Monitor {
+    fn default() -> Self {
+        let rates = Rates::default();
+        Self {
+            worker: Worker::default(), analyzer: Analyzer::default(), rates,
+            cadence: Cadence::new(rates), origin: Instant::now(), generation: 0,
+            request: None, sources: Vec::new(), index: None, scope: Scope::default(),
+            authorized: false, live: false, once: false, details: false,
+            image_size: None, previous: None, pending_preview: None, last_preview_ns: None,
+            last_grid: None, frame_gaps: 0, paint_skips: 0, last_frame: None,
+        }
+    }
+}
+
+impl Monitor {
+    fn now(&self) -> u64 {
+        self.origin.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+    }
+
+    fn invalidate(&mut self, ui: &DeskWindow, clear_sources: bool) {
+        self.generation = self.generation.saturating_add(1);
+        self.cadence.stop();
+        self.authorized = false;
+        self.live = false;
+        self.once = false;
+        self.previous = None;
+        self.pending_preview = None;
+        self.last_preview_ns = None;
+        self.last_grid = None;
+        self.frame_gaps = 0;
+        self.paint_skips = 0;
+        self.image_size = None;
+        self.last_frame = None;
+        self.worker.cancel();
+        self.request = None;
+        self.analyzer.release();
+        let desk = ui.global::<Desk>();
+        desk.set_authorized(false);
+        desk.set_preview(slint::Image::default());
+        desk.set_running(false);
+        desk.set_actual_key(0.0);
+        desk.set_actual_full(0.0);
+        desk.set_info("".into());
+        if clear_sources {
+            self.sources.clear();
+            self.index = None;
+            desk.set_sources(slint::ModelRc::new(slint::VecModel::from(Vec::<slint::SharedString>::new())));
+            desk.set_source_index(-1);
+            desk.set_target_name("".into());
+        }
+    }
+
+    fn message(ui: &DeskWindow, us: &str, gb: &str, hk: &str, tw: &str, cn: &str) {
+        let desk = ui.global::<Desk>();
+        desk.set_status(tr(desk.get_lang(), us, gb, hk, tw, cn));
+    }
+
+    fn failed(&mut self, ui: &DeskWindow) {
+        self.invalidate(ui, true);
+        Self::message(ui, "Monitor access ended. List sources and review permission again.",
+            "Monitor access ended. List sources and review permission again.",
+            "監控存取已停止。請重新列出來源並檢閱授權。", "監控存取已停止。請重新列出來源並檢閱授權。",
+            "监控访问已停止。请重新列出来源并查看授权。");
+        ui.global::<Desk>().set_error(true);
+    }
+
+    fn submit(&mut self, op: &str, params: Value, kind: Request) -> bool {
+        if self.request.is_some() || self.worker.busy() { return false; }
+        match self.worker.submit(op, params) {
+            Ok(id) => { self.request = Some((id, kind)); true }
+            Err(_) => false,
+        }
+    }
+
+    pub fn configure(&mut self, key: u16, full: u16) -> bool {
+        let Ok(rates) = Rates::new(key, full) else { return false };
+        if self.authorized || self.live || self.once || self.busy() { return false; }
+        self.rates = rates;
+        self.cadence = Cadence::new(rates);
+        true
+    }
+
+    pub fn busy(&self) -> bool {
+        self.worker.busy() || self.analyzer.pending
+    }
+
+    pub fn stop(&mut self, ui: &DeskWindow) {
+        self.invalidate(ui, true);
+        self.scope = Scope::default();
+    }
+
+    fn prompt(&self, ui: &DeskWindow) {
+        let desk = ui.global::<Desk>();
+        let lang = desk.get_lang();
+        desk.set_prompt(tr(lang, "Authorize this window?", "Authorise this window?",
+            "授權此視窗？", "授權此視窗？", "授权此窗口？"));
+        let detail = tr(lang,
+            "Only the selected window or region is captured locally. Review the region and masks before confirming. Stop or focus loss revokes access.",
+            "Only the selected window or region is captured locally. Review the region and masks before confirming. Stop or focus loss revokes access.",
+            "只在本機擷取所選視窗或範圍。確認前請檢查範圍及遮罩。停止或失焦會撤銷存取。",
+            "只在本機擷取所選視窗或範圍。確認前請檢查範圍及遮罩。停止或失焦會撤銷存取。",
+            "仅在本机捕获所选窗口或范围。确认前请检查范围和遮罩。停止或失焦会撤销访问。");
+        let rect = |r: Rect| format!("{},{},{},{}", r.x, r.y, r.w, r.h);
+        let region = self.scope.region.map(rect).unwrap_or_else(|| {
+            tr(lang, "Full window", "Full window", "完整視窗", "完整視窗", "完整窗口").to_string()
+        });
+        let masks = self.scope.masks.iter().copied().map(rect).collect::<Vec<_>>().join("; ");
+        let labels = tr(lang, "Region / masks (x,y,width,height)", "Region / masks (x,y,width,height)",
+            "範圍／遮罩（x,y,寬,高）", "範圍／遮罩（x,y,寬,高）", "范围／遮罩（x,y,宽,高）");
+        desk.set_prompt_detail(format!("{}\n{}\n{}: {} / {}",
+            self.scope.name, detail, labels, region, masks).into());
+        desk.set_confirm_label(tr(lang, "Authorize", "Authorise", "授權", "授權", "授权"));
+        desk.set_confirming(true);
+    }
+
+    fn start_capture(&mut self, ui: &DeskWindow, live: bool) {
+        if !self.authorized || self.busy() || self.live || self.once { return; }
+        self.generation = self.generation.saturating_add(1);
+        self.cadence.start(self.generation, self.now());
+        self.last_frame = None;
+        self.previous = None;
+        self.last_grid = None;
+        self.frame_gaps = 0;
+        self.paint_skips = 0;
+        self.live = live;
+        self.once = !live;
+        ui.global::<Desk>().set_running(live);
+        if !self.submit("monitor_frame", json!({}), Request::Frame(self.generation)) {
+            self.failed(ui);
+        }
+    }
+
+    // Change scope only after converting from the last displayed image. The
+    // previous engine is cancelled before any further capture can be issued.
+    fn change_scope(&mut self, ui: &DeskWindow, kind: &str, value: &str) {
+        if !self.authorized { return; }
+        let (Some(image), Some(size)) = (self.image_size, self.scope.size) else { return };
+        let Some(rect) = parse_rect(value, image.0, image.1)
+            .and_then(|r| project_to_source(r, image, size)) else { return };
+        if kind == "mask" {
+            if self.scope.masks.len() >= 64 { return; }
+            self.scope.masks.push(rect);
+        } else {
+            let old = self.scope.region.unwrap_or(Rect { x: 0, y: 0, w: size.0, h: size.1 });
+            let next = Rect { x: old.x + rect.x, y: old.y + rect.y, w: rect.w, h: rect.h };
+            let masks = self.scope.masks.iter().filter_map(|m| {
+                let global = Rect { x: old.x + m.x, y: old.y + m.y, ..*m };
+                global.intersect(next).map(|i| Rect { x: i.x - next.x, y: i.y - next.y, ..i })
+            }).collect();
+            self.scope.region = Some(next);
+            self.scope.masks = masks;
+            self.scope.size = Some((rect.w, rect.h));
+        }
+        // Cancelling the bridge releases its frozen targets as well. Require a
+        // fresh explicit listing and selection before the next authorization.
+        self.invalidate(ui, true);
+        Self::message(ui, "Scope changed. List sources, select the window and review permission again.",
+            "Scope changed. List sources, select the window and review permission again.",
+            "範圍已變更。請重新列出來源、選取視窗並檢閱授權。",
+            "範圍已變更。請重新列出來源、選取視窗並檢閱授權。",
+            "范围已更改。请重新列出来源、选择窗口并查看授权。");
+    }
+
+    pub fn handle(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) -> bool {
+        if !matches!(op, "sources" | "source" | "authorize" | "revoke" | "details"
+            | "region" | "mask" | "capture") { return false; }
+        let desk = ui.global::<Desk>();
+        if desk.get_page() != 1 { return true; }
+        match op {
+            "sources" if value.is_empty() => {
+                self.invalidate(ui, true);
+                if !self.submit("monitor_sources", json!({}), Request::Sources(self.generation)) {
+                    self.failed(ui);
+                }
+            }
+            "source" => {
+                let index = if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+                    value.parse::<usize>().ok()
+                } else { None };
+                if let Some(index) = index.filter(|i| *i < self.sources.len()) {
+                    if self.authorized || self.busy() {
+                        self.stop(ui);
+                        Self::message(ui, "Access revoked. List sources to choose another window.",
+                            "Access revoked. List sources to choose another window.",
+                            "已撤銷存取。請重新列出來源以選取其他視窗。",
+                            "已撤銷存取。請重新列出來源以選取其他視窗。",
+                            "已撤销访问。请重新列出来源以选择其他窗口。");
+                        return true;
+                    }
+                    let name = self.sources[index].clone();
+                    if self.scope.name != name {
+                        self.scope = Scope { name: name.clone(), ..Scope::default() };
+                    }
+                    self.index = Some(index);
+                    desk.set_source_index(index as i32);
+                    desk.set_target_name(name.into());
+                }
+            }
+            "authorize" if value.is_empty() && !self.authorized && !self.busy() => {
+                if let Some(index) = self.index.filter(|i| *i < self.sources.len()) {
+                    if self.scope.name != self.sources[index] { return true; }
+                    if !confirmed { self.prompt(ui); }
+                    else {
+                        let params = json!({"index": index, "region": self.scope.region.map(Rect::value),
+                            "masks": self.scope.masks.iter().copied().map(Rect::value).collect::<Vec<_>>(),
+                            "confirmed": true});
+                        if !self.submit("monitor_authorize", params, Request::Authorize(self.generation)) {
+                            self.failed(ui);
+                        }
+                    }
+                }
+            }
+            "revoke" if value.is_empty() => {
+                self.stop(ui);
+                Self::message(ui, "Access revoked.", "Access revoked.", "已撤銷存取。", "已撤銷存取。", "已撤销访问。");
+            }
+            "details" if value.is_empty() => {
+                self.details = !self.details;
+                desk.set_details(self.details);
+            }
+            "region" | "mask" => self.change_scope(ui, op, value),
+            "capture" if value == "once" || value == "live" => self.start_capture(ui, value == "live"),
+            _ => {}
+        }
+        true
+    }
+
+    fn paint(&mut self, ui: &DeskWindow, immediate: bool) {
+        // Analysis can finish more often than the display needs a new image.
+        // Keep only the newest result; never delay clearing on revocation.
+        let now = self.now();
+        if !immediate && self.last_preview_ns.is_some_and(|t| now.saturating_sub(t) < 33_000_000) {
+            return;
+        }
+        let Some(((w, h), rgb)) = self.pending_preview.take() else { return };
+        let mut buffer = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(w, h);
+        buffer.make_mut_bytes().copy_from_slice(&rgb);
+        ui.global::<Desk>().set_preview(slint::Image::from_rgb8(buffer));
+        self.last_preview_ns = Some(now);
+    }
+
+    fn report(&self, ui: &DeskWindow, stats: Stats, result: &Analysis, measured: bool) {
+        let desk = ui.global::<Desk>();
+        let lang = desk.get_lang();
+        if measured {
+            desk.set_actual_key(stats.key_hz as f32);
+            desk.set_actual_full(stats.full_hz as f32);
+        }
+        let baseline = if result.compared {
+            tr(lang, "Compared with previous frame", "Compared with previous frame",
+                "已與前一幀比較", "已與前一幀比較", "已与前一帧比较")
+        } else {
+            tr(lang, "Baseline frame", "Baseline frame", "基準幀", "基準幀", "基准帧")
+        };
+        let labels = tr(lang, "Target key/full; measured key/full; skipped (cadence/source/abandoned); display coalesced",
+            "Target key/full; measured key/full; skipped (cadence/source/abandoned); display coalesced",
+            "目標關鍵／完整；實測關鍵／完整；略過（節奏／來源／中止）；合併顯示",
+            "目標關鍵／完整；實測關鍵／完整；略過（節奏／來源／中止）；合併顯示",
+            "目标关键／完整；实测关键／完整；跳过（节奏／来源／中止）；合并显示");
+        let summary = tr(lang, "Center changed/visible and difference sum; last full grid changed/visible/difference sum",
+            "Centre changed/visible and difference sum; last full grid changed/visible/difference sum",
+            "中央變動／可見及差值總和；網格變動／可見／差值總和",
+            "中央變動／可見及差值總和；網格變動／可見／差值總和",
+            "中央变化／可见及差值总和；网格变化／可见／差值总和");
+        let grid = self.last_grid.as_ref().map(|cells| cells.iter()
+            .map(|c| format!("{}/{}/{}", c.changed, c.pixels, c.intensity))
+            .collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        let cadence_skips = stats.skipped.saturating_sub(stats.source_dropped).saturating_sub(stats.abandoned);
+        desk.set_info(format!("{}\n{}: {}/{} Hz; {:.1}/{:.1} Hz; {}/{}/{}; {}\n{}: {}/{} / {}; {}",
+            baseline, labels, self.rates.key, self.rates.full, stats.key_hz, stats.full_hz,
+            cadence_skips, stats.source_dropped.saturating_add(self.frame_gaps), stats.abandoned,
+            self.paint_skips, summary, result.key.changed, result.key.pixels, result.key.intensity, grid).into());
+    }
+
+    pub fn tick(&mut self, ui: &DeskWindow) {
+        let desk = ui.global::<Desk>();
+        if desk.get_page() != 1 && (self.authorized || self.request.is_some() || self.live || self.once) {
+            self.stop(ui);
+        }
+        if let Some(reply) = self.worker.poll() {
+            if let Some((id, kind)) = self.request.take() {
+                if id != reply.id { self.failed(ui); return; }
+                let generation = match kind { Request::Sources(g) | Request::Authorize(g) | Request::Frame(g) => g };
+                if generation == self.generation && desk.get_page() == 1 {
+                    let Ok(mut value) = reply.result else { self.failed(ui); return };
+                    match kind {
+                        Request::Sources(_) => {
+                            let Some(names) = value.get("sources").and_then(Value::as_array) else { self.failed(ui); return };
+                            if names.len() > 128 || names.iter().any(|v| v.as_str().is_none_or(|s| s.is_empty() || s.len() > 2048)) {
+                                self.failed(ui); return;
+                            }
+                            self.sources = names.iter().map(|v| v.as_str().unwrap_or_default().to_owned()).collect();
+                            let model = self.sources.iter().map(|s| slint::SharedString::from(s.as_str())).collect::<Vec<_>>();
+                            desk.set_sources(slint::ModelRc::new(slint::VecModel::from(model)));
+                            desk.set_error(false);
+                        }
+                        Request::Authorize(_) => {
+                            let name = value.get("name").and_then(Value::as_str);
+                            let w = value.get("width").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+                            let h = value.get("height").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+                            let (Some(w), Some(h)) = (w, h) else { self.failed(ui); return };
+                            if name != Some(self.scope.name.as_str()) || w == 0 || h == 0
+                                || w > 8192 || h > 8192 || u64::from(w) * u64::from(h) > 16_000_000
+                                || self.scope.region.is_some_and(|r| (r.w, r.h) != (w, h))
+                                || self.scope.masks.iter().any(|r| !r.valid(w, h))
+                            { self.failed(ui); return; }
+                            self.scope.size = Some((w, h));
+                            self.authorized = true;
+                            desk.set_authorized(true);
+                            desk.set_error(false);
+                            Self::message(ui, "Access authorized. Capture only when requested.",
+                                "Access authorised. Capture only when requested.", "已授權。只在要求時擷取。",
+                                "已授權。只在要求時擷取。", "已授权。仅在请求时捕获。");
+                        }
+                        Request::Frame(_) => {
+                            if !self.authorized || !(self.live || self.once) { return; }
+                            let w = value.get("width").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+                            let h = value.get("height").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+                            let frame = value.get("frame").and_then(Value::as_u64);
+                            let (Some(w), Some(h), Some(frame), Some(source)) = (w, h, frame, self.scope.size)
+                                else { self.failed(ui); return };
+                            if w == 0 || h == 0 || w > 960 || h > 540 || frame == 0
+                                || self.last_frame.is_some_and(|last| frame <= last)
+                            { self.failed(ui); return; }
+                            let hex = value.as_object_mut().and_then(|obj| obj.remove("rgb"))
+                                .and_then(|v| if let Value::String(s) = v { Some(s) } else { None });
+                            let Some(hex) = hex else { self.failed(ui); return };
+                            if let Some(last) = self.last_frame {
+                                self.frame_gaps = self.frame_gaps.saturating_add(frame.saturating_sub(last).saturating_sub(1));
+                            }
+                            let due = self.cadence.observe(self.generation, frame, self.now());
+                            self.last_frame = Some(frame);
+                            if !due.key {
+                                if self.once { self.once = false; self.cadence.stop(); }
+                            } else {
+                                let previous = self.previous.as_ref().filter(|(size, _)| *size == (w, h))
+                                    .map(|(_, rgb)| Arc::clone(rgb));
+                                let job = Job { generation: self.generation, frame, hex, size: (w, h),
+                                    source, masks: self.scope.masks.clone(), previous, due };
+                                if !self.analyzer.submit(job) { self.failed(ui); return; }
+                                self.image_size = Some((w, h));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(done) = self.analyzer.poll() {
+            if done.generation == 0 {
+                if self.authorized { self.failed(ui); } else { self.analyzer.release(); }
+                return;
+            }
+            if done.generation == self.generation && self.authorized && desk.get_page() == 1 {
+                let Some(result) = done.result else { self.failed(ui); return };
+                if !self.cadence.complete(self.generation, done.frame, done.due.key, done.due.full) {
+                    self.failed(ui); return;
+                }
+                let Some((w, h)) = self.image_size else { self.failed(ui); return };
+                if self.pending_preview.is_some() { self.paint_skips = self.paint_skips.saturating_add(1); }
+                self.pending_preview = Some(((w, h), Arc::clone(&result.rgb)));
+                self.previous = Some(((w, h), Arc::clone(&result.rgb)));
+                if let Some(grid) = result.grid.as_ref() { self.last_grid = Some(grid.clone()); }
+                let once = self.once;
+                self.paint(ui, once);
+                let now = self.now();
+                let report = self.cadence.take_stats(now);
+                if once || report.is_some() {
+                    let mut stats = report.unwrap_or_else(|| self.cadence.stats(now));
+                    // A single capture has no meaningful frequency.
+                    if once { stats.key_hz = 0.0; stats.full_hz = 0.0; }
+                    self.report(ui, stats, &result, !once);
+                }
+                if once {
+                    self.once = false;
+                    self.cadence.stop();
+                    self.analyzer.release();
+                }
+            } else if !self.authorized {
+                self.analyzer.release();
+            }
+        }
+        if self.authorized && self.pending_preview.is_some() { self.paint(ui, false); }
+        if self.live && self.authorized && !self.busy() && self.request.is_none()
+            && self.cadence.next_delay_ns(self.now()) == Some(0)
+            && !self.submit("monitor_frame", json!({}), Request::Frame(self.generation))
+        { self.failed(ui); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rectangles_round_outward_without_swapping_axes() {
+        let r = parse_rect("1,2,2,3", 5, 7).unwrap();
+        assert_eq!(project_to_source(r, (5, 7), (13, 19)),
+            Some(Rect { x: 2, y: 5, w: 6, h: 9 }));
+        assert!(parse_rect("4,0,2,1", 5, 7).is_none());
+        assert!(parse_rect("-1,0,1,1", 5, 7).is_none());
+        assert!(parse_rect("0,0,1,1,2", 5, 7).is_none());
+    }
+
+    #[test]
+    fn masks_and_non_divisible_grid_use_visible_pixels_only() {
+        let due = Due { key: true, full: true };
+        let old = vec![0; 5 * 3 * 3];
+        let hex = "ff0000".repeat(15);
+        let masks = [Rect { x: 0, y: 0, w: 1, h: 3 }];
+        let result = analyze(&hex, 5, 3, (5, 3), &masks, Some(&old), due).unwrap();
+        let grid = result.grid.unwrap();
+        assert_eq!(grid.len(), 15);
+        assert_eq!(grid.iter().map(|c| c.pixels).sum::<u64>(), 12);
+        assert_eq!(grid.iter().map(|c| c.changed).sum::<u64>(), 12);
+        assert_eq!(grid.iter().map(|c| c.intensity).sum::<u64>(), 12 * 255);
+        assert_eq!(grid[0].pixels, 0);
+        assert!(result.compared);
+    }
+
+    #[test]
+    fn first_frame_and_bad_data_do_not_claim_changes() {
+        let due = Due { key: true, full: false };
+        let result = analyze("101010", 1, 1, (1, 1), &[], None, due).unwrap();
+        assert!(!result.compared);
+        assert_eq!(result.key.changed, 0);
+        assert!(result.grid.is_none());
+        assert!(analyze("gg0000", 1, 1, (1, 1), &[], None, due).is_none());
+        assert!(analyze("0000", 1, 1, (1, 1), &[], None, due).is_none());
+        assert!(analyze("", 961, 1, (961, 1), &[], None, due).is_none());
+    }
+
+    #[test]
+    fn delta_threshold_is_strict_and_masks_project_outward() {
+        let due = Due { key: true, full: true };
+        let old = vec![0; 6];
+        let result = analyze("101010111111", 2, 1, (4, 1), &[], Some(&old), due).unwrap();
+        let grid = result.grid.unwrap();
+        assert_eq!(grid[0].changed, 0);
+        assert_eq!(grid[1].changed, 1);
+        assert_eq!(projected_mask(Rect { x: 1, y: 0, w: 1, h: 1 }, (4, 1), (2, 1)),
+            Some(Rect { x: 0, y: 0, w: 1, h: 1 }));
+    }
+}

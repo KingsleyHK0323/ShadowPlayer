@@ -1,0 +1,458 @@
+"""Local line-oriented engine for the desktop shell. OpenAI-Codex_Engine."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import importlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+from zipfile import ZipFile
+
+MAX_REQUEST_BYTES = 1024 * 1024
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_WORKSPACE_REQUEST_BYTES = 10 * 1024 * 1024
+MAX_WORKSPACE_RESPONSE_BYTES = 10 * 1024 * 1024
+MAX_ROWS = 2048
+VERSION = "1.1.1"
+_ERRORS = frozenset({
+    "bad_request", "bad_params", "unsupported_op", "training_not_ready", "invalid_zip",
+    "unsupported_content", "io_error", "delegate_error", "internal_error",
+    "response_too_large", "request_too_large", "close_failed",
+    "original_mismatch", "export_incomplete",
+})
+_DELEGATES = {
+    "workspace_": ("native_workspace", "NativeWorkspace"),
+    "monitor_": ("native_monitor", "NativeMonitor"),
+    "update_": ("native_update", "NativeUpdate"),
+    "profile_": ("native_profile", "NativeProfile"),
+    "devices_": ("native_devices", "NativeDevices"),
+}
+_OP = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", re.ASCII)
+
+
+class EngineError(Exception):
+    """A fixed protocol error with no request or exception details."""
+
+    def __init__(self, code):
+        self.code = code if code in _ERRORS else "internal_error"
+        super().__init__(self.code)
+
+
+def _require(condition, code="bad_params"):
+    if not condition:
+        raise EngineError(code)
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        _require(key not in result, "bad_request")
+        result[key] = value
+    return result
+
+
+def _finite_float(value):
+    result = float(value)
+    _require(math.isfinite(result), "bad_request")
+    return result
+
+
+def _reject_constant(_value):
+    raise EngineError("bad_request")
+
+
+def _decode(raw):
+    try:
+        return json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=_unique_object,
+                          parse_float=_finite_float, parse_constant=_reject_constant)
+    except (UnicodeError, ValueError, RecursionError):
+        raise EngineError("bad_request") from None
+
+
+def _keys(params, *names):
+    _require(type(params) is dict and set(params) == set(names))
+
+
+def _number(value):
+    _require(type(value) in (int, float))
+    try:
+        number = float(value)
+    except OverflowError:
+        raise EngineError("bad_params") from None
+    _require(math.isfinite(number))
+    return number
+
+
+def _policy(rows):
+    from shadowplayer_worker.learning.play_style import PlayStyle
+
+    _require(type(rows) is list and len(rows) <= MAX_ROWS)
+    policy = PlayStyle()
+    origin = None
+    for row in rows:
+        _require(type(row) is list and len(row) == 4)
+        timestamp, dx, dy = (_number(value) for value in row[:3])
+        action = row[3]
+        _require(dy >= 0 and type(action) in (int, float))
+        _require(-1 <= _number(action) <= 1)
+        if type(action) is int:
+            _require(action in (-1, 0, 1))
+        if origin is None:
+            origin = timestamp
+        _require(math.isfinite(timestamp - origin))
+        try:
+            policy.record(timestamp, dx, dy, action)
+        except ValueError:
+            raise EngineError("bad_params") from None
+    _require(policy.train(), "training_not_ready")
+    return policy
+
+
+def _rows(policy):
+    return [list(row) for row in policy.trained_samples()]
+
+
+def _local_zip(value, *, existing):
+    _require(type(value) is str and 0 < len(value) <= 4096 and "\x00" not in value)
+    _require(not value.startswith(("//", "\\\\")))
+    path = Path(value)
+    _require(path.is_absolute() and ".." not in path.parts and path.suffix.casefold() == ".zip")
+    if sys.platform.startswith("linux"):
+        from shadowplayer_worker.privacy.linux_storage import require_local_path
+
+        try:
+            require_local_path(path)
+        except (OSError, ValueError):
+            raise EngineError("bad_params") from None
+    elif os.name == "nt":
+        # Reject remote mapped drives as well as UNC and reparse paths.
+        import ctypes
+
+        drive_type = ctypes.windll.kernel32.GetDriveTypeW
+        drive_type.argtypes = (ctypes.c_wchar_p,)
+        drive_type.restype = ctypes.c_uint
+        _require(drive_type(path.anchor) in (2, 3, 6))
+    else:
+        raise EngineError("bad_params")
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            _require(not existing and current == path)
+            break
+        _require(not stat.S_ISLNK(info.st_mode)
+                 and not getattr(info, "st_file_attributes", 0) & 0x400)
+        if current != path:
+            _require(stat.S_ISDIR(info.st_mode))
+    return path
+
+
+def _export(params):
+    from shadowplayer_worker.learning.learning_package import prepare_package_preview, save_package_preview
+
+    _keys(params, "rows", "path")
+    policy = _policy(params["rows"])
+    path = _local_zip(params["path"], existing=False)
+    try:
+        # The protocol has no verified source labels. Preserve that uncertainty.
+        preview = prepare_package_preview(policy, source_category="unknown",
+                                          consent_scope="this_local_export_only")
+        save_package_preview(preview, path)
+    except OSError:
+        raise EngineError("io_error") from None
+    except ValueError:
+        raise EngineError("bad_params") from None
+    return {"bytes": preview.size_bytes, "sha256": preview.sha256}
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _LoadedZip:
+    path: Path
+    data: bytes
+    sha256: str
+    rows_json: str
+
+
+def _rows_json(rows):
+    # JSON preserves the distinction between discrete integers and floats.
+    return json.dumps(rows, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+
+
+def _read_zip(value):
+    from shadowplayer_worker.learning.learning_package import LEARNING_BUNDLE_LIMIT
+
+    path = _local_zip(value, existing=True)
+    try:
+        before = path.lstat()
+        _require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                 and 0 < before.st_size <= LEARNING_BUNDLE_LIMIT, "invalid_zip")
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            _require((opened.st_dev, opened.st_ino) == (before.st_dev, before.st_ino), "invalid_zip")
+            data = stream.read(LEARNING_BUNDLE_LIMIT + 1)
+            after = os.fstat(stream.fileno())
+        final = path.lstat()
+        identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns)
+        _require(len(data) == before.st_size and identity(before) == identity(after) == identity(final)
+                 and final.st_nlink == 1, "invalid_zip")
+    except OSError:
+        raise EngineError("io_error") from None
+    return path, data
+
+
+def _base_summary(project):
+    from shadowplayer_worker.learning.learning_package import (
+        LearningBundle, LearningPackage, MultiVisualBundle,
+    )
+    from shadowplayer_worker.learning.play_style import PlayStyle
+
+    if type(project) is PlayStyle:
+        policy = project
+        extra = (getattr(project, "source_category", "unknown") != "unknown"
+                 or getattr(project, "consent_scope", "unknown") != "unknown")
+    elif type(project) is LearningPackage:
+        policy = project.model
+        extra = (project.temporal_model is not None or project.review_provenance is not None
+                 or project.source_category != "unknown" or project.consent_scope != "unknown"
+                 or any(source != "unknown" for source in project.sample_sources)
+                 or bool(project.temporal_indices))
+    elif type(project) in (LearningBundle, MultiVisualBundle):
+        policy = project.play_style
+        extra = (project.temporal_policy is not None or project.review_provenance is not None
+                 or bool(getattr(project, "visual_examples", ()))
+                 or bool(getattr(project, "visual_projects", ()))
+                 or bool(project.temporal_indices) or bool(project.provenance.algorithms)
+                 or bool(project.provenance.third_party_dependencies)
+                 or project.provenance.source_category != "unknown"
+                 or project.provenance.consent_scope != "unknown"
+                 or any(source != "unknown" for source in project.sample_sources))
+    else:
+        raise EngineError("unsupported_content")
+    _require(policy is None or type(policy) is PlayStyle, "unsupported_content")
+    if policy is not None:
+        extra = extra or policy.teach_quality is not None
+    if policy is None or not policy.ready:
+        return [], True
+    return _rows(policy), bool(extra)
+
+
+def _load(params):
+    from shadowplayer_worker.learning.learning_package import load_learning_project_bytes
+
+    _keys(params, "path")
+    path, data = _read_zip(params["path"])
+    try:
+        project = load_learning_project_bytes(data)
+        # The versioned loader has already validated the bounded canonical archive.
+        with ZipFile(io.BytesIO(data)) as archive:
+            version = json.loads(archive.read("manifest.json").decode("ascii"))["version"]
+        _require(type(version) is int and 1 <= version <= 8, "invalid_zip")
+        rows, extra = _base_summary(project)
+    except (ValueError, KeyError, OSError, UnicodeError):
+        raise EngineError("invalid_zip") from None
+    digest = hashlib.sha256(data).hexdigest()
+    cached = _LoadedZip(path, data, digest, _rows_json(rows)) if rows else None
+    return {"rows": rows, "version": version, "sha256": digest, "bytes": len(data),
+            "extra": extra}, cached
+
+
+def _export_original(params, cached):
+    if "original_path" in params:
+        _keys(params, "rows", "path", "original_sha256", "original_path")
+        # Revalidate the selected source without changing session state.
+        _result, source = _load({"path": params["original_path"]})
+    else:
+        _keys(params, "rows", "path", "original_sha256")
+        source = cached
+    _require(source is not None and type(params["original_sha256"]) is str
+             and params["original_sha256"] == source.sha256, "original_mismatch")
+    rows = params["rows"]
+    _require(type(rows) is list and 0 < len(rows) <= MAX_ROWS, "unsupported_content")
+    _require(_rows_json(rows) == source.rows_json, "original_mismatch")
+    if "original_path" not in params:
+        _source, current = _read_zip(str(source.path))
+        _require(hashlib.sha256(current).hexdigest() == source.sha256 and current == source.data,
+                 "original_mismatch")
+    path = _local_zip(params["path"], existing=False)
+    _require(path != source.path, "original_mismatch")
+    try:
+        stream = path.open("x+b")
+    except OSError:
+        raise EngineError("io_error") from None
+    try:
+        # Write only the explicitly selected new file; never stage a cached archive.
+        with stream:
+            opened = os.fstat(stream.fileno())
+            if stream.write(source.data) != len(source.data):
+                raise OSError("write_failed")
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.seek(0)
+            if stream.read(len(source.data) + 1) != source.data:
+                raise OSError("verification_failed")
+            final = path.lstat()
+            if (final.st_dev, final.st_ino, final.st_nlink) != (opened.st_dev, opened.st_ino, 1):
+                raise OSError("identity_changed")
+    except OSError:
+        # Do not remove a path that may have been replaced by another process.
+        raise EngineError("export_incomplete") from None
+    return {"bytes": len(source.data), "sha256": source.sha256}
+
+class _Engine:
+    def __init__(self):
+        self._delegates = {}
+        self._loaded = None
+
+    def handle(self, op, params):
+        if op == "ping":
+            _keys(params)
+            return {"version": VERSION}
+        if op == "train":
+            _keys(params, "rows")
+            return {"rows": _rows(_policy(params["rows"]))}
+        if op == "export_zip":
+            if "original_sha256" in params or "original_path" in params:
+                return _export_original(params, self._loaded)
+            return _export(params)
+        if op == "load_zip":
+            result, loaded = _load(params)
+            # Failed or non-base loads never replace a previously adopted model.
+            if loaded is not None:
+                self._loaded = loaded
+            return result
+        for prefix, (module, class_name) in _DELEGATES.items():
+            if op.startswith(prefix):
+                try:
+                    if prefix not in self._delegates:
+                        imported = importlib.import_module("." + module, __package__)
+                        self._delegates[prefix] = getattr(imported, class_name)()
+                    result = self._delegates[prefix].handle(op, params)
+                    _require(type(result) is dict, "delegate_error")
+                    return result
+                except Exception:
+                    raise EngineError("delegate_error") from None
+        raise EngineError("unsupported_op")
+
+    def close(self):
+        self._loaded = None
+        delegates, self._delegates = self._delegates, {}
+        success = True
+        for delegate in delegates.values():
+            try:
+                delegate.close()
+            except Exception:
+                success = False
+        return success
+
+
+def _encode_response(identifier, *, result=None, error=None, workspace=False):
+    response = ({"id": identifier, "ok": True, "result": result} if error is None
+                else {"id": identifier, "ok": False, "error": error})
+    try:
+        data = bytearray()
+        limit = MAX_WORKSPACE_RESPONSE_BYTES if workspace else MAX_RESPONSE_BYTES
+        encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        for part in encoder.iterencode(response):
+            encoded = part.encode("utf-8")
+            if len(data) + len(encoded) + 1 > limit:
+                return _encode_response(identifier, error="response_too_large")
+            data.extend(encoded)
+        data.append(10)
+        return bytes(data)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return _encode_response(identifier, error="internal_error")
+
+
+def _write(stream, data):
+    view = memoryview(data)
+    while view:
+        count = stream.write(view)
+        if type(count) is not int or not 0 < count <= len(view):
+            raise OSError("write_failed")
+        view = view[count:]
+    stream.flush()
+
+
+def run_engine(stdin=None, stdout=None) -> int:
+    """Serve UTF-8 JSON lines until EOF or an explicit stop request."""
+    if stdin is None:
+        stdin = sys.stdin.buffer
+    if stdout is None:
+        stdout = sys.stdout.buffer
+    engine = _Engine()
+    status = 0
+    try:
+        while True:
+            line = stdin.readline(MAX_WORKSPACE_REQUEST_BYTES + 2)
+            if not line:
+                break
+            if type(line) is not bytes:
+                status = 1
+                break
+            body = line[:-1] if line.endswith(b"\n") else line
+            if len(body) > MAX_WORKSPACE_REQUEST_BYTES:
+                while line and not line.endswith(b"\n"):
+                    line = stdin.readline(MAX_WORKSPACE_REQUEST_BYTES + 2)
+                _write(stdout, _encode_response(0, error="request_too_large"))
+                continue
+            identifier = 0
+            stop = False
+            try:
+                try:
+                    request = _decode(body)
+                except EngineError:
+                    if len(body) > MAX_REQUEST_BYTES:
+                        raise EngineError("request_too_large") from None
+                    raise
+                if type(request) is dict and type(request.get("id")) is int and request["id"] > 0:
+                    identifier = request["id"]
+                _require(identifier > 0 and type(request) is dict
+                         and set(request) == {"id", "op", "params"}, "bad_request")
+                op, params = request["op"], request["params"]
+                _require(len(body) <= MAX_REQUEST_BYTES
+                         or (type(op) is str and op.startswith("workspace_")), "request_too_large")
+                _require(type(op) is str and len(op) <= 64 and _OP.fullmatch(op) is not None
+                         and type(params) is dict, "bad_request")
+                if op == "stop":
+                    _keys(params)
+                    stop = True
+                    if not engine.close():
+                        status = 1
+                        raise EngineError("close_failed")
+                    result = {}
+                else:
+                    result = engine.handle(op, params)
+                response = _encode_response(identifier, result=result, workspace=op.startswith("workspace_"))
+            except EngineError as error:
+                response = _encode_response(identifier, error=error.code)
+            except Exception:
+                response = _encode_response(identifier, error="internal_error")
+            _write(stdout, response)
+            if stop:
+                break
+    except (OSError, ValueError):
+        status = 1
+    finally:
+        if not engine.close():
+            status = 1
+    return status
+
+
+def main(argv=None) -> int:
+    arguments = sys.argv[1:] if argv is None else list(argv)
+    return run_engine() if arguments == ["--native-engine"] else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+# OpenAI-Codex_Engine

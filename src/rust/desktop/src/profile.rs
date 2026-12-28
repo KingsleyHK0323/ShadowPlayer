@@ -1,0 +1,859 @@
+//! Native profile and update consent controller. OpenAI-Codex_Prefs.
+
+use crate::messages::{self, tr};
+use crate::worker::Worker;
+use crate::{Desk, DeskWindow};
+use serde_json::{json, Value};
+use slint::{ComponentHandle, SharedString};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const IDLE: Duration = Duration::from_secs(60);
+const RELEASE_ROOT: &str = "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pending {
+    Profile, Restore, Reset, Accept, Forget, Updates, Preferences, Check, Download, Install,
+}
+
+struct Offer {
+    version: String,
+    url: String,
+    sha256: String,
+    bytes: u64,
+}
+
+#[derive(Default, PartialEq)]
+struct Published {
+    ready: bool, accepted: bool, reset: bool, updates: bool, remember: bool,
+    available: bool, downloaded: bool, lang: i32, status: SharedString, info: SharedString,
+}
+
+#[derive(Default)]
+pub struct Profile {
+    worker: Worker,
+    pending: Option<(u64, Pending)>,
+    prompted: Option<(String, String, SharedString, SharedString)>,
+    last: Option<Instant>,
+    active: bool,
+    notice_persisted: bool,
+    pending_remember: bool,
+    checking_fresh: bool,
+    auto_checked: bool,
+    session_accepted: bool,
+    language_chosen: bool,
+    needs_check: bool,
+    read_only: bool,
+    deferred_accept: Option<(bool, i32)>,
+    published: Option<Published>,
+    offer: Option<Offer>,
+    pub ready: bool,
+    pub reset: bool,
+    pub accepted: bool,
+    pub updates: bool,
+    pub lang: i32,
+    pub remember: bool,
+    pub available: bool,
+    pub downloaded: bool,
+    pub status: SharedString,
+}
+
+fn profile_directory() -> Result<PathBuf, ()> {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA").ok_or(())?;
+    #[cfg(target_os = "linux")]
+    let base = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(value) if !value.is_empty() => value,
+        _ => PathBuf::from(std::env::var_os("HOME").ok_or(())?)
+            .join(".config").into_os_string(),
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    return Err(());
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let base = PathBuf::from(base);
+        if !base.is_absolute() || base.components().any(|part| {
+            matches!(part, Component::ParentDir | Component::CurDir)
+        }) {
+            return Err(());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::path::Prefix;
+            if !matches!(base.components().next(), Some(Component::Prefix(p))
+                if matches!(p.kind(), Prefix::Disk(_))) {
+                return Err(());
+            }
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetDriveTypeW(root: *const u16) -> u32;
+            }
+            let root: Vec<u16> = base.ancestors().last().ok_or(())?
+                .as_os_str().encode_wide().chain(Some(0)).collect();
+            if unsafe { GetDriveTypeW(root.as_ptr()) } != 3 {
+                return Err(());
+            }
+        }
+        let directory = base.join("ShadowPlayer");
+        #[cfg(target_os = "linux")]
+        require_local_mount(&directory)?;
+        Ok(directory)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn require_local_mount(path: &Path) -> Result<(), ()> {
+    // Match the same local filesystem families as the Python storage adapter.
+    let table = std::fs::read_to_string("/proc/self/mountinfo").map_err(|_| ())?;
+    let mut best: Option<(usize, &str, &str)> = None;
+    for line in table.lines() {
+        let (left, right) = line.split_once(" - ").ok_or(())?;
+        let fields: Vec<_> = left.split_whitespace().collect();
+        let tail: Vec<_> = right.split_whitespace().collect();
+        if fields.len() < 6 || tail.len() < 3 {
+            return Err(());
+        }
+        let mount = fields[4].replace("\\040", " ").replace("\\011", "\t")
+            .replace("\\012", "\n").replace("\\134", "\\");
+        let mount_path = Path::new(&mount);
+        if path.starts_with(mount_path) {
+            let depth = mount_path.components().count();
+            if best.map_or(true, |entry| depth > entry.0) {
+                best = Some((depth, tail[0], tail[1]));
+            }
+        }
+    }
+    let (_, fs, source) = best.ok_or(())?;
+    let block = ["btrfs", "exfat", "ext2", "ext3", "ext4", "f2fs", "ntfs", "ntfs3", "vfat", "xfs"];
+    if block.contains(&fs) && source.starts_with("/dev/") {
+        return Ok(());
+    }
+    if ["overlay", "ramfs", "rootfs", "tmpfs"].contains(&fs) && source == fs {
+        return Ok(());
+    }
+    Err(())
+}
+
+// The Python store independently verifies ownership and every file. This check
+// prevents the native update service from running in a read-only launch.
+fn profile_writable() -> Result<bool, ()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::{c_void, OsString};
+        use std::os::windows::ffi::OsStringExt;
+        type Handle = *mut c_void;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> Handle;
+            fn CloseHandle(handle: Handle) -> i32;
+        }
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+            fn GetTokenInformation(token: Handle, class: i32, data: *mut c_void,
+                size: u32, needed: *mut u32) -> i32;
+            fn IsWellKnownSid(sid: *mut c_void, kind: i32) -> i32;
+        }
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SHGetFolderPathW(window: Handle, folder: i32, token: Handle,
+                flags: u32, path: *mut u16) -> i32;
+        }
+        let directory = profile_directory()?;
+        let configured = directory.parent().ok_or(())?;
+        let mut buffer = vec![0u16; 32768];
+        if unsafe { SHGetFolderPathW(std::ptr::null_mut(), 0x1c,
+            std::ptr::null_mut(), 0, buffer.as_mut_ptr()) } != 0 { return Err(()); }
+        let end = buffer.iter().position(|&x| x == 0).ok_or(())?;
+        let known = PathBuf::from(OsString::from_wide(&buffer[..end]));
+        let same = configured.to_string_lossy().to_lowercase() == known.to_string_lossy().to_lowercase();
+        let mut token = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), 8, &mut token) } == 0 { return Err(()); }
+        let result = (|| {
+            let mut elevation = 0u32;
+            let mut needed = 0u32;
+            if unsafe { GetTokenInformation(token, 20, (&mut elevation as *mut u32).cast(),
+                4, &mut needed) } == 0 { return Err(()); }
+            unsafe { GetTokenInformation(token, 1, std::ptr::null_mut(), 0, &mut needed); }
+            if needed == 0 || needed > 65536 { return Err(()); }
+            let mut user = vec![0usize; (needed as usize + std::mem::size_of::<usize>() - 1)
+                / std::mem::size_of::<usize>()];
+            if unsafe { GetTokenInformation(token, 1, user.as_mut_ptr().cast(),
+                needed, &mut needed) } == 0 { return Err(()); }
+            let sid = user[0] as *mut c_void;
+            if sid.is_null() { return Err(()); }
+            let service = [22, 23, 24].iter().any(|&kind| unsafe { IsWellKnownSid(sid, kind) } != 0);
+            Ok(same && elevation == 0 && !service)
+        })();
+        unsafe { CloseHandle(token); }
+        result
+    }
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn getuid() -> u32;
+            fn geteuid() -> u32;
+            fn getgid() -> u32;
+            fn getegid() -> u32;
+        }
+        if unsafe { getuid() == 0 || getuid() != geteuid() || getgid() != getegid() } { return Err(()); }
+        let status = std::fs::read_to_string("/proc/self/status").map_err(|_| ())?;
+        for key in ["CapEff:", "CapPrm:", "CapAmb:"] {
+            let value = status.lines().find_map(|line| line.strip_prefix(key)).ok_or(())?;
+            if u64::from_str_radix(value.trim(), 16).map_err(|_| ())? != 0 { return Err(()); }
+        }
+        Ok(true)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    { Err(()) }
+}
+
+fn state_exists() -> Result<bool, ()> {
+    let directory = profile_directory()?;
+    let mut current = PathBuf::new();
+    for component in directory.components() {
+        current.push(component.as_os_str());
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if !meta.is_dir() || meta.file_type().is_symlink() {
+                    return Err(());
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if meta.file_attributes() & 0x400 != 0 {
+                        return Err(());
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(()),
+        }
+    }
+    let mut exists = false;
+    for name in ["app-preferences.json", "notice-acceptance.json",
+        "upgrade-reset-1.1.1.json", "upgrade-reset-1.1.1.pending.json"] {
+        match std::fs::symlink_metadata(directory.join(name)) {
+            Ok(meta) => {
+                if !meta.is_file() || meta.file_type().is_symlink() {
+                    return Err(());
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if meta.file_attributes() & 0x400 != 0 {
+                        return Err(());
+                    }
+                }
+                exists = true;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(exists)
+}
+
+fn exact_bool(value: &Value, key: &str) -> Option<bool> {
+    value.get(key)?.as_bool()
+}
+
+fn language(value: &Value) -> Option<i32> {
+    let lang = value.as_i64()?;
+    (0..=4).contains(&lang).then_some(lang as i32)
+}
+
+fn fields(value: &Value, count: usize) -> bool {
+    value.as_object().map_or(false, |object| object.len() == count)
+}
+
+fn restore_session(session: bool, reset: bool, accepted: bool) -> bool {
+    session && !reset && !accepted
+}
+
+fn parse_offer(value: &Value) -> Option<Offer> {
+    let version = value.get("version")?.as_str()?;
+    let url = value.get("url")?.as_str()?;
+    let sha = value.get("sha256")?.as_str()?;
+    let bytes = value.get("bytes")?.as_u64()?;
+    if version.is_empty() || version.len() > 64 || version.chars().any(char::is_control)
+        || url.len() > 2048 || !url.starts_with(RELEASE_ROOT) || url.chars().any(char::is_control)
+        || url[RELEASE_ROOT.len()..].is_empty()
+        || url[RELEASE_ROOT.len()..].contains(['\\', '?', '#', '%'])
+        || url[RELEASE_ROOT.len()..].split('/').any(|part| part == "." || part == ".." || part.is_empty())
+        || sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) || bytes == 0 {
+        return None;
+    }
+    Some(Offer { version: version.into(), url: url.into(), sha256: sha.to_ascii_lowercase(), bytes })
+}
+
+impl Profile {
+    pub fn init(&mut self, ui: &DeskWindow) {
+        let lang = ui.global::<Desk>().get_lang();
+        if (0..=4).contains(&lang) { self.lang = lang; }
+        match profile_writable() {
+            Ok(writable) => self.read_only = !writable,
+            Err(()) => { self.fail(); self.publish(ui); return; }
+        }
+        match state_exists() {
+            Ok(false) if !self.read_only => {
+                self.ready = true;
+                self.needs_check = true;
+            }
+            Ok(_) => {
+                self.checking_fresh = true;
+                self.needs_check = true;
+                self.ready = false;
+                self.submit(Pending::Profile, "profile_check", json!({}));
+            }
+            Err(()) => self.fail(),
+        }
+        self.refresh(ui);
+    }
+
+    pub fn refresh(&mut self, ui: &DeskWindow) {
+        ui.global::<Desk>().set_notice_text(messages::notice_text(self.lang));
+        self.publish(ui);
+    }
+
+    fn publish(&mut self, ui: &DeskWindow) {
+        let info: SharedString = self.offer.as_ref().map(|offer|
+            format!("{}\n{} · {} bytes\nSHA-256 {}", offer.url, offer.version, offer.bytes, offer.sha256)
+        ).unwrap_or_default().as_str().into();
+        let state = Published {
+            ready: self.ready, accepted: self.ready && self.accepted && !self.reset,
+            reset: self.reset, updates: self.updates && self.accepted && !self.read_only,
+            remember: self.remember, available: self.available, downloaded: self.downloaded,
+            lang: self.lang, status: self.status.clone(), info,
+        };
+        let old = self.published.as_ref();
+        let desk = ui.global::<Desk>();
+        if old.map_or(true, |x| x.ready != state.ready) { desk.set_profile_ready(state.ready); }
+        if old.map_or(true, |x| x.accepted != state.accepted) { desk.set_consented(state.accepted); }
+        if old.map_or(true, |x| x.reset != state.reset) { desk.set_reset_required(state.reset); }
+        if old.map_or(true, |x| x.updates != state.updates) { desk.set_check_updates(state.updates); }
+        if old.map_or(true, |x| x.remember != state.remember) { desk.set_remember_preferences(state.remember); }
+        if old.map_or(true, |x| x.available != state.available) { desk.set_has_update(state.available); }
+        if old.map_or(true, |x| x.downloaded != state.downloaded) { desk.set_downloaded(state.downloaded); }
+        if old.map_or(true, |x| x.info != state.info) { desk.set_update_info(state.info.clone()); }
+        if old.map_or(true, |x| x.lang != state.lang) {
+            desk.set_lang(state.lang);
+            desk.set_notice_text(messages::notice_text(state.lang));
+        }
+        if old.map_or(true, |x| x.status != state.status) {
+            if !state.status.is_empty() {
+                desk.set_status(state.status.clone());
+            } else if old.map_or(false, |x| desk.get_status() == x.status) {
+                desk.set_status(SharedString::default());
+            }
+        }
+        self.published = Some(state);
+    }
+
+    fn fail(&mut self) {
+        self.status = tr(self.lang, "The operation could not be verified. Review the current state before trying again.",
+            "The operation could not be verified. Review the current state before trying again.",
+            "無法核實操作。請先檢查目前狀態再重試。", "無法核實操作。請先檢查目前狀態再重試。",
+            "无法核实操作。请先检查当前状态再重试。");
+    }
+
+    fn submit(&mut self, kind: Pending, op: &str, params: Value) -> bool {
+        if self.pending.is_some() || self.worker.busy() {
+            return false;
+        }
+        match self.worker.submit(op, params) {
+            Ok(id) => {
+                self.pending = Some((id, kind));
+                self.active = true;
+                self.last = Some(Instant::now());
+                true
+            }
+            Err(_) => {
+                self.deferred_accept = None;
+                self.fail();
+                false
+            }
+        }
+    }
+
+    fn prompt(&mut self, ui: &DeskWindow, op: &str, value: &str,
+              title: SharedString, detail: SharedString, label: SharedString) {
+        self.prompted = Some((op.into(), value.into(), title.clone(), detail.clone()));
+        let desk = ui.global::<Desk>();
+        desk.set_prompt(title);
+        desk.set_prompt_detail(detail);
+        desk.set_confirm_label(label);
+        desk.set_confirming(true);
+    }
+
+    fn confirm_matches(&mut self, op: &str, value: &str) -> bool {
+        let matched = self.prompted.as_ref().map_or(false, |(a, b, _, _)| a == op && b == value);
+        self.prompted = None;
+        matched
+    }
+
+    fn apply_profile(&mut self, value: &Value) -> bool {
+        if !fields(value, 5) {
+            return false;
+        }
+        let (Some(reset), Some(accepted), Some(updates), Some(lang), Some(remember)) = (
+            exact_bool(value, "reset"), exact_bool(value, "accepted"),
+            exact_bool(value, "updates"), value.get("lang").and_then(language),
+            exact_bool(value, "remember"),
+        ) else { return false; };
+        if (reset && (accepted || updates || remember)) || (updates && !accepted) {
+            return false;
+        }
+        self.reset = reset;
+        self.accepted = accepted;
+        self.updates = updates;
+        if !self.language_chosen { self.lang = lang; }
+        self.remember = remember;
+        self.needs_check = false;
+        self.ready = true;
+        true
+    }
+
+    pub fn handle(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) -> bool {
+        let handled = self.handle_inner(ui, op, value, confirmed);
+        if handled { self.publish(ui); }
+        handled
+    }
+
+    fn handle_inner(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) -> bool {
+        if !["reset", "accept", "forget", "updates", "check", "download",
+            "install", "preferences", "language", "profile_check"].contains(&op) {
+            return false;
+        }
+        // Language is a local UI choice, even while an IPC request is pending.
+        if op == "language" {
+            if !confirmed {
+                if let Ok(lang) = value.parse::<i32>() {
+                    if (0..=4).contains(&lang) {
+                        self.lang = lang;
+                        self.language_chosen = true;
+                        self.refresh(ui);
+                    }
+                }
+            }
+            return true;
+        }
+        if self.busy() { return true; }
+        self.last = Some(Instant::now());
+        if !confirmed { self.prompted = None; }
+        if op == "profile_check" {
+            self.needs_check = true;
+            self.submit(Pending::Profile, "profile_check", json!({}));
+            return true;
+        }
+        if !self.active || self.needs_check || !self.ready {
+            // The initial explicit notice choice has not been sent yet. Check the
+            // new engine first; never queue update, reset, or preference actions.
+            if op == "accept" && !confirmed && self.ready && !self.reset {
+                if let Ok(choice) = serde_json::from_str::<Value>(value) {
+                    if fields(&choice, 2) {
+                        if let (Some(remember), Some(lang)) = (
+                            exact_bool(&choice, "remember"), choice.get("lang").and_then(language)
+                        ) {
+                            self.deferred_accept = Some((remember, lang));
+                            self.lang = lang;
+                            self.language_chosen = true;
+                        }
+                    }
+                }
+            }
+            if self.deferred_accept.is_none() {
+                self.status = tr(self.lang, "Checking the local profile. Select the action again when ready.",
+                    "Checking the local profile. Select the action again when ready.",
+                    "正在核對本機設定。就緒後請重新選擇操作。", "正在核對本機設定。就緒後請重新選擇操作。",
+                    "正在核对本地设置。就绪后请重新选择操作。");
+            }
+            self.needs_check = true;
+            self.submit(Pending::Profile, "profile_check", json!({}));
+            return true;
+        }
+        if self.read_only && (!["accept", "forget"].contains(&op)
+            || (op == "forget" && self.notice_persisted)) {
+            self.fail();
+            return true;
+        }
+        if op == "reset" {
+            if !self.reset || !value.is_empty() {
+                self.fail();
+            } else if !confirmed {
+                self.prompt(ui, op, value,
+                    tr(self.lang, "Clear local settings?", "Clear local settings?",
+                        "清除本機設定？", "清除本機設定？", "清除本地设置？"),
+                    tr(self.lang, "Back up first. The existing app preferences and/or remembered notice will be cleared. Workspaces, exports and other accounts are kept.",
+                        "Back up first. The existing app preferences and/or remembered notice will be cleared. Workspaces, exports and other accounts are kept.",
+                        "請先備份。現有程式偏好設定及／或記住的告知決定將被清除。工作區、匯出檔及其他帳戶會保留。",
+                        "請先備份。現有程式偏好設定及／或記住的告知決定將被清除。工作區、匯出檔及其他帳戶會保留。",
+                        "请先备份。现有程序偏好设置及／或记住的告知决定将被清除。工作区、导出文件及其他帐户会保留。"),
+                    tr(self.lang, "Clear and continue", "Clear and continue", "清除並繼續", "清除並繼續", "清除并继续"));
+            } else if self.confirm_matches(op, value) {
+                self.submit(Pending::Reset, "profile_reset", json!({"confirmed": true}));
+            }
+            return true;
+        }
+        if self.reset {
+            self.fail();
+            return true;
+        }
+        if op == "accept" || op == "preferences" {
+            let parsed: Value = match serde_json::from_str(value) {
+                Ok(value) => value,
+                Err(_) => { self.fail(); return true; }
+            };
+            let (Some(remember), Some(lang)) = (
+                exact_bool(&parsed, "remember"), parsed.get("lang").and_then(language),
+            ) else { self.fail(); return true; };
+            if !fields(&parsed, 2) || (op == "preferences" && !self.accepted) {
+                self.fail();
+                return true;
+            }
+            if self.read_only && (op != "accept" || remember) {
+                self.fail(); return true;
+            }
+            self.lang = lang;
+            self.language_chosen = true;
+            self.pending_remember = remember;
+            let kind = if op == "accept" { Pending::Accept } else { Pending::Preferences };
+            let request = if op == "accept" { "profile_accept" } else { "profile_preferences" };
+            self.submit(kind, request, json!({"remember": remember, "lang": lang}));
+            return true;
+        }
+        if !self.accepted {
+            self.fail();
+            return true;
+        }
+        if op == "forget" {
+            if !value.is_empty() {
+                self.fail();
+            } else if !confirmed {
+                self.prompt(ui, op, value,
+                    tr(self.lang, "Forget the notice decision?", "Forget the notice decision?",
+                        "忘記告知決定？", "忘記告知決定？", "忘记告知决定？"),
+                    tr(self.lang, "The remembered notice will be removed. Preferences and workspaces are kept.",
+                        "The remembered notice will be removed. Preferences and workspaces are kept.",
+                        "將移除記住的告知決定。偏好設定及工作區會保留。",
+                        "將移除記住的告知決定。偏好設定及工作區會保留。",
+                        "将移除记住的告知决定。偏好设置和工作区会保留。"),
+                    tr(self.lang, "Forget", "Forget", "忘記", "忘記", "忘记"));
+            } else if self.confirm_matches(op, value) {
+                self.session_accepted = false;
+                self.offer = None;
+                self.available = false;
+                self.downloaded = false;
+                self.submit(Pending::Forget, "profile_forget", json!({"confirmed": true}));
+            }
+            return true;
+        }
+        if op == "updates" {
+            let enabled = match value { "true" => true, "false" => false, _ => {
+                self.fail(); return true;
+            }};
+            if enabled && !confirmed {
+                self.prompt(ui, op, value,
+                    tr(self.lang, "Enable automatic checks?", "Enable automatic checks?",
+                        "啟用自動檢查？", "啟用自動檢查？", "启用自动检查？"),
+                    tr(self.lang, "ShadowPlayer will contact the project's GitHub release service on startup.",
+                        "ShadowPlayer will contact the project's GitHub release service on startup.",
+                        "ShadowPlayer 會在啟動時連接專案的 GitHub 發行服務。",
+                        "ShadowPlayer 會在啟動時連線至專案的 GitHub 發行服務。",
+                        "ShadowPlayer 会在启动时连接项目的 GitHub 发布服务。"),
+                    tr(self.lang, "Enable", "Enable", "啟用", "啟用", "启用"));
+            } else if !enabled || self.confirm_matches(op, value) {
+                if !enabled {
+                    self.offer = None;
+                    self.available = false;
+                    self.downloaded = false;
+                }
+                self.submit(Pending::Updates, "profile_updates", json!({"enabled": enabled}));
+            }
+            return true;
+        }
+        if !value.is_empty() {
+            self.fail();
+            return true;
+        }
+        if op == "check" {
+            if !confirmed {
+                self.prompt(ui, op, value,
+                    tr(self.lang, "Check for updates?", "Check for updates?",
+                        "檢查更新？", "檢查更新？", "检查更新？"),
+                    "https://github.com/KingsleyHK0323/ShadowPlayer/releases".into(),
+                    tr(self.lang, "Check", "Check", "檢查", "檢查", "检查"));
+            } else if self.confirm_matches(op, value) {
+                self.offer = None;
+                self.available = false;
+                self.downloaded = false;
+                self.submit(Pending::Check, "update_check", json!({"consent": true}));
+            }
+            return true;
+        }
+        let Some(offer) = self.offer.as_ref() else {
+            self.fail(); return true;
+        };
+        if op == "install" && !self.downloaded {
+            self.fail(); return true;
+        }
+        let detail: SharedString = format!("{}\n{} · {} bytes\nSHA-256 {}",
+            offer.url, offer.version, offer.bytes, offer.sha256).as_str().into();
+        if !confirmed {
+            let (title, label) = if op == "download" {
+                (tr(self.lang, "Download this update?", "Download this update?",
+                    "下載此更新？", "下載此更新？", "下载此更新？"),
+                 tr(self.lang, "Download", "Download", "下載", "下載", "下载"))
+            } else {
+                (tr(self.lang, "Install this update?", "Install this update?",
+                    "安裝此更新？", "安裝此更新？", "安装此更新？"),
+                 tr(self.lang, "Install", "Install", "安裝", "安裝", "安装"))
+            };
+            self.prompt(ui, op, value, title, detail, label);
+        } else if self.confirm_matches(op, value) {
+            if op == "download" {
+                self.downloaded = false;
+                self.submit(Pending::Download, "update_download", json!({"consent": true}));
+            } else {
+                self.submit(Pending::Install, "update_install", json!({"consent": true}));
+            }
+        }
+        true
+    }
+
+    pub fn tick(&mut self, ui: &DeskWindow) {
+        self.tick_inner(ui);
+        self.publish(ui);
+    }
+
+    fn tick_inner(&mut self, ui: &DeskWindow) {
+        if let Some(reply) = self.worker.poll() {
+            let Some((id, kind)) = self.pending.take() else {
+                self.invalidate(); self.fail(); return;
+            };
+            self.last = Some(Instant::now());
+            if reply.id != id {
+                self.invalidate(); self.fail(); return;
+            }
+            let Ok(value) = reply.result else {
+                if matches!(kind, Pending::Profile | Pending::Restore | Pending::Reset
+                    | Pending::Accept | Pending::Forget | Pending::Updates | Pending::Preferences) {
+                    self.invalidate();
+                } else {
+                    self.clear_offer();
+                }
+                self.fail();
+                return;
+            };
+            match kind {
+                Pending::Profile | Pending::Restore | Pending::Reset | Pending::Accept
+                | Pending::Forget | Pending::Updates | Pending::Preferences => {
+                    if !self.apply_profile(&value) {
+                        self.invalidate(); self.fail(); return;
+                    }
+                    match kind {
+                        Pending::Profile => {
+                            self.notice_persisted = self.accepted && !self.session_accepted;
+                            if self.reset {
+                                self.session_accepted = false;
+                                self.deferred_accept = None;
+                                self.clear_offer();
+                            } else if restore_session(self.session_accepted, self.reset, self.accepted) {
+                                // Only an explicit session-only notice choice can be restored.
+                                self.accepted = true;
+                                self.submit(Pending::Restore, "profile_accept",
+                                    json!({"remember": false, "lang": self.lang}));
+                            } else if let Some((remember, lang)) = self.deferred_accept.take() {
+                                if !self.accepted && (!self.read_only || !remember) {
+                                    self.pending_remember = remember;
+                                    self.submit(Pending::Accept, "profile_accept",
+                                        json!({"remember": remember, "lang": lang}));
+                                }
+                            }
+                            let initial = self.checking_fresh;
+                            self.checking_fresh = false;
+                            if initial && self.accepted && self.updates && !self.read_only
+                                && !self.auto_checked && self.pending.is_none() {
+                                self.auto_checked = true;
+                                self.submit(Pending::Check, "update_check", json!({"consent": true}));
+                            }
+                        }
+                        Pending::Accept => {
+                            self.notice_persisted = self.pending_remember && self.accepted;
+                            self.session_accepted = !self.pending_remember && self.accepted;
+                            self.deferred_accept = None;
+                            self.status = SharedString::default();
+                        }
+                        Pending::Restore => {
+                            if !self.accepted {
+                                self.invalidate(); self.fail(); return;
+                            }
+                        }
+                        Pending::Forget | Pending::Reset => {
+                            self.session_accepted = false;
+                            self.notice_persisted = false;
+                            self.deferred_accept = None;
+                            self.clear_offer();
+                        }
+                        _ => {}
+                    }
+                    self.refresh(ui);
+                }
+                Pending::Check => {
+                    self.clear_offer();
+                    match exact_bool(&value, "available") {
+                        Some(true) => {
+                            self.offer = parse_offer(&value);
+                            self.available = self.offer.is_some();
+                            if !self.available { self.fail(); }
+                        }
+                        Some(false) => {}
+                        None => self.fail(),
+                    }
+                }
+                Pending::Download => {
+                    let valid = self.offer.as_ref().map_or(false, |offer|
+                        exact_bool(&value, "downloaded") == Some(true)
+                        && value.get("sha256").and_then(Value::as_str)
+                            .map_or(false, |hash| hash.eq_ignore_ascii_case(&offer.sha256)));
+                    self.downloaded = valid;
+                    if !valid { self.clear_offer(); self.fail(); }
+                }
+                Pending::Install => {
+                    if exact_bool(&value, "started") != Some(true) { self.fail(); }
+                    self.clear_offer();
+                }
+            }
+        }
+        if self.active && !self.busy()
+            && self.last.map_or(false, |time| time.elapsed() >= IDLE) {
+            let interrupted = self.prompted.is_some() || self.offer.is_some() || self.downloaded;
+            self.clear_own_prompt(ui);
+            self.retire_worker();
+            if interrupted {
+                self.status = tr(self.lang,
+                    "The pending confirmation or update session expired. Review and start the action again.",
+                    "The pending confirmation or update session expired. Review and start the action again.",
+                    "待確認操作或更新工作階段已逾時。請重新檢查並開始操作。",
+                    "待確認操作或更新工作階段已逾時。請重新檢查並開始操作。",
+                    "待确认操作或更新会话已超时。请重新检查并开始操作。");
+            }
+        }
+    }
+
+    fn clear_own_prompt(&self, ui: &DeskWindow) {
+        if let Some((_, _, title, detail)) = self.prompted.as_ref() {
+            let desk = ui.global::<Desk>();
+            if desk.get_confirming() && desk.get_prompt() == *title && desk.get_prompt_detail() == *detail {
+                desk.set_confirming(false);
+            }
+        }
+    }
+
+    fn clear_offer(&mut self) {
+        self.offer = None;
+        self.available = false;
+        self.downloaded = false;
+    }
+
+    fn retire_worker(&mut self) {
+        // Cancellation is immediate. Waiting for the child must never block Slint.
+        if self.active || self.worker.busy() {
+            self.worker.cancel();
+            let mut worker = std::mem::take(&mut self.worker);
+            let _ = std::thread::Builder::new().name("shadowplayer-profile-close".into())
+                .spawn(move || worker.close());
+        }
+        self.pending = None;
+        self.prompted = None;
+        self.deferred_accept = None;
+        self.clear_offer();
+        self.active = false;
+        self.needs_check = true;
+        self.last = None;
+        self.checking_fresh = false;
+    }
+
+    fn invalidate(&mut self) {
+        self.retire_worker();
+        self.ready = false;
+        self.accepted = false;
+        self.session_accepted = false;
+        self.notice_persisted = false;
+        self.updates = false;
+        self.remember = false;
+    }
+
+    pub fn stop(&mut self, ui: &DeskWindow) {
+        // Preserve explicit session-only notice consent until the application exits.
+        // Detached workers own their replies and cannot update this controller.
+        if matches!(self.pending, Some((_, Pending::Forget | Pending::Reset))) {
+            self.session_accepted = false;
+            self.accepted = false;
+            self.updates = false;
+        }
+        self.clear_own_prompt(ui);
+        self.retire_worker();
+        self.publish(ui);
+    }
+
+    /// Time until an idle worker must be polled again, without marking it busy.
+    pub fn idle_delay_ms(&self) -> Option<u64> {
+        if !self.active || self.busy() { return None; }
+        let remaining = IDLE.saturating_sub(self.last?.elapsed());
+        Some((remaining.as_millis() as u64).max(1))
+    }
+
+    pub fn busy(&self) -> bool {
+        self.pending.is_some() || self.worker.busy()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_restore_requires_an_explicit_unremembered_choice() {
+        assert!(restore_session(true, false, false));
+        assert!(!restore_session(false, false, false));
+        assert!(!restore_session(true, true, false));
+        assert!(!restore_session(true, false, true));
+    }
+
+    #[test]
+    fn profile_reply_rejects_inconsistent_consent() {
+        let mut profile = Profile::default();
+        assert!(!profile.apply_profile(&json!({
+            "reset": true, "accepted": true, "updates": false, "lang": 0, "remember": false
+        })));
+        assert!(!profile.apply_profile(&json!({
+            "reset": false, "accepted": false, "updates": true, "lang": 0, "remember": false
+        })));
+        profile.lang = 3;
+        profile.language_chosen = true;
+        assert!(profile.apply_profile(&json!({
+            "reset": false, "accepted": true, "updates": false, "lang": 0, "remember": false
+        })));
+        assert_eq!(profile.lang, 3);
+    }
+
+    #[test]
+    fn offers_require_the_project_release_source_and_complete_digest() {
+        let valid = json!({
+            "version": "1.1.1", "url": format!("{}Snapshot-v1.1.1/setup.exe", RELEASE_ROOT),
+            "sha256": "a".repeat(64), "bytes": 42
+        });
+        assert!(parse_offer(&valid).is_some());
+        let mut invalid = valid.clone();
+        invalid["url"] = json!("https://example.com/setup.exe");
+        assert!(parse_offer(&invalid).is_none());
+        invalid = valid.clone();
+        invalid["url"] = json!(format!("{}tag/%2e%2e", RELEASE_ROOT));
+        assert!(parse_offer(&invalid).is_none());
+        invalid = valid;
+        invalid["sha256"] = json!("abc");
+        assert!(parse_offer(&invalid).is_none());
+    }
+}

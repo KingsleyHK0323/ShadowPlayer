@@ -1,0 +1,340 @@
+"""Local, consent-gated profile operations for the native desktop. OpenAI-Codex_Prefs."""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+
+from shadowplayer_worker.app import upgrade_reset as reset
+from shadowplayer_worker.privacy import privacy_notice as notice
+
+
+_LANGUAGES = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
+_REQUEST_LIMIT = 1024 * 1024
+_RESPONSE_LIMIT = 8 * 1024 * 1024
+
+
+class ProfileError(Exception):
+    """A bounded IPC error. No paths, state contents, or exception text are exposed."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _params(value, keys):
+    if type(value) is not dict or set(value) != set(keys):
+        raise ProfileError("invalid_params")
+
+
+def _boolean(value):
+    if type(value) is not bool:
+        raise ProfileError("invalid_params")
+    return value
+
+
+def _language(value):
+    if type(value) is not int or not 0 <= value < len(_LANGUAGES):
+        raise ProfileError("invalid_params")
+    return value
+
+
+def _confirmed(value):
+    if _boolean(value) is not True:
+        raise ProfileError("confirmation_required")
+
+
+def _snapshot():
+    """Inspect without recovering, creating, or deleting any state."""
+    plan = reset.prepare_upgrade_reset()
+    if plan.read_only:
+        preferences = reset.read_only_preferences(plan)
+        decision = {"version": notice.NOTICE_VERSION} if preferences.get("notice_current") is True else None
+        return plan, preferences, decision
+    if plan.items:
+        return plan, {}, None
+    with reset._Store(plan.directory) as store:
+        if reset._inspect(store) != plan:
+            raise ProfileError("storage_unavailable")
+        values = []
+        for name in reset._NAMES:
+            file = store.read(name)
+            if file is None:
+                values.append(None)
+            else:
+                if not reset._valid_state(name, file.data):
+                    raise ProfileError("storage_unavailable")
+                values.append(reset._json(file.data))
+        return plan, values[0] or {}, values[1]
+
+
+def _writable_snapshot():
+    plan, preferences, decision = _snapshot()
+    if plan.read_only:
+        raise ProfileError("read_only")
+    if plan.items:
+        raise ProfileError("reset_required")
+    if not plan.completed:
+        # A fresh profile receives its receipt only at the first explicit write.
+        if reset.ensure_upgrade_receipt() is not True:
+            raise ProfileError("storage_unavailable")
+        plan, preferences, decision = _snapshot()
+        if not plan.completed or plan.read_only:
+            raise ProfileError("storage_unavailable")
+    return preferences, decision
+
+def _save_preferences(document, *, remember, language, updates):
+    # Use the application's existing serializer and preserve unrelated preferences.
+    from shadowplayer_worker.app.scope_preview import save_app_preferences
+
+    directory = reset._profile_directory()
+    path = directory / "app-preferences.json"
+    if sys.platform == "linux":
+        from shadowplayer_worker.privacy.linux_storage import ensure_private_directory
+
+        ensure_private_directory(directory)
+    saved = save_app_preferences(
+        path, document.get("sidebar_mode", "quick_links"), remember,
+        document.get("recent_projects", ()),
+        display_language=_LANGUAGES[language] if remember else None,
+        update_check_permission=updates,
+    )
+    if saved is not True:
+        raise ProfileError("storage_unavailable")
+
+
+class NativeProfile:
+    """One engine session. Notice consent and preference storage are independent."""
+
+    def __init__(self):
+        self._plan = None
+        self._accepted = False
+        self._language = None
+        self._closed = False
+
+    def close(self):
+        """Revoke session-only consent and any unconfirmed reset plan."""
+        self._plan = None
+        self._accepted = False
+        self._language = None
+        self._closed = True
+
+    def _view(self, plan, preferences, decision):
+        if plan.items:
+            return {"reset": True, "accepted": False, "updates": False,
+                    "lang": 0, "remember": False}
+        remembered_notice = decision is not None and decision["version"] == notice.NOTICE_VERSION
+        accepted = self._accepted or remembered_notice
+        saved_language = preferences.get("display_language")
+        lang = self._language
+        if lang is None:
+            lang = _LANGUAGES.index(saved_language) if saved_language in _LANGUAGES else 0
+        return {
+            "reset": False,
+            "accepted": accepted,
+            "updates": not plan.read_only and accepted and preferences.get("update_check_permission") is True,
+            "lang": lang,
+            "remember": preferences.get("storage_consent") is True,
+        }
+
+    def handle(self, op: str, params: dict) -> dict:
+        if self._closed:
+            raise ProfileError("closed")
+        if type(op) is not str:
+            raise ProfileError("invalid_operation")
+        try:
+            return self._handle(op, params)
+        except ProfileError as error:
+            if error.code == "storage_unavailable":
+                self._plan = None
+                self._accepted = False
+                self._language = None
+            raise
+        except (OSError, ValueError, TypeError, OverflowError, reset.ResetError) as error:
+            self._plan = None
+            self._accepted = False
+            self._language = None
+            raise ProfileError("storage_unavailable") from error
+
+    def _handle(self, op, params):
+        if op == "stop":
+            _params(params, ())
+            self.close()
+            return {}
+        if op == "profile_check":
+            _params(params, ())
+            plan, preferences, decision = _snapshot()
+            self._plan = plan if plan.items else None
+            if plan.items:
+                self._accepted = False
+                self._language = None
+            return self._view(plan, preferences, decision)
+        if op == "profile_reset":
+            _params(params, ("confirmed",))
+            _confirmed(params["confirmed"])
+            if self._plan is None or not self._plan.items:
+                raise ProfileError("no_pending_reset")
+            plan, self._plan = self._plan, None
+            if reset.complete_upgrade_reset(plan, confirmed=True) is not True:
+                raise ProfileError("storage_unavailable")
+            self._accepted = False
+            self._language = None
+            return self._view(*_snapshot())
+        if op == "profile_accept":
+            _params(params, ("remember", "lang"))
+            remember = _boolean(params["remember"])
+            lang = _language(params["lang"])
+            plan, preferences, decision = _snapshot()
+            if plan.items:
+                raise ProfileError("reset_required")
+            if not remember and decision is not None and decision["version"] == notice.NOTICE_VERSION:
+                # A remembered decision can only be revoked through the confirmed forget operation.
+                raise ProfileError("forget_required")
+            if remember:
+                if plan.read_only:
+                    raise ProfileError("read_only")
+                _writable_snapshot()
+                decision_result = notice.complete_notice_decision(
+                    reset._profile_directory() / "notice-acceptance.json", True, True,
+                )
+                if not decision_result.persistence_succeeded:
+                    raise ProfileError("storage_unavailable")
+            self._accepted = True
+            self._language = lang
+            self._plan = None
+            return self._view(*_snapshot())
+        if op not in ("profile_forget", "profile_updates", "profile_preferences"):
+            raise ProfileError("invalid_operation")
+        if op == "profile_forget":
+            _params(params, ("confirmed",))
+            _confirmed(params["confirmed"])
+        elif op == "profile_updates":
+            _params(params, ("enabled",))
+            _boolean(params["enabled"])
+        else:
+            _params(params, ("remember", "lang"))
+            _boolean(params["remember"])
+            _language(params["lang"])
+
+        plan, preferences, decision = _snapshot()
+        if plan.items:
+            raise ProfileError("reset_required")
+        if not self._view(plan, preferences, decision)["accepted"]:
+            raise ProfileError("consent_required")
+        if op == "profile_forget":
+            if decision is not None:
+                if plan.read_only:
+                    raise ProfileError("read_only")
+                _writable_snapshot()
+                if notice.invalidate_notice_decision(
+                    reset._profile_directory() / "notice-acceptance.json"
+                ) is not True:
+                    raise ProfileError("storage_unavailable")
+            self._accepted = False
+            self._language = None
+            return self._view(*_snapshot())
+        if plan.read_only:
+            raise ProfileError("read_only")
+        if op == "profile_updates":
+            enabled = params["enabled"]
+            if preferences.get("update_check_permission") is not enabled:
+                preferences, _ = _writable_snapshot()
+                language = self._view(plan, preferences, decision)["lang"]
+                _save_preferences(
+                    preferences, remember=preferences.get("storage_consent") is True,
+                    language=language, updates=enabled,
+                )
+        else:
+            remember, language = params["remember"], params["lang"]
+            # A session-only language choice does not create a preference file.
+            if remember or preferences.get("storage_consent") is True:
+                preferences, _ = _writable_snapshot()
+                _save_preferences(
+                    preferences, remember=remember, language=language,
+                    updates=preferences.get("update_check_permission"),
+                )
+            self._language = language
+        return self._view(*_snapshot())
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def _finite(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("non-finite number")
+    return number
+
+
+def _reject_constant(_value):
+    raise ValueError("non-finite number")
+
+
+def _decode(payload):
+    return json.loads(
+        payload.decode("utf-8", errors="strict"), object_pairs_hook=_unique,
+        parse_float=_finite, parse_constant=_reject_constant,
+    )
+
+
+def serve_native_profile(input_stream=None, output_stream=None):
+    """Serve binary UTF-8 JSON lines until EOF or stop. The engine owns this loop."""
+    incoming = sys.stdin.buffer if input_stream is None else input_stream
+    outgoing = sys.stdout.buffer if output_stream is None else output_stream
+    profile = NativeProfile()
+    try:
+        while True:
+            line = incoming.readline(_REQUEST_LIMIT + 2)
+            if not line:
+                break
+            if not line.endswith(b"\n") or len(line) - 1 > _REQUEST_LIMIT:
+                break
+            try:
+                request = _decode(line[:-1])
+            except (ValueError, UnicodeError, RecursionError):
+                break
+            if type(request) is not dict:
+                break
+            identity = request.get("id")
+            if type(identity) is not int or not 0 < identity <= 0xFFFFFFFFFFFFFFFF:
+                break
+            stop = False
+            try:
+                if set(request) != {"id", "op", "params"}:
+                    raise ProfileError("invalid_request")
+                op = request["op"]
+                if type(op) is not str or not 0 < len(op) <= 64 or not all(
+                    char in "abcdefghijklmnopqrstuvwxyz_" for char in op
+                ):
+                    raise ProfileError("invalid_operation")
+                result = profile.handle(op, request["params"])
+                stop = op == "stop"
+                response = {"id": identity, "ok": True, "result": result}
+            except ProfileError as error:
+                response = {"id": identity, "ok": False, "error": error.code}
+            except Exception:
+                response = {"id": identity, "ok": False, "error": "internal_error"}
+                profile.close()
+                stop = True
+            encoded = json.dumps(
+                response, ensure_ascii=True, allow_nan=False, separators=(",", ":"),
+            ).encode("utf-8")
+            if len(encoded) > _RESPONSE_LIMIT:
+                encoded = json.dumps(
+                    {"id": identity, "ok": False, "error": "response_too_large"},
+                    separators=(",", ":"),
+                ).encode("ascii")
+            outgoing.write(encoded + b"\n")
+            outgoing.flush()
+            if stop:
+                break
+    finally:
+        profile.close()

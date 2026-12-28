@@ -1,3 +1,4 @@
+# Modified by: OpenAI-Codex_GitHubREPOManager02
 # Authored by: OpenAI-Codex_native111_platform
 name: Native desktop acceptance
 
@@ -205,7 +206,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb xauth libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 libfontconfig1
+          sudo apt-get install -y --no-install-recommends xvfb xauth libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 libfontconfig1 fonts-noto-cjk
       - name: Fetch locked crates
         working-directory: src/rust/desktop
         shell: pwsh
@@ -229,7 +230,12 @@ jobs:
           set -euo pipefail
           binary="$CARGO_TARGET_DIR/release/shadowplayer-desktop"
           timeout 60s "$binary" --self-check
-          xvfb-run -a -s '-screen 0 1280x800x24' timeout 60s "$binary" --smoke-test
+          # OpenAI-Codex_GitHubREPOManager02
+          for scale in 1 1.25 1.5 2; do
+            printf 'Desktop smoke-test scale=%s\n' "$scale"
+            SLINT_SCALE_FACTOR="$scale" xvfb-run -a -s '-screen 0 2560x1600x24' \
+              timeout --signal=TERM --kill-after=5s 60s "$binary" --smoke-test
+          done
       - name: Check and smoke-test on Windows
         if: ${{ runner.os == 'Windows' }}
         shell: pwsh
@@ -238,11 +244,26 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $binary = Join-Path $env:CARGO_TARGET_DIR 'release/shadowplayer-desktop.exe'
-          foreach ($argument in @('--self-check', '--smoke-test')) {
+          # OpenAI-Codex_GitHubREPOManager02
+          function Invoke-DesktopCheck([string]$argument, [string]$scale) {
+            Write-Output "Desktop check: $argument scale=$scale"
             $process = Start-Process -FilePath $binary -ArgumentList $argument -PassThru -NoNewWindow
-            if (-not $process.WaitForExit(60000)) {
-              $process.Kill()
-              throw "Desktop $argument timed out."
-            }
-            if ($process.ExitCode -ne 0) { throw "Desktop $argument failed: $($process.ExitCode)" }
+            try {
+              $null = $process.Handle
+              if (-not $process.WaitForExit(60000)) {
+                $process.Kill()
+                $null = $process.WaitForExit(5000)
+                throw "Desktop $argument timed out at scale $scale."
+              }
+              if ($process.ExitCode -ne 0) { throw "Desktop $argument failed at scale $($scale): $($process.ExitCode)" }
+            } finally { $process.Dispose() }
           }
+          $previousScale = $env:SLINT_SCALE_FACTOR
+          try {
+            $env:SLINT_SCALE_FACTOR = $null
+            Invoke-DesktopCheck '--self-check' 'default'
+            foreach ($scale in @('1', '1.25', '1.5', '2')) {
+              $env:SLINT_SCALE_FACTOR = $scale
+              Invoke-DesktopCheck '--smoke-test' $scale
+            }
+          } finally { $env:SLINT_SCALE_FACTOR = $previousScale }

@@ -1,0 +1,62 @@
+//! Five display languages for the native desktop. OpenAI-Codex_Prefs.
+
+use slint::SharedString;
+
+pub fn tr(lang: i32, us: &str, gb: &str, hk: &str, tw: &str, cn: &str) -> SharedString {
+    match lang {
+        1 => gb,
+        2 => hk,
+        3 => tw,
+        4 => cn,
+        _ => us,
+    }
+    .into()
+}
+
+pub fn notice_text(lang: i32) -> SharedString {
+    let body = tr(
+        lang,
+        "ShadowPlayer Snapshot 1.1.1\n\n\
+ShadowPlayer helps you record and review demonstrations, train local numerical models, and practice in its own interface. You choose when to authorize a visible source. Only the selected scope is captured. A selected screen area can include overlapping windows. Masks exclude selected pixels before the retained preview is used. Stop and revoke to clear the active capture scope.\n\n\
+Local data and workspaces\nYou choose learning folders, files, and export destinations, including locations outside the app folder. Workspace backups and recoverable trash remain in the selected workspace. Exported ZIPs and logs remain at the locations you choose. Inspect them before sharing. Optional preferences, recent-project references, and a remembered notice decision are stored in your account's ShadowPlayer settings folder. The notice and preference choices are separate.\n\n\
+Updates and AI\nAutomatic update checks are optional. A check contacts the project's GitHub release service. Downloading and installing an update require separate confirmation. AI assist is coming soon. This build does not send local or cloud model requests. Teach, Imitate, and Learning data do not require an AI model.\n\n\
+Rights and contact\nCopyright © 2026 Kingsley. All rights reserved. Source code is available under the PolyForm Noncommercial License 1.0.0. No account registration or payment is required. Review the linked terms and privacy notice before agreeing. Contact kingsleygithub@outlook.com or GitHub: KingsleyHK0323.",
+        "ShadowPlayer Snapshot 1.1.1\n\n\
+ShadowPlayer helps you record and review demonstrations, train local numerical models, and practise in its own interface. You choose when to authorise a visible source. Only the selected scope is captured. A selected screen area can include overlapping windows. Masks exclude selected pixels before the retained preview is used. Stop and revoke to clear the active capture scope.\n\n\
+Local data and workspaces\nYou choose learning folders, files, and export destinations, including locations outside the app folder. Workspace backups and recoverable trash remain in the selected workspace. Exported ZIPs and logs remain at the locations you choose. Inspect them before sharing. Optional preferences, recent-project references, and a remembered notice decision are stored in your account's ShadowPlayer settings folder. The notice and preference choices are separate.\n\n\
+Updates and AI\nAutomatic update checks are optional. A check contacts the project's GitHub release service. Downloading and installing an update require separate confirmation. AI assist is coming soon. This build does not send local or cloud model requests. Teach, Imitate, and Learning data do not require an AI model.\n\n\
+Rights and contact\nCopyright © 2026 Kingsley. All rights reserved. Source code is available under the PolyForm Noncommercial License 1.0.0. No account registration or payment is required. Review the linked terms and privacy notice before agreeing. Contact kingsleygithub@outlook.com or GitHub: KingsleyHK0323.",
+        "ShadowPlayer Snapshot 1.1.1\n\n\
+ShadowPlayer 協助你記錄及覆核示範、在本機訓練數值模型，並在程式介面內練習。你決定何時授權可見來源。程式只擷取所選範圍。所選螢幕區域可能包含重疊視窗。遮罩會在使用保留的預覽前排除指定像素。停止並撤銷授權可清除目前擷取範圍。\n\n\
+本機資料與工作區\n你可選擇學習資料夾、檔案及匯出位置，包括程式資料夾以外的位置。工作區備份及可還原的垃圾桶保留在所選工作區。匯出的 ZIP 和日誌會留在你選擇的位置。分享前請先檢查。選用的偏好設定、最近專案參照及記住的告知決定存於目前帳戶的 ShadowPlayer 設定資料夾。告知與偏好儲存分開選擇。\n\n\
+更新與 AI\n自動檢查更新屬選用。檢查會連接專案的 GitHub 發行服務。下載及安裝更新須分別確認。AI assist 即將推出。此版本不會傳送本機或雲端模型請求。Teach、Imitate 和 Learning data 不需要 AI 模型。\n\n\
+權利與聯絡\n版權 © 2026 Kingsley。保留所有權利。原始碼以 PolyForm Noncommercial License 1.0.0 提供。無須註冊帳戶或付款。同意前請閱讀連結的條款及私隱告知。聯絡 kingsleygithub@outlook.com 或 GitHub：KingsleyHK0323。",
+        "ShadowPlayer Snapshot 1.1.1\n\n\
+ShadowPlayer 協助你記錄與覆核示範、在本機訓練數值模型，並在程式介面內練習。你決定何時授權可見來源。程式只擷取所選範圍。所選螢幕區域可能包含重疊視窗。遮罩會在使用保留的預覽前排除指定像素。停止並撤銷授權可清除目前擷取範圍。\n\n\
+本機資料與工作區\n你可選擇學習資料夾、檔案及匯出位置，包括程式資料夾以外的位置。工作區備份及可還原的垃圾桶保留在所選工作區。匯出的 ZIP 和日誌會留在你選擇的位置。分享前請先檢查。選用的偏好設定、最近專案參照及記住的告知決定存於目前帳戶的 ShadowPlayer 設定資料夾。告知與偏好儲存分開選擇。\n\n\
+更新與 AI\n自動檢查更新為選用。檢查會連線至專案的 GitHub 發行服務。下載及安裝更新須分別確認。AI assist 即將推出。此版本不會傳送本機或雲端模型請求。Teach、Imitate 和 Learning data 不需要 AI 模型。\n\n\
+權利與聯絡\n版權 © 2026 Kingsley。保留所有權利。原始碼以 PolyForm Noncommercial License 1.0.0 提供。無須註冊帳戶或付款。同意前請閱讀連結的條款及隱私告知。聯絡 kingsleygithub@outlook.com 或 GitHub：KingsleyHK0323。",
+        "ShadowPlayer Snapshot 1.1.1\n\n\
+ShadowPlayer 帮助你记录和复核示范、在本机训练数值模型，并在程序界面内练习。你决定何时授权可见来源。程序只捕获所选范围。所选屏幕区域可能包含重叠窗口。遮罩会在使用保留的预览前排除指定像素。停止并撤销授权可清除当前捕获范围。\n\n\
+本地数据与工作区\n你可以选择学习文件夹、文件和导出位置，包括程序文件夹以外的位置。工作区备份和可还原的回收站保留在所选工作区。导出的 ZIP 和日志会留在你选择的位置。分享前请先检查。可选的偏好设置、最近项目引用和记住的告知决定保存在当前帐户的 ShadowPlayer 设置文件夹。告知和偏好存储分别选择。\n\n\
+更新与 AI\n自动检查更新为可选。检查会连接项目的 GitHub 发布服务。下载和安装更新需要分别确认。AI assist 即将推出。此版本不会发送本地或云端模型请求。Teach、Imitate 和 Learning data 不需要 AI 模型。\n\n\
+权利与联系\n版权所有 © 2026 Kingsley。保留所有权利。源代码采用 PolyForm Noncommercial License 1.0.0 提供。无需注册帐户或付款。同意前请阅读链接的条款和隐私告知。联系 kingsleygithub@outlook.com 或 GitHub：KingsleyHK0323。",
+    );
+    let links = tr(
+        lang,
+        "Terms of use | Privacy | Copyright and IP | Accessibility",
+        "Terms of use | Privacy | Copyright and IP | Accessibility",
+        "使用條款 | 私隱 | 版權與知識產權 | 無障礙",
+        "使用條款 | 隱私 | 版權與智慧財產 | 無障礙",
+        "使用条款 | 隐私 | 版权与知识产权 | 无障碍",
+    );
+    format!(
+        "{}\n\n{}\nhttps://kingsleyhk0323.github.io/ShadowPlayer/legal.html#app-terms\n\
+https://kingsleyhk0323.github.io/ShadowPlayer/legal.html#app-privacy\n\
+https://kingsleyhk0323.github.io/ShadowPlayer/legal.html#app-ip\n\
+https://kingsleyhk0323.github.io/ShadowPlayer/legal.html#app-accessibility\n\
+https://polyformproject.org/licenses/noncommercial/1.0.0",
+        body, links
+    )
+    .into()
+}

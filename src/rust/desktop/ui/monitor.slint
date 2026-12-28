@@ -1,0 +1,402 @@
+// OpenAI-Codex_Design02
+import { Desk } from "state.slint";
+import { ScrollView } from "std-widgets.slint";
+
+component DeskButton inherits FocusScope {
+    in property <string> label;
+    in property <bool> available: true;
+    in property <bool> primary: false;
+    callback invoke();
+    min-height: max(44px, caption.preferred-height + 12px);
+    min-width: 80px;
+    accessible-role: button;
+    accessible-label: root.label;
+    Rectangle {
+        background: !root.available ? #182128 : hit.pressed ? #31515a : hit.has-hover ? #223b43 : root.primary ? #8eeaf1 : #182229;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #eef5fa : root.primary && root.available ? #8eeaf1 : #354650;
+        border-radius: 5px;
+    }
+    caption := Text {
+        x: 6px;
+        width: parent.width - 12px;
+        text: root.label;
+        color: !root.available ? #81949e : root.primary && !hit.has-hover && !hit.pressed ? #0c1014 : #eef5fa;
+        font-size: 14px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    hit := TouchArea {
+        enabled: root.available;
+        clicked => { root.focus(); root.invoke(); }
+    }
+    key-pressed(event) => {
+        if (root.available && (event.text == " " || event.text == Key.Return)) {
+            root.invoke();
+            return accept;
+        }
+        return reject;
+    }
+}
+
+export component MonitorPage inherits Rectangle {
+    background: #0c1014;
+    property <bool> sources-open: false;
+    // Selection is a local draft. Only the explicit Apply control sends it.
+    property <int> selection-kind: 0;
+    property <bool> selecting: false;
+    property <bool> draft: false;
+    property <float> start-x: 0;
+    property <float> start-y: 0;
+    property <float> end-x: 0;
+    property <float> end-y: 0;
+    property <float> frame-width: root.permission ? max(0, image-size(Desk.preview).width / 1px) : 0;
+    property <float> frame-height: root.permission ? max(0, image-size(Desk.preview).height / 1px) : 0;
+    // Snap outwards in source pixels. The overlay and the request share these bounds.
+    property <float> box-left: max(0, min(root.frame-width, floor(min(root.start-x, root.end-x))));
+    property <float> box-top: max(0, min(root.frame-height, floor(min(root.start-y, root.end-y))));
+    property <float> box-right: max(0, min(root.frame-width, ceil(max(root.start-x, root.end-x))));
+    property <float> box-bottom: max(0, min(root.frame-height, ceil(max(root.start-y, root.end-y))));
+    property <bool> valid-box: root.frame-width >= 1 && root.frame-height >= 1
+        && abs(root.end-x - root.start-x) > 0 && abs(root.end-y - root.start-y) > 0
+        && root.box-right > root.box-left && root.box-bottom > root.box-top;
+    property <bool> permission: Desk.authorized;
+    changed frame-width => { root.reset-selection(); }
+    changed frame-height => { root.reset-selection(); }
+    property <int> source-number: Desk.source-index;
+    changed permission => {
+        if (!root.permission) {
+            root.selection-kind = 0;
+            root.selecting = false;
+            root.draft = false;
+        }
+    }
+    changed source-number => {
+        root.selection-kind = 0;
+        root.selecting = false;
+        root.draft = false;
+    }
+    function reset-selection() {
+        root.selection-kind = 0;
+        root.selecting = false;
+        root.draft = false;
+    }
+    function apply-selection() {
+        if (root.permission && root.draft && root.valid-box && root.selection-kind != 0) {
+            let left = root.box-left as int;
+            let top = root.box-top as int;
+            let width = (root.box-right - root.box-left) as int;
+            let height = (root.box-bottom - root.box-top) as int;
+            let coords = "\{left},\{top},\{width},\{height}";
+            Desk.action(root.selection-kind == 1 ? "region" : "mask", coords);
+            root.reset-selection();
+        }
+    }
+    function center-selection() {
+        if (root.permission && root.selection-kind != 0) {
+            let iw = image-size(Desk.preview).width / 1px;
+            let ih = image-size(Desk.preview).height / 1px;
+            if (iw >= 2 && ih >= 2) {
+                root.start-x = floor(iw / 4);
+                root.start-y = floor(ih / 4);
+                root.end-x = max(root.start-x + 1, floor(iw * 0.75));
+                root.end-y = max(root.start-y + 1, floor(ih * 0.75));
+                root.draft = true;
+            }
+        }
+    }
+    function nudge(dx: float, dy: float, resize: bool) {
+        if (root.permission && root.draft) {
+            let iw = image-size(Desk.preview).width / 1px;
+            let ih = image-size(Desk.preview).height / 1px;
+            if (resize) {
+                root.end-x = min(iw, max(root.start-x + 1, root.end-x + dx));
+                root.end-y = min(ih, max(root.start-y + 1, root.end-y + dy));
+            } else {
+                let w = abs(root.end-x - root.start-x);
+                let h = abs(root.end-y - root.start-y);
+                let x = min(iw - w, max(0, min(root.start-x, root.end-x) + dx));
+                let y = min(ih - h, max(0, min(root.start-y, root.end-y) + dy));
+                root.start-x = x;
+                root.start-y = y;
+                root.end-x = x + w;
+                root.end-y = y + h;
+            }
+        }
+    }
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        Text {
+            text: Desk.tx("Game Monitor", "Game Monitor", "遊戲監控", "遊戲監控", "游戏监控");
+            color: #eef5fa;
+            font-size: 24px;
+            font-weight: 700;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle {
+                width: 10px;
+                height: 10px;
+                border-radius: 5px;
+                background: Desk.error ? #ffce8d : Desk.authorized ? #8eeaf1 : #81949e;
+            }
+            Text {
+                text: Desk.error
+                    ? Desk.tx("Attention", "Attention", "需要留意", "需要留意", "需要注意")
+                    : Desk.busy
+                        ? Desk.tx("Working", "Working", "處理中", "處理中", "处理中")
+                        : Desk.authorized
+                            ? Desk.tx("Authorized", "Authorised", "已授權", "已授權", "已授权")
+                            : Desk.tx("Not authorized", "Not authorised", "尚未授權", "尚未授權", "尚未授权");
+                color: #eef5fa;
+                font-size: 15px;
+                font-weight: 600;
+            }
+        }
+        Text {
+            text: Desk.status;
+            color: #a8bbc5;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        ScrollView {
+            VerticalLayout {
+                width: root.width - 32px;
+                spacing: 12px;
+                GridLayout {
+                    spacing: 12px;
+                    Rectangle {
+                        row: 0; col: 0;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        height: root.width < 900px ? max(230px, min(root.width * 0.58, 420px)) : max(300px, root.height - 140px);
+                        background: #101a21;
+                        border-color: #26323b;
+                        border-width: 1px;
+                        border-radius: 6px;
+                        if !Desk.authorized : Text {
+                            x: 16px; y: 12px;
+                            width: parent.width - 32px;
+                            height: parent.height - 24px;
+                            text: Desk.tx("No authorized preview. Choose a source and review the capture permission.", "No authorised preview. Choose a source and review the capture permission.", "尚無授權預覽。請選擇來源並檢閱擷取授權。", "尚無授權預覽。請選擇來源並檢閱擷取授權。", "尚无授权预览。请选择来源并查看捕获授权。");
+                            color: #a8bbc5;
+                            font-size: 16px;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if Desk.authorized : picture := Rectangle {
+                            property <length> image-w: max(1px, image-size(Desk.preview).width);
+                            property <length> image-h: max(1px, image-size(Desk.preview).height);
+                            property <float> scale-factor: min((parent.width - 4px) / self.image-w, (parent.height - 4px) / self.image-h);
+                            width: self.image-w * self.scale-factor;
+                            height: self.image-h * self.scale-factor;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            background: #0c1014;
+                            Image {
+                                width: parent.width;
+                                height: parent.height;
+                                source: Desk.preview;
+                                image-fit: contain;
+                            }
+                            if (root.draft || root.selecting) && root.valid-box : Rectangle {
+                                x: root.box-left * picture.scale-factor * 1px;
+                                y: root.box-top * picture.scale-factor * 1px;
+                                width: (root.box-right - root.box-left) * picture.scale-factor * 1px;
+                                height: (root.box-bottom - root.box-top) * picture.scale-factor * 1px;
+                                background: #8eeaf133;
+                                border-width: 2px;
+                                border-color: #8eeaf1;
+                            }
+                            drag-area := TouchArea {
+                                enabled: root.selection-kind != 0;
+                                changed pressed => {
+                                    if (drag-area.pressed && root.selection-kind != 0) {
+                                        root.start-x = min(picture.image-w / 1px, max(0, drag-area.mouse-x / picture.scale-factor / 1px));
+                                        root.start-y = min(picture.image-h / 1px, max(0, drag-area.mouse-y / picture.scale-factor / 1px));
+                                        root.end-x = root.start-x;
+                                        root.end-y = root.start-y;
+                                        root.draft = false;
+                                        root.selecting = true;
+                                    } else if (root.selecting) {
+                                        root.selecting = false;
+                                        let valid = root.valid-box;
+                                        let left = root.box-left;
+                                        let top = root.box-top;
+                                        let right = root.box-right;
+                                        let bottom = root.box-bottom;
+                                        root.start-x = left;
+                                        root.start-y = top;
+                                        root.end-x = right;
+                                        root.end-y = bottom;
+                                        root.draft = valid;
+                                    }
+                                }
+                                moved => {
+                                    if (root.selecting) {
+                                        root.end-x = min(picture.image-w / 1px, max(0, drag-area.mouse-x / picture.scale-factor / 1px));
+                                        root.end-y = min(picture.image-h / 1px, max(0, drag-area.mouse-y / picture.scale-factor / 1px));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        row: root.width < 900px ? 1 : 0;
+                        col: root.width < 900px ? 0 : 1;
+                        horizontal-stretch: root.width < 900px ? 1 : 0;
+                        preferred-width: root.width < 900px ? root.width - 32px : 286px;
+                        height: panel-content.preferred-height + 24px;
+                        background: #111a20;
+                        border-color: #26323b;
+                        border-width: 1px;
+                        border-radius: 6px;
+                        panel-content := VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text {
+                                text: Desk.authorized
+                                    ? Desk.tx("Capture authorized", "Capture authorised", "已授權擷取", "已授權擷取", "已授权捕获")
+                                    : Desk.tx("Capture not authorized", "Capture not authorised", "尚未授權擷取", "尚未授權擷取", "尚未授权捕获");
+                                color: Desk.authorized ? #8eeaf1 : #ffce8d;
+                                font-size: 15px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+                            DeskButton {
+                                label: Desk.tx("List sources", "List sources", "列出來源", "列出來源", "列出来源");
+                                invoke => { root.sources-open = !root.sources-open; if (root.sources-open) { Desk.action("sources", ""); } }
+                            }
+                            if root.sources-open : ScrollView {
+                                height: min(180px, max(44px, Desk.sources.length * 48px));
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    for source[index] in Desk.sources : DeskButton {
+                                        label: source;
+                                        primary: index == Desk.source-index;
+                                        invoke => { Desk.action("source", "\{index}"); root.sources-open = false; root.reset-selection(); }
+                                    }
+                                }
+                            }
+                            DeskButton {
+                                label: Desk.tx("Review permission", "Review permission", "檢閱授權", "檢閱授權", "查看授权");
+                                primary: true;
+                                available: Desk.source-index >= 0 && !Desk.authorized;
+                                invoke => { Desk.action("authorize", ""); }
+                            }
+                            DeskButton {
+                                label: Desk.tx("Revoke access", "Revoke access", "撤銷授權", "撤銷授權", "撤销授权");
+                                available: Desk.authorized;
+                                invoke => { root.reset-selection(); Desk.action("revoke", ""); }
+                            }
+                            DeskButton {
+                                label: Desk.details ? Desk.tx("Hide details", "Hide details", "收起詳細資料", "收起詳細資料", "收起详情") : Desk.tx("Show details", "Show details", "顯示詳細資料", "顯示詳細資料", "显示详情");
+                                invoke => { Desk.action("details", ""); }
+                            }
+                            VerticalLayout {
+                                spacing: 8px;
+                                DeskButton {
+                                    label: Desk.tx("Select region", "Select region", "選取範圍", "選取範圍", "选择范围");
+                                    available: Desk.authorized;
+                                    invoke => { root.reset-selection(); root.selection-kind = 1; }
+                                }
+                                DeskButton {
+                                    label: Desk.tx("Draw mask", "Draw mask", "繪製遮罩", "繪製遮罩", "绘制遮罩");
+                                    available: Desk.authorized;
+                                    invoke => { root.reset-selection(); root.selection-kind = 2; }
+                                }
+                                if root.selection-kind != 0 : Text {
+                                    text: Desk.tx("Drag on the preview to mark a rectangle, then apply it.", "Drag on the preview to mark a rectangle, then apply it.", "在預覽上拖曳框選矩形，再套用。", "在預覽上拖曳框選矩形，再套用。", "在预览上拖动框选矩形，再应用。");
+                                    color: #a8bbc5;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
+                                if root.selection-kind != 0 : DeskButton {
+                                    label: Desk.tx("Start with center box", "Start with centre box", "使用中央方框", "使用中央方框", "使用中央方框");
+                                    invoke => { root.center-selection(); }
+                                }
+                                if root.draft : VerticalLayout {
+                                    spacing: 4px;
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        DeskButton {
+                                            label: Desk.tx("Left", "Left", "向左", "向左", "向左");
+                                            invoke => { root.nudge(-1, 0, false); }
+                                        }
+                                        DeskButton {
+                                            label: Desk.tx("Right", "Right", "向右", "向右", "向右");
+                                            invoke => { root.nudge(1, 0, false); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        DeskButton {
+                                            label: Desk.tx("Up", "Up", "向上", "向上", "向上");
+                                            invoke => { root.nudge(0, -1, false); }
+                                        }
+                                        DeskButton {
+                                            label: Desk.tx("Down", "Down", "向下", "向下", "向下");
+                                            invoke => { root.nudge(0, 1, false); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        DeskButton {
+                                            label: Desk.tx("Shrink", "Shrink", "縮小", "縮小", "缩小");
+                                            invoke => { root.nudge(-1, -1, true); }
+                                        }
+                                        DeskButton {
+                                            label: Desk.tx("Grow", "Grow", "放大", "放大", "放大");
+                                            invoke => { root.nudge(1, 1, true); }
+                                        }
+                                    }
+                                }
+                                if root.selection-kind != 0 : DeskButton {
+                                    label: Desk.tx("Apply selection", "Apply selection", "套用選區", "套用選區", "应用选区");
+                                    available: root.draft;
+                                    invoke => { root.apply-selection(); }
+                                }
+                                if root.selection-kind != 0 : DeskButton {
+                                    label: Desk.tx("Cancel selection", "Cancel selection", "取消選區", "取消選區", "取消选区");
+                                    invoke => { root.reset-selection(); }
+                                }
+                                DeskButton {
+                                    label: Desk.tx("Capture one frame", "Capture one frame", "擷取單張", "擷取單張", "捕获单帧");
+                                    available: Desk.authorized && !Desk.busy;
+                                    invoke => { Desk.action("capture", "once"); }
+                                }
+                                DeskButton {
+                                    label: Desk.tx("Live preview", "Live preview", "連續預覽", "連續預覽", "连续预览");
+                                    available: Desk.authorized && !Desk.busy;
+                                    invoke => { Desk.action("capture", "live"); }
+                                }
+                                if Desk.details : Text {
+                                    text: Desk.tx("Target key / full: \{Desk.key-rate} / \{Desk.full-rate} Hz", "Target key / full: \{Desk.key-rate} / \{Desk.full-rate} Hz", "目標關鍵／完整：\{Desk.key-rate} / \{Desk.full-rate} Hz", "目標關鍵／完整：\{Desk.key-rate} / \{Desk.full-rate} Hz", "目标关键／完整：\{Desk.key-rate} / \{Desk.full-rate} Hz");
+                                    color: #eef5fa;
+                                    wrap: word-wrap;
+                                }
+                                if Desk.details : Text {
+                                    text: Desk.tx("Measured key / full: \{Desk.actual-key} / \{Desk.actual-full} Hz", "Measured key / full: \{Desk.actual-key} / \{Desk.actual-full} Hz", "實測關鍵／完整：\{Desk.actual-key} / \{Desk.actual-full} Hz", "實測關鍵／完整：\{Desk.actual-key} / \{Desk.actual-full} Hz", "实测关键／完整：\{Desk.actual-key} / \{Desk.actual-full} Hz");
+                                    color: #a8bbc5;
+                                    wrap: word-wrap;
+                                }
+                                if Desk.details : DeskButton {
+                                    label: Desk.tx("Speed settings", "Speed settings", "速度設定", "速度設定", "速度设置");
+                                    invoke => { Desk.action("page", "6"); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        DeskButton {
+            label: Desk.tx("Stop", "Stop", "停止", "停止", "停止");
+            invoke => { Desk.action("stop", ""); }
+        }
+    }
+}

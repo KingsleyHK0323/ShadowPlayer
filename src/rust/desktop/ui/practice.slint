@@ -1,0 +1,568 @@
+// OpenAI-Codex_Design02
+import { Desk } from "state.slint";
+import { ScrollView } from "std-widgets.slint";
+
+component DeskButton inherits FocusScope {
+    in property <string> label;
+    in property <bool> available: true;
+    in property <bool> primary: false;
+    callback invoke();
+    min-height: max(44px, caption.preferred-height + 12px);
+    min-width: 80px;
+    accessible-role: button;
+    accessible-label: root.label;
+    property <bool> focused: root.has-focus;
+    Rectangle {
+        background: !root.available ? #182128 : hit.pressed ? #31515a : hit.has-hover ? #223b43 : root.primary ? #8eeaf1 : #182229;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #eef5fa : root.primary && root.available ? #8eeaf1 : #354650;
+        border-radius: 5px;
+    }
+    caption := Text {
+        x: 6px;
+        width: parent.width - 12px;
+        text: root.label;
+        color: !root.available ? #81949e : root.primary && !hit.has-hover && !hit.pressed ? #0c1014 : #eef5fa;
+        font-size: 14px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    hit := TouchArea {
+        enabled: root.available;
+        clicked => { root.focus(); root.invoke(); }
+    }
+    key-pressed(event) => {
+        if (root.available && (event.text == " " || event.text == Key.Return)) {
+            root.invoke();
+            return accept;
+        }
+        return reject;
+    }
+}
+
+component HoldPointer inherits FocusScope {
+    in property <string> label;
+    in property <string> direction;
+    in property <bool> available: false;
+    in property <bool> active: false;
+    callback start(string);
+    callback stop(string);
+    min-height: 48px;
+    min-width: 90px;
+    accessible-role: button;
+    accessible-label: root.label;
+    property <bool> touch-held: false;
+    property <bool> key-held: false;
+    property <bool> held: root.touch-held || root.key-held;
+    changed held => {
+        if (root.held) { root.start(root.direction); }
+        else { root.stop(root.direction); }
+    }
+    changed has-focus => { if (!root.has-focus) { root.key-held = false; } }
+    changed available => {
+        if (!root.available) {
+            root.touch-held = false;
+            root.key-held = false;
+        }
+    }
+    Rectangle {
+        background: root.active ? #31515a : #182229;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus || root.active ? #8eeaf1 : #354650;
+        border-radius: 5px;
+    }
+    Text {
+        text: root.label;
+        color: root.available ? #eef5fa : #81949e;
+        font-size: 16px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        changed pressed => {
+            if (touch.pressed && root.available) {
+                root.focus();
+                root.touch-held = true;
+            } else {
+                root.touch-held = false;
+            }
+        }
+    }
+    key-pressed(event) => {
+        if (root.available && (event.text == " " || event.text == Key.Return)) {
+            root.key-held = true;
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (event.text == " " || event.text == Key.Return) {
+            root.key-held = false;
+            return accept;
+        }
+        return reject;
+    }
+}
+
+component DeviceToggle inherits FocusScope {
+    in property <string> label;
+    in property <bool> checked;
+    in property <bool> available: true;
+    callback toggle();
+    min-height: max(44px, caption.preferred-height + 12px);
+    accessible-role: button;
+    accessible-label: root.label;
+    Rectangle {
+        background: hit.pressed ? #31515a : hit.has-hover ? #223b43 : #182229;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #eef5fa : root.checked ? #8eeaf1 : #354650;
+        border-radius: 5px;
+    }
+    Rectangle {
+        x: 10px;
+        y: (parent.height - 20px) / 2;
+        width: 20px;
+        height: 20px;
+        border-radius: 3px;
+        border-width: 1px;
+        border-color: root.checked ? #8eeaf1 : #81949e;
+        background: root.checked ? #21414a : #101a21;
+        if root.checked : Rectangle {
+            x: 4px; y: 4px;
+            width: 10px; height: 10px;
+            background: #8eeaf1;
+            border-radius: 2px;
+        }
+    }
+    caption := Text {
+        x: 40px;
+        width: parent.width - 50px;
+        text: root.label;
+        color: root.available ? #eef5fa : #81949e;
+        font-size: 15px;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    hit := TouchArea {
+        enabled: root.available;
+        clicked => { root.focus(); root.toggle(); }
+    }
+    key-pressed(event) => {
+        if (root.available && (event.text == " " || event.text == Key.Return)) {
+            root.toggle();
+            return accept;
+        }
+        return reject;
+    }
+}
+
+export component PracticePage inherits Rectangle {
+    background: #0c1014;
+    property <bool> teaching: Desk.page == 2;
+    property <bool> inputs-open: false;
+    property <int> active-device: -1;
+    property <int> axis: -1;
+    property <int> slot: -1;
+    property <[int]> device-bits: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192];
+    property <[string]> axes: ["X", "Y", "Z", "R", "U", "V"];
+    property <string> key-direction: "0";
+    property <string> pointer-direction: "0";
+    property <bool> key-left: false;
+    property <bool> key-right: false;
+    property <bool> button-left: false;
+    property <bool> button-right: false;
+    property <string> canvas-direction: "0";
+    property <bool> settings-locked: Desk.running || Desk.paused || Desk.busy || Desk.confirming;
+    property <bool> input-enabled: root.teaching && Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming && !root.inputs-open;
+    pure function selected(index: int) -> bool {
+        if (index < 0 || index >= 14) { return false; }
+        let weight = root.device-bits[index];
+        return floor(Desk.selected-devices / weight) - 2 * floor(Desk.selected-devices / (weight * 2)) == 1;
+    }
+    property <bool> conflicting: (root.key-left || root.button-left || root.canvas-direction == "-1") && (root.key-right || root.button-right || root.canvas-direction == "1");
+    function publish-keys() {
+        let direction = root.conflicting || root.key-left == root.key-right ? "0" : root.key-left ? "-1" : "1";
+        if (root.key-direction != direction) {
+            root.key-direction = direction;
+            Desk.action("move", direction);
+        }
+    }
+    function publish-pointer() {
+        let left = root.button-left || root.canvas-direction == "-1";
+        let right = root.button-right || root.canvas-direction == "1";
+        let direction = root.conflicting || left == right ? "0" : left ? "-1" : "1";
+        if (root.pointer-direction != direction) {
+            root.pointer-direction = direction;
+            Desk.action("pointer", direction);
+        }
+    }
+    function publish-input() {
+        root.publish-keys();
+        root.publish-pointer();
+    }
+    function key-held(direction: string, held: bool) {
+        if (held && !(root.input-enabled && root.selected(0))) { return; }
+        if (direction == "-1") { root.key-left = held; }
+        if (direction == "1") { root.key-right = held; }
+        root.publish-input();
+    }
+    function button-held(direction: string, held: bool) {
+        if (held && !root.pointer-enabled) { return; }
+        if (direction == "-1") { root.button-left = held; }
+        if (direction == "1") { root.button-right = held; }
+        root.publish-input();
+    }
+    property <bool> pointer-enabled: root.input-enabled && (root.selected(1) || root.selected(2) || root.selected(3));
+    function set-canvas(direction: string) {
+        if (direction == "0" || root.pointer-enabled) {
+            root.canvas-direction = direction;
+            root.publish-input();
+        }
+    }
+    function clear-arena-input() {
+        root.key-left = false;
+        root.key-right = false;
+        root.canvas-direction = "0";
+        root.publish-input();
+    }
+    function release-input() {
+        root.key-left = false;
+        root.key-right = false;
+        root.button-left = false;
+        root.button-right = false;
+        root.canvas-direction = "0";
+        root.publish-input();
+    }
+    changed input-enabled => { if (!root.input-enabled) { root.release-input(); } }
+    changed teaching => { root.release-input(); }
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 12px;
+            Text {
+            text: root.teaching
+                ? Desk.tx("Teach · Signal Catch", "Teach · Signal Catch", "示範 · Signal Catch", "示範 · Signal Catch", "示范 · Signal Catch")
+                : Desk.tx("Imitate · Signal Catch", "Imitate · Signal Catch", "模仿 · Signal Catch", "模仿 · Signal Catch", "模仿 · Signal Catch");
+            color: #eef5fa;
+            font-size: 24px;
+            font-weight: 700;
+            wrap: word-wrap;
+            }
+            DeskButton {
+                label: Desk.tx("Stop", "Stop", "停止", "停止", "停止");
+                invoke => { root.release-input(); Desk.action("stop", ""); }
+            }
+        }
+        ScrollView {
+            VerticalLayout {
+                width: root.width - 32px;
+                spacing: 12px;
+                Text {
+                    text: root.teaching
+                        ? Desk.tx("Move the paddle to catch the signal. Collect 12 actions before training.", "Move the paddle to catch the signal. Collect 12 actions before training.", "移動托板接住訊號。訓練前請收集 12 筆操作。", "移動托板接住訊號。訓練前請收集 12 筆操作。", "移动托板接住信号。训练前请收集 12 条操作。")
+                        : Desk.tx("Compare the trained policy with the signal. Stop at any time.", "Compare the trained policy with the signal. Stop at any time.", "比較已訓練策略與訊號。可隨時停止。", "比較已訓練策略與訊號。可隨時停止。", "比较已训练策略与信号。可随时停止。");
+                    color: #a8bbc5;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+                arena-focus := FocusScope {
+                    accessible-label: Desk.tx("Signal Catch play area", "Signal Catch play area", "Signal Catch 遊戲區", "Signal Catch 遊戲區", "Signal Catch 游戏区");
+                    min-height: 180px;
+                    height: min(max(root.width * 0.50, 180px), 400px);
+                    changed has-focus => {
+                        if (!arena-focus.has-focus) { root.clear-arena-input(); }
+                    }
+                    key-pressed(event) => {
+                        if (event.text == Key.LeftArrow || event.text == Key.RightArrow) {
+                            if (root.input-enabled && root.selected(0)) {
+                                root.key-held(event.text == Key.LeftArrow ? "-1" : "1", true);
+                            }
+                            return accept;
+                        }
+                        return reject;
+                    }
+                    key-released(event) => {
+                        if (event.text == Key.LeftArrow || event.text == Key.RightArrow) {
+                            root.key-held(event.text == Key.LeftArrow ? "-1" : "1", false);
+                            return accept;
+                        }
+                        return reject;
+                    }
+                    Rectangle {
+                        background: #111b22;
+                        border-color: arena-focus.has-focus ? #8eeaf1 : #26323b;
+                        border-width: 1px;
+                        border-radius: 6px;
+                    }
+                    field := Rectangle {
+                        width: min(parent.width - 8px, (parent.height - 8px) * 1.6);
+                        height: self.width / 1.6;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        background: #0c151c;
+                        border-color: #26323b;
+                        border-width: 1px;
+                        for i in 5 : Rectangle {
+                            x: 0px;
+                            y: field.height * (i + 1) / 6;
+                            width: field.width;
+                            height: 1px;
+                            background: #1d3039;
+                        }
+                        Rectangle {
+                            width: field.width * 0.035;
+                            height: self.width;
+                            border-radius: self.width / 2;
+                            background: #ffce8d;
+                            x: max(0px, min(field.width - self.width, field.width * Desk.object-x - self.width / 2));
+                            y: max(0px, min(field.height - self.height, field.height * Desk.object-y - self.height / 2));
+                        }
+                        Rectangle {
+                            width: field.width * 0.20;
+                            height: max(5px, field.height * 0.028);
+                            border-radius: 3px;
+                            background: #8eeaf1;
+                            x: max(0px, min(field.width - self.width, field.width * Desk.player-x - self.width / 2));
+                            y: field.height * 0.89;
+                        }
+                        field-touch := TouchArea {
+                            enabled: root.input-enabled && (root.selected(1) || root.selected(2) || root.selected(3));
+                            changed pressed => {
+                                if (field-touch.pressed) {
+                                    arena-focus.focus();
+                                    root.set-canvas(field-touch.mouse-x < field.width / 2 ? "-1" : "1");
+                                } else {
+                                    root.set-canvas("0");
+                                }
+                            }
+                            moved => {
+                                if (field-touch.pressed) {
+                                    root.set-canvas(field-touch.mouse-x < field.width / 2 ? "-1" : "1");
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.teaching && (root.selected(1) || root.selected(2) || root.selected(3)) : HorizontalLayout {
+                    spacing: 8px;
+                    HoldPointer {
+                        label: Desk.tx("Hold left", "Hold left", "按住向左", "按住向左", "按住向左");
+                        direction: "-1";
+                        available: root.input-enabled;
+                        active: root.button-left;
+                        start(direction) => { root.button-held(direction, true); }
+                        stop(direction) => { root.button-held(direction, false); }
+                    }
+                    HoldPointer {
+                        label: Desk.tx("Hold right", "Hold right", "按住向右", "按住向右", "按住向右");
+                        direction: "1";
+                        available: root.input-enabled;
+                        active: root.button-right;
+                        start(direction) => { root.button-held(direction, true); }
+                        stop(direction) => { root.button-held(direction, false); }
+                    }
+                }
+                if root.teaching : VerticalLayout {
+                    spacing: 8px;
+                    DeskButton {
+                        label: root.inputs-open
+                            ? Desk.tx("Hide input devices", "Hide input devices", "收起輸入裝置", "收起輸入裝置", "收起输入设备")
+                            : Desk.tx("Input devices", "Input devices", "輸入裝置", "輸入裝置", "输入设备");
+                        invoke => { root.release-input(); root.inputs-open = !root.inputs-open; }
+                    }
+                    if root.inputs-open : VerticalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: root.settings-locked
+                                ? Desk.tx("Device settings are locked during operation.", "Device settings are locked during operation.", "操作期間已鎖定裝置設定。", "操作期間已鎖定裝置設定。", "操作期间已锁定设备设置。")
+                                : Desk.tx("Select the inputs you want to use.", "Select the inputs you want to use.", "選擇要使用的輸入裝置。", "選擇要使用的輸入裝置。", "选择要使用的输入设备。");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: Desk.tx("Mouse and touchpad share one input. Pointer controls cannot identify the physical source.", "Mouse and touchpad share one input. Pointer controls cannot identify the physical source.", "滑鼠與觸控板共用輸入。畫面指標控制無法辨識實體來源。", "滑鼠與觸控板共用輸入。畫面指標控制無法辨識實體來源。", "鼠标与触控板共用输入。屏幕指针控制无法识别实体来源。");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        if root.input-enabled == false && Desk.running : Text {
+                            text: Desk.tx("Close this panel to resume controls.", "Close this panel to resume controls.", "收起此面板以恢復控制。", "收起此面板以恢復控制。", "收起此面板以恢复控制。");
+                            color: #ffce8d;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        if Desk.devices.length > 0 : ScrollView {
+                            height: min(220px, Desk.devices.length * 50px);
+                            VerticalLayout {
+                                width: root.width - 48px;
+                                spacing: 4px;
+                                for device[index] in Desk.devices : DeviceToggle {
+                                    label: device + (root.selected(index)
+                                        ? Desk.tx(" · Selected", " · Selected", " · 已選", " · 已選", " · 已选")
+                                        : Desk.tx(" · Off", " · Off", " · 未選", " · 未選", " · 未选"));
+                                    checked: root.selected(index);
+                                    available: !root.settings-locked;
+                                    toggle => {
+                                        if (root.active-device == index) { root.active-device = -1; root.axis = -1; root.slot = -1; }
+                                        Desk.action("device", "\{index}");
+                                    }
+                                }
+                            }
+                        }
+                        Text {
+                            text: Desk.device-status;
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        if Desk.devices.length > 0 : VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: Desk.tx("Select a device for details", "Select a device for details", "選擇裝置以查看詳細資料", "選擇裝置以查看詳細資料", "选择设备以查看详情");
+                                color: #a8bbc5;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                            ScrollView {
+                                height: min(160px, Desk.devices.length * 50px);
+                                VerticalLayout {
+                                    width: root.width - 48px;
+                                    spacing: 4px;
+                                    for device[index] in Desk.devices : DeskButton {
+                                        label: device;
+                                        primary: root.active-device == index;
+                                        available: root.selected(index) && !root.settings-locked;
+                                        invoke => { root.active-device = index; root.axis = -1; root.slot = -1; }
+                                    }
+                                }
+                            }
+                        }
+                        if root.active-device >= 0 && root.selected(root.active-device) : DeskButton {
+                            label: Desk.tx("Read one sample", "Read one sample", "讀取一次樣本", "讀取一次樣本", "读取一次样本");
+                            available: !root.settings-locked;
+                            invoke => { Desk.action("device-test", "\{root.active-device}"); }
+                        }
+                        if root.active-device >= 4 && root.selected(root.active-device) : VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: Desk.tx("Axis binding", "Axis binding", "軸向繫結", "軸向繫結", "轴向绑定");
+                                color: #eef5fa;
+                                font-size: 16px;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: root.slot < 0
+                                    ? Desk.tx("Choose a slot (0–15).", "Choose a slot (0–15).", "選擇插槽（0–15）。", "選擇插槽（0–15）。", "选择槽位（0–15）。")
+                                    : Desk.tx("Slot: \{root.slot}", "Slot: \{root.slot}", "插槽：\{root.slot}", "插槽：\{root.slot}", "槽位：\{root.slot}");
+                                color: #a8bbc5;
+                                font-size: 14px;
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                DeskButton {
+                                    label: Desk.tx("Previous slot", "Previous slot", "上一插槽", "上一插槽", "上一槽位");
+                                    available: !root.settings-locked && root.slot > 0;
+                                    invoke => { root.slot = root.slot - 1; }
+                                }
+                                DeskButton {
+                                    label: Desk.tx("Next slot", "Next slot", "下一插槽", "下一插槽", "下一槽位");
+                                    available: !root.settings-locked && root.slot < 15;
+                                    invoke => { root.slot = root.slot + 1; }
+                                }
+                            }
+                            Text {
+                                text: Desk.tx("Choose an axis", "Choose an axis", "選擇軸向", "選擇軸向", "选择轴向");
+                                color: #a8bbc5;
+                                font-size: 14px;
+                            }
+                            GridLayout {
+                                spacing: 6px;
+                                for name[index] in root.axes : DeskButton {
+                                    row: floor(index / 3) as int;
+                                    col: index - 3 * (floor(index / 3) as int);
+                                    label: name;
+                                    primary: root.axis == index;
+                                    available: !root.settings-locked;
+                                    invoke => { root.axis = index; }
+                                }
+                            }
+                            DeskButton {
+                                label: Desk.tx("Apply binding", "Apply binding", "套用繫結", "套用繫結", "应用绑定");
+                                available: root.axis >= 0 && root.slot >= 0 && !root.settings-locked;
+                                invoke => { Desk.action("device-bind", "\{root.active-device},\{root.slot},\{root.axis}"); }
+                            }
+                        }
+
+                    }
+                }
+                Text {
+                    text: Desk.tx("Samples: \{Desk.samples}  ·  Hits: \{Desk.hits}  ·  Rounds: \{Desk.rounds}", "Samples: \{Desk.samples}  ·  Hits: \{Desk.hits}  ·  Rounds: \{Desk.rounds}", "樣本：\{Desk.samples}  ·  命中：\{Desk.hits}  ·  回合：\{Desk.rounds}", "樣本：\{Desk.samples}  ·  命中：\{Desk.hits}  ·  回合：\{Desk.rounds}", "样本：\{Desk.samples}  ·  命中：\{Desk.hits}  ·  回合：\{Desk.rounds}");
+                    color: #eef5fa;
+                    font-size: 15px;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: Desk.paused
+                        ? Desk.tx("Paused", "Paused", "已暫停", "已暫停", "已暂停")
+                        : Desk.running
+                            ? Desk.tx("Running", "Running", "進行中", "進行中", "进行中")
+                            : Desk.trained
+                                ? Desk.tx("Training ready", "Training ready", "訓練已就緒", "訓練已就緒", "训练已就绪")
+                                : Desk.tx("Not trained", "Not trained", "尚未訓練", "尚未訓練", "尚未训练");
+                    color: Desk.running && !Desk.paused ? #8eeaf1 : #a8bbc5;
+                    font-size: 15px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: Desk.status;
+                    color: #a8bbc5;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+                GridLayout {
+                    spacing: 8px;
+                    if root.teaching : DeskButton {
+                        row: 0; col: 0;
+                        primary: true;
+                        label: Desk.tx("Teach", "Teach", "示範", "示範", "示范");
+                        invoke => { root.release-input(); Desk.action("teach", ""); }
+                    }
+                    if root.teaching : DeskButton {
+                        row: 0; col: 1;
+                        label: Desk.tx("Train", "Train", "訓練", "訓練", "训练");
+                        available: Desk.samples >= 12 && !Desk.busy;
+                        invoke => { root.release-input(); Desk.action("train", ""); }
+                    }
+                    if !root.teaching : DeskButton {
+                        row: 0; col: 0;
+                        primary: true;
+                        label: Desk.tx("Imitate", "Imitate", "模仿", "模仿", "模仿");
+                        available: Desk.trained && !Desk.busy;
+                        invoke => { root.release-input(); Desk.action("imitate", ""); }
+                    }
+                    DeskButton {
+                        row: 1; col: 0;
+                        label: Desk.tx("Stop", "Stop", "停止", "停止", "停止");
+                        invoke => { root.release-input(); Desk.action("stop", ""); }
+                    }
+                    DeskButton {
+                        row: 1; col: 1;
+                        label: Desk.tx("Pause", "Pause", "暫停", "暫停", "暂停");
+                        invoke => { root.release-input(); Desk.action("pause", ""); }
+                    }
+                    DeskButton {
+                        row: 2; col: 0; colspan: 2;
+                        label: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据");
+                        invoke => { Desk.action("page", "5"); }
+                    }
+                }
+            }
+        }
+    }
+}

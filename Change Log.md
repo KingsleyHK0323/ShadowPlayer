@@ -7,6 +7,13 @@
 - Require verified historical MSI archives and the published 1.1.0 EXE/MSI identities for upgrade validation. Full acceptance remains pending. AI assist remains Coming soon. <!-- OpenAI-Codex_snapshot111_docs -->
 
 
+### Native desktop source and hosted CI
+
+- Add the in-development Rust/Slint 1.19.1 desktop shell and its local Python engine boundary. Retain the earlier Tk interface and .NET/C# host for comparison.
+- Add native navigation, five display languages, consent, Signal Catch Teach and Imitate, restricted window monitoring, workspace and learning ZIP controls. AI assist remains Coming soon.
+- Expose target and measured analysis rates separately. Custom targets accept 30–360 Hz with full-frame analysis no higher than key sampling.
+- Add hosted native source checks and the built-in Slint information view. Packaging, physical-device and external-game verification, and full acceptance remain pending. <!-- OpenAI-Codex_native111_guide -->
+
 ## 2026-12-28 — Snapshot Version 1.1.0
 
 [Snapshot Version 1.1.0](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.1.0) is the latest published Snapshot, tagged `Snapshot-v1.1.0`. Version 1.0.1 Public Beta has not been published. Earlier Snapshot v1.0.1 remains in the release history. Physical devices, external games and live AI require separate verification. <!-- OpenAI-Codex_SourceCode04 --> <!-- OpenAI-Codex_SourceCode05 -->

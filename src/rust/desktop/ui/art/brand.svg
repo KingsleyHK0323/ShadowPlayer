@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <rect x="1" y="1" width="46" height="46" rx="10" fill="#141c22" stroke="#26323b" stroke-width="2"/>
+  <path d="M32 12H21c-6 0-10 4-10 9 0 5 4 8 10 9l6 1c3 1 4 2 4 4 0 2-2 3-6 3H14" fill="none" stroke="#315778" stroke-width="6" stroke-linecap="round" transform="translate(3 0)"/>
+  <path d="M33 10H22c-6 0-10 4-10 9 0 5 4 8 10 9l5 1c3 1 5 2 5 4 0 2-3 4-7 4H14" fill="none" stroke="#8eeaf1" stroke-width="6" stroke-linecap="round"/>
+</svg>
+<!-- OpenAI-Codex_Design01 -->

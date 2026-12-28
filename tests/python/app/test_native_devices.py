@@ -1,0 +1,128 @@
+"""Synthetic tests for the native desktop's local device boundary.
+
+OpenAI-Codex_Inputs
+"""
+
+import unittest
+
+from shadowplayer_worker.app.native_devices import NativeDevices
+from shadowplayer_worker.devices.input_devices import JoystickReading
+
+
+class FakeBackend:
+    def __init__(self, readings=None, statuses=None):
+        self.readings = readings if readings is not None else {}
+        self.statuses = statuses if statuses is not None else {}
+        self.calls = []
+        self.closes = 0
+
+    def poll(self, slots, *, enabled, focused):
+        self.calls.append((tuple(slots), enabled, focused))
+        return self.readings, self.statuses
+
+    def close(self):
+        self.closes += 1
+
+
+def reading(available=None):
+    return JoystickReading((0, 32767, 65535, 32767, 32767, 32767), 0,
+                           axis_available=available)
+
+
+def poll_params(selected=1 << 4, bindings=None, focused=True):
+    return {"selected": selected, "bindings": [[4, 2, 0]] if bindings is None else bindings,
+            "focused": focused}
+
+
+class NativeDevicesTests(unittest.TestCase):
+    def test_idle_and_unfocused_do_not_read_hardware(self):
+        backend = FakeBackend()
+        devices = NativeDevices(backend=backend)
+        self.assertEqual(backend.calls, [])
+        result = devices.handle("devices_poll", poll_params(focused=False))
+        self.assertIsNone(result["value"])
+        self.assertEqual(result["states"], [])
+        self.assertEqual(backend.calls, [])
+        self.assertEqual(backend.closes, 1)
+        devices.close()
+        self.assertEqual(backend.closes, 1)
+
+    def test_only_selected_bound_slots_are_read(self):
+        backend = FakeBackend({2: reading(), 5: reading()}, {2: "connected", 5: "connected"})
+        devices = NativeDevices(backend=backend)
+        result = devices.handle("devices_poll", poll_params(
+            (1 << 4) | (1 << 5) | 3, [[5, 5, 2], [4, 2, 0]],
+        ))
+        self.assertEqual(backend.calls, [((2, 5), True, True)])
+        self.assertEqual(result, {"value": 0.0, "states": [[4, "connected"], [5, "connected"]]})
+        self.assertIs(type(result["value"]), float)
+        devices.close()
+        self.assertEqual(backend.closes, 1)
+
+    def test_missing_binding_and_unavailable_axis_do_not_supply_partial_values(self):
+        backend = FakeBackend({2: reading((False, True, True, True, True, True))}, {2: "connected"})
+        devices = NativeDevices(backend=backend)
+        result = devices.handle("devices_poll", poll_params((1 << 4) | (1 << 5)))
+        self.assertEqual(result, {"value": None, "states": [[5, "unbound"]]})
+        self.assertEqual(backend.calls, [])
+        backend = FakeBackend({2: reading((False, True, True, True, True, True))}, {2: "connected"})
+        devices = NativeDevices(backend=backend)
+        result = devices.handle("devices_poll", poll_params())
+        self.assertEqual(result, {"value": None, "states": [[4, "axis_unavailable"]]})
+        devices.close()
+
+    def test_test_is_one_read_and_closes_even_on_failure(self):
+        backend = FakeBackend({2: reading()}, {2: "connected"})
+        devices = NativeDevices(backend=backend)
+        result = devices.handle("devices_test", {"index": 4, "slot": 2, "axis": 2, "focused": True})
+        self.assertEqual(result, {"value": 1.0, "states": [[4, "connected"]]})
+        self.assertEqual(backend.calls, [((2,), True, True)])
+        self.assertEqual(backend.closes, 1)
+        backend = FakeBackend({}, {2: "unavailable (private detail)"})
+        devices = NativeDevices(backend=backend)
+        result = devices.handle("devices_test", {"index": 4, "slot": 2, "axis": 0, "focused": True})
+        self.assertEqual(result, {"value": None, "states": [[4, "unavailable"]]})
+        self.assertEqual(backend.closes, 1)
+
+    def test_rejects_unselected_duplicate_and_noninteger_bindings(self):
+        for params in (
+            poll_params(1 << 5),
+            poll_params(1 << 4, [[4, 2, 0], [4, 2, 1]]),
+            poll_params(1 << 4, [[4, True, 0]]),
+            poll_params(1 << 4, [[4, 16, 0]]),
+            poll_params(1 << 4, [[4, 0, 6]]),
+            poll_params(True),
+            {**poll_params(), "extra": 1},
+        ):
+            with self.subTest(params=params):
+                backend = FakeBackend()
+                devices = NativeDevices(backend=backend)
+                with self.assertRaisesRegex(ValueError, "^invalid_device_request$"):
+                    devices.handle("devices_poll", params)
+                self.assertEqual(backend.calls, [])
+                self.assertEqual(backend.closes, 1)
+
+    def test_test_cannot_overlap_poll_or_read_when_unfocused(self):
+        backend = FakeBackend({2: reading()}, {2: "connected"})
+        devices = NativeDevices(backend=backend)
+        devices.handle("devices_poll", poll_params())
+        with self.assertRaises(ValueError):
+            devices.handle("devices_test", {"index": 4, "slot": 2, "axis": 0, "focused": True})
+        self.assertEqual(len(backend.calls), 1)
+        self.assertEqual(backend.closes, 1)
+        backend = FakeBackend()
+        devices = NativeDevices(backend=backend)
+        with self.assertRaises(ValueError):
+            devices.handle("devices_test", {"index": 4, "slot": 2, "axis": 0, "focused": False})
+        self.assertEqual(backend.calls, [])
+
+    def test_unknown_operation_does_not_read(self):
+        backend = FakeBackend()
+        devices = NativeDevices(backend=backend)
+        with self.assertRaises(ValueError):
+            devices.handle("devices_unknown", {})
+        self.assertEqual(backend.calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

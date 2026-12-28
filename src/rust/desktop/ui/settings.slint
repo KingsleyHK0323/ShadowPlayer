@@ -1,0 +1,268 @@
+import { Desk } from "state.slint";
+import { ScrollView, LineEdit } from "std-widgets.slint";
+
+// Shared keyboard-accessible controls for settings and consent.
+// OpenAI-Codex_native111_controlsync
+export component SettingsAction inherits FocusScope {
+    in property <string> caption;
+    in property <bool> available: true;
+    in property <bool> selected: false;
+    in property <bool> primary: false;
+    callback activated();
+    min-height: max(44px, caption-text.preferred-height + 16px);
+    preferred-height: self.min-height;
+    accessible-role: button;
+    accessible-label: root.caption;
+    accessible-description: !root.available ? Desk.tx("Unavailable", "Unavailable", "無法使用", "無法使用", "不可用") : root.selected ? Desk.tx("Selected", "Selected", "已選取", "已選取", "已选择") : "";
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: !root.available ? #182128 : hit.pressed ? #31515a : hit.has-hover ? #223b43 : root.primary && !root.selected ? #8eeaf1 : #182229;
+        border-width: root.has-focus || root.selected ? 2px : 1px;
+        border-color: root.has-focus ? #eef5fa : root.selected ? #8eeaf1 : #354650;
+        border-radius: 5px;
+    }
+    caption-text := Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.caption;
+        color: !root.available ? #81949e : root.primary && !root.selected && !hit.has-hover && !hit.pressed ? #0c1014 : #eef5fa;
+        font-size: 14px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    hit := TouchArea {
+        enabled: root.available;
+        clicked => { root.focus(); root.activated(); }
+    }
+    key-pressed(event) => {
+        if (root.available && (event.text == " " || event.text == Key.Return)) {
+            root.activated();
+            return accept;
+        }
+        return reject;
+    }
+}
+
+export component SettingsText inherits Text {
+    color: #a8bbc5;
+    font-size: 14px;
+    wrap: word-wrap;
+}
+
+export component SettingsHeading inherits Text {
+    color: #eef5fa;
+    font-size: 20px;
+    font-weight: 700;
+    wrap: word-wrap;
+}
+
+export component LanguageChoices inherits VerticalLayout {
+    spacing: 5px;
+    callback chosen();
+    // Apply the visible language immediately before notifying the profile controller.
+    function choose(language: int) {
+        Desk.lang = language;
+        Desk.action("language", "\{language}");
+        root.chosen();
+    }
+    SettingsAction {
+        caption: Desk.tx("English (US)", "English (US)", "英文（美國）", "英文（美國）", "英语（美国）");
+        selected: Desk.lang == 0;
+        available: !Desk.busy;
+        activated => { root.choose(0); }
+    }
+    SettingsAction {
+        caption: Desk.tx("English (UK)", "English (UK)", "英文（英國）", "英文（英國）", "英语（英国）");
+        selected: Desk.lang == 1;
+        available: !Desk.busy;
+        activated => { root.choose(1); }
+    }
+    SettingsAction {
+        caption: Desk.tx("Chinese (Hong Kong)", "Chinese (Hong Kong)", "繁體中文（香港）", "繁體中文（香港）", "繁体中文（香港）");
+        selected: Desk.lang == 2;
+        available: !Desk.busy;
+        activated => { root.choose(2); }
+    }
+    SettingsAction {
+        caption: Desk.tx("Chinese (Taiwan)", "Chinese (Taiwan)", "繁體中文（台灣）", "繁體中文（台灣）", "繁体中文（台湾）");
+        selected: Desk.lang == 3;
+        available: !Desk.busy;
+        activated => { root.choose(3); }
+    }
+    SettingsAction {
+        caption: Desk.tx("Chinese (Simplified)", "Chinese (Simplified)", "簡體中文", "簡體中文", "简体中文");
+        selected: Desk.lang == 4;
+        available: !Desk.busy;
+        activated => { root.choose(4); }
+    }
+}
+
+component RatePreset inherits SettingsAction {
+    in property <int> value;
+    selected: Desk.mode == root.value;
+    activated => { Desk.action("mode", "\{root.value}"); }
+}
+
+export component SettingsPage inherits Rectangle {
+    background: #0c1014;
+    property <string> key-draft: "\{Desk.key-rate}";
+    property <string> full-draft: "\{Desk.full-rate}";
+    property <int> saved-key: Desk.key-rate;
+    property <int> saved-full: Desk.full-rate;
+    changed saved-key => { root.key-draft = "\{root.saved-key}"; }
+    changed saved-full => { root.full-draft = "\{root.saved-full}"; }
+    property <float> key-value: root.key-draft.to-float();
+    property <float> full-value: root.full-draft.to-float();
+    property <bool> valid-rates: root.key-value >= 30 && root.key-value <= 360
+        && root.full-value >= 30 && root.full-value <= root.key-value
+        && root.key-value == (root.key-value as int)
+        && root.full-value == (root.full-value as int)
+        && root.key-draft == "\{root.key-value as int}"
+        && root.full-draft == "\{root.full-value as int}";
+
+    scroll := ScrollView {
+        width: parent.width;
+        height: parent.height;
+        viewport-width: self.width;
+        viewport-height: max(self.height, content.preferred-height);
+        content := VerticalLayout {
+            width: scroll.width - 16px;
+            padding: 16px;
+            spacing: 10px;
+            SettingsHeading { text: Desk.tx("Settings", "Settings", "設定", "設定", "设置"); }
+            SettingsHeading { text: Desk.tx("Language", "Language", "語言", "語言", "语言"); }
+            LanguageChoices {
+                chosen => {
+                    if (Desk.remember-preferences && Desk.profile-ready && !Desk.busy) {
+                        Desk.action("preferences", Desk.preference-payload(true));
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: #26323b; }
+            SettingsHeading { text: Desk.tx("Preference storage", "Preference storage", "偏好設定儲存", "偏好設定儲存", "偏好设置存储"); }
+            SettingsText {
+                text: Desk.tx("Choose whether to remember display preferences for this account. This is separate from notice consent and network permission.", "Choose whether to remember display preferences for this account. This is separate from notice consent and network permission.", "選擇是否為此帳戶記住顯示偏好。此選擇與告示同意及網絡權限分開。", "選擇是否為此帳戶記住顯示偏好。此選擇與告知同意及網路權限分開。", "选择是否为此账户记住显示偏好。此选择与告知同意及网络权限分开。");
+            }
+            SettingsText {
+                text: Desk.remember-preferences
+                    ? Desk.tx("Preference storage: enabled", "Preference storage: enabled", "偏好儲存：已啟用", "偏好儲存：已啟用", "偏好存储：已启用")
+                    : Desk.tx("Preference storage: disabled", "Preference storage: disabled", "偏好儲存：未啟用", "偏好儲存：未啟用", "偏好存储：未启用");
+            }
+            SettingsAction {
+                caption: Desk.tx("Remember preferences", "Remember preferences", "記住偏好設定", "記住偏好設定", "记住偏好设置");
+                available: Desk.profile-ready && !Desk.busy && !Desk.remember-preferences;
+                selected: Desk.remember-preferences;
+                activated => { Desk.action("preferences", Desk.preference-payload(true)); }
+            }
+            SettingsAction {
+                caption: Desk.tx("Stop remembering preferences", "Stop remembering preferences", "停止記住偏好設定", "停止記住偏好設定", "停止记住偏好设置");
+                available: Desk.profile-ready && !Desk.busy && Desk.remember-preferences;
+                selected: !Desk.remember-preferences;
+                activated => { Desk.action("preferences", Desk.preference-payload(false)); }
+            }
+            Rectangle { height: 1px; background: #26323b; }
+            SettingsHeading { text: Desk.tx("Analysis rates", "Analysis rates", "分析速率", "分析速率", "分析速率"); }
+            SettingsText {
+                text: Desk.tx("Choose target rates for key sampling and full-frame analysis. Measured rates are shown separately.", "Choose target rates for key sampling and full-frame analysis. Measured rates are shown separately.", "選擇按鍵取樣及完整影格分析的目標速率。實測速率另行顯示。", "選擇按鍵取樣與完整影格分析的目標速率。實測速率另行顯示。", "选择按键采样和完整帧分析的目标速率。实测速率单独显示。");
+            }
+            SettingsText { text: Desk.tx("Target key sampling", "Target key sampling", "目標按鍵取樣", "目標按鍵取樣", "目标按键采样"); }
+            Text { text: "\{Desk.key-rate} Hz"; color: #eef5fa; }
+            SettingsText { text: Desk.tx("Target full-frame analysis", "Target full-frame analysis", "目標完整影格分析", "目標完整影格分析", "目标完整帧分析"); }
+            Text { text: "\{Desk.full-rate} Hz"; color: #eef5fa; }
+            SettingsText { text: Desk.tx("Measured key sampling", "Measured key sampling", "實測按鍵取樣", "實測按鍵取樣", "实测按键采样"); }
+            Text { text: "\{Desk.actual-key} Hz"; color: #8eeaf1; }
+            SettingsText { text: Desk.tx("Measured full-frame analysis", "Measured full-frame analysis", "實測完整影格分析", "實測完整影格分析", "实测完整帧分析"); }
+            Text { text: "\{Desk.actual-full} Hz"; color: #8eeaf1; }
+            SettingsText { text: Desk.tx("Preset target rates: key / full frame (Hz)", "Preset target rates: key / full frame (Hz)", "預設目標速率：按鍵／完整影格（Hz）", "預設目標速率：按鍵／完整影格（Hz）", "预设目标速率：按键／完整帧（Hz）"); }
+            RatePreset { value: 0; caption: Desk.tx("30 / 30 Hz", "30 / 30 Hz", "30 / 30 Hz", "30 / 30 Hz", "30 / 30 Hz"); }
+            RatePreset { value: 1; caption: Desk.tx("60 / 30 Hz", "60 / 30 Hz", "60 / 30 Hz", "60 / 30 Hz", "60 / 30 Hz"); }
+            RatePreset { value: 2; caption: Desk.tx("90 / 45 Hz", "90 / 45 Hz", "90 / 45 Hz", "90 / 45 Hz", "90 / 45 Hz"); }
+            RatePreset { value: 3; caption: Desk.tx("120 / 60 Hz", "120 / 60 Hz", "120 / 60 Hz", "120 / 60 Hz", "120 / 60 Hz"); }
+            RatePreset { value: 4; caption: Desk.tx("144 / 72 Hz", "144 / 72 Hz", "144 / 72 Hz", "144 / 72 Hz", "144 / 72 Hz"); }
+            RatePreset { value: 5; caption: Desk.tx("240 / 120 Hz", "240 / 120 Hz", "240 / 120 Hz", "240 / 120 Hz", "240 / 120 Hz"); }
+            RatePreset { value: 6; caption: Desk.tx("360 / 180 Hz", "360 / 180 Hz", "360 / 180 Hz", "360 / 180 Hz", "360 / 180 Hz"); }
+            RatePreset { value: 7; caption: Desk.tx("Custom rates", "Custom rates", "自訂速率", "自訂速率", "自定义速率"); }
+            if Desk.mode == 7: VerticalLayout {
+                spacing: 8px;
+                SettingsText { text: Desk.tx("Enter whole numbers from 30 to 360. Full-frame analysis must not exceed key sampling.", "Enter whole numbers from 30 to 360. Full-frame analysis must not exceed key sampling.", "請輸入 30 至 360 的整數。完整影格分析速率不得高於按鍵取樣。", "請輸入 30 至 360 的整數。完整影格分析速率不得高於按鍵取樣。", "请输入 30 至 360 的整数。完整帧分析速率不得高于按键采样。"); }
+                SettingsText { text: Desk.tx("Key sampling (Hz)", "Key sampling (Hz)", "按鍵取樣（Hz）", "按鍵取樣（Hz）", "按键采样（Hz）"); }
+                LineEdit {
+                    text <=> root.key-draft;
+                    accessible-label: Desk.tx("Key sampling in Hz", "Key sampling in Hz", "按鍵取樣頻率（Hz）", "按鍵取樣頻率（Hz）", "按键采样频率（Hz）");
+                }
+                SettingsText { text: Desk.tx("Full-frame analysis (Hz)", "Full-frame analysis (Hz)", "完整影格分析（Hz）", "完整影格分析（Hz）", "完整帧分析（Hz）"); }
+                LineEdit {
+                    text <=> root.full-draft;
+                    accessible-label: Desk.tx("Full-frame analysis in Hz", "Full-frame analysis in Hz", "完整影格分析頻率（Hz）", "完整影格分析頻率（Hz）", "完整帧分析频率（Hz）");
+                }
+                if !root.valid-rates: Text {
+                    text: Desk.tx("Check both rates before applying.", "Check both rates before applying.", "套用前請檢查兩項速率。", "套用前請檢查兩項速率。", "应用前请检查两项速率。");
+                    color: #ffca72;
+                    wrap: word-wrap;
+                }
+                SettingsAction {
+                    caption: Desk.tx("Apply custom rates", "Apply custom rates", "套用自訂速率", "套用自訂速率", "应用自定义速率");
+                    available: root.valid-rates;
+                    activated => { Desk.action("rates", "\{root.key-value as int},\{root.full-value as int}"); }
+                }
+            }
+            Rectangle { height: 1px; background: #26323b; }
+            SettingsHeading { text: Desk.tx("Updates", "Updates", "更新", "更新", "更新"); }
+            SettingsText {
+                text: Desk.tx("Automatic checks require your permission. You can check manually at any time. Downloads and installation require separate confirmation.", "Automatic checks require your permission. You can check manually at any time. Downloads and installation require separate confirmation.", "自動檢查需要你的同意。你可隨時手動檢查。下載及安裝各需另行確認。", "自動檢查需要你的同意。你可隨時手動檢查。下載與安裝須分別確認。", "自动检查需要你的同意。你可随时手动检查。下载和安装须分别确认。");
+            }
+            SettingsText {
+                text: Desk.check-updates ? Desk.tx("Automatic checks: allowed", "Automatic checks: allowed", "自動檢查：已同意", "自動檢查：已同意", "自动检查：已同意") : Desk.tx("Automatic checks: not allowed", "Automatic checks: not allowed", "自動檢查：未同意", "自動檢查：未同意", "自动检查：未同意");
+            }
+            SettingsAction {
+                caption: Desk.tx("Allow automatic checks", "Allow automatic checks", "允許自動檢查", "允許自動檢查", "允许自动检查");
+                selected: Desk.check-updates;
+                activated => { Desk.action("updates", "true"); }
+            }
+            SettingsAction {
+                caption: Desk.tx("Do not allow automatic checks", "Do not allow automatic checks", "不允許自動檢查", "不允許自動檢查", "不允许自动检查");
+                selected: !Desk.check-updates;
+                activated => { Desk.action("updates", "false"); }
+            }
+            SettingsAction {
+                caption: Desk.tx("Check for updates now", "Check for updates now", "立即檢查更新", "立即檢查更新", "立即检查更新");
+                available: !Desk.busy;
+                activated => { Desk.action("check", ""); }
+            }
+            if Desk.has-update || Desk.downloaded: VerticalLayout {
+                spacing: 8px;
+                SettingsText { text: Desk.tx("Update source and checksum", "Update source and checksum", "更新來源與校驗碼", "更新來源與雜湊值", "更新来源与校验值"); }
+                Text { text: Desk.update-info; color: #eef5fa; wrap: word-wrap; }
+                SettingsText {
+                    text: Desk.tx("Review the source and checksum before confirming a download. Starting the verified installer requires a separate confirmation.", "Review the source and checksum before confirming a download. Starting the verified installer requires a separate confirmation.", "確認下載前請檢查來源及校驗碼。啟動已核對的安裝程式須另行確認。", "確認下載前請檢查來源及雜湊值。啟動已核對的安裝程式須另行確認。", "确认下载前请检查来源和校验值。启动已核对的安装程序须另行确认。");
+                }
+                SettingsAction {
+                    caption: Desk.tx("Review download", "Review download", "確認下載資訊", "確認下載資訊", "查看下载信息");
+                    available: Desk.has-update && !Desk.downloaded && !Desk.busy;
+                    activated => { Desk.action("download", ""); }
+                }
+                SettingsAction {
+                    caption: Desk.tx("Review installation", "Review installation", "確認安裝資訊", "確認安裝資訊", "查看安装信息");
+                    available: Desk.downloaded && !Desk.busy;
+                    activated => { Desk.action("install", ""); }
+                }
+            }
+            Rectangle { height: 1px; background: #26323b; }
+            SettingsHeading { text: Desk.tx("Privacy and consent", "Privacy and consent", "私隱與同意", "隱私與同意", "隐私与同意"); }
+            SettingsAction {
+                caption: Desk.tx("Revoke notice consent", "Revoke notice consent", "撤銷告示同意", "撤銷告知同意", "撤销告知同意");
+                available: Desk.profile-ready && !Desk.busy;
+                activated => { Desk.action("forget", ""); }
+            }
+            SettingsText {
+                text: Desk.tx("Revoking consent removes the remembered notice decision and ends this session's consent. Preferences and workspaces are kept.", "Revoking consent removes the remembered notice decision and ends this session's consent. Preferences and workspaces are kept.", "撤銷同意會移除記住的告示決定，並結束本次同意。偏好設定與工作區會保留。", "撤銷同意會移除記住的告知決定，並結束本次同意。偏好設定與工作區會保留。", "撤销同意会移除记住的告知决定，并结束本次同意。偏好设置和工作区会保留。");
+            }
+            SettingsHeading { text: Desk.tx("AI assist", "AI assist", "AI 輔助", "AI 輔助", "AI 辅助"); }
+            SettingsText { text: Desk.tx("Coming soon", "Coming soon", "即將推出", "即將推出", "即将推出"); }
+        }
+    }
+}

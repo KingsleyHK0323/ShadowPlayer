@@ -21,3 +21,5 @@ obj/
 
 # OpenAI-Codex_GitHubREPOManager01
 /src/rust/frame_grid/target/
+# OpenAI-Codex_GitHubREPOManager02: Native desktop build output.
+/src/rust/desktop/target/
