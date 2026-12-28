@@ -411,10 +411,18 @@ class ReleaseDataTests(unittest.TestCase):
             with self.subTest(incomplete=incomplete["id"]):
                 result = _build(200, incomplete, [incomplete], {tag: sums})
                 self.assertNotIn("linuxAssets", json.loads(result["version.json"]))
+        # OpenAI-Codex_SourceCode03: Reject malformed metadata before checking the pin.
         for field, value in (
-            ("state", "open"), ("size", True), ("size", 36046960.0),
-            ("digest", "sha256:" + "0" * 64), ("digest", "invalid"),
+            ("size", True), ("size", 36046960.0), ("size", 0), ("digest", "invalid"),
             ("browser_download_url", "https://example.invalid/file"),
+        ):
+            changed = {**record["assets"][3], field: value}
+            altered = {**record, "assets": [*record["assets"][:3], changed, *record["assets"][4:]]}
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(release_data.ReleaseDataError):
+                    _build(200, altered, [altered], {tag: sums})
+        for field, value in (
+            ("state", "open"), ("size", 36046961), ("digest", "sha256:" + "0" * 64),
             ("name", "ShadowPlayer_other.deb"),
         ):
             changed = {**record["assets"][3], field: value}

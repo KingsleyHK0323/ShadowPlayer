@@ -215,13 +215,7 @@ def _build_assets(
         if type(asset_id) is int:
             seen_ids.add(asset_id)
         seen_names.add(name)
-        # OpenAI-Codex_SourceCode03: Linux metadata is checked as an indivisible group.
-        linux_name = name in {item["name"] for item in SNAPSHOT_110_LINUX_RELEASE["linuxAssets"]}
-        if tag == SNAPSHOT_110_TAG and (
-            linux_name or name.lower().endswith((".deb", ".tar.gz"))
-            or ("linux" in name.lower() and name.lower().endswith(".txt"))
-        ):
-            continue
+        # OpenAI-Codex_SourceCode03: Validate every asset before comparing the Linux pin.
         metadata = _asset_metadata(raw, tag, name)
         if name not in kinds:
             if name.lower().endswith((".exe", ".msi")):
