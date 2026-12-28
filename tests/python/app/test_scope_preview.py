@@ -15115,6 +15115,7 @@ class VisualKeyboardInputCallbackTests(unittest.TestCase):
         value = [65]
         namespace = {
             "root": root,
+            "signal_analysis_job": None,
             "cancel_visual_mouse_click": Mock(),
             "visual_mouse_strength_var": SimpleNamespace(
                 set=lambda new_value: value.__setitem__(0, new_value),
@@ -15134,6 +15135,56 @@ class VisualKeyboardInputCallbackTests(unittest.TestCase):
         namespace["handle_focus_loss"](SimpleNamespace(widget=root))
         namespace["cancel_visual_mouse_click"].assert_called_once_with()
         self.assertEqual(value[0], 0)
+
+    def test_signal_analysis_focus_check_waits_for_idle_and_keeps_job_identity(self):
+        # OpenAI-Codex_SourceCode01: exercise the extracted focus callbacks.
+        tree = ast.parse(inspect.getsource(scope_module.main))
+        names = ("check_signal_analysis_focus", "handle_focus_loss")
+        functions = {node.name: node for node in ast.walk(tree)
+                     if isinstance(node, ast.FunctionDef) and node.name in names}
+        self.assertEqual(set(functions), set(names))
+        pending, focused = [], [object()]
+        root = SimpleNamespace(after_idle=pending.append, focus_displayof=Mock(side_effect=lambda: focused[0]))
+        first, second, third = object(), object(), object()
+        namespace = {
+            "root": root,
+            "signal_analysis_job": first,
+            "_signal_analysis_focus_is_current": scope_module._signal_analysis_focus_is_current,
+            "practice_run": None,
+            "one_direction_focus_handoff": [False],
+            "active_page": "monitor",
+            "preview_running": False,
+            "frame": None,
+        }
+        cancel = Mock(side_effect=lambda: namespace.__setitem__("signal_analysis_job", None))
+        namespace["cancel_signal_analysis"] = cancel
+        exec(compile(ast.Module(body=[functions[name] for name in names], type_ignores=[]),
+                     "<synthetic signal focus callbacks>", "exec"), namespace)
+        on_focus = namespace["handle_focus_loss"]
+        event = SimpleNamespace(widget=object())
+        on_focus(event)
+        root.focus_displayof.assert_not_called()
+        cancel.assert_not_called()
+        self.assertEqual(len(pending), 1)
+        pending.pop(0)()
+        root.focus_displayof.assert_called_once_with()
+        cancel.assert_not_called()
+        self.assertIs(namespace["signal_analysis_job"], first)
+
+        focused[0] = None
+        on_focus(event)
+        cancel.assert_not_called()
+        pending.pop(0)()
+        cancel.assert_called_once_with()
+        self.assertIsNone(namespace["signal_analysis_job"])
+
+        cancel.reset_mock()
+        namespace["signal_analysis_job"] = second
+        on_focus(event)
+        namespace["signal_analysis_job"] = third
+        pending.pop(0)()
+        cancel.assert_not_called()
+        self.assertIs(namespace["signal_analysis_job"], third)
 
 class HistoricalPreSendFailureClassificationTests(unittest.TestCase):
     def test_stale_worker_preflight_has_its_own_failure_code(self):

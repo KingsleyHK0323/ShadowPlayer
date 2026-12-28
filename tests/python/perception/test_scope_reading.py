@@ -1,5 +1,6 @@
 """Offline synthetic checks for bounded local image summaries. OpenAI-Codex_beta_reading. OpenAI-Codex."""
 
+from contextlib import ExitStack, closing
 from dataclasses import FrozenInstanceError, fields
 from io import BytesIO
 from pathlib import Path
@@ -32,6 +33,67 @@ try:
     from PIL import Image, PngImagePlugin
 except ImportError:
     Image = PngImagePlugin = None
+
+
+def _legacy_visible_rgb(image, masks):
+    """Independent pixel-copy, black-mask and black-background reference."""
+    with ExitStack() as owned:
+        source = owned.enter_context(closing(image.copy()))
+        rgba = owned.enter_context(closing(source.convert("RGBA")))
+        pixels = bytearray(rgba.tobytes())
+        for offset in range(0, len(pixels), 4):
+            if pixels[offset + 3] == 0:
+                pixels[offset:offset + 3] = b"\x00\x00\x00"
+        clean = owned.enter_context(closing(Image.frombytes("RGBA", rgba.size, bytes(pixels))))
+        for box in masks:
+            clean.paste((0, 0, 0, 255), box)
+        black = owned.enter_context(closing(Image.new("RGBA", rgba.size, (0, 0, 0, 255))))
+        composite = owned.enter_context(closing(Image.alpha_composite(black, clean)))
+        return composite.convert("RGB")
+
+
+def _legacy_summary_from_rgb(before, after, masks, rows, columns, threshold):
+    """Compute the old cell statistics directly from synthetic RGB pixels."""
+    width, height = before.size
+    positions = [(x, y) for y in range(height) for x in range(width)]
+    visible = bytes(
+        0 if any(x0 <= x < x1 and y0 <= y < y1 for x0, y0, x1, y1 in masks) else 255
+        for x, y in positions
+    )
+    delta = bytes(
+        max(abs(a - b) for a, b in zip(before.getpixel(pos), after.getpixel(pos)))
+        for pos in positions
+    )
+    visible_count = visible.count(255)
+    if not visible_count:
+        raise ValueError("The compared frame is fully masked")
+    rows, columns = min(rows, height), min(columns, width)
+    regions, changed_total, intensity_total = [], 0, 0.0
+    for row in range(rows):
+        y0, y1 = row * height // rows, (row + 1) * height // rows
+        for column in range(columns):
+            x0, x1 = column * width // columns, (column + 1) * width // columns
+            values = [
+                delta[y * width + x] for y in range(y0, y1) for x in range(x0, x1)
+                if visible[y * width + x] == 255
+            ]
+            if not values:
+                continue
+            changed = sum(value > threshold for value in values)
+            mean = (sum(values) / len(values)) / 255.0
+            intensity_total += mean * len(values)
+            if changed:
+                changed_total += changed
+                regions.append(RegionChange(
+                    row, column, x0, y0, x1, y1, changed / len(values), mean,
+                    changed, len(values),
+                ))
+    return (
+        FrameSummary(width, height, True, rows, columns, changed_total / visible_count,
+                     intensity_total / visible_count, tuple(regions), visible_count,
+                     changed_total, width * height - visible_count, threshold),
+        delta, visible,
+    )
 
 
 @unittest.skipIf(Image is None, "Pixel checks require Pillow")
@@ -543,6 +605,147 @@ class ScopeReadingTests(unittest.TestCase):
             summarize_frame_changes(before, after)
         before.close()
         after.close()
+
+    @staticmethod
+    def _summary_pair(owned, case):
+        size = (9, 7)
+        mode = "P" if case.startswith("P-") else "RGB" if case == "RGB-tRNS" else case
+        before = owned.enter_context(closing(Image.new(mode, size)))
+        after = owned.enter_context(closing(Image.new(mode, size)))
+        alpha = (0, 1, 127, 128, 254, 255)
+        steps = (11, 12, 13, 0, 254, 255)
+        if mode == "P":
+            palette = [value for i in range(256) for value in (i, i * 37 % 256, i * 73 % 256)]
+            for image in (before, after):
+                image.putpalette(palette)
+                image.info["transparency"] = 0 if case == "P-index" else bytes(alpha)
+        if case == "RGB-tRNS":
+            before.info["transparency"] = after.info["transparency"] = (0, 0, 0)
+        for i in range(size[0] * size[1]):
+            point = (i % size[0], i // size[0])
+            value, step = i * 13 % 220, steps[i % len(steps)]
+            other = (value + step) % 256
+            if mode == "P":
+                first, second = i % 6, (i + 1) % 6
+            elif mode == "L":
+                first, second = value, other
+            elif mode == "LA":
+                first, second = (value, alpha[i % 6]), (other, alpha[(i + 2) % 6])
+            else:
+                first, second = (value, value * 3 % 256, value * 7 % 256), (
+                    other, value * 3 % 256, value * 7 % 256,
+                )
+                if mode == "RGBA":
+                    first += (alpha[i % 6],)
+                    second += (alpha[(i + 2) % 6],)
+            before.putpixel(point, first)
+            after.putpixel(point, second)
+        exif = Image.Exif()
+        exif[0x010E] = "synthetic-exif-sentinel"
+        for image in (before, after):
+            image.info["exif"] = exif.tobytes()
+            image.info["comment"] = "synthetic-metadata-sentinel"
+            image.info["icc_profile"] = b"synthetic-profile-sentinel"
+        return before, after
+
+    def test_summary_matches_independent_legacy_pixels_and_fallback(self):
+        from unittest.mock import patch
+        from shadowplayer_worker.perception import scope_reading
+
+        # OpenAI-Codex_SourceCode05: isolate the bridge; no native library is loaded here.
+        for case in ("RGB", "P-index", "P-alpha", "RGB-tRNS", "L", "LA", "RGBA"):
+            with self.subTest(mode=case), ExitStack() as owned:
+                before, after = self._summary_pair(owned, case)
+                snapshots = tuple(
+                    (image.mode, image.tobytes(), dict(image.info), image.getpalette())
+                    for image in (before, after)
+                )
+                for masks in ((), ((0, 0, 2, 2), (1, 1, 4, 3), (8, 4, 9, 7))):
+                    with self.subTest(masks=masks), ExitStack() as images:
+                        old = [
+                            images.enter_context(closing(_legacy_visible_rgb(image, masks)))
+                            for image in (before, after)
+                        ]
+                        for image, expected in zip((before, after), old):
+                            actual = images.enter_context(
+                                closing(scope_reading._summary_visible_rgb(image, masks)),
+                            )
+                            self.assertEqual(actual.mode, "RGB")
+                            self.assertEqual(actual.tobytes(), expected.tobytes())
+                            self.assertEqual(actual.info, {})
+                            self.assertEqual(dict(actual.getexif()), {})
+                        for threshold in (0, 12, 254):
+                            expected, delta, visible = _legacy_summary_from_rgb(
+                                *old, masks, 3, 4, threshold,
+                            )
+                            options = dict(grid_rows=3, grid_columns=4,
+                                           threshold=threshold, masks=masks)
+                            with (patch.object(scope_reading.frame_grid_native, "native_available",
+                                               return_value=False) as available,
+                                  patch.object(scope_reading.frame_grid_native, "grid_counts",
+                                               return_value=None) as bridge):
+                                self.assertEqual(summarize_frame_changes(before, after, **options),
+                                                 expected)
+                                bridge.assert_not_called()
+                                available.return_value = True
+                                self.assertEqual(summarize_frame_changes(before, after, **options),
+                                                 expected)
+                                bridge.assert_called_once_with(
+                                    delta, visible, 9, 7, 3, 4, threshold,
+                                )
+                for image, snapshot in zip((before, after), snapshots):
+                    self.assertEqual(
+                        (image.mode, image.tobytes(), dict(image.info), image.getpalette()),
+                        snapshot,
+                    )
+
+    def test_summary_closes_first_temporary_when_second_is_rejected(self):
+        from unittest.mock import patch
+        from shadowplayer_worker.perception import scope_reading
+
+        # OpenAI-Codex_SourceCode05: track the returned temporary, not the input.
+        with ExitStack() as owned:
+            before, after = self._summary_pair(owned, "RGBA")
+            original_pixels = before.tobytes(), after.tobytes()
+            convert = scope_reading._summary_visible_rgb
+            temporaries = []
+
+            def reject_second(image, masks):
+                if image is after:
+                    raise ValueError("synthetic second frame rejection")
+                self.assertIs(image, before)
+                temporary = owned.enter_context(closing(convert(image, masks)))
+                self.assertIsNot(temporary, before)
+                self.assertIsNot(temporary, after)
+                self.assertEqual(temporary.mode, "RGB")
+                temporaries.append(temporary)
+                return temporary
+
+            with (patch.object(scope_reading, "_summary_visible_rgb", side_effect=reject_second) as rgb,
+                  patch.object(scope_reading.frame_grid_native, "native_available") as available):
+                with self.assertRaisesRegex(ValueError, "synthetic second frame rejection"):
+                    summarize_frame_changes(before, after)
+                self.assertEqual(rgb.call_count, 2)
+                available.assert_not_called()
+            self.assertEqual(len(temporaries), 1)
+            with self.assertRaises(ValueError):
+                temporaries[0].getpixel((0, 0))
+            self.assertEqual((before.tobytes(), after.tobytes()), original_pixels)
+
+    def test_fully_masked_summary_rejects_before_bridge(self):
+        from unittest.mock import patch
+        from shadowplayer_worker.perception import scope_reading
+
+        with ExitStack() as owned:
+            before, after = self._summary_pair(owned, "RGBA")
+            with (patch.object(scope_reading.frame_grid_native, "native_available",
+                               return_value=True) as available,
+                  patch.object(scope_reading.frame_grid_native, "grid_counts") as bridge):
+                for previous in (None, before):
+                    with self.assertRaisesRegex(ValueError, "fully masked"):
+                        summarize_frame_changes(previous, after, masks=((0, 0, 9, 7),))
+                available.assert_not_called()
+                bridge.assert_not_called()
 
     def test_native_grid_uses_only_masked_composited_differences(self):
         from unittest.mock import patch

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
@@ -998,6 +999,38 @@ def prepare_masked_png(
         current.close()
 
 
+# OpenAI-Codex_SourceCode04: Summary-only conversion keeps metadata out of the result.
+def _summary_visible_rgb(image, masks):
+    """Return the masked, black-composited RGB pixels used by frame summaries."""
+    Image = _pillow_image_module()
+    rgb = None
+    try:
+        with ExitStack() as cleanup:
+            source = image
+            if image.mode in ("P", "PA"):
+                # Palette transparency conversion can update the source palette.
+                source = image.copy()
+                cleanup.callback(source.close)
+            rgba = source.convert("RGBA")
+            if rgba is source:
+                rgba = source.copy()
+            cleanup.callback(rgba.close)
+            # Decode palette and color-key transparency before discarding info.
+            rgba.info = {}
+            _apply_black_masks(rgba, masks, image.size)
+            background = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
+            cleanup.callback(background.close)
+            composited = Image.alpha_composite(background, rgba)
+            cleanup.callback(composited.close)
+            rgb = composited.convert("RGB")
+            rgb.info = {}
+        return rgb
+    except BaseException:
+        if rgb is not None:
+            rgb.close()
+        raise
+
+
 def _visible_rgb(image):
     """Composite alpha on black so RGB hidden beneath zero alpha cannot affect diffs."""
     Image = _pillow_image_module()
@@ -1111,14 +1144,10 @@ def summarize_frame_changes(
     if (previous_width, previous_height) != (width, height):
         raise ValueError("The previous and current frame dimensions must match")
 
-    before_source = _pixel_only_rgba(previous)
-    after_source = _pixel_only_rgba(current)
-    before = after = difference = max_channel_difference = visible_mask = None
+    before = _summary_visible_rgb(previous, masks)
+    after = difference = max_channel_difference = visible_mask = None
     try:
-        _apply_black_masks(before_source, masks, (width, height))
-        _apply_black_masks(after_source, masks, (width, height))
-        before = _visible_rgb(before_source)
-        after = _visible_rgb(after_source)
+        after = _summary_visible_rgb(current, masks)
         difference = ImageChops.difference(before, after)
         red, green, blue = difference.split()
         red_green = None
@@ -1203,8 +1232,6 @@ def summarize_frame_changes(
             tuple(regions), visible_pixels, changed_pixels, mask_area, threshold,
         )
     finally:
-        before_source.close()
-        after_source.close()
         for image in (before, after, difference, max_channel_difference, visible_mask):
             if image is not None:
                 image.close()

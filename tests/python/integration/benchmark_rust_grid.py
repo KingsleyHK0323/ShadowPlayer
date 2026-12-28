@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from shadowplayer_worker.perception import frame_grid_native
+from shadowplayer_worker.perception import frame_grid_native, scope_reading
 from shadowplayer_worker.perception.scope_reading import summarize_frame_changes
 
 
@@ -266,6 +266,77 @@ def stage_diagnostics(deadline):
         print(line)
 
 
+def legacy_summary_visible_rgb(image, masks):
+    """Reproduce the previous local summary preparation only."""
+    source = scope_reading._pixel_only_rgba(image)
+    try:
+        scope_reading._apply_black_masks(source, masks, image.size)
+        return scope_reading._visible_rgb(source)
+    finally:
+        source.close()
+
+
+def preprocess_diagnostics(deadline):
+    """Compare preparation helpers with the same native library and frames."""
+    direct = getattr(scope_reading, "_summary_visible_rgb", None)
+    require(callable(direct), "Summary preparation helper unavailable")
+    helpers = {"legacy": legacy_summary_visible_rgb, "direct": direct}
+    cases = (("default", 1920, 1080, 8, 8), ("masked", *MEMORY_CASE))
+    require(all(case in CASES for case in cases), "Unknown preparation profile")
+    lines = []
+    for profile, width, height, rows, columns in cases:
+        check_deadline(deadline)
+        before, after = make_frames(width, height)
+        try:
+            options = None if profile == "default" else options_for(width, height, rows, columns)
+            reference = None
+            for helper in helpers.values():
+                check_deadline(deadline)
+                with patch.object(scope_reading, "_summary_visible_rgb", new=helper):
+                    result = check_backend(before, after, options, "rust")
+                check_deadline(deadline)
+                if reference is None:
+                    reference = result
+                else:
+                    require(result == reference, "Preparation warm-up mismatch")
+            require(reference is not None and reference.baseline_available is True,
+                    "Missing preparation baseline")
+            require((reference.grid_rows, reference.grid_columns, reference.threshold)
+                    == (rows, columns, 12 if profile == "default" else 32),
+                    "Preparation profile parameters mismatch")
+            require((reference.masked_pixels == 0) == (profile == "default"),
+                    "Preparation profile masking mismatch")
+            samples = {name: [] for name in helpers}
+            for index in range(SAMPLES):
+                order = ("legacy", "direct") if index % 2 == 0 else ("direct", "legacy")
+                for name in order:
+                    check_deadline(deadline)
+                    # Patch setup and result validation are outside the timed call.
+                    with patch.object(scope_reading, "_summary_visible_rgb", new=helpers[name]):
+                        result, elapsed = measure(before, after, options, "rust")
+                    check_deadline(deadline)
+                    require(result == reference, "Preparation result mismatch")
+                    samples[name].append(elapsed)
+            for name, measurements in samples.items():
+                require(len(measurements) == SAMPLES, "Preparation sample count mismatch")
+                ordered = sorted(measurements)
+                p95 = ordered[math.ceil(0.95 * len(ordered)) - 1]
+                lines.append(
+                    f"RUST_GRID_PREPROCESS profile={profile} backend=rust prep={name} "
+                    f"n={len(ordered)} width={width} height={height} rows={rows} "
+                    f"columns={columns} p50_ms={statistics.median(ordered):.3f} "
+                    f"p95_ms={p95:.3f}"
+                )
+        finally:
+            before.close()
+            after.close()
+    check_deadline(deadline)
+    for line in lines:
+        print(line)
+
+
+# Signature: OpenAI-Codex_SourceCode02
+
 def process_peak_bytes():
     if sys.platform.startswith("linux"):
         import resource
@@ -365,6 +436,7 @@ def run_benchmark():
     for line in lines:
         print(line)
     stage_diagnostics(deadline)
+    preprocess_diagnostics(deadline)
 
 
 if __name__ == "__main__":
