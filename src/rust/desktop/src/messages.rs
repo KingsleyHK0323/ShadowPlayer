@@ -1,6 +1,7 @@
 //! Five display languages for the native desktop. OpenAI-Codex_Prefs.
 //! OpenAI-Codex_native111_disclosure.
 //! OpenAI-Codex_ProfileLocale.
+//! OpenAI-Codex_UpdateSuccess.
 
 use slint::SharedString;
 
@@ -17,7 +18,7 @@ pub fn tr(lang: i32, us: &str, gb: &str, hk: &str, tw: &str, cn: &str) -> Shared
 
 // OpenAI-Codex_ProfileLocale: retain message identity until the current language is rendered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProfileMessage { Manual, Unverified, Checking, NoUpdates, Expired, Cancelled }
+pub enum ProfileMessage { Manual, Unverified, Checking, NoUpdates, Expired, Cancelled, InstallStarted }
 
 pub fn profile_status(lang: i32, message: ProfileMessage) -> SharedString {
     match message {
@@ -41,6 +42,12 @@ pub fn profile_status(lang: i32, message: ProfileMessage) -> SharedString {
                     "待確認操作或更新工作階段已逾時。請重新檢查並開始操作。",
                     "待確認操作或更新工作階段已逾時。請重新檢查並開始操作。",
                     "待确认操作或更新会话已超时。请重新检查并开始操作。"),
+        ProfileMessage::InstallStarted => tr(lang,
+                    "The system installer has started. Follow the system prompts to finish. Installation has not been confirmed.",
+                    "The system installer has started. Follow the system prompts to finish. Installation has not been confirmed.",
+                    "已啟動系統安裝程式。請按系統提示完成。尚未確認安裝成功。",
+                    "已啟動系統安裝程式。請依照系統提示完成。尚未確認安裝成功。",
+                    "已启动系统安装程序。请按系统提示完成。尚未确认安装成功。"),
         ProfileMessage::Cancelled => tr(lang, "The pending action was canceled after leaving the page.",
                     "The pending action was canceled after leaving the page.",
                     "已離開頁面，待處理操作已取消。", "已離開頁面，待處理操作已取消。",
@@ -103,7 +110,7 @@ mod tests {
     #[test]
     fn profile_messages_and_notice_use_current_language() {
         let messages = [ProfileMessage::Manual, ProfileMessage::Unverified, ProfileMessage::Checking,
-            ProfileMessage::NoUpdates, ProfileMessage::Expired, ProfileMessage::Cancelled];
+            ProfileMessage::NoUpdates, ProfileMessage::Expired, ProfileMessage::Cancelled, ProfileMessage::InstallStarted];
         for message in messages {
             for lang in 0..=4 {
                 assert!(!profile_status(lang, message).is_empty());

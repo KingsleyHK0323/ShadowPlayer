@@ -41,11 +41,15 @@ def directory_identity(path: Path) -> tuple[int, int]:
     return info.st_dev, info.st_ino
 
 
-def file_identity(info: os.stat_result, expected_size: int | None = None) -> tuple[int, ...]:
+def file_identity(info: os.stat_result, expected_size: int | None = None, *, windows: bool | None = None) -> tuple[int, ...]:
     require(stat.S_ISREG(info.st_mode) and not is_reparse(info) and info.st_nlink == 1
             and 0 < info.st_size <= MAX_PPM_BYTES + 65536, "Linked or invalid evidence file")
     require(expected_size is None or info.st_size == expected_size, "Invalid evidence file size")
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    # OpenAI-Codex_WinProbeClock
+    if windows is None:
+        windows = os.name == "nt"
+    clock = getattr(info, "st_birthtime_ns", info.st_ctime_ns) if windows else info.st_ctime_ns
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, clock
 
 
 def window_contract(width: int, height: int, wide: int) -> bool:
@@ -79,9 +83,12 @@ def read_snapshot(path: Path, wide: int) -> tuple[bytes, int, int, tuple[int, ..
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(path, flags)
     with os.fdopen(descriptor, "rb") as stream:
-        require(file_identity(os.fstat(stream.fileno())) == identity, "Evidence file changed")
+        opened = os.fstat(stream.fileno())
+        require(file_identity(opened) == identity, "Evidence file changed")
         data = stream.read(MAX_PPM_BYTES + 1)
-        require(file_identity(os.fstat(stream.fileno())) == identity, "Evidence file changed")
+        finished = os.fstat(stream.fileno())
+        require(file_identity(finished) == identity and
+                finished.st_ctime_ns == opened.st_ctime_ns, "Evidence file changed")
     require(file_identity(path.lstat()) == identity and len(data) == identity[2]
             and len(data) <= MAX_PPM_BYTES, "Evidence file changed")
     parts = data.split(b"\n", 3)

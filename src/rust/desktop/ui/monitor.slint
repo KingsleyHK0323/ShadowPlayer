@@ -551,7 +551,7 @@ export component MonitorPage inherits Rectangle {
                                 capture-once => { root.capture-single-frame(); }
                             }
                             if Desk.visual-dirty : Text {
-                                text: Desk.tx("Visual samples are not saved. Export separately before closing. No actions are recorded.", "Visual samples are not saved. Export separately before closing. No actions are recorded.", "視覺樣本尚未儲存。關閉前請另行匯出。不會記錄動作。", "視覺樣本尚未儲存。關閉前請另行匯出。不會記錄動作。", "视觉样本尚未保存。关闭前请另行导出。不会记录动作。");
+                                text: Desk.tx("Unexported labels and confirmed directions are lost on close. Export a ZIP to keep them. Visual labels are not sent to the game.", "Unexported labels and confirmed directions are lost on close. Export a ZIP to keep them. Visual labels are not sent to the game.", "未匯出的標籤與已確認方向會在關閉時遺失。關閉前請另行匯出 ZIP 保留。視覺標籤不會傳送至遊戲。", "未匯出的標籤與已確認方向會在關閉時遺失。關閉前請另外匯出 ZIP 保留。視覺標籤不會傳送至遊戲。", "未导出的标签和已确认方向会在关闭时丢失。关闭前请单独导出 ZIP 保留。视觉标签不会发送至游戏。"); // OpenAI-Codex_VS_Designer01
                                 color: #ffce8d;
                                 font-size: 14px;
                                 wrap: word-wrap;

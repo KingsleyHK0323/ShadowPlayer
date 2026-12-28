@@ -592,7 +592,23 @@ export component PracticePage inherits Rectangle {
         root.canvas-direction = "0";
         root.publish-input();
     }
-    changed input-enabled => { if (!root.input-enabled) { root.release-input(); } }
+    // Focus once when teaching actually starts or resumes with keyboard input.
+    property <bool> teaching-keyboard-active: root.teaching && Desk.running && !Desk.paused && root.selected(0);
+    property <bool> arena-focus-pending: false;
+    function focus-arena-on-start() {
+        if (root.arena-focus-pending && root.teaching-keyboard-active && root.input-enabled && !Desk.confirming && !Desk.busy) {
+            root.arena-focus-pending = false;
+            arena-focus.focus();
+        }
+    }
+    changed teaching-keyboard-active => {
+        root.arena-focus-pending = root.teaching-keyboard-active;
+        root.focus-arena-on-start();
+    }
+    changed input-enabled => {
+        if (!root.input-enabled) { root.release-input(); }
+        else { root.focus-arena-on-start(); }
+    }
     changed teaching => { root.release-input(); root.inputs-open = false; }
     property <bool> operation-active: Desk.running || Desk.paused;
     changed operation-active => {
@@ -604,13 +620,10 @@ export component PracticePage inherits Rectangle {
         root.advanced-open = false;
         root.release-input();
         Desk.action("teach", "");
-        if (root.selected(0) && !Desk.confirming) { arena-focus.focus(); }
     }
     function toggle-pause() {
-        let was-paused = Desk.paused;
         root.release-input();
         Desk.action("pause", "");
-        if (was-paused && root.teaching && root.selected(0) && !Desk.confirming) { arena-focus.focus(); }
     }
     // The play area stays in view while secondary device settings scroll.
     VerticalLayout {
@@ -639,7 +652,7 @@ export component PracticePage inherits Rectangle {
                 color: #a8bbc5;
                 font-size: 15px;
                 font-weight: 600;
-                vertical-alignment: center;
+                vertical-alignment: TextVerticalAlignment.center;
                 wrap: word-wrap;
             }
         }
@@ -845,7 +858,7 @@ export component PracticePage inherits Rectangle {
                             wrap: word-wrap;
                         }
                         Text {
-                            text: Desk.tx("Mouse and touchpad share one input. Pointer controls cannot identify the physical source.", "Mouse and touchpad share one input. Pointer controls cannot identify the physical source.", "滑鼠與觸控板共用輸入。畫面指標控制無法辨識實體來源。", "滑鼠與觸控板共用輸入。畫面指標控制無法辨識實體來源。", "鼠标与触控板共用输入。屏幕指针控制无法识别实体来源。");
+                            text: Desk.tx("Select the input that sends your movement. Mouse and touchpad share the system pointer. If the system does not recognize the pen, select Mouse / touchpad.", "Select the input that sends your movement. Mouse and touchpad share the system pointer. If the system does not recognize the pen, select Mouse / touchpad.", "請選擇實際傳送移動的輸入。滑鼠與觸控板共用系統指標。系統未識別為筆時，請選滑鼠／觸控板。", "請選擇實際傳送移動的輸入。滑鼠與觸控板共用系統指標。系統未識別為筆時，請選滑鼠／觸控板。", "请选择实际发送移动的输入。鼠标与触控板共用系统指针。系统未识别为笔时，请选鼠标／触控板。");
                             color: #a8bbc5;
                             font-size: 14px;
                             wrap: word-wrap;
@@ -1194,3 +1207,5 @@ export component PracticePage inherits Rectangle {
 }
 // OpenAI-Codex_VS_Designer01
 // OpenAI-Codex_PracticeStart
+// OpenAI-Codex_PracticeAlignment
+// OpenAI-Codex_JourneyFocus

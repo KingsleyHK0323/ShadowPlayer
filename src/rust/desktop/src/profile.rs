@@ -1,5 +1,6 @@
 //! Native profile and update consent controller. OpenAI-Codex_Prefs.
 //! OpenAI-Codex_UpdateController
+//! OpenAI-Codex_UpdateSuccess.
 //! OpenAI-Codex_ProfileLocale
 
 use crate::messages::{self, tr};
@@ -543,6 +544,20 @@ impl Profile {
 
     fn offer_current(&self) -> bool {
         self.offer.is_some() && self.offer_stamp.as_ref().is_some_and(|stamp| self.stamp().as_ref() == Some(stamp))
+    }
+
+    // OpenAI-Codex_UpdateSuccess: a receipt confirms launch only, never installation.
+    fn finish_install(&mut self, value: &Value, current: bool) {
+        let binding = self.update_binding.take();
+        let valid = current && binding.as_ref().is_some_and(|b|
+            self.offer.as_ref() == Some(b) && self.verified_offer.as_ref() == Some(b))
+            && fields(value, 1) && exact_bool(value, "started") == Some(true);
+        if valid {
+            self.set_message(Some(messages::ProfileMessage::InstallStarted));
+        } else {
+            self.fail();
+        }
+        self.clear_offer();
     }
 
     fn fail(&mut self) {
@@ -1146,12 +1161,8 @@ impl Profile {
                     }
                 }
                 Pending::Install => {
-                    let binding = self.update_binding.take();
-                    let valid = self.offer_current() && binding.as_ref().is_some_and(|b|
-                        self.offer.as_ref() == Some(b) && self.verified_offer.as_ref() == Some(b))
-                        && fields(&value, 1) && exact_bool(&value, "started") == Some(true);
-                    if !valid { self.fail(); }
-                    self.clear_offer();
+                    let current = self.offer_current();
+                    self.finish_install(&value, current);
                 }
             }
         }
@@ -1269,6 +1280,75 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // OpenAI-Codex_UpdateSuccess: exercise the same receipt consumer used by tick.
+    fn install_fixture() -> Profile {
+        let offer = Offer {
+            version: "1.2.0".into(), url: "test-offer".into(),
+            sha256: "a".repeat(64), bytes: 123, manual_only: false,
+        };
+        Profile {
+            offer: Some(offer.clone()), update_binding: Some(offer.clone()),
+            verified_offer: Some(offer), available: true, downloaded: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn install_receipt_requires_exact_current_verified_binding() {
+        for value in [
+            json!({}), json!({"started": false}), json!({"started": 1}),
+            json!({"started": "true"}), json!({"started": true, "extra": 1}), Value::Null,
+        ] {
+            let mut profile = install_fixture();
+            profile.finish_install(&value, true);
+            assert_eq!(profile.status_message, Some(messages::ProfileMessage::Unverified));
+            assert!(profile.offer.is_none() && profile.update_binding.is_none()
+                && profile.verified_offer.is_none() && !profile.downloaded);
+        }
+        for mismatch in 0..5 {
+            let mut profile = install_fixture();
+            match mismatch {
+                0 => profile.update_binding = None,
+                1 => profile.offer = None,
+                2 => profile.verified_offer = None,
+                3 => profile.verified_offer.as_mut().unwrap().sha256 = "b".repeat(64),
+                _ => profile.update_binding.as_mut().unwrap().version = "1.3.0".into(),
+            }
+            profile.finish_install(&json!({"started": true}), true);
+            assert_eq!(profile.status_message, Some(messages::ProfileMessage::Unverified));
+        }
+        let mut expired = install_fixture();
+        expired.finish_install(&json!({"started": true}), false);
+        assert_eq!(expired.status_message, Some(messages::ProfileMessage::Unverified));
+
+        let mut profile = install_fixture();
+        profile.finish_install(&json!({"started": true}), true);
+        assert_eq!(profile.status_message, Some(messages::ProfileMessage::InstallStarted));
+        assert!(profile.offer.is_none() && profile.update_binding.is_none()
+            && profile.verified_offer.is_none() && !profile.available && !profile.downloaded);
+        // A second receipt cannot reuse the consumed binding.
+        profile.finish_install(&json!({"started": true}), true);
+        assert_eq!(profile.status_message, Some(messages::ProfileMessage::Unverified));
+    }
+
+    #[test]
+    fn install_status_retranslates_only_while_owned() {
+        let message = messages::ProfileMessage::InstallStarted;
+        let old = Published {
+            status: messages::profile_status(0, message),
+            status_revision: 1, status_owned: true, lang: 0, ..Default::default()
+        };
+        for lang in 1..=4 {
+            let next = Published {
+                status: messages::profile_status(lang, message),
+                status_revision: 1, lang, ..Default::default()
+            };
+            assert_eq!(status_write(Some(&old), &next, &old.status), (true, true));
+            let other: SharedString = "Another page".into();
+            assert_eq!(status_write(Some(&old), &next, &other), (false, false));
+        }
+    }
 
     #[test]
     fn status_retranslation_never_reclaims_another_pages_message() {

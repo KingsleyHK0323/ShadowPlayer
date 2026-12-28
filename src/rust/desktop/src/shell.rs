@@ -10,8 +10,12 @@
 //! OpenAI-Codex_MonitorStatus
 //! OpenAI-Codex_WorkspaceLifecycle
 //! OpenAI-Codex_DirectionRevocation
+//! OpenAI-Codex_CanvasSession
 //! OpenAI-Codex_InputFlow
 
+#[path = "canvas_input.rs"]
+mod canvas_input;
+use canvas_input::{CanvasInput, PointerEffect};
 use crate::cadence::Rates;
 use crate::messages::tr;
 use crate::{devices::Devices, monitor::Monitor, practice::Practice, profile::Profile};
@@ -40,6 +44,8 @@ struct Shell {
     last_tick: Instant,
     keyboard: i32,
     pointer: i32,
+    canvas: Rc<RefCell<CanvasInput>>,
+    canvas_effect: Rc<Cell<PointerEffect>>,
     last_input: Option<bool>,
     analog_at: Option<Instant>,
     analog: Option<f64>,
@@ -125,6 +131,19 @@ fn analog_expired(at: Option<Instant>, now: Instant) -> bool {
     at.is_some_and(|at| now.saturating_duration_since(at) > Duration::from_millis(100))
 }
 
+// Only the active, unconfirmed Teach canvas can accept a pointer session.
+fn canvas_active(page: i32, running: bool, paused: bool, confirming: bool, consented: bool) -> bool {
+    page == 2 && running && !paused && !confirming && consented
+}
+
+fn defer_canvas_effect(pending: &Cell<PointerEffect>, effect: PointerEffect) {
+    match effect {
+        PointerEffect::Interrupt | PointerEffect::Unsupported => pending.set(PointerEffect::Interrupt),
+        PointerEffect::Release if pending.get() == PointerEffect::None => pending.set(PointerEffect::Release),
+        _ => {}
+    }
+}
+
 // Controller bindings occupy bits 4 through 13; the first four are manual sources.
 fn controller_selected(selected: i32) -> bool {
     selected & 0x3ff0 != 0
@@ -189,6 +208,8 @@ impl Shell {
             last_tick: Instant::now(),
             keyboard: 0,
             pointer: 0,
+            canvas: Rc::new(RefCell::new(CanvasInput::default())),
+            canvas_effect: Rc::new(Cell::new(PointerEffect::None)),
             last_input: None,
             analog_at: None,
             analog: None,
@@ -239,6 +260,8 @@ impl Shell {
     }
 
     fn clear_input(&mut self) {
+        self.canvas.borrow_mut().revoke();
+        self.canvas_effect.set(PointerEffect::None);
         self.keyboard = 0;
         self.pointer = 0;
         self.last_input = None;
@@ -301,6 +324,38 @@ impl Shell {
                 "控制器输入失败或已过期。练习已暂停。请检查绑定后继续。");
         }
         self.sync_practice(ui);
+    }
+
+    // A verified pointer release must leave an independently held keyboard alone.
+    fn release_pointer(&mut self) {
+        if self.pointer != 0 {
+            self.pointer = 0;
+            self.apply_input(false);
+        }
+    }
+
+    fn apply_canvas_effect(&mut self, ui: &DeskWindow) {
+        let effect = self.canvas_effect.replace(PointerEffect::None);
+        if effect == PointerEffect::None || self.pointer == 0 { return; }
+        let desk = ui.global::<Desk>();
+        let view = self.practice.snapshot();
+        let active = canvas_active(desk.get_page(), view.running, view.paused,
+            desk.get_confirming(), desk.get_consented());
+        if effect == PointerEffect::Release {
+            if active { self.release_pointer(); } else { self.pointer = 0; }
+        } else if active {
+            self.clear_input();
+            self.practice.pause(true);
+            if !self.smoke { self.devices.stop(ui); }
+            say(ui, "Pointer input was interrupted. Practice paused. Check the input, then resume and press again.",
+                "Pointer input was interrupted. Practice paused. Check the input, then resume and press again.",
+                "指標輸入已中斷。練習已暫停。檢查輸入後，請按繼續再重新按下。",
+                "指標輸入已中斷。練習已暫停。檢查輸入後，請按繼續再重新按下。",
+                "指针输入已中断。练习已暂停。检查输入后，请点击继续再重新按下。");
+            self.sync_practice(ui);
+        } else {
+            self.pointer = 0;
+        }
     }
 
     fn manual_direction(&mut self, dir: i32, keyboard: bool, selected: i32, active: bool) -> bool {
@@ -700,6 +755,12 @@ impl Shell {
                 let keyboard = op == "move";
                 let view = self.practice.snapshot();
                 let active = desk.get_page() == 2 && view.running && !view.paused;
+                if !keyboard {
+                    let permitted = canvas_active(desk.get_page(), view.running, view.paused,
+                        desk.get_confirming(), desk.get_consented())
+                        && self.canvas.borrow_mut().permit(dir, desk.get_selected_devices(), active);
+                    if !permitted { return; }
+                }
                 if active && analog_expired(self.analog_at, Instant::now()) {
                     self.pause_input(ui, false);
                     return;
@@ -741,9 +802,11 @@ impl Shell {
                 } else {
                     false
                 };
+                let selected_before = desk.get_selected_devices();
                 let handled = handled
                     || self.profile.handle(ui, op, value, confirmed)
                     || self.devices.handle(ui, op, value, confirmed);
+                if desk.get_selected_devices() != selected_before { self.clear_input(); }
                 if handled && !confirmed && desk.get_confirming() {
                     self.clear_input();
                     self.pending = Some((op.to_owned(), value.to_owned()));
@@ -891,12 +954,18 @@ type Actions = Rc<RefCell<VecDeque<(String, String)>>>;
 fn drain_actions(shell: &mut Shell, ui: &DeskWindow, actions: &Actions) {
     loop {
         let next = actions.borrow_mut().pop_front();
-        let Some((op, value)) = next else { break };
+        let Some((op, value)) = next else {
+            shell.apply_canvas_effect(ui);
+            break;
+        };
         if op == "stop" || op == "blur" {
             // Preserve a valid revocation while dropping stale confirmations.
             actions.borrow_mut().retain(|(op, value)| is_settings_revocation(ui, op, value));
+        } else {
+            shell.apply_canvas_effect(ui);
         }
-        shell.dispatch(ui, &op, &value);
+        // Pointer events are admitted synchronously and are never replayed from this queue.
+        if op != "pointer" { shell.dispatch(ui, &op, &value); }
     }
 }
 
@@ -955,6 +1024,7 @@ fn schedule(timer: &Rc<Timer>, period: &Rc<Cell<u64>>, state: &Rc<RefCell<Shell>
             return;
         };
         let Ok(mut shell) = state.try_borrow_mut() else { return };
+        drain_actions(&mut shell, &ui, &actions);
         shell.tick(&ui);
         drain_actions(&mut shell, &ui, &actions);
         if let Some(interval) = next_delay_ms(&shell, &ui) {
@@ -1018,9 +1088,29 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
         let timer = Rc::clone(&timer);
         let period = Rc::clone(&period);
         let actions = Rc::clone(&actions);
+        let canvas = Rc::clone(&state.borrow().canvas);
+        let canvas_effect = Rc::clone(&state.borrow().canvas_effect);
         ui.global::<Desk>().on_action(move |op, value| {
             if let Some(ui) = weak_ui.upgrade() {
                 let event = (op.to_string(), value.to_string());
+                if event.0 == "pointer" {
+                    // Never queue a pointer value: a later press must not authorize it.
+                    if let Ok(mut shell) = state.try_borrow_mut() {
+                        if actions.borrow().is_empty() && canvas_effect.get() == PointerEffect::None {
+                            shell.dispatch(&ui, "pointer", &event.1);
+                        } else {
+                            canvas.borrow_mut().revoke();
+                            defer_canvas_effect(&canvas_effect, PointerEffect::Interrupt);
+                        }
+                        drain_actions(&mut shell, &ui, &actions);
+                        drop(shell);
+                        if !smoke { schedule(&timer, &period, &state, &actions, &ui); }
+                    } else {
+                        canvas.borrow_mut().revoke();
+                        defer_canvas_effect(&canvas_effect, PointerEffect::Interrupt);
+                    }
+                    return;
+                }
                 if event.0 == "stop" || event.0 == "blur" {
                     let mut queue = actions.borrow_mut();
                     let stop_pending = queue.front().is_some_and(|(op, _)| op == "stop");
@@ -1054,11 +1144,38 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
     }
     {
         let weak_ui = ui.as_weak();
-        // Window focus is delivered by winit even when no Slint control has focus.
+        let state = Rc::clone(&state);
+        let actions = Rc::clone(&actions);
+        let timer = Rc::clone(&timer);
+        let period = Rc::clone(&period);
+        let canvas = Rc::clone(&state.borrow().canvas);
+        let canvas_effect = Rc::clone(&state.borrow().canvas_effect);
+        // Window events establish the source; Slint still receives every event.
         ui.window().on_winit_window_event(move |_, event| {
             if matches!(event, winit::event::WindowEvent::Focused(false)) {
+                canvas.borrow_mut().revoke();
+                canvas_effect.set(PointerEffect::None);
                 if let Some(ui) = weak_ui.upgrade() {
                     ui.global::<Desk>().invoke_action("blur".into(), "".into());
+                }
+            } else if let Some(ui) = weak_ui.upgrade() {
+                let desk = ui.global::<Desk>();
+                let active = canvas_active(desk.get_page(), desk.get_running(), desk.get_paused(),
+                    desk.get_confirming(), desk.get_consented());
+                let effect = if canvas_effect.get() == PointerEffect::None {
+                    canvas.borrow_mut().window_event(event, desk.get_selected_devices(), active)
+                } else {
+                    // A deferred effect cannot be joined to a new press.
+                    canvas.borrow_mut().revoke();
+                    PointerEffect::None
+                };
+                defer_canvas_effect(&canvas_effect, effect);
+                if effect != PointerEffect::None {
+                    if let Ok(mut shell) = state.try_borrow_mut() {
+                        drain_actions(&mut shell, &ui, &actions);
+                        drop(shell);
+                        if !smoke { schedule(&timer, &period, &state, &actions, &ui); }
+                    }
                 }
             }
             EventResult::Propagate
@@ -1113,6 +1230,7 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
             let mut shell = state.borrow_mut();
             // Use a deterministic synthetic delta even on a heavily loaded host.
             shell.last_tick = Instant::now() - Duration::from_millis(35);
+            drain_actions(&mut shell, &ui, &actions);
             shell.tick(&ui);
             let desk = ui.global::<Desk>();
             match step {
@@ -1310,6 +1428,52 @@ mod tests {
         assert!(!accepts_direction_input(1, 0, false, true));
         assert!(!accepts_direction_input(1, 0, true, false));
         assert!(!accepts_direction_input(2, 0, true, true));
+    }
+
+    #[test]
+    fn canvas_requires_an_active_consented_teach_session() {
+        assert!(super::canvas_active(2, true, false, false, true));
+        for (page, running, paused, confirming, consented) in [
+            (1, true, false, false, true), (2, false, false, false, true),
+            (2, true, true, false, true), (2, true, false, true, true),
+            (2, true, false, false, false),
+        ] {
+            assert!(!super::canvas_active(page, running, paused, confirming, consented));
+        }
+        let mut canvas = super::CanvasInput::default();
+        for direction in [-1, 0, 1] {
+            assert!(!canvas.permit(direction, 0b1110, true));
+        }
+        canvas.revoke();
+        assert!(!canvas.permit(1, 0b1110, true));
+    }
+
+    #[test]
+    fn canvas_release_preserves_keyboard_and_interrupt_has_priority() {
+        use std::cell::Cell;
+        use super::PointerEffect;
+        let pending = Cell::new(PointerEffect::None);
+        super::defer_canvas_effect(&pending, PointerEffect::Release);
+        assert_eq!(pending.get(), PointerEffect::Release);
+        super::defer_canvas_effect(&pending, PointerEffect::Interrupt);
+        super::defer_canvas_effect(&pending, PointerEffect::Release);
+        assert_eq!(pending.get(), PointerEffect::Interrupt);
+
+        let mut shell = super::Shell::new(true);
+        assert!(shell.practice.start(false));
+        assert!(shell.manual_direction(1, true, 3, true));
+        shell.release_pointer();
+        assert_eq!(shell.keyboard, 1);
+        assert_eq!(shell.pointer, 0);
+        assert!(shell.manual_direction(-1, false, 3, true));
+        shell.release_pointer();
+        assert_eq!(shell.keyboard, 1);
+        assert_eq!(shell.pointer, 0);
+        shell.release_pointer();
+        assert_eq!(shell.keyboard, 1);
+        shell.clear_input();
+        assert_eq!(shell.canvas_effect.get(), PointerEffect::None);
+        assert!(!shell.canvas.borrow_mut().permit(1, 3, true));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 """Static contract tests for the native desktop packaging helper."""
 
 import hashlib
+import importlib.util
 import os
 import stat
 import tempfile
@@ -171,6 +172,41 @@ class JourneyHandoffTests(unittest.TestCase):
 
 
 # OpenAI-Codex_GitHubREPOManager02
+class FileIdentityClockTests(unittest.TestCase):
+    # OpenAI-Codex_WinProbeClock
+    @classmethod
+    def setUpClass(cls):
+        path = Path(__file__).resolve().parents[1] / "desktop/layout_evidence.py"
+        spec = importlib.util.spec_from_file_location("layout_evidence", path)
+        cls.layout = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.layout)
+
+    def test_platform_clocks_and_replacement_fields(self):
+        fields = dict(st_mode=stat.S_IFREG, st_nlink=1, st_size=10, st_dev=2,
+                      st_ino=3, st_mtime_ns=4, st_ctime_ns=5, st_birthtime_ns=6)
+        original = SimpleNamespace(**fields)
+        changed_ctime = SimpleNamespace(**(fields | {"st_ctime_ns": 7}))
+        for identity in (build.probe_identity, self.layout.file_identity):
+            with self.subTest(identity=identity.__name__):
+                self.assertEqual(identity(original, windows=True), identity(changed_ctime, windows=True))
+                self.assertNotEqual(identity(original, windows=False), identity(changed_ctime, windows=False))
+                for field in ("st_birthtime_ns", "st_dev", "st_ino", "st_size", "st_mtime_ns"):
+                    changed = SimpleNamespace(**(fields | {field: fields[field] + 1}))
+                    self.assertNotEqual(identity(original, windows=True), identity(changed, windows=True))
+                legacy = SimpleNamespace(**{k: v for k, v in fields.items() if k != "st_birthtime_ns"})
+                self.assertEqual(identity(legacy, windows=True), identity(legacy, windows=False))
+
+    def test_regular_file_path_and_handle_agree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "sample"
+            path.write_bytes(b"sample")
+            with path.open("rb") as stream:
+                opened = os.fstat(stream.fileno())
+                for identity in (build.probe_identity, self.layout.file_identity):
+                    self.assertEqual(identity(path.lstat()), identity(opened))
+                    self.assertEqual(opened.st_ctime_ns, os.fstat(stream.fileno()).st_ctime_ns)
+
+
 class MetadataGraphTests(unittest.TestCase):
     def setUp(self):
         self.packages = [

@@ -1,5 +1,6 @@
 //! Hosted first-journey probe. This example is not included in product bundles.
 //! OpenAI-Codex_JourneyProbe
+//! OpenAI-Codex_JourneyKeys
 
 #[path = "../src/cadence.rs"]
 mod cadence;
@@ -20,6 +21,7 @@ mod worker;
 #[path = "../src/workspace.rs"]
 mod workspace;
 
+use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::cell::RefCell;
 use std::fs;
@@ -39,9 +41,9 @@ enum Mode {
 enum Phase {
     Profile,
     TeachPage,
+    TeachReady,
     Left,
     Release,
-    Right,
     Paused,
     PauseHold,
     Resume,
@@ -67,8 +69,8 @@ impl Phase {
     fn code(self) -> &'static str {
         match self {
             Self::Profile => "profile",
-            Self::TeachPage => "teach_start",
-            Self::Left | Self::Release | Self::Right => "teach_input",
+            Self::TeachPage | Self::TeachReady => "teach_start",
+            Self::Left | Self::Release => "teach_input",
             Self::Paused | Self::PauseHold | Self::Resume | Self::ResumeHold
             | Self::ResumeInput => "pause",
             Self::StopTeach | Self::Training => "training",
@@ -208,6 +210,26 @@ fn action(ui: &DeskWindow, op: &str, value: &str) {
     ui.global::<Desk>().invoke_action(op.into(), value.into());
 }
 
+// These events go only to this synthetic Slint window, never to the OS.
+// Slint represents the arrow keys with the Unicode function-key codes.
+const LEFT: &str = "\u{f702}";
+const RIGHT: &str = "\u{f703}";
+const ESCAPE: &str = "\u{1b}";
+
+fn key_event(ui: &DeskWindow, key: &str, pressed: bool) {
+    let event = if pressed {
+        WindowEvent::KeyPressed { text: key.into() }
+    } else {
+        WindowEvent::KeyReleased { text: key.into() }
+    };
+    ui.window().dispatch_event(event);
+}
+
+fn tap_key(ui: &DeskWindow, key: &str) {
+    key_event(ui, key, true);
+    key_event(ui, key, false);
+}
+
 struct Journey {
     mode: Mode,
     phase: Phase,
@@ -219,13 +241,15 @@ struct Journey {
     failure: Option<&'static str>,
     completed: bool,
     load_confirmed: bool,
+    held: Option<&'static str>,
 }
 
 impl Journey {
     fn new(mode: Mode, zip: PathBuf) -> Self {
         let now = Instant::now();
         Self { mode, phase: Phase::Profile, started: now, entered: now, zip,
-            count: 0, x: 0.0, failure: None, completed: false, load_confirmed: false }
+            count: 0, x: 0.0, failure: None, completed: false, load_confirmed: false,
+            held: None }
     }
 
     fn go(&mut self, phase: Phase) {
@@ -233,12 +257,28 @@ impl Journey {
         self.entered = Instant::now();
     }
 
+    fn hold_key(&mut self, ui: &DeskWindow, key: &'static str) {
+        if self.held.is_some() {
+            self.fail(ui, "key_overlap");
+            return;
+        }
+        self.held = Some(key);
+        key_event(ui, key, true);
+    }
+
+    fn release_key(&mut self, ui: &DeskWindow) {
+        if let Some(key) = self.held.take() {
+            key_event(ui, key, false);
+        }
+    }
+
     fn fail(&mut self, ui: &DeskWindow, code: &'static str) {
         self.failure = Some(code);
         self.go(Phase::Exiting);
         let desk = ui.global::<Desk>();
         if desk.get_confirming() { action(ui, "confirm", "no"); }
-        action(ui, "move", "0");
+        self.release_key(ui);
+        // Cleanup only. A failed keyboard step can never become a success.
         action(ui, "stop", "");
         action(ui, "exit", "");
         // A failed probe may have an unexpected modal. Never confirm a discard.
@@ -247,7 +287,7 @@ impl Journey {
 
     fn finish(&mut self, ui: &DeskWindow) {
         let desk = ui.global::<Desk>();
-        if desk.get_confirming() || desk.get_dirty() || desk.get_running() {
+        if self.held.is_some() || desk.get_confirming() || desk.get_dirty() || desk.get_running() {
             self.fail(ui, "exit_state");
             return;
         }
@@ -286,48 +326,44 @@ impl Journey {
                 if desk.get_selected_devices() & 1 == 0 {
                     self.fail(ui, "keyboard_selection"); return;
                 }
-                // Deliver the first real input in the same event turn as Teach.
                 action(ui, "teach", "");
                 if !desk.get_running() || desk.get_paused() || desk.get_samples() != 0 {
                     self.fail(ui, "teach_start"); return;
                 }
+                self.go(Phase::TeachReady);
+            }
+            Phase::TeachReady => {
+                if self.entered.elapsed() < Duration::from_millis(150) { return; }
+                if desk.get_page() != 2 || !desk.get_running() || desk.get_paused()
+                    || desk.get_samples() != 0 || desk.get_error()
+                { self.fail(ui, "teach_start"); return; }
+                // Start teaching must have moved focus to the arena itself.
                 self.x = desk.get_player_x();
                 self.go(Phase::Left);
-                action(ui, "move", "-1");
+                self.hold_key(ui, LEFT);
             }
             Phase::Left => {
                 if !desk.get_running() || desk.get_paused() { self.fail(ui, "teach_interrupted"); return; }
                 if desk.get_samples() >= 5 && desk.get_player_x() < self.x - 0.003 {
-                    self.count = desk.get_samples();
-                    self.go(Phase::Release);
-                    action(ui, "move", "0");
-                }
-            }
-            Phase::Release => {
-                if !desk.get_running() || desk.get_paused() { self.fail(ui, "teach_interrupted"); return; }
-                if desk.get_samples() >= self.count + 4 {
-                    self.count = desk.get_samples();
-                    self.x = desk.get_player_x();
-                    self.go(Phase::Right);
-                    action(ui, "move", "1");
-                }
-            }
-            Phase::Right => {
-                if !desk.get_running() || desk.get_paused() { self.fail(ui, "teach_interrupted"); return; }
-                if desk.get_samples() >= self.count + 8 && desk.get_player_x() > self.x + 0.003 {
+                    // Pause while the key is still held. The release happens after
+                    // the host has revoked input, not before the pause.
                     self.go(Phase::Paused);
-                    action(ui, "move", "0");
                     action(ui, "pause", "");
                 }
             }
             Phase::Paused => {
+                if !desk.get_running() || desk.get_page() != 2 {
+                    self.fail(ui, "pause_state"); return;
+                }
                 if desk.get_paused() {
+                    if self.held != Some(LEFT) { self.fail(ui, "pause_key"); return; }
                     self.count = desk.get_samples();
+                    self.release_key(ui);
                     self.go(Phase::PauseHold);
                 }
             }
             Phase::PauseHold => {
-                if !desk.get_paused() || desk.get_samples() != self.count {
+                if !desk.get_paused() || desk.get_samples() != self.count || self.held.is_some() {
                     self.fail(ui, "pause_samples"); return;
                 }
                 if self.entered.elapsed() >= Duration::from_millis(100) {
@@ -336,7 +372,7 @@ impl Journey {
                 }
             }
             Phase::Resume => {
-                if !desk.get_running() || desk.get_samples() != self.count {
+                if !desk.get_running() || desk.get_samples() != self.count || self.held.is_some() {
                     self.fail(ui, "resume_samples"); return;
                 }
                 if !desk.get_paused() { self.go(Phase::ResumeHold); }
@@ -349,18 +385,25 @@ impl Journey {
                 if self.entered.elapsed() >= Duration::from_millis(150) {
                     self.x = desk.get_player_x();
                     self.go(Phase::ResumeInput);
-                    action(ui, "move", "1");
+                    self.hold_key(ui, RIGHT);
                 }
             }
             Phase::ResumeInput => {
                 if !desk.get_running() || desk.get_paused() {
                     self.fail(ui, "teach_interrupted"); return;
                 }
-                if desk.get_samples() >= self.count + 4 && desk.get_player_x() > self.x + 0.003 {
+                if desk.get_samples() >= self.count + 8 && desk.get_player_x() > self.x + 0.003 {
+                    self.count = desk.get_samples();
+                    self.release_key(ui);
+                    self.go(Phase::Release);
+                }
+            }
+            Phase::Release => {
+                if !desk.get_running() || desk.get_paused() { self.fail(ui, "teach_interrupted"); return; }
+                if desk.get_samples() >= self.count + 4 {
                     if desk.get_samples() < 12 { self.fail(ui, "sample_count"); return; }
                     self.go(Phase::StopTeach);
-                    action(ui, "move", "0");
-                    action(ui, "stop", "");
+                    tap_key(ui, ESCAPE);
                 }
             }
             Phase::StopTeach => {
@@ -393,7 +436,7 @@ impl Journey {
                 // The taught first direction is left. Require a real supported displacement.
                 if desk.get_player_x() < self.x - 0.002 {
                     self.go(Phase::StopImitate);
-                    action(ui, "stop", "");
+                    tap_key(ui, ESCAPE);
                 }
             }
             Phase::StopImitate => {

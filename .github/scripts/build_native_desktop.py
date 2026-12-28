@@ -431,9 +431,13 @@ def probe_stat(path: Path, *, directory: bool = False, single_link: bool = False
     return info
 
 
-def probe_identity(info):
-    """Compare the open file and path before and after copying."""
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+def probe_identity(info, *, windows: bool | None = None):
+    """Compare path and handle identity using the same Windows clock."""
+    # OpenAI-Codex_WinProbeClock
+    if windows is None:
+        windows = os.name == "nt"
+    clock = getattr(info, "st_birthtime_ns", info.st_ctime_ns) if windows else info.st_ctime_ns
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, clock)
 
 
 def journey_handoff(temp: Path, platform: str) -> tuple[Path, str]:
@@ -448,7 +452,8 @@ def journey_handoff(temp: Path, platform: str) -> tuple[Path, str]:
     original = probe_stat(source)
     identity = probe_identity(original)
     with source.open("rb") as incoming:
-        require(probe_identity(os.fstat(incoming.fileno())) == identity, "Journey source changed")
+        incoming_info = os.fstat(incoming.fileno())
+        require(probe_identity(incoming_info) == identity, "Journey source changed")
         digest = hashlib.file_digest(incoming, "sha256").hexdigest()
         incoming.seek(0)
         stage = temp / "shadowplayer-journey-probe"
@@ -462,8 +467,9 @@ def journey_handoff(temp: Path, platform: str) -> tuple[Path, str]:
         incoming.seek(0)
         require(hashlib.file_digest(incoming, "sha256").hexdigest() == digest,
                 "Journey source content changed")
-        require(probe_identity(os.fstat(incoming.fileno())) == identity,
-                "Journey source identity changed")
+        finished = os.fstat(incoming.fileno())
+        require(probe_identity(finished) == identity and
+                finished.st_ctime_ns == incoming_info.st_ctime_ns, "Journey source identity changed")
     require(probe_identity(probe_stat(source)) == identity, "Journey source was replaced")
     current_stage = probe_stat(stage, directory=True)
     require((current_stage.st_dev, current_stage.st_ino) == (stage_info.st_dev, stage_info.st_ino),
@@ -475,10 +481,13 @@ def journey_handoff(temp: Path, platform: str) -> tuple[Path, str]:
     if platform == "linux":
         require(os.access(destination, os.X_OK), "Journey copy is not executable")
     with destination.open("rb") as copied:
-        require(probe_identity(os.fstat(copied.fileno())) == probe_identity(staged),
-                "Journey copy was replaced")
+        copied_info = os.fstat(copied.fileno())
+        require(probe_identity(copied_info) == probe_identity(staged), "Journey copy was replaced")
         require(hashlib.file_digest(copied, "sha256").hexdigest() == digest,
                 "Journey copy hash mismatch")
+        finished = os.fstat(copied.fileno())
+        require(probe_identity(finished) == probe_identity(staged) and
+                finished.st_ctime_ns == copied_info.st_ctime_ns, "Journey copy changed")
     require(probe_identity(probe_stat(destination, single_link=True)) == probe_identity(staged),
             "Journey copy changed")
     return destination, digest
