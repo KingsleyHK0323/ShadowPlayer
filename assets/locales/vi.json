@@ -1,4 +1,6 @@
 {
+  "guideLocaleBy": "OpenAI-Codex_Website03",
+  "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "vi",
   "dir": "ltr",
@@ -60,6 +62,7 @@
 "Host and worker status":"Trạng thái host và worker",
 "The .NET console host launches the Python worker and validates its JSON health response.":".NET console host khởi chạy Python worker và xác thực phản hồi tình trạng JSON.",
 "The integration test checks the worker identity, protocol version 1.0.0 and availability status.":"Bài kiểm tra tích hợp xác minh danh tính worker, phiên bản giao thức 1.0.0 và trạng thái khả dụng.",
+"Screen capture and input registration use a mock or test application.": "Chụp màn hình và đăng ký đầu vào dùng ứng dụng giả lập hoặc ứng dụng kiểm thử.",
 "Screen capture and input registration use a mock or test application. No game or platform compatibility has been verified.":"Chụp màn hình và đăng ký đầu vào dùng ứng dụng giả lập hoặc ứng dụng kiểm thử. Chưa xác minh khả năng tương thích với trò chơi hay nền tảng nào.",
 "The .NET host launches the Python worker for a health check and validates the JSON response.":"Host .NET khởi chạy Python worker để kiểm tra tình trạng và xác thực phản hồi JSON.",
 ".NET host":"Host .NET",
@@ -978,6 +981,7 @@
 "Teach: demonstrate an example · ShadowPlayer feature walkthrough":"Dạy: làm mẫu · Hướng dẫn tính năng ShadowPlayer",
 "Text is default and vision remains opt-in.":"Văn bản là mặc định và thị giác vẫn cần được chủ động bật.",
 "Text is the default request mode and sends bounded numeric offsets only. Vision requires an explicit mode choice and a per-request confirmation. AI assistance remains separate from the machine-learning learning loop.":"Văn bản là chế độ yêu cầu mặc định và chỉ gửi độ lệch dạng số trong phạm vi giới hạn. Thị giác cần được chọn rõ ràng và mỗi yêu cầu phải được xác nhận. Hỗ trợ AI tách biệt với vòng lặp học máy.",
+"Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.": "Chế độ yêu cầu mặc định là văn bản. Thị giác dựa trên hình ảnh phải được chủ động bật. Mỗi yêu cầu đều cần xác nhận.",
 "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation. No real provider endpoint or model behavior has been verified.":"Chế độ yêu cầu mặc định là văn bản. Thị giác dựa trên hình ảnh phải được chủ động bật. Mỗi yêu cầu đều cần xác nhận. Chưa xác minh điểm cuối thực của nhà cung cấp hay hành vi của mô hình.",
 "Text is the default. Vision is opt-in, and every request needs confirmation.":"Văn bản là mặc định. Thị giác cần được chủ động bật và mọi yêu cầu đều phải xác nhận.",
 "Text stays the default; vision is opt-in.":"Văn bản vẫn là mặc định, thị giác là tùy chọn.",

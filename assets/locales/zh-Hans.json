@@ -1,4 +1,6 @@
 {
+  "guideLocaleBy": "OpenAI-Codex_Website03",
+  "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "zh-Hans",
   "dir": "ltr",
@@ -58,6 +60,7 @@
     "Host and worker status": "宿主与工作进程状态",
     "The .NET console host launches the Python worker and validates its JSON health response.": ".NET 控制台宿主启动 Python 工作进程，并验证其 JSON 健康检查响应。",
     "The integration test checks the worker identity, protocol version 1.0.0 and availability status.": "集成测试检查工作进程标识、协议版本 1.0.0 和可用状态。",
+    "Screen capture and input registration use a mock or test application.": "屏幕捕获和输入登记通过模拟或测试应用进行。",
     "Screen capture and input registration use a mock or test application. No game or platform compatibility has been verified.": "屏幕捕获和输入登记通过模拟或测试应用进行。尚未验证任何游戏或平台的兼容性。",
     "The .NET host launches the Python worker for a health check and validates the JSON response.": ".NET 宿主启动 Python 工作进程进行健康检查，并验证 JSON 响应。",
     ".NET host": ".NET 宿主",
@@ -976,6 +979,7 @@
     "Teach: demonstrate an example · ShadowPlayer feature walkthrough": "教学：演示示例 · ShadowPlayer 功能导览",
     "Text is default and vision remains opt-in.": "默认使用文本，视觉功能仍需主动启用。",
     "Text is the default request mode and sends bounded numeric offsets only. Vision requires an explicit mode choice and a per-request confirmation. AI assistance remains separate from the machine-learning learning loop.": "默认使用文本请求，仅发送有范围限制的数值偏移量。使用视觉功能需明确选择模式，并逐次确认请求。AI 辅助独立于机器学习循环。",
+    "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.": "默认使用文本请求，基于图像的视觉功能需主动启用。每次请求都需确认。",
     "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation. No real provider endpoint or model behavior has been verified.": "默认使用文本请求，基于图像的视觉功能需主动启用。每次请求都需确认。尚未验证实际服务商端点或模型行为。",
     "Text is the default. Vision is opt-in, and every request needs confirmation.": "默认使用文本。视觉功能需主动启用，每次请求都需确认。",
     "Text stays the default; vision is opt-in.": "文本仍为默认选项，视觉功能需主动启用。",

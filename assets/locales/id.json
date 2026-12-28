@@ -1,4 +1,6 @@
 {
+  "guideLocaleBy": "OpenAI-Codex_Website03",
+  "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "id",
   "dir": "ltr",
@@ -471,6 +473,7 @@
     "Teach: demonstrate an example · ShadowPlayer feature walkthrough": "Ajarkan: peragakan contoh · Panduan fitur ShadowPlayer",
     "Text is default and vision remains opt-in.": "Teks adalah pilihan bawaan dan penglihatan bersifat opsional.",
     "Text is the default request mode and sends bounded numeric offsets only. Vision requires an explicit mode choice and a per-request confirmation. AI assistance remains separate from the machine-learning learning loop.": "Mode teks bawaan hanya mengirim selisih numerik dalam batas tertentu. Mode penglihatan harus dipilih secara eksplisit dan tiap permintaan dikonfirmasi. Bantuan AI terpisah dari siklus pembelajaran mesin.",
+    "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.": "Teks adalah mode permintaan bawaan. Analisis gambar harus diaktifkan secara eksplisit dan setiap permintaan perlu konfirmasi.",
     "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation. No real provider endpoint or model behavior has been verified.": "Teks adalah mode permintaan bawaan. Analisis gambar harus diaktifkan secara eksplisit dan setiap permintaan perlu konfirmasi. Titik akhir penyedia nyata dan perilaku model belum diverifikasi.",
     "Text is the default. Vision is opt-in, and every request needs confirmation.": "Teks adalah pilihan bawaan. Penglihatan bersifat opsional dan tiap permintaan perlu konfirmasi.",
     "Text stays the default; vision is opt-in.": "Teks adalah pilihan bawaan dan penglihatan bersifat opsional.",
@@ -612,6 +615,7 @@
     "Host and worker status": "Status host dan worker",
     "The .NET console host launches the Python worker and validates its JSON health response.": "Host console .NET menjalankan worker Python dan memvalidasi respons kesehatan JSON-nya.",
     "The integration test checks the worker identity, protocol version 1.0.0 and availability status.": "Tes integrasi memeriksa identitas worker, versi protokol 1.0.0, dan status ketersediaan.",
+    "Screen capture and input registration use a mock or test application.": "Perekaman layar dan pendaftaran input menggunakan aplikasi mock atau aplikasi pengujian.",
     "Screen capture and input registration use a mock or test application. No game or platform compatibility has been verified.": "Perekaman layar dan pendaftaran input menggunakan aplikasi mock atau aplikasi pengujian. Kompatibilitas dengan game atau platform apa pun belum diverifikasi.",
     "The .NET host launches the Python worker for a health check and validates the JSON response.": "Host .NET menjalankan worker Python untuk pemeriksaan kesehatan dan memvalidasi respons JSON.",
     ".NET host": "Host .NET",

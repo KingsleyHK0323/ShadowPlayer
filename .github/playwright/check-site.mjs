@@ -686,6 +686,16 @@ async function switchLocaleAndReturn(page, engine, route) {
       await picker.selectOption("zh-Hant", { timeout: 4000 });
       await page.waitForFunction(() => document.documentElement.lang === "zh-Hant" && new URL(location.href).searchParams.get("lang") === "zh-Hant", null, { timeout: 10000 });
       probe(engine, route, viewport, "locale-to-zh-hant", true, "Language did not switch to Traditional Chinese.");
+      if (route === "./") {
+        const status = page.locator("#status");
+        const capture = status.getByText("畫面擷取與輸入註冊使用模擬或測試應用程式。", { exact: true });
+        const limits = status.getByText("真實輸入、遊戲、裝置及廣泛的 AI 行為尚未全面驗證。瀏覽器預覽不會控制遊戲。", { exact: true });
+        await capture.waitFor({ state: "visible", timeout: 10000 });
+        await limits.waitFor({ state: "visible", timeout: 10000 });
+        const english = status.locator("p").filter({ hasText: "Screen capture and input registration use a mock or test application." });
+        probe(engine, route, viewport, "home-status-zh-hant", await capture.isVisible() && await limits.isVisible() && await english.count() === 0,
+          "The homepage status paragraphs must be translated without the English capture sentence.");
+      }
       await picker.selectOption("en", { timeout: 4000 });
       await page.waitForFunction(() => document.documentElement.lang === "en" && !new URL(location.href).searchParams.has("lang"), null, { timeout: 10000 });
       probe(engine, route, viewport, "locale-return-to-english", true, "Language did not return to English.");
@@ -1445,7 +1455,7 @@ async function checkPage(context, engine, viewport, route) {
   if (viewport.name === "mobile" && FEATURE_ROUTES.includes(route)) {
     await replayFeatureGuide(page, engine, route);
   }
-  if (viewport.name === "mobile" && (route === "app-ui/index.html" || route === "installed-files.html")) {
+  if (viewport.name === "mobile" && (route === "./" || route === "app-ui/index.html" || route === "installed-files.html")) {
     await switchLocaleAndReturn(page, engine, route);
   }
 
@@ -1569,3 +1579,4 @@ await main();
 // Modified by: OpenAI-Codex_UXFix08_W01
 
 // Modified by: OpenAI-Codex_Website01_Dev52
+// Modified by: OpenAI-Codex_Website02

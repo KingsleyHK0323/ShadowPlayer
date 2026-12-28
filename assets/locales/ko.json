@@ -1,4 +1,6 @@
 {
+  "guideLocaleBy": "OpenAI-Codex_Website03",
+  "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "ko",
   "dir": "ltr",
@@ -58,6 +60,7 @@
     "Host and worker status": "호스트와 워커 상태",
     "The .NET console host launches the Python worker and validates its JSON health response.": ".NET 콘솔 호스트가 Python 워커를 시작하고 상태 확인에 대한 JSON 응답을 검증합니다.",
     "The integration test checks the worker identity, protocol version 1.0.0 and availability status.": "통합 테스트는 워커 식별자, 프로토콜 버전 1.0.0 및 사용 가능 여부를 확인합니다.",
+    "Screen capture and input registration use a mock or test application.": "화면 캡처와 입력 등록에는 모의 앱 또는 테스트 앱을 사용합니다.",
     "Screen capture and input registration use a mock or test application. No game or platform compatibility has been verified.": "화면 캡처와 입력 등록에는 모의 앱 또는 테스트 앱을 사용합니다. 게임 및 플랫폼 호환성은 아직 검증되지 않았습니다.",
     "The .NET host launches the Python worker for a health check and validates the JSON response.": ".NET 호스트가 상태 확인을 위해 Python 워커를 시작하고 JSON 응답을 검증합니다.",
     ".NET host": ".NET 호스트",
@@ -976,6 +979,7 @@
     "Teach: demonstrate an example · ShadowPlayer feature walkthrough": "가르치기: 시범 보이기 · ShadowPlayer 기능 안내",
     "Text is default and vision remains opt-in.": "텍스트가 기본이며 비전은 직접 선택합니다.",
     "Text is the default request mode and sends bounded numeric offsets only. Vision requires an explicit mode choice and a per-request confirmation. AI assistance remains separate from the machine-learning learning loop.": "기본 요청 모드는 텍스트이며 범위가 제한된 숫자 오프셋만 전송합니다. 비전은 모드를 명시적으로 선택하고 요청마다 확인해야 합니다. AI 지원은 머신 러닝 과정과 별개입니다.",
+    "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.": "텍스트가 기본 요청 모드이며 이미지 기반 비전은 직접 활성화해야 합니다. 각 요청에는 확인이 필요합니다.",
     "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation. No real provider endpoint or model behavior has been verified.": "텍스트가 기본 요청 모드이며 이미지 기반 비전은 직접 활성화해야 합니다. 각 요청에는 확인이 필요합니다. 실제 제공업체 엔드포인트나 모델 동작은 검증되지 않았습니다.",
     "Text is the default. Vision is opt-in, and every request needs confirmation.": "텍스트가 기본입니다. 비전은 선택 사항이며 모든 요청은 확인이 필요합니다.",
     "Text stays the default; vision is opt-in.": "텍스트가 계속 기본이며 비전은 선택 사항입니다.",

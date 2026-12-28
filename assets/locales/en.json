@@ -1,4 +1,6 @@
 {
+  "guideLocaleBy": "OpenAI-Codex_Website03",
+  "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "en",
   "dir": "ltr",
@@ -58,6 +60,7 @@
     "Host and worker status": "Host and worker status",
     "The .NET console host launches the Python worker and validates its JSON health response.": "The .NET console host launches the Python worker and validates its JSON health response.",
     "The integration test checks the worker identity, protocol version 1.0.0 and availability status.": "The integration test checks the worker identity, protocol version 1.0.0 and availability status.",
+    "Screen capture and input registration use a mock or test application.": "Screen capture and input registration use a mock or test application.",
     "Screen capture and input registration use a mock or test application. No game or platform compatibility has been verified.": "Screen capture and input registration use a mock or test application. No game or platform compatibility has been verified.",
     "The .NET host launches the Python worker for a health check and validates the JSON response.": "The .NET host launches the Python worker for a health check and validates the JSON response.",
     ".NET host": ".NET host",
@@ -976,6 +979,7 @@
     "Teach: demonstrate an example · ShadowPlayer feature walkthrough": "Teach: demonstrate an example · ShadowPlayer feature walkthrough",
     "Text is default and vision remains opt-in.": "Text is default and vision remains opt-in.",
     "Text is the default request mode and sends bounded numeric offsets only. Vision requires an explicit mode choice and a per-request confirmation. AI assistance remains separate from the machine-learning learning loop.": "Text is the default request mode and sends bounded numeric offsets only. Vision requires an explicit mode choice and a per-request confirmation. AI assistance remains separate from the machine-learning learning loop.",
+    "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.": "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.",
     "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation. No real provider endpoint or model behavior has been verified.": "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation. No real provider endpoint or model behavior has been verified.",
     "Text is the default. Vision is opt-in, and every request needs confirmation.": "Text is the default. Vision is opt-in, and every request needs confirmation.",
     "Text stays the default; vision is opt-in.": "Text stays the default; vision is opt-in.",

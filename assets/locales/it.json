@@ -1,4 +1,6 @@
 {
+  "guideLocaleBy": "OpenAI-Codex_Website03",
+  "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "it",
   "dir": "ltr",
@@ -58,6 +60,7 @@
     "Host and worker status": "Stato di host e worker",
     "The .NET console host launches the Python worker and validates its JSON health response.": "L'host console .NET avvia il worker Python e convalida la risposta JSON di stato.",
     "The integration test checks the worker identity, protocol version 1.0.0 and availability status.": "Il test di integrazione verifica l'identità del worker, la versione del protocollo 1.0.0 e lo stato di disponibilità.",
+    "Screen capture and input registration use a mock or test application.": "L'acquisizione dello schermo e la registrazione dell'input usano un'app di simulazione o di test.",
     "Screen capture and input registration use a mock or test application. No game or platform compatibility has been verified.": "L'acquisizione dello schermo e la registrazione dell'input usano un'app di simulazione o di test. Non è stata verificata la compatibilità con giochi o piattaforme.",
     "The .NET host launches the Python worker for a health check and validates the JSON response.": "L'host .NET avvia il worker Python per un controllo dello stato e convalida la risposta JSON.",
     ".NET host": "Host .NET",
@@ -976,6 +979,7 @@
     "Teach: demonstrate an example · ShadowPlayer feature walkthrough": "Insegna: mostra un esempio · Guida alle funzioni di ShadowPlayer",
     "Text is default and vision remains opt-in.": "Il testo è predefinito e la visione richiede attivazione.",
     "Text is the default request mode and sends bounded numeric offsets only. Vision requires an explicit mode choice and a per-request confirmation. AI assistance remains separate from the machine-learning learning loop.": "La modalità di richiesta predefinita è il testo e invia solo scostamenti numerici entro limiti definiti. La visione richiede una scelta esplicita della modalità e la conferma di ogni richiesta. L’assistenza IA resta separata dal ciclo di apprendimento automatico.",
+    "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.": "Le richieste usano il testo per impostazione predefinita. La visione basata su immagini richiede l’attivazione esplicita. Ogni richiesta va confermata.",
     "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation. No real provider endpoint or model behavior has been verified.": "Le richieste usano il testo per impostazione predefinita. La visione basata su immagini richiede l’attivazione esplicita. Ogni richiesta va confermata. Non sono stati verificati endpoint reali dei fornitori né il comportamento del modello.",
     "Text is the default. Vision is opt-in, and every request needs confirmation.": "Il testo è predefinito. La visione richiede attivazione e ogni richiesta va confermata.",
     "Text stays the default; vision is opt-in.": "Il testo resta predefinito. La visione va attivata.",

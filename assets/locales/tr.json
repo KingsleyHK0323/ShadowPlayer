@@ -1,4 +1,6 @@
 {
+  "guideLocaleBy": "OpenAI-Codex_Website03",
+  "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "tr",
   "dir": "ltr",
@@ -473,6 +475,7 @@
     "Teach: demonstrate an example · ShadowPlayer feature walkthrough": "Öğretim: örnek gösterin · ShadowPlayer özellik rehberi",
     "Text is default and vision remains opt-in.": "Metin varsayılandır. Görüntü isteğe bağlıdır.",
     "Text is the default request mode and sends bounded numeric offsets only. Vision requires an explicit mode choice and a per-request confirmation. AI assistance remains separate from the machine-learning learning loop.": "Varsayılan metin modu yalnızca sınırlandırılmış sayısal farkları gönderir. Görüntü modu açıkça seçilmeli ve her istek onaylanmalıdır. Yapay zekâ desteği makine öğrenmesi döngüsünden ayrıdır.",
+    "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.": "Varsayılan istek modu metindir. Görüntü analizi açıkça etkinleştirilmeli ve her istek onaylanmalıdır.",
     "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation. No real provider endpoint or model behavior has been verified.": "Varsayılan istek modu metindir. Görüntü analizi açıkça etkinleştirilmeli ve her istek onaylanmalıdır. Gerçek sağlayıcı uç noktası veya model davranışı doğrulanmadı.",
     "Text is the default. Vision is opt-in, and every request needs confirmation.": "Metin varsayılandır. Görüntü isteğe bağlıdır ve her istek onay gerektirir.",
     "Text stays the default; vision is opt-in.": "Metin varsayılandır. Görüntü isteğe bağlıdır.",
@@ -614,6 +617,7 @@
     "Host and worker status": "Ana süreç ve işçi durumu",
     "The .NET console host launches the Python worker and validates its JSON health response.": ".NET konsol ana süreci Python işçisini başlatır ve sağlık denetiminin JSON yanıtını doğrular.",
     "The integration test checks the worker identity, protocol version 1.0.0 and availability status.": "Entegrasyon testi işçi kimliğini, protokol sürümünü (1.0.0) ve kullanılabilirlik durumunu denetler.",
+    "Screen capture and input registration use a mock or test application.": "Ekran yakalama ve girdi kaydı için bir benzetim veya test uygulaması kullanılır.",
     "Screen capture and input registration use a mock or test application. No game or platform compatibility has been verified.": "Ekran yakalama ve girdi kaydı için bir benzetim veya test uygulaması kullanılır. Henüz hiçbir oyun veya platformla uyumluluk doğrulanmadı.",
     "The .NET host launches the Python worker for a health check and validates the JSON response.": ".NET ana süreci sağlık denetimi için Python işçisini başlatır ve JSON yanıtını doğrular.",
     ".NET host": ".NET ana süreci",

@@ -1,4 +1,6 @@
 {
+  "guideLocaleBy": "OpenAI-Codex_Website03",
+  "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "uxFix06By": "OpenAI-Codex_UXFix06_W01b",
   "locale": "de",
@@ -57,6 +59,7 @@
     "Host and worker status": "Status von Host und Worker",
     "The .NET console host launches the Python worker and validates its JSON health response.": "Der .NET-Konsolenhost startet den Python-Worker und prüft dessen JSON-Statusantwort.",
     "The integration test checks the worker identity, protocol version 1.0.0 and availability status.": "Der Integrationstest prüft die Identität des Workers, die Protokollversion 1.0.0 und die Verfügbarkeit.",
+    "Screen capture and input registration use a mock or test application.": "Für Bildschirmaufnahmen und die Eingabeerfassung kommt eine Testanwendung zum Einsatz.",
     "Screen capture and input registration use a mock or test application. No game or platform compatibility has been verified.": "Für Bildschirmaufnahmen und die Eingabeerfassung kommt eine Testanwendung zum Einsatz. Die Kompatibilität mit Spielen und Plattformen wurde noch nicht geprüft.",
     "The .NET host launches the Python worker for a health check and validates the JSON response.": "Der .NET-Host startet den Python-Worker zur Statusprüfung und prüft die JSON-Antwort.",
     ".NET host": ".NET-Host",
@@ -975,6 +978,7 @@
     "Teach: demonstrate an example · ShadowPlayer feature walkthrough": "Vormachen: ein Beispiel zeigen · ShadowPlayer-Funktionsführung",
     "Text is default and vision remains opt-in.": "Text ist Standard und die Bildanalyse erfordert eine Aktivierung.",
     "Text is the default request mode and sends bounded numeric offsets only. Vision requires an explicit mode choice and a per-request confirmation. AI assistance remains separate from the machine-learning learning loop.": "Der Standardmodus Text sendet nur begrenzte numerische Versatzwerte. Die Bildanalyse erfordert eine ausdrückliche Moduswahl und eine Bestätigung je Anfrage. KI-Hilfe bleibt vom maschinellen Lernablauf getrennt.",
+    "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.": "Text ist der Standardmodus für Anfragen. Bildanalyse muss ausdrücklich aktiviert und jede Anfrage bestätigt werden.",
     "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation. No real provider endpoint or model behavior has been verified.": "Text ist der Standardmodus für Anfragen. Bildanalyse muss ausdrücklich aktiviert und jede Anfrage bestätigt werden. Weder ein realer Anbieterendpunkt noch das Modellverhalten wurden geprüft.",
     "Text is the default. Vision is opt-in, and every request needs confirmation.": "Text ist Standard. Die Bildanalyse muss aktiviert und jede Anfrage bestätigt werden.",
     "Text stays the default; vision is opt-in.": "Text bleibt Standard. Die Bildanalyse muss aktiviert werden.",

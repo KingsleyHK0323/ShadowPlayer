@@ -145,7 +145,7 @@ async function chooseSelectByKeyboard(page, selector, wanted, locale) {
 async function readCopy(page, locale) {
   const dictionaries = await page.evaluate(async (requestedLocale) => {
     const filmUrl = new URL("assets/film-strings.json?v=uxfix06-1", location.href);
-    const localeUrl = new URL("assets/locales/" + requestedLocale + ".json?v=uxjourney03-1", location.href);
+    const localeUrl = new URL("assets/locales/" + requestedLocale + ".json?v=capturelocale52-1", location.href);
     const signal = AbortSignal.timeout(8_000);
     const [filmResponse, localeResponse] = await Promise.all([
       fetch(filmUrl, { cache: "no-store", redirect: "error", signal }),
@@ -634,3 +634,4 @@ main().catch(error => {
 // OpenAI-Codex_UXFix07_W03b
 
 // OpenAI-Codex_UXFix08_W03
+// Modified by: OpenAI-Codex_DictionaryRev

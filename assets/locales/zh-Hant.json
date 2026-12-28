@@ -1,4 +1,6 @@
 {
+  "guideLocaleBy": "OpenAI-Codex_Website03",
+  "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "zh-Hant",
   "dir": "ltr",
@@ -58,6 +60,7 @@
     "Host and worker status": "主機與工作程序狀態",
     "The .NET console host launches the Python worker and validates its JSON health response.": ".NET 主控台主機會啟動 Python 工作程序並驗證其 JSON 健康檢查回應。",
     "The integration test checks the worker identity, protocol version 1.0.0 and availability status.": "整合測試會檢查工作程序身分、通訊協定版本 1.0.0 及可用狀態。",
+    "Screen capture and input registration use a mock or test application.": "畫面擷取與輸入註冊使用模擬或測試應用程式。",
     "Screen capture and input registration use a mock or test application. No game or platform compatibility has been verified.": "畫面擷取與輸入註冊使用模擬或測試應用程式。尚未驗證任何遊戲或平台的相容性。",
     "The .NET host launches the Python worker for a health check and validates the JSON response.": ".NET 主機會啟動 Python 工作程序進行健康檢查，並驗證 JSON 回應。",
     ".NET host": ".NET 主機",
@@ -975,6 +978,7 @@
     "Teach: demonstrate an example · ShadowPlayer feature walkthrough": "Teach：示範範例 · ShadowPlayer 功能導覽",
     "Text is default and vision remains opt-in.": "文字為預設，視覺功能仍需主動啟用。",
     "Text is the default request mode and sends bounded numeric offsets only. Vision requires an explicit mode choice and a per-request confirmation. AI assistance remains separate from the machine-learning learning loop.": "文字是預設請求模式，只會傳送有限範圍內的數值偏移量。視覺功能需要明確選取，且每次請求都要確認。AI 輔助與機器學習流程分開。",
+    "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.": "文字是預設請求模式；影像視覺功能需要主動啟用。每次請求都要確認。",
     "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation. No real provider endpoint or model behavior has been verified.": "文字是預設請求模式；影像視覺功能需要主動啟用。每次請求都要確認。尚未驗證任何真實供應商端點或模型行為。",
     "Text is the default. Vision is opt-in, and every request needs confirmation.": "文字為預設；視覺功能需主動啟用，而且每次請求都要確認。",
     "Text stays the default; vision is opt-in.": "文字維持為預設；視覺功能需主動啟用。",

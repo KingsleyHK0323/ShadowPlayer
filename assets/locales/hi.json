@@ -1,4 +1,6 @@
 {
+  "guideLocaleBy": "OpenAI-Codex_Website03",
+  "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "hi",
   "dir": "ltr",
@@ -473,6 +475,7 @@
     "Teach: demonstrate an example · ShadowPlayer feature walkthrough": "सिखाएँ: उदाहरण दिखाएँ · ShadowPlayer सुविधा गाइड",
     "Text is default and vision remains opt-in.": "टेक्स्ट डिफ़ॉल्ट है और दृश्य विश्लेषण वैकल्पिक है।",
     "Text is the default request mode and sends bounded numeric offsets only. Vision requires an explicit mode choice and a per-request confirmation. AI assistance remains separate from the machine-learning learning loop.": "डिफ़ॉल्ट टेक्स्ट मोड केवल तय सीमा के संख्यात्मक ऑफ़सेट भेजता है। दृश्य विश्लेषण स्पष्ट रूप से चुनना और हर अनुरोध की पुष्टि करना ज़रूरी है। AI सहायता मशीन लर्निंग चक्र से अलग है।",
+    "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.": "टेक्स्ट डिफ़ॉल्ट अनुरोध मोड है। छवि विश्लेषण अलग से चालू करना और हर अनुरोध की पुष्टि करना ज़रूरी है।",
     "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation. No real provider endpoint or model behavior has been verified.": "टेक्स्ट डिफ़ॉल्ट अनुरोध मोड है। छवि विश्लेषण अलग से चालू करना और हर अनुरोध की पुष्टि करना ज़रूरी है। वास्तविक प्रदाता एंडपॉइंट या मॉडल के व्यवहार का सत्यापन नहीं हुआ।",
     "Text is the default. Vision is opt-in, and every request needs confirmation.": "टेक्स्ट डिफ़ॉल्ट है। दृश्य विश्लेषण वैकल्पिक है और हर अनुरोध के लिए पुष्टि ज़रूरी है।",
     "Text stays the default; vision is opt-in.": "टेक्स्ट डिफ़ॉल्ट है और दृश्य विश्लेषण वैकल्पिक है।",
@@ -614,6 +617,7 @@
     "Host and worker status": "होस्ट और वर्कर की स्थिति",
     "The .NET console host launches the Python worker and validates its JSON health response.": ".NET कंसोल होस्ट Python वर्कर चलाता है और उसकी स्थिति के JSON उत्तर की पुष्टि करता है।",
     "The integration test checks the worker identity, protocol version 1.0.0 and availability status.": "एकीकरण परीक्षण वर्कर की पहचान, प्रोटोकॉल संस्करण 1.0.0 और उपलब्धता जाँचता है।",
+    "Screen capture and input registration use a mock or test application.": "स्क्रीन कैप्चर और इनपुट दर्ज करने के लिए नकली या परीक्षण ऐप इस्तेमाल होता है।",
     "Screen capture and input registration use a mock or test application. No game or platform compatibility has been verified.": "स्क्रीन कैप्चर और इनपुट दर्ज करने के लिए नकली या परीक्षण ऐप इस्तेमाल होता है। किसी गेम या प्लेटफ़ॉर्म के साथ संगतता की पुष्टि नहीं हुई है।",
     "The .NET host launches the Python worker for a health check and validates the JSON response.": ".NET होस्ट स्थिति जाँचने के लिए Python वर्कर चलाता है और JSON उत्तर की पुष्टि करता है।",
     ".NET host": ".NET होस्ट",

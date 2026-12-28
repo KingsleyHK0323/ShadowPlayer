@@ -1,4 +1,6 @@
 {
+  "guideLocaleBy": "OpenAI-Codex_Website03",
+  "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "pl",
   "dir": "ltr",
@@ -473,6 +475,7 @@
     "Teach: demonstrate an example · ShadowPlayer feature walkthrough": "Nauczanie: pokaż przykład · Przewodnik po funkcji ShadowPlayer",
     "Text is default and vision remains opt-in.": "Domyślny jest tekst. Analizę obrazu włącza się na życzenie.",
     "Text is the default request mode and sends bounded numeric offsets only. Vision requires an explicit mode choice and a per-request confirmation. AI assistance remains separate from the machine-learning learning loop.": "Domyślny tryb tekstowy wysyła tylko przesunięcia liczbowe w ustalonych granicach. Analiza obrazu wymaga jawnego wyboru i potwierdzania każdego żądania. Pomoc AI jest oddzielona od cyklu uczenia maszynowego.",
+    "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.": "Domyślne są żądania tekstowe. Analiza obrazów wymaga wyraźnej zgody. Każde żądanie trzeba potwierdzić.",
     "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation. No real provider endpoint or model behavior has been verified.": "Domyślne są żądania tekstowe. Analiza obrazów wymaga wyraźnej zgody. Każde żądanie trzeba potwierdzić. Nie sprawdzono rzeczywistych punktów końcowych dostawców ani zachowania modeli.",
     "Text is the default. Vision is opt-in, and every request needs confirmation.": "Domyślny jest tekst. Analiza obrazu jest opcjonalna, a każde żądanie wymaga potwierdzenia.",
     "Text stays the default; vision is opt-in.": "Domyślny jest tekst. Analizę obrazu włącza się na życzenie.",
@@ -614,6 +617,7 @@
     "Host and worker status": "Stan hosta i workera",
     "The .NET console host launches the Python worker and validates its JSON health response.": "Host konsolowy .NET uruchamia workera Pythona i weryfikuje jego odpowiedź JSON ze stanem.",
     "The integration test checks the worker identity, protocol version 1.0.0 and availability status.": "Test integracyjny sprawdza tożsamość workera, wersję protokołu 1.0.0 oraz status dostępności.",
+    "Screen capture and input registration use a mock or test application.": "Przechwytywanie ekranu i rejestrowanie wejścia odbywa się za pomocą aplikacji testowej lub atrapy.",
     "Screen capture and input registration use a mock or test application. No game or platform compatibility has been verified.": "Przechwytywanie ekranu i rejestrowanie wejścia odbywa się za pomocą aplikacji testowej lub atrapy. Nie zweryfikowano zgodności z żadną grą ani platformą.",
     "The .NET host launches the Python worker for a health check and validates the JSON response.": "Host .NET uruchamia workera Pythona w celu sprawdzenia jego stanu i weryfikuje odpowiedź JSON.",
     ".NET host": "Host .NET",

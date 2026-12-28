@@ -160,7 +160,7 @@ for (const catalog of catalogs) {
 }
 assert.equal(catalogs[0].messages["AI gameplay assistant for gamers"], "AI gameplay assistant for gamers");
 assert.notEqual(catalogs.find((catalog) => catalog.locale === "zh-Hant").messages["AI gameplay assistant for gamers"], catalogs[0].messages["AI gameplay assistant for gamers"]);
-assert.equal(sourceKeys.length, 1439, "The locale source dictionary count must match the documented total.");
+assert.equal(sourceKeys.length, 1441, "The locale source dictionary includes the separate capture and guide sentences.");
 for (const catalog of catalogs) {
   for (const key of ["Menu", "Open navigation", "Close navigation"]) {
     assert.ok(catalog.messages[key], `${catalog.locale} is missing ${key}.`);
@@ -360,7 +360,7 @@ assert.ok(i18n.includes('if (!anchor || anchor.hasAttribute("download")) return;
 assert.ok(i18n.includes('if (anchor.hasAttribute("download")) return;'),
   "Bulk locale changes preserve download links.");
 assert.match(i18n, /locale-navigation\.mjs\?v=ux47-1/, "The locale helper uses the current cache revision.");
-assert.match(read("assets/i18n-boot.js"), /i18n\.js\?v=uxjourney03-1/, "The bootstrap loads the current locale module.");
+assert.match(read("assets/i18n-boot.js"), /i18n\.js\?v=uxjourney03-1&rev=capturelocale52"/, "The bootstrap loads the current locale module.");
 assert.match(read("assets/i18n-boot.js"), /import\("\.\/route-demo\.js\?v=uxjourney03-1"\)/, "The homepage route demo uses the current cache revision.");
 assert.match(read("assets/legal.js"), /i18n\.js\?v=uxjourney03-1/, "Legal pages use the same locale revision.");
 assert.match(read("legal.html"), /legal\.js\?v=uxfix04-1/, "Legal pages load the current bootstrap.");
@@ -386,7 +386,7 @@ for (const page of ["guide.html", "installed-files.html"]) {
   assert.ok(html.includes("https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0"), "Official fixed release link.");
   assert.ok(html.includes("ShadowPlayer_1.0.0_x64_en-US.msi"), "Original MSI is identified.");
 }
-assert.match(read("assets/i18n.js"), /\.json\?v=uxjourney03-1/, "Locale files use the current revision.");
+assert.match(read("assets/i18n.js"), /\.json\?v=capturelocale52-1/, "Locale files use the current revision.");
 for (const catalog of catalogs) {
   for (const key of [
     "Snapshot v1.0.1 is an unsigned Windows x64 test build for preparing and reopening synthetic learning files. It is not a complete game-playing application.",
@@ -395,6 +395,35 @@ for (const catalog of catalogs) {
     "Do not delete the Windows Installer cache. The original MSI may help, but it does not guarantee the upgrade will succeed."
   ]) assert.ok(catalog.messages[key], catalog.locale + " is missing scoped status copy.");
 }
+for (const page of ["index.html", "guide.html"]) {
+  const bootstrap = read(page).match(/<script\b[^>]*\bsrc="(assets\/i18n-boot\.js\?[^"]+)"/i);
+  assert.ok(bootstrap, page + " loads the locale bootstrap.");
+  assert.equal(bootstrap[1], "assets/i18n-boot.js?v=uxjourney03-1&amp;rev=capturelocale52", page + " uses the current locale revision.");
+}
+// The status paragraphs are translated independently, using their actual HTML text as keys.
+const statusSection = read("index.html").match(/<section\b[^>]*\bid="status"[^>]*>([\s\S]*?)<\/section>/i);
+assert.ok(statusSection, "The homepage exposes the status section.");
+const statusParagraphs = [...statusSection[1].matchAll(/<p\b[^>]*>([^<]+)<\/p>/gi)].map((match) => match[1].trim());
+const capturePositions = statusParagraphs.flatMap((text, index) => text.startsWith("Screen capture and input registration") ? [index] : []);
+assert.equal(capturePositions.length, 1, "The status section has one capture and input paragraph.");
+const statusCopy = statusParagraphs.slice(capturePositions[0], capturePositions[0] + 2);
+assert.equal(statusCopy.length, 2, "The capture paragraph is followed by the verification limits.");
+assert.match(statusCopy[1], /^Real input, games, devices and broad AI behavior/, "The next status paragraph describes verification limits.");
+const guideModel = read("guide.html").match(/<article\b[^>]*\bid="model-connections"[^>]*>([\s\S]*?)<\/article>/i);
+assert.ok(guideModel, "The guide exposes the model connections topic.");
+const guideCopy = [...guideModel[1].matchAll(/<p\b[^>]*>([^<]+)<\/p>/gi)]
+  .map((match) => match[1].trim()).filter((text) => text.startsWith("Text is the default request mode;"));
+assert.deepEqual(guideCopy, ["Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation."],
+  "The guide contains the independent request-mode paragraph.");
+for (const key of [...statusCopy, ...guideCopy]) {
+  assert.equal(catalogs[0].messages[key], key, "The English catalog contains the exact status paragraph.");
+  for (const catalog of catalogs) {
+    const translation = catalog.messages[key];
+    assert.ok(typeof translation === "string" && translation.trim(), catalog.locale + " is missing a status paragraph.");
+    if (catalog.locale !== "en") assert.notEqual(translation, key, catalog.locale + " retains an untranslated status paragraph.");
+  }
+}
+// Modified by: OpenAI-Codex_Website02
 // Modified by: OpenAI-Codex_GuideSync47
 
 // Modified by: OpenAI-Codex_W02
@@ -426,3 +455,5 @@ for (const file of [...appScreens, "installed-files.html"]) {
 }
 // OpenAI-Codex_Website03Cache
 // OpenAI-Codex_Dev52
+// Modified by: OpenAI-Codex_GuideLocale
+// Modified by: OpenAI-Codex_DictionaryRev

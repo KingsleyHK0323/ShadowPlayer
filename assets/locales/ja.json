@@ -1,4 +1,6 @@
 {
+  "guideLocaleBy": "OpenAI-Codex_Website03",
+  "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "ja",
   "dir": "ltr",
@@ -58,6 +60,7 @@
     "Host and worker status": "ホストとワーカーの状態",
     "The .NET console host launches the Python worker and validates its JSON health response.": ".NET コンソールホストが Python ワーカーを起動し、ヘルスチェックの JSON 応答を検証します。",
     "The integration test checks the worker identity, protocol version 1.0.0 and availability status.": "統合テストではワーカーの識別子、プロトコルのバージョン 1.0.0、利用可否を確認します。",
+    "Screen capture and input registration use a mock or test application.": "画面の取得と入力の登録には模擬アプリまたはテスト用アプリを使います。",
     "Screen capture and input registration use a mock or test application. No game or platform compatibility has been verified.": "画面の取得と入力の登録には模擬アプリまたはテスト用アプリを使います。ゲームやプラットフォームとの互換性は未検証です。",
     "The .NET host launches the Python worker for a health check and validates the JSON response.": ".NET ホストがヘルスチェック用に Python ワーカーを起動し、JSON 応答を検証します。",
     ".NET host": ".NET ホスト",
@@ -976,6 +979,7 @@
     "Teach: demonstrate an example · ShadowPlayer feature walkthrough": "教示：例を実演 · ShadowPlayer 機能ガイド",
     "Text is default and vision remains opt-in.": "テキストが標準で、画像認識は引き続き任意です。",
     "Text is the default request mode and sends bounded numeric offsets only. Vision requires an explicit mode choice and a per-request confirmation. AI assistance remains separate from the machine-learning learning loop.": "標準のテキストモードでは範囲を制限した数値の差分だけを送信します。画像認識には明示的なモード選択とリクエストごとの確認が必要です。AI 支援は機械学習ループから独立しています。",
+    "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.": "リクエストはテキストが標準で、画像を使う認識機能は明示的に有効にする必要があります。毎回確認が必要です。",
     "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation. No real provider endpoint or model behavior has been verified.": "リクエストはテキストが標準で、画像を使う認識機能は明示的に有効にする必要があります。毎回確認が必要です。実際のプロバイダーのエンドポイントやモデルの動作は未検証です。",
     "Text is the default. Vision is opt-in, and every request needs confirmation.": "テキストが標準です。画像認識は任意で、リクエストごとに確認が必要です。",
     "Text stays the default; vision is opt-in.": "引き続きテキストが標準で、画像認識は任意です。",

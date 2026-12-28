@@ -1,4 +1,6 @@
 {
+  "guideLocaleBy": "OpenAI-Codex_Website03",
+  "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "ru",
   "dir": "ltr",
@@ -471,6 +473,7 @@
     "Teach: demonstrate an example · ShadowPlayer feature walkthrough": "Обучение: показать пример · Обзор функции ShadowPlayer",
     "Text is default and vision remains opt-in.": "По умолчанию используется текст. Зрение включается по выбору.",
     "Text is the default request mode and sends bounded numeric offsets only. Vision requires an explicit mode choice and a per-request confirmation. AI assistance remains separate from the machine-learning learning loop.": "В текстовом режиме по умолчанию отправляются только числовые смещения в заданных пределах. Зрение нужно явно выбрать и подтверждать каждый запрос. Помощь ИИ отделена от цикла машинного обучения.",
+    "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.": "По умолчанию запросы текстовые. Анализ изображений нужно включить явно. Каждый запрос требует подтверждения.",
     "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation. No real provider endpoint or model behavior has been verified.": "По умолчанию запросы текстовые. Анализ изображений нужно включить явно. Каждый запрос требует подтверждения. Реальные адреса поставщиков и поведение моделей не проверены.",
     "Text is the default. Vision is opt-in, and every request needs confirmation.": "По умолчанию используется текст. Зрение включается по выбору, каждый запрос требует подтверждения.",
     "Text stays the default; vision is opt-in.": "По умолчанию используется текст. Зрение включается по выбору.",
@@ -612,6 +615,7 @@
     "Host and worker status": "Состояние хоста и рабочего процесса",
     "The .NET console host launches the Python worker and validates its JSON health response.": "Консольный хост .NET запускает рабочий процесс Python и проверяет JSON-ответ о состоянии.",
     "The integration test checks the worker identity, protocol version 1.0.0 and availability status.": "Интеграционный тест проверяет идентификатор рабочего процесса, версию протокола 1.0.0 и статус доступности.",
+    "Screen capture and input registration use a mock or test application.": "Для захвата экрана и регистрации ввода используется имитационное или тестовое приложение.",
     "Screen capture and input registration use a mock or test application. No game or platform compatibility has been verified.": "Для захвата экрана и регистрации ввода используется имитационное или тестовое приложение. Совместимость с играми и платформами не проверялась.",
     "The .NET host launches the Python worker for a health check and validates the JSON response.": "Хост .NET запускает рабочий процесс Python для проверки состояния и проверяет JSON-ответ.",
     ".NET host": "Хост .NET",

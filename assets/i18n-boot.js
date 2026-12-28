@@ -1,4 +1,4 @@
-import { initI18n } from "./i18n.js?v=uxjourney03-1&rev=dev52";
+import { initI18n } from "./i18n.js?v=uxjourney03-1&rev=capturelocale52"; // Modified by: OpenAI-Codex_Website01_Dev52
 
 await initI18n();
 

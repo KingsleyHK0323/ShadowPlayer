@@ -1,4 +1,6 @@
 {
+  "guideLocaleBy": "OpenAI-Codex_Website03",
+  "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "th",
   "dir": "ltr",
@@ -60,6 +62,7 @@
     "Host and worker status": "สถานะ Host และ Worker",
     "The .NET console host launches the Python worker and validates its JSON health response.": "Host แบบคอนโซล .NET เรียกใช้ Python worker และตรวจสอบคำตอบสถานะสุขภาพในรูปแบบ JSON",
     "The integration test checks the worker identity, protocol version 1.0.0 and availability status.": "การทดสอบการผสานการทำงานตรวจสอบตัวตนของ worker, เวอร์ชันโปรโตคอล 1.0.0 และสถานะความพร้อมใช้งาน",
+    "Screen capture and input registration use a mock or test application.": "การจับภาพหน้าจอและการลงทะเบียนอินพุตใช้แอปจำลองหรือแอปทดสอบ",
     "Screen capture and input registration use a mock or test application. No game or platform compatibility has been verified.": "การจับภาพหน้าจอและการลงทะเบียนอินพุตใช้แอปจำลองหรือแอปทดสอบ ยังไม่มีการตรวจสอบความเข้ากันได้กับเกมหรือแพลตฟอร์มใด",
     "The .NET host launches the Python worker for a health check and validates the JSON response.": "Host .NET เรียกใช้ Python worker เพื่อตรวจสอบสถานะสุขภาพ และตรวจสอบคำตอบ JSON",
     ".NET host": "Host .NET",
@@ -978,6 +981,7 @@
     "Teach: demonstrate an example · ShadowPlayer feature walkthrough": "สอน: สาธิตตัวอย่าง · คู่มือฟีเจอร์ ShadowPlayer",
     "Text is default and vision remains opt-in.": "ข้อความเป็นค่าเริ่มต้น และยังต้องเลือกเปิดการมองเห็นเอง",
     "Text is the default request mode and sends bounded numeric offsets only. Vision requires an explicit mode choice and a per-request confirmation. AI assistance remains separate from the machine-learning learning loop.": "โหมดคำขอเริ่มต้นคือข้อความ โดยส่งเฉพาะค่าชดเชยตัวเลขในช่วงที่กำหนด การมองเห็นต้องเลือกโหมดอย่างชัดเจนและยืนยันทุกคำขอ ตัวช่วย AI แยกจากวงจรการเรียนรู้ของเครื่อง",
+    "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.": "โหมดคำขอเริ่มต้นคือข้อความ ต้องเลือกเปิดการมองเห็นจากภาพเอง ทุกคำขอต้องยืนยัน",
     "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation. No real provider endpoint or model behavior has been verified.": "โหมดคำขอเริ่มต้นคือข้อความ ต้องเลือกเปิดการมองเห็นจากภาพเอง ทุกคำขอต้องยืนยัน ยังไม่ได้ตรวจสอบปลายทางผู้ให้บริการจริงหรือพฤติกรรมโมเดล",
     "Text is the default. Vision is opt-in, and every request needs confirmation.": "ใช้ข้อความเป็นค่าเริ่มต้น การมองเห็นต้องเลือกเปิดเอง และทุกคำขอต้องยืนยัน",
     "Text stays the default; vision is opt-in.": "ข้อความยังเป็นค่าเริ่มต้น การมองเห็นต้องเลือกเปิดเอง",

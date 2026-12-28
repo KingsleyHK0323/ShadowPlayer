@@ -64,7 +64,7 @@ Choose WebVTT captions in 18 languages in the [film library](https://kingsleyhk0
 - [User guide](https://kingsleyhk0323.github.io/ShadowPlayer/usage-guide.html) explains the examples and current limits.
 - [Look up Windows installation records](https://kingsleyhk0323.github.io/ShadowPlayer/installed-files.html) to see the paths observed for published Setup and MSI packages. The page uses published records and does not scan your device.
 
-The website is available in 18 languages. Use its language picker to change the interface and the film player’s subtitle picker to select captions separately.
+The website is available in 18 languages. The homepage screen-capture explanation and the guide image-consent explanation follow the interface language. <!-- OpenAI-Codex_Website01_Dev52 --> Use its language picker to change the interface and the film player’s subtitle picker to select captions separately.
 
 ## Downloads and status
 

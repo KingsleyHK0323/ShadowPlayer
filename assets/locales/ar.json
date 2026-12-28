@@ -1,4 +1,6 @@
 {
+  "guideLocaleBy": "OpenAI-Codex_Website03",
+  "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
   "locale": "ar",
   "dir": "rtl",
@@ -473,6 +475,7 @@
     "Teach: demonstrate an example · ShadowPlayer feature walkthrough": "التعليم: قدّم مثالًا · شرح ميزة ShadowPlayer",
     "Text is default and vision remains opt-in.": "النص افتراضي والرؤية اختيارية.",
     "Text is the default request mode and sends bounded numeric offsets only. Vision requires an explicit mode choice and a per-request confirmation. AI assistance remains separate from the machine-learning learning loop.": "يرسل وضع النص الافتراضي إزاحات رقمية محدودة فقط. تتطلب الرؤية اختيارًا صريحًا للوضع وتأكيد كل طلب. تظل مساعدة الذكاء الاصطناعي منفصلة عن دورة التعلم الآلي.",
+    "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation.": "النص هو الوضع الافتراضي. يتطلب تحليل الصور تفعيلًا صريحًا وكل طلب تأكيدًا.",
     "Text is the default request mode; image-based vision requires an explicit opt-in. Each request needs confirmation. No real provider endpoint or model behavior has been verified.": "النص هو الوضع الافتراضي. يتطلب تحليل الصور تفعيلًا صريحًا وكل طلب تأكيدًا. لم يُتحقق من نقطة نهاية فعلية لمزود أو من سلوك نموذج.",
     "Text is the default. Vision is opt-in, and every request needs confirmation.": "النص افتراضي والرؤية اختيارية وكل طلب يحتاج إلى تأكيد.",
     "Text stays the default; vision is opt-in.": "النص افتراضي والرؤية اختيارية.",
@@ -614,6 +617,7 @@
     "Host and worker status": "حالة المضيف والعامل",
     "The .NET console host launches the Python worker and validates its JSON health response.": "يشغّل مضيف وحدة التحكم ‎.NET عامل Python ويتحقق من استجابة فحص السلامة بصيغة JSON.",
     "The integration test checks the worker identity, protocol version 1.0.0 and availability status.": "يتحقق اختبار التكامل من هوية العامل وإصدار البروتوكول 1.0.0 وحالة التوفر.",
+    "Screen capture and input registration use a mock or test application.": "يُستخدم تطبيق محاكاة أو اختبار لالتقاط الشاشة وتسجيل المدخلات.",
     "Screen capture and input registration use a mock or test application. No game or platform compatibility has been verified.": "يُستخدم تطبيق محاكاة أو اختبار لالتقاط الشاشة وتسجيل المدخلات. لم يُتحقق من التوافق مع أي لعبة أو منصة.",
     "The .NET host launches the Python worker for a health check and validates the JSON response.": "يشغّل مضيف ‎.NET عامل Python لفحص السلامة ويتحقق من استجابة JSON.",
     ".NET host": "مضيف ‎.NET",
