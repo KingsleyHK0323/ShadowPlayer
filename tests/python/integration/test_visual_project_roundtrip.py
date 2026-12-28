@@ -90,6 +90,8 @@ class VisualProjectRoundTripTests(unittest.TestCase):
             learning_zip_load_active=[False], learning_change_busy=[False], teach_round_busy=False,
             teach_round_revision=0, pending_teach_stale=False, teach_round_temporal_selected=False,
             model=PlayStyle(), model_source_category="unknown",
+            # OpenAI-Codex_SourceCode01: bind the real constructor for extracted callbacks.
+            VisualTeachingProject=VisualTeachingProject,
             group_visual_examples=group_visual_examples, read_zip_responsively=self._read_zip,
             ZipReadBusy=learning_read_ui.ZipReadBusy, ZipReadCancelled=learning_read_ui.ZipReadCancelled,
             ZipReadFailed=learning_read_ui.ZipReadFailed,

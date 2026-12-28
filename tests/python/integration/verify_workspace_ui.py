@@ -529,8 +529,13 @@ def verify_workspace_responsive_analysis(root, panel, root_path, other_root, fil
         try:
             root.wait_variable(done)
         finally:
-            if pending is not None:
-                root.after_cancel(pending)
+            try:
+                if pending is not None:
+                    root.after_cancel(pending)
+            finally:
+                # OpenAI-Codex_SourceCode03: release Tcl state on the Tk thread.
+                poll = None
+                done = None
         if failure is not None:
             raise failure
 
@@ -682,9 +687,14 @@ def verify_workspace_responsive_analysis(root, panel, root_path, other_root, fil
                 unchanged()
             finally:
                 probe.release.set()
-                if pending is not None:
-                    root.after_cancel(pending)
-                await_tk(lambda: not learning_read_ui.read_in_progress(), "workspace_analysis_cleanup_timeout")
+                try:
+                    if pending is not None:
+                        root.after_cancel(pending)
+                    await_tk(lambda: not learning_read_ui.read_in_progress(), "workspace_analysis_cleanup_timeout")
+                finally:
+                    # The rescheduling callback closes over itself and the workspace.
+                    drive = None
+                    failure = None
     finally:
         _workspace_analysis_probe = None
         if not was_open and panel._more_actions_open:
@@ -3120,13 +3130,38 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             temporary.cleanup()
 
 
+def _run_workspace_with_unraisable_guard() -> None:
+    # OpenAI-Codex_SourceCode03: observe only this acceptance run and retain no exception objects.
+    import gc
+
+    failures = []
+    previous_hook = sys.unraisablehook
+
+    def record_unraisable(event):
+        name = getattr(event.object, "__qualname__", "")
+        failures.append("tk_variable" if name == "Variable.__del__" else "other")
+        previous_hook(event)
+
+    sys.unraisablehook = record_unraisable
+    try:
+        try:
+            if sys.platform == "linux":
+                run_hosted_linux_workspace()
+            else:
+                runner_temp = verify_hosted_gate()
+                run_hosted_ui_acceptance(runner_temp)
+        finally:
+            # The workspace and its Tk root have been torn down on the main thread.
+            gc.collect()
+        require(not failures, "workspace_tk_variable_unraisable" if "tk_variable" in failures
+                else "workspace_unraisable")
+    finally:
+        sys.unraisablehook = previous_hook
+
+
 def main() -> int:
     try:
-        if sys.platform == "linux":
-            run_hosted_linux_workspace()
-        else:
-            runner_temp = verify_hosted_gate()
-            run_hosted_ui_acceptance(runner_temp)
+        _run_workspace_with_unraisable_guard()
     except VerificationFailure as error:
         print(f"WORKSPACE_UI_FAIL:{error.marker}:line={error.line}", file=sys.stderr)
         return 1
@@ -3146,6 +3181,7 @@ def main() -> int:
     print("WORKSPACE_UI_CHECK:background_import_cancel_and_commit")
     print("WORKSPACE_EXPORT_UI_OK")
     print("WORKSPACE_TREE_REFRESH_UI_OK synthetic=1")
+    print("WORKSPACE_ANALYSIS_UI_OK synthetic=1")
     print("WORKSPACE_UI_OK")
     return 0
 

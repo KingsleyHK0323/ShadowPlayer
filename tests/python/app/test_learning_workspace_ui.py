@@ -2822,6 +2822,7 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
             panel.editor_path_var = FakeVariable()
             panel.action_hint_var = FakeVariable()
             panel._root_display_label = lambda root: root.name
+            panel.step_history = None  # OpenAI-Codex_SourceCode01: match the panel initializer.
             panel._record_step = Mock()
             save_button, other_button = FakeButton(), FakeButton()
             panel.buttons = {save_button: lambda *_: True, other_button: lambda *_: True}
