@@ -2,14 +2,15 @@
 # OpenAI-Codex
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_SourceCode05
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Upgrade')]
 param(
     [Parameter(Mandatory = $true)][string]$PayloadRoot,
     [Parameter(Mandatory = $true)][string]$ManifestPath,
     [Parameter(Mandatory = $true)][string]$OutputDirectory,
     [Parameter(Mandatory = $true)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedManifestSha256,
-    [Parameter(Mandatory = $true)][string]$PreviousMsiPath,
-    [Parameter(Mandatory = $true)][string]$PreviousSnapshotMsiPath
+    [Parameter(Mandatory = $true, ParameterSetName = 'Upgrade')][string]$PreviousMsiPath,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Upgrade')][string]$PreviousSnapshotMsiPath,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Fresh')][switch]$FreshOnly
 )
 
 Set-StrictMode -Version Latest
@@ -20,13 +21,16 @@ Assert-GitHubHostedWindows
 
 $productName = 'ShadowPlayer'
 $manufacturer = 'KingsleyHK0323'
-$productVersion = '1.0.2'
+$productVersion = '1.1.0'
 $architecture = 'x64'
 $upgradeCode = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
-$productCode = '{AA6813F0-3B0B-45E5-AB00-5AFC45510E25}'
-$msiFileName = 'ShadowPlayer_1.0.2_x64_en-US.msi'
-$setupFileName = 'ShadowPlayer_1.0.2_x64-setup.exe'
-$recoveryPins = @(Get-ShadowPlayerRecoveryMsiPins)
+$productCode = '{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}'
+$msiFileName = 'ShadowPlayer_1.1.0_x64_en-US.msi'
+$setupFileName = 'ShadowPlayer_1.1.0_x64-setup.exe'
+$isFreshOnly = $PSCmdlet.ParameterSetName -ceq 'Fresh'
+if ($isFreshOnly -and -not $FreshOnly) { throw 'Fresh mode must be explicitly enabled.' }
+$recoveryPins = @()
+if (-not $isFreshOnly) { $recoveryPins = @(Get-ShadowPlayerRecoveryMsiPins) }
 $cabinetName = 'ShadowPlayerPayload.cab'
 $summaryTemplate = 'x64;1033'
 $footerMagic = 'SPSETUPMSI000001'
@@ -95,18 +99,21 @@ function Get-RecoveryMsiPackageCode {
 
 $runnerTemp = Get-CanonicalPath $env:RUNNER_TEMP
 Assert-NoReparseAncestors -Path $runnerTemp
-$recoveryPaths = @(
-    (Get-CanonicalPath $PreviousMsiPath),
-    (Get-CanonicalPath $PreviousSnapshotMsiPath)
-)
-if ($recoveryPaths[0] -ieq $recoveryPaths[1]) { throw 'Recovery MSI inputs must be separate files.' }
-for ($recoveryIndex = 0; $recoveryIndex -lt $recoveryPins.Count; $recoveryIndex++) {
-    $recoveryPath = $recoveryPaths[$recoveryIndex]
-    if ($recoveryPath -ieq $runnerTemp -or -not (Test-PathWithin -Parent $runnerTemp -Child $recoveryPath) -or
-        -not (Test-Path -LiteralPath $recoveryPath -PathType Leaf)) {
-        throw 'Both recovery MSI files must be regular files inside RUNNER_TEMP.'
+$recoveryPaths = @()
+if (-not $isFreshOnly) {
+    $recoveryPaths = @(
+        (Get-CanonicalPath $PreviousMsiPath),
+        (Get-CanonicalPath $PreviousSnapshotMsiPath)
+    )
+    if ($recoveryPaths[0] -ieq $recoveryPaths[1]) { throw 'Recovery MSI inputs must be separate files.' }
+    for ($recoveryIndex = 0; $recoveryIndex -lt $recoveryPins.Count; $recoveryIndex++) {
+        $recoveryPath = $recoveryPaths[$recoveryIndex]
+        if ($recoveryPath -ieq $runnerTemp -or -not (Test-PathWithin -Parent $runnerTemp -Child $recoveryPath) -or
+            -not (Test-Path -LiteralPath $recoveryPath -PathType Leaf)) {
+            throw 'Both recovery MSI files must be regular files inside RUNNER_TEMP.'
+        }
+        Assert-RecoveryMsiBytes -SourcePath $recoveryPath -Pin $recoveryPins[$recoveryIndex] -RequireOriginalFileName
     }
-    Assert-RecoveryMsiBytes -SourcePath $recoveryPath -Pin $recoveryPins[$recoveryIndex] -RequireOriginalFileName
 }
 $workRoot = Join-Path $runnerTemp ('ShadowPlayerCandidate-' + [Guid]::NewGuid().ToString('N'))
 $stagedOutput = Join-Path $outputParent ('.ShadowPlayerCandidate-' + [Guid]::NewGuid().ToString('N'))
@@ -131,15 +138,18 @@ try {
     [void][IO.Directory]::CreateDirectory($cabRoot)
     [void][IO.Directory]::CreateDirectory($cabExtract)
 
-    $recoveryStages = @(
-        for ($recoveryIndex = 0; $recoveryIndex -lt $recoveryPins.Count; $recoveryIndex++) {
-            $recoveryStage = Join-Path $workRoot $recoveryPins[$recoveryIndex].FileName
-            [IO.File]::Copy($recoveryPaths[$recoveryIndex], $recoveryStage, $false)
-            Assert-RecoveryMsiBytes -SourcePath $recoveryStage -Pin $recoveryPins[$recoveryIndex] -RequireOriginalFileName
-            $recoveryStage
-        }
-    )
+    $recoveryStages = @()
+    if (-not $isFreshOnly) {
+        $recoveryStages = @(
+            for ($recoveryIndex = 0; $recoveryIndex -lt $recoveryPins.Count; $recoveryIndex++) {
+                $recoveryStage = Join-Path $workRoot $recoveryPins[$recoveryIndex].FileName
+                [IO.File]::Copy($recoveryPaths[$recoveryIndex], $recoveryStage, $false)
+                Assert-RecoveryMsiBytes -SourcePath $recoveryStage -Pin $recoveryPins[$recoveryIndex] -RequireOriginalFileName
+                $recoveryStage
+            }
+        )
 
+    }
     $stagedFiles = [Collections.Generic.List[object]]::new()
     foreach ($file in $plan.Files) {
         $destination = Join-Path $stagingPayload $file.CabinetStageName
@@ -185,12 +195,15 @@ try {
 
     $msiWorkPath = Join-Path $workRoot 'candidate.msi'
     $installer = New-WindowsInstallerCom
-    $recoveryPackageCodes = @(
-        for ($recoveryIndex = 0; $recoveryIndex -lt $recoveryPins.Count; $recoveryIndex++) {
-            Get-RecoveryMsiPackageCode -Installer $installer -SourcePath $recoveryStages[$recoveryIndex] -Pin $recoveryPins[$recoveryIndex]
-        }
-    )
-    if ($recoveryPackageCodes[0] -ceq $recoveryPackageCodes[1]) { throw 'Recovery MSI PackageCodes must be different.' }
+    $recoveryPackageCodes = @()
+    if (-not $isFreshOnly) {
+        $recoveryPackageCodes = @(
+            for ($recoveryIndex = 0; $recoveryIndex -lt $recoveryPins.Count; $recoveryIndex++) {
+                Get-RecoveryMsiPackageCode -Installer $installer -SourcePath $recoveryStages[$recoveryIndex] -Pin $recoveryPins[$recoveryIndex]
+            }
+        )
+        if ($recoveryPackageCodes[0] -ceq $recoveryPackageCodes[1]) { throw 'Recovery MSI PackageCodes must be different.' }
+    }
     $database = $installer.OpenDatabase($msiWorkPath, 3)
     $summary = $database.SummaryInformation(20)
     $summary.Property(1) = 0
@@ -225,6 +238,7 @@ try {
 
     do { $packageCode = [Guid]::NewGuid().ToString('B').ToUpperInvariant() }
     while ($packageCode -ceq $productCode -or $packageCode -ceq $upgradeCode -or $recoveryPackageCodes -ccontains $packageCode)
+    $secureProperties = if ($isFreshOnly) { 'SPOLDER;SPNEWER' } else { 'SPPREVIOUS;SPPREVIOUS101;SPOLDER;SPNEWER' }
     $properties = @(
         @('ProductCode',$productCode),
         @('ProductLanguage','1033'),
@@ -232,21 +246,23 @@ try {
         @('ProductVersion',$productVersion),
         @('Manufacturer',$manufacturer),
         @('UpgradeCode',$upgradeCode),
-        @('SecureCustomProperties','SPPREVIOUS;SPPREVIOUS101;SPOLDER;SPNEWER'),
+        @('SecureCustomProperties',$secureProperties),
         @('ErrorDialog','ErrorDialog'),
         @('ARPCOMMENTS','Per-user Windows 10/11 x64 public beta candidate.')
     )
     foreach ($row in $properties) { Add-MsiRow -Installer $installer -Database $database -Table 'Property' -Columns @('Property','Value') -Values $row }
     $upgradeColumns = @('UpgradeCode','VersionMin','VersionMax','Language','Attributes','Remove','ActionProperty')
-    Add-MsiRow -Installer $installer -Database $database -Table 'Upgrade' -Columns $upgradeColumns -Values @($upgradeCode,'1.0.0','1.0.0','1033',768,'ALL','SPPREVIOUS')
-    Add-MsiRow -Installer $installer -Database $database -Table 'Upgrade' -Columns $upgradeColumns -Values @($upgradeCode,'1.0.1','1.0.1','1033',768,'ALL','SPPREVIOUS101')
+    if (-not $isFreshOnly) {
+        Add-MsiRow -Installer $installer -Database $database -Table 'Upgrade' -Columns $upgradeColumns -Values @($upgradeCode,'1.0.0','1.0.0','1033',768,'ALL','SPPREVIOUS')
+        Add-MsiRow -Installer $installer -Database $database -Table 'Upgrade' -Columns $upgradeColumns -Values @($upgradeCode,'1.0.1','1.0.1','1033',768,'ALL','SPPREVIOUS101')
+    }
     Add-MsiRow -Installer $installer -Database $database -Table 'Upgrade' -Columns $upgradeColumns -Values @($upgradeCode,$null,$productVersion,$null,2,$null,'SPOLDER')
     Add-MsiRow -Installer $installer -Database $database -Table 'Upgrade' -Columns $upgradeColumns -Values @($upgradeCode,$productVersion,$null,$null,258,$null,'SPNEWER')
 
     foreach ($row in $plan.Directories) {
         Add-MsiRow -Installer $installer -Database $database -Table 'Directory' -Columns @('Directory','Directory_Parent','DefaultDir') -Values @($row.Id,$row.ParentId,$row.DefaultDir)
     }
-    Add-MsiRow -Installer $installer -Database $database -Table 'Feature' -Columns @('Feature','Feature_Parent','Title','Description','Display','Level','Directory_','Attributes') -Values @('MainFeature',$null,'ShadowPlayer','ShadowPlayer Snapshot v1.0.2',1,1,'APPROOT',0) # OpenAI-Codex_SourceCode01
+    Add-MsiRow -Installer $installer -Database $database -Table 'Feature' -Columns @('Feature','Feature_Parent','Title','Description','Display','Level','Directory_','Attributes') -Values @('MainFeature',$null,'ShadowPlayer','ShadowPlayer Snapshot v1.1.0',1,1,'APPROOT',0) # OpenAI-Codex_SourceCode01
     Add-MsiRow -Installer $installer -Database $database -Table 'AppSearch' -Columns @('Property','Signature_') -Values @('SPWINDOWSBUILD','WindowsBuildSignature')
     Add-MsiRow -Installer $installer -Database $database -Table 'RegLocator' -Columns @('Signature_','Root','Key','Name','Type') -Values @('WindowsBuildSignature',2,'SOFTWARE\Microsoft\Windows NT\CurrentVersion','CurrentBuildNumber',18)
 
@@ -270,22 +286,28 @@ try {
     Add-MsiRow -Installer $installer -Database $database -Table 'Shortcut' -Columns @('Shortcut','Directory_','Name','Component_','Target','Arguments','Description','Hotkey','Icon_','IconIndex','ShowCmd','WkDir','DisplayResourceDLL','DisplayResourceId','DescriptionResourceDLL','DescriptionResourceId') -Values @('ShadowPlayerStartMenu','STARTMENUDIR',$shortcutName,$shortcutComponent,'[APPROOT]ShadowPlayer.exe',$null,'ShadowPlayer',$null,$null,$null,1,'APPROOT',$null,$null,$null,$null)
 
     Add-MsiRow -Installer $installer -Database $database -Table 'Media' -Columns @('DiskId','LastSequence','DiskPrompt','Cabinet','VolumeLabel','Source') -Values @(1,$plan.Files.Count,$null,('#' + $cabinetName),$null,$null)
-    Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)','ShadowPlayer Snapshot v1.0.2 requires 64-bit Windows 10 or later. Removal of an existing installation remains available.')
-    $knownPreviousCondition = ('(NOT SPPREVIOUS OR SPPREVIOUS="{0}") AND (NOT SPPREVIOUS101 OR SPPREVIOUS101="{1}") AND NOT (SPPREVIOUS AND SPPREVIOUS101)' -f $recoveryPins[0].ProductCode, $recoveryPins[1].ProductCode)
-    $allPreviousCondition = '(NOT SPOLDER AND NOT SPPREVIOUS AND NOT SPPREVIOUS101) OR (SPPREVIOUS AND SPOLDER=SPPREVIOUS) OR (SPPREVIOUS101 AND SPOLDER=SPPREVIOUS101)'
-    $removePreviousCondition = ('NOT Installed AND NOT SPNEWER AND ((SPPREVIOUS="{0}" AND NOT SPPREVIOUS101 AND SPOLDER=SPPREVIOUS) OR (SPPREVIOUS101="{1}" AND NOT SPPREVIOUS AND SPOLDER=SPPREVIOUS101))' -f $recoveryPins[0].ProductCode, $recoveryPins[1].ProductCode)
-    Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @($knownPreviousCondition,'Only one supported ShadowPlayer 1.0.0 or Snapshot v1.0.1 installation can be upgraded by this package.')
-    Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @($allPreviousCondition,'An unknown or additional older ShadowPlayer installation is present.')
-    Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('Installed OR NOT SPNEWER','A ShadowPlayer installation of this version or newer is already present.')
+    Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)','ShadowPlayer Snapshot v1.1.0 requires 64-bit Windows 10 or later. Removal of an existing installation remains available.')
+    if ($isFreshOnly) {
+        Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('Installed OR (NOT SPOLDER AND NOT SPNEWER)','This fresh-only package cannot change another ShadowPlayer installation. Use the verified upgrade package.')
+    }
+    else {
+        $knownPreviousCondition = ('(NOT SPPREVIOUS OR SPPREVIOUS="{0}") AND (NOT SPPREVIOUS101 OR SPPREVIOUS101="{1}") AND NOT (SPPREVIOUS AND SPPREVIOUS101)' -f $recoveryPins[0].ProductCode, $recoveryPins[1].ProductCode)
+        $allPreviousCondition = '(NOT SPOLDER AND NOT SPPREVIOUS AND NOT SPPREVIOUS101) OR (SPPREVIOUS AND SPOLDER=SPPREVIOUS) OR (SPPREVIOUS101 AND SPOLDER=SPPREVIOUS101)'
+        $removePreviousCondition = ('NOT Installed AND NOT SPNEWER AND ((SPPREVIOUS="{0}" AND NOT SPPREVIOUS101 AND SPOLDER=SPPREVIOUS) OR (SPPREVIOUS101="{1}" AND NOT SPPREVIOUS AND SPOLDER=SPPREVIOUS101))' -f $recoveryPins[0].ProductCode, $recoveryPins[1].ProductCode)
+        Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @($knownPreviousCondition,'Only one supported ShadowPlayer 1.0.0 or Snapshot v1.0.1 installation can be upgraded by this package.')
+        Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @($allPreviousCondition,'An unknown or additional older ShadowPlayer installation is present.')
+        Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('Installed OR NOT SPNEWER','A ShadowPlayer installation of this version or newer is already present.')
 
+    }
     $executeRows = @(
         @('AppSearch',$null,50),@('FindRelatedProducts',$null,60),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),
-        @('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('RemoveExistingProducts',$removePreviousCondition,1550),@('ProcessComponents',$null,1600),
+        @('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('ProcessComponents',$null,1600),
         @('UnpublishComponents',$null,1700),@('UnpublishFeatures',$null,1800),@('RemoveRegistryValues',$null,2600),@('RemoveShortcuts',$null,3200),
         @('RemoveFiles',$null,3500),@('RemoveFolders',$null,3600),@('CreateFolders',$null,3700),@('InstallFiles',$null,4000),
         @('CreateShortcuts',$null,4500),@('WriteRegistryValues',$null,5000),@('RegisterUser',$null,6000),
         @('RegisterProduct',$null,6100),@('PublishFeatures',$null,6300),@('PublishProduct',$null,6400),@('InstallFinalize',$null,6600)
     )
+    if (-not $isFreshOnly) { $executeRows += ,@('RemoveExistingProducts',$removePreviousCondition,1550) }
     foreach ($row in $executeRows) { Add-MsiRow -Installer $installer -Database $database -Table 'InstallExecuteSequence' -Columns @('Action','Condition','Sequence') -Values $row }
     $uiRows = @(
         @('AppSearch',$null,50),@('FindRelatedProducts',$null,60),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),
@@ -307,7 +329,7 @@ try {
     )
     foreach ($row in $dialogs) { Add-MsiRow -Installer $installer -Database $database -Table 'Dialog' -Columns @('Dialog','HCentering','VCentering','Width','Height','Attributes','Title','Control_First','Control_Default','Control_Cancel') -Values $row }
     $controls = @(
-        @('WelcomeDlg','WelcomeText','Text',20,20,330,65,3,$null,'This setup installs ShadowPlayer Snapshot v1.0.2 for the current Windows user.',$null,$null),
+        @('WelcomeDlg','WelcomeText','Text',20,20,330,65,3,$null,'This setup installs ShadowPlayer Snapshot v1.1.0 for the current Windows user.',$null,$null),
         @('WelcomeDlg','InstallButton','PushButton',220,150,70,20,3,$null,'&Install','CancelButton',$null),
         @('WelcomeDlg','CancelButton','PushButton',300,150,55,20,3,$null,'Cancel','InstallButton',$null),
         @('MaintenanceDlg','MaintenanceText','Text',20,20,330,55,3,$null,'Choose repair or removal for this user installation.',$null,$null),
@@ -376,8 +398,10 @@ try {
     $launcherValues = [ordered]@{
         '@@EMBEDDED_MSI_SHA256@@' = $msiSha
         '@@CURRENT_MSI_PACKAGE_CODE@@' = $packageCode
-        '@@LEGACY100_PACKAGE_CODE@@' = $recoveryPackageCodes[0]
-        '@@LEGACY101_PACKAGE_CODE@@' = $recoveryPackageCodes[1]
+    }
+    if (-not $isFreshOnly) {
+        $launcherValues.Add('@@LEGACY100_PACKAGE_CODE@@', $recoveryPackageCodes[0])
+        $launcherValues.Add('@@LEGACY101_PACKAGE_CODE@@', $recoveryPackageCodes[1])
     }
     $generatedSource = $source
     foreach ($entry in $launcherValues.GetEnumerator()) {
@@ -395,7 +419,9 @@ try {
             '/resource:{0},{1}' -f $recoveryStages[$recoveryIndex], $recoveryPins[$recoveryIndex].ResourceName
         }
     )
-    & $compiler /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ "/out:$stubPath" @recoveryCompilerResources /reference:System.dll /reference:System.Core.dll /reference:System.Security.dll /reference:System.Windows.Forms.dll $generatedPath | Out-Null
+    $compilerModeArgs = @()
+    if ($isFreshOnly) { $compilerModeArgs += '/define:FRESH_ONLY' }
+    & $compiler /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ @compilerModeArgs "/out:$stubPath" @recoveryCompilerResources /reference:System.dll /reference:System.Core.dll /reference:System.Security.dll /reference:System.Windows.Forms.dll $generatedPath | Out-Null
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stubPath -PathType Leaf)) { throw ".NET Framework C# compiler failed with exit code $LASTEXITCODE." }
 
     $setupPath = Join-Path $stagedOutput $setupFileName
@@ -414,7 +440,12 @@ try {
     }
     finally { $setupStream.Dispose() }
 
-    & (Join-Path $PSScriptRoot 'Test-WindowsCandidatePackage.ps1') -PackageDirectory $stagedOutput -ManifestPath $manifest.FullPath -ExpectedManifestSha256 $manifest.Sha256
+    if ($isFreshOnly) {
+        & (Join-Path $PSScriptRoot 'Test-WindowsCandidatePackage.ps1') -PackageDirectory $stagedOutput -ManifestPath $manifest.FullPath -ExpectedManifestSha256 $manifest.Sha256 -FreshOnly
+    }
+    else {
+        & (Join-Path $PSScriptRoot 'Test-WindowsCandidatePackage.ps1') -PackageDirectory $stagedOutput -ManifestPath $manifest.FullPath -ExpectedManifestSha256 $manifest.Sha256
+    }
     if (Test-Path -LiteralPath $outputFullPath) { throw 'OutputDirectory appeared during the build; refusing to overwrite it.' }
     [IO.Directory]::Move($stagedOutput, $outputFullPath)
     $stageCreated = $false

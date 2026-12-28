@@ -1,6 +1,10 @@
 # Change Log
 
-## Unreleased Windows Snapshot v1.0.2 candidate
+## Unreleased Windows Snapshot v1.1.0 candidate
+
+- Advance Windows payload, PE and installer identities to 1.1.0 with a distinct ProductCode. Preserve the UpgradeCode, component keys and historical recovery baselines. Plan separate `-FreshOnly` MSI and Setup checks for clean installation, launch and removal. The default full mode still requires both verified predecessor MSIs and complete upgrade validation. <!-- OpenAI-Codex_SourceCode01, OpenAI-Codex_SourceCode05 -->
+
+## Earlier unreleased Windows Snapshot v1.0.2 draft (superseded)
 
 - Bundle the native frame-grid library built offline with the hosted Rust toolchain and require the GUI self-check. <!-- OpenAI-Codex_SourceCode02 -->
 - Advance the Windows x64 payload, manifest, MSI, and PE version identities to 1.0.2. Use a new ProductCode and preserve the UpgradeCode and component keys.

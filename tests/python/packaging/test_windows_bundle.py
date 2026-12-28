@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import types
@@ -230,7 +231,7 @@ def make_upstream_license_inputs(runner_temp: Path):
 
 
 def make_validator_payload(root: Path, *, commit=PUBLIC_COMMIT):
-    payload = root / "ShadowPlayerDist" / "ShadowPlayer_1.0.2_x64"
+    payload = root / "ShadowPlayerDist" / "ShadowPlayer_1.1.0_x64"
     internal = payload / "_internal"
     assets = internal / "shadowplayer_worker" / "assets"
     notices = payload / "ThirdPartyNotices"
@@ -853,7 +854,7 @@ class NoticeStagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             runner_temp = root / "runner"
-            payload = runner_temp / "ShadowPlayerDist" / "ShadowPlayer_1.0.2_x64"
+            payload = runner_temp / "ShadowPlayerDist" / "ShadowPlayer_1.1.0_x64"
             notice_source = runner_temp / stage_bundle.NOTICE_STAGE_NAME / "ThirdPartyNotices"
             payload.mkdir(parents=True)
             notice_source.mkdir(parents=True)
@@ -1001,7 +1002,7 @@ class ManifestTests(unittest.TestCase):
             manifest = json.loads(raw.decode("utf-8"))
             self.assertEqual(set(manifest), {"schema", "version", "architecture", "files"})
             self.assertEqual(manifest["schema"], "shadowplayer-windows-payload/1")
-            self.assertEqual(manifest["version"], "1.0.2")
+            self.assertEqual(manifest["version"], "1.1.0")
             self.assertEqual(manifest["architecture"], "x64")
             paths = [item["path"] for item in manifest["files"]]
             self.assertEqual(paths, sorted(paths))
@@ -1037,19 +1038,76 @@ class ManifestTests(unittest.TestCase):
                 validate_bundle._parse_manifest(b'{"schema":"x","schema":"y"}')
             bad = {
                 "schema": "shadowplayer-windows-payload/1",
-                "version": "1.0.2",
+                "version": "1.1.0",
                 "architecture": "x64",
                 "files": [{"path": "../escape", "size": 1, "sha256": "0" * 64}],
             }
             with self.assertRaises(validate_bundle.BundleValidationError):
                 validate_bundle._parse_manifest(json.dumps(bad).encode("utf-8"))
 
+    # OpenAI-Codex_SourceCode03: verify the installer modes and their separate hosted artifacts.
+    def test_windows_installer_modes_require_explicit_recovery_inputs(self):
+        installer = BETA_DIR / "installer"
+        build = (installer / "Build-WindowsCandidate.ps1").read_text(encoding="utf-8-sig")
+        validate = (installer / "Test-WindowsCandidatePackage.ps1").read_text(encoding="utf-8-sig")
+        for source in (build, validate):
+            with self.subTest(source=source[:40]):
+                self.assertIn("[switch]$FreshOnly", source)
+                self.assertIn("SPOLDER;SPNEWER", source)
+                self.assertIn("Installed OR (NOT SPOLDER AND NOT SPNEWER)", source)
+        for parameter in ("PreviousMsiPath", "PreviousSnapshotMsiPath"):
+            self.assertRegex(build, rf"ParameterSetName\s*=\s*'Upgrade'\)\]\[string\]\${parameter}")
+        self.assertIn("DefaultParameterSetName = 'Upgrade'", build)
+        self.assertRegex(build, r"ParameterSetName\s*=\s*'Fresh'\)\]\[switch\]\$FreshOnly")
+        self.assertIn("$isFreshOnly -and -not $FreshOnly", build)
+        self.assertIn("if (-not $isFreshOnly)", build)
+        self.assertIn("Get-ShadowPlayerRecoveryMsiPins", build)
+        self.assertIn("/define:FRESH_ONLY", build)
+        self.assertIn("RemoveExistingProducts", build)
+        self.assertIn("RemoveExistingProducts", validate)
+
+    def test_fresh_installer_workflow_uses_a_distinct_verified_artifact(self):
+        workflow = (SOURCE_ROOT / ".github" / "workflows" / "windows-beta.yml").read_text(encoding="utf-8-sig")
+
+        def job(name):
+            match = re.search(
+                r"(?ms)^  " + re.escape(name) + r":\n(.*?)(?=^  [A-Za-z0-9_-]+:\s*$|\Z)",
+                workflow,
+            )
+            self.assertIsNotNone(match, name)
+            return match.group(1)
+
+        def artifact_reference(body):
+            matches = re.findall(
+                r"uses: actions/download-artifact@[^\n]+\n\s+with:\n\s+name: ([^\n]+)", body,
+            )
+            self.assertEqual(len(matches), 1)
+            return matches[0].strip()
+
+        fresh = job("installed-fresh")
+        upgrade = job("installed-candidate")
+        self.assertRegex(fresh, r"(?m)^\s+- msi\s*$")
+        self.assertRegex(fresh, r"(?m)^\s+- exe\s*$")
+        self.assertRegex(fresh, r"(?:CANDIDATE_SCENARIO:\s*['\"]?fresh\b|-Scenario[^\n]*\bfresh\b|-\s+fresh\s*$)")
+        self.assertNotIn("-PreviousMsiPath", fresh)
+        self.assertNotIn("-PreviousSetupPath", fresh)
+        self.assertNotIn("previous_assets", fresh)
+        fresh_artifact = artifact_reference(fresh)
+        self.assertNotEqual(fresh_artifact, artifact_reference(upgrade))
+        producer = re.fullmatch(r"\$\{\{\s*needs\.([\w-]+)\.outputs\.[\w-]+\s*\}\}", fresh_artifact)
+        self.assertIsNotNone(producer)
+        self.assertIn("-FreshOnly", job(producer.group(1)))
+        verifier = (BETA_DIR / "installer" / "Test-InstalledCandidate.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("Assert-FreshOnlyMsiContract", verifier)
+        self.assertIn("0x535001", verifier)
+        self.assertIn("GITHUB_JOB -ceq 'installed-fresh'", verifier)
+
     def test_packaging_spec_declares_two_targets_and_conflict_checks(self):
         spec = (BETA_DIR / "ShadowPlayer.spec").read_text(encoding="utf-8")
         self.assertIn('name="ShadowPlayer"', spec)
         self.assertIn('name="ShadowPlayerPractice"', spec)
-        self.assertIn('name="ShadowPlayer_1.0.2_x64"', spec)
-        self.assertIn('"ShadowPlayer_1.0.2_x64_notices"', spec)
+        self.assertIn('name="ShadowPlayer_1.1.0_x64"', spec)
+        self.assertIn('"ShadowPlayer_1.1.0_x64_notices"', spec)
         self.assertIn('version=str(version_file)', spec)
         self.assertIn('version=str(practice_version_file)', spec)
         self.assertIn("console=False", spec)
@@ -1065,7 +1123,7 @@ class ManifestTests(unittest.TestCase):
         self.assertIn('binaries=pil_binaries + [(str(native_library), "shadowplayer_native")]', spec)
         self.assertIn("not native_library.is_file()", spec)
 
-    def test_app_and_practice_version_resources_use_the_102_identity(self):
+    def test_app_and_practice_version_resources_use_the_110_identity(self):
         expected = (
             ("version_info.txt", "ShadowPlayer", "ShadowPlayer.exe"),
             ("version_info_practice.txt", "ShadowPlayer Practice", "ShadowPlayerPractice.exe"),
@@ -1073,28 +1131,28 @@ class ManifestTests(unittest.TestCase):
         for filename, description, executable in expected:
             with self.subTest(filename=filename):
                 resource = (BETA_DIR / filename).read_text(encoding="utf-8")
-                self.assertIn("filevers=(1, 0, 2, 0)", resource)
-                self.assertIn("prodvers=(1, 0, 2, 0)", resource)
+                self.assertIn("filevers=(1, 1, 0, 0)", resource)
+                self.assertIn("prodvers=(1, 1, 0, 0)", resource)
                 self.assertIn('StringStruct("CompanyName", "KingsleyHK0323")', resource)
                 self.assertIn(
                     f'StringStruct("FileDescription", "{description}")', resource
                 )
-                self.assertIn('StringStruct("FileVersion", "1.0.2.0")', resource)
+                self.assertIn('StringStruct("FileVersion", "1.1.0.0")', resource)
                 self.assertIn(f'StringStruct("OriginalFilename", "{executable}")', resource)
                 self.assertIn('StringStruct("ProductName", "ShadowPlayer")', resource)
-                self.assertIn('StringStruct("ProductVersion", "1.0.2.0")', resource)
-        self.assertEqual(prepare_bundle.VERSION, "1.0.2")
-        self.assertEqual(validate_bundle.VERSION, "1.0.2")
-        self.assertEqual(stage_bundle.DIST_NAME, "ShadowPlayer_1.0.2_x64")
+                self.assertIn('StringStruct("ProductVersion", "1.1.0.0")', resource)
+        self.assertEqual(prepare_bundle.VERSION, "1.1.0")
+        self.assertEqual(validate_bundle.VERSION, "1.1.0")
+        self.assertEqual(stage_bundle.DIST_NAME, "ShadowPlayer_1.1.0_x64")
         self.assertEqual(
-            prepare_bundle.NOTICE_STAGE_NAME, "ShadowPlayer_1.0.2_x64_notices"
+            prepare_bundle.NOTICE_STAGE_NAME, "ShadowPlayer_1.1.0_x64_notices"
         )
         self.assertEqual(
-            stage_bundle.NOTICE_STAGE_NAME, "ShadowPlayer_1.0.2_x64_notices"
+            stage_bundle.NOTICE_STAGE_NAME, "ShadowPlayer_1.1.0_x64_notices"
         )
         self.assertEqual(
             prepare_bundle.UPSTREAM_LICENSE_STAGE_NAME,
-            "ShadowPlayer_1.0.2_x64_licenses",
+            "ShadowPlayer_1.1.0_x64_licenses",
         )
 
 

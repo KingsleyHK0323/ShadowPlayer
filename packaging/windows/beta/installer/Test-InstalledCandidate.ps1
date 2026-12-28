@@ -1,7 +1,7 @@
 #Requires -Version 7.2
 # OpenAI-Codex
 # OpenAI-Codex_Provider35: Verify Setup-based upgrades and persisted MSI sources without exposing paths.
-# OpenAI-Codex_SourceCode01: Verify both published upgrade baselines for Snapshot v1.0.2.
+# OpenAI-Codex_SourceCode01: Verify both published upgrade baselines for Snapshot v1.1.0.
 # OpenAI-Codex_SourceCode02
 # Verify the installed main window in a separate synthetic profile on fresh installs.
 [CmdletBinding()]
@@ -19,10 +19,10 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Import-Module ([IO.Path]::Combine($PSScriptRoot, 'WindowsCandidate.MsiTools.psm1')) -Force -ErrorAction Stop
-$expectedProductCode = '{AA6813F0-3B0B-45E5-AB00-5AFC45510E25}'
+$expectedProductCode = '{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}'
 $expectedUpgradeCode = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
-$expectedVersion = '1.0.2'
-$expectedPeVersion = '1.0.2.0'
+$expectedVersion = '1.1.0'
+$expectedPeVersion = '1.1.0.0'
 $publishedBaselines = @{
     '1.0.0' = @{
         ProductCode = '{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}'
@@ -64,7 +64,7 @@ namespace ShadowPlayerBeta {
     }
 
     public static class CurrentUserMsiRegistration {
-        private const string CandidateProductCode = "{AA6813F0-3B0B-45E5-AB00-5AFC45510E25}";
+        private const string CandidateProductCode = "{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}";
         private const string Previous100ProductCode = "{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}";
         private const string Previous101ProductCode = "{88286D65-1B19-4DE5-9623-CD172180311A}";
         private const uint UserUnmanagedContext = 2;
@@ -82,6 +82,23 @@ namespace ShadowPlayerBeta {
             StringBuilder valueBuffer,
             ref uint valueLength);
 
+        [DllImport("msi.dll", EntryPoint = "MsiEnumRelatedProductsW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern uint MsiEnumRelatedProductsW(string upgradeCode, uint reserved, uint index, StringBuilder productCode);
+
+        // OpenAI-Codex_SourceCode03: reject ambiguous related-product state in the hosted fixture.
+        public static string SingleRelatedProduct() {
+            const string upgradeCode = "{4A5315AC-1648-50E0-A775-EA9B27AE5C70}";
+            var first = new StringBuilder(39);
+            uint result = MsiEnumRelatedProductsW(upgradeCode, 0, 0, first);
+            if (result == 259) return null;
+            if (result != 0 || MsiEnumRelatedProductsW(upgradeCode, 0, 1, new StringBuilder(39)) != 259)
+                throw new InvalidOperationException("Related product enumeration is ambiguous or unavailable.");
+            Guid code;
+            if (!Guid.TryParseExact(first.ToString(), "B", out code))
+                throw new InvalidOperationException("Related product identity is invalid.");
+            return code.ToString("B").ToUpperInvariant();
+        }
         public static MsiProductQueryResult Query(string productCode, string property) {
             if ((!String.Equals(productCode, CandidateProductCode, StringComparison.Ordinal) &&
                  !String.Equals(productCode, Previous100ProductCode, StringComparison.Ordinal) &&
@@ -472,14 +489,14 @@ function Get-ProductState {
 function Get-CurrentUserMsiProductQuery {
     param(
         [Parameter(Mandatory = $true)][ValidateSet('State','InstalledProductName','VersionString','Publisher','InstallSource','LocalPackage')][string]$Property,
-        [ValidateSet('{AA6813F0-3B0B-45E5-AB00-5AFC45510E25}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode = $script:expectedProductCode
+        [ValidateSet('{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode = $script:expectedProductCode
     )
     try { return [ShadowPlayerBeta.CurrentUserMsiRegistration]::Query($ProductCode,$Property) }
     catch { throw 'Windows Installer current-user registration query failed.' }
 }
 
 function Assert-CurrentUserMsiProductAbsent {
-    param([ValidateSet('{AA6813F0-3B0B-45E5-AB00-5AFC45510E25}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode = $script:expectedProductCode)
+    param([ValidateSet('{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode = $script:expectedProductCode)
     $query = Get-CurrentUserMsiProductQuery -Property 'State' -ProductCode $ProductCode
     if ([uint32]$query.ErrorCode -ne [uint32]1605) {
         throw 'A guarded product code is present for this user or its absence could not be verified; refusing to change an existing product.'
@@ -489,7 +506,7 @@ function Assert-CurrentUserMsiProductAbsent {
 function Get-CurrentUserMsiProductValue {
     param(
         [Parameter(Mandatory = $true)][ValidateSet('State','InstalledProductName','VersionString','Publisher','InstallSource','LocalPackage')][string]$Property,
-        [ValidateSet('{AA6813F0-3B0B-45E5-AB00-5AFC45510E25}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode = $script:expectedProductCode
+        [ValidateSet('{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode = $script:expectedProductCode
     )
     $query = Get-CurrentUserMsiProductQuery -Property $Property -ProductCode $ProductCode
     if ([uint32]$query.ErrorCode -ne [uint32]0) { throw 'Windows Installer did not return the required current-user product identity.' }
@@ -537,7 +554,7 @@ function Assert-InstallerSourcePackage {
 
 function Assert-ProductInstallerSource {
     param(
-        [Parameter(Mandatory = $true)][ValidateSet('{AA6813F0-3B0B-45E5-AB00-5AFC45510E25}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode,
+        [Parameter(Mandatory = $true)][ValidateSet('{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode,
         [Parameter(Mandatory = $true)][string]$ExpectedSourceDirectory,
         [Parameter(Mandatory = $true)][string]$FileName,
         [Parameter(Mandatory = $true)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedSha256,
@@ -741,7 +758,7 @@ function Test-InstalledFirstRunNotice {
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = New-InstalledGuiStartInfo -ExecutablePath $ExecutablePath -IsolatedProfile $isolatedProfile
     $started = $false
-    $expectedTitle = 'ShadowPlayer Snapshot v1.0.2 — Terms, privacy and data use'
+    $expectedTitle = 'ShadowPlayer Snapshot v1.1.0 — Terms, privacy and data use'
     $noticeWindow = $null
     try {
         if (-not $process.Start()) { throw 'The installed GUI process did not start.' }
@@ -1043,6 +1060,281 @@ function Get-InstallerReturnCode {
     finally { $process.Dispose() }
 }
 
+# OpenAI-Codex_SourceCode03: create a registry-only, per-user MSI for refusal checks.
+function New-SyntheticRelatedMsi {
+    param(
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [Parameter(Mandatory = $true)][string]$Version
+    )
+    if ($Version -cnotin @('1.0.0','1.0.9','1.1.0','1.1.1')) { throw 'Invalid synthetic fixture version.' }
+    $nonce = [Guid]::NewGuid().ToString('N')
+    $product = [Guid]::NewGuid().ToString('B').ToUpperInvariant()
+    $package = [Guid]::NewGuid().ToString('B').ToUpperInvariant()
+    $component = [Guid]::NewGuid().ToString('B').ToUpperInvariant()
+    if ($product -cin $script:guardedProductCodes -or $package -ceq $product -or $component -ceq $product) {
+        throw 'Synthetic fixture identifiers overlap a guarded identity.'
+    }
+    $name = "ShadowPlayer synthetic refusal $nonce"
+    $registryPath = "Software\ShadowPlayerHostedSynthetic\$nonce"
+    $existingKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($registryPath, $false)
+    if ($null -ne $existingKey) {
+        $existingKey.Dispose()
+        throw 'Synthetic registry location already exists.'
+    }
+    $msiPath = Join-Path $Directory "synthetic-$nonce.msi"
+    $sentinelPath = Join-Path $Directory "synthetic-$nonce.txt"
+    if ((Get-ProductState -ProductCode $product) -ne -1 -or
+        (Test-Path -LiteralPath $msiPath) -or (Test-Path -LiteralPath $sentinelPath)) {
+        throw 'Synthetic fixture identity or destination already exists.'
+    }
+    $sentinelBytes = [Text.Encoding]::UTF8.GetBytes("Synthetic refusal fixture $nonce")
+    $stream = [IO.File]::Open($sentinelPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $stream.Write($sentinelBytes, 0, $sentinelBytes.Length) } finally { $stream.Dispose() }
+
+    $installer = New-WindowsInstallerCom
+    $database = $null
+    $summary = $null
+    try {
+        $database = $installer.OpenDatabase($msiPath, 3)
+        foreach ($definition in @(
+            'CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` CHAR(0) NOT NULL PRIMARY KEY `Property`)',
+            'CREATE TABLE `Directory` (`Directory` CHAR(72) NOT NULL, `Directory_Parent` CHAR(72), `DefaultDir` CHAR(255) NOT NULL PRIMARY KEY `Directory`)',
+            'CREATE TABLE `Feature` (`Feature` CHAR(38) NOT NULL, `Feature_Parent` CHAR(38), `Title` CHAR(64), `Description` CHAR(255), `Display` SHORT, `Level` SHORT NOT NULL, `Directory_` CHAR(72), `Attributes` SHORT NOT NULL PRIMARY KEY `Feature`)',
+            'CREATE TABLE `Component` (`Component` CHAR(72) NOT NULL, `ComponentId` CHAR(38), `Directory_` CHAR(72) NOT NULL, `Attributes` SHORT NOT NULL, `Condition` CHAR(255), `KeyPath` CHAR(72) PRIMARY KEY `Component`)',
+            'CREATE TABLE `FeatureComponents` (`Feature_` CHAR(38) NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Feature_`, `Component_`)',
+            'CREATE TABLE `Registry` (`Registry` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL, `Name` CHAR(255), `Value` CHAR(0), `Component_` CHAR(72) NOT NULL PRIMARY KEY `Registry`)',
+            'CREATE TABLE `InstallExecuteSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT NOT NULL PRIMARY KEY `Action`)'
+        )) { Add-MsiTable -Database $database -Definition $definition }
+        foreach ($pair in @(
+            @('ProductCode',$product), @('UpgradeCode',$script:expectedUpgradeCode),
+            @('ProductName',$name), @('ProductVersion',$Version),
+            @('ProductLanguage','1033'), @('Manufacturer','ShadowPlayer hosted synthetic fixture')
+        )) {
+            Add-MsiRow -Installer $installer -Database $database -Table 'Property' -Columns @('Property','Value') -Values $pair
+        }
+        Add-MsiRow -Installer $installer -Database $database -Table 'Directory' -Columns @('Directory','Directory_Parent','DefaultDir') -Values @('TARGETDIR',$null,'SourceDir')
+        Add-MsiRow -Installer $installer -Database $database -Table 'Feature' -Columns @('Feature','Feature_Parent','Title','Level','Directory_','Attributes') -Values @('Fixture',$null,'Synthetic fixture',1,'TARGETDIR',0)
+        Add-MsiRow -Installer $installer -Database $database -Table 'Component' -Columns @('Component','ComponentId','Directory_','Attributes','KeyPath') -Values @('FixtureComponent',$component,'TARGETDIR',260,'FixtureMarker')
+        Add-MsiRow -Installer $installer -Database $database -Table 'FeatureComponents' -Columns @('Feature_','Component_') -Values @('Fixture','FixtureComponent')
+        Add-MsiRow -Installer $installer -Database $database -Table 'Registry' -Columns @('Registry','Root','Key','Name','Value','Component_') -Values @('FixtureMarker',1,$registryPath,'Identity',$nonce,'FixtureComponent')
+        foreach ($row in @(
+            @('CostInitialize',800), @('FileCost',900), @('CostFinalize',1000),
+            @('InstallValidate',1400), @('InstallInitialize',1500), @('ProcessComponents',1600),
+            @('UnpublishFeatures',1800), @('RemoveRegistryValues',2600), @('WriteRegistryValues',5000),
+            @('RegisterProduct',6100), @('PublishFeatures',6300), @('PublishProduct',6400), @('InstallFinalize',6600)
+        )) {
+            Add-MsiRow -Installer $installer -Database $database -Table 'InstallExecuteSequence' -Columns @('Action','Sequence') -Values $row
+        }
+        $summary = $database.SummaryInformation(20)
+        $summary.Property(7) = 'x64;1033'
+        $summary.Property(9) = $package
+        $summary.Property(14) = 200
+        $summary.Property(15) = 0
+        $summary.Persist()
+        Release-ComReference $summary
+        $summary = $null
+        $database.Commit()
+    }
+    finally {
+        Release-ComReference $summary
+        Release-ComReference $database
+        Release-ComReference $installer
+    }
+    # Reopen read-only before any installation and verify the generated identities.
+    $installer = New-WindowsInstallerCom
+    $database = $null
+    $summary = $null
+    try {
+        $database = $installer.OpenDatabase($msiPath, 0)
+        $properties = Get-MsiPropertyMap -Database $database
+        $summary = $database.SummaryInformation(0)
+        if ($properties['ProductCode'] -cne $product -or $properties['UpgradeCode'] -cne $script:expectedUpgradeCode -or
+            $properties['ProductVersion'] -cne $Version -or $properties['ProductName'] -cne $name -or
+            [string]$summary.Property(9) -cne $package) {
+            throw 'Synthetic MSI identity verification failed.'
+        }
+    }
+    finally {
+        Release-ComReference $summary
+        Release-ComReference $database
+        Release-ComReference $installer
+    }
+    return @{
+        Product = $product; Package = $package; Name = $name; Version = $Version
+        RegistryPath = $registryPath; Marker = $nonce; MsiPath = $msiPath
+        MsiHash = (Get-Sha256Hex -Path $msiPath); SentinelPath = $sentinelPath
+        SentinelHash = (Get-Sha256Hex -Path $sentinelPath)
+    }
+}
+
+function Assert-SyntheticRelatedIdentity {
+    param([Parameter(Mandatory = $true)]$Fixture)
+    if ([ShadowPlayerBeta.CurrentUserMsiRegistration]::SingleRelatedProduct() -cne $Fixture.Product -or
+        (Get-ProductState -ProductCode $Fixture.Product) -ne 5) {
+        throw 'The synthetic related product is not the sole installed product.'
+    }
+    $installer = New-WindowsInstallerCom
+    try {
+        if ([string]$installer.ProductInfo($Fixture.Product, 'InstalledProductName') -cne $Fixture.Name -or
+            [string]$installer.ProductInfo($Fixture.Product, 'VersionString') -cne $Fixture.Version -or
+            [string]$installer.ProductInfo($Fixture.Product, 'PackageCode') -cne $Fixture.Package) {
+            throw 'Synthetic product registration does not match the created fixture.'
+        }
+    }
+    finally { Release-ComReference $installer }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($Fixture.RegistryPath, $false)
+    try {
+        if ($null -eq $key -or [string]$key.GetValue('Identity') -cne $Fixture.Marker) {
+            throw 'Synthetic registry marker changed.'
+        }
+    }
+    finally { if ($null -ne $key) { $key.Dispose() } }
+    if ((Get-Sha256Hex -Path $Fixture.MsiPath) -cne $Fixture.MsiHash -or
+        (Get-Sha256Hex -Path $Fixture.SentinelPath) -cne $Fixture.SentinelHash) {
+        throw 'Synthetic fixture bytes changed.'
+    }
+}
+
+# OpenAI-Codex_SourceCode03: inspect the actual MSI before attempting refusal cases.
+function Assert-FreshOnlyMsiContract {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $installer = New-WindowsInstallerCom
+    $database = $null
+    try {
+        $database = $installer.OpenDatabase($Path, 0)
+        $properties = Get-MsiPropertyMap -Database $database
+        $upgrade = @(Read-MsiRows -Database $database -Table 'Upgrade' -Columns @('UpgradeCode','VersionMin','VersionMax','Attributes','Remove','ActionProperty'))
+        $conditions = @(Read-MsiRows -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description'))
+        $sequence = @(Read-MsiRows -Database $database -Table 'InstallExecuteSequence' -Columns @('Action'))
+        if ($properties['SecureCustomProperties'] -cne 'SPOLDER;SPNEWER' -or $upgrade.Count -ne 2 -or
+            @($upgrade | Where-Object { $_.UpgradeCode -ceq $script:expectedUpgradeCode -and $_.ActionProperty -ceq 'SPOLDER' -and
+                $null -eq $_.VersionMin -and $_.VersionMax -ceq '1.1.0' -and $_.Attributes -ceq '2' -and $null -eq $_.Remove }).Count -ne 1 -or
+            @($upgrade | Where-Object { $_.UpgradeCode -ceq $script:expectedUpgradeCode -and $_.ActionProperty -ceq 'SPNEWER' -and
+                $_.VersionMin -ceq '1.1.0' -and $null -eq $_.VersionMax -and $_.Attributes -ceq '258' -and $null -eq $_.Remove }).Count -ne 1 -or
+            $conditions.Count -ne 2 -or
+            @($conditions | Where-Object { $_.Condition -ceq 'VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)' }).Count -ne 1 -or
+            @($conditions | Where-Object { $_.Condition -ceq 'Installed OR (NOT SPOLDER AND NOT SPNEWER)' }).Count -ne 1 -or
+            @($sequence | Where-Object { $_.Action -ceq 'RemoveExistingProducts' }).Count -ne 0) {
+            throw 'The supplied MSI is not the fresh-only artifact.'
+        }
+    }
+    finally { Release-ComReference $database; Release-ComReference $installer }
+}
+
+function Test-FreshOnlyRelatedProductRefusal {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('msi','exe')][string]$Kind,
+        [Parameter(Mandatory = $true)][string]$MsiPath,
+        [Parameter(Mandatory = $true)][string]$SetupPath,
+        [Parameter(Mandatory = $true)][string]$RunnerTemporaryDirectory,
+        [Parameter(Mandatory = $true)][string]$InstallRoot,
+        [Parameter(Mandatory = $true)][string]$MsiExec
+    )
+    Assert-HostedCandidateTestEnvironment
+    if ($env:GITHUB_JOB -cne 'installed-fresh' -or $Scenario -cne 'fresh') {
+        throw 'Synthetic refusal checks require the installed-fresh job and fresh scenario.'
+    }
+    Assert-FreshOnlyMsiContract -Path $MsiPath
+    if ([ShadowPlayerBeta.CurrentUserMsiRegistration]::SingleRelatedProduct() -or
+        (Test-Path -LiteralPath $InstallRoot)) {
+        throw 'A related product or installation directory already exists; refusing synthetic checks.'
+    }
+    $directory = Join-Path $RunnerTemporaryDirectory ('ShadowPlayerSyntheticRefusal-' + [Guid]::NewGuid().ToString('N'))
+    if (Test-Path -LiteralPath $directory) { throw 'Synthetic fixture directory already exists.' }
+    [void][IO.Directory]::CreateDirectory($directory)
+    Assert-NoReparseAncestors -Path $directory
+    foreach ($version in @('1.0.0','1.0.9','1.1.0','1.1.1')) {
+        $script:freshRefusalPhase = 'fixture creation'
+        $fixture = New-SyntheticRelatedMsi -Directory $directory -Version $version
+        $attempted = $false
+        $checkFailure = $null
+        $cleanupFailure = $null
+        $phase = 'fixture install'
+        $script:freshRefusalPhase = $phase
+        try {
+            if ([ShadowPlayerBeta.CurrentUserMsiRegistration]::SingleRelatedProduct() -or
+                (Get-ProductState -ProductCode $fixture.Product) -ne -1) {
+                throw 'A related or matching product appeared before fixture installation.'
+            }
+            $attempted = $true
+            $fixtureLog = Join-Path $directory ("fixture-" + $fixture.Marker + '.log')
+            $code = Get-InstallerReturnCode -Executable $MsiExec -Arguments @('/i',$fixture.MsiPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$fixtureLog) -WorkingDirectory $directory
+            if ($code -notin @(0,3010)) {
+                $phase = "fixture install (exit $code)"
+                $script:freshRefusalPhase = $phase
+                throw 'Synthetic fixture installation failed.'
+            }
+            $phase = 'fixture identity'
+            $script:freshRefusalPhase = $phase
+            Assert-SyntheticRelatedIdentity -Fixture $fixture
+            $phase = 'candidate refusal'
+            $script:freshRefusalPhase = $phase
+            $log = Join-Path $directory ("refusal-" + $fixture.Marker + '.log')
+            if ($Kind -ceq 'msi') {
+                $code = Get-InstallerReturnCode -Executable $MsiExec -Arguments @('/i',$MsiPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$log) -WorkingDirectory $directory
+                if ($code -ne 1603 -or -not (Test-Path -LiteralPath $log -PathType Leaf)) {
+                    $phase = "MSI refusal (exit $code)"
+                    $script:freshRefusalPhase = $phase
+                    throw 'Fresh MSI did not return the expected launch-condition failure.'
+                }
+                $logItem = Get-Item -LiteralPath $log
+                if ($logItem.Length -gt 16777216 -or ($logItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw 'The MSI refusal log is not a bounded regular file.'
+                }
+                $logText = [IO.File]::ReadAllText($log)
+                if (-not $logText.Contains('This fresh-only package cannot change another ShadowPlayer installation. Use the verified upgrade package.') -or
+                    $logText -notmatch 'Action ended[^\r\n]*:\s*LaunchConditions\.\s*Return value 3\.') {
+                    throw 'The MSI did not report the expected fresh-only launch condition.'
+                }
+            }
+            else {
+                $code = Get-InstallerReturnCode -Executable $SetupPath -Arguments @('--ci-silent') -WorkingDirectory $directory
+                if ($code -ne 0x535001) {
+                    $phase = "Setup refusal (exit $code)"
+                    $script:freshRefusalPhase = $phase
+                    throw 'Fresh Setup did not return the related-product refusal code.'
+                }
+            }
+            $phase = 'post-refusal preservation'
+            $script:freshRefusalPhase = $phase
+            Assert-SyntheticRelatedIdentity -Fixture $fixture
+            Assert-GuardedProductAbsent -ProductCode $script:expectedProductCode
+            if (Test-Path -LiteralPath $InstallRoot) { throw 'The candidate installation directory appeared after refusal.' }
+        }
+        catch { $checkFailure = $phase }
+        finally {
+            if ($attempted) {
+                try {
+                    if ((Get-ProductState -ProductCode $fixture.Product) -ne -1) {
+                        Assert-SyntheticRelatedIdentity -Fixture $fixture
+                        $uninstallLog = Join-Path $directory ("uninstall-" + $fixture.Marker + '.log')
+                        $uninstallCode = Get-InstallerReturnCode -Executable $MsiExec -Arguments @('/x',$fixture.Product,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$uninstallLog) -WorkingDirectory $directory
+                        if ($uninstallCode -notin @(0,3010) -or (Get-ProductState -ProductCode $fixture.Product) -ne -1) {
+                            $cleanupFailure = "removal exit $uninstallCode or retained registration"
+                        }
+                        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($fixture.RegistryPath, $false)
+                        try {
+                            if ($null -ne $key -and $null -ne $key.GetValue('Identity')) {
+                                $cleanupFailure = 'synthetic registry marker remains'
+                            }
+                        }
+                        finally { if ($null -ne $key) { $key.Dispose() } }
+                    }
+                }
+                catch { $cleanupFailure = 'identity or removal verification failed' }
+            }
+        }
+        if ($null -ne $cleanupFailure) {
+            $script:freshRefusalPhase = "fixture cleanup: $cleanupFailure"
+            throw 'Synthetic fixture cleanup failed.'
+        }
+        if ($null -ne $checkFailure) { throw "Synthetic refusal failed during $checkFailure." }
+        if ([ShadowPlayerBeta.CurrentUserMsiRegistration]::SingleRelatedProduct()) {
+            throw 'A related product remains after synthetic fixture cleanup.'
+        }
+    }
+}
+
 function Get-UserUninstallKey {
     param([Parameter(Mandatory = $true)][string]$ProductCode)
     $keyPath = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + $ProductCode
@@ -1059,7 +1351,7 @@ function Assert-UserUninstallEntryAbsent {
 
 function Assert-Registration {
     param(
-        [Parameter(Mandatory = $true)][ValidateSet('{AA6813F0-3B0B-45E5-AB00-5AFC45510E25}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode,
+        [Parameter(Mandatory = $true)][ValidateSet('{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}','{88286D65-1B19-4DE5-9623-CD172180311A}','{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}')][string]$ProductCode,
         [Parameter(Mandatory = $true)][string]$ExpectedName,
         [Parameter(Mandatory = $true)][string]$ExpectedVersion
     )
@@ -2532,6 +2824,19 @@ if ($null -ne $cleanupFailure) {
     if ($uninstallCode -is [int]) { $cleanupSummary += " Uninstall exit code=$uninstallCode." }
     Write-Output ($cleanupSummary + ' No manual file deletion was attempted.')
     exit 1
+}
+# OpenAI-Codex_SourceCode03: run refusal cases only after the normal install and removal succeeded.
+if ($env:GITHUB_JOB -ceq 'installed-fresh') {
+    $script:freshRefusalPhase = 'preflight'
+    try {
+        Test-FreshOnlyRelatedProductRefusal -Kind $Kind -MsiPath $msiPath -SetupPath $setupPath `
+            -RunnerTemporaryDirectory $runnerTemp -InstallRoot $installRoot -MsiExec $msiexecPath
+    }
+    catch {
+        Write-Output ("FRESH_ONLY_REFUSAL_FAILED phase={0}" -f $script:freshRefusalPhase)
+        exit 1
+    }
+    Write-Output ("SHADOWPLAYER_FRESH_ONLY_REFUSAL_OK kind={0}" -f $Kind.ToLowerInvariant())
 }
 if ($useDownloadedSetup) { Write-Output 'CANDIDATE_SETUP_DOWNLOAD_USED scenario=snapshot-setup-upgrade' }
 Write-Output 'SHADOWPLAYER_SNAPSHOT_FILES_PRESERVED'

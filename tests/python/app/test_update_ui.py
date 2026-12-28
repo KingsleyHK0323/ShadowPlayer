@@ -264,7 +264,7 @@ class UpdateUITests(unittest.TestCase):
         threads = patch.object(ui, "Thread", ImmediateThread)
         threads.start()
         self.addCleanup(threads.stop)
-        self.offer = types.SimpleNamespace(tag="v1.0.2", version="1.0.2",
+        self.offer = types.SimpleNamespace(tag="v1.1.0", version="1.1.0",
                                            name="synthetic.exe", size=10,
                                            sha256="a" * 64, kind="setup")
         self.verified = types.SimpleNamespace(offer=self.offer, path=Path("synthetic.exe"))
@@ -324,7 +324,7 @@ class UpdateUITests(unittest.TestCase):
             self.assertEqual(self.radio("setup").options["variable"].get(), "setup")
             self.assertTrue(detail_var.get().startswith("來源"))
             for expected in (self.offer.version, self.offer.name, self.offer.sha256,
-                             "https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.2"):
+                             "https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.1.0"):
                 self.assertIn(expected, detail_var.get())
             self.service.check.assert_called_once()
             self.ask.assert_called_once()
@@ -1382,7 +1382,7 @@ class UpdateUITests(unittest.TestCase):
 
     @staticmethod
     def _release_missing_assets():
-        return {"tag_name": "v1.0.2", "name": "ShadowPlayer 1.0.2",
+        return {"tag_name": "v1.1.0", "name": "ShadowPlayer 1.1.0",
                 "draft": False, "prerelease": False, "assets": []}
 
     def test_manual_check_distinguishes_missing_assets_on_both_platforms_in_all_languages(self):
@@ -2255,8 +2255,8 @@ class UpdateUITests(unittest.TestCase):
         self.assertEqual(
             [call.args[1] for call in self.ask.call_args_list],
             [
-                "Source: https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.2\n"
-                "Version: 1.0.2\nPublisher: KingsleyHK0323 (unsigned)\n"
+                "Source: https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.1.0\n"
+                "Version: 1.1.0\nPublisher: KingsleyHK0323 (unsigned)\n"
                 f"File: synthetic.deb\nSize: 10 bytes\nSHA-256: {'a' * 64}\n\n{action}"
                 for action in ("Download this file to a folder you choose?",
                                "Open the verified installer now?", "Open the verified installer now?")
@@ -2268,42 +2268,42 @@ class UpdateUITests(unittest.TestCase):
     def test_package_prompts_repeat_the_same_review_in_each_language_before_dispatch(self):
         # OpenAI-Codex_SourceCode01
         # OpenAI-Codex_SourceCode02: keep the visible expectations independent of the translator.
-        package_name = "ShadowPlayer_1.0.2_x64-setup.exe"
-        source_url = "https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.2"
+        package_name = "ShadowPlayer_1.1.0_x64-setup.exe"
+        source_url = "https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.1.0"
         digest = "a" * 64
         self.offer.name = package_name
         self.verified.path = Path("synthetic-folder") / package_name
         expected_copy = {
             "en-US": (
-                f"Source: {source_url}\nVersion: 1.0.2\nPublisher: KingsleyHK0323 (unsigned)\n"
+                f"Source: {source_url}\nVersion: 1.1.0\nPublisher: KingsleyHK0323 (unsigned)\n"
                 f"File: {package_name}\nSize: 10 bytes\nSHA-256: {digest}",
                 "Software updates", "No", "Cancel", "Choose download folder",
                 ("Download", "Download this file to a folder you choose?"),
                 ("Open installer", "Open the verified installer now?"),
             ),
             "en-GB": (
-                f"Source: {source_url}\nVersion: 1.0.2\nPublisher: KingsleyHK0323 (unsigned)\n"
+                f"Source: {source_url}\nVersion: 1.1.0\nPublisher: KingsleyHK0323 (unsigned)\n"
                 f"File: {package_name}\nSize: 10 bytes\nSHA-256: {digest}",
                 "Software updates", "No", "Cancel", "Choose download folder",
                 ("Download", "Download this file to a folder you choose?"),
                 ("Open installer", "Open the verified installer now?"),
             ),
             "zh-HK": (
-                f"來源：{source_url}\n版本：1.0.2\n發行者：KingsleyHK0323（未簽署）\n"
+                f"來源：{source_url}\n版本：1.1.0\n發行者：KingsleyHK0323（未簽署）\n"
                 f"檔案：{package_name}\n大小：10 位元組\nSHA-256：{digest}",
                 "軟件更新", "否", "取消", "選擇下載資料夾",
                 ("下載", "將此檔案下載至你選擇的資料夾？"),
                 ("開啟安裝程式", "現在開啟已核實的安裝程式？"),
             ),
             "zh-TW": (
-                f"來源：{source_url}\n版本：1.0.2\n發行者：KingsleyHK0323（未簽署）\n"
+                f"來源：{source_url}\n版本：1.1.0\n發行者：KingsleyHK0323（未簽署）\n"
                 f"檔案：{package_name}\n大小：10 位元組\nSHA-256：{digest}",
                 "軟體更新", "否", "取消", "選擇下載資料夾",
                 ("下載", "將此檔案下載至你選擇的資料夾？"),
                 ("開啟安裝程式", "現在開啟已核實的安裝程式？"),
             ),
             "zh-CN": (
-                f"来源：{source_url}\n版本：1.0.2\n发布者：KingsleyHK0323（未签名）\n"
+                f"来源：{source_url}\n版本：1.1.0\n发布者：KingsleyHK0323（未签名）\n"
                 f"文件：{package_name}\n大小：10 字节\nSHA-256：{digest}",
                 "软件更新", "否", "取消", "选择下载文件夹",
                 ("下载", "将此文件下载到你选择的文件夹？"),

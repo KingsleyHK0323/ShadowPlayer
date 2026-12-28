@@ -33,7 +33,7 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def fixture(version="1.0.2", platform="windows", snapshot=False):
+def fixture(version="1.1.0", platform="windows", snapshot=False):
     tag = ("Snapshot-" if snapshot else "") + "v" + version
     names = (
         (f"ShadowPlayer_{version}_x64-setup.exe", f"ShadowPlayer_{version}_x64_en-US.msi")
@@ -282,8 +282,8 @@ class UpdateServiceTests(unittest.TestCase):
         service, transport, _, _ = self.service(snapshot=True)
         self.assertIsNone(self.check(service))
         offer = self.check(service, channel="snapshot")
-        self.assertEqual((offer.version, offer.channel, offer.kind), ("1.0.2", "snapshot", "setup"))
-        self.assertIsNone(service.check("1.0.2", platform="windows", channel="snapshot", consent=True))
+        self.assertEqual((offer.version, offer.channel, offer.kind), ("1.1.0", "snapshot", "setup"))
+        self.assertIsNone(service.check("1.1.0", platform="windows", channel="snapshot", consent=True))
         self.assertIsNone(service.check("2.0.0", platform="windows", channel="snapshot", consent=True))
         transport.calls.clear()
         for version in ("1.00.1", "vv1.0.1", "1.0", "../1.0.1", True):
@@ -300,7 +300,7 @@ class UpdateServiceTests(unittest.TestCase):
         snapshot, more = fixture(snapshot=True)
         files.update(more)
         service = updates.UpdateService(Transport([snapshot, stable], files))
-        self.assertEqual(self.check(service, channel="snapshot").tag, "v1.0.2")
+        self.assertEqual(self.check(service, channel="snapshot").tag, "v1.1.0")
 
     def test_snapshot_promotes_to_same_version_release_only(self):
         stable, files = fixture("1.0.1")
@@ -317,67 +317,67 @@ class UpdateServiceTests(unittest.TestCase):
             with self.subTest(version=version, channel=channel), self.assertRaises(updates.UpdateError):
                 service.check(version, platform="windows", channel=channel, consent=True)
         self.assertIsNone(service.check("1.0.1", platform="windows", channel="release", consent=True))
-        newer_snapshot, files = fixture("1.0.2", snapshot=True)
+        newer_snapshot, files = fixture("1.1.0", snapshot=True)
         service = updates.UpdateService(Transport([newer_snapshot], files))
         self.assertIsNone(service.check("1.0.1", platform="windows", channel="release", consent=True))
-        self.assertIsNone(service.check("1.0.2", platform="windows", channel="snapshot", consent=True))
+        self.assertIsNone(service.check("1.1.0", platform="windows", channel="snapshot", consent=True))
         self.assertEqual(service.check("1.0.1", platform="windows", channel="snapshot",
-                                       consent=True).tag, "Snapshot-v1.0.2")
+                                       consent=True).tag, "Snapshot-v1.1.0")
 
-    def test_snapshot_102_accepts_both_exact_titles_and_verifies_checksums(self):
-        download_root = "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.0.2/"
+    def test_snapshot_110_accepts_both_exact_titles_and_verifies_checksums(self):
+        download_root = "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/"
         for platform, kind, filename, checksum_file in (
-            ("windows", "setup", "ShadowPlayer_1.0.2_x64-setup.exe", "SHA256SUMS.txt"),
-            ("linux", "deb", "ShadowPlayer_1.0.2_amd64.deb", "SHA256SUMS-linux-x86_64.txt"),
+            ("windows", "setup", "ShadowPlayer_1.1.0_x64-setup.exe", "SHA256SUMS.txt"),
+            ("linux", "deb", "ShadowPlayer_1.1.0_amd64.deb", "SHA256SUMS-linux-x86_64.txt"),
         ):
-            for title in ("Snapshot v1.0.2", "Snapshot Version 1.0.2"):
+            for title in ("Snapshot v1.1.0", "Snapshot Version 1.1.0"):
                 with self.subTest(platform=platform, title=title):
                     service, transport, _, release = self.service(platform, snapshot=True)
                     release["name"] = title
                     offer = self.check(service, platform=platform, channel="snapshot")
                     self.assertEqual((offer.tag, offer.version, offer.channel, offer.kind),
-                                     ("Snapshot-v1.0.2", "1.0.2", "snapshot", kind))
+                                     ("Snapshot-v1.1.0", "1.1.0", "snapshot", kind))
                     self.assertEqual(offer.url, download_root + filename)
                     self.assertEqual(offer.sha256, sha(transport.files[offer.url]))
                     self.assertEqual(transport.calls, [updates.RELEASES_API, download_root + checksum_file])
 
-    def test_snapshot_102_title_does_not_allow_other_metadata_or_versions(self):
+    def test_snapshot_110_title_does_not_allow_other_metadata_or_versions(self):
         for version, snapshot, change, installed, channel in (
-            ("1.0.2", True, {"name": "Snapshot version 1.0.2"}, "1.0.1", "snapshot"),
-            ("1.0.2", True, {"name": "Snapshot Verison 1.0.2"}, "1.0.1", "snapshot"),
-            ("1.0.2", True, {"name": "Snapshot Version 1.0.2 "}, "1.0.1", "snapshot"),
-            ("1.0.2", True, {"name": "Snapshot Version 1.0.3"}, "1.0.1", "snapshot"),
-            ("1.0.3", True, {"name": "Snapshot Version 1.0.3"}, "1.0.1", "snapshot"),
-            ("1.0.3", True, {}, "1.0.1", "snapshot"),
-            ("1.0.2", False, {}, "1.0.1", "release"),
-            ("1.0.2", True, {"tag_name": "snapshot-v1.0.2"}, "1.0.1", "snapshot"),
-            ("1.0.2", True, {"tag_name": "Snapshot-V1.0.2"}, "1.0.1", "snapshot"),
-            ("1.0.2", True, {"tag_name": "Snapshot-v1.0.02"}, "1.0.1", "snapshot"),
-            ("1.0.2", True, {"prerelease": True}, "1.0.1", "snapshot"),
-            ("1.0.2", True, {"draft": True}, "1.0.1", "snapshot"),
-            ("1.0.2", True, {}, "1.0.1", "release"),
-            ("1.0.2", True, {}, "1.0.2", "snapshot"),
-            ("1.0.2", True, {}, "1.0.3", "snapshot"),
+            ("1.1.0", True, {"name": "Snapshot version 1.1.0"}, "1.0.1", "snapshot"),
+            ("1.1.0", True, {"name": "Snapshot Verison 1.1.0"}, "1.0.1", "snapshot"),
+            ("1.1.0", True, {"name": "Snapshot Version 1.1.0 "}, "1.0.1", "snapshot"),
+            ("1.1.0", True, {"name": "Snapshot Version 1.1.1"}, "1.0.1", "snapshot"),
+            ("1.1.1", True, {"name": "Snapshot Version 1.1.1"}, "1.0.1", "snapshot"),
+            ("1.1.1", True, {}, "1.0.1", "snapshot"),
+            ("1.1.0", False, {}, "1.0.1", "release"),
+            ("1.1.0", True, {"tag_name": "snapshot-v1.1.0"}, "1.0.1", "snapshot"),
+            ("1.1.0", True, {"tag_name": "Snapshot-V1.1.0"}, "1.0.1", "snapshot"),
+            ("1.1.0", True, {"tag_name": "Snapshot-v1.1.00"}, "1.0.1", "snapshot"),
+            ("1.1.0", True, {"prerelease": True}, "1.0.1", "snapshot"),
+            ("1.1.0", True, {"draft": True}, "1.0.1", "snapshot"),
+            ("1.1.0", True, {}, "1.0.1", "release"),
+            ("1.1.0", True, {}, "1.1.0", "snapshot"),
+            ("1.1.0", True, {}, "1.1.1", "snapshot"),
         ):
             with self.subTest(version=version, snapshot=snapshot, change=change, installed=installed,
                               channel=channel):
                 release, files = fixture(version, snapshot=snapshot)
-                release["name"] = "Snapshot Version 1.0.2"
+                release["name"] = "Snapshot Version 1.1.0"
                 release.update(change)
                 transport = Transport([release], files)
                 service = updates.UpdateService(transport)
                 self.assertIsNone(service.check(installed, platform="windows", channel=channel, consent=True))
                 self.assertEqual(transport.calls, [updates.RELEASES_API])
 
-    def test_snapshot_102_new_title_keeps_source_and_checksum_validation(self):
+    def test_snapshot_110_new_title_keeps_source_and_checksum_validation(self):
         for defect in ("source", "checksum"):
             with self.subTest(defect=defect):
                 service, transport, _, release = self.service(snapshot=True)
-                release["name"] = "Snapshot Version 1.0.2"
+                release["name"] = "Snapshot Version 1.1.0"
                 checksum_url = next(url for url in transport.files if url.endswith("/SHA256SUMS.txt"))
                 if defect == "source":
                     release["assets"][0]["browser_download_url"] = (
-                        release["assets"][0]["browser_download_url"].replace("Snapshot-v1.0.2", "v1.0.2")
+                        release["assets"][0]["browser_download_url"].replace("Snapshot-v1.1.0", "v1.1.0")
                     )
                 else:
                     transport.files[checksum_url] = b"x" * len(transport.files[checksum_url])
@@ -409,6 +409,23 @@ class UpdateServiceTests(unittest.TestCase):
                     self.assertTrue(unavailable.newer_packages_unavailable)
                     self.assertIsNone(service._offer)
 
+    def test_snapshot_110_missing_assets_never_offer_a_download(self):
+        # OpenAI-Codex_SourceCode02: incomplete snapshots cannot be downloaded.
+        for platform in ("windows", "linux"):
+            for missing in range(3):
+                with self.subTest(platform=platform, missing=missing):
+                    release, files = fixture(platform=platform, snapshot=True)
+                    del release["assets"][missing]
+                    transport = Transport([release], files)
+                    service = updates.UpdateService(transport)
+                    result = service.check_result(
+                        "1.0.1", platform=platform, channel="snapshot", consent=True,
+                    )
+                    self.assertIsNone(result.offer)
+                    self.assertTrue(result.newer_packages_unavailable)
+                    self.assertIsNone(service._offer)
+                    self.assertEqual(transport.calls, [updates.RELEASES_API])
+
     # OpenAI-Codex_SourceCode02: an eligible promotion still needs a local package set.
     def test_same_version_promotion_requires_complete_platform_assets(self):
         for platform, kind, other_platform in (
@@ -435,11 +452,11 @@ class UpdateServiceTests(unittest.TestCase):
                     launcher = Mock()
                     service = updates.UpdateService(transport, launcher)
                     result = service.check_result(
-                        "Snapshot-v1.0.2", platform=platform, channel="snapshot", consent=True,
+                        "Snapshot-v1.1.0", platform=platform, channel="snapshot", consent=True,
                     )
                     if case == "complete":
                         self.assertEqual(result, updates.UpdateCheckResult(updates.Offer(
-                            "v1.0.2", "1.0.2", "release", platform, kind, installer["name"],
+                            "v1.1.0", "1.1.0", "release", platform, kind, installer["name"],
                             installer["size"], sha(files[installer["browser_download_url"]]),
                             installer["browser_download_url"],
                         )))
@@ -455,12 +472,12 @@ class UpdateServiceTests(unittest.TestCase):
 
     def test_missing_assets_do_not_count_for_ineligible_offers(self):
         for version, snapshot, flags, installed, channel in (
-            ("1.0.2", False, {"draft": True}, "1.0.1", "release"),
-            ("1.0.2", False, {"prerelease": True}, "1.0.1", "release"),
-            ("1.0.2", True, {}, "1.0.1", "release"),
-            ("1.0.2", True, {}, "1.0.2", "snapshot"),
-            ("1.0.2", False, {}, "1.0.2", "release"),
-            ("1.0.2", False, {}, "1.0.3", "release"),
+            ("1.1.0", False, {"draft": True}, "1.0.1", "release"),
+            ("1.1.0", False, {"prerelease": True}, "1.0.1", "release"),
+            ("1.1.0", True, {}, "1.0.1", "release"),
+            ("1.1.0", True, {}, "1.1.0", "snapshot"),
+            ("1.1.0", False, {}, "1.1.0", "release"),
+            ("1.1.0", False, {}, "1.1.1", "release"),
         ):
             with self.subTest(version=version, snapshot=snapshot, flags=flags, channel=channel):
                 release, _ = fixture(version, snapshot=snapshot)
@@ -486,26 +503,26 @@ class UpdateServiceTests(unittest.TestCase):
                 service = updates.UpdateService(transport, Mock())
                 with self.assertRaises(updates.UpdateError):
                     service.check_result(
-                        "Snapshot-v1.0.2", platform=platform, channel="snapshot", consent=True,
+                        "Snapshot-v1.1.0", platform=platform, channel="snapshot", consent=True,
                     )
                 self.assertEqual(transport.calls, [updates.RELEASES_API, checksum_url])
 
     def test_verified_fallback_beats_missing_newer_platform_assets(self):
-        newer, _ = fixture("1.0.3", platform="windows")
-        fallback, files = fixture("1.0.2", platform="linux")
+        newer, _ = fixture("1.1.1", platform="windows")
+        fallback, files = fixture("1.1.0", platform="linux")
         transport = Transport([fallback, newer], files)
         service = updates.UpdateService(transport)
         result = service.check_result("1.0.1", platform="linux", channel="release", consent=True)
         self.assertIsNotNone(result.offer)
-        self.assertEqual(result.offer.tag, "v1.0.2")
+        self.assertEqual(result.offer.tag, "v1.1.0")
         self.assertIs(result.offer, service._offer)
         self.assertFalse(result.newer_packages_unavailable)
         checksum_url = next(url for url in files if url.endswith("/SHA256SUMS-linux-x86_64.txt"))
         self.assertEqual(transport.calls, [updates.RELEASES_API, checksum_url])
 
     def test_missing_assets_reason_does_not_escape_cancelled_or_invalid_checks(self):
-        newer, _ = fixture("1.0.3", platform="windows")
-        invalid, _ = fixture("1.0.2", platform="linux")
+        newer, _ = fixture("1.1.1", platform="windows")
+        invalid, _ = fixture("1.1.0", platform="linux")
         invalid["assets"][0]["digest"] = "unverified"
         transport = Transport([newer], {})
         service = updates.UpdateService(transport)

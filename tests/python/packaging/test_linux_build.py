@@ -38,22 +38,22 @@ linux_inventory = _load_packaging_module("shadowplayer_linux_test_inventory", "i
 class LinuxSnapshotIdentityTests(unittest.TestCase):
     def test_candidate_identity_agrees_between_build_and_inventory(self):
         names = {
-            "deb": "ShadowPlayer_1.0.2_amd64.deb",
-            "tar": "ShadowPlayer_1.0.2_linux-x86_64.tar.gz",
+            "deb": "ShadowPlayer_1.1.0_amd64.deb",
+            "tar": "ShadowPlayer_1.1.0_linux-x86_64.tar.gz",
         }
-        self.assertEqual(linux_build.VERSION, "1.0.2")
+        self.assertEqual(linux_build.VERSION, "1.1.0")
         self.assertEqual(linux_inventory.VERSION, linux_build.VERSION)
         self.assertEqual({"deb": linux_build.DEB_FILENAME, "tar": linux_build.TAR_FILENAME}, names)
         self.assertEqual(linux_inventory.ARTIFACTS, names)
         self.assertEqual(linux_build.CHECKSUM_FILENAME, "SHA256SUMS-linux-x86_64.txt")
         self.assertEqual(linux_inventory.SUMS, linux_build.CHECKSUM_FILENAME)
-        self.assertEqual(dependencies.USER_AGENT, "ShadowPlayer-Linux-Packaging/1.0.2")
+        self.assertEqual(dependencies.USER_AGENT, "ShadowPlayer-Linux-Packaging/1.1.0")
         self.assertIn(b"Name=ShadowPlayer\n", linux_build._desktop_entry())
-        self.assertIn(b"Comment=ShadowPlayer Snapshot v1.0.2\n", linux_build._desktop_entry())
+        self.assertIn(b"Comment=ShadowPlayer Snapshot v1.1.0\n", linux_build._desktop_entry())
         self.assertIn(b"Exec=/usr/bin/shadowplayer\n", linux_build._desktop_entry())
 
     def test_inventory_rejects_previous_snapshot_even_with_matching_hashes(self):
-        for version in ("1.0.2", "1.0.1"):
+        for version in ("1.1.0", "1.0.2", "1.0.1"):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 files = {
@@ -67,7 +67,7 @@ class LinuxSnapshotIdentityTests(unittest.TestCase):
                 (root / linux_inventory.SUMS).write_bytes(
                     "".join(f"{digest}  {name}\n" for name, digest in hashes.items()).encode("ascii")
                 )
-                if version == "1.0.2":
+                if version == "1.1.0":
                     self.assertEqual(linux_inventory.artifact_hashes(root), hashes)
                 else:
                     with self.assertRaisesRegex(linux_inventory.InventoryError, "^artifact_names$"):
@@ -1338,3 +1338,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_SourceCode04
 # Signature: OpenAI-Codex_DualFix07_SC04
 # Signature: OpenAI-Codex_Snapshot102_SC04
+# Signature: OpenAI-Codex_SourceCode04_Snap110Linux01

@@ -1124,6 +1124,68 @@ def _widget_values(widget):
         return ()
 
 
+# OpenAI-Codex_SourceCode03: verify defaults independently of the deferred dialog.
+def _check_provider_default_contract(ai_assist):
+    labels = ai_assist.PROVIDER_LABELS
+    for label in EXPECTED_PROVIDER_LABELS:
+        providers = [provider for provider, value in labels.items() if value == label]
+        _check(len(providers) == 1, "PROVIDER_DEFAULTS", "PROVIDER_LABEL_NOT_UNIQUE")
+        provider = providers[0]
+        mode, _ = ai_assist.provider_defaults(provider)
+        _check(mode == ("local" if label == "Ollama local" else "cloud"),
+               "PROVIDER_DEFAULTS", "PROVIDER_CONNECTION_MODE_MISMATCH")
+        model = ai_assist.default_model_selection(provider)
+        if label == "OpenRouter":
+            display = ai_assist.model_selection_display(provider, model)
+            _check(model == "openrouter/free" and display == "Any Free model"
+                   and ai_assist.model_selection_value(provider, display) == model,
+                   "PROVIDER_DEFAULTS", "OPENROUTER_FREE_MODEL_ID_MISMATCH")
+        else:
+            _check(model == "", "PROVIDER_DEFAULTS", "UNSELECTED_PROVIDER_HAS_MODEL")
+
+
+def _check_ai_coming_soon_navigation(root, navigation, state, patch):
+    from shadowplayer_worker.practice.visual_play import EmbeddedPlayController
+    from verify_shell_common import (
+        SELECTED_STYLE, check_ai_coming_soon, check_no_ai_controls, open_navigation, reveal,
+    )
+
+    def dialogs():
+        return {item for item in root.winfo_children() if item.winfo_toplevel() is item}
+
+    def selected(label):
+        return tuple(name for name, item in navigation.items()
+                     if str(item.cget("style")) == SELECTED_STYLE) == (label,)
+
+    _check(selected("AI assist"), "AI_ASSIST", "AI_PAGE_NOT_SELECTED")
+    action = check_ai_coming_soon(root)
+    before = dialogs()
+    _check(not state["blocked_calls"] and state["config_dialog_destroyed"] is False,
+           "AI_ASSIST", "AI_SIDE_EFFECT_BEFORE_NAVIGATION")
+    with patch.object(EmbeddedPlayController, "start", autospec=True, return_value=False) as start:
+        action.invoke()
+        root.update()
+        _check(start.call_count == 0, "AI_ASSIST", "TEACH_STARTED_AUTOMATICALLY")
+    _check(selected("Teach") and dialogs() == before and state["failure"] is None
+           and not state["blocked_calls"], "AI_ASSIST", "TEACH_NAVIGATION_FAILED")
+    check_no_ai_controls(root)
+    open_navigation(root, navigation["AI assist"])
+    reveal(root, navigation["AI assist"])
+    navigation["AI assist"].invoke()
+    root.update()
+    _check(selected("AI assist") and dialogs() == before and state["failure"] is None
+           and not state["blocked_calls"], "AI_ASSIST", "AI_RETURN_FAILED")
+    check_ai_coming_soon(root)
+    state["ai_coming_soon_checked"] = True
+
+
+def _check_ai_coming_soon_completed(state):
+    _check(state.get("ai_coming_soon_checked") is True,
+           "AI_ASSIST", "AI_COMING_SOON_NOT_CHECKED")
+    _check(state.get("provider_defaults_checked") is True,
+           "PROVIDER_DEFAULTS", "PROVIDER_DEFAULTS_NOT_CHECKED")
+
+
 def _check_provider_dialog(
     root, state, ai_assist, scope_preview, ollama_local, tk, patch,
 ):
@@ -1871,6 +1933,7 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
         "root_destroyed": False,
         "config_dialog_destroyed": False,
         "provider_defaults_checked": False,
+        "ai_coming_soon_checked": False,
         "page_trace": [],
         "window_calls": [],
         "blocked_calls": [],
@@ -2197,10 +2260,12 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
                     )
 
                 if label == "AI assist":
-                    # OpenAI-Codex_SourceCode03: verify the default page before the isolated review.
-                    check_ai_coming_soon(root)
-                    enter_phase(root, _DriverPhase.AI_REQUEST_REVIEW)
+                    # OpenAI-Codex_SourceCode03: keep default data checks separate from the visible page.
+                    _check_provider_default_contract(ai_assist)
+                    state["provider_defaults_checked"] = True
                     try:
+                        _check_ai_coming_soon_navigation(root, navigation, state, patch)
+                        enter_phase(root, _DriverPhase.AI_REQUEST_REVIEW)
                         check_ai_request_review(root, review_client_type)
                     except ShellCheckFailure as error:
                         raise _CheckFailure(
@@ -2319,8 +2384,7 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
             raise state["failure"]
         _check(state["driver_started"] is True, "STARTUP", "UI_DRIVER_NOT_RUN")
         _check(state["driver_finished"] is True, "SHUTDOWN", "UI_DRIVER_DID_NOT_FINISH")
-        _check(state["provider_defaults_checked"] is True,
-               "PROVIDER_DEFAULTS", "PROVIDER_DEFAULTS_NOT_CHECKED")
+        _check_ai_coming_soon_completed(state)
         _check(len(state["preference_paths"]) >= 1,
                "ISOLATION", "PREFERENCES_PATH_NOT_REDIRECTED")
         _check(all(path.parent == isolated_settings for path in state["preference_paths"]),

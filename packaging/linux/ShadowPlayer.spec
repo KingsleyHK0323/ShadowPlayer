@@ -1,4 +1,4 @@
-# PyInstaller one-folder build for the Linux x86-64 Snapshot v1.0.2.
+# PyInstaller one-folder build for the Linux x86-64 Snapshot v1.1.0.
 # OpenAI-Codex_linux_packaging
 # Signature: OpenAI-Codex_Snapshot102_SC04
 # OpenAI-Codex_SourceCode03
@@ -149,3 +149,4 @@ COLLECT(
     name="ShadowPlayer",
     contents_directory="_internal",
 )
+# Signature: OpenAI-Codex_SourceCode04_Snap110Linux01

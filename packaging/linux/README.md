@@ -1,9 +1,9 @@
-# ShadowPlayer Snapshot v1.0.2 — Linux x86-64 Packaging
+# ShadowPlayer Snapshot Version 1.1.0 — Linux x86-64 Packaging
 
 This folder defines the Ubuntu 24.04 x86-64 PyInstaller one-folder payload and
 the free GitHub-hosted build procedure. It does not establish that a package
 has been built, tested, installed, or released. The planned release title is
-**Snapshot Version 1.0.2** with tag `Snapshot-v1.0.2`.
+**Snapshot Version 1.1.0** with tag `Snapshot-v1.1.0`.
 
 ## Hosted build
 
@@ -100,8 +100,8 @@ provenance information, not a legal compliance certification.
 
 On success, the new distribution directory contains exactly:
 
-- ShadowPlayer_1.0.2_amd64.deb
-- ShadowPlayer_1.0.2_linux-x86_64.tar.gz
+- ShadowPlayer_1.1.0_amd64.deb
+- ShadowPlayer_1.1.0_linux-x86_64.tar.gz
 - SHA256SUMS-linux-x86_64.txt
 
 The .deb installs the one-folder payload directly at /opt/shadowplayer:
@@ -170,7 +170,7 @@ The workflow calls `packaging/linux/inventory.py record` with `--kind`,
 `--extract-root`. The `assemble` command takes `--dist`, `--work` and
 `--output` and writes a new `installed-linux.json` in the work directory.
 The hosted job must provide the exact run and attempt paths and source SHA.
-The inventory keeps schema version 1 and records product version `1.0.2`,
+The inventory keeps schema version 1 and records product version `1.1.0`,
 architecture `x86_64`, and the commit. It binds both exact artifact names
 and their SHA-256 values to the before, installed, launched, and removed
 stages. The Debian inventory starts with a clean installation baseline.
@@ -188,3 +188,4 @@ without touching user data.
 
 <!-- OpenAI-Codex_linux_packaging -->
 <!-- OpenAI-Codex_Snapshot102_SC04 -->
+<!-- OpenAI-Codex_SourceCode04_Snap110Linux01 -->

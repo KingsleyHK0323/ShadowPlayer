@@ -1,6 +1,7 @@
 // OpenAI-Codex
 // OpenAI-Codex_SourceCode05
 // OpenAI-Codex_SourceCode02
+// OpenAI-Codex_SourceCode01
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -14,9 +15,9 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("ShadowPlayer Setup")]
 [assembly: AssemblyCompany("KingsleyHK0323")]
 [assembly: AssemblyProduct("ShadowPlayer")]
-[assembly: AssemblyVersion("1.0.2.0")]
-[assembly: AssemblyFileVersion("1.0.2.0")]
-[assembly: AssemblyInformationalVersion("1.0.2.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyInformationalVersion("1.1.0.0")]
 
 internal static class SetupLauncher
 {
@@ -26,11 +27,15 @@ internal static class SetupLauncher
     private const int SilentArgumentError = 87;
     private const int SetupFailure = 2;
     private const int UnsupportedOperatingSystem = 50;
+#if FRESH_ONLY
+    private const int FreshOnlyRelatedProduct = 0x535001;
+    private sealed class FreshOnlyRelatedProductException : Exception { }
+#endif
     private const string UpgradeCode = "{4A5315AC-1648-50E0-A775-EA9B27AE5C70}";
-    private const string CurrentProductCode = "{AA6813F0-3B0B-45E5-AB00-5AFC45510E25}";
+    private const string CurrentProductCode = "{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}";
     private const string CurrentPackageCode = "@@CURRENT_MSI_PACKAGE_CODE@@";
-    private const string CurrentProductVersion = "1.0.2";
-    private const string CurrentMsiFileName = "ShadowPlayer_1.0.2_x64_en-US.msi";
+    private const string CurrentProductVersion = "1.1.0";
+    private const string CurrentMsiFileName = "ShadowPlayer_1.1.0_x64_en-US.msi";
     private const string ExpectedPublisher = "KingsleyHK0323";
     private const uint UserUnmanagedContext = 2;
     private const uint MsiErrorSuccess = 0;
@@ -41,6 +46,7 @@ internal static class SetupLauncher
     private const int ProductCodeBufferCapacity = 39;
     private const int MsiPropertyBufferCapacity = 256;
 
+#if !FRESH_ONLY
     // These identities bind the staged bytes to one registered, current-user product.
     private static readonly RecoveryMsi Legacy100 = new RecoveryMsi(
         "{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}", "@@LEGACY100_PACKAGE_CODE@@",
@@ -52,6 +58,7 @@ internal static class SetupLauncher
         "1.0.1", "ShadowPlayer", "ShadowPlayer_1.0.1_x64_en-US.msi",
         "ShadowPlayer.Legacy101.msi", 27680768L,
         "9c03aa6ac100a850a6c3666206223f2fe2fa7f18bbc8eedf5a6d1206e66d3ab8");
+#endif
     private const string CurrentMsiSourceFailureMessage =
         "Setup could not verify its installer source. Keep the existing ShadowPlayer installation and data in place and contact support before retrying.";
     private const string LegacyMsiSourceFailureMessage =
@@ -181,7 +188,7 @@ internal static class SetupLauncher
         {
             if (!Environment.Is64BitOperatingSystem || !IsWindows10OrLater())
             {
-                ShowMessage("ShadowPlayer Snapshot v1.0.2 requires 64-bit Windows 10 or later.", "Unsupported Windows version", MessageBoxIcon.Error, silent); // OpenAI-Codex_SourceCode01
+                ShowMessage("ShadowPlayer Snapshot v1.1.0 requires 64-bit Windows 10 or later.", "Unsupported Windows version", MessageBoxIcon.Error, silent); // OpenAI-Codex_SourceCode01
                 return UnsupportedOperatingSystem;
             }
 
@@ -203,7 +210,9 @@ internal static class SetupLauncher
             stableMsiSourceLock = OpenVerifiedMsiSource(
                 stableMsiPath, stableMsiLength, ExpectedMsiSha256,
                 CurrentMsiSourceFailureMessage);
+#if !FRESH_ONLY
             legacyMsiSourceLock = RestoreLegacyInstallerSourceIfNeeded(legacy);
+#endif
             if (silent)
             {
                 WriteHostedSourceEvidence(legacy, legacyMsiSourceLock);
@@ -262,6 +271,13 @@ internal static class SetupLauncher
                 return result;
             }
         }
+#if FRESH_ONLY
+        catch (FreshOnlyRelatedProductException)
+        {
+            ShowMessage("A different ShadowPlayer installation was found and left unchanged. Wait for a compatible full upgrade package. Do not delete your data.", "ShadowPlayer Setup", MessageBoxIcon.Information, silent);
+            return FreshOnlyRelatedProduct;
+        }
+#endif
         catch (Exception exception)
         {
             string message = "Setup could not continue. " + exception.Message;
@@ -417,6 +433,15 @@ internal static class SetupLauncher
             return null;
         }
 
+#if FRESH_ONLY
+        Guid relatedProduct;
+        if (!Guid.TryParseExact(registeredProduct, "B", out relatedProduct) || relatedProduct == Guid.Empty
+            || !string.Equals(ReadInstalledProductProperty(registeredProduct, "State"), "5", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(RelatedProductFailureMessage);
+        }
+        throw new FreshOnlyRelatedProductException();
+#else
         RecoveryMsi legacy = null;
         if (string.Equals(registeredProduct, Legacy100.ProductCode, StringComparison.OrdinalIgnoreCase))
         {
@@ -437,6 +462,7 @@ internal static class SetupLauncher
             throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
         }
         return legacy;
+#endif
     }
 
     private static void VerifyInstalledProduct(string productCode, string expectedPackageCode,
@@ -490,6 +516,7 @@ internal static class SetupLauncher
         {
             evidence = "SHADOWPLAYER_SETUP_SOURCE_READY=FRESH\n";
         }
+#if !FRESH_ONLY
         else if (sourceLock != null && object.ReferenceEquals(legacy, Legacy100))
         {
             evidence = "SHADOWPLAYER_SETUP_SOURCE_READY=LEGACY100\n";
@@ -498,6 +525,7 @@ internal static class SetupLauncher
         {
             evidence = "SHADOWPLAYER_SETUP_SOURCE_READY=LEGACY101\n";
         }
+#endif
         else
         {
             return;

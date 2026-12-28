@@ -6,9 +6,9 @@ This guide covers the Windows x64 **ShadowPlayer Snapshot v1.0.1**, tag [Snapsho
 
 Before upgrading from v1.0.0, use **Learning data > Export learning data…** in the existing app and keep the ZIP separately. Close ShadowPlayer before copying each selected Learning data workspace root. Workspace JSON, JSONL, and SQLite files are separate user files; a learning ZIP does not back them up. Preserve the hidden .shadowplayer-backups and .shadowplayer-trash recovery folders.
 
-The Windows x64 installers are **ShadowPlayer_1.0.1_x64-setup.exe** and **ShadowPlayer_1.0.1_x64_en-US.msi**. Installer metadata names **KingsleyHK0323** as publisher; both files are unsigned. A matching SHA-256 confirms file contents, not publisher identity. Do not bypass Windows security warnings. Download SHA256SUMS.txt and one installer from the Snapshot release page. In PowerShell, run <code>Get-FileHash -Algorithm SHA256 -LiteralPath '.\ShadowPlayer_1.0.1_x64-setup.exe'</code> (substitute the MSI filename) and compare the full result with SHA256SUMS.txt and the GitHub asset value. Stop if any differ.
+The Windows x64 installers are **ShadowPlayer_1.0.1_x64-setup.exe** and **ShadowPlayer_1.0.1_x64_en-US.msi**. Installer metadata names **KingsleyHK0323** as publisher; both files are unsigned. A matching SHA-256 confirms file contents, not publisher identity. Do not bypass Windows security warnings. The historical release currently contains only SHA256SUMS.txt and no installer. The verification steps below apply if you already have an original installer. In PowerShell, run <code>Get-FileHash -Algorithm SHA256 -LiteralPath '.\ShadowPlayer_1.0.1_x64-setup.exe'</code> (substitute the MSI filename) and compare the full result with SHA256SUMS.txt and the GitHub asset value. Stop if any differ.
 
-Verified SHA-256 values for the Snapshot release assets:
+Recorded SHA-256 values for the original Snapshot release assets:
 
 - SHA256SUMS.txt: 84adbe5066e851f26b3d7573492223c8329348cb6f8287d32b0cbcdf4f7dfef1
 - MSI: 9c03aa6ac100a850a6c3666206223f2fe2fa7f18bbc8eedf5a6d1206e66d3ab8
@@ -32,12 +32,12 @@ The cited [GitHub-hosted Windows run](https://github.com/KingsleyHK0323/ShadowPl
 
 <!-- OpenAI-Codex_SourceCode03Guide -->
 
-## Unreleased — Snapshot Version 1.0.2
+## Unreleased — Snapshot Version 1.1.0
 
-The instructions above apply to the published Windows x64 Snapshot v1.0.1. The following describes the 1.0.2 candidate.
+The instructions above describe the historical Windows x64 Snapshot v1.0.1. The following describes the unreleased 1.1.0 candidate.
 
 - Use **Load local learning ZIP…** to review a supported ShadowPlayer ZIP in format v1–v8. The candidate validates one bounded read of the archive. The planned review shows the package information and, under **Show SHA-256 details**, the archive and member sizes and hashes from the same bytes as the project to be loaded. A checksum identifies those bytes.
 - **Cancel** is the default. Press Esc or choose **Cancel** to keep current examples and models. Loading does not restore capture, teaching, AI or input permissions, or change the selected imitation strategy. A learning ZIP does not replace a backup of your JSON, JSONL and SQLite workspace files.
 - Save workspace edits separately. If a notice withdrawal cannot be saved, the app stays open with unsaved text and SQLite row drafts. In a narrow supplementary Teach review or human holdout comparison, use Tab to move between controls and Esc to close the review without applying changes.
 
-<!-- OpenAI-Codex_SourceCode04 -->
+<!-- OpenAI-Codex_SourceCode04, OpenAI-Codex_SourceCode05 -->

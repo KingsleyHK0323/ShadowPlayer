@@ -1,3 +1,4 @@
+# OpenAI-Codex_GitHubREPOManager02
 # Authored by: OpenAI-Codex_LinuxCI
 # Modified by: OpenAI-Codex_GitHubREPOManager02
 # Modified by: OpenAI-Codex_GitHubREPOManager01
@@ -1124,7 +1125,7 @@ jobs:
           export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
           python -B tests/python/integration/verify_rust_grid.py
 
-      - name: Build the unsigned Linux 1.0.2 packages
+      - name: Build the unsigned Linux 1.1.0 packages
         id: package
         shell: bash
         env:
@@ -1135,8 +1136,8 @@ jobs:
           python -B packaging/linux/build.py --commit "$GITHUB_SHA" --output "$DIST_DIRECTORY"
           [[ -d "$DIST_DIRECTORY" && ! -L "$DIST_DIRECTORY" ]]
           expected=(
-            'ShadowPlayer_1.0.2_amd64.deb'
-            'ShadowPlayer_1.0.2_linux-x86_64.tar.gz'
+            'ShadowPlayer_1.1.0_amd64.deb'
+            'ShadowPlayer_1.1.0_linux-x86_64.tar.gz'
             'SHA256SUMS-linux-x86_64.txt'
           )
           actual=("$DIST_DIRECTORY"/*)
@@ -1152,12 +1153,12 @@ jobs:
             printf 'The Linux package directory contains an unexpected hidden entry.\n' >&2
             exit 1
           fi
-          deb='ShadowPlayer_1.0.2_amd64.deb'
-          archive='ShadowPlayer_1.0.2_linux-x86_64.tar.gz'
+          deb='ShadowPlayer_1.1.0_amd64.deb'
+          archive='ShadowPlayer_1.1.0_linux-x86_64.tar.gz'
           sums='SHA256SUMS-linux-x86_64.txt'
           package_name="$(dpkg-deb --field "$DIST_DIRECTORY/$deb" Package)"
           package_version="$(dpkg-deb --field "$DIST_DIRECTORY/$deb" Version)"
-          [[ "$package_name" == 'shadowplayer' && "$package_version" == '1.0.2' ]]
+          [[ "$package_name" == 'shadowplayer' && "$package_version" == '1.1.0' ]]
           # OpenAI-Codex_GitHubREPOManager02
           if ! package_depends="$(dpkg-deb --field "$DIST_DIRECTORY/$deb" Depends 2>/dev/null && printf '|')"; then
             printf '%s\n' 'Could not read the Debian package Depends field.' >&2
@@ -1227,8 +1228,8 @@ jobs:
             "$python" -I -B tests/python/integration/verify_candidate_handoff.py)"
           mapfile -t receipts <<< "$output"
           [[ "${#receipts[@]}" -eq 2 ]]
-          deb='ShadowPlayer_1.0.2_amd64.deb'
-          archive='ShadowPlayer_1.0.2_linux-x86_64.tar.gz'
+          deb='ShadowPlayer_1.1.0_amd64.deb'
+          archive='ShadowPlayer_1.1.0_linux-x86_64.tar.gz'
           deb_size="$(stat --format=%s -- "$DIST_DIRECTORY/$deb")"
           tar_size="$(stat --format=%s -- "$DIST_DIRECTORY/$archive")"
           [[ "$deb_size" =~ ^[1-9][0-9]{0,9}$ && "$tar_size" =~ ^[1-9][0-9]{0,9}$ ]]
@@ -1275,7 +1276,7 @@ jobs:
           printf '{"kind":"synthetic-linux-retention-fixture","version":1}\n' > "$fixture"
           chmod 600 "$fixture"
           fixture_sha="$(sha256sum -- "$fixture" | cut -d ' ' -f 1)"
-          deb="$DIST_DIRECTORY/ShadowPlayer_1.0.2_amd64.deb"
+          deb="$DIST_DIRECTORY/ShadowPlayer_1.1.0_amd64.deb"
           package_name="$(dpkg-deb --field "$deb" Package)"
           [[ "$package_name" == 'shadowplayer' ]]
           deb_payload="$RUNNER_TEMP/shadowplayer-linux-deb-payload-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -1310,7 +1311,7 @@ jobs:
             [[ "$GITHUB_SHA|$GITHUB_RUN_ID|$GITHUB_RUN_ATTEMPT|${deb##*/}|$package_size|$package_digest" == "$CANDIDATE_HANDOFF_RECEIPT" ]]
             [[ "$RUNNER_TEMP" == /* && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]]
             download_directory="$RUNNER_TEMP/shadowplayer-linux-update-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-            downloaded_deb="$download_directory/ShadowPlayer_1.0.2_amd64.deb"
+            downloaded_deb="$download_directory/ShadowPlayer_1.1.0_amd64.deb"
             [[ -d "$download_directory" && ! -L "$download_directory" ]]
             [[ "$(stat --format='%u:%a' -- "$download_directory")" == "$EUID:700" ]]
             [[ -f "$downloaded_deb" && ! -L "$downloaded_deb" ]]
@@ -1394,7 +1395,7 @@ jobs:
           printf '{"kind":"synthetic-linux-retention-fixture","version":1}\n' > "$fixture"
           chmod 600 "$fixture"
           fixture_sha="$(sha256sum -- "$fixture" | cut -d ' ' -f 1)"
-          archive="$DIST_DIRECTORY/ShadowPlayer_1.0.2_linux-x86_64.tar.gz"
+          archive="$DIST_DIRECTORY/ShadowPlayer_1.1.0_linux-x86_64.tar.gz"
           extract_root="$RUNNER_TEMP/shadowplayer-linux-tar-install-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           [[ ! -e "$extract_root" && ! -L "$extract_root" ]]
           inventory="$RUNNER_TEMP/shadowplayer-linux-inventory-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -1469,8 +1470,8 @@ jobs:
         run: |
           set -euo pipefail
           expected=(
-            'ShadowPlayer_1.0.2_amd64.deb'
-            'ShadowPlayer_1.0.2_linux-x86_64.tar.gz'
+            'ShadowPlayer_1.1.0_amd64.deb'
+            'ShadowPlayer_1.1.0_linux-x86_64.tar.gz'
             'SHA256SUMS-linux-x86_64.txt'
           )
           [[ -d "$DIST_DIRECTORY" && ! -L "$DIST_DIRECTORY" ]]
@@ -1493,8 +1494,8 @@ jobs:
             printf 'The final Linux package directory contains an unexpected hidden entry.\n' >&2
             exit 1
           fi
-          deb='ShadowPlayer_1.0.2_amd64.deb'
-          archive='ShadowPlayer_1.0.2_linux-x86_64.tar.gz'
+          deb='ShadowPlayer_1.1.0_amd64.deb'
+          archive='ShadowPlayer_1.1.0_linux-x86_64.tar.gz'
           sums='SHA256SUMS-linux-x86_64.txt'
           [[ "$(sha256sum -- "$DIST_DIRECTORY/$deb" | cut -d ' ' -f 1)" == "$DEB_SHA256" ]]
           [[ "$(sha256sum -- "$DIST_DIRECTORY/$archive" | cut -d ' ' -f 1)" == "$TAR_SHA256" ]]
@@ -1538,8 +1539,8 @@ jobs:
                            / f"shadowplayer-linux-inventory-{run}-{attempt}"
                            / "installed-linux.json")
               dist = Path(os.environ["DIST_DIRECTORY"])
-              names = {"deb": "ShadowPlayer_1.0.2_amd64.deb",
-                       "tar": "ShadowPlayer_1.0.2_linux-x86_64.tar.gz"}
+              names = {"deb": "ShadowPlayer_1.1.0_amd64.deb",
+                       "tar": "ShadowPlayer_1.1.0_linux-x86_64.tar.gz"}
               with inventory.open(encoding="utf-8") as source:
                   packages = json.load(source)["packages"]
               if not isinstance(packages, list) or len(packages) != len(names):
@@ -1578,8 +1579,8 @@ jobs:
         with:
           name: shadowplayer-linux-candidate-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ steps.package.outputs.dist_directory }}/ShadowPlayer_1.0.2_amd64.deb
-            ${{ steps.package.outputs.dist_directory }}/ShadowPlayer_1.0.2_linux-x86_64.tar.gz
+            ${{ steps.package.outputs.dist_directory }}/ShadowPlayer_1.1.0_amd64.deb
+            ${{ steps.package.outputs.dist_directory }}/ShadowPlayer_1.1.0_linux-x86_64.tar.gz
             ${{ steps.package.outputs.dist_directory }}/SHA256SUMS-linux-x86_64.txt
           if-no-files-found: error
           retention-days: 3

@@ -720,7 +720,7 @@ class UpdateService:
                 title = (f"Snapshot v{version}" if snapshot else
                          "ShadowPlayer 1.0.0 testing Version" if version == "1.0.0"
                          else f"ShadowPlayer {version}")
-                titles = (title, "Snapshot Version 1.0.2") if tag == "Snapshot-v1.0.2" else (title,)
+                titles = (title, "Snapshot Version 1.1.0") if tag == "Snapshot-v1.1.0" else (title,)
                 promotion = parsed == current and channel == "snapshot" and not snapshot
                 if (release.get("name") not in titles or parsed < current
                         or parsed == current and not promotion

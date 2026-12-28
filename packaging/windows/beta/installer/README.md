@@ -1,8 +1,8 @@
-# ShadowPlayer Snapshot v1.0.2 — Windows Packaging
+# ShadowPlayer Snapshot v1.1.0 — Windows Packaging
 
 Maintained by OpenAI-Codex.
 
-The unpublished ShadowPlayer Snapshot v1.0.2 candidate builds unsigned per-user Windows x64 MSI and Setup EXE packages. The Setup EXE embeds the exact candidate MSI and two independently verified predecessor MSIs. Use the repository's public GitHub-hosted `windows-2025` Source_Code job with PowerShell 7.2 or later. Accepted `ImageOS` values are `win25` and `win25-vs2026`. Installation remains per-user without elevation. The published v1.0.0 and Snapshot v1.0.1 packages remain unchanged. <!-- OpenAI-Codex --> <!-- OpenAI-Codex_SourceCode02 -->
+The unpublished ShadowPlayer Snapshot v1.1.0 candidate builds unsigned per-user Windows x64 MSI and Setup EXE packages. In default full mode, Setup embeds the exact candidate MSI and two independently verified predecessor MSIs. A separate `-FreshOnly` build embeds no predecessor recovery resources. Use the repository's public GitHub-hosted `windows-2025` Source_Code job with PowerShell 7.2 or later. Accepted `ImageOS` values are `win25` and `win25-vs2026`. Installation remains per-user without elevation. The historical v1.0.0 and Snapshot v1.0.1 releases currently provide only checksum lists. <!-- OpenAI-Codex --> <!-- OpenAI-Codex_SourceCode02 -->
 
 ## Inputs
 
@@ -11,7 +11,7 @@ The build requires a clean onedir payload directory and an external UTF-8 manife
 ```json
 {
   "schema": "shadowplayer-windows-payload/1",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "architecture": "x64",
   "files": [
     { "path": "LICENSE", "size": 123, "sha256": "lowercase-sha256" }
@@ -29,7 +29,7 @@ The MSI uses `AppSearch` and a 64-bit `RegLocator` row to read `CurrentBuildNumb
 
 ## Hosted build
 
-From the checkout root on the authorized GitHub-hosted job:
+The default full build uses the following command on the authorized GitHub-hosted job.
 
 ```powershell
 pwsh -NoProfile -NonInteractive -File packaging/windows/beta/installer/Build-WindowsCandidate.ps1 `
@@ -41,18 +41,18 @@ pwsh -NoProfile -NonInteractive -File packaging/windows/beta/installer/Build-Win
   -PreviousSnapshotMsiPath "<absolute path to the verified published Snapshot v1.0.1 MSI>"
 ```
 
-The output directory must be new and its parent must already exist. The build uses Windows Installer COM, inbox `makecab.exe` and `expand.exe`, and the Windows .NET Framework compiler. Before finalizing candidate output, the builder runs `Test-WindowsCandidatePackage.ps1` against the generated MSI and Setup EXE. Any validation failure exits nonzero.
+The output directory must be new and its parent must already exist. The build uses Windows Installer COM, inbox `makecab.exe` and `expand.exe`, and the Windows .NET Framework compiler. Before finalizing candidate output, the builder runs `Test-WindowsCandidatePackage.ps1` against the generated MSI and Setup EXE. Any validation failure exits nonzero. For a separate clean-install build, add `-FreshOnly` to `Build-WindowsCandidate.ps1` and omit both previous MSI parameters. Use the same verified payload and a new output directory. Fresh-only mode rejects previous MSI parameters and contains no recovery resources. It is not an upgrade package. The default full mode requires both verified predecessor MSIs and never falls back when an input is missing. `Test-WindowsCandidatePackage.ps1` must validate both the MSI and Setup in either mode. <!-- OpenAI-Codex_SourceCode05 -->
 
 The candidate uses these Windows package filenames.
 
-- `ShadowPlayer_1.0.2_x64_en-US.msi`
-- `ShadowPlayer_1.0.2_x64-setup.exe`
+- `ShadowPlayer_1.1.0_x64_en-US.msi`
+- `ShadowPlayer_1.1.0_x64-setup.exe`
 
 The Setup EXE embeds the exact MSI file and verifies its footer and SHA-256 before invoking Windows Installer. Keep the MSI and EXE bytes unchanged after validation. A later checksum step may create `SHA256SUMS.txt`; the uploaded artifact directory must contain exactly those three files.
 
-### Verified predecessor inputs
+### Historical predecessor inputs for full mode
 
-The hosted workflow verifies the exact asset ID, name, byte length, and SHA-256 before each input is used. Keep the two required build MSI inputs as separate regular files beneath `RUNNER_TEMP`. Keep upgrade inputs outside the candidate artifact directory.
+The hosted workflow verifies the exact asset ID, name, byte length, and SHA-256 before each input is used. The historical releases currently provide only checksum lists, so the full build requires independently retained and verified predecessor MSI inputs. Keep the two required build MSI inputs as separate regular files beneath `RUNNER_TEMP`. Keep upgrade inputs outside the candidate artifact directory.
 
 | Release | Asset | Asset ID | Bytes | SHA-256 |
 | --- | --- | ---: | ---: | --- |
@@ -65,7 +65,7 @@ The predecessor MSI ProductCodes are `{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}` fo
 
 ## Hosted install and removal checks
 
-Run ten planned cases on fresh GitHub-hosted `windows-2025` Source_Code jobs. Each of the five scenarios runs once for `-Kind msi` and once for `-Kind exe`. Each case receives the three candidate package artifacts. The package verifier keeps its existing CLI and checks the final candidate MSI and Setup EXE.
+Run ten planned full-mode cases on fresh GitHub-hosted `windows-2025` Source_Code jobs. Each of the five scenarios runs once for `-Kind msi` and once for `-Kind exe`. Each case receives the three candidate package artifacts. The package verifier checks the final candidate MSI and Setup EXE. Separately use `-FreshOnly` for clean installation, launch and removal checks for both formats. Fresh-only checks reject previous MSI parameters and stop before writes when any prior, unknown or newer installation is present. A fresh install must be removable without altering user files.
 
 | Scenario | Installed starting point | Required predecessor paths |
 | --- | --- | --- |
@@ -77,7 +77,7 @@ Run ten planned cases on fresh GitHub-hosted `windows-2025` Source_Code jobs. Ea
 
 In both Setup-origin scenarios, run the verified published Setup with `--ci-silent` and wait for it to exit. Verify that its temporary MSI source is gone and that its Windows Installer-managed cache entry is still present before running the candidate installer. Use the matching previous MSI to verify the predecessor's identity. Pass only the paths for that case's version. A successful upgrade in this matrix establishes the result with the managed cache still present. Actual use of the restored predecessor source requires separate evidence. Preserve failures and leave acceptance pending unless all required checks pass. <!-- OpenAI-Codex_SourceCode05 -->
 
-Only the `exe` / `snapshot-setup-upgrade` case on an official `Source_Code` push exercises the updater download. It serves the verified candidate artifacts through a local test transport and retains one private Setup copy under `RUNNER_TEMP`. PowerShell checks the copy's size and SHA-256 against the build and takes a read lease that blocks writes and deletion. The helper rechecks the file identity and content immediately before PowerShell starts that leased EXE with `--ci-silent`. The lease is held through process exit. The hosted case emits `CANDIDATE_SETUP_DOWNLOAD_USED scenario=snapshot-setup-upgrade` only after validation and cleanup succeed. The other nine cases and manual dispatch keep their existing install paths. This check runs on a disposable GitHub-hosted Windows runner with the unsigned, unpublished candidate. <!-- OpenAI-Codex_SourceCode03 -->
+In the full-mode matrix, only the `exe` / `snapshot-setup-upgrade` case on an official `Source_Code` push exercises the updater download. It serves the verified candidate artifacts through a local test transport and retains one private Setup copy under `RUNNER_TEMP`. PowerShell checks the copy's size and SHA-256 against the build and takes a read lease that blocks writes and deletion. The helper rechecks the file identity and content immediately before PowerShell starts that leased EXE with `--ci-silent`. The lease is held through process exit. The hosted case emits `CANDIDATE_SETUP_DOWNLOAD_USED scenario=snapshot-setup-upgrade` only after validation and cleanup succeed. The other nine cases and manual dispatch keep their existing install paths. This check runs on a disposable GitHub-hosted Windows runner with the unsigned, unpublished candidate. <!-- OpenAI-Codex_SourceCode03 -->
 
 This example selects the fresh MSI case.
 
@@ -110,14 +110,14 @@ The MSI Start Menu component uses the fixed StartMenuShortcut identifier for its
 
 ### Candidate-only source staging
 
-Prefer the verified candidate Setup EXE for upgrades from either supported predecessor. The build embeds the verified v1.0.0 and Snapshot v1.0.1 MSIs as `ShadowPlayer.Legacy100.msi` and `ShadowPlayer.Legacy101.msi`. Setup restores a missing temporary source by registering the matching verified MSI for the single exact older product installed in the current user's unmanaged context. Setup rejects ambiguous registrations and downgrade attempts. The standalone MSI contains neither predecessor resource. The published Snapshot v1.0.1 packages do not contain this repair. The earlier repair proposal targeted only upgrades from v1.0.0. <!-- OpenAI-Codex_SourceCode05 -->
+In full mode, prefer the verified candidate Setup EXE for upgrades from either supported predecessor. The build embeds the verified v1.0.0 and Snapshot v1.0.1 MSIs as `ShadowPlayer.Legacy100.msi` and `ShadowPlayer.Legacy101.msi`. Setup restores a missing temporary source by registering the matching verified MSI for the single exact older product installed in the current user's unmanaged context. Setup rejects ambiguous registrations and downgrade attempts. The standalone MSI contains neither predecessor resource. The published Snapshot v1.0.1 packages do not contain this repair. The earlier repair proposal targeted only upgrades from v1.0.0. <!-- OpenAI-Codex_SourceCode05 -->
 
-Setup verifies the embedded 1.0.2 MSI in private temporary storage before using a durable, hash-verified source under `%LOCALAPPDATA%\KingsleyHK0323\ShadowPlayer\InstallerSources\<lowercase-sha256>\ShadowPlayer_1.0.2_x64_en-US.msi`. It does not overwrite an existing source file. A matching predecessor used for recovery has its own hash directory and retains its original filename. This requires a durable per-user copy of the current MSI and, when used, the predecessor MSI. The two embedded predecessors add 55,283,712 bytes to the candidate Setup before resource framing.
+Setup verifies the embedded 1.1.0 MSI in private temporary storage before using a durable, hash-verified source under `%LOCALAPPDATA%\KingsleyHK0323\ShadowPlayer\InstallerSources\<lowercase-sha256>\ShadowPlayer_1.1.0_x64_en-US.msi`. It does not overwrite an existing source file. A matching predecessor used for recovery has its own hash directory and retains its original filename. This requires a durable per-user copy of the current MSI and, when used, the predecessor MSI. In full mode, the two embedded predecessors add 55,283,712 bytes to the candidate Setup before resource framing.
 
-The planned hosted EXE checks verify the stable current MSI source and run `msiexec /fv {AA6813F0-3B0B-45E5-AB00-5AFC45510E25}` for the newly installed product from an independent empty directory. Source recovery uses verified local bytes and leaves the Windows Installer-managed cache and learning files in place. Arbitrary cache loss, a damaged cache, and a damaged Windows Installer service are outside this validation. See the [Windows candidate guide](../ReleaseInstructions.md#if-windows-installer-asks-for-the-original-msi) for the exact official predecessor MSI and checksum if Windows still prompts. <!-- OpenAI-Codex_SourceCode05 -->
+The planned hosted EXE checks verify the stable current MSI source and run `msiexec /fv {C56D9A21-8F34-4C77-A9E2-61B4D3F85016}` for the newly installed product from an independent empty directory. Source recovery uses verified local bytes and leaves the Windows Installer-managed cache and learning files in place. Arbitrary cache loss, a damaged cache, and a damaged Windows Installer service are outside this validation. See the [Windows candidate guide](../ReleaseInstructions.md#if-windows-installer-asks-for-the-original-msi) for the exact official predecessor MSI and checksum if Windows still prompts. <!-- OpenAI-Codex_SourceCode05 -->
 
-For same-version maintenance, use the same verified Setup EXE and MSI pair. Setup checks the installed PackageCode before starting maintenance, so a separately built package with the same version and filename may be rejected. Do not run the v1.0.0 Setup or MSI after installing 1.0.2. The older installer lacks a newer-version check and targets the same installation directory. <!-- OpenAI-Codex_SourceCode05 -->
+For same-version maintenance, use the same verified Setup EXE and MSI pair. Setup checks the installed PackageCode before starting maintenance, so a separately built package with the same version and filename may be rejected. Do not run the v1.0.0 Setup or MSI after installing 1.1.0. The older installer lacks a newer-version check and targets the same installation directory. <!-- OpenAI-Codex_SourceCode05 -->
 
-The candidate installs under `%LOCALAPPDATA%\Programs\ShadowPlayer` and creates `ShadowPlayer\ShadowPlayer.lnk` with the display name and Description `ShadowPlayer`. The shortcut targets `ShadowPlayer.exe`. The `ShadowPlayerPractice.exe` console child has no shortcut. The first-use window is `ShadowPlayer Snapshot v1.0.2 — Terms, privacy and data use`. The App, Practice, and Setup PE resources use version `1.0.2.0`, product name `ShadowPlayer`, and company name `KingsleyHK0323`. Their file descriptions remain `ShadowPlayer`, `ShadowPlayer Practice`, and `ShadowPlayer Setup`.
+The candidate installs under `%LOCALAPPDATA%\Programs\ShadowPlayer` and creates `ShadowPlayer\ShadowPlayer.lnk` with the display name and Description `ShadowPlayer`. The shortcut targets `ShadowPlayer.exe`. The `ShadowPlayerPractice.exe` console child has no shortcut. The first-use window is `ShadowPlayer Snapshot v1.1.0 — Terms, privacy and data use`. The App, Practice, and Setup PE resources use version `1.1.0.0`, product name `ShadowPlayer`, and company name `KingsleyHK0323`. Their file descriptions remain `ShadowPlayer`, `ShadowPlayer Practice`, and `ShadowPlayer Setup`.
 
-The candidate MSI uses ProductCode `{AA6813F0-3B0B-45E5-AB00-5AFC45510E25}` and UpgradeCode `{4A5315AC-1648-50E0-A775-EA9B27AE5C70}`. PackageCode is fresh per build and the component keys are retained. The intended title `Snapshot Version 1.0.2` and tag `Snapshot-v1.0.2` describe a planned release. The historical v1.0.0 publisher workflow does not publish the candidate. <!-- OpenAI-Codex_SourceCode02 -->
+The candidate MSI uses ProductCode `{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}` and UpgradeCode `{4A5315AC-1648-50E0-A775-EA9B27AE5C70}`. PackageCode is fresh per build and the component keys are retained. The intended title `Snapshot Version 1.1.0` and tag `Snapshot-v1.1.0` describe a planned release. The historical v1.0.0 publisher workflow does not publish the candidate. <!-- OpenAI-Codex_SourceCode02 -->

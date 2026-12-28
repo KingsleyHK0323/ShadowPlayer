@@ -25,8 +25,8 @@ REPOSITORY = "KingsleyHK0323/ShadowPlayer"
 RELEASES_API = f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=100"
 DOWNLOAD_ROOT = f"https://github.com/{REPOSITORY}/releases/download"
 CURRENT_TAG = "Snapshot-v1.0.1"
-CANDIDATE_TAG = "Snapshot-v1.0.2"
-CANDIDATE_VERSION = "1.0.2"
+CANDIDATE_TAG = "Snapshot-v1.1.0"
+CANDIDATE_VERSION = "1.1.0"
 PACKAGE_LIMIT = 1024 * 1024 * 1024
 SHA256 = re.compile(r"[0-9a-f]{64}")
 REPARSE_POINT = 0x400
@@ -59,12 +59,12 @@ class PackageSet:
 
 
 WINDOWS = PackageSet(
-    "windows", "build", "shadowplayer-installers", "ShadowPlayer_1.0.2_x64_en-US.msi",
-    "ShadowPlayer_1.0.2_x64-setup.exe", "SHA256SUMS.txt", ("setup",),
+    "windows", "build", "shadowplayer-installers", "ShadowPlayer_1.1.0_x64_en-US.msi",
+    "ShadowPlayer_1.1.0_x64-setup.exe", "SHA256SUMS.txt", ("setup",),
 )
 LINUX = PackageSet(
-    "linux", "linux-exchange-package", "shadowplayer-linux-dist", "ShadowPlayer_1.0.2_amd64.deb",
-    "ShadowPlayer_1.0.2_linux-x86_64.tar.gz", "SHA256SUMS-linux-x86_64.txt", ("deb", "tar"),
+    "linux", "linux-exchange-package", "shadowplayer-linux-dist", "ShadowPlayer_1.1.0_amd64.deb",
+    "ShadowPlayer_1.1.0_linux-x86_64.tar.gz", "SHA256SUMS-linux-x86_64.txt", ("deb", "tar"),
 )
 
 
@@ -156,7 +156,7 @@ class LocalTransport:
         self._selected = selected
         self._routes = (RELEASES_API, checksum.url, selected.url)
         release = {
-            "tag_name": CANDIDATE_TAG, "name": "Snapshot Version 1.0.2",
+            "tag_name": CANDIDATE_TAG, "name": "Snapshot Version 1.1.0",
             "draft": False, "prerelease": False,
             "assets": [asset.metadata() for asset in (*packages.values(), checksum)],
         }

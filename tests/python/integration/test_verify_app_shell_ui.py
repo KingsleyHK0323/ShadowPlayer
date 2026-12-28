@@ -14,10 +14,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_shell_common as common
 from verify_app_shell_ui import (
     _CheckFailure, _DriverPhase, _UiBudget, _emit_failure, _home_steps_focus_failure,
+    _check_ai_coming_soon_completed,
 )
 from verify_shell_common import ShellLayoutTrace, _drain_tk_events
 
 # OpenAI-Codex_SourceCode02
+
+
+class TestAiComingSoonCompletion(unittest.TestCase):
+    def test_old_provider_flag_cannot_replace_visible_page_evidence(self):
+        for value in (None, False, 1, "true"):
+            with self.subTest(value=value), self.assertRaises(_CheckFailure) as failure:
+                _check_ai_coming_soon_completed({
+                    "provider_defaults_checked": True, "ai_coming_soon_checked": value,
+                })
+            self.assertEqual(failure.exception.code, "AI_COMING_SOON_NOT_CHECKED")
+
+    def test_both_independent_checks_are_required(self):
+        with self.assertRaises(_CheckFailure) as failure:
+            _check_ai_coming_soon_completed({"ai_coming_soon_checked": True})
+        self.assertEqual(failure.exception.code, "PROVIDER_DEFAULTS_NOT_CHECKED")
+        _check_ai_coming_soon_completed({
+            "ai_coming_soon_checked": True, "provider_defaults_checked": True,
+        })
 
 
 class TestUiBudget(unittest.TestCase):

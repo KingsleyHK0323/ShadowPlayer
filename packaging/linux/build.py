@@ -22,7 +22,7 @@ import tempfile
 from dependencies import PINNED_WHEELS, PYTHON_VERSION
 
 
-VERSION = "1.0.2"
+VERSION = "1.1.0"
 PRODUCT_VERSION_LABEL = f"ShadowPlayer Snapshot v{VERSION}"
 ARCHITECTURE = "amd64"
 DEB_FILENAME = f"ShadowPlayer_{VERSION}_amd64.deb"
@@ -2105,3 +2105,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_SourceCode04
 # Signature: OpenAI-Codex_DualFix07_SC04
 # Signature: OpenAI-Codex_Snapshot102_SC04
+# Signature: OpenAI-Codex_SourceCode04_Snap110Linux01

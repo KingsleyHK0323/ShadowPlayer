@@ -1,4 +1,5 @@
 """Check the pinned update proof using synthetic HTTPS bodies. OpenAI-Codex_SourceCode03."""
+# Signature: OpenAI-Codex_SourceCode02
 
 from contextlib import redirect_stdout
 from copy import deepcopy
@@ -66,10 +67,10 @@ def fixture():
         "draft": False, "prerelease": False, "assets": assets,
     }
     newer = deepcopy(release)
-    newer.update(id=99, tag_name="Snapshot-v1.0.2", name="Snapshot Version 1.0.2")
+    newer.update(id=99, tag_name="Snapshot-v1.1.0", name="Snapshot Version 1.1.0")
     for asset in newer["assets"]:
-        asset["name"] = asset["name"].replace("1.0.1", "1.0.2")
-        asset["browser_download_url"] = asset["browser_download_url"].replace("1.0.1", "1.0.2")
+        asset["name"] = asset["name"].replace("1.0.1", "1.1.0")
+        asset["browser_download_url"] = asset["browser_download_url"].replace("1.0.1", "1.1.0")
     responses = {
         verifier._RELEASES_API: json.dumps([newer, release]).encode("utf-8"),
         sums_url: sums, setup_url: setup,

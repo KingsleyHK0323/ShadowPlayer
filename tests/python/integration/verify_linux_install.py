@@ -36,7 +36,7 @@ import time
 
 REPOSITORY = "KingsleyHK0323/ShadowPlayer"
 EXPECTED_NOTICE_TITLE_PARTS = (
-    "ShadowPlayer Snapshot v1.0.2",
+    "ShadowPlayer Snapshot v1.1.0",
     "Terms, privacy and data use",
 )
 EXPECTED_NOTICE_TITLE = " — ".join(EXPECTED_NOTICE_TITLE_PARTS)
@@ -1288,3 +1288,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_SourceCode03
 # Signature: OpenAI-Codex_Snapshot102_SC04
 # Signature: OpenAI-Codex_SourceCode04
+# Signature: OpenAI-Codex_SourceCode04_Snap110Linux01

@@ -138,8 +138,8 @@ function Read-ShadowPlayerManifest {
     foreach ($requiredKey in @('schema','version','architecture','files')) {
         if (@($topKeys | Where-Object { $_ -ceq $requiredKey }).Count -ne 1) { throw 'The payload manifest uses incorrect field casing or omits a required field.' }
     }
-    if ([string]$manifest.schema -cne 'shadowplayer-windows-payload/1' -or [string]$manifest.version -cne '1.0.2' -or [string]$manifest.architecture -cne 'x64') {
-        throw 'The payload manifest must identify schema shadowplayer-windows-payload/1, version 1.0.2, and x64.'
+    if ([string]$manifest.schema -cne 'shadowplayer-windows-payload/1' -or [string]$manifest.version -cne '1.1.0' -or [string]$manifest.architecture -cne 'x64') {
+        throw 'The payload manifest must identify schema shadowplayer-windows-payload/1, version 1.1.0, and x64.'
     }
     if ($manifest.files -isnot [System.Collections.IList] -or $manifest.files -is [string] -or $manifest.files -is [System.Collections.IDictionary]) {
         throw 'The payload manifest files field must be a JSON array.'
@@ -488,3 +488,4 @@ function Export-MsiStream {
 }
 
 Export-ModuleMember -Function Assert-GitHubHostedWindows,Get-Sha256Hex,Get-Sha256TextHex,Get-CanonicalPath,Test-PathWithin,Assert-NoReparseAncestors,Get-ShadowPlayerRecoveryMsiPins,Read-ShadowPlayerManifest,Assert-SafeRelativePayloadPath,Get-PhysicalPayloadFiles,Assert-PayloadMatchesManifest,New-DeterministicGuid,New-MsiPayloadPlan,New-WindowsInstallerCom,Release-ComReference,Add-MsiTable,Add-MsiRow,Add-MsiStream,Read-MsiRows,Export-MsiStream
+# OpenAI-Codex_SourceCode01
