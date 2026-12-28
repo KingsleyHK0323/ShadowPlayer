@@ -2314,6 +2314,7 @@ class TrainingGuideTests(unittest.TestCase):
         app = dict(active_page=source, learning_content=workspace, learning_tabs=tabs,
                    close_confirmation_active=[False], numeric_selection_epoch=[0], language=display_language,
                    root=root, tk=tk, frame_search_shutdown=False, frame_search_page_revision=0,
+                   teach_round_active=False, teach_round_busy=False,
                    show_page=navigate, game_policy_changed=Mock(), source_policy_round_stopped=Mock(),
                    game_quality_changed=Mock(), game_demonstration_changed=Mock())
         install_callbacks(app, (

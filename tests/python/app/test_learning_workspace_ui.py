@@ -2997,7 +2997,10 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                                              if kind == "database" else {})
                     panel.step_views = ({"steps": SimpleNamespace(tab=tab_id, root=target)}
                                         if kind == "steps" else {})
-                    job = SimpleNamespace(root_switch=None, invalid=False, result=Mock(), publication=None)
+                    job = SimpleNamespace(
+                        root_switch=None, invalid=False, result=Mock(), publication=None,
+                        cancel_event=Event(),  # OpenAI-Codex_SourceCode03
+                    )
                     panel._tree_refresh = job
                     panel._refresh_status_if_owned = Mock()
                     panel._invalidate_zip_inspection = Mock()
@@ -3017,9 +3020,11 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                     self.assertEqual(panel.active_root, target)
                     if target != first:
                         self.assertTrue(job.invalid)
+                        self.assertTrue(job.cancel_event.is_set())
                         job.result.cancel.assert_called_once_with()
                     else:
                         self.assertFalse(job.invalid)
+                        self.assertFalse(job.cancel_event.is_set())
                         job.result.cancel.assert_not_called()
                     if scope == "Current root" and target != first:
                         panel.refresh_tree.assert_called_once_with(select_root=target)

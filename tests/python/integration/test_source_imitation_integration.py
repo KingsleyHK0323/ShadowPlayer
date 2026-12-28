@@ -1141,6 +1141,7 @@ class SourceImitationIntegrationTests(unittest.TestCase):
                 # No owned focus is available in this headless routing check.
                 context.root.winfo_viewable = Mock(return_value=False)
                 context.namespace.update(
+                    teach_round_active=False, teach_round_busy=False,
                     frame_search_shutdown=False,
                     learning_tabs=SimpleNamespace(select=select),
                     workspace_panel=SimpleNamespace(confirm_pending_changes=confirm),
