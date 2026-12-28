@@ -1464,6 +1464,86 @@ def verify_sqlite_pending_app_close(root, panel, database_panel, dialogs, unchan
     )
 
 
+# OpenAI-Codex_SourceCode04: verify displayed labels against each original Step by its row ID.
+def require_step_labels(view, history, game_id, expected, marker) -> None:
+    rows = {
+        iid: view.tree.item(iid, "values") for iid in view.tree.get_children("")
+    }
+    steps = tuple(history.for_game(game_id))
+    for action, (scope, action_label, scope_label) in expected.items():
+        matching = tuple(step for step in steps if step.action == action)
+        require(bool(matching), marker)
+        for step in matching:
+            row = rows.get(str(step.number))
+            require(step.scope == scope and row is not None
+                    and row[1] == action_label and row[3] == scope_label, marker)
+
+
+# OpenAI-Codex_SourceCode04: exercise the installed root language controller on an open Steps view.
+def verify_steps_language_switch(root, view, history, game_id) -> None:
+    from shadowplayer_worker.app import display_language, display_language_ui
+
+    original_code = display_language.current()
+    original_scope = view.scope_box.current()
+    original_selection = view.tree.selection()
+    controller = display_language_ui.install(root)
+    try:
+        display_language.select("en-US")
+        controller.refresh()
+        view.scope_box.current(1)
+        view.scope_box.event_generate("<<ComboboxSelected>>")
+        pump(root)
+        require(view.scope_var.get() == "Draft", "steps_language_draft_filter_missing")
+        drafts = tuple(history.for_game(game_id, scope="draft"))
+        edited = next((step for step in drafts if step.action == "edit_draft"), None)
+        require(edited is not None, "steps_language_edited_fixture_missing")
+        iid = str(edited.number)
+        require(iid in view.tree.get_children(""), "steps_language_row_missing")
+        view.tree.selection_set(iid)
+        view.tree.event_generate("<<TreeviewSelect>>")
+        pump(root)
+        original_rows = {
+            row_id: tuple(view.tree.item(row_id, "values"))
+            for row_id in view.tree.get_children("")
+        }
+        original_history = tuple(history.for_game(game_id))
+        require(original_rows[iid][1] == "Edited draft" and original_rows[iid][3] == "Draft",
+                "steps_language_english_labels_missing")
+
+        for code in ("zh-TW", original_code):
+            display_language.select(code)
+            controller.refresh()
+            pump(root)
+            expected_action = display_language.text("Edited draft", code)
+            expected_scope = display_language.text("Draft", code)
+            if code == "zh-TW":
+                require(expected_action != "Edited draft" and expected_scope == "\u8349\u7a3f",
+                        "steps_language_translation_missing")
+            rows = {
+                row_id: tuple(view.tree.item(row_id, "values"))
+                for row_id in view.tree.get_children("")
+            }
+            require(view.scope_var.get() == "Draft" and view.tree.selection() == (iid,)
+                    and set(rows) == set(original_rows)
+                    and rows[iid][1] == expected_action and rows[iid][3] == expected_scope
+                    and all((row[0], row[2], row[4]) ==
+                            (original_rows[key][0], original_rows[key][2], original_rows[key][4])
+                            for key, row in rows.items())
+                    and tuple(history.for_game(game_id)) == original_history
+                    and edited.target in view.details.get("1.0", "end"),
+                    "steps_language_changed_selection_filter_or_content")
+    finally:
+        display_language.select(original_code)
+        controller.refresh()
+        view.scope_box.current(original_scope)
+        view.scope_box.event_generate("<<ComboboxSelected>>")
+        pump(root)
+        if original_selection and original_selection[0] in view.tree.get_children(""):
+            view.tree.selection_set(original_selection[0])
+            view.tree.event_generate("<<TreeviewSelect>>")
+            pump(root)
+
+
 def rows_in_steps_view(view) -> tuple[tuple, ...]:
     return tuple(
         view.tree.item(iid, "values")
@@ -2717,11 +2797,9 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         dialogs.expect_unsaved_answer("Unsaved learning data", False)
         panel.editor_tabs.select(view_a.tab)
         pump(root)
-        draft_rows = rows_in_steps_view(view_a)
-        require(
-            any(row[1] == "edit_draft" and row[3] == "draft" for row in draft_rows),
-            "draft_step_not_visible",
-        )
+        require_step_labels(view_a, history, game_a, {
+            "edit_draft": ("draft", "Edited draft", "Draft"),
+        }, "draft_step_not_visible")
         panel.editor_tabs.select(state_a["tab"])
         pump(root)
         click(panel.action_buttons["Save"], root, "save_button_unreachable")
@@ -3215,12 +3293,12 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         select_root(panel, root_a, root)
         click(panel.action_buttons["Steps"], root, "steps_button_unreachable")
         visible_a = rows_in_steps_view(panel.step_views[game_a])
-        require(
-            any(row[1] == "save_text" and row[3] == "saved" for row in visible_a)
-            and any(row[1] == "edit_draft" and row[3] == "draft" for row in visible_a),
-            "json_draft_and_saved_steps_not_visible",
-        )
+        require_step_labels(panel.step_views[game_a], history, game_a, {
+            "save_text": ("saved", "Saved learning-data file", "Saved"),
+            "edit_draft": ("draft", "Edited draft", "Draft"),
+        }, "json_draft_and_saved_steps_not_visible")
         current_steps = panel.step_views[game_a]
+        verify_steps_language_switch(root, current_steps, history, game_a)
         closing_steps = snapshot_workspace_tab(panel, current_steps.tab)
         before_steps_close = (tuple(history.for_game(game_a)), tuple(history.for_game(game_b)))
         click(find_button(current_steps.frame, "Close Steps", stage="workspace_lifetime_steps_close"), root,

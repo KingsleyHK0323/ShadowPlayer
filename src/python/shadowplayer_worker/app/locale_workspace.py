@@ -1521,6 +1521,9 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
     "Restored recovery batch": ("Restored recovery batch", "已還原復原批次", "已還原復原批次", "已还原恢复批次"),
     "Created learning-data file": ("Created learning-data file", "已建立學習資料檔案", "已建立學習資料檔案", "已创建学习数据文件"),
     "Created folder": ("Created folder", "已建立資料夾", "已建立資料夾", "已创建文件夹"),
+    # OpenAI-Codex_SourceCode02: Step action labels.
+    "Edited draft": ("Edited draft", "已編輯草稿", "已編輯草稿", "已编辑草稿"),
+    "Created game folder": ("Created game folder", "已建立遊戲資料夾", "已建立遊戲資料夾", "已创建游戏文件夹"),
     "Created SQLite database": ("Created SQLite database", "已建立 SQLite 資料庫", "已建立 SQLite 資料庫", "已创建 SQLite 数据库"),
     "Connected game folder": ("Connected game folder", "已連接遊戲資料夾", "已連接遊戲資料夾", "已连接游戏文件夹"),
     "Show": ("Show", "顯示", "顯示", "显示"),

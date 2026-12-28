@@ -283,6 +283,33 @@ class LearningWorkspaceStepTests(unittest.TestCase):
         next_step = make_step(GAME_A, 5, 6)
         self.assertEqual(next_step.number, 5)
 
+    def test_next_eviction_tracks_only_successful_records_and_game_closes(self):
+        # OpenAI-Codex_SourceCode02: The preview must not change history.
+        history = StepHistory(max_steps=2)
+        before, after = text_snapshots('{"v":1}', '{"v":2}')
+        same, same_after = text_snapshots('{"v":1}', '{"v":1}')
+        self.assertIsNone(history.next_eviction)
+        first = history.record(GAME_A, "edit", "a.json", before=before, after=after)
+        self.assertEqual(first.number, 1)
+        self.assertIsNone(history.next_eviction)
+        second = history.record(GAME_B, "edit", "b.json", before=before, after=after)
+        self.assertEqual(second.number, 2)
+        self.assertEqual(history.next_eviction, (GAME_A, 1))
+        self.assertIsNone(history.record(GAME_A, "edit", "a.json", before=same, after=same_after))
+        self.assertIsNone(history.record("invalid", "edit", "a.json", before=before, after=after))
+        self.assertIsNone(history.record(GAME_A, "edit", "a.json", before=before, after=after, count=-1))
+        self.assertEqual(history.next_eviction, (GAME_A, 1))
+        self.assertEqual(history.for_game(GAME_A), (first,))
+        third = history.record(GAME_B, "edit", "b.json", before=before, after=after)
+        self.assertEqual(third.number, 3)
+        self.assertEqual(history.for_game(GAME_A), ())
+        self.assertEqual(history.next_eviction, (GAME_B, 2))
+        self.assertEqual(history.close_game(GAME_B), 2)
+        self.assertIsNone(history.next_eviction)
+        fourth = history.record(GAME_A, "edit", "a.json", before=before, after=after)
+        self.assertEqual(fourth.number, 4)
+        self.assertIsNone(history.next_eviction)
+
     def test_noop_invalid_identity_and_bad_snapshot_fail_closed(self):
         same_before, same_after = text_snapshots('{"v":1}', '{"v":1}')
         history = StepHistory()

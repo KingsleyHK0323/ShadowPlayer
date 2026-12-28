@@ -409,6 +409,15 @@ class StepHistory:
         self._steps: deque[Step] = deque()
         self._next_number = 1
 
+    # OpenAI-Codex_SourceCode02: Identify the oldest Step before a successful append.
+    @property
+    def next_eviction(self) -> tuple[str, int] | None:
+        """Return the game ID and number that the next successful record would evict."""
+        if len(self._steps) < self.max_steps:
+            return None
+        oldest = self._steps[0]
+        return oldest.game_id, oldest.number
+
     def record(
         self,
         game_id: str,

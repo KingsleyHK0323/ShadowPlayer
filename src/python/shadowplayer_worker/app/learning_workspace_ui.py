@@ -1563,12 +1563,19 @@ class LearningWorkspacePanel:
             self._register_current_root(root)
             steps = self._steps_api()
             game_id = self._workspace_store().game_identity(root)
+            # OpenAI-Codex_SourceCode04: notify only the other open view whose Step was evicted.
+            eviction = self.step_history.next_eviction
             result = self.step_history.record(
                 game_id, action, target, before=before, after=after,
                 scope=scope, count=count,
             )
-            if result is not None and game_id in self.step_views:
-                self.step_views[game_id].refresh()
+            if result is not None:
+                if eviction is not None and eviction[0] != game_id:
+                    evicted_view = self.step_views.get(eviction[0])
+                    if evicted_view is not None:
+                        evicted_view.discard_evicted(eviction[1])
+                if game_id in self.step_views:
+                    self.step_views[game_id].refresh()
             return result
         except Exception as error:
             # History is optional in-memory feedback and cannot invalidate a completed file operation.

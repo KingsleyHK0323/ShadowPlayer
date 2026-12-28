@@ -29,6 +29,8 @@ class LearningStepsView:
         "undo_recovery_batch": "Restored recovery batch",
         "create_file": "Created learning-data file",
         "create_folder": "Created folder",
+        "create_game_folder": "Created game folder",
+        "edit_draft": "Edited draft",
         "create_database": "Created SQLite database",
         "connect_game_folder": "Connected game folder",
     }
@@ -36,6 +38,8 @@ class LearningStepsView:
     def __init__(self, owner, root, game_id, history):
         self.owner = owner
         self._closed = False
+        self._display_code = language.current()
+        self._displayed_step_number = None
         self.root = root
         self.game_id = game_id
         self.history = history
@@ -46,7 +50,7 @@ class LearningStepsView:
         self.frame.rowconfigure(3, weight=2)
         self._build()
         owner.editor_tabs.add(
-            self.frame, text=f"Steps · {owner._root_display_label(root)}",
+            self.frame, text=language.text("Steps · {0}", self._display_code).format(owner._root_display_label(root)),
         )
         self.tab = str(self.frame)
         self.refresh()
@@ -88,6 +92,7 @@ class LearningStepsView:
         y_scroll.grid(row=1, column=1, sticky="ns")
         x_scroll.grid(row=2, column=0, sticky="ew")
         self.tree.bind("<<TreeviewSelect>>", self._selection_changed)
+        self.tree._shadowplayer_refresh_choice_labels = self._refresh_language
         self.details = self.owner.tk.Text(self.frame, wrap="word", state="disabled", height=8)
         detail_scroll = ttk.Scrollbar(self.frame, orient="vertical", command=self.details.yview)
         self.details.configure(yscrollcommand=detail_scroll.set)
@@ -99,7 +104,7 @@ class LearningStepsView:
         )
 
     @staticmethod
-    def _snapshot_lines(snapshot):
+    def _snapshot_lines(snapshot, code=None):
         kind_labels = {
             "json_text": "JSON document",
             "jsonl_text": "JSONL document",
@@ -108,10 +113,12 @@ class LearningStepsView:
             "file": "File",
             "paths": "Workspace paths",
         }
-        lines = [
-            f"Content: {kind_labels.get(snapshot.kind, 'Learning data')} · "
-            f"{'present' if snapshot.present else 'absent'} · {snapshot.count:,} item(s)"
-        ]
+        def translate(key):
+            return language.text(key, code)
+
+        kind = translate(kind_labels.get(snapshot.kind, "Learning data"))
+        presence = translate("present" if snapshot.present else "absent")
+        lines = [translate("Content: {0} · {1} item(s)").format(kind, presence, f"{snapshot.count:,}")]
         metric_labels = {
             "size_bytes": "Size",
             "line_count": "Line count",
@@ -121,88 +128,163 @@ class LearningStepsView:
         for name, label in metric_labels.items():
             value = getattr(snapshot, name)
             if value is not None:
-                lines.append(f"{label}: {value:,}" + (" bytes" if name == "size_bytes" else ""))
+                suffix = " " + translate("bytes") if name == "size_bytes" else ""
+                lines.append(f"{translate(label)}: {value:,}{suffix}")
+        # Paths, values, and their kinds are user data and never translation keys.
         for value in snapshot.values:
             lines.append(f"{value.path}: {value.value!r} ({value.kind})")
         for path in snapshot.hidden_paths:
-            lines.append(f"{path}: changed; value hidden")
+            lines.append(translate("{0}: changed; value hidden").format(path))
         if snapshot.paths:
-            lines.append("Paths: " + ", ".join(path if path is not None else "[absent]" for path in snapshot.paths))
+            paths = ", ".join(path if path is not None else f"[{translate('absent')}]" for path in snapshot.paths)
+            lines.append(translate("Paths: {0}").format(paths))
         if snapshot.omitted_count:
-            lines.append(f"{snapshot.omitted_count} additional detail(s) omitted")
+            lines.append(translate("{0} additional detail(s) omitted").format(snapshot.omitted_count))
         return lines
 
-    def _format_step(self, step):
-        action = self.ACTION_LABELS.get(
-            step.action,
-            step.action.replace("_", " ").capitalize(),
-        )
-        scope_label = (
-            "Unsaved draft at that time" if step.scope == "draft"
-            else "Saved to game data at that time"
-        )
+    def _action_label(self, action, code=None):
+        label = self.ACTION_LABELS.get(action)
+        # Unknown identifiers must never be passed to the translation API.
+        return language.text(label, code) if label is not None else action.replace("_", " ").capitalize()
+
+    def _row_values(self, step, code=None):
+        scope = {"draft": "Draft", "saved": "Saved"}.get(step.scope)
+        return (step.time, self._action_label(step.action, code), step.target,
+                language.text(scope, code) if scope is not None else step.scope, step.count)
+
+    def _format_step(self, step, code=None):
+        def translate(key):
+            return language.text(key, code)
+
+        scope = {"draft": "Unsaved draft at that time",
+                 "saved": "Saved to game data at that time"}.get(step.scope)
+        scope_label = translate(scope) if scope is not None else step.scope
         lines = [
-            f"Step {step.number} · {action}",
-            f"Time: {step.time} (UTC)",
-            f"Game: {self.owner._root_display_label(self.root)}",
-            f"Change type: {scope_label} · affected items {step.count:,}",
-            f"Target: {step.target}",
+            translate("Step {0} · {1}").format(step.number, self._action_label(step.action, code)),
+            translate("Time: {0} (UTC)").format(step.time),
+            translate("Game: {0}").format(self.owner._root_display_label(self.root)),
+            translate("Change type: {0} · affected items {1}").format(scope_label, f"{step.count:,}"),
+            translate("Target: {0}").format(step.target),
             "",
-            "Before",
-            *self._snapshot_lines(step.before),
+            translate("Before"),
+            *self._snapshot_lines(step.before, code),
             "",
-            "After",
-            *self._snapshot_lines(step.after),
+            translate("After"),
+            *self._snapshot_lines(step.after, code),
         ]
         return "\n".join(lines)
+
+    def _set_history_status(self, count, code=None):
+        self.status_var.set(language.text(
+            "{0} Step(s) shown · maximum {1} across open games. JSONL detail scans stop at 4,096 lines and path detail is capped at 64 entries. Session history clears when this game closes.",
+            code,
+        ).format(f"{count:,}", f"{self.history.max_steps:,}"))
+
+    # OpenAI-Codex_SourceCode01: Remove only the evicted row and any detail it still displays.
+    def _discard_step_row(self, number):
+        item = str(number)
+        present = self.tree.exists(item)
+        displayed = self._displayed_step_number == number
+        if not present and not displayed:
+            return False
+        selected = present and item in self.tree.selection()
+        if present:
+            self.tree.delete(item)
+        if selected or displayed:
+            self._show_details("")
+        return True
+
+    def discard_evicted(self, number):
+        if self._closed or not self._discard_step_row(number):
+            return
+        scope = {"Draft": "draft", "Saved": "saved"}.get(self.scope_var.get())
+        history = self.history.for_game(self.game_id, scope=scope)
+        if not history:
+            self._show_details(language.text(
+                "No successful changes are recorded for this game in the current session.",
+                self._display_code,
+            ))
+        self._set_history_status(len(history), self._display_code)
+
+    # OpenAI-Codex_SourceCode01: Refresh only app-owned labels; retain selection and scroll.
+    def _refresh_language(self, code):
+        if self._closed or code == self._display_code:
+            return
+        self._display_code = code
+        history = self.history.for_game(self.game_id, scope={"Draft": "draft", "Saved": "saved"}.get(self.scope_var.get()))
+        by_id = {str(step.number): step for step in history}
+        for item in self.tree.get_children(""):
+            step = by_id.get(item)
+            if step is None:
+                self._discard_step_row(int(item))
+                continue
+            values = self._row_values(step, code)
+            if tuple(map(str, self.tree.item(item, "values"))) != tuple(map(str, values)):
+                self.tree.item(item, values=values)
+        self._set_history_status(len(history), code)
+        self.refresh_game_label(code)
+        x_position, y_position = self.details.xview()[0], self.details.yview()[0]
+        self._show_selection(by_id, code, force=True)
+        self.details.xview_moveto(x_position)
+        self.details.yview_moveto(y_position)
 
     def refresh(self):
         if self._closed:
             return
+        code = language.current()
+        self._display_code = code
         scope = {"Draft": "draft", "Saved": "saved"}.get(self.scope_var.get())
         history = self.history.for_game(self.game_id, scope=scope)
         self.tree.delete(*self.tree.get_children(""))
         for step in history:
             self.tree.insert(
-                "", "end", iid=str(step.number),
-                values=(step.time, step.action, step.target, step.scope, step.count),
+                "", "end", iid=str(step.number), values=self._row_values(step, code),
             )
         if history:
             self.tree.selection_set(str(history[-1].number))
             self.tree.see(str(history[-1].number))
-            self._show_step(history[-1])
+            self._show_step(history[-1], code)
         else:
-            self._show_details("No successful changes are recorded for this game in the current session.")
-        self.status_var.set(language.text(
-            "{0} Step(s) shown · maximum {1} across open games. JSONL detail scans stop at 4,096 lines and path detail is capped at 64 entries. Session history clears when this game closes."
-        ).format(f"{len(history):,}", f"{self.history.max_steps:,}"))
+            self._show_details(language.text(
+                "No successful changes are recorded for this game in the current session.", code,
+            ))
+        self._set_history_status(len(history), code)
 
     def _show_details(self, text):
+        self._displayed_step_number = None
         self.details.configure(state="normal")
         self.details.delete("1.0", "end")
         self.details.insert("1.0", text)
         self.details.configure(state="disabled")
 
-    def refresh_game_label(self):
+    def refresh_game_label(self, code=None):
+        if self._closed:
+            return
         game_label = self.owner._root_display_label(self.root)
         if self.tab in self.owner.editor_tabs.tabs():
-            self.owner.editor_tabs.tab(self.tab, text=f"Steps · {game_label}")
+            self.owner.editor_tabs.tab(self.tab, text=language.text("Steps · {0}", code).format(game_label))
 
-    def _show_step(self, step):
-        self._show_details(self._format_step(step))
+    def _show_step(self, step, code=None):
+        self._show_details(self._format_step(step, code))
+        self._displayed_step_number = step.number
+
+    def _show_selection(self, by_id, code=None, *, force=False):
+        selected = self.tree.selection()
+        step = by_id.get(selected[0]) if selected else None
+        if step is not None:
+            if force or self._displayed_step_number != step.number:
+                self._show_step(step, code)
+        elif force or self._displayed_step_number is not None:
+            self._show_details("" if by_id else language.text(
+                "No successful changes are recorded for this game in the current session.", code,
+            ))
 
     def _selection_changed(self, _event=None):
         if self._closed:
             return
-        selected = self.tree.selection()
-        if not selected:
-            return
-        number = int(selected[0])
         scope = {"Draft": "draft", "Saved": "saved"}.get(self.scope_var.get())
-        step = next((item for item in self.history.for_game(self.game_id, scope=scope)
-                     if item.number == number), None)
-        if step is not None:
-            self._show_step(step)
+        by_id = {str(step.number): step for step in self.history.for_game(self.game_id, scope=scope)}
+        self._show_selection(by_id, self._display_code)
 
     # OpenAI-Codex_SourceCode04: Close only this view, retaining the session history.
     def close(self):
