@@ -7,7 +7,9 @@ component WorkButton inherits FocusScope {
     in property <bool> available: true;
     in property <bool> selected: false;
     in property <bool> allow-while-blocked: false;
-    property <bool> usable: root.available && (root.allow-while-blocked || (!Desk.busy && !Desk.confirming));
+    in property <bool> allow-while-review: false;
+    property <bool> usable: root.available && (root.allow-while-blocked || (!Desk.busy && !Desk.confirming))
+        && (root.allow-while-review || Desk.transfer-review == "");
     callback invoke();
     min-height: max(44px, caption.preferred-height + 12px);
     min-width: 80px;
@@ -60,10 +62,10 @@ component WorkField inherits Rectangle {
         color: #eef5fa;
         font-size: 15px;
         single-line: true;
-        read-only: Desk.busy || Desk.confirming;
+        read-only: Desk.busy || Desk.confirming || Desk.transfer-review != "";
         vertical-alignment: center;
         accessible-label: root.label;
-        edited => { if (!Desk.busy && !Desk.confirming) { root.edit(self.text); } }
+        edited => { if (!Desk.busy && !Desk.confirming && Desk.transfer-review == "") { root.edit(self.text); } }
     }
 }
 
@@ -141,6 +143,67 @@ export component WorkspacePage inherits Rectangle {
     property <string> export-path: "";
     property <string> zip-path: root.zip-mode == 1 ? root.load-path : root.export-path;
     property <bool> pending-game-form: root.new-name != "" || root.db-name != "" || root.export-path != "";
+    property <bool> transfer-open: false;
+    property <bool> transfer-export: false;
+    property <string> transfer-path: "";
+    property <bool> transfer-context-reset: false;
+    property <int> transfer-root: Desk.root-index;
+    property <int> transfer-file: Desk.file-index;
+    property <string> transfer-workspace: Desk.workspace-path;
+    property <string> transfer-item-context: Desk.transfer-item;
+    property <bool> transfer-editable: !Desk.busy && !Desk.confirming && Desk.transfer-review == "";
+    property <bool> transfer-stable: root.transfer-editable && Desk.root-index >= 0
+        && !Desk.dirty && !Desk.record-dirty && !Desk.recovery-active && !root.pending-game-form;
+    property <string> transfer-normalized: root.transfer-path.replace-all("\\", "/").to-lowercase();
+    property <bool> transfer-drive: root.transfer-normalized.starts-with("a:/")
+        || root.transfer-normalized.starts-with("b:/")
+        || root.transfer-normalized.starts-with("c:/")
+        || root.transfer-normalized.starts-with("d:/")
+        || root.transfer-normalized.starts-with("e:/")
+        || root.transfer-normalized.starts-with("f:/")
+        || root.transfer-normalized.starts-with("g:/")
+        || root.transfer-normalized.starts-with("h:/")
+        || root.transfer-normalized.starts-with("i:/")
+        || root.transfer-normalized.starts-with("j:/")
+        || root.transfer-normalized.starts-with("k:/")
+        || root.transfer-normalized.starts-with("l:/")
+        || root.transfer-normalized.starts-with("m:/")
+        || root.transfer-normalized.starts-with("n:/")
+        || root.transfer-normalized.starts-with("o:/")
+        || root.transfer-normalized.starts-with("p:/")
+        || root.transfer-normalized.starts-with("q:/")
+        || root.transfer-normalized.starts-with("r:/")
+        || root.transfer-normalized.starts-with("s:/")
+        || root.transfer-normalized.starts-with("t:/")
+        || root.transfer-normalized.starts-with("u:/")
+        || root.transfer-normalized.starts-with("v:/")
+        || root.transfer-normalized.starts-with("w:/")
+        || root.transfer-normalized.starts-with("x:/")
+        || root.transfer-normalized.starts-with("y:/")
+        || root.transfer-normalized.starts-with("z:/");
+    property <bool> transfer-local: ((root.transfer-path.starts-with("/")
+        && !root.transfer-normalized.starts-with("//")) || root.transfer-drive)
+        && root.transfer-normalized.replace-all("://", "") == root.transfer-normalized
+        && root.transfer-normalized.replace-all("..", "") == root.transfer-normalized;
+    property <bool> transfer-item-valid: Desk.transfer-item == "" ? root.has-file
+        : !Desk.transfer-item.starts-with("/") && !Desk.transfer-item.starts-with("\\")
+            && Desk.transfer-item.replace-all("\\", "") == Desk.transfer-item
+            && Desk.transfer-item.replace-all(":", "") == Desk.transfer-item
+            && Desk.transfer-item.replace-all("..", "") == Desk.transfer-item;
+    function reset-transfer-fields-if-safe() {
+        if (root.transfer-context-reset && root.transfer-editable) {
+            root.transfer-path = "";
+            Desk.transfer-item = "";
+            root.transfer-context-reset = false;
+        }
+    }
+    changed transfer-root => { root.transfer-context-reset = true; root.reset-transfer-fields-if-safe(); }
+    changed transfer-file => { root.transfer-context-reset = true; root.reset-transfer-fields-if-safe(); }
+    changed transfer-workspace => { root.transfer-context-reset = true; root.reset-transfer-fields-if-safe(); }
+    changed transfer-item-context => {
+        if (Desk.transfer-review != "") { root.transfer-context-reset = true; }
+    }
+    changed transfer-editable => { root.reset-transfer-fields-if-safe(); }
 
     property <bool> has-file: Desk.file-index >= 0;
     property <bool> database: root.has-file && (Desk.file-name.ends-with(".db") || Desk.file-name.ends-with(".sqlite") || Desk.file-name.ends-with(".sqlite3") || Desk.file-name.ends-with(".DB") || Desk.file-name.ends-with(".SQLITE") || Desk.file-name.ends-with(".SQLITE3"));
@@ -256,6 +319,215 @@ export component WorkspacePage inherits Rectangle {
             VerticalLayout {
                 width: root.width - 32px;
                 spacing: 12px;
+                if root.json-file || root.database : VerticalLayout {
+                    spacing: 6px;
+                    WorkButton {
+                        label: Desk.tx("Reload file from disk", "Reload file from disk", "從磁碟重新載入檔案", "從磁碟重新載入檔案", "从磁盘重新载入文件");
+                        available: root.transfer-stable;
+                        invoke => { if (root.transfer-stable) { Desk.action("reload-file", ""); } }
+                    }
+                    if Desk.dirty || Desk.record-dirty || Desk.recovery-active : Text {
+                        text: Desk.tx("Save or discard changes before reloading.", "Save or discard changes before reloading.", "重新載入前，請先儲存或捨棄變更。", "重新載入前，請先儲存或捨棄變更。", "重新载入前，请先保存或放弃更改。");
+                        color: #ffce8d;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                }
+                WorkButton {
+                    label: root.transfer-open
+                        ? Desk.tx("Hide copy tools", "Hide copy tools", "收起副本工具", "收起副本工具", "收起副本工具")
+                        : Desk.tx("Import and export copies", "Import and export copies", "匯入及匯出副本", "匯入及匯出副本", "导入和导出副本");
+                    selected: root.transfer-open;
+                    invoke => { if (root.transfer-editable) { root.transfer-open = !root.transfer-open; } }
+                }
+                if root.transfer-open || Desk.transfer-review != "" : VerticalLayout {
+                    spacing: 8px;
+                    if Desk.transfer-review == "" : VerticalLayout {
+                        spacing: 8px;
+                        WorkButton {
+                            label: Desk.tx("Import copy", "Import copy", "匯入副本", "匯入副本", "导入副本");
+                            selected: !root.transfer-export;
+                            invoke => {
+                                if (root.transfer-editable && root.transfer-export) {
+                                    root.transfer-export = false;
+                                    root.transfer-path = "";
+                                    Desk.transfer-item = "";
+                                    Desk.action("transfer-item", Desk.transfer-item);
+                                }
+                            }
+                        }
+                        WorkButton {
+                            label: Desk.tx("Export copy", "Export copy", "匯出副本", "匯出副本", "导出副本");
+                            selected: root.transfer-export;
+                            invoke => {
+                                if (root.transfer-editable && !root.transfer-export) {
+                                    root.transfer-export = true;
+                                    root.transfer-path = "";
+                                    Desk.transfer-item = "";
+                                    Desk.action("transfer-item", Desk.transfer-item);
+                                }
+                            }
+                        }
+                        Text {
+                            text: root.transfer-export
+                                ? Desk.tx("Existing destination folder on this device", "Existing destination folder on this device", "此裝置上現有的目的資料夾", "此裝置上現有的目的資料夾", "此设备上现有的目标文件夹")
+                                : Desk.tx("Existing file or folder on this device", "Existing file or folder on this device", "此裝置上現有的檔案或資料夾", "此裝置上現有的檔案或資料夾", "此设备上现有的文件或文件夹");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        WorkField {
+                            label: root.transfer-export
+                                ? Desk.tx("Full destination folder path", "Full destination folder path", "目的資料夾完整路徑", "目的資料夾完整路徑", "目标文件夹完整路径")
+                                : Desk.tx("Full source file or folder path", "Full source file or folder path", "來源檔案或資料夾完整路徑", "來源檔案或資料夾完整路徑", "来源文件或文件夹完整路径");
+                            value: root.transfer-path;
+                            edit(value) => {
+                                if (root.transfer-editable) {
+                                    root.transfer-path = value;
+                                    Desk.action("transfer-item", Desk.transfer-item);
+                                }
+                            }
+                        }
+                        if root.transfer-path != "" : Text {
+                            text: root.transfer-path;
+                            color: #eef5fa;
+                            font-size: 14px;
+                            wrap: char-wrap;
+                        }
+                        Text {
+                            text: Desk.tx("Use a local absolute path without .. or network paths. This copies files without loading or exporting a model ZIP.", "Use a local absolute path without .. or network paths. This copies files without loading or exporting a model ZIP.", "請使用不含 .. 的本機絕對路徑，不可使用網路路徑。此操作複製檔案，不會載入或匯出模型 ZIP。", "請使用不含 .. 的本機絕對路徑，不可使用網絡路徑。此操作複製檔案，不會載入或匯出模型 ZIP。", "请使用不含 .. 的本地绝对路径，不可使用网络路径。此操作复制文件，不会载入或导出模型 ZIP。");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        if root.transfer-export : VerticalLayout {
+                            spacing: 6px;
+                            WorkField {
+                                label: Desk.tx("Workspace item · optional", "Workspace item · optional", "工作區項目 · 選填", "工作區項目 · 選填", "工作区项目 · 选填");
+                                value: Desk.transfer-item;
+                                edit(value) => {
+                                    if (root.transfer-editable) {
+                                        Desk.transfer-item = value;
+                                        Desk.action("transfer-item", Desk.transfer-item);
+                                    }
+                                }
+                            }
+                            Text {
+                                text: Desk.tx("Enter a relative file or folder path using /. Leave blank to use the selected file.", "Enter a relative file or folder path using /. Leave blank to use the selected file.", "以 / 分隔相對檔案或資料夾路徑。留空使用目前選取的檔案。", "以 / 分隔相對檔案或資料夾路徑。留空使用目前選取的檔案。", "用 / 分隔相对文件或文件夹路径。留空使用当前选中的文件。");
+                                color: #a8bbc5;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                            if Desk.transfer-item != "" || root.has-file : Text {
+                                text: Desk.transfer-item != "" ? Desk.transfer-item : Desk.file-name;
+                                color: #eef5fa;
+                                font-size: 14px;
+                                wrap: char-wrap;
+                            }
+                        }
+                        if Desk.root-index < 0 : Text {
+                            text: Desk.tx("Open a game workspace first.", "Open a game workspace first.", "請先開啟遊戲工作區。", "請先開啟遊戲工作區。", "请先打开游戏工作区。");
+                            color: #ffce8d;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        if Desk.dirty || Desk.record-dirty || Desk.recovery-active : Text {
+                            text: Desk.tx("Save or discard changes before making a copy plan.", "Save or discard changes before making a copy plan.", "建立副本計畫前，請先儲存或捨棄變更。", "建立副本計畫前，請先儲存或捨棄變更。", "创建副本计划前，请先保存或放弃更改。");
+                            color: #ffce8d;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        if root.pending-game-form : Text {
+                            text: Desk.tx("Finish or clear the pending file fields first.", "Finish or clear the pending file fields first.", "請先完成或清除待辦檔案欄位。", "請先完成或清除待辦檔案欄位。", "请先完成或清除待办文件字段。");
+                            color: #ffce8d;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        WorkButton {
+                            label: Desk.tx("Preview copy plan", "Preview copy plan", "預覽副本計畫", "預覽副本計畫", "预览副本计划");
+                            selected: true;
+                            available: root.transfer-stable && root.transfer-local
+                                && (!root.transfer-export || root.transfer-item-valid);
+                            invoke => {
+                                if (root.transfer-stable && root.transfer-local
+                                    && (!root.transfer-export || root.transfer-item-valid)) {
+                                    Desk.action(root.transfer-export ? "export-plan" : "import-plan", root.transfer-path);
+                                }
+                            }
+                        }
+                    }
+                    if Desk.transfer-review != "" : VerticalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: Desk.tx("Review copy plan", "Review copy plan", "核對副本計畫", "核對副本計畫", "核对副本计划");
+                            color: #eef5fa;
+                            font-size: 17px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: Desk.tx("Current game folder", "Current game folder", "目前遊戲資料夾", "目前遊戲資料夾", "当前游戏文件夹");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: Desk.workspace-path;
+                            color: #eef5fa;
+                            font-size: 14px;
+                            wrap: char-wrap;
+                        }
+                        Text {
+                            text: Desk.tx("Check the full source, destination, file count and size. Previewing has not copied anything. Cancel to change the plan.", "Check the full source, destination, file count and size. Previewing has not copied anything. Cancel to change the plan.", "請核對完整來源、目的地、檔案數目及大小。預覽尚未複製任何資料。要修改計畫，請先取消。", "請核對完整來源、目的地、檔案數目及大小。預覽尚未複製任何資料。要修改計畫，請先取消。", "请核对完整来源、目标位置、文件数目及大小。预览尚未复制任何数据。要修改计划，请先取消。");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        if root.transfer-context-reset : Text {
+                            text: Desk.tx("The workspace or item changed. Cancel and preview the plan again.", "The workspace or item changed. Cancel and preview the plan again.", "工作區或項目已變更。請取消並重新預覽計畫。", "工作區或項目已變更。請取消並重新預覽計畫。", "工作区或项目已更改。请取消并重新预览计划。");
+                            color: #ffce8d;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        ScrollView {
+                            height: 220px;
+                            VerticalLayout {
+                                width: root.width - 72px;
+                                padding: 8px;
+                                Text {
+                                    text: Desk.transfer-review;
+                                    color: #eef5fa;
+                                    font-size: 14px;
+                                    wrap: char-wrap;
+                                }
+                            }
+                        }
+                        WorkButton {
+                            label: Desk.tx("Cancel copy plan", "Cancel copy plan", "取消副本計畫", "取消副本計畫", "取消副本计划");
+                            allow-while-review: true;
+                            available: !Desk.busy && !Desk.confirming;
+                            invoke => {
+                                if (!Desk.busy && !Desk.confirming && Desk.transfer-review != "") {
+                                    Desk.action("transfer-cancel", "");
+                                }
+                            }
+                        }
+                        WorkButton {
+                            label: Desk.tx("Continue to confirmation", "Continue to confirmation", "繼續確認複製", "繼續確認複製", "继续确认复制");
+                            allow-while-review: true;
+                            available: !Desk.busy && !Desk.confirming && !Desk.dirty
+                                && !Desk.record-dirty && !Desk.recovery-active && Desk.root-index >= 0
+                                && !root.transfer-context-reset;
+                            invoke => {
+                                if (!Desk.busy && !Desk.confirming && !Desk.dirty && !Desk.record-dirty
+                                    && !Desk.recovery-active && Desk.root-index >= 0
+                                    && !root.transfer-context-reset && Desk.transfer-review != "") {
+                                    Desk.action("transfer-apply", "");
+                                }
+                            }
+                        }
+                    }
+                }
                 if root.section == 0 : VerticalLayout {
                     spacing: 8px;
                     Text {
@@ -343,18 +615,18 @@ export component WorkspacePage inherits Rectangle {
                                 Menu {
                                     MenuItem {
                                         title: Desk.tx("Open workspace", "Open workspace", "開啟工作區", "開啟工作區", "打开工作区");
-                                        enabled: !Desk.busy && !Desk.confirming && !Desk.record-dirty && !root.pending-game-form;
+                                        enabled: !Desk.busy && !Desk.confirming && !Desk.record-dirty && Desk.transfer-review == "" && !root.pending-game-form;
                                         activated => {
-                                            if (!Desk.busy && !Desk.confirming && !Desk.record-dirty && !root.pending-game-form) {
+                                            if (!Desk.busy && !Desk.confirming && !Desk.record-dirty && Desk.transfer-review == "" && !root.pending-game-form) {
                                                 Desk.action("root-switch", "\{index}");
                                             }
                                         }
                                     }
                                     MenuItem {
                                         title: Desk.tx("Refresh files", "Refresh files", "重新整理檔案", "重新整理檔案", "刷新文件");
-                                        enabled: index == Desk.root-index && !Desk.busy && !Desk.confirming && !Desk.record-dirty;
+                                        enabled: index == Desk.root-index && !Desk.busy && !Desk.confirming && !Desk.record-dirty && Desk.transfer-review == "";
                                         activated => {
-                                            if (index == Desk.root-index && !Desk.busy && !Desk.confirming && !Desk.record-dirty) {
+                                            if (index == Desk.root-index && !Desk.busy && !Desk.confirming && !Desk.record-dirty && Desk.transfer-review == "") {
                                                 Desk.action("files", "");
                                             }
                                         }
@@ -365,7 +637,7 @@ export component WorkspacePage inherits Rectangle {
                                     height: parent.height;
                                     label: folder;
                                     selected: index == Desk.root-index;
-                                    available: !Desk.busy && !Desk.record-dirty && !root.pending-game-form;
+                                    available: !Desk.busy && !Desk.record-dirty && Desk.transfer-review == "" && !root.pending-game-form;
                                     invoke => { Desk.action("root-switch", "\{index}"); }
                                 }
                             }
@@ -393,12 +665,12 @@ export component WorkspacePage inherits Rectangle {
                             spacing: 8px;
                             WorkButton {
                                 label: Desk.tx("Open folder", "Open folder", "開啟資料夾", "開啟資料夾", "打开文件夹");
-                                available: root.folder-path != "" && !Desk.busy && !Desk.record-dirty && !root.pending-game-form;
+                                available: root.folder-path != "" && !Desk.busy && !Desk.record-dirty && Desk.transfer-review == "" && !root.pending-game-form;
                                 invoke => { Desk.action("root-open", root.folder-path); }
                             }
                             WorkButton {
                                 label: Desk.tx("Create folder", "Create folder", "建立資料夾", "建立資料夾", "创建文件夹");
-                                available: root.folder-path != "" && !Desk.busy && !Desk.record-dirty && !root.pending-game-form;
+                                available: root.folder-path != "" && !Desk.busy && !Desk.record-dirty && Desk.transfer-review == "" && !root.pending-game-form;
                                 invoke => { Desk.action("root-create", root.folder-path); }
                             }
                         }
@@ -413,7 +685,7 @@ export component WorkspacePage inherits Rectangle {
                         spacing: 8px;
                         WorkButton {
                             label: Desk.tx("Refresh files", "Refresh files", "重新整理檔案", "重新整理檔案", "刷新文件");
-                            available: !Desk.busy && !Desk.record-dirty;
+                            available: !Desk.busy && !Desk.record-dirty && Desk.transfer-review == "";
                             invoke => { Desk.action("files", ""); }
                         }
                         WorkButton {
@@ -424,7 +696,7 @@ export component WorkspacePage inherits Rectangle {
                     }
                         WorkButton {
                             label: Desk.tx("New SQLite database", "New SQLite database", "新增 SQLite 資料庫", "新增 SQLite 資料庫", "新增 SQLite 数据库");
-                            available: !Desk.busy && !Desk.record-dirty;
+                            available: !Desk.busy && !Desk.record-dirty && Desk.transfer-review == "";
                             invoke => { root.new-db-form = !root.new-db-form; }
                         }
                     if root.new-file-form && Desk.root-index >= 0 : VerticalLayout {
@@ -441,7 +713,7 @@ export component WorkspacePage inherits Rectangle {
                         }
                         WorkButton {
                             label: Desk.tx("Create JSON file", "Create JSON file", "建立 JSON 檔案", "建立 JSON 檔案", "创建 JSON 文件");
-                            available: root.new-name != "" && !Desk.busy && !Desk.record-dirty;
+                            available: root.new-name != "" && !Desk.busy && !Desk.record-dirty && Desk.transfer-review == "";
                             invoke => { Desk.action("new-json", root.new-name); }
                         }
                     }
@@ -460,7 +732,7 @@ export component WorkspacePage inherits Rectangle {
                         }
                         WorkButton {
                             label: Desk.tx("Create SQLite database", "Create SQLite database", "建立 SQLite 資料庫", "建立 SQLite 資料庫", "创建 SQLite 数据库");
-                            available: root.db-name != ".sqlite3" && root.db-name.ends-with(".sqlite3") && !Desk.busy && !Desk.record-dirty;
+                            available: root.db-name != ".sqlite3" && root.db-name.ends-with(".sqlite3") && !Desk.busy && !Desk.record-dirty && Desk.transfer-review == "";
                             invoke => { Desk.action("new-db", root.db-name); }
                         }
                     }
@@ -480,18 +752,18 @@ export component WorkspacePage inherits Rectangle {
                                 Menu {
                                     MenuItem {
                                         title: Desk.tx("Open file", "Open file", "開啟檔案", "開啟檔案", "打开文件");
-                                        enabled: !Desk.busy && !Desk.confirming && !Desk.record-dirty;
+                                        enabled: !Desk.busy && !Desk.confirming && !Desk.record-dirty && Desk.transfer-review == "";
                                         activated => {
-                                            if (!Desk.busy && !Desk.confirming && !Desk.record-dirty) {
+                                            if (!Desk.busy && !Desk.confirming && !Desk.record-dirty && Desk.transfer-review == "") {
                                                 Desk.action("file-open", "\{index}");
                                             }
                                         }
                                     }
                                     MenuItem {
                                         title: Desk.tx("Open database records", "Open database records", "開啟資料庫記錄", "開啟資料庫記錄", "打开数据库记录");
-                                        enabled: index == Desk.file-index && root.database && !Desk.busy && !Desk.confirming && !Desk.record-dirty;
+                                        enabled: index == Desk.file-index && root.database && !Desk.busy && !Desk.confirming && !Desk.record-dirty && Desk.transfer-review == "";
                                         activated => {
-                                            if (index == Desk.file-index && root.database && !Desk.busy && !Desk.confirming && !Desk.record-dirty) {
+                                            if (index == Desk.file-index && root.database && !Desk.busy && !Desk.confirming && !Desk.record-dirty && Desk.transfer-review == "") {
                                                 root.section = 1;
                                                 Desk.action("db", "");
                                             }
@@ -503,7 +775,7 @@ export component WorkspacePage inherits Rectangle {
                                     height: parent.height;
                                     label: file;
                                     selected: index == Desk.file-index;
-                                    available: !Desk.busy && !Desk.record-dirty;
+                                    available: !Desk.busy && !Desk.record-dirty && Desk.transfer-review == "";
                                     invoke => { Desk.action("file-open", "\{index}"); }
                                 }
                             }
@@ -539,12 +811,12 @@ export component WorkspacePage inherits Rectangle {
                                 color: #eef5fa;
                                 font-size: 15px;
                                 single-line: false;
-                                read-only: Desk.busy || Desk.confirming;
+                                read-only: Desk.busy || Desk.confirming || Desk.transfer-review != "";
                                 wrap: char-wrap;
                                 vertical-alignment: top;
                                 accessible-label: Desk.tx("JSON document", "JSON document", "JSON 原文", "JSON 原文", "JSON 原文");
                                 edited => {
-                                    if (!Desk.busy && !Desk.confirming) {
+                                    if (!Desk.busy && !Desk.confirming && Desk.transfer-review == "") {
                                         Desk.document = self.text;
                                         Desk.action("edit", self.text);
                                     }
@@ -683,12 +955,12 @@ export component WorkspacePage inherits Rectangle {
                                 color: #eef5fa;
                                 font-size: 15px;
                                 single-line: false;
-                                read-only: Desk.busy || Desk.confirming || !root.record-owner-matches;
+                                read-only: Desk.busy || Desk.confirming || Desk.transfer-review != "" || !root.record-owner-matches;
                                 wrap: char-wrap;
                                 vertical-alignment: top;
                                 accessible-label: Desk.tx("Record JSON", "Record JSON", "記錄 JSON", "記錄 JSON", "记录 JSON");
                                 edited => {
-                                    if (!Desk.busy && !Desk.confirming && root.record-owner-matches) {
+                                    if (!Desk.busy && !Desk.confirming && Desk.transfer-review == "" && root.record-owner-matches) {
                                         if (!Desk.record-dirty) { root.remember-record-owner(); }
                                         root.record-editing = true;
                                         root.record-buffer = self.text;

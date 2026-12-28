@@ -1,3 +1,4 @@
+// OpenAI-Codex_UpdateView
 // OpenAI-Codex_VisualRegion
 // Shared desktop state and localization contract.
 // OpenAI-Codex_native111_controlsync
@@ -28,6 +29,10 @@ export global Desk {
     in-out property <bool> remember-preferences: false;
     in-out property <bool> check-updates: false;
     in-out property <bool> has-update: false;
+    // OpenAI-Codex_UpdateView
+    in-out property <bool> manual-update: false;
+    in-out property <string> transfer-review: "";
+    in-out property <string> transfer-item: "";
     in-out property <bool> downloaded: false;
     in-out property <string> status;
     in-out property <string> notice-text;

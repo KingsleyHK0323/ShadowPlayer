@@ -28,34 +28,54 @@ _GO = b"!sp-direction-go-v1\n"
 
 
 def _windows_pipe_handle(fd, parent):
-    import ctypes
-    from ctypes import wintypes
-    import msvcrt
+    # OpenAI-Codex_DirectionUnitFix: verify only the opposite endpoint's PID.
+    reason = "pipe_type"
+    try:
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
 
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
-    get_type = kernel.GetFileType
-    get_type.argtypes, get_type.restype = [wintypes.HANDLE], wintypes.DWORD
-    info = kernel.GetNamedPipeInfo
-    info.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.DWORD)] * 4
-    info.restype = wintypes.BOOL
-    flags, instances = wintypes.DWORD(), wintypes.DWORD()
-    if (get_type(handle) != 3 or not info(handle, ctypes.byref(flags), None, None,
-                                         ctypes.byref(instances))
-            or flags.value & 4 or instances.value != 1):
-        raise ValueError("A private byte pipe is required")
-    peers = []
-    for name in ("GetNamedPipeServerProcessId", "GetNamedPipeClientProcessId"):
-        query = getattr(kernel, name)
+        if type(fd) is not int or fd < 0:
+            raise ValueError
+        raw_handle = msvcrt.get_osfhandle(fd)
+        if type(raw_handle) is not int or raw_handle in (-1, -2, 0):
+            raise ValueError
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = wintypes.HANDLE(raw_handle)
+        get_type = kernel.GetFileType
+        get_type.argtypes, get_type.restype = [wintypes.HANDLE], wintypes.DWORD
+        if get_type(handle) != 3:  # FILE_TYPE_PIPE
+            raise ValueError
+
+        reason = "pipe_info"
+        info = kernel.GetNamedPipeInfo
+        info.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.DWORD)] * 4
+        info.restype = wintypes.BOOL
+        flags, instances = wintypes.DWORD(), wintypes.DWORD()
+        if not info(handle, ctypes.byref(flags), None, None, ctypes.byref(instances)):
+            raise ValueError
+        reason = "pipe_instance"
+        if instances.value != 1:
+            raise ValueError
+        reason = "pipe_mode"
+        if flags.value & ~1:  # Only PIPE_SERVER_END is allowed for a byte pipe.
+            raise ValueError
+
+        server_end = bool(flags.value & 1)
+        reason = "pipe_client_pid" if server_end else "pipe_server_pid"
+        query = (kernel.GetNamedPipeClientProcessId if server_end
+                 else kernel.GetNamedPipeServerProcessId)
         query.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG)]
         query.restype = wintypes.BOOL
         pid = wintypes.ULONG()
         if not query(handle, ctypes.byref(pid)):
-            raise ValueError("Pipe peer could not be verified")
-        peers.append(pid.value)
-    if parent not in peers or any(pid not in (parent, os.getpid()) for pid in peers):
-        raise ValueError("Pipe peer changed")
-
+            raise ValueError
+        reason = "pipe_parent"
+        if type(parent) is not int or parent <= 0 or pid.value != parent:
+            raise ValueError
+    except Exception:
+        # Keep diagnostics fixed and never expose handles, PIDs or OS messages.
+        raise ValueError(reason) from None
 
 def _checkpoint_pipes():
     parent = os.getppid()

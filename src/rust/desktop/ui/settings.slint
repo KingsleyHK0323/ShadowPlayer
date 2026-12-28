@@ -1,3 +1,4 @@
+// OpenAI-Codex_UpdateView
 import { Desk } from "state.slint";
 import { ScrollView, LineEdit } from "std-widgets.slint";
 
@@ -254,19 +255,85 @@ export component SettingsPage inherits Rectangle {
             if Desk.has-update || Desk.downloaded: VerticalLayout {
                 spacing: 8px;
                 SettingsText { text: Desk.tx("Update source and checksum", "Update source and checksum", "更新來源與校驗碼", "更新來源與雜湊值", "更新来源与校验值"); }
-                Text { text: Desk.update-info; color: #eef5fa; wrap: word-wrap; }
-                SettingsText {
-                    text: Desk.tx("Review the source and checksum before confirming a download. Starting the verified installer requires a separate confirmation.", "Review the source and checksum before confirming a download. Starting the verified installer requires a separate confirmation.", "確認下載前請檢查來源及校驗碼。啟動已核對的安裝程式須另行確認。", "確認下載前請檢查來源及雜湊值。啟動已核對的安裝程式須另行確認。", "确认下载前请检查来源和校验值。启动已核对的安装程序须另行确认。");
+                if !Desk.manual-update : Text { text: Desk.update-info; color: #eef5fa; wrap: word-wrap; }
+                if Desk.manual-update : VerticalLayout {
+                    spacing: 8px;
+                    SettingsText {
+                        text: Desk.tx("This update requires a manual download. Copy the official Releases address and open it yourself. Verify the version and SHA-256 before installing.", "This update requires a manual download. Copy the official Releases address and open it yourself. Verify the version and SHA-256 before installing.", "此更新須手動下載。請複製官方發佈頁網址自行開啟，安裝前核對版本及 SHA-256。", "此更新須手動下載。請複製官方發佈頁網址自行開啟，安裝前核對版本與 SHA-256。", "此更新需手动下载。请复制官方发布页网址自行打开，安装前核对版本和 SHA-256。");
+                    }
+                    Rectangle {
+                        min-height: max(48px, info-measure.preferred-height + 16px);
+                        preferred-height: self.min-height;
+                        background: #141c22;
+                        border-color: #354650;
+                        border-width: 1px;
+                        border-radius: 5px;
+                        info-measure := Text {
+                            width: parent.width - 16px;
+                            text: Desk.update-info;
+                            font-size: 14px;
+                            wrap: char-wrap;
+                            visible: false;
+                        }
+                        TextInput {
+                            x: 8px; y: 6px;
+                            width: parent.width - 16px;
+                            height: parent.height - 12px;
+                            text: Desk.update-info;
+                            read-only: true;
+                            select-by-mouse: true;
+                            single-line: false;
+                            wrap: char-wrap;
+                            color: #eef5fa;
+                            font-size: 14px;
+                            accessible-label: Desk.tx("Update version, source and checksum", "Update version, source and checksum", "更新版本、來源與校驗碼", "更新版本、來源與雜湊值", "更新版本、来源与校验值");
+                        }
+                    }
+                    SettingsText { text: Desk.tx("Official Releases address · select to copy", "Official Releases address · select to copy", "官方發佈頁網址 · 選取以複製", "官方發佈頁網址 · 選取以複製", "官方发布页网址 · 选择以复制"); }
+                    Rectangle {
+                        min-height: max(48px, link-measure.preferred-height + 16px);
+                        preferred-height: self.min-height;
+                        background: #141c22;
+                        border-color: #354650;
+                        border-width: 1px;
+                        border-radius: 5px;
+                        link-measure := Text {
+                            width: parent.width - 16px;
+                            text: "https://github.com/KingsleyHK0323/ShadowPlayer/releases";
+                            font-size: 14px;
+                            wrap: char-wrap;
+                            visible: false;
+                        }
+                        TextInput {
+                            x: 8px; y: 6px;
+                            width: parent.width - 16px;
+                            height: parent.height - 12px;
+                            text: "https://github.com/KingsleyHK0323/ShadowPlayer/releases";
+                            read-only: true;
+                            select-by-mouse: true;
+                            single-line: false;
+                            wrap: char-wrap;
+                            color: #eef5fa;
+                            font-size: 14px;
+                            accessible-label: Desk.tx("Official Releases address", "Official Releases address", "官方發佈頁網址", "官方發佈頁網址", "官方发布页网址");
+                        }
+                    }
                 }
-                SettingsAction {
-                    caption: Desk.tx("Review download", "Review download", "確認下載資訊", "確認下載資訊", "查看下载信息");
-                    available: Desk.has-update && !Desk.downloaded && !Desk.busy && !Desk.confirming;
-                    activated => { Desk.action("download", ""); }
-                }
-                SettingsAction {
-                    caption: Desk.tx("Review installation", "Review installation", "確認安裝資訊", "確認安裝資訊", "查看安装信息");
-                    available: Desk.downloaded && !Desk.busy && !Desk.confirming;
-                    activated => { Desk.action("install", ""); }
+                if !Desk.manual-update : VerticalLayout {
+                    spacing: 8px;
+                    SettingsText {
+                        text: Desk.tx("Review the source and checksum before confirming a download. Starting the verified installer requires a separate confirmation.", "Review the source and checksum before confirming a download. Starting the verified installer requires a separate confirmation.", "確認下載前請檢查來源及校驗碼。啟動已核對的安裝程式須另行確認。", "確認下載前請檢查來源及雜湊值。啟動已核對的安裝程式須另行確認。", "确认下载前请检查来源和校验值。启动已核对的安装程序须另行确认。");
+                    }
+                    SettingsAction {
+                        caption: Desk.tx("Review download", "Review download", "確認下載資訊", "確認下載資訊", "查看下载信息");
+                        available: Desk.has-update && !Desk.downloaded && !Desk.busy && !Desk.confirming;
+                        activated => { Desk.action("download", ""); }
+                    }
+                    SettingsAction {
+                        caption: Desk.tx("Review installation", "Review installation", "確認安裝資訊", "確認安裝資訊", "查看安装信息");
+                        available: Desk.downloaded && !Desk.busy && !Desk.confirming;
+                        activated => { Desk.action("install", ""); }
+                    }
                 }
             }
             Rectangle { height: 1px; background: #26323b; }

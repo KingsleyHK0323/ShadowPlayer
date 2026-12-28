@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 
 from shadowplayer_worker.workspace import learning_workspace as workspace
@@ -20,7 +21,8 @@ _FILE_LIST_JSON_LIMIT = 1024 * 1024
 _ROOT_LIST_JSON_LIMIT = 256 * 1024
 _INDEX = re.compile(r"0|[1-9][0-9]{0,8}", re.ASCII)
 _OPS = frozenset({
-    "root_open", "root_create", "root_switch", "files", "file_open", "recheck_file", "new_json", "new_db",
+    "root_open", "root_create", "root_switch", "files", "file_open", "recheck_file", "reload_file",
+    "import_plan", "export_plan", "transfer_apply", "transfer_cancel", "new_json", "new_db",
     "save", "discard", "edit", "trash", "restore", "db", "db_page", "record",
     "record_create", "record_save", "record_delete",
 })
@@ -92,12 +94,14 @@ class NativeWorkspace:
         self._page = 0
         self._history = steps.StepHistory()
         self._restore_target = None
+        self._transfer = None
         self._warning = ""
         self._closed = False
 
     def close(self):
         """Drop session state without writing drafts or touching user files."""
         self._closed = True
+        self._transfer = None
         self._roots.clear()
         self._root_tokens.clear()
         self._files.clear()
@@ -172,8 +176,10 @@ class NativeWorkspace:
 
     def _step(self, action, root, target, pair, *, scope="saved"):
         try:
-            self._history.record(store.game_identity(root), action, target,
-                                 before=pair[0], after=pair[1], scope=scope, count=1)
+            recorded = self._history.record(store.game_identity(root), action, target,
+                                            before=pair[0], after=pair[1], scope=scope, count=1)
+            if recorded is None:
+                self._warning = self._warning or "step_unavailable"
         except (OSError, ValueError):
             # A reporting failure must not turn a completed write into a failed operation.
             self._warning = self._warning or "step_unavailable"
@@ -343,7 +349,113 @@ class NativeWorkspace:
         self._refresh()
         return True
 
+    # OpenAI-Codex_WorkspaceCopies: One reviewed transfer may exist at a time.
+    def _plan_transfer(self, kind, value):
+        root = self._root()
+        roots = tuple(self._checked_root(i) for i in range(len(self._roots)))
+        if kind == "import":
+            source = workspace._external_source(_absolute(value))
+            source = store.validate_transfer_path(source, roots, directory=source.is_dir())
+            plan = workspace.plan_import_entries(root, (source,), root)
+            destination = root
+            target = root / plan.items[0].name
+        else:
+            def unique(pairs):
+                result = {}
+                for key, item in pairs:
+                    _require(key not in result)
+                    result[key] = item
+                return result
+
+            request = json.loads(value, object_pairs_hook=unique)
+            _require(type(request) is dict and set(request) == {"item", "folder"}
+                     and all(type(item) is str for item in request.values()))
+            relative = request["item"]
+            _require(relative and "\\" not in relative and ":" not in relative and "\0" not in relative
+                     and not Path(relative).is_absolute() and not Path(relative).drive
+                     and all(part not in {"", ".", ".."} for part in relative.split("/")))
+            workspace._reject_sensitive_relative(Path(relative))
+            source = workspace.resolve_in_root(root, relative)
+            _require(source != root)
+            destination = store.validate_transfer_path(
+                _absolute(request["folder"]), roots, directory=True)
+            plan = workspace.plan_export_entries(root, (source,), destination)
+            target = plan.targets[0]
+        fingerprint = (workspace._transaction_stamp(root),
+                       workspace._transaction_stamp(destination),
+                       workspace._transaction_directory(source.parent),
+                       workspace._rollback_tree(source, verify_contents=False))
+        self._root()
+        return plan, fingerprint, source, target
+
+    def _transfer_plan(self, kind, value, confirmed):
+        _require(not confirmed)
+        self._clean_required()
+        plan, fingerprint, source, target = self._plan_transfer(kind, value)
+        # OpenAI-Codex_WorkspaceCopies: Empty directories are valid transfer items.
+        _require(len(plan.items) == 1)
+        directory = plan.items[0].is_directory
+        files, size = plan.total_files, plan.total_bytes
+        _require(type(directory) is bool and type(files) is int and type(size) is int
+                 and 0 <= files <= workspace.MAX_SCAN_ENTRIES
+                 and 0 <= size <= workspace.MAX_FOLDER_BYTES
+                 and (files != 0 or (directory and size == 0))
+                 and (directory or files == 1))
+        ticket = secrets.token_hex(16)
+        token = self._root_tokens[self._root()]
+        self._transfer = (ticket, kind, value, token, plan, fingerprint)
+        return {"kind": kind, "ticket": ticket, "root_token": token,
+                "source": str(source), "target": str(target),
+                "files": files, "bytes": size, "directory": directory}
+
+    def _transfer_finish(self, previous, value, confirmed, *, apply):
+        _require(previous is not None and type(value) is str
+                 and re.fullmatch(r"[0-9a-f]{32}", value, re.ASCII)
+                 and value == previous[0] and confirmed is apply)
+        self._clean_required()
+        if not apply:
+            return self._snapshot()
+        _ticket, kind, request, token, plan, fingerprint = previous
+        _require(self._root_tokens[self._root()] == token)
+        current, current_fingerprint, _source, target = self._plan_transfer(kind, request)
+        _require(current == plan and current_fingerprint == fingerprint)
+        self._root()
+        if kind == "import":
+            targets = workspace.execute_import_plan(plan)
+            relative = target.relative_to(plan.root).as_posix()
+            pair = steps.path_snapshots(((None, relative),))
+            action = "import_items"
+        else:
+            targets = workspace.execute_export_plan(plan)
+            relative = plan.items[0].source.relative_to(plan.root).as_posix()
+            pair = steps.path_snapshots(((None, relative),))
+            action = "export_items"
+        _require(len(targets) == 1)
+        self._step(action, plan.root, relative, pair)
+        if kind == "import":
+            self._refresh()
+        return self._snapshot(changed=True)
+
+    def _reload_file(self):
+        self._clean_required()
+        root = self._root()
+        path = self._editor_path()
+        _require(path is not None and (self._document is not None or self._database is not None))
+        relative = self._relative(path)
+        _require(workspace.resolve_in_root(root, relative) == path
+                 and path.suffix.casefold() in {".json", ".jsonl", ".sqlite3"})
+        previous = (self._document, self._database, self._draft, self._record_id, self._page)
+        try:
+            self._open(relative)
+            self._root()
+            _require(self._editor_path() == path)
+            return self._snapshot(changed=True)
+        except BaseException:
+            self._document, self._database, self._draft, self._record_id, self._page = previous
+            raise
+
     def handle(self, op: str, params: dict) -> dict:
+        previous_transfer, self._transfer = self._transfer, None
         _require(not self._closed and type(op) is str and op.startswith("workspace_"))
         action = op[len("workspace_"):]
         _require(action in _OPS and type(params) is dict and set(params) == {"value", "confirmed"})
@@ -359,6 +471,16 @@ class NativeWorkspace:
                       "record_create", "record_save", "record_delete"} and not confirmed:
             self._warning = "confirmation_required"
             return self._snapshot()
+        try:
+            if action in {"import_plan", "export_plan"}:
+                return self._transfer_plan(action.split("_")[0], value, confirmed)
+            if action in {"transfer_apply", "transfer_cancel"}:
+                return self._transfer_finish(previous_transfer, value, confirmed, apply=action == "transfer_apply")
+            if action == "reload_file":
+                _require(value == "" and confirmed)
+                return self._reload_file()
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            raise ValueError("workspace_transfer") from None
         changed = False
         if action in {"files", "discard", "trash", "restore", "db", "record_delete"}:
             _require(value == "")

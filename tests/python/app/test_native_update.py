@@ -7,6 +7,7 @@ import hashlib
 import os
 from pathlib import Path
 import sys
+import tomllib
 from dataclasses import replace
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
+from shadowplayer_worker.app import native_engine
 from shadowplayer_worker.app import native_update as native
 from shadowplayer_worker.app import update_service as updates
 
@@ -25,7 +27,8 @@ def offer(platform, version="1.1.2", kind=None):
               "tar": "_linux-x86_64.tar.gz"}[kind]
     name = "ShadowPlayer_" + version + suffix
     tag = "Snapshot-v" + version
-    return updates.Offer(tag, version, "snapshot", platform, kind, name, 12, "a" * 64,
+    digest = hashlib.sha256(b"test payload").hexdigest()
+    return updates.Offer(tag, version, "snapshot", platform, kind, name, 12, digest,
                          updates._url(tag, name))
 
 
@@ -40,6 +43,7 @@ class FakeService(updates.UpdateService):
         self.unavailable = False
         self.manual = False
         self.outside = None
+        self.download_hook = None
 
     def check_result(self, current_version, **options):
         self.calls.append(("check", current_version, options))
@@ -51,6 +55,8 @@ class FakeService(updates.UpdateService):
         self.calls.append(("download", selected, directory, consent, cancel))
         path = (self.outside or directory) / selected.name
         path.write_bytes(b"test payload")
+        if self.download_hook:
+            self.download_hook()
         return updates.Verified(selected, path, manual_install_only=self.manual)
 
     def install(self, verified, *, consent, cancel):
@@ -66,6 +72,9 @@ class NativeUpdateTests(unittest.TestCase):
         self.launch.start()
         self.addCleanup(self.network.stop)
         self.addCleanup(self.launch.stop)
+        self.opener = patch.object(native, "_linux_deb_opener_available", return_value=True)
+        self.opener.start()
+        self.addCleanup(self.opener.stop)
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name).resolve()
@@ -197,6 +206,108 @@ class NativeUpdateTests(unittest.TestCase):
         self.assert_error("consent_required", lambda: session.handle("update_download", {"consent": True}))
         self.assertEqual([entry[0] for entry in service.calls], ["check"])
 
+    def test_installed_version_is_the_engine_and_cargo_version(self):
+        cargo = Path(__file__).resolve().parents[3] / "src/rust/desktop/Cargo.toml"
+        with cargo.open("rb") as stream:
+            package_version = tomllib.load(stream)["package"]["version"]
+        self.assertEqual(native_engine.VERSION, package_version)
+        self.assertEqual(native.INSTALLED_TAG, "Snapshot-v" + native_engine.VERSION)
+        session, service = self.session(selected=offer("windows", native_engine.VERSION))
+        self.assert_error("unsupported", lambda: session.handle("update_check", {"consent": True}))
+        for params in ({"consent": True, "version": "9.9.9"},
+                       {"consent": True, "url": "https://example.invalid"}):
+            self.assert_error("invalid_request", lambda: session.handle("update_check", params))
+        self.assertEqual([call[0] for call in service.calls], ["check"])
+
+    def test_automatic_authority_remains_required_for_download_and_install(self):
+        for revoke_at in ("download", "install"):
+            with self.subTest(revoke_at=revoke_at):
+                allowed = [True]
+                def authorize(automatic):
+                    return "same-grant" if not automatic or allowed[0] else False
+                session, service = self.session(selected=offer("windows"), authorize=authorize)
+                session.handle("update_check_auto", {"consent": True})
+                if revoke_at == "install":
+                    session.handle("update_download", {"consent": True})
+                allowed[0] = False
+                self.assert_error("consent_required", lambda: session.handle(
+                    "update_" + revoke_at, {"consent": True}))
+                self.assertNotIn("install", [call[0] for call in service.calls])
+                if revoke_at == "download":
+                    self.assertNotIn("download", [call[0] for call in service.calls])
+
+    def test_linux_manual_offer_never_downloads_until_a_new_check(self):
+        selected = offer("linux")
+        session, service = self.session("linux", selected)
+        with patch.object(native, "_linux_deb_opener_available", return_value=False):
+            result = session.handle("update_check", {"consent": True})
+            self.assertEqual(result, {"available": True, "version": selected.version,
+                                       "url": selected.url, "sha256": selected.sha256,
+                                       "bytes": selected.size, "manual_only": True})
+        self.assert_error("unsupported", lambda: session.handle("update_download", {"consent": True}))
+        self.assertEqual([call[0] for call in service.calls], ["check"])
+        result = session.handle("update_check", {"consent": True})
+        self.assertNotIn("manual_only", result)
+        self.assertTrue(session.handle("update_download", {"consent": True})["downloaded"])
+
+    def test_linux_handoff_loss_before_download_or_install_never_launches(self):
+        session, service = self.session("linux", offer("linux"))
+        session.handle("update_check", {"consent": True})
+        with patch.object(native, "_linux_deb_opener_available", return_value=False):
+            self.assert_error("unsupported", lambda: session.handle("update_download", {"consent": True}))
+        self.assertEqual([call[0] for call in service.calls], ["check"])
+
+        stage = self.directory / "install-stage"
+        def private_directory(_):
+            stage.mkdir(mode=0o700)
+            return stage
+        service = FakeService(offer("linux"))
+        with patch.object(native, "_private_directory", private_directory):
+            session = native.NativeUpdate(service=service, platform="linux", authorize=lambda _: True)
+            self.addCleanup(session.close)
+            session.handle("update_check", {"consent": True})
+            session.handle("update_download", {"consent": True})
+            with patch.object(native, "_linux_deb_opener_available", return_value=False):
+                self.assert_error("unsupported", lambda: session.handle("update_install", {"consent": True}))
+            self.assertFalse(stage.exists())
+            self.assertEqual([call[0] for call in service.calls], ["check", "download"])
+
+    def test_linux_handoff_loss_cleans_only_its_verified_stage(self):
+        stage = self.directory / "owned-stage"
+        def private_directory(_):
+            stage.mkdir(mode=0o700)
+            return stage
+        service = FakeService(offer("linux"))
+        with patch.object(native, "_private_directory", private_directory), patch.object(
+                native, "_linux_deb_opener_available", side_effect=[True, True, False]):
+            session = native.NativeUpdate(service=service, platform="linux", authorize=lambda _: True)
+            self.addCleanup(session.close)
+            selected = session.handle("update_check", {"consent": True})
+            result = session.handle("update_download", {"consent": True})
+            self.assertEqual(result, {"downloaded": False, "sha256": selected["sha256"],
+                                      "manual_only": True})
+            self.assertFalse(stage.exists())
+            self.assert_error("no_download", lambda: session.handle("update_install", {"consent": True}))
+            self.assertEqual([call[0] for call in service.calls], ["check", "download"])
+
+    def test_revocation_during_download_cleans_without_publishing(self):
+        allowed = [True]
+        stage = self.directory / "revoked-stage"
+        def private_directory(_):
+            stage.mkdir(mode=0o700)
+            return stage
+        service = FakeService(offer("linux"))
+        service.download_hook = lambda: allowed.__setitem__(0, False)
+        with patch.object(native, "_private_directory", private_directory):
+            session = native.NativeUpdate(service=service, platform="linux",
+                                          authorize=lambda _: "grant" if allowed[0] else False)
+            self.addCleanup(session.close)
+            session.handle("update_check", {"consent": True})
+            self.assert_error("consent_required", lambda: session.handle("update_download", {"consent": True}))
+            self.assertFalse(stage.exists())
+            self.assert_error("closed", lambda: session.handle("update_install", {"consent": True}))
+            self.assertEqual([call[0] for call in service.calls], ["check", "download"])
+
     def test_cleanup_only_removes_exact_unhanded_staged_bytes(self):
         stage = self.directory / "private-stage"
         stage.mkdir(mode=0o700)
@@ -246,8 +357,8 @@ class NativeUpdateTests(unittest.TestCase):
             self.assert_error("download_failed", lambda: session.handle("update_download", {"consent": True}))
         service.outside = None
         service.manual = True
-        session.handle("update_download", {"consent": True})
-        self.assert_error("unsupported", lambda: session.handle("update_install", {"consent": True}))
+        self.assert_error("unsupported", lambda: session.handle("update_download", {"consent": True}))
+        self.assert_error("no_download", lambda: session.handle("update_install", {"consent": True}))
         self.assertNotIn("install", [entry[0] for entry in service.calls])
 
     def test_close_during_check_revokes_late_result_and_busy_reentry(self):

@@ -53,6 +53,7 @@ class LinuxEntryGuiTests(unittest.TestCase):
             "PIL._imaging": object(),
             "shadowplayer_worker.app.native_engine": SimpleNamespace(run_engine=Mock()),
             "shadowplayer_worker.app.native_visual": SimpleNamespace(NativeVisual=Mock()),  # OpenAI-Codex_VisualEntry
+            "shadowplayer_worker.app.native_direction": SimpleNamespace(dispatch_direction=Mock()),
             **{f"shadowplayer_worker.app.{name}": object() for name in (
                 "native_profile", "native_workspace", "native_monitor", "native_devices",
                 "native_update", "upgrade_reset",
@@ -223,7 +224,7 @@ class LinuxEntryGuiTests(unittest.TestCase):
     def test_native_engine_probe_requires_every_dynamic_module(self):
         self.assertTrue(self.entry._native_engine_is_ready(self.importer))
         for name in ("native_engine", "native_profile", "native_workspace", "native_monitor",
-                     "native_visual", "native_devices", "native_update", "upgrade_reset"):
+                     "native_direction", "native_visual", "native_devices", "native_update", "upgrade_reset"):
             key = "shadowplayer_worker.app." + name
             with self.subTest(name=name):
                 module = self.modules.pop(key)
@@ -232,6 +233,25 @@ class LinuxEntryGuiTests(unittest.TestCase):
         # A present module without its entry point is incomplete too.
         self.modules["shadowplayer_worker.app.native_visual"] = SimpleNamespace(NativeVisual=None)
         self.assertFalse(self.entry._native_engine_is_ready(self.importer))
+
+    # OpenAI-Codex_PackDirection: Check the entry point without dispatching input.
+    def test_direction_entry_must_be_callable_without_being_invoked(self):
+        key = "shadowplayer_worker.app.native_direction"
+        dispatch = Mock(side_effect=AssertionError("direction dispatch must not run"))
+        for name, module in (
+            ("missing", None),
+            ("absent entry", SimpleNamespace()),
+            ("non-callable", SimpleNamespace(dispatch_direction=True)),
+            ("callable", SimpleNamespace(dispatch_direction=dispatch)),
+        ):
+            with self.subTest(name=name):
+                if module is None:
+                    self.modules.pop(key, None)
+                else:
+                    self.modules[key] = module
+                self.assertIs(self.entry._native_engine_is_ready(self.importer), name == "callable")
+                self.assertEqual(self._check(), _COMMIT if name == "callable" else None)
+                dispatch.assert_not_called()
 
     def test_native_notice_has_a_separate_limit_without_relaxing_other_notices(self):
         # OpenAI-Codex_native111_package_contract: use an unpatched entry for real file checks.

@@ -16,12 +16,46 @@ import time
 import unittest
 
 
-# Fixed child program. The sole argument locates the checkout's Python package
-# because isolated mode ignores PYTHONPATH. No protocol data is evaluated.
+# Fixed child program. The only argument locates the checkout's Python package
+# because isolated mode ignores PYTHONPATH. Protocol data is never evaluated.
 _CHILD = r"""
+import os
 import sys
-sys.path.insert(0, sys.argv[1])
-from shadowplayer_worker.app.native_direction import _direction_checkpoint
+
+def diagnostic(code):
+    stream = sys.stdout.buffer
+    stream.write(("!sp-test-" + code + "\n").encode("ascii"))
+    stream.flush()
+
+_ALLOWED = (
+    "pipe_type", "pipe_info", "pipe_instance", "pipe_mode",
+    "pipe_server_pid", "pipe_client_pid", "pipe_parent",
+)
+
+try:
+    if sys.platform == "win32":
+        import msvcrt
+        msvcrt.setmode(0, os.O_BINARY)
+        msvcrt.setmode(1, os.O_BINARY)
+    sys.path.insert(0, sys.argv[1])
+    from shadowplayer_worker.app.native_direction import (
+        _checkpoint_pipes, _direction_checkpoint,
+    )
+except Exception:
+    diagnostic("setup_failed")
+    sys.exit(1)
+
+if sys.platform == "win32":
+    try:
+        _checkpoint_pipes()
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        if type(code) is not str and len(exc.args) == 1:
+            code = exc.args[0]
+        if type(code) is not str or code not in _ALLOWED:
+            code = "pipe_failed"
+        diagnostic(code)
+        sys.exit(1)
 
 def report(stage, accepted):
     stream = sys.stdout.buffer
@@ -34,6 +68,18 @@ if focus:
     press = _direction_checkpoint("press")
     report("press", press)
 """
+
+_DIAGNOSTICS = {
+    b"!sp-test-pipe_type\n": "pipe type rejected",
+    b"!sp-test-pipe_info\n": "pipe information rejected",
+    b"!sp-test-pipe_instance\n": "pipe instance rejected",
+    b"!sp-test-pipe_mode\n": "pipe mode rejected",
+    b"!sp-test-pipe_server_pid\n": "pipe server endpoint rejected",
+    b"!sp-test-pipe_client_pid\n": "pipe client endpoint rejected",
+    b"!sp-test-pipe_parent\n": "pipe parent identity rejected",
+    b"!sp-test-pipe_failed\n": "pipe setup failed",
+    b"!sp-test-setup_failed\n": "checkpoint child setup failed",
+}
 
 _MARKERS = {
     "focus": b"!sp-direction-focus-v1\n",
@@ -86,8 +132,12 @@ class NativeCheckpointPipeTests(unittest.TestCase):
                 line = lines.get(timeout=remaining())
             except queue.Empty:
                 self.fail("Timed out reading checkpoint protocol")
-            # Do not include arbitrary child output in failure messages.
-            self.assertTrue(line == expected, "Unexpected checkpoint protocol line")
+            # Only exact, fixed diagnostic lines may appear in failure output.
+            if line != expected:
+                category = _DIAGNOSTICS.get(line)
+                if category is None and line in (b"focus:stop\n", b"press:stop\n"):
+                    category = "checkpoint stopped before expected marker"
+                self.fail(category or "Unexpected checkpoint protocol line")
 
         def send(reply):
             written = []

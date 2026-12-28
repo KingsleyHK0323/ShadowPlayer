@@ -1,4 +1,5 @@
 //! Native profile and update consent controller. OpenAI-Codex_Prefs.
+//! OpenAI-Codex_UpdateController
 
 use crate::messages::{self, tr};
 use crate::worker::Worker;
@@ -12,6 +13,10 @@ use std::time::{Duration, Instant};
 
 const IDLE: Duration = Duration::from_secs(60);
 const RELEASE_ROOT: &str = "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/";
+const RELEASES_PAGE: &str = "https://github.com/KingsleyHK0323/ShadowPlayer/releases";
+const INSTALLED_VERSION: &str = env!("CARGO_PKG_VERSION");
+// This desktop build is the Snapshot channel. A stable promotion may share its version.
+const INSTALLED_SNAPSHOT: bool = true;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Pending {
@@ -23,7 +28,7 @@ enum Pending {
 #[derive(Clone, Copy, PartialEq)]
 enum LocalIntent { Prompt, RevokeUpdates, Preferences(bool, i32) }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct ProfileStamp {
     directory: PathBuf,
     identity: Option<(u64, u64)>,
@@ -41,17 +46,19 @@ struct Recheck {
     stamp: ProfileStamp,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct Offer {
     version: String,
     url: String,
     sha256: String,
     bytes: u64,
+    manual_only: bool,
 }
 
 #[derive(Default, PartialEq)]
 struct Published {
     ready: bool, accepted: bool, reset: bool, updates: bool, remember: bool,
-    available: bool, downloaded: bool, lang: i32, status: SharedString, info: SharedString,
+    available: bool, downloaded: bool, manual: bool, lang: i32, status: SharedString, info: SharedString,
 }
 
 #[derive(Default)]
@@ -75,6 +82,12 @@ pub struct Profile {
     prompt_guard: Option<Recheck>,
     published: Option<Published>,
     offer: Option<Offer>,
+    offer_auto: bool,
+    prompt_offer: Option<Offer>,
+    update_binding: Option<Offer>,
+    verified_offer: Option<Offer>,
+    check_stamp: Option<ProfileStamp>,
+    offer_stamp: Option<ProfileStamp>,
     pub ready: bool,
     pub reset: bool,
     pub accepted: bool,
@@ -365,24 +378,74 @@ fn update_version(text: &str) -> Option<(u32, u32, u32)> {
     Some(version)
 }
 
-fn parse_offer(value: &Value) -> Option<Offer> {
+// The URL determines the channel. Only a newer version or a stable promotion is eligible.
+fn newer_version(installed: &str, installed_snapshot: bool, offered: &str, offered_snapshot: bool) -> bool {
+    let (Some(current), Some(next)) = (update_version(installed), update_version(offered)) else { return false };
+    next > current || (next == current && installed_snapshot && !offered_snapshot)
+}
+
+fn parse_offer_for(value: &Value, windows: bool, installed: &str, installed_snapshot: bool) -> Option<Offer> {
+    let manual = match value.get("manual_only") {
+        None => false,
+        Some(Value::Bool(true)) if !windows => true,
+        _ => return None,
+    };
+    if !fields(value, if manual { 6 } else { 5 }) || exact_bool(value, "available") != Some(true) {
+        return None;
+    }
     let version = value.get("version")?.as_str()?;
     let url = value.get("url")?.as_str()?;
     let sha = value.get("sha256")?.as_str()?;
     let bytes = value.get("bytes")?.as_u64()?;
-    let parsed = update_version(version)?;
-    let suffix = if cfg!(target_os = "windows") { "_x64-setup.exe" }
-        else if cfg!(target_os = "linux") { "_amd64.deb" } else { return None; };
+    let suffix = if windows { "_x64-setup.exe" } else { "_amd64.deb" };
     let name = format!("ShadowPlayer_{version}{suffix}");
     let snapshot = format!("{RELEASE_ROOT}Snapshot-v{version}/{name}");
     let release = format!("{RELEASE_ROOT}v{version}/{name}");
-    if parsed < (1, 1, 1) || (parsed == (1, 1, 1) && url != release)
-        || (url != snapshot && url != release) || sha.len() != 64
-        || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) || bytes == 0
-        || bytes > 1024 * 1024 * 1024 {
+    let is_snapshot = url == snapshot;
+    if (!is_snapshot && url != release) || !newer_version(installed, installed_snapshot, version, is_snapshot)
+        || sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || bytes == 0 || bytes > 1024 * 1024 * 1024 {
         return None;
     }
-    Some(Offer { version: version.into(), url: url.into(), sha256: sha.to_ascii_lowercase(), bytes })
+    Some(Offer { version: version.into(), url: url.into(), sha256: sha.to_ascii_lowercase(), bytes, manual_only: manual })
+}
+
+fn parse_offer(value: &Value) -> Option<Offer> {
+    if !cfg!(any(target_os = "windows", target_os = "linux")) { return None; }
+    parse_offer_for(value, cfg!(target_os = "windows"), INSTALLED_VERSION, INSTALLED_SNAPSHOT)
+}
+
+fn empty_check(value: &Value) -> bool {
+    fields(value, 5) && exact_bool(value, "available") == Some(false)
+        && value.get("version").and_then(Value::as_str) == Some("")
+        && value.get("url").and_then(Value::as_str) == Some("")
+        && value.get("sha256").and_then(Value::as_str) == Some("")
+        && value.get("bytes").and_then(Value::as_u64) == Some(0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownloadResult { Verified, Manual, Invalid }
+
+fn download_result(value: &Value, offer: &Offer, linux: bool) -> DownloadResult {
+    if offer.manual_only || value.get("sha256").and_then(Value::as_str) != Some(offer.sha256.as_str()) {
+        return DownloadResult::Invalid;
+    }
+    match (exact_bool(value, "downloaded"), value.get("manual_only")) {
+        (Some(true), None) if fields(value, 2) => DownloadResult::Verified,
+        (Some(false), Some(Value::Bool(true))) if linux && fields(value, 3) => DownloadResult::Manual,
+        _ => DownloadResult::Invalid,
+    }
+}
+
+// Only an untouched, authorized automatic check or offer may cross into Settings.
+fn carry_auto(page: i32, pending: bool, offered: bool, permitted: bool, untouched: bool, fresh: bool) -> bool {
+    page != 6 && (pending || offered) && permitted && untouched && fresh
+}
+
+// Reject a late reply before poll can refresh the session timestamp.
+fn update_pending_expired(pending: Option<(u64, Pending)>, elapsed: Option<Duration>) -> bool {
+    matches!(pending, Some((_, Pending::Check | Pending::AutoCheck | Pending::Download | Pending::Install)))
+        && elapsed.is_none_or(|time| time >= IDLE)
 }
 
 impl Profile {
@@ -415,13 +478,15 @@ impl Profile {
     }
 
     fn publish(&mut self, ui: &DeskWindow) {
-        let info: SharedString = self.offer.as_ref().map(|offer|
-            format!("{}\n{} · {} bytes\nSHA-256 {}", offer.url, offer.version, offer.bytes, offer.sha256)
-        ).unwrap_or_default().as_str().into();
+        let info: SharedString = self.offer.as_ref().map(|offer| {
+            let manual = if offer.manual_only { format!("\n{RELEASES_PAGE}") } else { String::new() };
+            format!("{}\n{} · {} bytes\nSHA-256 {}{}", offer.url, offer.version, offer.bytes, offer.sha256, manual)
+        }).unwrap_or_default().as_str().into();
         let state = Published {
             ready: self.ready, accepted: self.ready && self.accepted && !self.reset,
             reset: self.reset, updates: self.updates && self.accepted && !self.read_only,
             remember: self.remember, available: self.available, downloaded: self.downloaded,
+            manual: self.offer.as_ref().is_some_and(|offer| offer.manual_only),
             lang: self.lang, status: self.status.clone(), info,
         };
         let old = self.published.as_ref();
@@ -432,6 +497,7 @@ impl Profile {
         if old.map_or(true, |x| x.updates != state.updates) { desk.set_check_updates(state.updates); }
         if old.map_or(true, |x| x.remember != state.remember) { desk.set_remember_preferences(state.remember); }
         if old.map_or(true, |x| x.available != state.available) { desk.set_has_update(state.available); }
+        if old.map_or(true, |x| x.manual != state.manual) { desk.set_manual_update(state.manual); }
         if old.map_or(true, |x| x.downloaded != state.downloaded) { desk.set_downloaded(state.downloaded); }
         if old.map_or(true, |x| x.info != state.info) { desk.set_update_info(state.info.clone()); }
         if old.map_or(true, |x| x.lang != state.lang) {
@@ -446,6 +512,21 @@ impl Profile {
             }
         }
         self.published = Some(state);
+    }
+
+    fn manual_notice(&mut self) {
+        self.status = tr(self.lang, "Download this update manually from the official Releases page and verify the checksum.",
+            "Download this update manually from the official Releases page and verify the checksum.",
+            "請從官方發行頁手動下載此更新並核對校驗碼。", "請從官方發行頁手動下載此更新並核對校驗碼。",
+            "请从官方发布页面手动下载此更新并核对校验和。");
+    }
+
+    fn auto_permitted(&self) -> bool {
+        self.ready && self.accepted && !self.reset && !self.read_only && self.updates
+    }
+
+    fn offer_current(&self) -> bool {
+        self.offer.is_some() && self.offer_stamp.as_ref().is_some_and(|stamp| self.stamp().as_ref() == Some(stamp))
     }
 
     fn fail(&mut self) {
@@ -476,6 +557,8 @@ impl Profile {
 
     fn prompt(&mut self, ui: &DeskWindow, op: &str, value: &str,
               title: SharedString, detail: SharedString, label: SharedString) {
+        self.offer_auto = false;
+        self.prompt_offer = None;
         self.prompted = Some((op.into(), value.into(), title.clone(), detail.clone()));
         let desk = ui.global::<Desk>();
         desk.set_prompt(title);
@@ -613,6 +696,12 @@ impl Profile {
         if !["reset", "accept", "forget", "updates", "check", "download",
             "install", "preferences", "language", "profile_check"].contains(&op) {
             return false;
+        }
+        // Manual actions supersede an untouched automatic check without reusing its reply.
+        if !confirmed && op != "language" && matches!(self.pending, Some((_, Pending::AutoCheck))) {
+            self.clear_own_prompt(ui);
+            self.retire_worker();
+            self.auto_checked = true;
         }
         // A revocation cancels in-flight work before any new local revalidation.
         if !confirmed && ((op == "updates" && value == "false") || op == "forget")
@@ -788,9 +877,7 @@ impl Profile {
                     tr(self.lang, "Forget", "Forget", "忘記", "忘記", "忘记"));
             } else if self.confirm_matches(op, value) {
                 self.session_accepted = false;
-                self.offer = None;
-                self.available = false;
-                self.downloaded = false;
+                self.clear_offer();
                 self.submit(Pending::Forget, "profile_forget", json!({"confirmed": true}));
             }
             return true;
@@ -810,11 +897,7 @@ impl Profile {
                         "ShadowPlayer 会在启动时连接项目的 GitHub 发布服务。"),
                     tr(self.lang, "Enable", "Enable", "啟用", "啟用", "启用"));
             } else if !enabled || self.confirm_matches(op, value) {
-                if !enabled {
-                    self.offer = None;
-                    self.available = false;
-                    self.downloaded = false;
-                }
+                if !enabled { self.clear_offer(); }
                 self.submit(Pending::Updates, "profile_updates", json!({"enabled": enabled}));
             }
             return true;
@@ -825,24 +908,28 @@ impl Profile {
         }
         if op == "check" {
             if !confirmed {
+                self.clear_offer();
                 self.prompt(ui, op, value,
                     tr(self.lang, "Check for updates?", "Check for updates?",
                         "檢查更新？", "檢查更新？", "检查更新？"),
                     "https://github.com/KingsleyHK0323/ShadowPlayer/releases".into(),
                     tr(self.lang, "Check", "Check", "檢查", "檢查", "检查"));
             } else if self.confirm_matches(op, value) {
-                self.offer = None;
-                self.available = false;
-                self.downloaded = false;
+                self.clear_offer();
                 self.status = SharedString::default();
-                self.submit(Pending::Check, "update_check", json!({"consent": true}));
+                let Some(stamp) = self.stamp() else { self.fail(); return true; };
+                if self.submit(Pending::Check, "update_check", json!({"consent": true})) {
+                    self.check_stamp = Some(stamp);
+                }
             }
             return true;
         }
-        let Some(offer) = self.offer.as_ref() else {
+        let Some(offer) = self.offer.clone() else {
             self.fail(); return true;
         };
-        if op == "install" && !self.downloaded {
+        if !self.offer_current() { self.clear_offer(); self.fail(); return true; }
+        if offer.manual_only { self.manual_notice(); return true; }
+        if op == "install" && (!self.downloaded || self.verified_offer.as_ref() != Some(&offer)) {
             self.fail(); return true;
         }
         let detail: SharedString = format!("{}\n{} · {} bytes\nSHA-256 {}",
@@ -858,13 +945,18 @@ impl Profile {
                  tr(self.lang, "Install", "Install", "安裝", "安裝", "安装"))
             };
             self.prompt(ui, op, value, title, detail, label);
-        } else if self.confirm_matches(op, value) {
-            if op == "download" {
-                self.downloaded = false;
-                self.submit(Pending::Download, "update_download", json!({"consent": true}));
-            } else {
-                self.submit(Pending::Install, "update_install", json!({"consent": true}));
+            self.prompt_offer = Some(offer);
+        } else {
+            let bound = self.prompt_offer.take();
+            if !self.confirm_matches(op, value) || bound.as_ref() != Some(&offer) {
+                self.fail(); return true;
             }
+            let (kind, request) = if op == "download" {
+                self.downloaded = false;
+                self.verified_offer = None;
+                (Pending::Download, "update_download")
+            } else { (Pending::Install, "update_install") };
+            if self.submit(kind, request, json!({"consent": true})) { self.update_binding = Some(offer); }
         }
         true
     }
@@ -875,6 +967,24 @@ impl Profile {
     }
 
     fn tick_inner(&mut self, ui: &DeskWindow) {
+        // Never consume an expired update reply. A submitted install may already have started.
+        let automatic = matches!(self.pending, Some((_, Pending::AutoCheck)));
+        if update_pending_expired(self.pending, self.last.map(|time| time.elapsed()))
+            || (automatic && (!self.auto_permitted() || self.check_stamp.is_none()))
+        {
+            self.retire_worker();
+            if !automatic { self.fail(); }
+            return;
+        }
+        if self.prompted.is_some() && self.recheck.is_none() && self.prompt_guard.is_none() {
+            let desk = ui.global::<Desk>();
+            let own = self.prompted.as_ref().is_some_and(|(_, _, title, detail)|
+                desk.get_confirming() && desk.get_prompt() == *title && desk.get_prompt_detail() == *detail);
+            if !own {
+                self.prompted = None;
+                if self.prompt_offer.is_some() { self.clear_offer(); }
+            }
+        }
         if self.prompt_guard.is_some() {
             let desk = ui.global::<Desk>();
             let own = self.prompted.as_ref().is_some_and(|(_, _, title, detail)|
@@ -894,7 +1004,9 @@ impl Profile {
             };
             self.last = Some(Instant::now());
             if reply.id != id {
-                self.invalidate(ui); self.fail(); return;
+                if kind == Pending::AutoCheck { self.retire_worker(); }
+                else { self.invalidate(ui); self.fail(); }
+                return;
             }
             let Ok(value) = reply.result else {
                 if matches!(kind, Pending::Check | Pending::AutoCheck | Pending::Download | Pending::Install) {
@@ -948,7 +1060,11 @@ impl Profile {
                             if initial && self.accepted && self.updates && !self.read_only
                                 && !self.auto_checked && self.pending.is_none() {
                                 self.auto_checked = true;
-                                self.submit(Pending::AutoCheck, "update_check_auto", json!({"consent": true}));
+                                if let Some(stamp) = self.stamp() {
+                                    if self.submit(Pending::AutoCheck, "update_check_auto", json!({"consent": true})) {
+                                        self.check_stamp = Some(stamp);
+                                    }
+                                }
                             }
                         }
                         Pending::Accept => {
@@ -976,32 +1092,56 @@ impl Profile {
                     self.refresh(ui);
                 }
                 Pending::Check | Pending::AutoCheck => {
+                    let stamp = self.check_stamp.take();
                     self.clear_offer();
-                    match exact_bool(&value, "available") {
-                        Some(true) => {
-                            self.offer = parse_offer(&value);
-                            self.available = self.offer.is_some();
-                            if !self.available { self.fail(); }
-                        }
-                        Some(false) if kind == Pending::Check => {
+                    let current = stamp.as_ref().is_some_and(|stamp| self.stamp().as_ref() == Some(stamp))
+                        && (kind != Pending::AutoCheck || self.auto_permitted());
+                    if !current {
+                        if kind == Pending::Check { self.fail(); }
+                        return;
+                    }
+                    if exact_bool(&value, "available") == Some(true) {
+                        if let Some(offer) = parse_offer(&value) {
+                            let manual = offer.manual_only;
+                            self.offer = Some(offer);
+                            self.offer_stamp = stamp;
+                            self.available = true;
+                            self.offer_auto = kind == Pending::AutoCheck;
+                            if manual && kind == Pending::Check { self.manual_notice(); }
+                        } else if kind == Pending::Check { self.fail(); }
+                    } else if empty_check(&value) {
+                        if kind == Pending::Check {
                             self.status = tr(self.lang, "No updates are available.", "No updates are available.",
                                 "目前沒有可用更新。", "目前沒有可用更新。", "目前没有可用更新。");
                         }
-                        Some(false) => {}
-                        None if kind == Pending::AutoCheck => {}
-                        None => self.fail(),
-                    }
+                    } else if kind == Pending::Check { self.fail(); }
                 }
                 Pending::Download => {
-                    let valid = self.offer.as_ref().map_or(false, |offer|
-                        exact_bool(&value, "downloaded") == Some(true)
-                        && value.get("sha256").and_then(Value::as_str)
-                            .map_or(false, |hash| hash.eq_ignore_ascii_case(&offer.sha256)));
-                    self.downloaded = valid;
-                    if !valid { self.clear_offer(); self.fail(); }
+                    let binding = self.update_binding.take();
+                    let valid = self.offer_current() && binding.as_ref().is_some_and(|b| self.offer.as_ref() == Some(b));
+                    let result = if valid {
+                        download_result(&value, binding.as_ref().unwrap(), cfg!(target_os = "linux"))
+                    } else { DownloadResult::Invalid };
+                    match result {
+                        DownloadResult::Verified => {
+                            self.downloaded = true;
+                            self.verified_offer = binding;
+                        }
+                        DownloadResult::Manual => {
+                            self.downloaded = false;
+                            self.verified_offer = None;
+                            if let Some(offer) = self.offer.as_mut() { offer.manual_only = true; }
+                            self.manual_notice();
+                        }
+                        DownloadResult::Invalid => { self.clear_offer(); self.fail(); }
+                    }
                 }
                 Pending::Install => {
-                    if exact_bool(&value, "started") != Some(true) { self.fail(); }
+                    let binding = self.update_binding.take();
+                    let valid = self.offer_current() && binding.as_ref().is_some_and(|b|
+                        self.offer.as_ref() == Some(b) && self.verified_offer.as_ref() == Some(b))
+                        && fields(&value, 1) && exact_bool(&value, "started") == Some(true);
+                    if !valid { self.fail(); }
                     self.clear_offer();
                 }
             }
@@ -1032,7 +1172,13 @@ impl Profile {
     }
 
     fn clear_offer(&mut self) {
+        self.check_stamp = None;
+        self.offer_stamp = None;
         self.offer = None;
+        self.offer_auto = false;
+        self.prompt_offer = None;
+        self.update_binding = None;
+        self.verified_offer = None;
         self.available = false;
         self.downloaded = false;
     }
@@ -1070,15 +1216,26 @@ impl Profile {
 
     /// Called by the shell before changing pages, including rapid page round trips.
     pub fn page_changed(&mut self, ui: &DeskWindow) {
+        let auto_pending = matches!(self.pending, Some((_, Pending::AutoCheck)));
+        let untouched = self.recheck.is_none() && self.prompt_guard.is_none() && self.prompted.is_none()
+            && self.update_binding.is_none() && !self.downloaded;
+        let fresh = self.last.is_some_and(|time| time.elapsed() < IDLE);
+        if carry_auto(ui.global::<Desk>().get_page(), auto_pending, self.offer_auto,
+            self.auto_permitted(), untouched, fresh) {
+            return;
+        }
         if self.recheck.is_some() || self.prompt_guard.is_some() || self.prompted.is_some()
             || self.offer.is_some()
             || matches!(self.pending, Some((_, Pending::Check | Pending::AutoCheck | Pending::Download | Pending::Install))) {
+            let automatic = auto_pending || self.offer_auto;
             self.clear_own_prompt(ui);
             self.retire_worker();
-            self.status = tr(self.lang, "The pending action was canceled after leaving the page.",
-                "The pending action was canceled after leaving the page.",
-                "已離開頁面，待處理操作已取消。", "已離開頁面，待處理操作已取消。",
-                "已离开页面，待处理操作已取消。");
+            if !automatic {
+                self.status = tr(self.lang, "The pending action was canceled after leaving the page.",
+                    "The pending action was canceled after leaving the page.",
+                    "已離開頁面，待處理操作已取消。", "已離開頁面，待處理操作已取消。",
+                    "已离开页面，待处理操作已取消。");
+            }
             self.publish(ui);
         }
     }
@@ -1229,6 +1386,124 @@ mod tests {
     }
 
     #[test]
+    fn automatic_checks_only_carry_untouched_and_authorized_into_settings() {
+        for page in [0, 1, 5, 7] {
+            assert!(carry_auto(page, true, false, true, true, true));
+            assert!(carry_auto(page, false, true, true, true, true));
+            assert!(!carry_auto(page, false, false, true, true, true));
+            assert!(!carry_auto(page, true, false, false, true, true));
+            assert!(!carry_auto(page, true, false, true, false, true));
+            assert!(!carry_auto(page, false, true, true, true, false));
+        }
+        assert!(!carry_auto(6, true, true, true, true, true));
+        let mut profile = Profile { ready: true, accepted: true, updates: true, ..Profile::default() };
+        assert!(profile.auto_permitted());
+        profile.updates = false;
+        assert!(!profile.auto_permitted());
+        profile.updates = true;
+        profile.accepted = false;
+        assert!(!profile.auto_permitted());
+        profile.accepted = true;
+        profile.read_only = true;
+        assert!(!profile.auto_permitted());
+        profile.read_only = false;
+        profile.reset = true;
+        assert!(!profile.auto_permitted());
+    }
+
+    #[test]
+    fn clearing_an_offer_discards_all_confirmation_and_download_bindings() {
+        let value = json!({"available": true, "version": "1.1.2",
+            "url": format!("{RELEASE_ROOT}Snapshot-v1.1.2/ShadowPlayer_1.1.2_amd64.deb"),
+            "sha256": "a".repeat(64), "bytes": 42});
+        let offer = parse_offer_for(&value, false, "1.1.1", true).unwrap();
+        let stamp = ProfileStamp { directory: PathBuf::from("profile"), identity: Some((1, 2)),
+            updates: true, remember: true, session: false, persisted: true, state: "original".into() };
+        let mut profile = Profile { ready: true, accepted: true, updates: false,
+            offer: Some(offer.clone()), offer_auto: true, available: true, downloaded: true,
+            offer_stamp: Some(stamp.clone()), check_stamp: Some(stamp),
+            prompt_offer: Some(offer.clone()), update_binding: Some(offer.clone()),
+            verified_offer: Some(offer), ..Profile::default() };
+        profile.clear_offer();
+        assert!(profile.offer.is_none() && profile.offer_stamp.is_none() && profile.check_stamp.is_none());
+        assert!(profile.prompt_offer.is_none() && profile.update_binding.is_none() && profile.verified_offer.is_none());
+        assert!(!profile.offer_auto && !profile.available && !profile.downloaded);
+        assert!(!profile.auto_permitted());
+        assert!(profile.accepted);
+    }
+
+    #[test]
+    fn expired_update_replies_cannot_refresh_the_session() {
+        for kind in [Pending::Check, Pending::AutoCheck, Pending::Download, Pending::Install] {
+            let pending = Some((1, kind));
+            assert!(!update_pending_expired(pending, Some(IDLE - Duration::from_millis(1))));
+            assert!(update_pending_expired(pending, Some(IDLE)));
+            assert!(update_pending_expired(pending, Some(IDLE + Duration::from_millis(1))));
+            assert!(update_pending_expired(pending, None));
+        }
+        assert!(!update_pending_expired(Some((1, Pending::Profile)), None));
+        assert!(!update_pending_expired(None, None));
+    }
+
+    #[test]
+    fn only_newer_versions_or_a_same_version_stable_promotion_are_eligible() {
+        for windows in [false, true] {
+            let suffix = if windows { "_x64-setup.exe" } else { "_amd64.deb" };
+            let offer = |version: &str, snapshot: bool| json!({
+                "available": true, "version": version,
+                "url": format!("{}{}{}/ShadowPlayer_{version}{suffix}", RELEASE_ROOT,
+                    if snapshot { "Snapshot-v" } else { "v" }, version),
+                "sha256": "a".repeat(64), "bytes": 42
+            });
+            for (version, snapshot, allowed) in [
+                ("1.1.0", false, false), ("1.1.1", true, false), ("1.1.1", false, true),
+                ("1.1.2", true, true), ("2.0.0", false, true), ("01.1.2", true, false),
+            ] {
+                let value = offer(version, snapshot);
+                assert_eq!(parse_offer_for(&value, windows, "1.1.1", true).is_some(), allowed);
+            }
+            assert!(parse_offer_for(&offer("1.1.1", false), windows, "1.1.1", false).is_none());
+            assert!(parse_offer_for(&offer("1.1.0", false), windows, "1.1.1", false).is_none());
+            assert!(parse_offer_for(&offer("1.1.2", true), windows, "1.1.1", false).is_some());
+        }
+    }
+
+    #[test]
+    fn manual_only_and_download_replies_are_exact_and_platform_scoped() {
+        let value = json!({"available": true, "version": "1.1.2",
+            "url": format!("{RELEASE_ROOT}Snapshot-v1.1.2/ShadowPlayer_1.1.2_amd64.deb"),
+            "sha256": "a".repeat(64), "bytes": 42, "manual_only": true});
+        let manual = parse_offer_for(&value, false, "1.1.1", true).unwrap();
+        assert!(manual.manual_only);
+        assert!(parse_offer_for(&value, true, "1.1.1", true).is_none());
+        for invalid in [json!(false), json!(1), Value::Null, json!("true")] {
+            let mut changed = value.clone();
+            changed["manual_only"] = invalid;
+            assert!(parse_offer_for(&changed, false, "1.1.1", true).is_none());
+        }
+        let mut regular = value.clone();
+        regular.as_object_mut().unwrap().remove("manual_only");
+        let offer = parse_offer_for(&regular, false, "1.1.1", true).unwrap();
+        let verified = json!({"downloaded": true, "sha256": "a".repeat(64)});
+        let switched = json!({"downloaded": false, "sha256": "a".repeat(64), "manual_only": true});
+        assert_eq!(download_result(&verified, &offer, true), DownloadResult::Verified);
+        assert_eq!(download_result(&switched, &offer, true), DownloadResult::Manual);
+        assert_eq!(download_result(&switched, &offer, false), DownloadResult::Invalid);
+        assert_eq!(download_result(&verified, &manual, true), DownloadResult::Invalid);
+        let mut wrong = switched.clone();
+        wrong["sha256"] = json!("b".repeat(64));
+        assert_eq!(download_result(&wrong, &offer, true), DownloadResult::Invalid);
+        wrong = switched;
+        wrong["path"] = json!("/untrusted");
+        assert_eq!(download_result(&wrong, &offer, true), DownloadResult::Invalid);
+        let none = json!({"available": false, "version": "", "url": "", "sha256": "", "bytes": 0});
+        assert!(empty_check(&none));
+        let mut malformed = none;
+        malformed["bytes"] = json!(1);
+        assert!(!empty_check(&malformed));
+    }
+
+    #[test]
     fn update_versions_are_canonical_and_bounded() {
         assert_eq!(update_version("1.1.1"), Some((1, 1, 1)));
         for version in ["01.1.1", "1.1", "1.1.1.0", "1.1000.0", "1.1.10000", "1.1.-1"] {
@@ -1240,7 +1515,7 @@ mod tests {
     fn offers_require_the_project_release_source_and_complete_digest() {
         let suffix = if cfg!(target_os = "windows") { "_x64-setup.exe" } else { "_amd64.deb" };
         let valid = json!({
-            "version": "1.1.2", "url": format!("{}Snapshot-v1.1.2/ShadowPlayer_1.1.2{suffix}", RELEASE_ROOT),
+            "available": true, "version": "1.1.2", "url": format!("{}Snapshot-v1.1.2/ShadowPlayer_1.1.2{suffix}", RELEASE_ROOT),
             "sha256": "a".repeat(64), "bytes": 42
         });
         assert!(parse_offer(&valid).is_some());

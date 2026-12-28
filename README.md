@@ -103,6 +103,14 @@ Workspace edits remain drafts until saved. Save or discard them before switching
 
 The hosted native journey uses synthetic actions. It cannot establish human usability, physical-device or external-game compatibility, or 360 Hz performance. Package and acceptance results remain unverified. <!-- OpenAI-Codex_native111_learning_docs -->
 
+### Workspace copies and updates
+
+In the candidate's workspace, save or discard the current file or record draft before choosing **Reload file from disk**. Confirm the reload to read the selected file again. If it fails, keep a copy of any retained draft before reopening the folder.
+
+To copy data, choose **Import copy** or **Export copy** and enter a local absolute source or destination path as requested. Import accepts a file or folder; export asks for the destination folder for the selected item. Choose **Preview copy plan** and check the full source, destination, file count and size. Previewing copies nothing. Choose **Cancel copy plan** to change the selection or paths, or confirm **Copy items** to proceed. If the plan is stale, cancel and preview again. If a write or copy outcome is unknown, reopen the workspace and inspect the destination before trying again. Do not reuse an old confirmation or blindly repeat an unfinished operation.
+
+In **Settings**, allow automatic update checks only if you want them, or choose **Check for updates now** for a manual check. An available update can be reviewed from Home through **Review in Settings**. Check the version, source and SHA-256 before confirming a download. Installation requires a separate confirmation. If Linux reports that manual download is required, copy the official Releases address and open it yourself. Verify the version and SHA-256 before installing the matching package. Keep any downloaded file unopened if you decline installation. <!-- OpenAI-Codex_native111_docs_i -->
+
 ### Visual labels in Game Monitor
 
 For the unpublished 1.1.1 candidate, use a visible area you have permission to capture. Visual labels use local numeric features and your confirmed labels. They do not request AI services or send game input.

@@ -1,3 +1,4 @@
+// OpenAI-Codex_UpdateView
 import { Desk } from "state.slint";
 
 // Shared controls keep keyboard focus and selection independently visible.
@@ -132,6 +133,14 @@ export component HomePage inherits Rectangle {
         width: parent.width - 24px;
         height: self.preferred-height;
         spacing: 8px;
+        // An available update is reviewed in Settings without starting a download.
+        if Desk.has-update : HomeStep {
+            heading: Desk.tx("Update available", "Update available", "有新版", "有新版", "有新版本");
+            description: Desk.tx("Open Settings to review the version and source.", "Open Settings to review the version and source.", "前往設定查看版本與來源。", "前往設定查看版本與來源。", "前往设置查看版本和来源。");
+            button-caption: Desk.tx("Review in Settings", "Review in Settings", "前往設定查看", "前往設定查看", "前往设置查看");
+            destination: "6";
+            primary: true;
+        }
         Text {
             text: Desk.tx("Quick start · about 5 minutes", "Quick start · about 5 minutes", "快速體驗 · 約五分鐘", "快速體驗 · 約五分鐘", "快速体验 · 约五分钟");
             color: #eef5fa;

@@ -7,6 +7,7 @@ import { WorkspacePage } from "workspace.slint";
 import { SettingsPage } from "settings.slint";
 import { ConsentPage } from "consent.slint";
 export { Desk }
+// OpenAI-Codex_FocusRestore
 
 component PageLinks inherits Rectangle {
     in property <int> item;
@@ -308,21 +309,32 @@ export component DeskWindow inherits Window {
     property <int> status-page: Desk.page;
     property <bool> status-profile-ready: Desk.profile-ready;
     property <bool> status-reset-required: Desk.reset-required;
+    // The shell outlives the consent, page and detail controls that can lose focus.
+    function restore-shell-focus() {
+        if (!Desk.confirming) { shell_focus.focus(); }
+    }
     function dismiss-status-on-context-change() {
         if (root.status-open) {
             root.status-open = false;
-            if (!Desk.confirming) { shell_focus.focus(); }
+            root.restore-shell-focus();
         }
     }
-    changed status-profile-ready => { root.dismiss-status-on-context-change(); }
-    changed status-reset-required => { root.dismiss-status-on-context-change(); }
-    changed workspace-allowed => { root.dismiss-status-on-context-change(); }
+    changed status-profile-ready => {
+        root.dismiss-status-on-context-change();
+        if (!root.workspace-allowed) { root.restore-shell-focus(); }
+    }
+    changed status-reset-required => {
+        root.dismiss-status-on-context-change();
+        if (!root.workspace-allowed) { root.restore-shell-focus(); }
+    }
+    changed workspace-allowed => {
+        root.dismiss-status-on-context-change();
+        root.restore-shell-focus();
+    }
     property <string> status-line: Desk.busy ? Desk.tx("Please wait", "Please wait", "請稍候", "請稍候", "请稍候") + " · " + Desk.status : Desk.status;
     changed status-page => {
-        if (root.status-open) {
-            root.status-open = false;
-            if (!Desk.confirming) { shell_focus.focus(); }
-        }
+        root.dismiss-status-on-context-change();
+        root.restore-shell-focus();
     }
     function close-status() {
         root.status-open = false;
@@ -339,19 +351,21 @@ export component DeskWindow inherits Window {
     property <bool> workspace-allowed: Desk.consented && !Desk.reset-required;
     changed confirming => {
         if (root.confirming) { language_open = false; root.status-open = false; }
-        else { shell_focus.focus(); }
+        else { root.restore-shell-focus(); }
     }
     shell_focus := FocusScope {
         width: parent.width;
         height: parent.height;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
-                if (Desk.confirming) {
-                    Desk.action("confirm", "no");
-                } else if (!Desk.consented) {
-                    Desk.action("decline", "");
-                } else {
-                    Desk.action("stop", "");
+                if (!event.repeat) {
+                    if (Desk.confirming) {
+                        Desk.action("confirm", "no");
+                    } else if (!root.workspace-allowed) {
+                        Desk.action("decline", "");
+                    } else {
+                        Desk.action("stop", "");
+                    }
                 }
                 return accept;
             }
@@ -386,7 +400,10 @@ export component DeskWindow inherits Window {
                     if !Desk.confirming: DeskButton {
                         width: 112px;
                         caption: Desk.tx("Language", "Language", "語言", "語言", "语言");
-                        activated => { language_open = !language_open; }
+                        activated => {
+                                         if (root.language_open) { root.close-language(); }
+                                         else { root.language_open = true; }
+                                     }
                     }
                     DeskButton {
                         width: 112px;
@@ -531,6 +548,10 @@ export component DeskWindow inherits Window {
     property <bool> language_open: false;
     property <bool> language-save-wait: Desk.consented && Desk.remember-preferences &&
         !Desk.reset-required && (!Desk.profile-ready || Desk.busy);
+    function close-language() {
+        root.language_open = false;
+        root.restore-shell-focus();
+    }
     function choose_language(language: int) {
         if (!root.language-save-wait) {
             Desk.action("language", "\{language}");
@@ -538,7 +559,7 @@ export component DeskWindow inherits Window {
                 !Desk.reset-required && !Desk.busy) {
                 Desk.action("preferences", Desk.preference-payload(true));
             }
-            language_open = false;
+            root.close-language();
         }
     }
 }

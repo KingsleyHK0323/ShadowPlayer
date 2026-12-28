@@ -11,6 +11,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
+// OpenAI-Codex_WorkspaceBridge
+#[path = "workspace_transfer.rs"]
+mod transfer;
+
 const MAX_DOCUMENT: usize = 4 * 1024 * 1024;
 const MAX_PATH: usize = 4096;
 const MAX_ROWS: usize = 2048;
@@ -71,6 +75,7 @@ struct ReviewProof {
 pub struct Workspace {
     worker: Worker,
     zip_worker: Worker,
+    transfer: transfer::Transfers,
     pending: Option<Pending>,
     prompt: Option<(String, String)>,
     snapshot: Option<Snapshot>,
@@ -345,10 +350,30 @@ fn database_file(s: &Snapshot) -> bool {
         .is_some_and(|e| ["db", "sqlite", "sqlite3"].iter().any(|suffix| e.eq_ignore_ascii_case(suffix)))
 }
 
+// OpenAI-Codex_WorkspaceBridge: compare editor newlines without changing stored text.
+fn same_editor_text(file: &str, left: &str, right: &str) -> bool {
+    if left == right { return true; }
+    let json = Path::new(file).extension().and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("jsonl"));
+    if !json { return false; }
+    fn normalized(text: &str) -> std::borrow::Cow<'_, str> {
+        if text.contains('\r') {
+            std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+        } else { std::borrow::Cow::Borrowed(text) }
+    }
+    normalized(left) == normalized(right)
+}
+
+// Only submitted operations that can change storage need to drain on exit.
+fn storage_write(op: &str) -> bool {
+    matches!(op, "transfer-apply" | "save" | "export" | "root-create" | "new-json" | "new-db"
+        | "trash" | "restore" | "record-create" | "record-save" | "record-delete")
+}
+
 fn operation(op: &str) -> bool {
     matches!(op, "root-open" | "root-create" | "root-switch" | "files" | "file-open"
         | "new-json" | "new-db" | "review-recovery" | "save" | "trash" | "restore" | "db" | "db-page" | "record"
-        | "record-create" | "record-save" | "record-delete" | "record-discard" | "load" | "export")
+        | "record-create" | "record-save" | "record-delete" | "record-discard" | "load" | "export" | "reload-file")
 }
 
 fn valid_value(op: &str, value: &str) -> bool {
@@ -381,7 +406,7 @@ fn prompt_matches(prompt: Option<&(String, String)>, op: &str, value: &str) -> b
 
 fn needs_confirmation(op: &str, dirty: bool) -> bool {
     matches!(op, "root-create" | "new-json" | "new-db" | "review-recovery" | "save" | "trash" | "restore" | "load" | "export"
-        | "record-create" | "record-save" | "record-delete") || dirty
+        | "record-create" | "record-save" | "record-delete" | "reload-file") || dirty
 }
 
 fn set_status(ui: &DeskWindow, error: bool, message: slint::SharedString) {
@@ -420,6 +445,7 @@ fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
         "restore" => tr(lang, "Confirm restoration", "Confirm restoration", "確認還原", "確認還原", "确认还原"),
         "load" => tr(lang, "Load the validated base model?", "Load the validated base model?", "要載入已驗證的基礎模型嗎？", "要載入已驗證的基礎模型嗎？", "要载入已验证的基础模型吗？"),
         "export" => tr(lang, "Confirm local ZIP export", "Confirm local ZIP export", "確認匯出本機 ZIP", "確認匯出本機 ZIP", "确认导出本地 ZIP"),
+        "reload-file" => tr(lang, "Reload the selected file?", "Reload the selected file?", "要重新載入所選檔案嗎？", "要重新載入所選檔案嗎？", "要重新加载所选文件吗？"),
         "record-discard" => tr(lang, "Discard record draft?", "Discard record draft?", "要捨棄記錄草稿嗎？", "要捨棄記錄草稿嗎？", "要放弃记录草稿吗？"),
         _ => tr(lang, "Discard unsaved changes?", "Discard unsaved changes?", "要捨棄未儲存的變更嗎？", "要捨棄未儲存的變更嗎？", "要放弃未保存的更改吗？"),
     };
@@ -431,6 +457,8 @@ fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
             "在所选位置创建新项目，现有项目会保留。"),
         "save" => tr(lang, "The selected document will be written. A recovery copy is retained by the workspace service.", "The selected document will be written. A recovery copy is retained by the workspace service.", "將寫入所選文件。工作區服務會保留復原副本。", "將寫入所選文件。工作區服務會保留復原副本。", "将写入所选文档。工作区服务会保留恢复副本。"),
         "record-save" => tr(lang, "The selected database record will be updated.", "The selected database record will be updated.", "將更新所選資料庫記錄。", "將更新所選資料庫記錄。", "将更新所选数据库记录。"),
+        "reload-file" => tr(lang, "Read the selected file again. No changes will be written.", "Read the selected file again. No changes will be written.",
+            "重新讀取所選檔案，不會寫入變更。", "重新讀取所選檔案，不會寫入變更。", "重新读取所选文件，不会写入更改。"),
         "record-discard" => tr(lang,
             "The current record draft will be replaced with the last read record.",
             "The current record draft will be replaced with the last read record.",
@@ -480,6 +508,7 @@ impl Workspace {
             "root-switch" => index.is_some_and(|i| i < s.roots.len()),
             "file-open" => index.is_some_and(|i| i < s.files.len()),
             "record" => database && index.is_some_and(|i| i < s.records.len()),
+            "reload-file" => self.editable() && s.file_index >= 0,
             "files" | "new-json" | "new-db" => s.root_index >= 0,
             "save" => self.text_editable() && self.can_save(),
             "trash" => s.file_index >= 0,
@@ -524,13 +553,11 @@ impl Workspace {
 
     // The UI owns the new-record distinction. Do not infer it from text equality.
     fn update_draft(&mut self, value: &str, explicit_record_dirty: bool) -> bool {
+        let Some(revision) = self.draft_revision.checked_add(1) else { return false };
+        self.draft_revision = revision;
+        self.draft = value.to_owned();
         if self.record_editing() {
-            let Some(revision) = self.draft_revision.checked_add(1) else { return false };
-            self.draft_revision = revision;
-            self.draft = value.to_owned();
             self.record_draft_active = self.record_draft_active || explicit_record_dirty || self.dirty();
-        } else {
-            self.draft = value.to_owned();
         }
         true
     }
@@ -559,11 +586,15 @@ impl Workspace {
     }
 
     fn dirty(&self) -> bool {
-        self.snapshot.as_ref().is_some_and(|s| self.draft != s.document)
+        self.snapshot.as_ref().is_some_and(|s| !same_editor_text(&s.file_name, &self.draft, &s.document))
     }
 
     /// Refresh only the visible Steps after the display language changes.
     pub fn refresh_language(&self, ui: &DeskWindow) {
+        if let Some(plan) = self.transfer.plan.as_ref() {
+            let desk = ui.global::<Desk>();
+            desk.set_transfer_review(plan.review(desk.get_lang()).into());
+        }
         if let Some(snapshot) = self.snapshot.as_ref() {
             let desk = ui.global::<Desk>();
             let lang = desk.get_lang();
@@ -625,8 +656,165 @@ impl Workspace {
         desk.set_confirming(false);
     }
 
+    fn clear_transfer(&mut self, ui: &DeskWindow) {
+        self.transfer.invalidate();
+        let desk = ui.global::<Desk>();
+        if !desk.get_transfer_review().is_empty() { desk.set_transfer_review("".into()); }
+        if self.prompt.as_ref().is_some_and(|(op, _)| op == "transfer-apply") {
+            self.prompt = None;
+            desk.set_confirming(false);
+        }
+    }
+
+    /// Shell calls this before leaving a page. An already submitted copy still
+    /// belongs to the worker and must be polled through its final reply.
+    pub fn page_changed(&mut self, ui: &DeskWindow) {
+        self.clear_transfer(ui);
+    }
+
+    /// Cancel only a local, unsubmitted transfer confirmation.
+    pub fn cancel_transfer_prompt(&mut self, ui: &DeskWindow) {
+        if !self.write_pending()
+            && self.prompt.as_ref().is_some_and(|(op, _)| op == "transfer-apply")
+        {
+            self.clear_transfer(ui);
+        }
+    }
+
+    /// True only after a storage-changing request has been submitted.
+    pub fn write_pending(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| storage_write(&p.op))
+    }
+
+    /// Shell must defer final shutdown while a submitted copy is in flight.
+    pub fn transfer_committing(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.op == "transfer-apply")
+    }
+
+    fn transfer_ready(&self, ui: &DeskWindow) -> bool {
+        let desk = ui.global::<Desk>();
+        desk.get_page() == 5 && self.session_valid && !self.recovery_active
+            && !self.dirty() && !self.record_draft_active && !desk.get_record_dirty()
+            && self.snapshot.as_ref().is_some_and(|s| s.root_index >= 0)
+    }
+
+    fn submit_transfer(&mut self, ui: &DeskWindow, op: &str, value: &str,
+        remote: &str, params: Value) -> bool
+    {
+        match self.worker.submit(remote, params) {
+            Ok(_) => {
+                self.pending = Some(Pending {
+                    op: op.into(), value: value.into(), draft: self.draft.clone(),
+                    draft_revision: self.draft_revision, recover_file: None,
+                });
+                true
+            }
+            Err(_) => { refused(ui); false }
+        }
+    }
+
+    fn transfer_action(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) {
+        let desk = ui.global::<Desk>();
+        match op {
+            "transfer-item" => self.clear_transfer(ui),
+            "import-plan" | "export-plan" => {
+                self.clear_transfer(ui);
+                if confirmed || self.busy() || !self.transfer_ready(ui) {
+                    refused(ui); return;
+                }
+                let kind = if op == "import-plan" { transfer::Kind::Import } else { transfer::Kind::Export };
+                let item = desk.get_transfer_item().to_string();
+                let request = self.snapshot.as_ref().and_then(|s| transfer::Request::new(
+                    kind, value, s, self.draft_revision, self.transfer.epoch, &item));
+                let Some(request) = request else { refused(ui); return };
+                let params = request.params();
+                let remote = if kind == transfer::Kind::Import { "workspace_import_plan" } else { "workspace_export_plan" };
+                if self.submit_transfer(ui, op, value, remote, params) {
+                    self.transfer.request = Some(request);
+                }
+            }
+            "transfer-apply" => {
+                let item = desk.get_transfer_item().to_string();
+                let current = self.transfer.plan.as_ref().is_some_and(|p|
+                    self.snapshot.as_ref().is_some_and(|s| p.proof.current(s, self.draft_revision, self.transfer.epoch, &item)));
+                if !value.is_empty() || self.busy() || !self.transfer_ready(ui) || !current {
+                    self.clear_transfer(ui); refused(ui); return;
+                }
+                if !confirmed {
+                    let plan = self.transfer.plan.as_ref().unwrap();
+                    self.prompt = Some((op.into(), value.into()));
+                    let lang = desk.get_lang();
+                    desk.set_prompt(tr(lang, "Confirm local copy", "Confirm local copy", "確認本機複製", "確認本機複製", "确认本地复制"));
+                    desk.set_prompt_detail(plan.review(lang).into());
+                    desk.set_confirm_label(tr(lang, "Confirm", "Confirm", "確認", "確認", "确认"));
+                    desk.set_confirming(true);
+                    return;
+                }
+                if !prompt_matches(self.prompt.as_ref(), op, value) {
+                    self.clear_transfer(ui); refused(ui); return;
+                }
+                self.prompt = None;
+                desk.set_confirming(false);
+                let Some(plan) = self.transfer.plan.take() else { refused(ui); return };
+                let ticket = plan.ticket.clone();
+                let kind = plan.kind;
+                let proof = plan.proof;
+                self.clear_transfer(ui);
+                if self.submit_transfer(ui, op, &ticket, "workspace_transfer_apply",
+                    json!({"value": ticket.clone(), "confirmed": true}))
+                {
+                    self.transfer.active = Some((proof, Some(kind)));
+                }
+            }
+            "transfer-cancel" => {
+                if confirmed || !value.is_empty() { self.clear_transfer(ui); refused(ui); return; }
+                let plan = self.transfer.plan.take();
+                self.clear_transfer(ui);
+                let Some(plan) = plan else { return };
+                if self.busy() { refused(ui); return; }
+                let ticket = plan.ticket;
+                let proof = plan.proof;
+                if self.submit_transfer(ui, op, &ticket, "workspace_transfer_cancel",
+                    json!({"value": ticket.clone(), "confirmed": false}))
+                {
+                    self.transfer.active = Some((proof, None));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn transfer_failed(&mut self, ui: &DeskWindow, committed: bool) {
+        self.clear_transfer(ui);
+        if committed {
+            // A missing or malformed reply cannot prove whether the copy completed.
+            self.session_valid = false;
+            self.review_proof = None;
+            self.recovery_active = false;
+            let desk = ui.global::<Desk>();
+            desk.set_can_save(false);
+            desk.set_dirty(self.dirty());
+            if desk.get_page() == 5 {
+                let lang = desk.get_lang();
+                set_status(ui, true, tr(lang,
+                    "Copy outcome is unknown. Reopen the workspace and inspect the destination before trying again.",
+                    "Copy outcome is unknown. Reopen the workspace and inspect the destination before trying again.",
+                    "複製結果不明。重試前請重新開啟工作區並檢查目的地。",
+                    "複製結果不明。重試前請重新開啟工作區並檢查目的地。",
+                    "复制结果不明。重试前请重新打开工作区并检查目标位置。"));
+            }
+        } else if ui.global::<Desk>().get_page() == 5 {
+            refused(ui);
+        }
+    }
+
     /// Handle a workspace action. The caller repeats the exact action after confirmation.
     pub fn handle(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) -> bool {
+        if matches!(op, "transfer-item" | "import-plan" | "export-plan" | "transfer-apply" | "transfer-cancel") {
+            self.transfer_action(ui, op, value, confirmed);
+            return true;
+        }
+        if operation(op) || matches!(op, "edit" | "discard") { self.clear_transfer(ui); }
         if !operation(op) && !matches!(op, "edit" | "discard") {
             return false;
         }
@@ -762,6 +950,16 @@ impl Workspace {
             }
             return true;
         }
+        if op == "reload-file" && (self.dirty() || self.record_draft_active || ui.global::<Desk>().get_record_dirty()) {
+            let lang = ui.global::<Desk>().get_lang();
+            set_status(ui, true, tr(lang,
+                "Save or discard the current draft before reloading the file.",
+                "Save or discard the current draft before reloading the file.",
+                "重新載入檔案前，請先儲存或捨棄目前的草稿。",
+                "重新載入檔案前，請先儲存或捨棄目前的草稿。",
+                "重新加载文件前，请先保存或放弃当前草稿。"));
+            return true;
+        }
         // A record buffer belongs to the current database and selection. Do not
         // publish a different workspace snapshot over an unconfirmed draft.
         if !self.session_valid && self.record_editing() && (self.record_draft_active || self.dirty()) {
@@ -888,6 +1086,35 @@ impl Workspace {
             self.failed(ui);
             return;
         };
+        if matches!(pending.op.as_str(), "import-plan" | "export-plan") {
+            let request = self.transfer.request.take();
+            let current = request.as_ref().is_some_and(|r| self.snapshot.as_ref().is_some_and(|s|
+                r.current(s, self.draft_revision, self.transfer.epoch, &ui.global::<Desk>().get_transfer_item())))
+                && self.transfer_ready(ui) && self.pending_draft_matches(&pending, ui.global::<Desk>().get_record_dirty());
+            if !current { return; }
+            let plan = request.and_then(|r| reply.result.ok().and_then(|v| transfer::Plan::decode(r, v)));
+            if let Some(plan) = plan {
+                let desk = ui.global::<Desk>();
+                desk.set_transfer_review(plan.review(desk.get_lang()).into());
+                self.transfer.plan = Some(plan);
+            } else {
+                self.transfer_failed(ui, false);
+            }
+            return;
+        }
+        let transfer_result = if matches!(pending.op.as_str(), "transfer-apply" | "transfer-cancel") {
+            let active = self.transfer.active.take();
+            let committed = pending.op == "transfer-apply";
+            if !active.as_ref().is_some_and(|(proof, _)| self.snapshot.as_ref().is_some_and(|s|
+                proof.same_selection(s, self.draft_revision)))
+                || !self.pending_draft_matches(&pending, ui.global::<Desk>().get_record_dirty())
+                || reply.result.is_err()
+            {
+                self.transfer_failed(ui, committed);
+                return;
+            }
+            active
+        } else { None };
         let result = match reply.result {
             Ok(value) => value,
             Err(_) => {
@@ -948,11 +1175,37 @@ impl Workspace {
         }
         let snapshot = serde_json::from_value::<Snapshot>(result).ok().filter(valid_snapshot);
         let Some(snapshot) = snapshot else {
+            if transfer_result.is_some() { self.transfer_failed(ui, pending.op == "transfer-apply"); return; }
             self.worker.cancel();
             self.invalidate(ui);
             self.failed(ui);
             return;
         };
+        if let Some((_, kind)) = transfer_result.as_ref() {
+            let valid = self.snapshot.as_ref().is_some_and(|old| {
+                let same_file = same_document(old, &snapshot, &old.file_name)
+                    || (same_root(old, &snapshot) && old.file_index == -1 && snapshot.file_index == -1
+                        && old.file_name.is_empty() && snapshot.file_name.is_empty());
+                same_file && old.document == snapshot.document && match kind {
+                    Some(kind) => {
+                        let action = if *kind == transfer::Kind::Import { "import_items" } else { "export_items" };
+                        snapshot.changed && ((snapshot.warning.is_none() && transfer::step_delta(&old.steps, &snapshot.steps, action))
+                            || (snapshot.warning.as_deref() == Some("step_unavailable") && old.steps == snapshot.steps))
+                    }
+                    None => !snapshot.changed && snapshot.warning.is_none() && old.steps == snapshot.steps,
+                }
+            });
+            if !valid { self.transfer_failed(ui, pending.op == "transfer-apply"); return; }
+        }
+        if pending.op == "reload-file" && !self.snapshot.as_ref().is_some_and(|old|
+            same_document(old, &snapshot, &old.file_name)
+                && snapshot.warning.is_none() && old.steps == snapshot.steps)
+        {
+            self.worker.cancel();
+            self.invalidate(ui);
+            self.failed(ui);
+            return;
+        }
         // A known path must retain its physical identity across selections.
         // Only explicit root selection can change the selected root.
         let expected_root = match pending.op.as_str() {
@@ -963,6 +1216,7 @@ impl Workspace {
             _ => self.snapshot.as_ref().is_some_and(|old| same_root(old, &snapshot)),
         };
         if !self.root_accepted(&snapshot) || !expected_root {
+            if transfer_result.is_some() { self.transfer_failed(ui, pending.op == "transfer-apply"); return; }
             self.worker.cancel();
             self.invalidate(ui);
             self.failed(ui);
@@ -1094,8 +1348,19 @@ impl Workspace {
                 return;
             }
         }
-        // An unchanged reply cannot replace a different local draft.
-        if pending.op == "save" && !snapshot.changed && snapshot.document != pending.draft {
+        // Saving must refer to the same selected file. A no-op may only
+        // differ in JSON/JSONL newline representation, never in content.
+        if pending.op == "save" && !self.snapshot.as_ref()
+            .is_some_and(|old| same_document(old, &snapshot, &old.file_name))
+        {
+            self.worker.cancel();
+            self.invalidate(ui);
+            self.failed(ui);
+            return;
+        }
+        if pending.op == "save" && !snapshot.changed
+            && !same_editor_text(&snapshot.file_name, &snapshot.document, &pending.draft)
+        {
             self.worker.cancel();
             self.invalidate(ui);
             self.failed(ui);
@@ -1134,6 +1399,7 @@ impl Workspace {
         }
         self.publish(ui);
         let lang = ui.global::<Desk>().get_lang();
+        if transfer_result.is_some() && ui.global::<Desk>().get_page() != 5 { return; }
         let message = if changed {
             tr(lang, "Workspace updated.", "Workspace updated.", "工作區已更新。", "工作區已更新。", "工作区已更新。")
         } else {
@@ -1156,6 +1422,11 @@ impl Workspace {
 
     /// Cancel only in-flight work. An interrupted workspace cannot reuse its old indices.
     pub fn stop(&mut self, ui: &DeskWindow) {
+        self.clear_transfer(ui);
+        // Submitted writes must drain their reply before shutdown.
+        if self.write_pending() { return; }
+        self.transfer.request = None;
+        self.transfer.active = None;
         let pending = self.pending.take();
         let had_pending = pending.is_some();
         self.prompt = None;
@@ -1293,6 +1564,53 @@ pub fn self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_newlines_are_equivalent_only_for_json_documents() {
+        for file in ["data.json", "data.JSONL"] {
+            assert!(same_editor_text(file, "{\r\n  \"a\": 1\r\n}", "{\n  \"a\": 1\n}"));
+            assert!(same_editor_text(file, "a\rb\r\nc", "a\nb\nc"));
+            assert!(!same_editor_text(file, "a\r\nb", "a\nc"));
+            assert!(!same_editor_text(file, "a\n", "a"));
+        }
+        assert!(!same_editor_text("data.sqlite3", "a\r\n", "a\n"));
+        assert!(!same_editor_text("data.txt", "a\r\n", "a\n"));
+        let snapshot: Snapshot = serde_json::from_value(json!({
+            "roots": ["/game"], "root_index": 0, "files": ["data.json"],
+            "file_index": 0, "file_name": "data.json", "document": "{\r\n}",
+            "steps": [], "records": [], "record_index": -1, "record_page": 0,
+            "more_records": false, "can_save": false, "dirty": false,
+            "workspace_path": "/game", "root_token": "a".repeat(64), "changed": false
+        })).unwrap();
+        let mut workspace = Workspace::default();
+        workspace.snapshot = Some(snapshot);
+        workspace.draft = "{\n}".into();
+        assert!(!workspace.dirty());
+        assert_eq!(workspace.draft, "{\n}");
+        workspace.draft = "{\n  \"a\": 1\n}".into();
+        assert!(workspace.dirty());
+    }
+
+    #[test]
+    fn only_submitted_storage_writes_must_drain() {
+        let mut workspace = Workspace::default();
+        assert!(!workspace.write_pending());
+        for op in ["transfer-apply", "save", "export", "root-create", "new-json", "new-db",
+            "trash", "restore", "record-create", "record-save", "record-delete"]
+        {
+            workspace.pending = Some(Pending {
+                op: op.into(), value: String::new(), draft: String::new(),
+                draft_revision: 0, recover_file: None,
+            });
+            assert!(workspace.write_pending(), "{op}");
+        }
+        for op in ["import-plan", "export-plan", "transfer-cancel", "reload-file",
+            "root-open", "root-switch", "files", "file-open", "load", "review-recovery"]
+        {
+            workspace.pending.as_mut().unwrap().op = op.into();
+            assert!(!workspace.write_pending(), "{op}");
+        }
+    }
 
     fn rows() -> Value {
         Value::Array((0..12).map(|i| json!([i as f64, 2.0, 3.0, (i % 3) - 1])).collect())

@@ -2,6 +2,10 @@
 
 ## Snapshot 1.1.1 — Unpublished source-development candidate
 
+- Add candidate guidance for reloading workspace files and reviewing external file or folder copies. Cancel before copying, and inspect the destination after an unconfirmed write before trying again. <!-- OpenAI-Codex_native111_docs_i -->
+- Explain update consent, Home-to-Settings review, source and SHA-256 checks, separate download and installation confirmations, and the Linux manual-download path. <!-- OpenAI-Codex_native111_docs_i -->
+- Include packaging self-check code and a hosted-only Rust-to-Python child-process receipt test. These are candidate verification paths; their execution and real-device acceptance remain unverified. <!-- OpenAI-Codex_native111_docs_i -->
+
 - Add a single-direction review in Game Monitor. Show the selected window and direction before confirmation, default to Cancel and revoke capture access for each request. Report queued, rejected or unknown outcomes without automatic retries or claims of game action. <!-- OpenAI-Codex_native111_docs_h -->
 - Add five-language guidance for Monitor and visual-label prerequisites, unavailable controls and status details. Keep visual readouts local and show support or uncertainty. <!-- OpenAI-Codex_native111_docs_h -->
 - Correct Windows cross-process mutual exclusion for native profile writes. Recheck the current profile and consent state while holding the store lock before saving. This storage correction grants no capture or update permission. <!-- OpenAI-Codex_native111_docs_h -->

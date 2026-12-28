@@ -419,6 +419,195 @@ class NativeWorkspaceTests(unittest.TestCase):
                 self.first.rename(self.parent / "replacement")
             moved.rename(self.first)
 
+
+    # OpenAI-Codex_WorkspaceCopies: Exercise tickets with isolated synthetic files.
+    def test_transfer_file_and_folder_copy_and_single_step(self):
+        self.action("root_open", str(self.first))
+        external = self.parent / "external"
+        external.mkdir()
+        source = external / "data.json"
+        source.write_bytes(b'{"n":1}')
+        before = self.action("files")["steps"]
+        preview = self.action("import_plan", str(source))
+        self.assertEqual(set(preview), {"kind", "ticket", "root_token", "source", "target", "files", "bytes", "directory"})
+        self.assertIs(preview["directory"], False)
+        self.assertEqual(preview["kind"], "import")
+        self.assertRegex(preview["ticket"], r"^[0-9a-f]{32}$")
+        self.assertEqual((preview["files"], preview["bytes"]), (1, 7))
+        self.assertFalse((self.first / source.name).exists())
+        copied = self.action("transfer_apply", preview["ticket"], confirmed=True)
+        self.assertEqual((self.first / source.name).read_bytes(), source.read_bytes())
+        self.assertEqual(len(copied["steps"]), len(before) + 1)
+        self.assertIn("import_items", copied["steps"][-1])
+        with self.assertRaises(ValueError):
+            self.action("transfer_apply", preview["ticket"], confirmed=True)
+        folder = external / "group"
+        folder.mkdir()
+        (folder / "part.jsonl").write_bytes(b'{}\n')
+        plan = self.action("import_plan", str(folder))
+        self.assertIs(plan["directory"], True)
+        self.action("transfer_apply", plan["ticket"], confirmed=True)
+        self.assertEqual((self.first / "group" / "part.jsonl").read_bytes(), b'{}\n')
+        for item in ("data.json", "group"):
+            request = json.dumps({"item": item, "folder": str(external)})
+            # Export must refuse the existing same-name destination.
+            with self.assertRaises(ValueError):
+                self.action("export_plan", request)
+        destination = self.parent / "destination"
+        destination.mkdir()
+        for item in ("data.json", "group"):
+            request = json.dumps({"item": item, "folder": str(destination)})
+            plan = self.action("export_plan", request)
+            prior = self.action("transfer_apply", plan["ticket"], confirmed=True)
+            self.assertTrue(prior["changed"])
+            self.assertIn("export_items", prior["steps"][-1])
+        self.assertEqual((destination / "data.json").read_bytes(), source.read_bytes())
+        self.assertEqual((destination / "group" / "part.jsonl").read_bytes(), b'{}\n')
+
+    def test_empty_directory_transfers_record_one_step_each(self):
+        self.action("root_open", str(self.first))
+        external = self.parent / "external"
+        external.mkdir()
+        destination = self.parent / "destination"
+        destination.mkdir()
+        for name, nested in (("empty", False), ("external copy", True)):
+            with self.subTest(name=name):
+                source = external / name
+                source.mkdir()
+                if nested:
+                    (source / "child").mkdir()
+                before = self.action("files")["steps"]
+                plan = self.action("import_plan", str(source))
+                self.assertEqual(set(plan), {"kind", "ticket", "root_token", "source", "target", "files", "bytes", "directory"})
+                self.assertIs(plan["directory"], True)
+                self.assertEqual((plan["files"], plan["bytes"]), (0, 0))
+                imported = self.action("transfer_apply", plan["ticket"], confirmed=True)
+                self.assertTrue(imported["changed"])
+                self.assertNotIn("warning", imported)
+                self.assertEqual(len(imported["steps"]), len(before) + 1)
+                self.assertIn("import_items", imported["steps"][-1])
+                request = json.dumps({"item": name, "folder": str(destination)})
+                plan = self.action("export_plan", request)
+                self.assertIs(plan["directory"], True)
+                self.assertEqual((plan["files"], plan["bytes"]), (0, 0))
+                exported = self.action("transfer_apply", plan["ticket"], confirmed=True)
+                self.assertTrue(exported["changed"])
+                self.assertNotIn("warning", exported)
+                self.assertEqual(len(exported["steps"]), len(before) + 2)
+                self.assertIn("export_items", exported["steps"][-1])
+                self.assertNotIn(str(external), exported["steps"][-2])
+                self.assertNotIn(str(destination), exported["steps"][-1])
+                self.assertTrue((destination / name).is_dir())
+                self.assertEqual((destination / name / "child").is_dir(), nested)
+                with self.assertRaises(ValueError):
+                    self.action("transfer_apply", plan["ticket"], confirmed=True)
+
+    def test_completed_export_reports_step_failure_without_retry_or_noop_warning(self):
+        source = self.first / "external copy"
+        source.mkdir()
+        (source / "data.json").write_bytes(b'{}')
+        destination = self.parent / "destination"
+        destination.mkdir()
+        self.action("root_open", str(self.first))
+        plan = self.action("export_plan", json.dumps({"item": source.name, "folder": str(destination)}))
+        with patch.object(self.session._history, "record", return_value=None) as record:
+            result = self.action("transfer_apply", plan["ticket"], confirmed=True)
+        record.assert_called_once()
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["warning"], "step_unavailable")
+        self.assertEqual((destination / source.name / "data.json").read_bytes(), b'{}')
+        self.assertEqual((source / "data.json").read_bytes(), b'{}')
+        with self.assertRaises(ValueError):
+            self.action("transfer_apply", plan["ticket"], confirmed=True)
+        self.open_file(self.first, "external copy/data.json")
+        with patch.object(self.session._history, "record", return_value=None) as record:
+            unchanged = self.action("edit", '{}')
+            reloaded = self.action("reload_file", confirmed=True)
+        record.assert_not_called()
+        self.assertFalse(unchanged["changed"])
+        self.assertNotIn("warning", unchanged)
+        self.assertTrue(reloaded["changed"])
+        self.assertNotIn("warning", reloaded)
+
+    def test_transfer_cancel_stale_and_changed_inputs_never_publish(self):
+        self.action("root_open", str(self.first))
+        self.action("root_open", str(self.second))
+        self.action("root_switch", "0")
+        source = self.parent / "data.json"
+        source.write_bytes(b'{}')
+        plan = self.action("import_plan", str(source))
+        self.action("transfer_cancel", plan["ticket"])
+        with self.assertRaises(ValueError):
+            self.action("transfer_apply", plan["ticket"], confirmed=True)
+        plan = self.action("import_plan", str(source))
+        self.action("files")
+        with self.assertRaises(ValueError):
+            self.action("transfer_apply", plan["ticket"], confirmed=True)
+        plan = self.action("import_plan", str(source))
+        source.write_bytes(b'{"changed":true}')
+        with self.assertRaises(ValueError):
+            self.action("transfer_apply", plan["ticket"], confirmed=True)
+        self.assertFalse((self.first / source.name).exists())
+        plan = self.action("import_plan", str(source))
+        (self.first / source.name).write_bytes(b'{"keep":true}')
+        with self.assertRaises(ValueError):
+            self.action("transfer_apply", plan["ticket"], confirmed=True)
+        self.assertEqual((self.first / source.name).read_bytes(), b'{"keep":true}')
+        for path in (self.first, self.second, self.parent):
+            with self.assertRaises(ValueError):
+                self.action("import_plan", str(path))
+        destination = self.parent / "out"
+        destination.mkdir()
+        request = json.dumps({"item": source.name, "folder": str(destination)})
+        plan = self.action("export_plan", request)
+        destination.rename(self.parent / "moved-out")
+        destination.mkdir()
+        with self.assertRaises(ValueError):
+            self.action("transfer_apply", plan["ticket"], confirmed=True)
+        self.assertFalse((destination / source.name).exists())
+        plan = self.action("export_plan", request)
+        self.action("root_switch", "1")
+        with self.assertRaises(ValueError):
+            self.action("transfer_apply", plan["ticket"], confirmed=True)
+        self.assertFalse((destination / source.name).exists())
+        with self.assertRaises(ValueError):
+            self.action("export_plan", json.dumps({"item": "../data.json", "folder": str(destination)}))
+
+    def test_reload_requires_clean_confirmed_current_file_and_preserves_history(self):
+        for name, initial, replacement in (
+            ("data.json", b'{"n":1}', b'{"n":2}'),
+            ("data.jsonl", b'{"n":1}\n', b'{"n":2}\n'),
+        ):
+            with self.subTest(name=name):
+                file = self.first / name
+                file.write_bytes(initial)
+                opened = self.open_file(self.first, name)
+                file.write_bytes(replacement)
+                with self.assertRaises(ValueError):
+                    self.action("reload_file")
+                reloaded = self.action("reload_file", confirmed=True)
+                self.assertTrue(reloaded["changed"])
+                self.assertEqual(reloaded["document"].encode("utf-8"), replacement)
+                self.assertEqual(reloaded["steps"], opened["steps"])
+                self.action("edit", '{"draft":true}')
+                with self.assertRaises(ValueError):
+                    self.action("reload_file", confirmed=True)
+                self.assertEqual(self.action("files")["document"], '{"draft":true}')
+                self.assertEqual(file.read_bytes(), replacement)
+                self.action("discard", confirmed=True)
+                file.unlink()
+                with self.assertRaises(ValueError):
+                    self.action("reload_file", confirmed=True)
+                self.assertEqual(self.session._draft.encode("utf-8"), replacement)
+        database = self.first / "data.sqlite3"
+        document = store.create_database(self.first, database)
+        opened = self.open_file(self.first, database.name)
+        store.insert_record(document, label="external", kind="event", payload={"n": 1})
+        reloaded = self.action("reload_file", confirmed=True)
+        self.assertEqual(len(reloaded["records"]), 1)
+        self.assertEqual(reloaded["steps"], opened["steps"])
+
+
 # OpenAI-Codex_WorkspaceData
 # OpenAI-Codex_WorkspaceFix
 # OpenAI-Codex_RootSession

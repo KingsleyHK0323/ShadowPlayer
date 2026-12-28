@@ -68,7 +68,10 @@ class _Backend:
         if self.identify(handle) is None or size != _SIZE:
             raise ValueError("Unexpected synthetic capture")
         self.scene["captures"] += 1
-        return Image.new("RGB", size, (120, 180, 240))
+        image = Image.new("RGB", size, (210, 210, 210))
+        if not self.scene["flat"]:
+            image.paste((40, 40, 40), (0, 0, 48, 80))
+        return image
 
     def close(self):
         self.scene["closes"] += 1
@@ -115,6 +118,20 @@ class _Port:
         return pressed or self.scene["release_ok"]
 
 
+class _MemoryPipeReader(io.BytesIO):
+    def __init__(self, data, limit=None):
+        super().__init__(data)
+        self.limit = limit
+
+    def read1(self, size=-1):
+        if self.limit is not None:
+            size = min(size, self.limit)
+        return super().read1(size)
+
+    def pending(self):
+        return len(self.getvalue()) - self.tell()
+
+
 class NativeDirectionJourneyTests(unittest.TestCase):
     def setUp(self):
         app = _target(10, _APP_PID, "Synthetic application")
@@ -125,7 +142,7 @@ class NativeDirectionJourneyTests(unittest.TestCase):
             "switch_after_focus": False, "release_ok": True,
             "events": [], "deny_stage": None, "denial": False,
             "switch_handle_after_focus": False, "switch_after_down": False,
-            "switch_handle_at_checkpoint": None,
+            "switch_handle_at_checkpoint": None, "flat": False,
         }
         self.factory_calls = 0
 
@@ -269,26 +286,52 @@ class NativeDirectionJourneyTests(unittest.TestCase):
         self.assert_no_capture_authority()
 
     def test_checkpoint_pipe_framing_with_memory_streams(self):
-        for stage, marker in (("focus", b"!sp-direction-focus-v1\n"),
-                              ("press", b"!sp-direction-press-v1\n")):
-            for reply, accepted in ((b"!sp-direction-go-v1\n", True),
-                                    (b"!sp-direction-go-v1", False),
-                                    (b"!sp-direction-no-v1\n", False)):
-                with self.subTest(stage=stage, reply=reply):
-                    reader, writer = io.BytesIO(reply), io.BytesIO()
-                    with (patch.object(native_direction, "_checkpoint_pipes",
-                                       return_value=(reader, writer, 42)) as pipes,
-                          patch.object(native_direction, "_wait_checkpoint_reply",
-                                       return_value=True) as wait,
-                          patch.object(native_direction.os, "get_blocking",
-                                       return_value=True),
-                          patch.object(native_direction.os, "set_blocking") as blocking):
-                        self.assertIs(self.checkpoint_impl(stage), accepted)
-                    self.assertEqual(writer.getvalue(), marker)
-                    pipes.assert_called_once_with()
-                    wait.assert_called_once_with(42)
-                    self.assertEqual(blocking.call_args_list,
-                                     [unittest.mock.call(42, False), unittest.mock.call(42, True)])
+        go = b"!sp-direction-go-v1\n"
+        stop = b"!sp-direction-stop-v1\n"
+        cases = ((go, None, True), (stop, None, False),
+                 (go[:-1], None, False), (b"!sp-direction-no-v1\n", None, False),
+                 (go + b"extra", len(go), False))
+        for platform in ("linux", "win32"):
+            for stage, marker in (("focus", b"!sp-direction-focus-v1\n"),
+                                  ("press", b"!sp-direction-press-v1\n")):
+                for reply, limit, accepted in cases:
+                    with self.subTest(platform=platform, stage=stage, reply=reply):
+                        reader = _MemoryPipeReader(reply, limit)
+                        writer = io.BytesIO()
+                        pending = []
+
+                        def pipe_pending(fd):
+                            self.assertEqual(fd, 42)
+                            pending.append(reader.pending())
+                            return pending[-1]
+
+                        with (patch.object(native_direction.sys, "platform", platform),
+                              patch.object(native_direction, "_checkpoint_pipes",
+                                           return_value=(reader, writer, 42)) as pipes,
+                              patch.object(native_direction, "_wait_checkpoint_reply",
+                                           return_value=True) as wait,
+                              patch.object(native_direction, "_pipe_pending",
+                                           side_effect=pipe_pending),
+                              patch.object(native_direction.os, "get_blocking",
+                                           return_value=True) as get_blocking,
+                              patch.object(native_direction.os, "set_blocking") as blocking):
+                            self.assertIs(self.checkpoint_impl(stage), accepted)
+                        self.assertEqual(writer.getvalue(), marker)
+                        pipes.assert_called_once_with()
+                        wait.assert_called_once_with(42)
+                        if platform == "win32":
+                            get_blocking.assert_not_called()
+                            blocking.assert_not_called()
+                            self.assertEqual(pending[0], len(reply))
+                            expected_read = 0 if len(reply) < len(go) else min(48, limit or len(reply))
+                        else:
+                            get_blocking.assert_called_once_with(42)
+                            self.assertEqual(blocking.call_args_list,
+                                             [unittest.mock.call(42, False), unittest.mock.call(42, True)])
+                            expected_read = min(48, limit or len(reply))
+                        self.assertEqual(reader.tell(), expected_read)
+                        if accepted or limit is not None:
+                            self.assertEqual(pending[-1], len(reply) - expected_read)
         with patch.object(native_direction, "_checkpoint_pipes") as pipes:
             self.assertIs(self.checkpoint_impl("other"), False)
             pipes.assert_not_called()
@@ -324,6 +367,16 @@ class NativeDirectionJourneyTests(unittest.TestCase):
         self.assertEqual(self.direction(frame), {"status": "rejected"})
         self.assertEqual(self.scene["events"],
                          ["check:focus", "focus", "check:press", "down", "up"])
+        self.assert_no_capture_authority()
+
+    def test_flat_visual_region_is_rejected_and_consumed(self):
+        self.scene["flat"] = True
+        self.authorize()
+        frame = self.still()
+        with self.assertRaises(native_engine.EngineError):
+            self.call("monitor_visual_feature", **frame, bounds=_BOUNDS, confirmed=True)
+        self.assertEqual(self.direction(frame), {"status": "rejected"})
+        self.assertEqual((self.factory_calls, self.scene["posts"]), (0, []))
         self.assert_no_capture_authority()
 
     def test_visual_feature_and_direction_cannot_share_one_still(self):

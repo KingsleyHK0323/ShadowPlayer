@@ -101,7 +101,10 @@ class DirectionDispatchTests(unittest.TestCase):
         self.assertEqual(context.source_rect, (20, 30, 420, 280))
         self.assertEqual(context.masks, ((25, 36, 45, 56),))
         self.assertEqual(self.dispatch(), "queued")
-        self.getppid.assert_called_once_with()
+        # The parent is checked initially and again through the commit boundary.
+        self.assertGreaterEqual(self.getppid.call_count, 2)
+        self.assertTrue(all(call == mock.call() for call in self.getppid.call_args_list))
+        self.assertEqual(self.checkpoint.call_args_list, [mock.call("focus"), mock.call("press")])
         self.factory.assert_called_once()
         self.assertEqual(self.port.focus_calls, 1)
         self.assertEqual([(direction, down) for _, direction, down in self.port.posts],
@@ -203,24 +206,68 @@ class DirectionDispatchTests(unittest.TestCase):
         self.assertEqual(self.port.posts, [])
         self.assertEqual(self.checkpoint.call_args_list, [mock.call("focus"), mock.call("press")])
 
-    def test_same_pid_different_foreground_and_parent_change_are_rejected(self):
+    def test_same_pid_different_foreground_is_rejected(self):
         self.checkpoint.side_effect = lambda stage: setattr(
             self, "foreground", target(pid=100, handle=102)
         ) or True
         self.assertEqual(self.dispatch(), "rejected")
         self.assertEqual(self.port.focus_calls, 0)
         self.assertEqual(self.port.posts, [])
-        self.foreground = self.auth.foreground
-        self.getppid.side_effect = [100, 100, 101]
-        self.checkpoint.side_effect = None
+        self.assertEqual(self.checkpoint.call_args_list, [mock.call("focus")])
+
+    def test_parent_change_before_focus_is_rejected(self):
+        def change_parent(stage):
+            if stage == "focus":
+                self.getppid.return_value = 101
+            return True
+
+        self.checkpoint.side_effect = change_parent
         self.assertEqual(self.dispatch(), "rejected")
+        self.assertGreaterEqual(self.getppid.call_count, 2)
+        self.assertEqual(self.port.focus_calls, 0)
         self.assertEqual(self.port.posts, [])
+        self.assertEqual(self.checkpoint.call_args_list, [mock.call("focus")])
+
+    def test_parent_change_at_press_is_rejected_without_retry(self):
+        checks_at_press = []
+
+        def change_parent(stage):
+            if stage == "press":
+                checks_at_press.append(self.getppid.call_count)
+                self.getppid.return_value = 101
+            return True
+
+        self.checkpoint.side_effect = change_parent
+        self.assertEqual(self.dispatch(), "rejected")
+        self.assertEqual(len(checks_at_press), 1)
+        self.assertGreaterEqual(checks_at_press[0], 2)
+        self.assertGreater(self.getppid.call_count, checks_at_press[0])
+        self.assertEqual(self.port.focus_calls, 1)
+        self.assertEqual(self.port.posts, [])
+        self.assertEqual(self.checkpoint.call_args_list, [mock.call("focus"), mock.call("press")])
+        self.factory.assert_called_once()
+
+    def test_focused_pair_is_queued_without_retry(self):
+        context = _context(self.auth, 12, 100.0, "left", 100)
+        self.assertEqual(self.dispatch(), "queued")
+        self.assertTrue(self.port.target_foreground)
+        self.assertEqual(self.port.posts, [(context.target, Direction.LEFT, True),
+                                           (context.target, Direction.LEFT, False)])
+        self.assertEqual(self.port.focus_calls, 1)
+        self.factory.assert_called_once()
+        self.assertEqual(self.checkpoint.call_args_list, [mock.call("focus"), mock.call("press")])
 
     def test_release_remains_paired_after_committed_focus_loss(self):
+        context = _context(self.auth, 12, 100.0, "left", 100)
         self.port.after_down = lambda: setattr(self.port, "target_foreground", False)
-        self.assertEqual(self.dispatch(), "queued")
-        self.assertEqual([down for _, _, down in self.port.posts], [True, False])
+        self.assertEqual(self.dispatch(), "unknown")
+        self.assertFalse(self.port.target_foreground)
+        self.assertEqual(self.port.posts, [(context.target, Direction.LEFT, True),
+                                           (context.target, Direction.LEFT, False)])
+        self.assertEqual(self.port.focus_calls, 1)
+        self.factory.assert_called_once()
         self.assertEqual(self.checkpoint.call_args_list, [mock.call("focus"), mock.call("press")])
+
 
     def test_checkpoint_fixed_lines_and_endpoint_errors(self):
         for stage in ("focus", "press"):
@@ -328,6 +375,65 @@ class DirectionDispatchTests(unittest.TestCase):
                 direction_module._checkpoint_pipes()
 
 
+    def test_windows_pipe_checks_only_the_opposite_endpoint(self):
+        import ctypes
+
+        def check(flags, *, instances=1, file_type=3, handle=123, peer=100, query_ok=True,
+                  info_ok=True):
+            def info(_handle, flag_ptr, _out_size, _in_size, count_ptr):
+                flag_ptr._obj.value = flags
+                count_ptr._obj.value = instances
+                return info_ok
+
+            def peer_id(_handle, pid_ptr):
+                pid_ptr._obj.value = peer
+                return query_ok
+
+            kernel = SimpleNamespace(
+                GetFileType=mock.Mock(return_value=file_type),
+                GetNamedPipeInfo=mock.Mock(side_effect=info),
+                GetNamedPipeServerProcessId=mock.Mock(side_effect=peer_id),
+                GetNamedPipeClientProcessId=mock.Mock(side_effect=peer_id),
+            )
+            crt = SimpleNamespace(get_osfhandle=mock.Mock(return_value=handle))
+            with mock.patch.dict(direction_module.sys.modules, {"msvcrt": crt}), \
+                 mock.patch.object(ctypes, "WinDLL", return_value=kernel, create=True):
+                try:
+                    direction_module._windows_pipe_handle(77, 100)
+                except ValueError as error:
+                    return kernel, str(error)
+            return kernel, None
+
+        for flags in (0, 1):
+            with self.subTest(flags=flags):
+                kernel, error = check(flags)
+                self.assertIsNone(error)
+                expected = (kernel.GetNamedPipeClientProcessId if flags == 1
+                            else kernel.GetNamedPipeServerProcessId)
+                other = (kernel.GetNamedPipeServerProcessId if flags == 1
+                         else kernel.GetNamedPipeClientProcessId)
+                expected.assert_called_once()
+                other.assert_not_called()
+
+        for flags, options, reason in (
+            (0, {"handle": -1}, "pipe_type"),
+            (0, {"file_type": 1}, "pipe_type"),
+            (0, {"info_ok": False}, "pipe_info"),
+            (0, {"instances": 2}, "pipe_instance"),
+            (4, {}, "pipe_mode"),
+            (5, {}, "pipe_mode"),
+            (0, {"query_ok": False}, "pipe_server_pid"),
+            (1, {"query_ok": False}, "pipe_client_pid"),
+            (0, {"peer": 999}, "pipe_parent"),
+            (1, {"peer": 999}, "pipe_parent"),
+        ):
+            with self.subTest(flags=flags, options=options):
+                kernel, error = check(flags, **options)
+                self.assertEqual(error, reason)
+                if reason in ("pipe_type", "pipe_info", "pipe_instance", "pipe_mode"):
+                    kernel.GetNamedPipeServerProcessId.assert_not_called()
+                    kernel.GetNamedPipeClientProcessId.assert_not_called()
+
     def test_parent_override_cannot_select_a_real_adapter(self):
         self.assertEqual(dispatch_direction(
             object(), self.auth, frame_id=12, captured_at=100.0, direction="up",
@@ -337,3 +443,4 @@ class DirectionDispatchTests(unittest.TestCase):
 
 
 # Signature: OpenAI-Codex_DirectionGate
+# Revision: OpenAI-Codex_DirectionUnitFix

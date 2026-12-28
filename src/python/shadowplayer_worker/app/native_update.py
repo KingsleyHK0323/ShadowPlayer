@@ -16,11 +16,14 @@ from threading import Lock
 from time import monotonic
 import uuid
 
+from .native_engine import VERSION as ENGINE_VERSION
 from .update_service import (
-    Offer, UpdateCancellation, UpdateCheckResult, UpdateService, Verified, _regular_path,
+    Offer, UpdateCancellation, UpdateCheckResult, UpdateService, Verified,
+    _linux_deb_opener_available, _regular_path, _version,
 )
 
-INSTALLED_TAG = "Snapshot-v1.1.1"
+# OpenAI-Codex_UpdateBackend: the engine owns the installed version.
+INSTALLED_TAG = "Snapshot-v" + ENGINE_VERSION
 _ERROR_CODES = frozenset({
     "invalid_request", "consent_required", "unsupported_platform", "busy", "closed",
     "no_offer", "no_download", "unsupported", "storage_unavailable",
@@ -398,6 +401,7 @@ class NativeUpdate:
         self._closed = False
         self._offer = None
         self._verified = None
+        self._manual_only = False
         self._directory = None
         self._stage = self._record = None
         self._handed = False
@@ -419,11 +423,12 @@ class NativeUpdate:
             _fail("check_failed")
         service._validate_offer(offer)
         kind = "setup" if self._platform == "windows" else "deb"
-        version = tuple(map(int, offer.version.split(".")))
+        version = _version(offer.version)
+        current = _version(ENGINE_VERSION)
         tag = ("Snapshot-v" if offer.channel == "snapshot" else "v") + offer.version
-        # OpenAI-Codex_UpdateIntent: only a stable promotion may share this version.
-        if (offer.kind != kind or offer.tag != tag or version < (1, 1, 1)
-                or (version == (1, 1, 1) and offer.channel != "release")):
+        # Only a stable promotion may share the installed snapshot version.
+        if (offer.kind != kind or offer.tag != tag or version < current
+                or (version == current and offer.channel != "release")):
             _fail("unsupported")
         return offer
 
@@ -439,8 +444,9 @@ class NativeUpdate:
             _fail("busy")
         try:
             with self._state:
-                self._automatic = op == "update_check_auto"
                 if op in ("update_check", "update_check_auto") and not self._closed and not self._cancel.is_set():
+                    # Keep the original authority mode through download and install.
+                    self._automatic = op == "update_check_auto"
                     self._grant = self._authorize(self._automatic)
                 self._active()
                 service, offer, verified, directory = self._service, self._offer, self._verified, self._directory
@@ -449,6 +455,7 @@ class NativeUpdate:
                     self._directory = None
                     self._handed = False
                     self._offer = self._verified = None
+                    self._manual_only = False
                 elif op == "update_install":
                     # A failed or uncertain launch cannot be replayed.
                     self._offer = self._verified = None
@@ -461,6 +468,8 @@ class NativeUpdate:
                     if type(result) is not UpdateCheckResult or result.newer_packages_unavailable:
                         _fail("check_failed")
                     offer = None if result.offer is None else self._validate(service, result.offer)
+                    manual_only = (offer is not None and self._platform == "linux"
+                                   and not _linux_deb_opener_available())
                 except NativeUpdateError:
                     raise
                 except Exception:
@@ -468,13 +477,24 @@ class NativeUpdate:
                 with self._state:
                     self._active()
                     self._offer = offer
+                    self._manual_only = manual_only
                 if offer is None:
                     return {"available": False, "version": "", "url": "", "sha256": "", "bytes": 0}
-                return {"available": True, "version": offer.version, "url": offer.url,
-                        "sha256": offer.sha256, "bytes": offer.size}
+                response = {"available": True, "version": offer.version, "url": offer.url,
+                            "sha256": offer.sha256, "bytes": offer.size}
+                if manual_only:
+                    response["manual_only"] = True
+                return response
             if op == "update_download":
                 if offer is None or verified is not None:
                     _fail("no_offer")
+                if self._manual_only:
+                    _fail("unsupported")
+                if self._platform == "linux" and not _linux_deb_opener_available():
+                    with self._state:
+                        self._active()
+                        self._manual_only = True
+                    _fail("unsupported")
                 try:
                     self._validate(service, offer)
                     if directory is None:
@@ -491,7 +511,8 @@ class NativeUpdate:
                         self._active()
                         self._directory = directory
                     downloaded = service.download(offer, directory, consent=True, cancel=self._cancel)
-                    if type(downloaded) is not Verified or downloaded.offer is not offer:
+                    if (type(downloaded) is not Verified or downloaded.offer is not offer
+                            or type(downloaded.manual_install_only) is not bool):
                         _fail("download_failed")
                     path = _regular_path(downloaded.path)
                     parent = path.parent
@@ -517,11 +538,29 @@ class NativeUpdate:
                     except NativeUpdateError:
                         self._discard_stage()
                         raise
+                    manual_only = (downloaded.manual_install_only or
+                                   self._platform == "linux" and not _linux_deb_opener_available())
+                    if manual_only:
+                        # Remove only the verified file in our own private staging directory.
+                        self._discard_stage()
+                        self._directory = None
+                        if self._platform != "linux":
+                            self._offer = None
+                            _fail("unsupported")
+                        self._manual_only = True
+                        return {"downloaded": False, "sha256": offer.sha256, "manual_only": True}
                     self._verified = downloaded
                 return {"downloaded": True, "sha256": offer.sha256}
             if verified is None or offer is None or verified.offer is not offer:
                 _fail("no_download")
             if verified.manual_install_only or offer.kind not in ("setup", "deb"):
+                _fail("unsupported")
+            if self._platform == "linux" and not _linux_deb_opener_available():
+                with self._state:
+                    self._active()
+                    self._discard_stage()
+                    self._verified = self._directory = None
+                    self._manual_only = True
                 _fail("unsupported")
             try:
                 self._validate(service, offer)

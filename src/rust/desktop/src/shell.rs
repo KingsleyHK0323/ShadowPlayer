@@ -8,6 +8,7 @@
 //! OpenAI-Codex_TeachSource
 //! OpenAI-Codex_VisualShell
 //! OpenAI-Codex_MonitorStatus
+//! OpenAI-Codex_WorkspaceLifecycle
 //! OpenAI-Codex_DirectionRevocation
 
 use crate::cadence::Rates;
@@ -73,6 +74,25 @@ fn exit_confirmation_needed(changes: ExitChanges, confirmed: bool) -> bool {
 }
 
 // A cancellation supersedes any queued positive answer to the current prompt.
+// A submitted workspace write must finish before navigation or exit.
+// Stop and focus loss still revoke interactive capabilities immediately.
+fn workspace_write_blocks(writing: bool, op: &str) -> bool {
+    writing && !matches!(op, "stop" | "blur" | "language")
+}
+
+fn workspace_transfer_action(op: &str) -> bool {
+    matches!(op, "transfer-item" | "transfer-apply" | "transfer-cancel"
+        | "import-plan" | "export-plan" | "reload-file")
+}
+
+fn workspace_write_wait(ui: &DeskWindow) {
+    say(ui, "A workspace write is in progress. Wait for its result before changing pages or closing.",
+        "A workspace write is in progress. Wait for its result before changing pages or closing.",
+        "工作區正在寫入。請等候結果後再切頁或關閉。",
+        "工作區正在寫入。請等候結果後再切頁或關閉。",
+        "工作区正在写入。请等待结果后再切页或关闭。");
+}
+
 fn confirmation_cancel_preempts(confirming: bool, op: &str, value: &str) -> bool {
     confirming && op == "confirm" && value == "no"
 }
@@ -294,7 +314,17 @@ impl Shell {
         self.update_busy(ui);
     }
 
+    // Invalidate an unsubmitted transfer ticket before dropping its shell prompt.
+    fn cancel_pending_prompt(&mut self, ui: &DeskWindow) {
+        if !self.smoke && matches!(self.pending.as_ref(), Some((op, _)) if op == "transfer-apply") {
+            self.workspace.cancel_transfer_prompt(ui);
+        }
+        self.pending = None;
+        ui.global::<Desk>().set_confirming(false);
+    }
+
     fn stop_activity(&mut self, ui: &DeskWindow) {
+        self.cancel_pending_prompt(ui);
         self.stop_interaction(ui, false);
         if !self.smoke {
             self.workspace.stop(ui);
@@ -306,8 +336,6 @@ impl Shell {
     // Stop all new work while an already submitted direction finishes its paired release.
     fn defer_direction_exit(&mut self, ui: &DeskWindow) -> bool {
         if self.smoke || !self.monitor.direction_pending() { return false; }
-        self.pending = None;
-        ui.global::<Desk>().set_confirming(false);
         self.stop_activity(ui);
         self.exit_after_direction = true;
         say(ui, "Waiting for the direction receipt before closing.", "Waiting for the direction receipt before closing.",
@@ -318,12 +346,14 @@ impl Shell {
     fn shutdown(&mut self, ui: &DeskWindow) {
         self.exiting = true;
         self.exit_after_direction = false;
-        self.pending = None;
         self.stop_activity(ui);
         ui.global::<Desk>().set_confirming(false);
     }
 
     fn confirm(&mut self, ui: &DeskWindow, op: &str, value: &str) {
+        if matches!(self.pending.as_ref(), Some((op, _)) if op == "transfer-apply") {
+            self.cancel_pending_prompt(ui);
+        }
         if !self.smoke && matches!(self.pending.as_ref(), Some((op, _)) if op == "monitor-direction") {
             self.monitor.cancel_direction_prompt(ui);
         }
@@ -393,6 +423,11 @@ impl Shell {
             }
             let accepted = confirmation_is_current(desk.get_confirming(), self.pending.is_some(), value);
             let pending = self.pending.take();
+            if !accepted && !self.smoke
+                && matches!(pending.as_ref(), Some((op, _)) if op == "transfer-apply")
+            {
+                self.workspace.cancel_transfer_prompt(ui);
+            }
             if !desk.get_confirming() {
                 return;
             }
@@ -419,10 +454,12 @@ impl Shell {
             return;
         }
         if op == "stop" {
-            self.pending = None;
-            ui.global::<Desk>().set_confirming(false);
             self.stop_activity(ui);
-            say(ui, "Stopped.", "Stopped.", "已停止。", "已停止。", "已停止。");
+            if !self.smoke && self.workspace.write_pending() {
+                workspace_write_wait(ui);
+            } else {
+                say(ui, "Stopped.", "Stopped.", "已停止。", "已停止。", "已停止。");
+            }
             return;
         }
         if op == "blur" {
@@ -432,10 +469,7 @@ impl Shell {
             }
             let active = self.practice.snapshot().running || self.training_id.is_some()
                 || desk.get_authorized() || (!self.smoke && (self.monitor.busy() || self.devices.busy()));
-            self.pending = None;
-            if desk.get_confirming() {
-                desk.set_confirming(false);
-            }
+            self.cancel_pending_prompt(ui);
             // Keep unrelated workspace and profile work running. Focus loss
             // revokes only interactive input/capture and the current training request.
             if active || (!self.smoke && desk.get_page() == 1) {
@@ -443,6 +477,13 @@ impl Shell {
                 say(ui, "Paused and access revoked after focus loss.", "Paused and access revoked after focus loss.",
                     "失去焦點，已暫停並撤銷存取。", "失去焦點，已暫停並撤銷存取。", "失去焦点，已暂停并撤销访问。");
             }
+            return;
+        }
+        if op == "transfer-cancel" && value.is_empty() && !self.smoke
+            && ui.global::<Desk>().get_page() == 5 && !self.workspace.write_pending()
+            && matches!(self.pending.as_ref(), Some((op, _)) if op == "transfer-apply")
+        {
+            self.cancel_pending_prompt(ui);
             return;
         }
         if ui.global::<Desk>().get_confirming() {
@@ -453,6 +494,15 @@ impl Shell {
 
     fn dispatch_inner(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) {
         let desk = ui.global::<Desk>();
+        if !self.smoke && workspace_write_blocks(self.workspace.write_pending(), op) {
+            if matches!(op, "exit" | "decline") {
+                self.stop_activity(ui);
+            }
+            workspace_write_wait(ui);
+            return;
+        }
+        // Workspace action values and confirmation are forwarded unchanged on page 5.
+        if workspace_transfer_action(op) && desk.get_page() != 5 { return; }
         if op == "profile_check" && (desk.get_consented() || !value.is_empty() || confirmed) {
             return;
         }
@@ -518,6 +568,8 @@ impl Shell {
             if desk.get_dirty() || desk.get_record_dirty() { return; }
             self.stop_interaction(ui, false);
             if !self.smoke && desk.get_page() == 5 {
+                // Revoke unsubmitted plans before leaving the workspace.
+                self.workspace.page_changed(ui);
                 self.workspace.stop(ui);
             }
             if !self.smoke {
@@ -663,12 +715,18 @@ impl Shell {
         if self.exit_after_direction {
             self.monitor.tick(ui);
             if !self.monitor.direction_pending() {
-                self.shutdown(ui);
-                let _ = ui.hide();
-                let _ = slint::quit_event_loop();
-                return false;
+                if !self.smoke && self.workspace.write_pending() {
+                    self.exit_after_direction = false;
+                    workspace_write_wait(ui);
+                } else {
+                    self.shutdown(ui);
+                    let _ = ui.hide();
+                    let _ = slint::quit_event_loop();
+                    return false;
+                }
+            } else {
+                return true;
             }
-            return true;
         }
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_tick).as_millis().min(250) as u64;
@@ -764,7 +822,7 @@ impl Shell {
     fn needs_timer(&self, ui: &DeskWindow) -> bool {
         let view = self.practice.snapshot();
         self.training.busy() || (view.running && !view.paused)
-            || (!self.smoke && (self.workspace.busy() || self.monitor.needs_tick()
+            || (!self.smoke && (self.workspace.busy() || self.workspace.write_pending() || self.monitor.needs_tick()
                 || self.profile.busy() || self.devices.busy()
                 || (ui.global::<Desk>().get_page() == 1 && ui.global::<Desk>().get_running())))
     }
@@ -960,7 +1018,16 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
                 };
                 let desk = ui.global::<Desk>();
                 if shell.exit_after_direction { return slint::CloseRequestResponse::KeepWindowShown; }
+                if !shell.smoke && shell.workspace.write_pending() {
+                    // Revoke other activity immediately; keep the window and write receipt.
+                    shell.stop_activity(&ui);
+                    workspace_write_wait(&ui);
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
                 if !shell.smoke { shell.monitor.cancel_direction(&ui); }
+                if matches!(shell.pending.as_ref(), Some((op, _)) if op == "transfer-apply") {
+                    shell.cancel_pending_prompt(&ui);
+                }
                 // An answer to a previous prompt must never confirm a new exit prompt.
                 actions.borrow_mut().retain(|(op, _)| op != "confirm");
                 let changes = exit_changes(desk.get_dirty() || desk.get_record_dirty(), desk.get_visual_dirty());
@@ -1081,8 +1148,26 @@ mod tests {
     use super::{accepts_direction_input, advance_practice, analog_expired, confirmation_is_current,
         confirmation_cancel_preempts, exit_changes, exit_confirmation_needed, ExitChanges,
         confirmation_waits_for_profile, direction, select_delay, settings_profile_prompt,
-        settings_revocation, teaching_controls_ready};
+        settings_revocation, teaching_controls_ready, workspace_write_blocks, workspace_transfer_action};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn workspace_write_and_transfer_routes_are_explicit() {
+        for op in ["page", "exit", "decline", "save", "transfer-apply", "transfer-cancel",
+                   "root-create", "new-json", "new-db", "record-create", "record-save",
+                   "record-delete", "trash", "restore", "export"] {
+            assert!(workspace_write_blocks(true, op));
+            assert!(!workspace_write_blocks(false, op));
+        }
+        for op in ["stop", "blur", "language"] {
+            assert!(!workspace_write_blocks(true, op));
+        }
+        for op in ["transfer-item", "transfer-apply", "transfer-cancel", "import-plan",
+                   "export-plan", "reload-file"] {
+            assert!(workspace_transfer_action(op));
+        }
+        assert!(!workspace_transfer_action("save"));
+    }
 
     #[test]
     fn active_polling_precedes_idle_cleanup_and_stops_without_a_deadline() {

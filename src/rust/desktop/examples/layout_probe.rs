@@ -1,4 +1,5 @@
 //! Hosted synthetic layout probe. This example is never part of the product bundle.
+//! OpenAI-Codex_LayoutCoverage
 //! OpenAI-Codex_native111_view_probe, OpenAI-Codex_native111_layout_evidence
 
 use slint::{ComponentHandle, LogicalSize, Timer, TimerMode};
@@ -228,6 +229,40 @@ enum Phase {
     CheckAction(Case),
 }
 
+// Only fixed codes are reported. Callback values never leave the probe.
+#[derive(Clone, Copy)]
+enum EscapeFailure {
+    Missing,
+    Duplicate,
+    Action,
+    Value,
+    Confirmation,
+    Consent,
+    Running,
+}
+
+impl EscapeFailure {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Missing => "escape-missing-callback",
+            Self::Duplicate => "escape-duplicate-callback",
+            Self::Action => "escape-action-kind",
+            Self::Value => "escape-action-value",
+            Self::Confirmation => "escape-confirmation-state",
+            Self::Consent => "escape-consent-state",
+            Self::Running => "escape-running-state",
+        }
+    }
+}
+
+fn failure_record(code: &'static str, case: Case, scale: f32) -> serde_json::Value {
+    serde_json::json!({
+        "code": code, "scale": scale,
+        "layout": if case.wide { "standard" } else { "narrow" },
+        "language": LANGUAGES[case.language], "view": VIEWS[case.view],
+    })
+}
+
 struct Probe {
     remaining: VecDeque<Case>,
     phase: Phase,
@@ -235,10 +270,18 @@ struct Probe {
     previous: Option<(Case, u64)>,
     english: HashMap<(bool, usize), u64>,
     result: Option<Result<usize, (&'static str, Case)>>,
+    escape_failures: Vec<(EscapeFailure, Case)>,
+    terminal: Option<(&'static str, Case)>,
 }
 
 fn fail(probe: &mut Probe, code: &'static str, case: Case) {
-    probe.result = Some(Err((code, case)));
+    if let Some(&(first, first_case)) = probe.escape_failures.first() {
+        // A non-Escape assertion still stops the run immediately.
+        probe.terminal = Some((code, case));
+        probe.result = Some(Err((first.code(), first_case)));
+    } else {
+        probe.result = Some(Err((code, case)));
+    }
     let _ = slint::quit_event_loop();
 }
 
@@ -301,6 +344,8 @@ fn main() {
         previous: None,
         english: HashMap::new(),
         result: None,
+        escape_failures: Vec::new(),
+        terminal: None,
     }));
     let weak = ui.as_weak();
     let state = probe.clone();
@@ -316,7 +361,10 @@ fn main() {
                     configure(&ui, case);
                     state.phase = Phase::Inspect(case);
                 } else {
-                    state.result = Some(Ok(state.count));
+                    state.result = Some(match state.escape_failures.first() {
+                        Some(&(first, case)) => Err((first.code(), case)),
+                        None => Ok(state.count),
+                    });
                     let _ = slint::quit_event_loop();
                 }
             }
@@ -358,26 +406,38 @@ fn main() {
             }
             Phase::CheckAction(case) => {
                 let expected = case.escape_action();
-                let events = actions.borrow();
-                if events.len() != 1 || events[0].0 != expected.0 || events[0].1 != expected.1 {
-                    fail(&mut state, "escape-action-mismatch", case);
-                    return;
+                let failure = {
+                    let events = actions.borrow();
+                    if events.is_empty() { Some(EscapeFailure::Missing) }
+                    else if events.len() != 1 { Some(EscapeFailure::Duplicate) }
+                    else if events[0].0 != expected.0 { Some(EscapeFailure::Action) }
+                    else if events[0].1 != expected.1 { Some(EscapeFailure::Value) }
+                    else {
+                        let desk = ui.global::<Desk>();
+                        if case.view == 9 && (desk.get_confirming() || !desk.get_dirty()) {
+                            Some(EscapeFailure::Confirmation)
+                        } else if case.view == 8 && desk.get_consented() {
+                            Some(EscapeFailure::Consent)
+                        } else if case.view < 8 && desk.get_running() {
+                            Some(EscapeFailure::Running)
+                        } else { None }
+                    }
+                };
+                if let Some(reason) = failure {
+                    // Configure resets all synthetic state before the next case.
+                    state.escape_failures.push((reason, case));
+                } else {
+                    state.count += 1;
                 }
-                let desk = ui.global::<Desk>();
-                if (case.view == 9 && (desk.get_confirming() || !desk.get_dirty()))
-                    || (case.view == 8 && desk.get_consented())
-                    || (case.view < 8 && desk.get_running())
-                {
-                    fail(&mut state, "escape-state-mismatch", case);
-                    return;
-                }
-                state.count += 1;
             }
         }
     });
     let loop_result = slint::run_event_loop();
     timer.stop();
-    let result = probe.borrow_mut().result.take();
+    let (result, escape_failures, terminal) = {
+        let mut state = probe.borrow_mut();
+        (state.result.take(), std::mem::take(&mut state.escape_failures), state.terminal.take())
+    };
     if loop_result.is_err() {
         println!(r#"{{"probe":"layout","status":"failed","code":"event-loop"}}"#);
         std::process::exit(1);
@@ -387,11 +447,26 @@ fn main() {
             r#"{{"probe":"layout","status":"passed","scale":{},"cases":{}}}"#, scale, count
         ),
         Some(Err((code, case))) => {
-            println!(
-                r#"{{"probe":"layout","status":"failed","code":"{}","scale":{},"layout":"{}","language":"{}","view":"{}"}}"#,
-                code, scale, if case.wide { "standard" } else { "narrow" },
-                LANGUAGES[case.language], VIEWS[case.view]
-            );
+            if escape_failures.is_empty() {
+                println!(
+                    r#"{{"probe":"layout","status":"failed","code":"{}","scale":{},"layout":"{}","language":"{}","view":"{}"}}"#,
+                    code, scale, if case.wide { "standard" } else { "narrow" },
+                    LANGUAGES[case.language], VIEWS[case.view]
+                );
+            } else {
+                // The first failure stays at the top level; later records contain fixed fields only.
+                let mut additional = escape_failures.iter().skip(1)
+                    .map(|&(reason, item)| failure_record(reason.code(), item, scale))
+                    .collect::<Vec<_>>();
+                if let Some((fatal_code, fatal_case)) = terminal {
+                    additional.push(failure_record(fatal_code, fatal_case, scale));
+                }
+                let mut report = failure_record(code, case, scale);
+                report["probe"] = serde_json::json!("layout");
+                report["status"] = serde_json::json!("failed");
+                report["additional"] = serde_json::json!(additional);
+                println!("{report}");
+            }
             std::process::exit(1);
         }
         None => {

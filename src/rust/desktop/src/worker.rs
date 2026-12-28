@@ -117,6 +117,7 @@ pub struct Worker {
     token: Arc<AtomicBool>,
     active: Option<u64>,
     direction: Option<Arc<AtomicU8>>,
+    transfer_apply: bool,
     next_id: u64,
     closed: bool,
 }
@@ -130,6 +131,7 @@ impl Default for Worker {
             token: Arc::new(AtomicBool::new(false)),
             active: None,
             direction: None,
+            transfer_apply: false,
             next_id: 1,
             closed: false,
         }
@@ -178,11 +180,7 @@ impl Worker {
                 PipeConnection::launch().map(|c| Box::new(c) as Box<dyn Connection>)
             }))?;
         }
-        let timeout = if op == "train" {
-            Duration::from_secs(120)
-        } else {
-            Duration::from_secs(30)
-        };
+        let timeout = operation_timeout(op);
         let direction = (op == "monitor_direction").then(|| Arc::new(AtomicU8::new(DIRECTION_LIVE)));
         let request = Pending {
             id,
@@ -198,6 +196,7 @@ impl Worker {
         self.next_id = next;
         self.active = Some(id);
         self.direction = direction;
+        self.transfer_apply = op == "workspace_transfer_apply";
         Ok(id)
     }
 
@@ -205,9 +204,14 @@ impl Worker {
         let active = self.active?;
         loop {
             match self.replies.as_ref()?.try_recv() {
-                Ok(reply) if reply.id == active => {
+                Ok(mut reply) if reply.id == active => {
                     self.active = None;
                     self.direction = None;
+                    // An unsuccessful exchange cannot establish whether publication occurred.
+                    if self.transfer_apply && reply.result.is_err() {
+                        reply.result = Err("outcome_unknown".into());
+                    }
+                    self.transfer_apply = false;
                     return Some(reply);
                 }
                 Ok(_) => continue,
@@ -215,7 +219,9 @@ impl Worker {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.active = None;
                     self.direction = None;
-                    return Some(Reply { id: active, result: Err("worker_unavailable".into()) });
+                    let code = if self.transfer_apply { "outcome_unknown" } else { "worker_unavailable" };
+                    self.transfer_apply = false;
+                    return Some(Reply { id: active, result: Err(code.into()) });
                 }
             }
         }
@@ -238,6 +244,10 @@ impl Worker {
         // Keep the request and pipe alive until its bounded exchange finishes.
         if self.direction.is_some() {
             self.revoke_direction();
+            return;
+        }
+        // A confirmed transfer may already be writing. Let its bounded exchange finish.
+        if self.transfer_apply {
             return;
         }
         self.token.store(true, Ordering::Release);
@@ -345,6 +355,15 @@ fn valid_op(op: &str) -> bool {
 
 fn workspace_op(op: &str) -> bool {
     valid_op(op) && op.starts_with("workspace_")
+}
+
+// OpenAI-Codex_WorkspaceDeadline: Only reviewed transfers receive extended deadlines.
+fn operation_timeout(op: &str) -> Duration {
+    match op {
+        "train" | "workspace_import_plan" | "workspace_export_plan" => Duration::from_secs(120),
+        "workspace_transfer_apply" => Duration::from_secs(300),
+        _ => Duration::from_secs(30),
+    }
 }
 
 fn request_limit(op: &str) -> usize {
@@ -707,6 +726,37 @@ mod tests {
     use serde_json::json;
     use std::io::Cursor;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn transfer_deadlines_are_exact_and_bounded() {
+        for op in ["train", "workspace_import_plan", "workspace_export_plan"] {
+            assert_eq!(operation_timeout(op), Duration::from_secs(120));
+        }
+        assert_eq!(operation_timeout("workspace_transfer_apply"), Duration::from_secs(300));
+        for op in [
+            "workspace_transfer_cancel", "workspace_reload_file", "workspace_save",
+            "workspace_import_planx", "Workspace_import_plan", "workspace_transfer_appl",
+            "monitor_direction", "update_check", "ping", "",
+        ] {
+            assert_eq!(operation_timeout(op), Duration::from_secs(30), "{op}");
+        }
+    }
+
+    #[test]
+    fn confirmed_transfer_is_not_cancelled_and_failed_reply_is_unknown() {
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = Worker::default();
+        worker.active = Some(1);
+        worker.transfer_apply = true;
+        worker.replies = Some(receiver);
+        worker.cancel();
+        assert!(worker.busy());
+        assert!(!worker.token.load(Ordering::Acquire));
+        sender.send(Reply { id: 1, result: Err("request_timeout".into()) }).unwrap();
+        let reply = worker.poll().unwrap();
+        assert_eq!(reply.result, Err("outcome_unknown".into()));
+        assert!(!worker.busy());
+    }
 
     fn direction_request(permit: Option<Arc<AtomicU8>>) -> Pending {
         Pending {
@@ -1094,5 +1144,173 @@ mod tests {
         assert_eq!(launches.load(Ordering::SeqCst), 2);
         worker.close();
         until(|| drops.load(Ordering::SeqCst) == 2);
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod hosted_direction_pipe_proof {
+    //! Hosted-only Rust-to-Python pipe evidence. OpenAI-Codex_native111_hosted_evidence
+    use super::*;
+    use std::path::Path;
+    use std::process::Command;
+
+    // This fixed child only exercises the real checkpoint. It never creates an
+    // adapter, enters the engine dispatcher, or accesses a window or input device.
+    const CHILD: &str = r#"
+import sys
+sys.path.insert(0, sys.argv[1])
+from shadowplayer_worker.app.native_direction import _direction_checkpoint
+focus = _direction_checkpoint("focus")
+press = _direction_checkpoint("press") if focus else False
+receipt = (b'{"id":1,"ok":true,"result":{"status":"queued"}}\n'
+           if focus and press else b'{"id":1,"ok":true,"result":{"status":"rejected"}}\n')
+sys.stdout.buffer.write(receipt)
+sys.stdout.buffer.flush()
+"#;
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        Allow,
+        CancelBeforeFocus,
+        RevokeAfterFocus,
+    }
+
+    struct ChildGuard(Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+
+    fn exchange(case: Case) {
+        // Local cargo tests must never start this child.
+        if std::env::var("GITHUB_ACTIONS").ok().as_deref() != Some("true")
+            || std::env::var("RUNNER_ENVIRONMENT").ok().as_deref() != Some("github-hosted")
+        {
+            return;
+        }
+
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python");
+        let mut command = Command::new(python);
+        command.arg("-I").arg("-B").arg("-S").arg("-c").arg(CHILD).arg(source)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW, as in the engine bridge.
+        }
+        let mut child = ChildGuard(command.spawn().expect("start hosted checkpoint child"));
+        let mut input = child.0.stdin.take().expect("checkpoint stdin");
+        let output = child.0.stdout.take().expect("checkpoint stdout");
+        let (frames, received) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut stream = BufReader::new(output);
+            loop {
+                let frame = read_frame(&mut stream);
+                let end = frame.is_err();
+                if frames.send(frame).is_err() || end {
+                    break;
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let next = || received.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("checkpoint frame deadline");
+        let permit = Arc::new(AtomicU8::new(DIRECTION_LIVE));
+        let request = Pending {
+            id: 1,
+            bytes: Vec::new(),
+            token: Arc::new(AtomicBool::new(false)),
+            deadline,
+            response_limit: RESPONSE_LIMIT,
+            direction: Some(Arc::clone(&permit)),
+        };
+        let mut worker = Worker::default();
+        worker.active = Some(1);
+        worker.direction = Some(Arc::clone(&permit));
+        let mut gate = Some(DirectionHandshake::new(Arc::clone(&permit)));
+        if matches!(case, Case::CancelBeforeFocus) {
+            worker.cancel();
+        }
+
+        let focus = next().expect("focus marker");
+        assert_eq!(focus.as_slice(), DIRECTION_FOCUS);
+        let focus_reply = match receive_frame(&focus, &request, &mut gate) {
+            Ok(FrameAction::Send(bytes)) => bytes,
+            _ => panic!("expected focus reply"),
+        };
+        assert_eq!(focus_reply, if matches!(case, Case::CancelBeforeFocus) {
+            DIRECTION_STOP
+        } else {
+            DIRECTION_GO
+        });
+        input.write_all(focus_reply).expect("write focus reply");
+        input.flush().expect("flush focus reply");
+
+        if !matches!(case, Case::CancelBeforeFocus) {
+            let press = next().expect("press marker");
+            assert_eq!(press.as_slice(), DIRECTION_PRESS);
+            if matches!(case, Case::RevokeAfterFocus) {
+                worker.cancel();
+            }
+            let press_reply = match receive_frame(&press, &request, &mut gate) {
+                Ok(FrameAction::Send(bytes)) => bytes,
+                _ => panic!("expected press reply"),
+            };
+            assert_eq!(press_reply, if matches!(case, Case::RevokeAfterFocus) {
+                DIRECTION_STOP
+            } else {
+                DIRECTION_GO
+            });
+            if matches!(case, Case::Allow) {
+                // A later cancellation cannot undo the committed pair.
+                worker.cancel();
+                assert_eq!(permit.load(Ordering::Acquire), DIRECTION_COMMITTED);
+            }
+            input.write_all(press_reply).expect("write press reply");
+            input.flush().expect("flush press reply");
+        }
+
+        let receipt = next().expect("synthetic receipt");
+        let expected = if matches!(case, Case::Allow) { "queued" } else { "rejected" };
+        match receive_frame(&receipt, &request, &mut gate) {
+            Ok(FrameAction::Complete(Ok(value))) => assert_eq!(value, serde_json::json!({"status": expected})),
+            _ => panic!("invalid synthetic receipt"),
+        }
+        assert!(next().is_err(), "unexpected extra checkpoint output");
+        drop(input);
+        loop {
+            match child.0.try_wait().expect("checkpoint child status") {
+                Some(status) => {
+                    assert!(status.success(), "checkpoint child failed");
+                    break;
+                }
+                None => {
+                    assert!(Instant::now() < deadline, "checkpoint child exit deadline");
+                    thread::yield_now();
+                }
+            }
+        }
+        reader.join().expect("checkpoint reader");
+    }
+
+    #[test]
+    fn hosted_direction_pipe_allows_both_stages() {
+        exchange(Case::Allow);
+    }
+
+    #[test]
+    fn hosted_direction_pipe_cancels_before_focus() {
+        exchange(Case::CancelBeforeFocus);
+    }
+
+    #[test]
+    fn hosted_direction_pipe_revokes_after_focus() {
+        exchange(Case::RevokeAfterFocus);
     }
 }
