@@ -1064,6 +1064,49 @@ function Get-InstallerReturnCode {
     finally { $process.Dispose() }
 }
 
+# OpenAI-Codex_SourceCode03: return only allowlisted MSI action and numeric codes.
+function Get-SyntheticMsiFailureDiagnostic {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $diagnostic = @{ Action = 'unavailable'; Errors = 'unavailable'; Notes = 'unavailable' }
+    try {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $diagnostic }
+        Assert-NoReparseAncestors -Path $Path
+        $item = Get-Item -LiteralPath $Path -Force
+        if ($item.Length -le 0 -or $item.Length -gt 16777216 -or
+            ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $diagnostic }
+        $summaryText = Get-MsiFailureSummary -Path $Path
+        $actionMatch = [regex]::Match($summaryText, '^firstFailureAction=([A-Za-z][A-Za-z0-9_]*)[;]')
+        if ($actionMatch.Success) {
+            foreach ($action in @(
+                'INSTALL','AppSearch','LaunchConditions','CostInitialize','FileCost','CostFinalize','InstallValidate',
+                'InstallInitialize','ProcessComponents','UnpublishFeatures','RemoveRegistryValues','WriteRegistryValues',
+                'RegisterProduct','PublishFeatures','PublishProduct','InstallFinalize','UNKNOWN','NOT_FOUND'
+            )) {
+                if ($actionMatch.Groups[1].Value -ieq $action) { $diagnostic.Action = $action; break }
+            }
+        }
+        $codeMatch = [regex]::Match($summaryText, 'codesNearFailure=\[Error:(none|[0-9]{4}(?:,[0-9]{4}){0,3});Note:(none|[0-9]{4}(?:,[0-9]{4}){0,3})\]')
+        if ($codeMatch.Success) {
+            $allowedCodes = @(
+                '1303','1310','1402','1406','1601','1602','1603','1605','1612','1618','1619','1620','1622',
+                '1625','1633','1638','1706','1719','1721','1722','1723','1904','1925','2203','2205','2228',
+                '2262','2265','2732','2753'
+            )
+            foreach ($kind in @('Errors','Notes')) {
+                $groupIndex = if ($kind -ceq 'Errors') { 1 } else { 2 }
+                $value = $codeMatch.Groups[$groupIndex].Value
+                if ($value -ceq 'none') { $diagnostic[$kind] = 'none'; continue }
+                $codes = @($value.Split(',') | ForEach-Object {
+                    if ($_ -cin $allowedCodes) { $_ } else { 'other' }
+                } | Select-Object -Unique)
+                $diagnostic[$kind] = $codes -join ','
+            }
+        }
+    }
+    catch { return $diagnostic }
+    return $diagnostic
+}
+
 # OpenAI-Codex_SourceCode03: create a registry-only, per-user MSI for refusal checks.
 function New-SyntheticRelatedMsi {
     param(
@@ -1100,13 +1143,21 @@ function New-SyntheticRelatedMsi {
     $summary = $null
     try {
         $database = $installer.OpenDatabase($msiPath, 3)
+        # OpenAI-Codex_SourceCode03: set the code page before creating database tables.
+        $summary = $database.SummaryInformation(20)
+        $summary.Property(1) = 0
+        [void]$summary.Persist()
+        Release-ComReference $summary
+        $summary = $null
         foreach ($definition in @(
             'CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` CHAR(0) NOT NULL PRIMARY KEY `Property`)',
             'CREATE TABLE `Directory` (`Directory` CHAR(72) NOT NULL, `Directory_Parent` CHAR(72), `DefaultDir` CHAR(255) NOT NULL PRIMARY KEY `Directory`)',
             'CREATE TABLE `Feature` (`Feature` CHAR(38) NOT NULL, `Feature_Parent` CHAR(38), `Title` CHAR(64), `Description` CHAR(255), `Display` SHORT, `Level` SHORT NOT NULL, `Directory_` CHAR(72), `Attributes` SHORT NOT NULL PRIMARY KEY `Feature`)',
             'CREATE TABLE `Component` (`Component` CHAR(72) NOT NULL, `ComponentId` CHAR(38), `Directory_` CHAR(72) NOT NULL, `Attributes` SHORT NOT NULL, `Condition` CHAR(255), `KeyPath` CHAR(72) PRIMARY KEY `Component`)',
             'CREATE TABLE `FeatureComponents` (`Feature_` CHAR(38) NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Feature_`, `Component_`)',
-            'CREATE TABLE `Registry` (`Registry` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL, `Name` CHAR(255), `Value` CHAR(0), `Component_` CHAR(72) NOT NULL PRIMARY KEY `Registry`)',
+            'CREATE TABLE `File` (`File` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, `FileName` CHAR(255) NOT NULL, `FileSize` LONG NOT NULL, `Version` CHAR(72), `Language` CHAR(20), `Attributes` SHORT NOT NULL, `Sequence` SHORT NOT NULL PRIMARY KEY `File`)',
+            'CREATE TABLE `Media` (`DiskId` SHORT NOT NULL, `LastSequence` LONG NOT NULL, `DiskPrompt` CHAR(64), `Cabinet` CHAR(255), `VolumeLabel` CHAR(32), `Source` CHAR(72) PRIMARY KEY `DiskId`)',
+            'CREATE TABLE `Registry` (`Registry` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL, `Name` CHAR(255), `Value` CHAR(255), `Component_` CHAR(72) NOT NULL PRIMARY KEY `Registry`)',
             'CREATE TABLE `InstallExecuteSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT NOT NULL PRIMARY KEY `Action`)'
         )) { Add-MsiTable -Database $database -Definition $definition }
         foreach ($pair in @(
@@ -1117,8 +1168,9 @@ function New-SyntheticRelatedMsi {
             Add-MsiRow -Installer $installer -Database $database -Table 'Property' -Columns @('Property','Value') -Values $pair
         }
         Add-MsiRow -Installer $installer -Database $database -Table 'Directory' -Columns @('Directory','Directory_Parent','DefaultDir') -Values @('TARGETDIR',$null,'SourceDir')
-        Add-MsiRow -Installer $installer -Database $database -Table 'Feature' -Columns @('Feature','Feature_Parent','Title','Level','Directory_','Attributes') -Values @('Fixture',$null,'Synthetic fixture',1,'TARGETDIR',0)
-        Add-MsiRow -Installer $installer -Database $database -Table 'Component' -Columns @('Component','ComponentId','Directory_','Attributes','KeyPath') -Values @('FixtureComponent',$component,'TARGETDIR',260,'FixtureMarker')
+        Add-MsiRow -Installer $installer -Database $database -Table 'Directory' -Columns @('Directory','Directory_Parent','DefaultDir') -Values @('LocalAppDataFolder','TARGETDIR','.')
+        Add-MsiRow -Installer $installer -Database $database -Table 'Feature' -Columns @('Feature','Feature_Parent','Title','Level','Directory_','Attributes') -Values @('Fixture',$null,'Synthetic fixture',1,'LocalAppDataFolder',0)
+        Add-MsiRow -Installer $installer -Database $database -Table 'Component' -Columns @('Component','ComponentId','Directory_','Attributes','KeyPath') -Values @('FixtureComponent',$component,'LocalAppDataFolder',260,'FixtureMarker')
         Add-MsiRow -Installer $installer -Database $database -Table 'FeatureComponents' -Columns @('Feature_','Component_') -Values @('Fixture','FixtureComponent')
         Add-MsiRow -Installer $installer -Database $database -Table 'Registry' -Columns @('Registry','Root','Key','Name','Value','Component_') -Values @('FixtureMarker',1,$registryPath,'Identity',$nonce,'FixtureComponent')
         $sequenceRows = @(
@@ -1131,10 +1183,15 @@ function New-SyntheticRelatedMsi {
             Add-MsiRow -Installer $installer -Database $database -Table 'InstallExecuteSequence' -Columns @('Action','Sequence') -Values $row
         }
         $summary = $database.SummaryInformation(20)
+        $summary.Property(1) = 0
+        $summary.Property(3) = $name
+        $summary.Property(4) = 'ShadowPlayer hosted synthetic fixture'
+        $summary.Property(6) = 'Registry-only current-user refusal fixture'
         $summary.Property(7) = 'x64;1033'
         $summary.Property(9) = $package
-        $summary.Property(14) = 200
-        $summary.Property(15) = 0
+        $summary.Property(14) = 500
+        # OpenAI-Codex_SourceCode03: limited privileges, with no compressed payload.
+        $summary.Property(15) = 8
         [void]$summary.Persist()
         Release-ComReference $summary
         $summary = $null
@@ -1159,6 +1216,15 @@ function New-SyntheticRelatedMsi {
             throw 'Synthetic MSI identity verification failed.'
         }
         # OpenAI-Codex_SourceCode03: verify registry-only tables and the action sequence.
+        $directoryRows = @(Read-MsiRows -Database $database -Table 'Directory' -Columns @('Directory','Directory_Parent','DefaultDir'))
+        $fileRows = @(Read-MsiRows -Database $database -Table 'File' -Columns @('File'))
+        $mediaRows = @(Read-MsiRows -Database $database -Table 'Media' -Columns @('DiskId'))
+        if ($properties.ContainsKey('ALLUSERS') -or $properties.ContainsKey('MSIINSTALLPERUSER') -or
+            [int]$summary.Property(15) -ne 8 -or $directoryRows.Count -ne 2 -or $fileRows.Count -ne 0 -or $mediaRows.Count -ne 0 -or
+            @($directoryRows | Where-Object { $_.Directory -ceq 'TARGETDIR' -and $null -eq $_.Directory_Parent -and $_.DefaultDir -ceq 'SourceDir' }).Count -ne 1 -or
+            @($directoryRows | Where-Object { $_.Directory -ceq 'LocalAppDataFolder' -and $_.Directory_Parent -ceq 'TARGETDIR' -and $_.DefaultDir -ceq '.' }).Count -ne 1) {
+            throw 'Synthetic MSI must remain a limited-privilege, file-free current-user package.'
+        }
         $registryRows = @(Read-MsiRows -Database $database -Table 'Registry' -Columns @('Registry','Root','Key','Name','Value','Component_'))
         $componentRows = @(Read-MsiRows -Database $database -Table 'Component' -Columns @('Component','ComponentId','Directory_','Attributes','KeyPath'))
         $featureRows = @(Read-MsiRows -Database $database -Table 'FeatureComponents' -Columns @('Feature_','Component_'))
@@ -1168,7 +1234,7 @@ function New-SyntheticRelatedMsi {
             $registryRows[0].Name -cne 'Identity' -or $registryRows[0].Value -cne $nonce -or
             $registryRows[0].Component_ -cne 'FixtureComponent' -or
             $componentRows.Count -ne 1 -or $componentRows[0].Component -cne 'FixtureComponent' -or
-            $componentRows[0].ComponentId -cne $component -or $componentRows[0].Directory_ -cne 'TARGETDIR' -or
+            $componentRows[0].ComponentId -cne $component -or $componentRows[0].Directory_ -cne 'LocalAppDataFolder' -or
             $componentRows[0].Attributes -cne '260' -or $componentRows[0].KeyPath -cne 'FixtureMarker' -or
             $featureRows.Count -ne 1 -or $featureRows[0].Feature_ -cne 'Fixture' -or
             $featureRows[0].Component_ -cne 'FixtureComponent' -or $actions.Count -ne $sequenceRows.Count) {
@@ -1301,6 +1367,7 @@ function Test-FreshOnlyRelatedProductRefusal {
         $script:freshRefusalVersion = $version
         $script:freshRefusalState = 'unavailable'
         $script:freshRefusalResult = 'unavailable'
+        $script:freshRefusalMsiDiagnostic = @{ Action = 'unavailable'; Errors = 'unavailable'; Notes = 'unavailable' }
         $fixtureOutput = @(New-SyntheticRelatedMsi -Directory $directory -Version $version)
         if ($fixtureOutput.Count -ne 1 -or $fixtureOutput[0] -isnot [Collections.IDictionary]) {
             throw 'Synthetic fixture output was not a single identity.'
@@ -1339,6 +1406,7 @@ function Test-FreshOnlyRelatedProductRefusal {
             if ($code -notin @(0,3010)) {
                 $phase = "fixture install (exit $code)"
                 $script:freshRefusalPhase = $phase
+                $script:freshRefusalMsiDiagnostic = Get-SyntheticMsiFailureDiagnostic -Path $fixtureLog
                 throw 'Synthetic fixture installation failed.'
             }
             $phase = 'fixture identity'
@@ -2915,6 +2983,7 @@ if ($env:GITHUB_JOB -ceq 'installed-fresh') {
     $script:freshRefusalVersion = 'unavailable'
     $script:freshRefusalState = 'unavailable'
     $script:freshRefusalResult = 'unavailable'
+    $script:freshRefusalMsiDiagnostic = @{ Action = 'unavailable'; Errors = 'unavailable'; Notes = 'unavailable' }
     $script:freshRefusalDiagnostic = $null
     try {
         Test-FreshOnlyRelatedProductRefusal -Kind $Kind -MsiPath $msiPath -SetupPath $setupPath `
@@ -2922,9 +2991,10 @@ if ($env:GITHUB_JOB -ceq 'installed-fresh') {
     }
     catch {
         Save-FreshRefusalDiagnostic -ErrorRecord $_
-        Write-Output ("FRESH_ONLY_REFUSAL_FAILED phase={0} version={1} state={2} result={3} line={4} type={5}" -f
+        Write-Output ("FRESH_ONLY_REFUSAL_FAILED phase={0} version={1} state={2} result={3} line={4} type={5} msi_action={6} msi_errors={7} msi_notes={8}" -f
             $script:freshRefusalPhase,$script:freshRefusalVersion,$script:freshRefusalState,
-            $script:freshRefusalResult,$script:freshRefusalDiagnostic.Line,$script:freshRefusalDiagnostic.Type)
+            $script:freshRefusalResult,$script:freshRefusalDiagnostic.Line,$script:freshRefusalDiagnostic.Type,
+            $script:freshRefusalMsiDiagnostic.Action,$script:freshRefusalMsiDiagnostic.Errors,$script:freshRefusalMsiDiagnostic.Notes)
         exit 1
     }
     Write-Output ("SHADOWPLAYER_FRESH_ONLY_REFUSAL_OK kind={0}" -f $Kind.ToLowerInvariant())
