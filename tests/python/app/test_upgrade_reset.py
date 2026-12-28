@@ -1,4 +1,4 @@
-"""Synthetic checks for the bounded 1.1.1 reset contract. OpenAI-Codex_SourceCode05, OpenAI-Codex_ResetPOSIX."""
+"""Synthetic checks for the bounded 1.1.1 reset contract. OpenAI-Codex_SourceCode05, OpenAI-Codex_ResetPOSIX, OpenAI-Codex_WinStoreLock."""
 
 import base64
 import ctypes
@@ -601,7 +601,7 @@ class UpgradeResetTests(unittest.TestCase):
         self.assertFalse(self.journal.exists())
         self.assertFalse((self.directory / reset._retired(reset._RECEIPT)).exists())
 
-    @unittest.skipUnless(os.name == "nt", "Windows uses directory sharing locks.")
+    @unittest.skipUnless(os.name == "nt", "Windows uses a directory identity mutex.")
     def test_windows_store_excludes_other_store_until_released(self):
         # OpenAI-Codex_WinProfileGuard
         with reset._Store(self.directory):
@@ -609,13 +609,63 @@ class UpgradeResetTests(unittest.TestCase):
                 with reset._Store(self.directory):
                     self.fail("A second store acquired the exclusive directory.")
             self.assertEqual(error.exception.winerror, 32)
-        # An ancestor lock must not prevent opening or writing a direct child.
+        # An ancestor lock must not prevent writing or renaming a direct child.
         with reset._Store(self.root):
             with reset._Store(self.directory) as store:
                 store.create_file(reset._RECEIPT, reset._RECEIPT_BYTES)
-                self.assertEqual(store.read(reset._RECEIPT).data, reset._RECEIPT_BYTES)
+                receipt = store.read(reset._RECEIPT)
+                self.assertEqual(receipt.data, reset._RECEIPT_BYTES)
+                store.move(reset._RECEIPT, reset._JOURNAL, receipt.item(reset._RECEIPT))
+                moved = store.read(reset._JOURNAL)
+                self.assertEqual(moved.data, reset._RECEIPT_BYTES)
+                store.move(reset._JOURNAL, reset._RECEIPT, moved.item(reset._JOURNAL))
         with reset._Store(self.directory) as reopened:
             self.assertEqual(reopened.read(reset._RECEIPT).data, reset._RECEIPT_BYTES)
+
+    @unittest.skipUnless(os.name == "nt", "Windows uses a directory identity mutex.")
+    def test_windows_mutex_failure_and_reacquisition(self):
+        # OpenAI-Codex_WinStoreLock: a failed acquisition must close pinned handles.
+        with mock.patch.object(reset._Windows, "lock_directory", side_effect=OSError(5, "synthetic")) as lock:
+            with self.assertRaises(OSError):
+                with reset._Store(self.directory):
+                    self.fail("A failed mutex must not open the store.")
+            lock.assert_called_once()
+        with reset._Store(self.directory):
+            pass
+        with reset._Store(self.directory):
+            pass
+
+    @unittest.skipUnless(os.name == "nt" and os.environ.get("GITHUB_ACTIONS") == "true"
+                         and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+                         "Independent mutex process check requires a hosted Windows runner.")
+    def test_windows_mutex_excludes_independent_process(self):
+        import subprocess
+
+        # The child opens only this synthetic fixture through the same store helper.
+        child = (
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from shadowplayer_worker.app import upgrade_reset as reset\n"
+            "try:\n"
+            "    with reset._Store(sys.argv[2]):\n"
+            "        pass\n"
+            "except OSError as error:\n"
+            "    sys.exit(0 if sys.argv[3] == 'locked' and error.winerror == 32 else 2)\n"
+            "except Exception:\n"
+            "    sys.exit(3)\n"
+            "sys.exit(0 if sys.argv[3] == 'open' else 4)\n"
+        )
+        def check(state):
+            result = subprocess.run(
+                [sys.executable, "-B", "-I", "-c", child,
+                 str(Path(reset.__file__).parents[2]), str(self.directory), state],
+                capture_output=True, timeout=20, check=False,
+            )
+            self.assertEqual(result.returncode, 0)
+
+        with reset._Store(self.directory):
+            check("locked")
+        check("open")
 
     def test_source_and_practice_do_not_enter_reset(self):
         with mock.patch.object(reset.sys, "frozen", False, create=True), \

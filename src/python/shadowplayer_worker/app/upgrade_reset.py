@@ -1,4 +1,4 @@
-"""Bounded, consented reset of current-account application state. OpenAI-Codex_SourceCode05, OpenAI-Codex_ResetPOSIX."""
+"""Bounded, consented reset of current-account application state. OpenAI-Codex_SourceCode05, OpenAI-Codex_ResetPOSIX, OpenAI-Codex_WinStoreLock."""
 
 from __future__ import annotations
 
@@ -234,6 +234,7 @@ class _Windows:
 
         self.open = bind(self.k, "CreateFileW", [w.LPCWSTR, d, d, p, d, d, h], h)
         self.close = bind(self.k, "CloseHandle", [h], w.BOOL)
+        self.create_mutex = bind(self.k, "CreateMutexW", [p, w.BOOL, w.LPCWSTR], h)
         self.info = bind(self.k, "GetFileInformationByHandle", [h, p], w.BOOL)
         self.read_file = bind(self.k, "ReadFile", [h, p, d, p, p], w.BOOL)
         self.set_info = bind(self.k, "SetFileInformationByHandle", [h, ctypes.c_int, p, d], w.BOOL)
@@ -273,6 +274,24 @@ class _Windows:
 
         self.Info = Info
 
+    def lock_directory(self, identity):
+        # Existence only. Never acquire or release mutex ownership.
+        if (type(identity) is not tuple or len(identity) != 3
+                or any(type(part) is not int or not 0 <= part <= 0xFFFFFFFF for part in identity)
+                or not (identity[1] or identity[2])):
+            raise ResetError("A verified directory identity is required.")
+        volume, high, low = identity
+        name = f"Global\\KingsleyHK0323.ShadowPlayer.NativeStore.v1.{volume:08x}.{high:08x}.{low:08x}"
+        ctypes.set_last_error(0)
+        handle = self.create_mutex(None, False, name)
+        error = ctypes.get_last_error()
+        if not handle:
+            raise ctypes.WinError(error)
+        if error:
+            self.close(handle)
+            raise ctypes.WinError(32 if error == 183 else error)
+        return handle
+
     def local_app_data(self):
         buffer = ctypes.create_unicode_buffer(32768)
         if self.folder(None, 0x1C, None, 0, buffer) != 0:
@@ -282,13 +301,11 @@ class _Windows:
             raise ResetError("A fixed local application data folder is required.")
         return path
 
-    def open_handle(self, path, directory, exclusive=False, *, write=True):
+    def open_handle(self, path, directory, *, write=True):
+        # Pin directories against deletion without blocking child renames.
+        # OpenAI-Codex_WinStoreLock
         access = (0x80 if directory else 0x80000000 | (0x00010000 if write else 0)) | 0x00020000
-        if directory and exclusive:
-            # A data-access request participates in Windows share checks.
-            # No directory enumeration is performed. OpenAI-Codex_WinProfileGuard
-            access |= 0x0001  # FILE_LIST_DIRECTORY
-        share = (0 if exclusive else 3) if directory else 1
+        share = 3 if directory else 1
         flags = 0x00200000 | (0x02000000 if directory else 0)
         handle = self.open(str(path), access, share, None, 3, flags, None)
         if handle == ctypes.c_void_p(-1).value:
@@ -356,6 +373,7 @@ class _Store:
             raise ResetError("An absolute state directory is required.")
         self.win = _Windows() if os.name == "nt" else None
         self.handles = []
+        self.mutex = None
         self.fd = None
         self.identity = None
         self.create = create
@@ -374,9 +392,14 @@ class _Store:
 
     def __exit__(self, *_):
         if self.win:
-            for handle in reversed(self.handles):
-                self.win.close(handle)
-            self.handles.clear()
+            try:
+                for handle in reversed(self.handles):
+                    self.win.close(handle)
+                self.handles.clear()
+            finally:
+                if self.mutex is not None:
+                    self.win.close(self.mutex)
+                    self.mutex = None
         elif self.fd is not None:
             os.close(self.fd)
             self.fd = None
@@ -388,7 +411,7 @@ class _Store:
             if index:
                 current /= parts[index - 1]
             try:
-                handle = self.win.open_handle(current, True, index == len(parts))
+                handle = self.win.open_handle(current, True)
             except FileNotFoundError:
                 if index != len(parts):
                     raise
@@ -396,9 +419,11 @@ class _Store:
                     return
                 os.mkdir(current)
                 self.created = True
-                handle = self.win.open_handle(current, True, index == len(parts))
+                handle = self.win.open_handle(current, True)
             self.handles.append(handle)
             identity = self.win.details(handle, True, index == len(parts))
+        # Only the final, owner-verified identity names the mutex.
+        self.mutex = self.win.lock_directory(identity)
         self.identity = identity
 
     def _open_posix(self):

@@ -1120,23 +1120,92 @@ mod tests {
         assert!(!restore_session(true, false, true));
     }
 
-    #[test]
-    fn profile_reply_rejects_inconsistent_consent() {
-        let mut profile = Profile::default();
-        assert!(!profile.apply_profile(&json!({
-            "reset": true, "accepted": true, "updates": false, "lang": 0, "remember": false
-        })));
-        assert!(!profile.apply_profile(&json!({
-            "reset": false, "accepted": false, "updates": true, "lang": 0, "remember": false
-        })));
-        profile.lang = 3;
-        profile.language_chosen = true;
-        assert!(profile.apply_profile(&json!({
-            "reset": false, "accepted": true, "updates": false, "lang": 0, "remember": false
-        })));
-        assert_eq!(profile.lang, 3);
+    // OpenAI-Codex_native111_profile_regression
+    fn profile_reply(reset: bool, accepted: bool, updates: bool, lang: i32, remember: bool) -> Value {
+        json!({
+            "reset": reset, "accepted": accepted, "updates": updates,
+            "lang": lang, "remember": remember, "stamp": "0123456789abcdef".repeat(4)
+        })
     }
 
+    fn profile_snapshot(profile: &Profile) -> (String, bool, bool, bool, bool, i32, bool, bool) {
+        (profile.profile_state.clone(), profile.reset, profile.accepted, profile.updates,
+         profile.remember, profile.lang, profile.ready, profile.needs_check)
+    }
+
+    #[test]
+    fn profile_reply_rejects_inconsistent_consent() {
+        let valid = [
+            (false, false, false, false), (false, false, false, true),
+            (false, true, false, false), (false, true, false, true),
+            (false, true, true, false), (false, true, true, true),
+            (true, false, false, false),
+        ];
+        for (reset, accepted, updates, remember) in valid {
+            let mut profile = Profile::default();
+            let reply = profile_reply(reset, accepted, updates, 0, remember);
+            assert!(profile.apply_profile(&reply), "valid reply: {reply}");
+            assert_eq!((profile.reset, profile.accepted, profile.updates, profile.remember),
+                       (reset, accepted, updates, remember));
+            assert_eq!(profile.profile_state, "0123456789abcdef".repeat(4));
+            assert!(profile.ready);
+            assert!(!profile.needs_check);
+        }
+
+        let mut profile = Profile::default();
+        profile.language_chosen = true;
+        profile.lang = 3;
+        assert!(profile.apply_profile(&profile_reply(false, true, true, 0, true)));
+        assert_eq!(profile.lang, 3);
+        let before = profile_snapshot(&profile);
+        let invalid = [
+            (false, false, true, false), (false, false, true, true),
+            (true, false, false, true), (true, false, true, false),
+            (true, false, true, true), (true, true, false, false),
+            (true, true, false, true), (true, true, true, false),
+            (true, true, true, true),
+        ];
+        for (reset, accepted, updates, remember) in invalid {
+            let mut reply = profile_reply(reset, accepted, updates, 0, remember);
+            reply["stamp"] = json!("b".repeat(64));
+            assert!(!profile.apply_profile(&reply), "invalid reply: {reply}");
+            assert_eq!(profile_snapshot(&profile), before, "invalid reply: {reply}");
+        }
+        let mut unchosen = Profile::default();
+        assert!(unchosen.apply_profile(&profile_reply(false, true, false, 2, false)));
+        assert_eq!(unchosen.lang, 2);
+    }
+
+    #[test]
+    fn profile_reply_requires_exact_lowercase_hex_stamp_and_fields() {
+        let mut profile = Profile::default();
+        profile.language_chosen = true;
+        profile.lang = 3;
+        assert!(profile.apply_profile(&profile_reply(false, true, true, 0, true)));
+        let before = profile_snapshot(&profile);
+        let valid = profile_reply(false, true, false, 1, false);
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove("stamp");
+        let mut extra = valid.clone();
+        extra["extra"] = json!(true);
+        let mut substituted = missing.clone();
+        substituted["extra"] = json!("b".repeat(64));
+        for reply in [missing, extra, substituted] {
+            assert!(!profile.apply_profile(&reply), "invalid fields: {reply}");
+            assert_eq!(profile_snapshot(&profile), before, "invalid fields: {reply}");
+        }
+        for stamp in [
+            json!(""), json!("a".repeat(63)), json!("a".repeat(65)),
+            json!("A".repeat(64)), json!(format!("{}A", "a".repeat(63))),
+            json!(format!("{}g", "a".repeat(63))), json!("é".repeat(32)),
+            json!(64), json!(true), Value::Null, json!([]), json!({}),
+        ] {
+            let mut reply = valid.clone();
+            reply["stamp"] = stamp;
+            assert!(!profile.apply_profile(&reply), "invalid stamp: {reply}");
+            assert_eq!(profile_snapshot(&profile), before, "invalid stamp: {reply}");
+        }
+    }
     #[test]
     fn rechecked_consent_stamp_rejects_changed_identity_or_permissions() {
         let stamp = || ProfileStamp { directory: PathBuf::from("profile"), identity: Some((1, 2)),

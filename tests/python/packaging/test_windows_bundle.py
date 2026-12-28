@@ -1292,6 +1292,7 @@ class ManifestTests(unittest.TestCase):
         self.assertIn("Get-ShadowPlayerRecoveryMsiPins", validation)
 
     def test_fresh_installer_workflow_uses_a_distinct_verified_artifact(self):
+        # OpenAI-Codex_SourceCode01
         workflow = (SOURCE_ROOT / ".github" / "workflows" / "windows-beta.yml").read_text(encoding="utf-8-sig")
 
         def job(name):
@@ -1302,26 +1303,144 @@ class ManifestTests(unittest.TestCase):
             self.assertIsNotNone(match, name)
             return match.group(1)
 
-        def artifact_reference(body):
-            matches = re.findall(
-                r"uses: actions/download-artifact@[^\n]+\n\s+with:\n\s+name: ([^\n]+)", body,
+        def artifact_references(body):
+            uses = re.findall(r"(?m)^[ \t]*uses: actions/download-artifact@[^\n]+$", body)
+            blocks = re.finditer(
+                r"(?m)^([ \t]*)uses: actions/download-artifact@[^\n]+\n\1with:\n", body,
             )
-            self.assertEqual(len(matches), 1)
-            return matches[0].strip()
+            references = []
+            for block in blocks:
+                fields = {}
+                for line in body[block.end():].splitlines():
+                    if not line.strip() or not line.startswith(block.group(1) + "  "):
+                        break
+                    field = re.fullmatch(r"[ \t]+([A-Za-z0-9_-]+):[ \t]*(.*)", line)
+                    self.assertIsNotNone(field)
+                    self.assertNotIn(field.group(1), fields)
+                    fields[field.group(1)] = field.group(2).strip()
+                self.assertTrue(("name" in fields) != ("artifact-ids" in fields))
+                references.append(fields)
+            self.assertEqual(len(references), len(uses))
+            return references
 
         fresh = job("installed-fresh")
         upgrade = job("installed-candidate")
+        build = job("build")
         self.assertRegex(fresh, r"(?m)^\s+- msi\s*$")
         self.assertRegex(fresh, r"(?m)^\s+- exe\s*$")
         self.assertRegex(fresh, r"(?:CANDIDATE_SCENARIO:\s*['\"]?fresh\b|-Scenario[^\n]*\bfresh\b|-\s+fresh\s*$)")
         self.assertNotIn("-PreviousMsiPath", fresh)
         self.assertNotIn("-PreviousSetupPath", fresh)
         self.assertNotIn("previous_assets", fresh)
-        fresh_artifact = artifact_reference(fresh)
-        self.assertNotEqual(fresh_artifact, artifact_reference(upgrade))
-        producer = re.fullmatch(r"\$\{\{\s*needs\.([\w-]+)\.outputs\.[\w-]+\s*\}\}", fresh_artifact)
+
+        fresh_name = "${{ needs.build.outputs.fresh_artifact_name }}"
+        upgrade_name = "${{ needs.build.outputs.artifact_name }}"
+        journey_name = "shadowplayer-windows-journey-${{ github.run_id }}-${{ github.run_attempt }}"
+        recovery_path = (
+            "${{ runner.temp }}/shadowplayer-upgrade-msi-${{ github.run_id }}-"
+            "${{ github.run_attempt }}-${{ matrix.kind }}-${{ matrix.scenario }}"
+        )
+
+        def assert_upgrade_artifacts(body):
+            self.assertCountEqual(artifact_references(body), [
+                {"name": upgrade_name,
+                 "path": "${{ runner.temp }}/candidate-${{ matrix.kind }}-${{ matrix.scenario }}"},
+                {"artifact-ids": "${{ needs.build.outputs.msi_archive_id }}",
+                 "run-id": "${{ needs.build.outputs.msi_archive_run }}",
+                 "github-token": "${{ github.token }}",
+                 "merge-multiple": "true",
+                 "path": recovery_path},
+            ])
+            self.assertIn(
+                "      - name: Download the exact reusable MSI archive\n"
+                "        if: ${{ matrix.scenario != 'fresh' && !startsWith(matrix.scenario, 'v110-') }}\n"
+                "        uses: actions/download-artifact@", body,
+            )
+
+        def assert_fresh_artifacts(body):
+            self.assertCountEqual(artifact_references(body), [
+                {"name": fresh_name, "path": "${{ runner.temp }}/fresh-candidate-${{ matrix.kind }}"},
+                {"name": journey_name, "path": "${{ runner.temp }}/shadowplayer-journey-probe"},
+            ])
+
+        assert_upgrade_artifacts(upgrade)
+
+        assert_fresh_artifacts(fresh)
+        self.assertNotEqual(fresh_name, upgrade_name)
+        producer = re.fullmatch(r"\$\{\{\s*needs\.([\w-]+)\.outputs\.[\w-]+\s*\}\}", fresh_name)
         self.assertIsNotNone(producer)
         self.assertIn("-FreshOnly", job(producer.group(1)))
+
+        for output in (
+            "msi_archive_id: ${{ steps.recovery_identity.outputs.artifact_id }}",
+            "msi_archive_run: ${{ steps.recovery_identity.outputs.run_id }}",
+            "fresh_package_result: ${{ steps.fresh_package.outcome }}",
+            "fresh_upload_result: ${{ steps.fresh_upload.outcome }}",
+            "fresh_artifact_name: ${{ steps.fresh_package.outputs.artifact_name }}",
+            "fresh_source_sha: ${{ steps.fresh_package.outputs.source_sha }}",
+            "journey_sha256: ${{ steps.fresh_package.outputs.journey_sha256 }}",
+            "journey_count: ${{ steps.fresh_package.outputs.journey_count }}",
+            "journey_upload_result: ${{ steps.journey_upload.outcome }}",
+            "SOURCE_SHA: ${{ github.sha }}",
+            '"source_sha=$env:SOURCE_SHA"',
+            '"shadowplayer-windows-fresh-only-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"',
+            "name: " + journey_name,
+        ):
+            self.assertIn(output, build)
+        for guard in (
+            "needs.build.outputs.fresh_package_result == 'success'",
+            "needs.build.outputs.fresh_upload_result == 'success'",
+            "needs.build.outputs.fresh_source_sha == github.sha",
+            "format('shadowplayer-windows-fresh-only-{0}-{1}', github.run_id, github.run_attempt)",
+            "JOURNEY_SOURCE_SHA: ${{ needs.build.outputs.fresh_source_sha }}",
+            "JOURNEY_SHA256: ${{ needs.build.outputs.journey_sha256 }}",
+            "JOURNEY_UPLOAD_RESULT: ${{ needs.build.outputs.journey_upload_result }}",
+            "$env:JOURNEY_SOURCE_SHA -cne $env:GITHUB_SHA",
+            "$env:JOURNEY_UPLOAD_RESULT -cne 'success'",
+            "$env:GITHUB_RUN_ATTEMPT",
+            "Get-FileHash -LiteralPath $probe -Algorithm SHA256",
+        ):
+            self.assertIn(guard, fresh)
+
+        invalid = {
+            "wrong attempt": fresh.replace("name: " + journey_name,
+                                           "name: " + journey_name.replace("github.run_attempt", "github.run_number"), 1),
+            "wrong producer": fresh.replace("name: " + fresh_name, "name: " + upgrade_name, 1),
+            "recovery ID in fresh": fresh.replace(
+                "name: " + fresh_name,
+                "artifact-ids: ${{ needs.build.outputs.msi_archive_id }}", 1,
+            ),
+            "missing download": fresh.replace("uses: actions/download-artifact@", "uses: actions/other@", 1),
+            "extra download": fresh + (
+                "\n      - name: Unexpected download\n"
+                "        uses: actions/download-artifact@v7\n"
+                "        with:\n          name: unexpected\n          path: unexpected\n"
+            ),
+        }
+        for reason, body in invalid.items():
+            with self.subTest(reason=reason), self.assertRaises(AssertionError):
+                assert_fresh_artifacts(body)
+
+        invalid_upgrade = {
+            "wrong recovery ID": upgrade.replace(
+                "artifact-ids: ${{ needs.build.outputs.msi_archive_id }}",
+                "artifact-ids: ${{ needs.build.outputs.artifact_name }}", 1,
+            ),
+            "wrong recovery run": upgrade.replace(
+                "run-id: ${{ needs.build.outputs.msi_archive_run }}",
+                "run-id: ${{ github.run_id }}", 1,
+            ),
+            "wrong recovery path": upgrade.replace(recovery_path, "unexpected", 1),
+            "unguarded recovery": upgrade.replace(
+                "      - name: Download the exact reusable MSI archive\n"
+                "        if: ${{ matrix.scenario != 'fresh' && !startsWith(matrix.scenario, 'v110-') }}\n",
+                "      - name: Download the exact reusable MSI archive\n", 1,
+            ),
+        }
+        for reason, body in invalid_upgrade.items():
+            with self.subTest(reason=reason), self.assertRaises(AssertionError):
+                assert_upgrade_artifacts(body)
+
         verifier = (BETA_DIR / "installer" / "Test-InstalledCandidate.ps1").read_text(encoding="utf-8-sig")
         self.assertIn("Assert-FreshOnlyMsiContract", verifier)
         self.assertIn("0x535001", verifier)

@@ -150,6 +150,15 @@ def _encode_frame(frame, masks, width: int, height: int) -> dict:
         rgb.close()
 
 
+def _close_backend(backend):
+    close = getattr(backend, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
 class NativeMonitor:
     """Serialize explicit requests; no polling, UI, persistence, or desktop capture.
 
@@ -176,10 +185,12 @@ class NativeMonitor:
             return
         still, self._still = self._still, None
         timer, self._still_timer = self._still_timer, None
-        if timer is not None:
-            timer.cancel()
-        if still is not None:
-            still.image.close()
+        try:
+            if timer is not None:
+                timer.cancel()
+        finally:
+            if still is not None:
+                still.image.close()
 
     def _expire_still(self, still):
         with self._lock:
@@ -208,17 +219,14 @@ class NativeMonitor:
             raise
 
     def _drop(self):
-        self._clear_still()
-        self._authorization = None
-        self._targets = ()
-        self._frame = 0
-        backend, self._backend = self._backend, None
-        close = getattr(backend, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:
-                pass
+        try:
+            self._clear_still()
+        finally:
+            self._authorization = None
+            self._targets = ()
+            # Frame IDs remain monotonic across authorizations in this engine.
+            backend, self._backend = self._backend, None
+            _close_backend(backend)
 
     def close(self) -> None:
         """Revoke access and release the backend. A closed monitor cannot reopen."""
@@ -268,7 +276,6 @@ class NativeMonitor:
     def _authorize(self, params: dict) -> dict:
         self._clear_still()
         self._authorization = None
-        self._frame = 0
         if (set(params) != {"index", "region", "masks", "confirmed"}
                 or params["confirmed"] is not True
                 or type(params["index"]) is not int
@@ -337,6 +344,60 @@ class NativeMonitor:
             self._remember_still(auth, result, started)
         return result
 
+    # OpenAI-Codex_DirectionCapture: consume the displayed still before dispatch.
+    def _direction(self, params) -> dict:
+        still, auth, backend = self._still, self._authorization, self._backend
+        detached = dispatch_started = False
+        try:
+            if (type(params) is not dict
+                    or set(params) != {"frame", "width", "height", "direction", "confirmed"}
+                    or params["confirmed"] is not True
+                    or any(type(params[key]) is not int or params[key] <= 0
+                           for key in ("frame", "width", "height"))
+                    or type(params["direction"]) is not str
+                    or params["direction"] not in ("left", "right", "up", "down")
+                    or still is None or auth is None or backend is None
+                    or still.authorization is not auth):
+                return {"status": "rejected"}
+            if (params["frame"] != still.frame
+                    or (params["width"], params["height"]) != still.image.size
+                    or self._clock() >= still.deadline):
+                return {"status": "rejected"}
+            self._check(auth.target, auth.foreground)
+            self._check_uncovered(auth.target, auth.rect, auth.masks)
+            if self._clock() >= still.deadline:
+                return {"status": "rejected"}
+            from shadowplayer_worker.app.native_direction import dispatch_direction
+
+            captured_at = still.deadline - _STILL_SECONDS
+            frame_id, direction = still.frame, params["direction"]
+            # Keep the verified backend only for this synchronous dispatch. No
+            # capture authority or image remains available to subsequent calls.
+            self._authorization = None
+            self._targets = ()
+            self._clear_still(still)
+            self._backend = None
+            detached = True
+            dispatch_started = True
+            status = dispatch_direction(
+                backend, auth, frame_id=frame_id, captured_at=captured_at,
+                direction=direction, clock=self._clock,
+            )
+            if type(status) is str and status in ("queued", "rejected", "unknown"):
+                return {"status": status}
+            return {"status": "unknown"}
+        except Exception:
+            # Once dispatch begins, an exception cannot prove that nothing queued.
+            return {"status": "unknown" if dispatch_started else "rejected"}
+        finally:
+            try:
+                self._drop()
+            except Exception:
+                pass
+            finally:
+                if detached:
+                    _close_backend(backend)
+
     def _visual_feature(self, params: dict) -> dict:
         still, auth = self._still, self._authorization
         if still is None or auth is None or still.authorization is not auth:
@@ -378,7 +439,11 @@ class NativeMonitor:
         """Handle one validated local IPC request; errors carry bounded codes only."""
         with self._lock:
             if self._closed:
+                if type(op) is str and op == "monitor_direction":
+                    return {"status": "rejected"}
                 raise MonitorError("closed")
+            if type(op) is str and op == "monitor_direction":
+                return self._direction(params)
             try:
                 if type(op) is not str or type(params) is not dict:
                     raise MonitorError("invalid_request")

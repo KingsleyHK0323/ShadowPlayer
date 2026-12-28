@@ -3,6 +3,9 @@
 //! OpenAI-Codex_FrameAge
 //! OpenAI-Codex_VisualCapture
 //! OpenAI-Codex_VisualAuthorization
+//! OpenAI-Codex_MonitorStatus
+//! OpenAI-Codex_DirectionIntegration
+//! OpenAI-Codex_DirectionRevocation
 
 use crate::cadence::{Cadence, Due, Rates, Stats};
 use crate::messages::tr;
@@ -11,7 +14,7 @@ use crate::{Desk, DeskWindow};
 use serde_json::{json, Value};
 use slint::ComponentHandle;
 use std::sync::{mpsc, Arc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // Request start is a conservative lower bound on capture time. A single
 // capture allows initial engine/window setup; live previews expire sooner.
@@ -37,6 +40,8 @@ mod bar_reader;
 mod digit_reader;
 #[path = "visual_project.rs"]
 mod visual_project;
+#[path = "direction.rs"]
+mod direction;
 
 // OpenAI-Codex_FrameProbeHook: expose synthetic analysis measurements to tests only.
 #[cfg(test)]
@@ -45,6 +50,7 @@ mod frame_metrics;
 use bar_reader::BarReader;
 use digit_reader::DigitReader;
 use visual_project::{VisualFrame, VisualProject};
+use direction::{DirectionFrame, DirectionGate};
 
 // OpenAI-Codex_Readback
 
@@ -109,6 +115,138 @@ struct Analysis {
     grid: Option<Vec<Cell>>,
     compared: bool,
 }
+
+// Fixed messages only. Labels, paths and numeric results are never translated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MonitorText {
+    AccessEnded,
+    ScopeChanged,
+    RevokedList,
+    Revoked,
+    SingleExpired,
+    LiveExpired,
+    LiveResumed,
+    Authorized,
+    Listing,
+    NoSources,
+    SourcesListed,
+    WindowSelected,
+    DirectionRefused,
+    DirectionUnknown,
+    DirectionWaiting,
+    VisualConsumed,
+    Ready,
+    Stopped,
+    FocusLost,
+    ReadRefused,
+    Taught,
+}
+impl MonitorText {
+    fn words(self) -> [&'static str; 5] {
+        match self {
+            Self::AccessEnded => ["Monitor access ended. List sources and review permission again.", "Monitor access ended. List sources and review permission again.", "監控存取已停止。請重新列出來源並檢閱授權。", "監控存取已停止。請重新列出來源並檢閱授權。", "监控访问已停止。请重新列出来源并查看授权。"],
+            Self::ScopeChanged => ["Scope changed. List sources, select the window and review permission again.", "Scope changed. List sources, select the window and review permission again.", "範圍已變更。請重新列出來源、選取視窗並檢閱授權。", "範圍已變更。請重新列出來源、選取視窗並檢閱授權。", "范围已更改。请重新列出来源、选择窗口并查看授权。"],
+            Self::RevokedList => ["Access revoked. List sources to choose another window.", "Access revoked. List sources to choose another window.", "已撤銷存取。請重新列出來源以選取其他視窗。", "已撤銷存取。請重新列出來源以選取其他視窗。", "已撤销访问。请重新列出来源以选择其他窗口。"],
+            Self::Revoked => ["Access revoked.", "Access revoked.", "已撤銷存取。", "已撤銷存取。", "已撤销访问。"],
+            Self::SingleExpired => ["The single frame expired. Capture another frame when ready.", "The single frame expired. Capture another frame when ready.", "單幀已逾期。準備好後請重新擷取。", "單幀已逾期。準備好後請重新擷取。", "单帧已过期。准备好后请重新捕获。"],
+            Self::LiveExpired => ["Frame expired. Waiting for a fresh frame.", "Frame expired. Waiting for a fresh frame.", "影格已逾期。正在等候新影格。", "影格已逾期。正在等候新影格。", "帧已过期。正在等待新帧。"],
+            Self::LiveResumed => ["Fresh frame received. Monitoring resumed.", "Fresh frame received. Monitoring resumed.", "已收到新影格。監控已恢復。", "已收到新影格。監控已恢復。", "已收到新帧。监控已恢复。"],
+            Self::Authorized => ["Access authorized. Capture only when requested.", "Access authorised. Capture only when requested.", "已授權。只在要求時擷取。", "已授權。只在要求時擷取。", "已授权。仅在请求时捕获。"],
+            Self::Listing => ["Listing visible sources…", "Listing visible sources…", "正在列出可見來源…", "正在列出可見來源…", "正在列出可见来源…"],
+            Self::NoSources => ["No visible sources found. Open the target window, then list sources again.", "No visible sources found. Open the target window, then list sources again.", "找不到可見來源。請開啟目標視窗，再重新列出來源。", "找不到可見來源。請開啟目標視窗，再重新列出來源。", "未找到可见来源。请打开目标窗口，再重新列出来源。"],
+            Self::SourcesListed => ["Sources listed. Select a window, then review and authorize it.", "Sources listed. Select a window, then review and authorise it.", "已列出來源。請選取視窗，再檢閱並授權。", "已列出來源。請選取視窗，再檢閱並授權。", "已列出来源。请选择窗口，再查看并授权。"],
+            Self::DirectionRefused => ["Direction was not sent. Capture a new single frame before trying again.", "Direction was not sent. Capture a new single frame before trying again.", "方向要求未送出。再次嘗試前請擷取新單幀。", "方向要求未送出。再次嘗試前請擷取新單幀。", "方向请求未发送。再次尝试前请捕获新单帧。"],
+            Self::VisualConsumed => ["This still was used. Capture another single frame before a direction or visual request.", "This still was used. Capture another single frame before a direction or visual request.", "此單幀已使用。要求方向或視覺讀值前，請重新擷取單幀。", "此單幀已使用。要求方向或視覺讀值前，請重新擷取單幀。", "此单帧已使用。请求方向或视觉读值前，请重新捕获单帧。"],
+            Self::DirectionWaiting => ["Direction requested. Waiting for the receipt; access is revoked.", "Direction requested. Waiting for the receipt; access is revoked.", "已要求方向輸入。正在等候回條；存取已撤銷。", "已要求方向輸入。正在等候回條；存取已撤銷。", "已请求方向输入。正在等待回执，访问已撤销。"],
+            Self::DirectionUnknown => ["Direction outcome is unknown. Check the target before making a new request.", "Direction outcome is unknown. Check the target before making a new request.", "方向結果不明。提出新要求前請檢查目標。", "方向結果不明。提出新要求前請檢查目標。", "方向结果不明。发出新请求前请检查目标。"],
+            Self::WindowSelected => ["Window selected. Review the scope before authorizing access.", "Window selected. Review the scope before authorising access.", "已選取視窗。請先檢閱範圍，再授權存取。", "已選取視窗。請先檢閱範圍，再授權存取。", "已选择窗口。请先查看范围，再授权访问。"],
+            Self::Ready => ["Ready.", "Ready.", "已就緒。", "已就緒。", "已就绪。"],
+            Self::Stopped => ["Stopped.", "Stopped.", "已停止。", "已停止。", "已停止。"],
+            Self::FocusLost => ["Paused and access revoked after focus loss.", "Paused and access revoked after focus loss.", "失去焦點，已暫停並撤銷存取。", "失去焦點，已暫停並撤銷存取。", "失去焦点，已暂停并撤销访问。"],
+            Self::ReadRefused => ["Cannot read reliably. Capture a new single frame, then select and teach the complete bar or digit strip.", "Cannot read reliably. Capture a new single frame, then select and teach the complete bar or digit strip.", "無法可靠讀取。請重新擷取單幀，再選取完整進度條或數字列教學。", "無法可靠讀取。請重新擷取單幀，再選取完整進度條或數字列教學。", "无法可靠读取。请重新捕获单帧，再选择完整进度条或数字条教学。"],
+            Self::Taught => ["Sample taught. Capture another single frame before reading.", "Sample taught. Capture another single frame before reading.", "已教導樣本。讀值前請再擷取一張單幀。", "已教導樣本。讀值前請再擷取一張單幀。", "已教学样本。读值前请再捕获一张单帧。"],
+        }
+    }
+    fn render(self, lang: i32) -> slint::SharedString {
+        let w = self.words();
+        tr(lang, w[0], w[1], w[2], w[3], w[4])
+    }
+    fn matches(self, text: &str) -> bool {
+        self.words().iter().any(|word| *word == text)
+    }
+    fn from_status(text: &str) -> Option<Self> {
+        [Self::AccessEnded, Self::ScopeChanged, Self::RevokedList, Self::Revoked, Self::SingleExpired, Self::LiveExpired, Self::LiveResumed, Self::Authorized, Self::Listing, Self::NoSources, Self::SourcesListed, Self::WindowSelected, Self::DirectionRefused, Self::DirectionUnknown, Self::DirectionWaiting, Self::VisualConsumed, Self::Ready, Self::Stopped, Self::FocusLost]
+            .into_iter().find(|message| message.matches(text))
+    }
+    fn from_reading(text: &str) -> Option<Self> {
+        [Self::ReadRefused, Self::Taught, Self::SingleExpired]
+            .into_iter().find(|message| message.matches(text))
+    }
+}
+
+// Reuse the displayed numeric snapshot without advancing the clock or cadence.
+struct ReportInfo {
+    stats: Stats,
+    rates: Rates,
+    key: Cell,
+    compared: bool,
+    grid: Option<Vec<Cell>>,
+    frame_gaps: u64,
+    paint_skips: u64,
+    preview_expired: u64,
+}
+impl ReportInfo {
+    fn render(&self, lang: i32) -> slint::SharedString {
+        let baseline = if self.compared {
+            tr(lang, "Compared with previous frame", "Compared with previous frame",
+                "已與前一幀比較", "已與前一幀比較", "已与前一帧比较")
+        } else {
+            tr(lang, "Baseline frame", "Baseline frame", "基準幀", "基準幀", "基准帧")
+        };
+        let labels = tr(lang, "Target key/full; completed analysis key/full; skipped (cadence/source/abandoned); display coalesced",
+            "Target key/full; completed analysis key/full; skipped (cadence/source/abandoned); display coalesced",
+            "目標關鍵／完整；已完成分析關鍵／完整；略過（節奏／來源／中止）；合併顯示",
+            "目標關鍵／完整；已完成分析關鍵／完整；略過（節奏／來源／中止）；合併顯示",
+            "目标关键／完整；已完成分析关键／完整；跳过（节奏／来源／中止）；合并显示");
+        let summary = tr(lang, "Center changed/visible and difference sum; last full grid changed/visible/difference sum",
+            "Centre changed/visible and difference sum; last full grid changed/visible/difference sum",
+            "中央變動／可見及差值總和；網格變動／可見／差值總和",
+            "中央變動／可見及差值總和；網格變動／可見／差值總和",
+            "中央变化／可见及差值总和；网格变化／可见／差值总和");
+        let grid = self.grid.as_ref().map(|cells| cells.iter()
+            .map(|c| format!("{}/{}/{}", c.changed, c.pixels, c.intensity))
+            .collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        let cadence_skips = self.stats.skipped.saturating_sub(self.stats.source_dropped)
+            .saturating_sub(self.stats.abandoned).saturating_sub(self.stats.expired);
+        let expired = tr(lang, "Expired analysis / previews", "Expired analysis / previews",
+            "逾期分析／預覽", "逾期分析／預覽", "过期分析／预览");
+        format!("{}\n{}: {}/{} Hz; {:.1}/{:.1} Hz; {}/{}/{}; {}\n{}: {}/{}\n{}: {}/{} / {}; {}",
+            baseline, labels, self.rates.key, self.rates.full, self.stats.key_hz, self.stats.full_hz,
+            cadence_skips, self.stats.source_dropped.saturating_add(self.frame_gaps), self.stats.abandoned,
+            self.paint_skips, expired, self.stats.expired, self.preview_expired, summary,
+            self.key.changed, self.key.pixels, self.key.intensity, grid).into()
+    }
+}
+enum MonitorInfo {
+    Report(ReportInfo),
+    Expired { analysis: u64, previews: u64 },
+}
+impl MonitorInfo {
+    fn render(&self, lang: i32) -> slint::SharedString {
+        match self {
+            Self::Report(report) => report.render(lang),
+            Self::Expired { analysis, previews } => {
+                let label = tr(lang, "Expired analysis / previews", "Expired analysis / previews",
+                    "逾期分析／預覽", "逾期分析／預覽", "过期分析／预览");
+                format!("{label}: {analysis}/{previews}").into()
+            }
+        }
+    }
+    fn matches(&self, text: &str) -> bool {
+        (0..5).any(|lang| self.render(lang).as_str() == text)
+    }
+}
+
 
 fn nibble(b: u8) -> Option<u8> {
     match b {
@@ -363,6 +501,21 @@ struct Preview {
     rgb: Arc<Vec<u8>>,
 }
 
+// A reply may use the consumed identity, but never a changed or expired frame.
+fn visual_reply_current(expected: &VisualFrame, current: Option<&VisualFrame>) -> bool {
+    current == Some(expected)
+}
+
+// A consumed still remains available to validate its own reply, never to submit again.
+fn still_available(displayed: Option<ReadingStamp>, consumed: Option<ReadingStamp>) -> bool {
+    displayed.is_some() && displayed != consumed
+}
+
+// Confirmation never extends the displayed frame lifetime or transfers to another frame.
+fn direction_confirmation_current(expected: &DirectionFrame, current: Option<&DirectionFrame>, age: Option<Duration>) -> bool {
+    current == Some(expected) && age.is_some_and(|elapsed| elapsed < Duration::from_secs(10))
+}
+
 pub struct Monitor {
     worker: Worker,
     analyzer: Analyzer,
@@ -385,13 +538,18 @@ pub struct Monitor {
     displayed_started_ns: Option<u64>,
     displayed_stamp: Option<ReadingStamp>,
     visual: VisualProject,
+    direction: DirectionGate,
+    direction_prompt: Option<(DirectionFrame, Instant)>,
+    direction_drain: Option<(Instant, bool)>,
     pending_visual: Option<VisualFrame>,
+    consumed_still: Option<ReadingStamp>,
     pending_preview: Option<Preview>,
     last_preview_ns: Option<u64>,
     displayed_capture_ns: Option<u64>,
     preview_expired: u64,
     waiting_fresh: bool,
     last_grid: Option<Vec<Cell>>,
+    info: Option<MonitorInfo>,
     frame_gaps: u64,
     paint_skips: u64,
     last_frame: Option<u64>,
@@ -409,9 +567,10 @@ impl Default for Monitor {
             authorized: false, live: false, once: false, details: false,
             image_size: None, previous: None, previous_started_ns: None, displayed_started_ns: None,
             displayed_stamp: None,
-            visual: VisualProject::default(), pending_visual: None, pending_preview: None, last_preview_ns: None,
+            visual: VisualProject::default(), direction: DirectionGate::default(), direction_prompt: None, direction_drain: None,
+            pending_visual: None, consumed_still: None, pending_preview: None, last_preview_ns: None,
             displayed_capture_ns: None, preview_expired: 0, waiting_fresh: false,
-            last_grid: None, frame_gaps: 0, paint_skips: 0, last_frame: None,
+            last_grid: None, info: None, frame_gaps: 0, paint_skips: 0, last_frame: None,
             readers: Readers::default(),
         }
     }
@@ -422,9 +581,29 @@ impl Monitor {
         self.origin.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
     }
 
+    pub fn cancel_direction_prompt(&mut self, ui: &DeskWindow) {
+        if self.direction_prompt.take().is_some() {
+            self.direction.cancel();
+            ui.global::<Desk>().set_confirming(false);
+        }
+    }
+
+    pub fn cancel_direction(&mut self, ui: &DeskWindow) {
+        self.cancel_direction_prompt(ui);
+        self.direction.cancel();
+        if self.direction_drain.is_some() { self.worker.revoke_direction(); }
+    }
+
     fn invalidate(&mut self, ui: &DeskWindow, clear_sources: bool) {
+        self.cancel_direction(ui);
+        self.invalidate_capture(ui, clear_sources);
+    }
+
+    // A submitted direction owns its worker until the bounded receipt is drained.
+    fn invalidate_capture(&mut self, ui: &DeskWindow, clear_sources: bool) {
         self.visual.invalidate(ui);
         self.pending_visual = None;
+        self.consumed_still = None;
         self.displayed_started_ns = None;
         self.displayed_stamp = None;
         self.clear_readers(ui);
@@ -442,11 +621,12 @@ impl Monitor {
         self.preview_expired = 0;
         self.waiting_fresh = false;
         self.last_grid = None;
+        self.info = None;
         self.frame_gaps = 0;
         self.paint_skips = 0;
         self.image_size = None;
         self.last_frame = None;
-        self.worker.cancel();
+        if self.direction_drain.is_none() { self.worker.cancel(); }
         self.request = None;
         self.analyzer.release();
         let desk = ui.global::<Desk>();
@@ -465,17 +645,30 @@ impl Monitor {
         }
     }
 
-    fn message(ui: &DeskWindow, us: &str, gb: &str, hk: &str, tw: &str, cn: &str) {
+    fn message(ui: &DeskWindow, message: MonitorText) {
         let desk = ui.global::<Desk>();
-        desk.set_status(tr(desk.get_lang(), us, gb, hk, tw, cn));
+        desk.set_status(message.render(desk.get_lang()));
+    }
+
+    pub fn refresh_language(&self, ui: &DeskWindow) {
+        self.visual.refresh_language(ui);
+        let desk = ui.global::<Desk>();
+        if desk.get_page() != 1 { return; }
+        let lang = desk.get_lang();
+        if let Some(message) = MonitorText::from_status(desk.get_status().as_str()) {
+            desk.set_status(message.render(lang));
+        }
+        if let Some(message) = MonitorText::from_reading(desk.get_reading_result().as_str()) {
+            desk.set_reading_result(message.render(lang));
+        }
+        if let Some(info) = self.info.as_ref() {
+            if info.matches(desk.get_info().as_str()) { desk.set_info(info.render(lang)); }
+        }
     }
 
     fn failed(&mut self, ui: &DeskWindow) {
         self.invalidate(ui, true);
-        Self::message(ui, "Monitor access ended. List sources and review permission again.",
-            "Monitor access ended. List sources and review permission again.",
-            "監控存取已停止。請重新列出來源並檢閱授權。", "監控存取已停止。請重新列出來源並檢閱授權。",
-            "监控访问已停止。请重新列出来源并查看授权。");
+        Self::message(ui, MonitorText::AccessEnded);
         ui.global::<Desk>().set_error(true);
     }
 
@@ -496,16 +689,27 @@ impl Monitor {
     }
 
     pub fn busy(&self) -> bool {
-        self.worker.busy() || self.analyzer.pending || self.visual.busy()
+        self.worker.busy() || self.analyzer.pending || self.visual.busy() || self.direction.busy()
     }
 
     // The shell must keep ticking for still-frame expiry without marking the UI busy.
     pub fn needs_tick(&self) -> bool {
-        self.busy() || self.displayed_started_ns.is_some()
+        self.busy() || self.displayed_started_ns.is_some() || self.direction_prompt.is_some()
     }
 
     pub fn stop(&mut self, ui: &DeskWindow) {
         self.invalidate(ui, true);
+        self.scope = Scope::default();
+    }
+
+    pub fn direction_pending(&self) -> bool {
+        self.direction.busy() || self.direction_drain.is_some()
+    }
+
+    pub fn focus_lost(&mut self, ui: &DeskWindow) {
+        // A submitted request may still need its paired release. Keep only its receipt.
+        self.cancel_direction_prompt(ui);
+        self.invalidate_capture(ui, true);
         self.scope = Scope::default();
     }
 
@@ -517,6 +721,7 @@ impl Monitor {
     }
 
     fn hide_reading_frame(&mut self, ui: &DeskWindow) {
+        self.consumed_still = None;
         self.displayed_started_ns = None;
         self.displayed_stamp = None;
         self.readers.hide_frame();
@@ -538,6 +743,65 @@ impl Monitor {
         let masks = self.scope.masks.iter().map(|&r| projected_mask(r, source, *size))
             .collect::<Option<Vec<_>>>()?;
         Some((stamp, *size, masks))
+    }
+
+    fn direction_frame(&self, ui: &DeskWindow) -> Option<DirectionFrame> {
+        if !still_available(self.displayed_stamp, self.consumed_still) { return None; }
+        let frame = self.visual_frame(ui)?;
+        Some(DirectionFrame { generation: frame.generation, frame: frame.frame, serial: frame.serial,
+            width: frame.width, height: frame.height, name: self.scope.name.clone() })
+    }
+
+    fn direction_action(&mut self, ui: &DeskWindow, direction: &str, confirmed: bool) {
+        let desk = ui.global::<Desk>();
+        if desk.get_page() != 1 || self.live || self.once || self.busy() || self.request.is_some() {
+            if confirmed { self.cancel_direction_prompt(ui); }
+            return;
+        }
+        if !confirmed && self.displayed_stamp.is_some() && !still_available(self.displayed_stamp, self.consumed_still) {
+            Self::message(ui, MonitorText::VisualConsumed);
+            return;
+        }
+        let current = self.direction_frame(ui);
+        if !confirmed {
+            if let Some(frame) = current {
+                if self.direction.prepare(ui, frame.clone(), direction) {
+                    self.direction_prompt = Some((frame, Instant::now()));
+                }
+            }
+            return;
+        }
+        let prompt = self.direction_prompt.take();
+        let valid = prompt.as_ref().is_some_and(|(frame, opened)| direction_confirmation_current(
+            frame, current.as_ref(), Instant::now().checked_duration_since(*opened)));
+        let params = if valid { current.as_ref().and_then(|frame| self.direction.confirm(frame, direction)) } else { None };
+        let Some(params) = params else {
+            self.direction.cancel();
+            Self::message(ui, MonitorText::DirectionRefused);
+            return;
+        };
+        // Submit only to the current worker, then transfer that same worker to the gate.
+        let submitted = self.worker.submit("monitor_direction", params);
+        let transferred = match submitted {
+            Ok(id) => {
+                let worker = std::mem::take(&mut self.worker);
+                if let Err(worker) = self.direction.wait(worker, id) {
+                    // The request may already be in flight. Drain without resubmitting or cancelling it.
+                    worker.revoke_direction();
+                    self.worker = worker;
+                    self.direction_drain = Some((Instant::now(), false));
+                    self.direction.cancel();
+                    false
+                } else { true }
+            }
+            Err(_) => {
+                self.direction.cancel();
+                false
+            }
+        };
+        self.invalidate_capture(ui, true);
+        self.scope = Scope::default();
+        Self::message(ui, if transferred { MonitorText::DirectionWaiting } else { MonitorText::DirectionUnknown });
     }
 
     fn reading_context(&self, ui: &DeskWindow) -> Option<(ReadingStamp, (u32, u32), Vec<Rect>)> {
@@ -566,24 +830,14 @@ impl Monitor {
         self.last_preview_ns = None;
         self.hide_reading_frame(ui);
         desk.set_preview(slint::Image::default());
-        let lang = desk.get_lang();
-        let message = tr(lang, "The single frame expired. Capture another frame when ready.",
-            "The single frame expired. Capture another frame when ready.",
-            "單幀已逾期。準備好後請重新擷取。", "單幀已逾期。準備好後請重新擷取。",
-            "单帧已过期。准备好后请重新捕获。");
-        desk.set_reading_result(message.clone());
-        desk.set_status(message);
+        desk.set_reading_result(MonitorText::SingleExpired.render(desk.get_lang()));
+        Self::message(ui, MonitorText::SingleExpired);
     }
 
     fn reading_refused(&mut self, ui: &DeskWindow) {
         self.clear_readers(ui);
         let desk = ui.global::<Desk>();
-        desk.set_reading_result(tr(desk.get_lang(),
-            "Cannot read reliably. Capture a new single frame, then select and teach the complete bar or digit strip.",
-            "Cannot read reliably. Capture a new single frame, then select and teach the complete bar or digit strip.",
-            "無法可靠讀取。請重新擷取單幀，再選取完整進度條或數字列教學。",
-            "無法可靠讀取。請重新擷取單幀，再選取完整進度條或數字列教學。",
-            "无法可靠读取。请重新捕获单帧，再选择完整进度条或数字条教学。"));
+        desk.set_reading_result(MonitorText::ReadRefused.render(desk.get_lang()));
     }
 
     fn reading_action(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) {
@@ -645,12 +899,7 @@ impl Monitor {
             };
             if result.is_err() { self.reading_refused(ui); }
             else {
-                desk.set_reading_result(tr(desk.get_lang(),
-                    "Sample taught. Capture another single frame before reading.",
-                    "Sample taught. Capture another single frame before reading.",
-                    "已教導樣本。讀值前請再擷取一張單幀。",
-                    "已教導樣本。讀值前請再擷取一張單幀。",
-                    "已教学样本。读值前请再捕获一张单帧。"));
+                desk.set_reading_result(MonitorText::Taught.render(desk.get_lang()));
             }
             return;
         }
@@ -700,6 +949,7 @@ impl Monitor {
     fn start_capture(&mut self, ui: &DeskWindow, live: bool) {
         if !self.authorized || self.busy() || self.live || self.once { return; }
         if live {
+            self.consumed_still = None;
             self.visual.invalidate(ui);
             self.pending_visual = None;
             self.clear_readers(ui);
@@ -754,19 +1004,26 @@ impl Monitor {
         // Cancelling the bridge releases its frozen targets as well. Require a
         // fresh explicit listing and selection before the next authorization.
         self.invalidate(ui, true);
-        Self::message(ui, "Scope changed. List sources, select the window and review permission again.",
-            "Scope changed. List sources, select the window and review permission again.",
-            "範圍已變更。請重新列出來源、選取視窗並檢閱授權。",
-            "範圍已變更。請重新列出來源、選取視窗並檢閱授權。",
-            "范围已更改。请重新列出来源、选择窗口并查看授权。");
+        Self::message(ui, MonitorText::ScopeChanged);
     }
 
     pub fn handle(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) -> bool {
+        if op == "monitor-direction" {
+            self.direction_action(ui, value, confirmed);
+            return true;
+        }
         if op.starts_with("visual-") {
             let desk = ui.global::<Desk>();
             if desk.get_page() != 1 || desk.get_confirming() || self.live || self.once
                 || self.busy() || self.request.is_some()
             { return true; }
+            if matches!(op, "visual-add" | "visual-read") && self.displayed_stamp.is_some()
+                && !still_available(self.displayed_stamp, self.consumed_still)
+            {
+                Self::message(ui, MonitorText::VisualConsumed);
+                return true;
+            }
+            // Keep the original identity for validating the in-flight feature reply.
             let frame = self.visual_frame(ui);
             if let Some(params) = self.visual.handle(ui, op, value, confirmed, frame.as_ref()) {
                 // The child may request one feature only after explicit confirmation.
@@ -775,6 +1032,9 @@ impl Monitor {
                     self.visual.invalidate(ui);
                     return true;
                 }
+                self.consumed_still = self.displayed_stamp;
+                desk.set_visual_fresh(false);
+                Self::message(ui, MonitorText::VisualConsumed);
                 self.pending_visual = Some(frame);
                 if !self.submit("monitor_visual_feature", params, Request::Visual(self.generation)) {
                     self.pending_visual = None;
@@ -796,7 +1056,7 @@ impl Monitor {
                 self.invalidate(ui, true);
                 if !self.submit("monitor_sources", json!({}), Request::Sources(self.generation)) {
                     self.failed(ui);
-                }
+                } else { Self::message(ui, MonitorText::Listing); }
             }
             "source" => {
                 let index = if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
@@ -805,11 +1065,7 @@ impl Monitor {
                 if let Some(index) = index.filter(|i| *i < self.sources.len()) {
                     if self.authorized || self.busy() {
                         self.stop(ui);
-                        Self::message(ui, "Access revoked. List sources to choose another window.",
-                            "Access revoked. List sources to choose another window.",
-                            "已撤銷存取。請重新列出來源以選取其他視窗。",
-                            "已撤銷存取。請重新列出來源以選取其他視窗。",
-                            "已撤销访问。请重新列出来源以选择其他窗口。");
+                        Self::message(ui, MonitorText::RevokedList);
                         return true;
                     }
                     let name = self.sources[index].clone();
@@ -819,6 +1075,7 @@ impl Monitor {
                     self.index = Some(index);
                     desk.set_source_index(index as i32);
                     desk.set_target_name(name.into());
+                    Self::message(ui, MonitorText::WindowSelected);
                 }
             }
             "authorize" if value.is_empty() && !self.authorized && !self.busy() => {
@@ -837,7 +1094,7 @@ impl Monitor {
             }
             "revoke" if value.is_empty() => {
                 self.stop(ui);
-                Self::message(ui, "Access revoked.", "Access revoked.", "已撤銷存取。", "已撤銷存取。", "已撤销访问。");
+                Self::message(ui, MonitorText::Revoked);
             }
             "details" if value.is_empty() => {
                 self.details = !self.details;
@@ -860,24 +1117,17 @@ impl Monitor {
         self.hide_reading_frame(ui);
         let desk = ui.global::<Desk>();
         desk.set_preview(slint::Image::default());
-        let expired = tr(desk.get_lang(), "Expired analysis / previews", "Expired analysis / previews",
-            "逾期分析／預覽", "逾期分析／預覽", "过期分析／预览");
-        desk.set_info(format!("{}: {}/{}", expired, self.cadence.stats(self.now()).expired,
-            self.preview_expired).into());
+        let info = MonitorInfo::Expired { analysis: self.cadence.stats(self.now()).expired, previews: self.preview_expired };
+        desk.set_info(info.render(desk.get_lang()));
+        self.info = Some(info);
         if self.once {
             self.once = false;
             self.cadence.stop();
             self.analyzer.release();
-            Self::message(ui, "The single frame expired. Capture another frame when ready.",
-                "The single frame expired. Capture another frame when ready.",
-                "單幀已逾期。準備好後請重新擷取。", "單幀已逾期。準備好後請重新擷取。",
-                "单帧已过期。准备好后请重新捕获。");
+            Self::message(ui, MonitorText::SingleExpired);
         } else if self.live {
             self.waiting_fresh = true;
-            Self::message(ui, "Frame expired. Waiting for a fresh frame.",
-                "Frame expired. Waiting for a fresh frame.",
-                "影格已逾期。正在等候新影格。", "影格已逾期。正在等候新影格。",
-                "帧已过期。正在等待新帧。");
+            Self::message(ui, MonitorText::LiveExpired);
         }
     }
 
@@ -910,54 +1160,55 @@ impl Monitor {
         self.displayed_capture_ns = if immediate { None } else { Some(preview.started_ns) };
         if self.waiting_fresh {
             self.waiting_fresh = false;
-            Self::message(ui, "Fresh frame received. Monitoring resumed.",
-                "Fresh frame received. Monitoring resumed.",
-                "已收到新影格。監控已恢復。", "已收到新影格。監控已恢復。", "已收到新帧。监控已恢复。");
+            Self::message(ui, MonitorText::LiveResumed);
         }
         true
     }
 
-    fn report(&self, ui: &DeskWindow, stats: Stats, result: &Analysis, measured: bool) {
+    fn report(&mut self, ui: &DeskWindow, stats: Stats, result: &Analysis, measured: bool) {
         let desk = ui.global::<Desk>();
-        let lang = desk.get_lang();
         if measured {
             desk.set_actual_key(stats.key_hz as f32);
             desk.set_actual_full(stats.full_hz as f32);
         }
-        let baseline = if result.compared {
-            tr(lang, "Compared with previous frame", "Compared with previous frame",
-                "已與前一幀比較", "已與前一幀比較", "已与前一帧比较")
-        } else {
-            tr(lang, "Baseline frame", "Baseline frame", "基準幀", "基準幀", "基准帧")
-        };
-        let labels = tr(lang, "Target key/full; completed analysis key/full; skipped (cadence/source/abandoned); display coalesced",
-            "Target key/full; completed analysis key/full; skipped (cadence/source/abandoned); display coalesced",
-            "目標關鍵／完整；已完成分析關鍵／完整；略過（節奏／來源／中止）；合併顯示",
-            "目標關鍵／完整；已完成分析關鍵／完整；略過（節奏／來源／中止）；合併顯示",
-            "目标关键／完整；已完成分析关键／完整；跳过（节奏／来源／中止）；合并显示");
-        let summary = tr(lang, "Center changed/visible and difference sum; last full grid changed/visible/difference sum",
-            "Centre changed/visible and difference sum; last full grid changed/visible/difference sum",
-            "中央變動／可見及差值總和；網格變動／可見／差值總和",
-            "中央變動／可見及差值總和；網格變動／可見／差值總和",
-            "中央变化／可见及差值总和；网格变化／可见／差值总和");
-        let grid = self.last_grid.as_ref().map(|cells| cells.iter()
-            .map(|c| format!("{}/{}/{}", c.changed, c.pixels, c.intensity))
-            .collect::<Vec<_>>().join(" ")).unwrap_or_default();
-        let cadence_skips = stats.skipped.saturating_sub(stats.source_dropped)
-            .saturating_sub(stats.abandoned).saturating_sub(stats.expired);
-        let expired = tr(lang, "Expired analysis / previews", "Expired analysis / previews",
-            "逾期分析／預覽", "逾期分析／預覽", "过期分析／预览");
-        desk.set_info(format!("{}\n{}: {}/{} Hz; {:.1}/{:.1} Hz; {}/{}/{}; {}\n{}: {}/{}\n{}: {}/{} / {}; {}",
-            baseline, labels, self.rates.key, self.rates.full, stats.key_hz, stats.full_hz,
-            cadence_skips, stats.source_dropped.saturating_add(self.frame_gaps), stats.abandoned,
-            self.paint_skips, expired, stats.expired, self.preview_expired, summary,
-            result.key.changed, result.key.pixels, result.key.intensity, grid).into());
+        let info = MonitorInfo::Report(ReportInfo {
+            stats, rates: self.rates, key: result.key, compared: result.compared,
+            grid: self.last_grid.clone(), frame_gaps: self.frame_gaps,
+            paint_skips: self.paint_skips, preview_expired: self.preview_expired,
+        });
+        desk.set_info(info.render(desk.get_lang()));
+        self.info = Some(info);
     }
 
     pub fn tick(&mut self, ui: &DeskWindow) {
+        if let Some((frame, opened)) = self.direction_prompt.as_ref() {
+            let current = self.direction_frame(ui);
+            let age = Instant::now().checked_duration_since(*opened);
+            if !ui.global::<Desk>().get_confirming() || !direction_confirmation_current(frame, current.as_ref(), age) {
+                self.cancel_direction_prompt(ui);
+            }
+        }
+        // Poll independently of capture authorization, including after a focus change.
+        self.direction.poll(ui);
+        if let Some((started, revoked)) = self.direction_drain.as_mut() {
+            // Revoke at the receipt deadline, but never close an active paired release.
+            // The worker request has its own bounded deadline and returns on expiry.
+            if !*revoked && started.elapsed() >= Duration::from_secs(5) {
+                self.worker.revoke_direction();
+                *revoked = true;
+            }
+            if self.worker.poll().is_some() {
+                self.worker.close();
+                self.worker = Worker::default();
+                self.direction_drain = None;
+            } else { return; }
+        }
         self.tick_inner(ui);
         let frame = self.visual_frame(ui);
         self.visual.tick(ui, frame.as_ref());
+        if self.consumed_still.is_some() && self.consumed_still == self.displayed_stamp {
+            ui.global::<Desk>().set_visual_fresh(false);
+        }
     }
 
     fn tick_inner(&mut self, ui: &DeskWindow) {
@@ -986,6 +1237,7 @@ impl Monitor {
                             let model = self.sources.iter().map(|s| slint::SharedString::from(s.as_str())).collect::<Vec<_>>();
                             desk.set_sources(slint::ModelRc::new(slint::VecModel::from(model)));
                             desk.set_error(false);
+                            Self::message(ui, if self.sources.is_empty() { MonitorText::NoSources } else { MonitorText::SourcesListed });
                         }
                         Request::Authorize(_) => {
                             let name = value.get("name").and_then(Value::as_str);
@@ -1002,15 +1254,13 @@ impl Monitor {
                             self.authorized = true;
                             desk.set_authorized(true);
                             desk.set_error(false);
-                            Self::message(ui, "Access authorized. Capture only when requested.",
-                                "Access authorised. Capture only when requested.", "已授權。只在要求時擷取。",
-                                "已授權。只在要求時擷取。", "已授权。仅在请求时捕获。");
+                            Self::message(ui, MonitorText::Authorized);
                         }
                         Request::Visual(_) => {
                             let expected = self.pending_visual.take();
                             let current = self.visual_frame(ui);
-                            match (expected, current) {
-                                (Some(expected), Some(current)) if expected == current => {
+                            match expected {
+                                Some(expected) if visual_reply_current(&expected, current.as_ref()) => {
                                     if !self.visual.accept_feature(ui, &expected, value) {
                                         self.failed(ui);
                                         return;
@@ -1128,9 +1378,7 @@ impl Monitor {
             }
             desk.set_preview(slint::Image::default());
             self.waiting_fresh = true;
-            Self::message(ui, "Frame expired. Waiting for a fresh frame.",
-                "Frame expired. Waiting for a fresh frame.",
-                "影格已逾期。正在等候新影格。", "影格已逾期。正在等候新影格。", "帧已过期。正在等待新帧。");
+            Self::message(ui, MonitorText::LiveExpired);
         }
         if self.authorized && self.pending_preview.is_some() { self.paint(ui, false); }
         if self.live && self.authorized && !self.busy() && self.request.is_none()
@@ -1145,6 +1393,47 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_reply_requires_the_same_frame_and_masks_after_consumption() {
+        let frame = VisualFrame { generation: 1, frame: 2, serial: 3, width: 32, height: 24,
+            masks: vec![[0, 0, 4, 4]] };
+        assert!(visual_reply_current(&frame, Some(&frame)));
+        assert!(!visual_reply_current(&frame, None));
+        for changed in [VisualFrame { generation: 2, ..frame.clone() },
+            VisualFrame { serial: 4, ..frame.clone() }, VisualFrame { frame: 5, ..frame.clone() },
+            VisualFrame { masks: vec![], ..frame.clone() }] {
+            assert!(!visual_reply_current(&frame, Some(&changed)));
+        }
+    }
+
+    #[test]
+    fn consumed_still_cannot_be_reused_but_does_not_change_reply_identity() {
+        let first = ReadingStamp { generation: 1, frame: 2, serial: 3 };
+        let next = ReadingStamp { generation: 2, frame: 3, serial: 4 };
+        assert!(!still_available(None, None));
+        assert!(still_available(Some(first), None));
+        assert!(!still_available(Some(first), Some(first)));
+        let displayed = Some(first);
+        let consumed = displayed;
+        assert!(!still_available(displayed, consumed));
+        assert_eq!(displayed, Some(first)); // Reply validation retains the displayed identity.
+        assert!(still_available(Some(next), Some(first)));
+        assert!(!still_available(None, Some(first)));
+    }
+
+    #[test]
+    fn direction_confirmation_requires_the_same_current_still() {
+        let frame = DirectionFrame { generation: 1, frame: 2, serial: 3, width: 20, height: 10, name: "Target".into() };
+        assert!(direction_confirmation_current(&frame, Some(&frame), Some(Duration::from_millis(9999))));
+        assert!(!direction_confirmation_current(&frame, Some(&frame), Some(Duration::from_secs(10))));
+        assert!(!direction_confirmation_current(&frame, Some(&frame), None));
+        assert!(!direction_confirmation_current(&frame, None, Some(Duration::ZERO)));
+        for changed in [DirectionFrame { generation: 2, ..frame.clone() }, DirectionFrame { frame: 4, ..frame.clone() },
+            DirectionFrame { serial: 4, ..frame.clone() }, DirectionFrame { name: "Other".into(), ..frame.clone() }] {
+            assert!(!direction_confirmation_current(&frame, Some(&changed), Some(Duration::ZERO)));
+        }
+    }
 
     #[test]
     fn visual_authorization_survives_capture_requests_but_not_revocation() {

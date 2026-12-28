@@ -142,8 +142,9 @@ class NativeMonitorTests(unittest.TestCase):
         self.authorize(masks=[[36, 36, 2, 2]])
         return backend
 
-    def feature_request(self, frame, **overrides):
-        params = {"frame": frame["frame"], "width": frame["width"], "height": frame["height"],
+    def feature_request(self, captured_still, **overrides):
+        params = {"frame": captured_still["frame"], "width": captured_still["width"],
+                  "height": captured_still["height"],
                   "bounds": [0, 0, 32, 32], "confirmed": True}
         params.update(overrides)
         return params
@@ -244,6 +245,134 @@ class NativeMonitorTests(unittest.TestCase):
         self.assertEqual(self.timers, [])
         self.assert_error("not_authorized", "monitor_visual_feature", self.feature_request(frame))
         self.assertEqual(len(backend.captures), 1)
+
+    # OpenAI-Codex_DirectionCapture: all dispatches below use a fake port.
+    def test_direction_consumes_still_and_revokes_before_one_dispatch(self):
+        backend = self.visual_ready()
+        frame = self.monitor.handle("monitor_still", {})
+        still, auth, timer = self.monitor._still, self.monitor._authorization, self.timers[-1]
+        params = {"frame": frame["frame"], "width": frame["width"], "height": frame["height"],
+                  "direction": "left", "confirmed": True}
+
+        def dispatch(port, authorization, *, frame_id, captured_at, direction, clock):
+            self.assertIs(port, backend)
+            self.assertIs(authorization, auth)
+            self.assertEqual((frame_id, captured_at, direction), (frame["frame"], self.now, "left"))
+            self.assertEqual(clock(), self.now)
+            self.assertIsNone(self.monitor._authorization)
+            self.assertIsNone(self.monitor._still)
+            self.assertIsNone(self.monitor._backend)
+            self.assertFalse(backend.closed)
+            self.assertTrue(timer.cancelled)
+            with self.assertRaises(ValueError):
+                still.image.getpixel((0, 0))
+            return "queued"
+
+        with patch("shadowplayer_worker.app.native_direction.dispatch_direction", side_effect=dispatch) as call:
+            self.assertEqual(self.monitor.handle("monitor_direction", params), {"status": "queued"})
+            self.assertEqual(self.monitor.handle("monitor_direction", params), {"status": "rejected"})
+            call.assert_called_once()
+        self.assertTrue(backend.closed)
+        self.assertEqual(len(backend.captures), 1)
+        self.assert_error("not_authorized", "monitor_frame", {})
+
+    def test_direction_tampering_and_changed_scope_never_dispatch(self):
+        for change in ("frame", "width", "height", "direction", "confirmed", "extra",
+                       "focus", "identity", "covered", "deadline", "reauthorize", "live"):
+            with self.subTest(change=change):
+                backend = self.visual_ready()
+                frame = self.monitor.handle("monitor_still", {})
+                still = self.monitor._still
+                params = {"frame": frame["frame"], "width": frame["width"], "height": frame["height"],
+                          "direction": "right", "confirmed": True}
+                if change == "frame":
+                    params["frame"] += 1
+                elif change == "width":
+                    params["width"] = True
+                elif change == "height":
+                    params["height"] -= 1
+                elif change == "direction":
+                    params["direction"] = "RIGHT"
+                elif change == "confirmed":
+                    params["confirmed"] = 1
+                elif change == "extra":
+                    params["pid"] = 10
+                elif change == "focus":
+                    backend.focus = None
+                elif change == "identity":
+                    backend.windows[1] = Target(1, 99, "Alpha", (64, 64))
+                elif change == "covered":
+                    backend.uncovered = False
+                elif change == "deadline":
+                    self.now += 10
+                elif change == "reauthorize":
+                    self.authorize()
+                else:
+                    self.monitor.handle("monitor_frame", {})
+                with patch("shadowplayer_worker.app.native_direction.dispatch_direction") as call:
+                    self.assertEqual(self.monitor.handle("monitor_direction", params), {"status": "rejected"})
+                    call.assert_not_called()
+                self.assertTrue(backend.closed)
+                self.assertIsNone(self.monitor._authorization)
+                self.assertIsNone(self.monitor._still)
+                with self.assertRaises(ValueError):
+                    still.image.getpixel((0, 0))
+                self.assertEqual(len(backend.captures), 2 if change == "live" else 1)
+
+    def test_direction_and_visual_feature_cannot_share_a_still(self):
+        backend = self.visual_ready()
+        frame = self.monitor.handle("monitor_still", {})
+        self.monitor.handle("monitor_visual_feature", self.feature_request(frame))
+        params = {"frame": frame["frame"], "width": frame["width"], "height": frame["height"],
+                  "direction": "up", "confirmed": True}
+        with patch("shadowplayer_worker.app.native_direction.dispatch_direction") as call:
+            self.assertEqual(self.monitor.handle("monitor_direction", params), {"status": "rejected"})
+            call.assert_not_called()
+        self.assertTrue(backend.closed)
+        self.assertEqual(len(backend.captures), 1)
+
+    def test_direction_dispatch_uncertainty_is_not_rejected_or_retried(self):
+        for result, expected in (("rejected", "rejected"), ("unknown", "unknown"),
+                                 (None, "unknown"), (RuntimeError("private"), "unknown")):
+            with self.subTest(expected=expected, result=type(result).__name__):
+                backend = self.visual_ready()
+                frame = self.monitor.handle("monitor_still", {})
+                params = {"frame": frame["frame"], "width": frame["width"], "height": frame["height"],
+                          "direction": "down", "confirmed": True}
+                options = {"side_effect": result} if isinstance(result, Exception) else {"return_value": result}
+                with patch("shadowplayer_worker.app.native_direction.dispatch_direction", **options) as call:
+                    self.assertEqual(self.monitor.handle("monitor_direction", params), {"status": expected})
+                    self.assertEqual(self.monitor.handle("monitor_direction", params), {"status": "rejected"})
+                    call.assert_called_once()
+                self.assertTrue(backend.closed)
+                self.assertEqual(len(backend.captures), 1)
+
+    def test_reauthorization_cannot_replay_a_previous_frame(self):
+        for operation in ("monitor_direction", "monitor_visual_feature"):
+            with self.subTest(operation=operation):
+                backend = self.visual_ready()
+                first = self.monitor.handle("monitor_still", {})
+                previous = self.monitor._still
+                self.authorize()
+                second = self.monitor.handle("monitor_still", {})
+                current = self.monitor._still
+                self.assertGreater(second["frame"], first["frame"])
+                with self.assertRaises(ValueError):
+                    previous.image.getpixel((0, 0))
+                if operation == "monitor_direction":
+                    params = {"frame": first["frame"], "width": first["width"],
+                              "height": first["height"], "direction": "left", "confirmed": True}
+                    with patch("shadowplayer_worker.app.native_direction.dispatch_direction") as call:
+                        self.assertEqual(self.monitor.handle(operation, params), {"status": "rejected"})
+                        call.assert_not_called()
+                else:
+                    self.assert_error("source_changed", operation, self.feature_request(first))
+                self.assertTrue(backend.closed)
+                self.assertIsNone(self.monitor._authorization)
+                self.assertIsNone(self.monitor._still)
+                with self.assertRaises(ValueError):
+                    current.image.getpixel((0, 0))
+                self.assertEqual(len(backend.captures), 2)
 
     def test_explicit_requests_only_and_stable_order(self):
         self.assertEqual(self.backends, [])

@@ -1,3 +1,5 @@
+// OpenAI-Codex_DirectionUI
+// OpenAI-Codex_MonitorGuidance
 // OpenAI-Codex_VisualRegion
 // OpenAI-Codex_ControlStates
 // OpenAI-Codex_Design02
@@ -69,6 +71,10 @@ export component MonitorPage inherits Rectangle {
     property <image> preview-frame: Desk.preview;
     changed preview-frame => { root.reset-reader-draft(); }
     property <bool> selection-usable: root.permission && !Desk.busy && !Desk.confirming;
+    // A direction request uses only the current unused single-frame preview.
+    property <bool> direction-open: false;
+    property <bool> direction-usable: !Desk.busy && !Desk.confirming && Desk.authorized
+        && !Desk.running && Desk.visual-fresh && root.frame-width >= 1 && root.frame-height >= 1;
     property <bool> reader-usable: root.selection-usable && Desk.reading-ready;
     changed selection-usable => {
         if (!root.selection-usable && root.selecting) {
@@ -77,6 +83,7 @@ export component MonitorPage inherits Rectangle {
         }
     }
     changed page-number => {
+        root.direction-open = false;
         root.reset-reader-draft();
         if (root.selection-kind == 5) { root.reset-selection(); }
     }
@@ -253,14 +260,25 @@ export component MonitorPage inherits Rectangle {
                             x: 16px; y: 12px;
                             width: parent.width - 32px;
                             height: parent.height - 24px;
-                            text: Desk.tx("No authorized preview. Choose a source and review the capture permission.", "No authorised preview. Choose a source and review the capture permission.", "尚無授權預覽。請選擇來源並檢閱擷取授權。", "尚無授權預覽。請選擇來源並檢閱擷取授權。", "尚无授权预览。请选择来源并查看捕获授权。");
+                            text: Desk.source-index < 0 ? Desk.tx("Select List sources, then choose a window.", "Select List sources, then choose a window.", "請先選「列出來源」，再選擇視窗。", "請先選「列出來源」，再選擇視窗。", "请先选择“列出来源”，再选择窗口。") : Desk.tx("Source selected. Review permission before capturing.", "Source selected. Review permission before capturing.", "已選來源。請先檢閱授權，再擷取。", "已選來源。請先檢閱授權，再擷取。", "已选来源。请先查看授权，再捕获。");
                             color: #a8bbc5;
                             font-size: 16px;
                             wrap: word-wrap;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
-                        if Desk.authorized : picture := Rectangle {
+                        if Desk.authorized && (root.frame-width < 1 || root.frame-height < 1) : Text {
+                            x: 16px; y: 12px;
+                            width: parent.width - 32px;
+                            height: parent.height - 24px;
+                            text: Desk.tx("Permission granted. Choose Capture one frame or Live preview in the controls.", "Permission granted. Choose Capture one frame or Live preview in the controls.", "已獲授權。請在控制欄選擇「擷取單張」或「連續預覽」。", "已獲授權。請在控制欄選擇「擷取單張」或「連續預覽」。", "已获授权。请在控制栏选择“捕获单帧”或“连续预览”。");
+                            color: #a8bbc5;
+                            font-size: 16px;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if Desk.authorized && root.frame-width >= 1 && root.frame-height >= 1 : picture := Rectangle {
                             property <length> image-w: max(1px, (Desk.preview.width * 1px));
                             property <length> image-h: max(1px, (Desk.preview.height * 1px));
                             property <float> scale-factor: min((parent.width - 4px) / self.image-w, (parent.height - 4px) / self.image-h);
@@ -356,13 +374,39 @@ export component MonitorPage inherits Rectangle {
                                 font-weight: 600;
                                 wrap: word-wrap;
                             }
+                            if !Desk.authorized && Desk.source-index < 0 && !root.sources-open : Text {
+                                text: Desk.tx("Select List sources, then choose a window.", "Select List sources, then choose a window.", "請先選「列出來源」，再選擇視窗。", "請先選「列出來源」，再選擇視窗。", "请先选择“列出来源”，再选择窗口。");
+                                color: #a8bbc5;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
                             DeskButton {
-                                caption: Desk.tx("List sources", "List sources", "列出來源", "列出來源", "列出来源");
+                                caption: root.sources-open
+                                    ? Desk.tx("Hide sources", "Hide sources", "收起來源", "收起來源", "收起来源")
+                                    : Desk.tx("List sources", "List sources", "列出來源", "列出來源", "列出来源");
+                                enabled: !Desk.busy && !Desk.confirming;
                                 activated => { root.sources-open = !root.sources-open; if (root.sources-open) { Desk.action("sources", ""); } }
                             }
                             if root.sources-open : VerticalLayout {
                                 VerticalLayout {
                                     spacing: 4px;
+                                    if !Desk.busy && Desk.sources.length == 0 : Text {
+                                        text: Desk.tx("No sources found. Open the target window, then refresh the list.", "No sources found. Open the target window, then refresh the list.", "找不到來源。請開啟目標視窗，再重新列出來源。", "找不到來源。請開啟目標視窗，再重新列出來源。", "找不到来源。请打开目标窗口，再重新列出来源。");
+                                        color: #ffce8d;
+                                        font-size: 14px;
+                                        wrap: word-wrap;
+                                    }
+                                    if !Desk.busy && Desk.sources.length == 0 : DeskButton {
+                                        caption: Desk.tx("Refresh sources", "Refresh sources", "重新列出來源", "重新列出來源", "重新列出来源");
+                                        enabled: !Desk.confirming;
+                                        activated => { Desk.action("sources", ""); }
+                                    }
+                                    if !Desk.busy && Desk.sources.length > 0 && !Desk.authorized : Text {
+                                        text: Desk.tx("Choose a source from the list.", "Choose a source from the list.", "請從清單選擇來源。", "請從清單選擇來源。", "请从列表选择来源。");
+                                        color: #a8bbc5;
+                                        font-size: 14px;
+                                        wrap: word-wrap;
+                                    }
                                     for source[index] in Desk.sources : VerticalLayout {
                                         source-measure := Text {
                                             width: source-button.width - 20px;
@@ -384,6 +428,12 @@ export component MonitorPage inherits Rectangle {
                                     }
                                 }
                             }
+                            if !Desk.authorized && Desk.source-index >= 0 : Text {
+                                text: Desk.tx("Source selected. Review permission before capturing.", "Source selected. Review permission before capturing.", "已選來源。請先檢閱授權，再擷取。", "已選來源。請先檢閱授權，再擷取。", "已选来源。请先查看授权，再捕获。");
+                                color: #a8bbc5;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
                             DeskButton {
                                 caption: Desk.tx("Review permission", "Review permission", "檢閱授權", "檢閱授權", "查看授权");
                                 primary: true;
@@ -394,6 +444,106 @@ export component MonitorPage inherits Rectangle {
                                 caption: Desk.tx("Revoke access", "Revoke access", "撤銷授權", "撤銷授權", "撤销授权");
                                 enabled: Desk.authorized;
                                 activated => { root.reset-reader-draft(); root.reset-selection(); Desk.action("revoke", ""); }
+                            }
+                            if Desk.authorized : Text {
+                                text: Desk.tx("One frame shows one image. Live preview updates continuously.", "One frame shows one image. Live preview updates continuously.", "單張只顯示一幅畫面。連續預覽會持續更新。", "單張只顯示一幅畫面。連續預覽會持續更新。", "单帧只显示一幅画面。连续预览会持续更新。");
+                                color: #a8bbc5;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                        DeskButton {
+                            caption: Desk.tx("Capture one frame", "Capture one frame", "擷取單張", "擷取單張", "捕获单帧");
+                            enabled: Desk.authorized && !Desk.busy && !Desk.confirming;
+                            activated => { root.capture-single-frame(); }
+                        }
+                        DeskButton {
+                            caption: Desk.tx("Live preview", "Live preview", "連續預覽", "連續預覽", "连续预览");
+                            enabled: Desk.authorized && !Desk.busy && !Desk.confirming;
+                            activated => { root.reset-reader-draft(); if (root.selection-kind == 5) { root.reset-selection(); } Desk.action("capture", "live"); }
+                        }
+                            // Manual direction requests require the shell's final confirmation.
+                            DeskButton {
+                                caption: root.direction-open
+                                    ? Desk.tx("Hide single direction", "Hide single direction", "收起單次方向", "收起單次方向", "收起单次方向")
+                                    : Desk.tx("Single direction", "Single direction", "單次方向", "單次方向", "单次方向");
+                                activated => { root.direction-open = !root.direction-open; }
+                            }
+                            if root.direction-open : VerticalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: Desk.tx("After confirmation, focus may switch to the selected window. The game may not accept the direction. Each request revokes capture access.", "After confirmation, focus may switch to the selected window. The game may not accept the direction. Each request revokes capture access.", "確認後焦點可能切換至所選視窗。遊戲未必接受方向。每次請求都會撤銷擷取授權。", "確認後焦點可能切換至所選視窗。遊戲未必接受方向。每次請求都會撤銷擷取授權。", "确认后焦点可能切换至所选窗口。游戏未必接受方向。每次请求都会撤销捕获授权。");
+                                    color: #ffce8d;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
+                                if !Desk.authorized && Desk.source-index < 0 : Text {
+                                    text: Desk.tx("List sources, choose a window, then review permission.", "List sources, choose a window, then review permission.", "請列出來源、選擇視窗，再檢閱授權。", "請列出來源、選擇視窗，再檢閱授權。", "请列出来源、选择窗口，再查看授权。");
+                                    color: #a8bbc5;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
+                                if Desk.authorized && !Desk.running && (!Desk.visual-fresh || root.frame-width < 1 || root.frame-height < 1) : Text {
+                                    text: Desk.tx("Capture one frame before requesting a direction. Live preview cannot be used.", "Capture one frame before requesting a direction. Live preview cannot be used.", "請先擷取單張畫面，再請求方向。連續預覽不可使用。", "請先擷取單張畫面，再請求方向。連續預覽不可使用。", "请先捕获单帧画面，再请求方向。连续预览不可使用。");
+                                    color: #a8bbc5;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
+                                if Desk.running : Text {
+                                    text: Desk.tx("Stop the current activity first.", "Stop the current activity first.", "請先停止目前活動。", "請先停止目前活動。", "请先停止当前活动。");
+                                    color: #a8bbc5;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
+                                if Desk.busy || Desk.confirming : Text {
+                                    text: Desk.tx("Finish or cancel the current request first.", "Finish or cancel the current request first.", "請先完成或取消目前請求。", "請先完成或取消目前請求。", "请先完成或取消当前请求。");
+                                    color: #a8bbc5;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
+                                if !Desk.authorized && Desk.source-index >= 0 : Text {
+                                    text: Desk.tx("Review permission for the selected window first.", "Review permission for the selected window first.", "請先檢閱所選視窗的授權。", "請先檢閱所選視窗的授權。", "请先查看所选窗口的授权。");
+                                    color: #a8bbc5;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: Desk.tx("Choose a direction to review. Cancel sends nothing.", "Choose a direction to review. Cancel sends nothing.", "選擇方向以檢閱請求。取消不會送出。", "選擇方向以檢閱請求。取消不會送出。", "选择方向以查看请求。取消不会发送。");
+                                    color: #a8bbc5;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    DeskButton {
+                                        caption: Desk.tx("Up…", "Up…", "向上…", "向上…", "向上…");
+                                        enabled: root.direction-usable;
+                                        activated => { if (root.direction-usable) { Desk.action("monitor-direction", "up"); } }
+                                    }
+                                    DeskButton {
+                                        caption: Desk.tx("Down…", "Down…", "向下…", "向下…", "向下…");
+                                        enabled: root.direction-usable;
+                                        activated => { if (root.direction-usable) { Desk.action("monitor-direction", "down"); } }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    DeskButton {
+                                        caption: Desk.tx("Left…", "Left…", "向左…", "向左…", "向左…");
+                                        enabled: root.direction-usable;
+                                        activated => { if (root.direction-usable) { Desk.action("monitor-direction", "left"); } }
+                                    }
+                                    DeskButton {
+                                        caption: Desk.tx("Right…", "Right…", "向右…", "向右…", "向右…");
+                                        enabled: root.direction-usable;
+                                        activated => { if (root.direction-usable) { Desk.action("monitor-direction", "right"); } }
+                                    }
+                                }
+                                Text {
+                                    text: Desk.tx("Queued does not confirm that the game acted. If the result is unknown, check the window before making another request.", "Queued does not confirm that the game acted. If the result is unknown, check the window before making another request.", "已排隊不代表遊戲已執行。若結果不明，請先查看視窗再決定是否再次請求。", "已排隊不代表遊戲已執行。若結果不明，請先查看視窗再決定是否再次請求。", "已排队不代表游戏已执行。若结果不明，请先查看窗口再决定是否再次请求。");
+                                    color: #a8bbc5;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
                             }
                             // Keep the visual panel mounted across frame requests.
                             VisualControls {
@@ -751,16 +901,6 @@ export component MonitorPage inherits Rectangle {
                                         caption: Desk.tx("Cancel selection", "Cancel selection", "取消選區", "取消選區", "取消选区");
                                         activated => { root.reset-selection(); }
                                     }
-                                }
-                                DeskButton {
-                                    caption: Desk.tx("Capture one frame", "Capture one frame", "擷取單張", "擷取單張", "捕获单帧");
-                                    enabled: Desk.authorized && !Desk.busy && !Desk.confirming;
-                                    activated => { root.capture-single-frame(); }
-                                }
-                                DeskButton {
-                                    caption: Desk.tx("Live preview", "Live preview", "連續預覽", "連續預覽", "连续预览");
-                                    enabled: Desk.authorized && !Desk.busy && !Desk.confirming;
-                                    activated => { root.reset-reader-draft(); if (root.selection-kind == 5) { root.reset-selection(); } Desk.action("capture", "live"); }
                                 }
                                 if Desk.details : Text {
                                     text: Desk.tx("Target key / full: \{Desk.key-rate} / \{Desk.full-rate} Hz", "Target key / full: \{Desk.key-rate} / \{Desk.full-rate} Hz", "目標關鍵／完整：\{Desk.key-rate} / \{Desk.full-rate} Hz", "目標關鍵／完整：\{Desk.key-rate} / \{Desk.full-rate} Hz", "目标关键／完整：\{Desk.key-rate} / \{Desk.full-rate} Hz");

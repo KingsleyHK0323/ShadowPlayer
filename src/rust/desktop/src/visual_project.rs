@@ -214,6 +214,89 @@ fn examples_info(v: &Value) -> Option<(Vec<Value>, usize, bool)> {
     Some((rows.clone(), labels.len(), ready))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Notice {
+    SelectRegion,
+    LabelFormat,
+    PathRestricted,
+    BindRequired,
+    AnchorMismatch,
+    SourceExpired,
+    NeedSamples,
+    Capacity,
+    SelectSample,
+    Added,
+    Bound,
+    Loaded,
+    Exported,
+    ExportFailed,
+    Failed,
+    Unknown,
+    Conflict,
+    Insufficient,
+    Supported { label: String, support: u64 },
+}
+
+fn notice_text(lang: i32, notice: &Notice) -> slint::SharedString {
+    match notice {
+        Notice::SelectRegion => tr(lang, "Select a clear area inside the frame, outside every mask.", "Select a clear area inside the frame, outside every mask.", "請在影格內選取清晰且不與遮罩重疊的範圍。", "請在影格內選取清晰且不與遮罩重疊的範圍。", "请在帧内选择清晰且不与遮罩重叠的范围。"),
+        Notice::LabelFormat => tr(lang, "Use 1–32 trimmed characters: letters, numbers, spaces or -_.(). At least one letter or number is required.", "Use 1–32 trimmed characters: letters, numbers, spaces or -_.(). At least one letter or number is required.", "標籤須為 1–32 字，去除首尾空格，至少含一個字母或數字；可用空格及 -_.()。", "標籤須為 1–32 字，去除首尾空格，至少含一個字母或數字；可用空格及 -_.()。", "标签须为 1–32 字，去除首尾空格，至少含一个字母或数字；可用空格及 -_.()。"),
+        Notice::PathRestricted => tr(lang, "Enter an absolute local .zip path without parent-directory segments. Network paths are unavailable.", "Enter an absolute local .zip path without parent-directory segments. Network paths are unavailable.", "請輸入不含上層目錄片段的本機 .zip 絕對路徑。無法使用網絡路徑。", "請輸入不含上層目錄片段的本機 .zip 絕對路徑。無法使用網路路徑。", "请输入不含上级目录片段的本地 .zip 绝对路径。无法使用网络路径。"),
+        Notice::BindRequired => tr(lang, "Check that this area matches the original region, then confirm linking the examples.", "Check that this area matches the original region, then confirm linking the examples.", "請核對範圍與原選區相符，再確認連結樣本。", "請核對範圍與原選區相符，再確認連結樣本。", "请核对范围与原选区相符，再确认关联样本。"),
+        Notice::AnchorMismatch => tr(lang, "This area differs too much from the original region. Reselect the original area before linking.", "This area differs too much from the original region. Reselect the original area before linking.", "此範圍與原選區差異過大。請重新選取原範圍再連結。", "此範圍與原選區差異過大。請重新選取原範圍再連結。", "此范围与原选区差异过大。请重新选择原范围再关联。"),
+        Notice::SourceExpired => tr(lang, "The single frame is no longer available or was used. Capture a new frame when ready.", "The single frame is no longer available or was used. Capture a new frame when ready.", "單幀已失效或已使用。準備好後請擷取新影格。", "單幀已失效或已使用。準備好後請擷取新影格。", "单帧已失效或已使用。准备好后请捕获新帧。"),
+        Notice::NeedSamples => tr(lang, "Add independent examples for at least two labels, with at least two per label. Counts alone do not guarantee a reliable result.", "Add independent examples for at least two labels, with at least two per label. Counts alone do not guarantee a reliable result.", "請為至少兩個標籤各新增至少兩筆獨立樣本。筆數本身不能保證結果可靠。", "請為至少兩個標籤各新增至少兩筆獨立樣本。筆數本身不能保證結果可靠。", "请为至少两个标签各添加至少两笔独立样本。数量本身不能保证结果可靠。"),
+        Notice::Capacity => tr(lang, "The example limit is reached. Review the existing examples before adding another.", "The example limit is reached. Review the existing examples before adding another.", "已達樣本上限。新增前請檢閱現有樣本。", "已達樣本上限。新增前請檢閱現有樣本。", "已达样本上限。添加前请查看现有样本。"),
+        Notice::SelectSample => tr(lang, "Select an existing example to remove.", "Select an existing example to remove.", "請選取要移除的現有樣本。", "請選取要移除的現有樣本。", "请选择要移除的现有样本。"),
+        Notice::Added => tr(lang, "Example added. Capture a new single frame for the next example.", "Example added. Capture a new single frame for the next example.", "已新增樣本。下一筆請重新擷取單幀。", "已新增樣本。下一筆請重新擷取單幀。", "已添加样本。下一笔请重新捕获单帧。"),
+        Notice::Bound => tr(lang, "Examples bound to the selected region.", "Examples bound to the selected region.", "樣本已綁定所選區域。", "樣本已綁定所選區域。", "样本已绑定所选区域。"),
+        Notice::Loaded => tr(lang, "Visual ZIP loaded. Check the original area and confirm linking before reading.", "Visual ZIP loaded. Check the original area and confirm linking before reading.", "已載入視覺 ZIP。讀取前請核對原選區並確認連結。", "已載入視覺 ZIP。讀取前請核對原選區並確認連結。", "已加载视觉 ZIP。读取前请核对原选区并确认关联。"),
+        Notice::Exported => tr(lang, "Visual ZIP exported.", "Visual ZIP exported.", "視覺 ZIP 已匯出。", "視覺 ZIP 已匯出。", "视觉 ZIP 已导出。"),
+        Notice::ExportFailed => tr(lang, "Export could not be verified. Check the destination before retrying.", "Export could not be verified. Check the destination before retrying.", "無法驗證匯出結果。重試前請檢查目的地。", "無法驗證匯出結果。重試前請檢查目的地。", "无法验证导出结果。重试前请检查目标位置。"),
+        Notice::Failed => tr(lang, "The visual operation could not be verified. Current examples are unchanged.", "The visual operation could not be verified. Current examples are unchanged.", "無法驗證視覺操作。目前樣本不變。", "無法驗證視覺操作。目前樣本不變。", "无法验证视觉操作。当前样本不变。"),
+        Notice::Unknown => tr(lang, "No supported label. Review the region and add independent examples.", "No supported label. Review the region and add independent examples.", "沒有可靠標籤。請檢查區域並新增獨立樣本。", "沒有可靠標籤。請檢查區域並新增獨立樣本。", "没有可靠标签。请检查区域并添加独立样本。"),
+        Notice::Conflict => tr(lang, "Labels conflict. Review the examples and select a clear region.", "Labels conflict. Review the examples and select a clear region.", "標籤互相衝突。請檢查樣本並選取清晰區域。", "標籤互相衝突。請檢查樣本並選取清晰區域。", "标签互相冲突。请检查样本并选择清晰区域。"),
+        Notice::Insufficient => tr(lang, "More independent examples are needed for each label.", "More independent examples are needed for each label.", "每個標籤都需要更多獨立樣本。", "每個標籤都需要更多獨立樣本。", "每个标签都需要更多独立样本。"),
+        Notice::Supported { label, support } => {
+            let description = tr(lang, "Nearby examples before shape check", "Nearby examples before shape check",
+                "形狀檢查前的相近樣本", "形狀檢查前的相近樣本", "形状检查前的相近样本");
+            format!("{label} · {description}: {support}").into()
+        }
+    }
+}
+
+fn sample_counts(rows: &[Value]) -> Vec<(String, usize)> {
+    let mut counts = BTreeMap::new();
+    for row in rows {
+        if let Some(label) = row["confirmed_label"].as_str() {
+            *counts.entry(label.to_owned()).or_insert(0) += 1;
+        }
+    }
+    counts.into_iter().collect()
+}
+
+fn needed_text(lang: i32, rows: &[Value]) -> slint::SharedString {
+    let counts = sample_counts(rows);
+    let mut lines = vec![tr(lang, "Examples per label (minimum 2):", "Examples per label (minimum 2):",
+        "每個標籤的樣本數（至少 2 筆）：", "每個標籤的樣本數（至少 2 筆）：", "每个标签的样本数（至少 2 笔）：").to_string()];
+    for (label, count) in counts.iter().take(4) {
+        lines.push(format!("{label}: {count} (+{})", 2usize.saturating_sub(*count)));
+    }
+    if counts.len() > 4 {
+        let missing: usize = counts.iter().skip(4).map(|(_, n)| 2usize.saturating_sub(*n)).sum();
+        let more = tr(lang, "Other labels", "Other labels", "其他標籤", "其他標籤", "其他标签");
+        lines.push(format!("{more}: {} (+{missing})", counts.len() - 4));
+    }
+    if counts.len() < 2 {
+        let more = tr(lang, "Additional labels needed (2 examples each)", "Additional labels needed (2 examples each)",
+            "尚需標籤（每個 2 筆）", "尚需標籤（每個 2 筆）", "还需标签（每个 2 笔）");
+        lines.push(format!("{more}: {}", 2 - counts.len()));
+    }
+    lines.push(tr(lang, "Minimum counts do not guarantee reliable recognition.", "Minimum counts do not guarantee reliable recognition.",
+        "達到最低筆數不代表辨識可靠。", "達到最低筆數不代表辨識可靠。", "达到最低数量不代表识别可靠。").to_string());
+    lines.join("\n").into()
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Intent {
     op: String,
@@ -259,6 +342,7 @@ pub(super) struct VisualProject {
     labels: usize,
     ready: bool,
     dirty: bool,
+    notice: Option<Notice>,
     revision: u64,
     scope: Option<Scope>,
     current: Option<VisualFrame>,
@@ -287,6 +371,7 @@ impl VisualProject {
         if desk.get_visual_fresh() != fresh { desk.set_visual_fresh(fresh); }
         if desk.get_visual_ready() != self.ready { desk.set_visual_ready(self.ready); }
         if desk.get_visual_dirty() != self.dirty { desk.set_visual_dirty(self.dirty); }
+        if items || desk.get_visual_needed().is_empty() { self.refresh_language(ui); }
         if items {
             desk.set_visual_count(self.examples.len() as i32);
             desk.set_visual_labels(self.labels as i32);
@@ -310,17 +395,50 @@ impl VisualProject {
         }
     }
 
-    fn result(ui: &DeskWindow, us: &str, gb: &str, hk: &str, tw: &str, cn: &str) {
+    pub(super) fn refresh_language(&self, ui: &DeskWindow) {
         let desk = ui.global::<Desk>();
-        desk.set_visual_result(tr(desk.get_lang(), us, gb, hk, tw, cn));
+        let lang = desk.get_lang();
+        let result = self.notice.as_ref().map(|notice| notice_text(lang, notice)).unwrap_or_default();
+        if desk.get_visual_result() != result { desk.set_visual_result(result); }
+        let needed = needed_text(lang, &self.examples);
+        if desk.get_visual_needed() != needed { desk.set_visual_needed(needed); }
     }
 
-    fn refused(ui: &DeskWindow) {
-        Self::result(ui, "Select a clear, unmasked region in a fresh single frame and review the samples.",
-            "Select a clear, unmasked region in a fresh single frame and review the samples.",
-            "請在新單幀選取清晰且未遮罩的區域，並檢查樣本。",
-            "請在新單幀選取清晰且未遮罩的區域，並檢查樣本。",
-            "请在新单帧选取清晰且未遮罩的区域，并检查样本。");
+    fn set_notice(&mut self, ui: &DeskWindow, notice: Notice) {
+        self.notice = Some(notice);
+        self.refresh_language(ui);
+    }
+
+    fn clear_notice(&mut self, ui: &DeskWindow) {
+        self.notice = None;
+        ui.global::<Desk>().set_visual_result("".into());
+    }
+
+    fn action_error(&self, op: &str, value: &str) -> Notice {
+        match op {
+            "visual-add" if !label_ok(value) => Notice::LabelFormat,
+            "visual-add" if self.examples.len() >= MAX_EXAMPLES => Notice::Capacity,
+            "visual-read" if !self.ready => Notice::NeedSamples,
+            "visual-open" | "visual-export" if !absolute_zip(value) => Notice::PathRestricted,
+            "visual-remove" => Notice::SelectSample,
+            "visual-clear" | "visual-export" => Notice::NeedSamples,
+            "visual-add" | "visual-read" | "visual-bind" | "visual-select" => {
+                if self.current.is_none() || (op != "visual-bind" && op != "visual-select" && !self.fresh()) {
+                    Notice::SourceExpired
+                } else if self.region_here().is_none() {
+                    Notice::SelectRegion
+                } else if op == "visual-select" {
+                    Notice::SelectRegion
+                } else if self.examples.is_empty() {
+                    Notice::NeedSamples
+                } else if !self.region_here().is_some_and(|r| self.anchor_matches(r)) {
+                    Notice::AnchorMismatch
+                } else {
+                    Notice::BindRequired
+                }
+            }
+            _ => Notice::Failed,
+        }
     }
 
     fn cancel_own_prompt(&mut self, ui: &DeskWindow) {
@@ -348,7 +466,7 @@ impl VisualProject {
         self.consumed = None;
         self.bounds = None;
         self.bound = None;
-        ui.global::<Desk>().set_visual_result("".into());
+        self.clear_notice(ui);
         self.publish(ui, false);
     }
 
@@ -381,14 +499,14 @@ impl VisualProject {
             }
             if self.current.as_ref() != Some(f) {
                 self.drop_frame_work(ui);
-                ui.global::<Desk>().set_visual_result("".into());
+                self.clear_notice(ui);
             }
             self.scope = Some(scope);
             self.latest = Some(f.clone());
             self.current = Some(f.clone());
         } else if self.current.take().is_some() {
             self.drop_frame_work(ui);
-            ui.global::<Desk>().set_visual_result("".into());
+            self.set_notice(ui, Notice::SourceExpired);
         }
         self.publish(ui, false);
     }
@@ -445,9 +563,9 @@ impl VisualProject {
             "visual-read" => tr(lang, "Read the selected region of this single frame. No action will be sent.",
                 "Read the selected region of this single frame. No action will be sent.",
                 "讀取此單幀的所選區域，不會發送動作。", "讀取此單幀的所選區域，不會傳送動作。", "读取此单帧的所选区域，不会发送动作。"),
-            "visual-bind" => tr(lang, "Use the existing examples with this authorized region only.",
-                "Use the existing examples with this authorised region only.",
-                "僅將現有樣本用於此已授權區域。", "僅將現有樣本用於此已授權區域。", "仅将现有样本用于此已授权区域。"),
+            "visual-bind" => tr(lang, "Check that the area matches the original region before linking these examples.",
+                "Check that the area matches the original region before linking these examples.",
+                "連結樣本前，請核對範圍與原選區相符。", "連結樣本前，請核對範圍與原選區相符。", "关联样本前，请核对范围与原选区相符。"),
             "visual-remove" => tr(lang, "Remove only the selected visual example from this session.",
                 "Remove only the selected visual example from this session.",
                 "僅從此工作階段移除所選視覺樣本。", "僅從此工作階段移除所選視覺樣本。", "仅从此会话移除所选视觉样本。"),
@@ -484,18 +602,8 @@ impl VisualProject {
         self.armed = Some(intent);
     }
 
-    fn fail(ui: &DeskWindow, export: bool) {
-        if export {
-            Self::result(ui, "Export could not be verified. Check the destination before retrying.",
-                "Export could not be verified. Check the destination before retrying.",
-                "無法驗證匯出結果。重試前請檢查目的地。", "無法驗證匯出結果。重試前請檢查目的地。",
-                "无法验证导出结果。重试前请检查目标位置。");
-        } else {
-            Self::result(ui, "The visual operation could not be verified. Current examples are unchanged.",
-                "The visual operation could not be verified. Current examples are unchanged.",
-                "無法驗證視覺操作。目前樣本不變。", "無法驗證視覺操作。目前樣本不變。",
-                "无法验证视觉操作。当前样本不变。");
-        }
+    fn fail(&mut self, ui: &DeskWindow, export: bool) {
+        self.set_notice(ui, if export { Notice::ExportFailed } else { Notice::Failed });
     }
 
     fn install(&mut self, ui: &DeskWindow, rows: Vec<Value>, labels: usize, ready: bool,
@@ -534,16 +642,16 @@ impl VisualProject {
                 self.cancel_own_prompt(ui);
                 self.bounds = selection;
                 self.bound = None;
-                desk.set_visual_result("".into());
+                self.clear_notice(ui);
                 self.publish(ui, false);
             }
-            if selection.is_none() { Self::refused(ui); }
+            if selection.is_none() { self.set_notice(ui, self.action_error(op, value)); }
             return None;
         }
         if !self.valid_action(op, value) {
             if !confirmed {
                 self.cancel_own_prompt(ui);
-                Self::refused(ui);
+                self.set_notice(ui, self.action_error(op, value));
             }
             return None;
         }
@@ -561,7 +669,7 @@ impl VisualProject {
                     "bounds": [l, t, r, b], "confirmed": true});
                 self.consumed = Some(f.clone());
                 self.feature = Some(FeatureRequest { intent, deadline: Instant::now() + FRAME_LIFETIME });
-                desk.set_visual_result("".into());
+                self.clear_notice(ui);
                 self.publish(ui, false);
                 Some(params)
             }
@@ -569,16 +677,15 @@ impl VisualProject {
                 if let (Some(scope), Some(bounds)) = (self.scope.clone(), self.bounds) {
                     self.bound = Some((scope, bounds));
                     self.publish(ui, false);
-                    Self::result(ui, "Examples bound to the selected region.", "Examples bound to the selected region.",
-                        "樣本已綁定所選區域。", "樣本已綁定所選區域。", "样本已绑定所选区域。");
+                    self.set_notice(ui, Notice::Bound);
                 }
                 None
             }
             "visual-clear" => {
                 self.bound = None;
                 if self.install(ui, Vec::new(), 0, false, true) {
-                    desk.set_visual_result("".into());
-                } else { Self::fail(ui, false); }
+                    self.clear_notice(ui);
+                } else { self.fail(ui, false); }
                 None
             }
             "visual-remove" => {
@@ -586,18 +693,18 @@ impl VisualProject {
                 let Some(id) = self.examples.get(index).and_then(|row| row["example_id"].as_u64()) else { return None };
                 let Some(expected) = expected_removal(&self.examples, index) else { return None };
                 let params = json!({"examples": self.examples, "example_id": id, "confirmed": true});
-                if !self.submit("visual_remove", params, JobKind::Remove { expected }) { Self::fail(ui, false); }
+                if !self.submit("visual_remove", params, JobKind::Remove { expected }) { self.fail(ui, false); }
                 None
             }
             "visual-open" => {
                 if !self.submit("visual_open", json!({"path": value, "confirmed": true}), JobKind::Open) {
-                    Self::fail(ui, false);
+                    self.fail(ui, false);
                 }
                 None
             }
             "visual-export" => {
                 let params = json!({"path": value, "examples": self.examples, "confirmed": true});
-                if !self.submit("visual_export", params, JobKind::Export) { Self::fail(ui, true); }
+                if !self.submit("visual_export", params, JobKind::Export) { self.fail(ui, true); }
                 None
             }
             _ => None,
@@ -625,13 +732,13 @@ impl VisualProject {
             let params = json!({"examples": self.examples, "feature": feature, "region": region,
                 "label": label, "confirmed": true});
             let kind = JobKind::Add { request, feature, region, label };
-            if !self.submit("visual_add", params, kind) { Self::fail(ui, false); return false; }
+            if !self.submit("visual_add", params, kind) { self.fail(ui, false); return false; }
             return true;
         } else if request.intent.op == "visual-read" {
             json!({"examples": self.examples, "feature": feature, "region": region, "confirmed": true})
         } else { return false };
         if !self.submit("visual_recognize", params, JobKind::Read { request }) {
-            Self::fail(ui, false);
+            self.fail(ui, false);
             return false;
         }
         true
@@ -676,10 +783,7 @@ impl VisualProject {
                 if !self.install(ui, rows, labels, ready, true) { return false; }
                 self.bound = Some((Scope::from(&frame), bounds));
                 self.publish(ui, false);
-                Self::result(ui, "Example added. Capture a new single frame for the next example.",
-                    "Example added. Capture a new single frame for the next example.",
-                    "已新增樣本。下一筆請重新擷取單幀。", "已新增樣本。下一筆請重新擷取單幀。",
-                    "已添加样本。下一笔请重新捕获单帧。");
+                self.set_notice(ui, Notice::Added);
                 true
             }
             JobKind::Read { .. } => {
@@ -690,24 +794,16 @@ impl VisualProject {
                 match status {
                     "supported" if support > 0 && self.examples.iter()
                         .any(|r| r["confirmed_label"].as_str() == Some(label)) => {
-                        ui.global::<Desk>().set_visual_result(format!("{label} · {support}").into());
+                        self.set_notice(ui, Notice::Supported { label: label.to_owned(), support });
                     }
                     "unknown" if label.is_empty() && support == 0 => {
-                        Self::result(ui, "No supported label. Review the region and add independent examples.",
-                            "No supported label. Review the region and add independent examples.",
-                            "沒有可靠標籤。請檢查區域並新增獨立樣本。", "沒有可靠標籤。請檢查區域並新增獨立樣本。",
-                            "没有可靠标签。请检查区域并添加独立样本。");
+                        self.set_notice(ui, Notice::Unknown);
                     }
                     "conflict" if label.is_empty() && support == 0 => {
-                        Self::result(ui, "Labels conflict. Review the examples and select a clear region.",
-                            "Labels conflict. Review the examples and select a clear region.",
-                            "標籤互相衝突。請檢查樣本並選取清晰區域。", "標籤互相衝突。請檢查樣本並選取清晰區域。",
-                            "标签互相冲突。请检查样本并选择清晰区域。");
+                        self.set_notice(ui, Notice::Conflict);
                     }
                     "insufficient" if label.is_empty() && support == 0 => {
-                        Self::result(ui, "More independent examples are needed for each label.",
-                            "More independent examples are needed for each label.",
-                            "每個標籤都需要更多獨立樣本。", "每個標籤都需要更多獨立樣本。", "每个标签都需要更多独立样本。");
+                        self.set_notice(ui, Notice::Insufficient);
                     }
                     _ => return false,
                 }
@@ -718,7 +814,7 @@ impl VisualProject {
                 if rows != expected || !self.install(ui, rows, labels, ready, true) { return false; }
                 if self.examples.is_empty() { self.bound = None; }
                 self.publish(ui, false);
-                ui.global::<Desk>().set_visual_result("".into());
+                self.clear_notice(ui);
                 true
             }
             JobKind::Open => {
@@ -726,10 +822,7 @@ impl VisualProject {
                 if rows.is_empty() || !self.install(ui, rows, labels, ready, false) { return false; }
                 self.bound = None;
                 self.publish(ui, false);
-                Self::result(ui, "Visual ZIP loaded. Bind the examples to an authorized region before reading.",
-                    "Visual ZIP loaded. Bind the examples to an authorised region before reading.",
-                    "已載入視覺 ZIP。讀取前請將樣本綁定至已授權區域。", "已載入視覺 ZIP。讀取前請將樣本綁定至已授權區域。",
-                    "已加载视觉 ZIP。读取前请将样本绑定至已授权区域。");
+                self.set_notice(ui, Notice::Loaded);
                 true
             }
             JobKind::Export => {
@@ -742,8 +835,7 @@ impl VisualProject {
                 }
                 self.dirty = false;
                 self.publish(ui, false);
-                Self::result(ui, "Visual ZIP exported.", "Visual ZIP exported.", "視覺 ZIP 已匯出。",
-                    "視覺 ZIP 已匯出。", "视觉 ZIP 已导出。");
+                self.set_notice(ui, Notice::Exported);
                 true
             }
         }
@@ -765,27 +857,27 @@ impl VisualProject {
             self.feature = None;
             self.job = None;
             self.worker.cancel();
-            Self::refused(ui);
+            self.set_notice(ui, Notice::SourceExpired);
             return;
         }
         let Some(reply) = self.worker.poll() else { return };
         // The completed request no longer owns the engine. Reap it off the UI thread.
         self.worker.close();
         self.worker = Worker::default();
-        let Some(job) = self.job.take() else { Self::fail(ui, false); return };
+        let Some(job) = self.job.take() else { self.fail(ui, false); return };
         let export = matches!(&job.kind, JobKind::Export);
         let current = job.kind.frame_request().map_or(true, |r|
             r.deadline > Instant::now() && r.intent.frame.as_ref() == self.current.as_ref()
                 && r.intent.bounds == self.bounds);
         if reply.id != job.id || job.revision != self.revision || !current || ui.global::<Desk>().get_page() != 1 {
-            Self::fail(ui, export);
+            self.fail(ui, export);
             return;
         }
         let success = match reply.result {
             Ok(result) => self.finish(ui, job, result),
             Err(_) => false,
         };
-        if !success { Self::fail(ui, export); }
+        if !success { self.fail(ui, export); }
     }
 }
 
@@ -902,6 +994,38 @@ mod tests {
         assert_eq!(middle[0], rows[0]);
         assert_eq!(middle[1], rows[2]);
         assert!(expected_removal(&rows, 4).is_none());
+    }
+
+    #[test]
+    fn guidance_counts_each_label_and_bounds_long_lists() {
+        let rows = vec![row(1, 1, "Ready"), row(2, 1, "Ready"), row(3, 2, "等待")];
+        assert_eq!(sample_counts(&rows), vec![(String::from("Ready"), 2), (String::from("等待"), 1)]);
+        let text = needed_text(3, &rows).to_string();
+        assert!(text.contains("Ready: 2 (+0)"));
+        assert!(text.contains("等待: 1 (+1)"));
+        assert!(text.contains("達到最低筆數不代表辨識可靠"));
+        let empty = needed_text(0, &[]).to_string();
+        assert!(empty.contains("Additional labels needed (2 examples each): 2"));
+        let many: Vec<_> = (1..=6).map(|id| row(id, id, &format!("Label {id}"))).collect();
+        let text = needed_text(0, &many).to_string();
+        assert!(text.contains("Other labels: 2 (+2)"));
+        assert!(!text.contains("Label 6"));
+    }
+
+    #[test]
+    fn guidance_keeps_user_labels_and_distinguishes_errors() {
+        let notice = Notice::Supported { label: "等待 A".into(), support: 3 };
+        for lang in 0..5 {
+            let text = notice_text(lang, &notice).to_string();
+            assert!(text.contains("等待 A"));
+            assert!(text.ends_with('3'));
+            assert_ne!(notice_text(lang, &Notice::LabelFormat), notice_text(lang, &Notice::PathRestricted));
+            assert_ne!(notice_text(lang, &Notice::AnchorMismatch), notice_text(lang, &Notice::SourceExpired));
+        }
+        let project = VisualProject::default();
+        assert_eq!(project.action_error("visual-add", ""), Notice::LabelFormat);
+        assert_eq!(project.action_error("visual-export", "../bad.zip"), Notice::PathRestricted);
+        assert_eq!(project.action_error("visual-read", ""), Notice::NeedSamples);
     }
 
     #[test]

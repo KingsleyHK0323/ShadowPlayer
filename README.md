@@ -115,6 +115,14 @@ For the unpublished 1.1.1 candidate, use a visible area you have permission to c
 
 Labels remain in memory until you export them. Watch for the unsaved-label warning before leaving or closing. Export first if you need to keep the labels. Loading a ZIP does not grant capture, AI or input permission. <!-- OpenAI-Codex_native111_docs_g -->
 
+### Single direction and status details
+
+In **Game Monitor**, choose **List sources**, select the intended window and review permission. Stop any live preview, then choose **Capture one frame**. Open **Single direction** and select a direction to review. Check the window, direction and focus change in the prompt. Cancel is the default. Confirm only if you intend to send that one request while the frame is still valid.
+
+The request revokes capture access. It uses the selected window only and does not send global input or retry automatically. **Queued** means the request was queued, and the game may ignore it. **Rejected** means no retry was sent. If the result is **Unknown**, check the window before making a new request. Open **Status details** for the full message. Review permission again and capture a fresh frame before another request.
+
+The candidate supplies guidance for unavailable controls and status details in English (US/UK), Traditional Chinese (Hong Kong/Taiwan) and Simplified Chinese (China). In **Visual labels**, follow the displayed source, frame and label requirements. A readout may be unknown or conflicting when examples are insufficient or inconsistent. <!-- OpenAI-Codex_native111_docs_h -->
+
 ### Candidate safeguards and review
 
 The 1.1.1 candidate asks for an explicit backup acknowledgement before replacing an eligible Windows installation. Silent setup alone does not acknowledge a backup. The Linux upgrade guard checks the installed tree against the expected package contents before replacement. If verification fails, leave the installation in place and review the reported problem.

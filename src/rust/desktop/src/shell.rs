@@ -7,6 +7,8 @@
 //! OpenAI-Codex_native111_shell_update_intent
 //! OpenAI-Codex_TeachSource
 //! OpenAI-Codex_VisualShell
+//! OpenAI-Codex_MonitorStatus
+//! OpenAI-Codex_DirectionRevocation
 
 use crate::cadence::Rates;
 use crate::messages::tr;
@@ -42,6 +44,7 @@ struct Shell {
     unsupported: bool,
     smoke: bool,
     exiting: bool,
+    exit_after_direction: bool,
 }
 
 fn say(ui: &DeskWindow, us: &str, gb: &str, hk: &str, tw: &str, cn: &str) {
@@ -161,6 +164,7 @@ impl Shell {
             unsupported: false,
             smoke,
             exiting: false,
+            exit_after_direction: false,
         }
     }
 
@@ -278,7 +282,7 @@ impl Shell {
             self.practice.stop();
         }
         if !self.smoke {
-            self.monitor.stop(ui);
+            if pause { self.monitor.focus_lost(ui); } else { self.monitor.stop(ui); }
             self.devices.stop(ui);
         }
         let desk = ui.global::<Desk>();
@@ -299,14 +303,30 @@ impl Shell {
         self.update_busy(ui);
     }
 
+    // Stop all new work while an already submitted direction finishes its paired release.
+    fn defer_direction_exit(&mut self, ui: &DeskWindow) -> bool {
+        if self.smoke || !self.monitor.direction_pending() { return false; }
+        self.pending = None;
+        ui.global::<Desk>().set_confirming(false);
+        self.stop_activity(ui);
+        self.exit_after_direction = true;
+        say(ui, "Waiting for the direction receipt before closing.", "Waiting for the direction receipt before closing.",
+            "正在等候方向回條後關閉。", "正在等候方向回條後關閉。", "正在等待方向回执后关闭。");
+        true
+    }
+
     fn shutdown(&mut self, ui: &DeskWindow) {
         self.exiting = true;
+        self.exit_after_direction = false;
         self.pending = None;
         self.stop_activity(ui);
         ui.global::<Desk>().set_confirming(false);
     }
 
     fn confirm(&mut self, ui: &DeskWindow, op: &str, value: &str) {
+        if !self.smoke && matches!(self.pending.as_ref(), Some((op, _)) if op == "monitor-direction") {
+            self.monitor.cancel_direction_prompt(ui);
+        }
         self.clear_input();
         let desk = ui.global::<Desk>();
         self.pending = Some((op.to_owned(), value.to_owned()));
@@ -356,7 +376,7 @@ impl Shell {
     }
 
     fn dispatch(&mut self, ui: &DeskWindow, op: &str, value: &str) {
-        if self.exiting {
+        if self.exiting || self.exit_after_direction {
             return;
         }
         if op == "confirm" {
@@ -375,6 +395,9 @@ impl Shell {
             let pending = self.pending.take();
             if !desk.get_confirming() {
                 return;
+            }
+            if !accepted && !self.smoke && matches!(pending.as_ref(), Some((op, _)) if op == "monitor-direction") {
+                self.monitor.cancel_direction_prompt(ui);
             }
             desk.set_confirming(false);
             if accepted {
@@ -435,9 +458,10 @@ impl Shell {
         }
         if op == "language" {
             if let Ok(lang) = value.parse::<i32>() {
-                if (0..5).contains(&lang) {
+                if (0..5).contains(&lang) && lang != desk.get_lang() {
                     desk.set_lang(lang);
                     if !self.smoke {
+                        self.monitor.refresh_language(ui);
                         self.profile.handle(ui, "language", value, false);
                         self.profile.refresh(ui);
                     }
@@ -447,6 +471,7 @@ impl Shell {
             return;
         }
         if op == "decline" || op == "exit" {
+            if !self.smoke { self.monitor.cancel_direction(ui); }
             let workspace_dirty = desk.get_dirty() || desk.get_record_dirty();
             let changes = exit_changes(workspace_dirty, desk.get_visual_dirty());
             if exit_confirmation_needed(changes, confirmed) {
@@ -458,6 +483,7 @@ impl Shell {
             }
             // A busy workspace or failed discard must keep the window open.
             if desk.get_dirty() || desk.get_record_dirty() { return; }
+            if self.defer_direction_exit(ui) { return; }
             self.shutdown(ui);
             let _ = ui.hide();
             let _ = slint::quit_event_loop();
@@ -481,6 +507,7 @@ impl Shell {
             if !(0..8).contains(&page) || page == desk.get_page() {
                 return;
             }
+            if !self.smoke { self.monitor.cancel_direction(ui); }
             if (desk.get_dirty() || desk.get_record_dirty()) && !confirmed {
                 self.confirm(ui, op, value);
                 return;
@@ -633,6 +660,16 @@ impl Shell {
     }
 
     fn tick(&mut self, ui: &DeskWindow) -> bool {
+        if self.exit_after_direction {
+            self.monitor.tick(ui);
+            if !self.monitor.direction_pending() {
+                self.shutdown(ui);
+                let _ = ui.hide();
+                let _ = slint::quit_event_loop();
+                return false;
+            }
+            return true;
+        }
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_tick).as_millis().min(250) as u64;
         if elapsed == 250 {
@@ -922,6 +959,8 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
                     return slint::CloseRequestResponse::KeepWindowShown;
                 };
                 let desk = ui.global::<Desk>();
+                if shell.exit_after_direction { return slint::CloseRequestResponse::KeepWindowShown; }
+                if !shell.smoke { shell.monitor.cancel_direction(&ui); }
                 // An answer to a previous prompt must never confirm a new exit prompt.
                 actions.borrow_mut().retain(|(op, _)| op != "confirm");
                 let changes = exit_changes(desk.get_dirty() || desk.get_record_dirty(), desk.get_visual_dirty());
@@ -929,6 +968,7 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
                     shell.confirm(&ui, "exit", "");
                     return slint::CloseRequestResponse::KeepWindowShown;
                 }
+                if shell.defer_direction_exit(&ui) { return slint::CloseRequestResponse::KeepWindowShown; }
                 shell.shutdown(&ui);
             }
             slint::CloseRequestResponse::HideWindow

@@ -2,6 +2,10 @@
 
 ## Snapshot 1.1.1 — Unpublished source-development candidate
 
+- Add a single-direction review in Game Monitor. Show the selected window and direction before confirmation, default to Cancel and revoke capture access for each request. Report queued, rejected or unknown outcomes without automatic retries or claims of game action. <!-- OpenAI-Codex_native111_docs_h -->
+- Add five-language guidance for Monitor and visual-label prerequisites, unavailable controls and status details. Keep visual readouts local and show support or uncertainty. <!-- OpenAI-Codex_native111_docs_h -->
+- Correct Windows cross-process mutual exclusion for native profile writes. Recheck the current profile and consent state while holding the store lock before saving. This storage correction grants no capture or update permission. <!-- OpenAI-Codex_native111_docs_h -->
+
 - Add a candidate guide for authorized single-frame visual labels, same-position examples, read-only results and explicit visual-only v6 ZIP export. Warn about unsaved labels when leaving or closing; loading a ZIP restores no permissions. <!-- OpenAI-Codex_native111_docs_g -->
 - Serialize native profile writes with the store lock and recheck the reviewed consent state. Avoid nesting receipt and profile locks when saving settings. Hosted synthetic journey and visual checks remain acceptance targets; physical capture, human usability and real-game behavior require separate verification. <!-- OpenAI-Codex_native111_docs_g -->
 

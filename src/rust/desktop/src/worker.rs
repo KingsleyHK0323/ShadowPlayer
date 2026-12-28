@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -16,6 +16,15 @@ const REQUEST_LIMIT: usize = 1024 * 1024;
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const WORKSPACE_LIMIT: usize = 10 * 1024 * 1024;
 const TICK: Duration = Duration::from_millis(10);
+
+// OpenAI-Codex_SourceCode01: only the second direction gate commits input.
+const DIRECTION_LIVE: u8 = 0;
+const DIRECTION_REVOKED: u8 = 1;
+const DIRECTION_COMMITTED: u8 = 2;
+const DIRECTION_FOCUS: &[u8] = b"!sp-direction-focus-v1";
+const DIRECTION_PRESS: &[u8] = b"!sp-direction-press-v1";
+const DIRECTION_GO: &[u8] = b"!sp-direction-go-v1\n";
+const DIRECTION_STOP: &[u8] = b"!sp-direction-stop-v1\n";
 
 
 
@@ -85,6 +94,7 @@ struct Pending {
     token: Arc<AtomicBool>,
     deadline: Instant,
     response_limit: usize,
+    direction: Option<Arc<AtomicU8>>,
 }
 
 enum CommandMessage {
@@ -106,6 +116,7 @@ pub struct Worker {
     thread: Option<JoinHandle<()>>,
     token: Arc<AtomicBool>,
     active: Option<u64>,
+    direction: Option<Arc<AtomicU8>>,
     next_id: u64,
     closed: bool,
 }
@@ -118,6 +129,7 @@ impl Default for Worker {
             thread: None,
             token: Arc::new(AtomicBool::new(false)),
             active: None,
+            direction: None,
             next_id: 1,
             closed: false,
         }
@@ -171,18 +183,21 @@ impl Worker {
         } else {
             Duration::from_secs(30)
         };
+        let direction = (op == "monitor_direction").then(|| Arc::new(AtomicU8::new(DIRECTION_LIVE)));
         let request = Pending {
             id,
             bytes,
             token: Arc::clone(&self.token),
             deadline: started + timeout,
             response_limit: response_limit(op),
+            direction: direction.clone(),
         };
         self.sender.as_ref().ok_or("worker_unavailable")?
             .send(CommandMessage::Request(request))
             .map_err(|_| "worker_unavailable")?;
         self.next_id = next;
         self.active = Some(id);
+        self.direction = direction;
         Ok(id)
     }
 
@@ -192,12 +207,14 @@ impl Worker {
             match self.replies.as_ref()?.try_recv() {
                 Ok(reply) if reply.id == active => {
                     self.active = None;
+                    self.direction = None;
                     return Some(reply);
                 }
                 Ok(_) => continue,
                 Err(mpsc::TryRecvError::Empty) => return None,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.active = None;
+                    self.direction = None;
                     return Some(Reply { id: active, result: Err("worker_unavailable".into()) });
                 }
             }
@@ -208,7 +225,21 @@ impl Worker {
         self.active.is_some()
     }
 
+    /// Revoke only this direction request. A committed press must finish its paired release.
+    pub fn revoke_direction(&self) {
+        if let Some(direction) = self.direction.as_ref() {
+            let _ = direction.compare_exchange(
+                DIRECTION_LIVE, DIRECTION_REVOKED, Ordering::AcqRel, Ordering::Acquire,
+            );
+        }
+    }
+
     pub fn cancel(&mut self) {
+        // Keep the request and pipe alive until its bounded exchange finishes.
+        if self.direction.is_some() {
+            self.revoke_direction();
+            return;
+        }
         self.token.store(true, Ordering::Release);
         if let Some(sender) = self.sender.as_ref() {
             let _ = sender.send(CommandMessage::Cancel(Arc::clone(&self.token)));
@@ -489,6 +520,137 @@ impl PipeConnection {
     }
 }
 
+// The child can print a frame before the writer reports its corresponding flush.
+// At most one frame may wait for that acknowledgement.
+struct FrameOrder {
+    write_pending: bool,
+    deferred: Option<Vec<u8>>,
+}
+
+impl FrameOrder {
+    fn new() -> Self {
+        Self { write_pending: true, deferred: None }
+    }
+
+    fn accept(&mut self, event: IoEvent) -> Result<Option<Vec<u8>>, &'static str> {
+        match event {
+            IoEvent::Written(true) if self.write_pending => {
+                self.write_pending = false;
+                Ok(self.deferred.take())
+            }
+            IoEvent::Frame(Ok(bytes)) if self.write_pending && self.deferred.is_none() => {
+                self.deferred = Some(bytes);
+                Ok(None)
+            }
+            IoEvent::Frame(Ok(bytes)) if !self.write_pending => Ok(Some(bytes)),
+            _ => Err("pipe_error"),
+        }
+    }
+
+    fn expect_write(&mut self) {
+        self.write_pending = true;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectionStage {
+    Focus,
+    Press,
+    Final,
+}
+
+struct DirectionHandshake {
+    permit: Arc<AtomicU8>,
+    stage: DirectionStage,
+}
+
+enum FrameAction {
+    Send(&'static [u8]),
+    Complete(Result<Value, String>),
+}
+
+impl DirectionHandshake {
+    fn new(permit: Arc<AtomicU8>) -> Self {
+        Self { permit, stage: DirectionStage::Focus }
+    }
+
+    fn marker(&mut self, bytes: &[u8]) -> Option<&'static [u8]> {
+        match (self.stage, bytes) {
+            (DirectionStage::Focus, DIRECTION_FOCUS) => {
+                self.stage = DirectionStage::Press;
+                Some(if self.permit.load(Ordering::Acquire) == DIRECTION_LIVE {
+                    DIRECTION_GO
+                } else {
+                    self.stage = DirectionStage::Final;
+                    DIRECTION_STOP
+                })
+            }
+            (DirectionStage::Press, DIRECTION_PRESS) => {
+                self.stage = DirectionStage::Final;
+                // This is the sole linearization point for a press. Revocation after
+                // this point must not interrupt the child's paired release.
+                Some(match self.permit.compare_exchange(
+                    DIRECTION_LIVE, DIRECTION_COMMITTED, Ordering::AcqRel, Ordering::Acquire,
+                ) {
+                    Ok(_) => DIRECTION_GO,
+                    Err(_) => DIRECTION_STOP,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn committed(&self) -> bool {
+        self.stage == DirectionStage::Final
+            && self.permit.load(Ordering::Acquire) == DIRECTION_COMMITTED
+    }
+}
+
+// Deserialize direction success separately so duplicate status keys cannot be collapsed
+// by serde_json::Value before the exact-schema check.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectionSuccess {
+    id: u64,
+    ok: bool,
+    result: DirectionStatus,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectionStatus {
+    status: String,
+}
+
+fn receive_frame(
+    bytes: &[u8],
+    request: &Pending,
+    direction: &mut Option<DirectionHandshake>,
+) -> Result<FrameAction, String> {
+    if let Some(handshake) = direction.as_mut() {
+        if let Some(answer) = handshake.marker(bytes) {
+            return Ok(FrameAction::Send(answer));
+        }
+    }
+    // Unknown markers, repeated markers and ordinary extra lines are not JSON replies.
+    let result = decode_reply(bytes, request.id, request.response_limit)
+        .map_err(|code| code.to_owned())?;
+    if let (Some(gate), Ok(value)) = (direction.as_ref(), &result) {
+        // Direction replies have exactly one field. Only queued commits input.
+        let reply: DirectionSuccess = serde_json::from_slice(bytes)
+            .map_err(|_| "invalid_response".to_owned())?;
+        if reply.id != request.id || !reply.ok || !value.is_object() {
+            return Err("invalid_response".into());
+        }
+        match reply.result.status.as_str() {
+            "queued" if gate.committed() => {}
+            "rejected" | "unknown" => {}
+            _ => return Err("invalid_response".into()),
+        }
+    }
+    Ok(FrameAction::Complete(result))
+}
+
 impl Connection for PipeConnection {
     fn transact(&mut self, request: &Pending) -> Result<Value, String> {
         // Unsolicited output, including a prior duplicate response, poisons the pipe.
@@ -502,29 +664,38 @@ impl Connection for PipeConnection {
             return Err("request_timeout".into());
         }
         self.writes.try_send(request.bytes.clone()).map_err(|_| "pipe_error".to_string())?;
-        let mut written = false;
-        let mut response = None;
+        let mut order = FrameOrder::new();
+        let mut direction = request.direction.as_ref().map(|permit| {
+            DirectionHandshake::new(Arc::clone(permit))
+        });
+        let mut deadline = request.deadline;
         loop {
             if request.token.load(Ordering::Acquire) {
                 return Err("cancelled".into());
             }
             let now = Instant::now();
-            if now >= request.deadline {
+            if now >= deadline {
                 return Err("request_timeout".into());
             }
-            match self.events.recv_timeout(TICK.min(request.deadline - now)) {
-                Ok(IoEvent::Written(true)) if !written => written = true,
-                Ok(IoEvent::Frame(Ok(bytes))) if response.is_none() => {
-                    response = Some(decode_reply(&bytes, request.id, request.response_limit)
-                        .map_err(|code| code.to_owned())?);
+            match self.events.recv_timeout(TICK.min(deadline - now)) {
+                Ok(event) => {
+                    if let Some(bytes) = order.accept(event).map_err(str::to_owned)? {
+                        match receive_frame(&bytes, request, &mut direction)? {
+                            FrameAction::Send(answer) => {
+                                self.writes.try_send(answer.to_vec())
+                                    .map_err(|_| "pipe_error".to_string())?;
+                                order.expect_write();
+                                if direction.as_ref().is_some_and(DirectionHandshake::committed) {
+                                    // Give the committed release and its reply a bounded window.
+                                    deadline = Instant::now() + Duration::from_secs(30);
+                                }
+                            }
+                            FrameAction::Complete(result) => return result,
+                        }
+                    }
                 }
-                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => return Err("pipe_error".into()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("pipe_error".into()),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-            if written {
-                if let Some(result) = response.take() {
-                    return result;
-                }
             }
         }
     }
@@ -536,6 +707,179 @@ mod tests {
     use serde_json::json;
     use std::io::Cursor;
     use std::sync::atomic::AtomicUsize;
+
+    fn direction_request(permit: Option<Arc<AtomicU8>>) -> Pending {
+        Pending {
+            id: 1,
+            bytes: Vec::new(),
+            token: Arc::new(AtomicBool::new(false)),
+            deadline: Instant::now() + Duration::from_secs(30),
+            response_limit: RESPONSE_LIMIT,
+            direction: permit,
+        }
+    }
+
+    fn sent(action: Result<FrameAction, String>, expected: &[u8]) {
+        match action {
+            Ok(FrameAction::Send(bytes)) => assert_eq!(bytes, expected),
+            _ => panic!("expected a direction gate reply"),
+        }
+    }
+
+    #[test]
+    fn direction_gates_commit_once_and_only_after_focus() {
+        let permit = Arc::new(AtomicU8::new(DIRECTION_LIVE));
+        let request = direction_request(Some(Arc::clone(&permit)));
+        let mut gate = Some(DirectionHandshake::new(Arc::clone(&permit)));
+        let success = br#"{"id":1,"ok":true,"result":{"status":"queued"}}"#;
+        let rejected = br#"{"id":1,"ok":false,"error":"not_authorized"}"#;
+        assert!(receive_frame(DIRECTION_PRESS, &request, &mut gate).is_err());
+        assert!(receive_frame(success, &request, &mut gate).is_err());
+        assert!(matches!(receive_frame(rejected, &request, &mut gate),
+            Ok(FrameAction::Complete(Err(_)))));
+        sent(receive_frame(DIRECTION_FOCUS, &request, &mut gate), DIRECTION_GO);
+        assert_eq!(permit.load(Ordering::Acquire), DIRECTION_LIVE);
+        assert!(receive_frame(DIRECTION_FOCUS, &request, &mut gate).is_err());
+        sent(receive_frame(DIRECTION_PRESS, &request, &mut gate), DIRECTION_GO);
+        assert_eq!(permit.load(Ordering::Acquire), DIRECTION_COMMITTED);
+        assert!(receive_frame(DIRECTION_PRESS, &request, &mut gate).is_err());
+        assert!(matches!(receive_frame(success, &request, &mut gate),
+            Ok(FrameAction::Complete(Ok(_)))));
+    }
+
+    #[test]
+    fn direction_status_validates_exact_schema_at_every_gate() {
+        for stage in 0..=2 {
+            let permit = Arc::new(AtomicU8::new(DIRECTION_LIVE));
+            let request = direction_request(Some(Arc::clone(&permit)));
+            let mut gate = Some(DirectionHandshake::new(Arc::clone(&permit)));
+            for marker in [DIRECTION_FOCUS, DIRECTION_PRESS].into_iter().take(stage) {
+                sent(receive_frame(marker, &request, &mut gate), DIRECTION_GO);
+            }
+            for status in ["rejected", "unknown", "queued"] {
+                let frame = serde_json::to_vec(&json!({
+                    "id": 1, "ok": true, "result": {"status": status}
+                })).unwrap();
+                let result = receive_frame(&frame, &request, &mut gate);
+                if status == "queued" && stage < 2 {
+                    assert!(result.is_err());
+                } else {
+                    match result {
+                        Ok(FrameAction::Complete(Ok(value))) => {
+                            assert_eq!(value, json!({"status": status}));
+                        }
+                        _ => panic!("expected a valid direction status"),
+                    }
+                }
+            }
+            assert!(receive_frame(
+                br#"{"id":1,"ok":true,"result":{"status":"rejected","status":"rejected"}}"#,
+                &request, &mut gate,
+            ).is_err());
+            for value in [
+                json!({}), json!({"status": null}), json!({"status": 1}),
+                json!({"status": "other"}), json!({"status": "queued", "extra": true}),
+                json!({"status": "rejected", "extra": null}),
+            ] {
+                let frame = serde_json::to_vec(&json!({
+                    "id": 1, "ok": true, "result": value
+                })).unwrap();
+                assert!(receive_frame(&frame, &request, &mut gate).is_err());
+            }
+        }
+
+        for stage in 0..=1 {
+            let permit = Arc::new(AtomicU8::new(DIRECTION_LIVE));
+            let request = direction_request(Some(Arc::clone(&permit)));
+            let mut gate = Some(DirectionHandshake::new(Arc::clone(&permit)));
+            if stage == 1 {
+                sent(receive_frame(DIRECTION_FOCUS, &request, &mut gate), DIRECTION_GO);
+            }
+            let mut worker = Worker::default();
+            worker.active = Some(1);
+            worker.direction = Some(permit);
+            worker.revoke_direction();
+            assert!(matches!(receive_frame(
+                br#"{"id":1,"ok":true,"result":{"status":"rejected"}}"#, &request, &mut gate,
+            ), Ok(FrameAction::Complete(Ok(_)))));
+            assert!(matches!(receive_frame(
+                br#"{"id":1,"ok":true,"result":{"status":"unknown"}}"#, &request, &mut gate,
+            ), Ok(FrameAction::Complete(Ok(_)))));
+            assert!(receive_frame(
+                br#"{"id":1,"ok":true,"result":{"status":"queued"}}"#, &request, &mut gate,
+            ).is_err());
+        }
+    }
+
+    #[test]
+    fn direction_revocation_preserves_committed_release_and_never_commits_early() {
+        for revoke_after_focus in [false, true] {
+            let permit = Arc::new(AtomicU8::new(DIRECTION_LIVE));
+            let request = direction_request(Some(Arc::clone(&permit)));
+            let mut gate = Some(DirectionHandshake::new(Arc::clone(&permit)));
+            let mut worker = Worker::default();
+            worker.active = Some(1);
+            worker.direction = Some(Arc::clone(&permit));
+            if revoke_after_focus {
+                sent(receive_frame(DIRECTION_FOCUS, &request, &mut gate), DIRECTION_GO);
+            }
+            worker.cancel();
+            assert_eq!(permit.load(Ordering::Acquire), DIRECTION_REVOKED);
+            assert!(!worker.token.load(Ordering::Acquire));
+            assert!(worker.busy());
+            let marker = if revoke_after_focus { DIRECTION_PRESS } else { DIRECTION_FOCUS };
+            sent(receive_frame(marker, &request, &mut gate), DIRECTION_STOP);
+            assert!(receive_frame(br#"{"id":1,"ok":true,"result":{"status":"queued"}}"#,
+                &request, &mut gate).is_err());
+            assert!(matches!(receive_frame(br#"{"id":1,"ok":false,"error":"cancelled"}"#,
+                &request, &mut gate), Ok(FrameAction::Complete(Err(_)))));
+            worker.close();
+            assert!(!worker.token.load(Ordering::Acquire));
+        }
+        let permit = Arc::new(AtomicU8::new(DIRECTION_LIVE));
+        let request = direction_request(Some(Arc::clone(&permit)));
+        let mut gate = Some(DirectionHandshake::new(Arc::clone(&permit)));
+        let mut worker = Worker::default();
+        worker.active = Some(1);
+        worker.direction = Some(Arc::clone(&permit));
+        sent(receive_frame(DIRECTION_FOCUS, &request, &mut gate), DIRECTION_GO);
+        sent(receive_frame(DIRECTION_PRESS, &request, &mut gate), DIRECTION_GO);
+        worker.revoke_direction();
+        worker.close();
+        assert_eq!(permit.load(Ordering::Acquire), DIRECTION_COMMITTED);
+        assert!(!request.token.load(Ordering::Acquire));
+        assert!(!worker.token.load(Ordering::Acquire));
+        assert!(matches!(receive_frame(br#"{"id":1,"ok":true,"result":{"status":"queued"}}"#,
+            &request, &mut gate), Ok(FrameAction::Complete(Ok(_)))));
+    }
+
+    #[test]
+    fn pipe_order_accepts_flush_races_but_not_extra_frames_or_markers() {
+        let mut order = FrameOrder::new();
+        assert_eq!(order.accept(IoEvent::Frame(Ok(DIRECTION_FOCUS.to_vec()))), Ok(None));
+        assert_eq!(order.accept(IoEvent::Written(true)), Ok(Some(DIRECTION_FOCUS.to_vec())));
+        order.expect_write();
+        assert_eq!(order.accept(IoEvent::Written(true)), Ok(None));
+        assert_eq!(order.accept(IoEvent::Frame(Ok(DIRECTION_PRESS.to_vec()))),
+            Ok(Some(DIRECTION_PRESS.to_vec())));
+        order.expect_write();
+        assert_eq!(order.accept(IoEvent::Frame(Ok(b"{}".to_vec()))), Ok(None));
+        assert_eq!(order.accept(IoEvent::Frame(Ok(b"extra".to_vec()))), Err("pipe_error"));
+        assert_eq!(order.accept(IoEvent::Written(true)), Ok(Some(b"{}".to_vec())));
+        assert_eq!(order.accept(IoEvent::Written(true)), Err("pipe_error"));
+        assert_eq!(order.accept(IoEvent::Written(false)), Err("pipe_error"));
+        assert_eq!(order.accept(IoEvent::Frame(Err(()))), Err("pipe_error"));
+
+        let request = direction_request(None);
+        let mut ordinary = None;
+        for marker in [DIRECTION_FOCUS, DIRECTION_PRESS, DIRECTION_GO, DIRECTION_STOP] {
+            assert!(receive_frame(marker, &request, &mut ordinary).is_err());
+        }
+        assert!(matches!(receive_frame(br#"{"id":1,"ok":true,"result":{}}"#,
+            &request, &mut ordinary), Ok(FrameAction::Complete(Ok(_)))));
+        assert!(receive_frame(br#"{"id":2,"ok":true,"result":{}}"#,
+            &request, &mut ordinary).is_err());
+    }
 
     #[test]
     fn validates_operations_and_sizes() {

@@ -88,6 +88,7 @@ export component VisualControls inherits VerticalLayout {
     property <bool> zip-usable: ((root.zip-path.starts-with("/")
         && !root.zip-normalized.starts-with("//")) || root.zip-drive)
         && root.zip-normalized.replace-all("://", "") == root.zip-normalized
+        && root.zip-normalized.replace-all("..", "") == root.zip-normalized
         && root.zip-normalized.ends-with(".zip");
 
     function clear-unconfirmed-fields() {
@@ -117,28 +118,34 @@ export component VisualControls inherits VerticalLayout {
     if root.expanded : VerticalLayout {
         spacing: 8px;
         Text {
-            text: Desk.tx("Label one visible area on separate frames. Use two labels, each shown twice. No game input is sent.", "Label one visible area on separate frames. Use two labels, each shown twice. No game input is sent.", "在不同影格標記同一可見範圍。使用兩個標籤，各示範兩次。不會傳送遊戲輸入。", "在不同影格標記同一可見範圍。使用兩個標籤，各示範兩次。不會傳送遊戲輸入。", "在不同帧标记同一可见范围。使用两个标签，各示范两次。不会发送游戏输入。");
+            text: Desk.tx("Capture one frame, select the area, enter a label and confirm. Capture the next frame to repeat. Use two labels twice each. No game input is sent.", "Capture one frame, select the area, enter a label and confirm. Capture the next frame to repeat. Use two labels twice each. No game input is sent.", "先擷取單張、選取範圍、輸入標籤並確認，再擷取下一張重複。使用兩個標籤，各示範兩次。不會傳送遊戲輸入。", "先擷取單張、選取範圍、輸入標籤並確認，再擷取下一張重複。使用兩個標籤，各示範兩次。不會傳送遊戲輸入。", "先捕获单帧、选择范围、输入标签并确认，再捕获下一帧重复。使用两个标签，各示范两次。不会发送游戏输入。");
             color: #a8bbc5;
             font-size: 14px;
             wrap: word-wrap;
         }
         Text {
-            text: Desk.visual-selected
-                ? Desk.tx("Area selected", "Area selected", "已選取範圍", "已選取範圍", "已选择范围")
-                : Desk.tx("Select a visible area first", "Select a visible area first", "請先選取可見範圍", "請先選取可見範圍", "请先选择可见范围");
+            text: !Desk.authorized
+                ? Desk.tx("Select a source and review permission above.", "Select a source and review permission above.", "請先在上方選擇來源並檢閱授權。", "請先在上方選擇來源並檢閱授權。", "请先在上方选择来源并查看授权。")
+                : Desk.running
+                ? Desk.tx("Stop the current session first.", "Stop the current session first.", "請先停止目前的工作階段。", "請先停止目前的工作階段。", "请先停止当前会话。")
+                : !Desk.visual-fresh
+                ? Desk.tx("Capture one frame to continue.", "Capture one frame to continue.", "請擷取單張以繼續。", "請擷取單張以繼續。", "请捕获单帧以继续。")
+                : !Desk.visual-selected
+                ? Desk.tx("Select the visible area on this frame.", "Select the visible area on this frame.", "請在此影格選取可見範圍。", "請在此影格選取可見範圍。", "请在此帧选择可见范围。")
+                : Desk.tx("Area selected", "Area selected", "已選取範圍", "已選取範圍", "已选择范围");
             color: #8eeaf1;
             font-size: 14px;
             wrap: word-wrap;
         }
         DeskButton {
-            caption: Desk.tx("Select area", "Select area", "選取範圍", "選取範圍", "选择范围");
-            enabled: root.available && Desk.authorized && !Desk.running;
-            activated => { if (root.available && Desk.authorized && !Desk.running) { root.select-area(); } }
-        }
-        DeskButton {
             caption: Desk.tx("Capture one frame", "Capture one frame", "擷取單張", "擷取單張", "捕获单帧");
             enabled: root.available && Desk.authorized && !Desk.running;
             activated => { if (root.available && Desk.authorized && !Desk.running) { root.capture-once(); } }
+        }
+        DeskButton {
+            caption: Desk.tx("Select area", "Select area", "選取範圍", "選取範圍", "选择范围");
+            enabled: root.available && Desk.authorized && !Desk.running;
+            activated => { if (root.available && Desk.authorized && !Desk.running) { root.select-area(); } }
         }
         VisualField {
             label: Desk.tx("Label · up to 32 characters", "Label · up to 32 characters", "標籤 · 最多 32 字", "標籤 · 最多 32 字", "标签 · 最多 32 字");
@@ -168,12 +175,6 @@ export component VisualControls inherits VerticalLayout {
                 if (root.frame-usable && Desk.visual-ready) { Desk.action("visual-read", ""); }
             }
         }
-        if !Desk.visual-fresh : Text {
-            text: Desk.tx("Capture a new frame before adding or reading.", "Capture a new frame before adding or reading.", "新增或讀值前請擷取新影格。", "新增或讀值前請擷取新影格。", "添加或读值前请捕获新帧。");
-            color: #a8bbc5;
-            font-size: 14px;
-            wrap: word-wrap;
-        }
         Text {
             text: Desk.tx("Frames: \{Desk.visual-count} · Labels: \{Desk.visual-labels}", "Frames: \{Desk.visual-count} · Labels: \{Desk.visual-labels}", "影格：\{Desk.visual-count} · 標籤：\{Desk.visual-labels}", "影格：\{Desk.visual-count} · 標籤：\{Desk.visual-labels}", "帧：\{Desk.visual-count} · 标签：\{Desk.visual-labels}");
             color: #eef5fa;
@@ -198,6 +199,12 @@ export component VisualControls inherits VerticalLayout {
                 }
             }
         }
+        if Desk.visual-needed != "" : Text {
+            text: Desk.visual-needed;
+            color: #ffce8d;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
         if Desk.visual-result != "" : Text {
             text: Desk.visual-result;
             color: #eef5fa;
@@ -206,7 +213,7 @@ export component VisualControls inherits VerticalLayout {
         }
         DeskButton {
             caption: root.managing
-                ? Desk.tx("Hide saved labels", "Hide saved labels", "收起標籤管理", "收起標籤管理", "收起标签管理")
+                ? Desk.tx("Hide label management", "Hide label management", "收起標籤管理", "收起標籤管理", "收起标签管理")
                 : Desk.tx("Manage labels and ZIP", "Manage labels and ZIP", "管理標籤與 ZIP", "管理標籤與 ZIP", "管理标签与 ZIP");
             enabled: root.available;
             selected: root.managing;
@@ -246,13 +253,25 @@ export component VisualControls inherits VerticalLayout {
                 activated => { if (root.available && Desk.visual-count > 0) { Desk.action("visual-clear", ""); } }
             }
             VisualField {
-                label: Desk.tx("Full ZIP path", "Full ZIP path", "ZIP 完整路徑", "ZIP 完整路徑", "ZIP 完整路径");
+                label: Desk.tx("Full local ZIP path", "Full local ZIP path", "本機 ZIP 完整路徑", "本機 ZIP 完整路徑", "本地 ZIP 完整路径");
                 available: root.available;
                 value <=> root.zip-path;
             }
             Text {
+                text: Desk.tx("Use an absolute local .zip path without .. or network paths.", "Use an absolute local .zip path without .. or network paths.", "請使用不含 .. 的本機絕對 .zip 路徑，不可使用網路路徑。", "請使用不含 .. 的本機絕對 .zip 路徑，不可使用網絡路徑。", "请使用不含 .. 的本地绝对 .zip 路径，不可使用网络路径。");
+                color: #a8bbc5;
+                font-size: 14px;
+                wrap: word-wrap;
+            }
+            Text {
                 text: Desk.tx("ZIP contains labels and numeric samples only. Export never overwrites a file.", "ZIP contains labels and numeric samples only. Export never overwrites a file.", "ZIP 僅含標籤與數值樣本。匯出不會覆寫檔案。", "ZIP 僅含標籤與數值樣本。匯出不會覆寫檔案。", "ZIP 仅含标签与数值样本。导出不会覆盖文件。");
                 color: #a8bbc5;
+                font-size: 14px;
+                wrap: word-wrap;
+            }
+            if Desk.visual-dirty : Text {
+                text: Desk.tx("Opening a ZIP can replace unsaved labels. Review the confirmation first.", "Opening a ZIP can replace unsaved labels. Review the confirmation first.", "開啟 ZIP 可能取代未儲存的標籤。請先檢閱確認訊息。", "開啟 ZIP 可能取代未儲存的標籤。請先檢閱確認訊息。", "打开 ZIP 可能替换未保存的标签。请先查看确认提示。");
+                color: #ffce8d;
                 font-size: 14px;
                 wrap: word-wrap;
             }

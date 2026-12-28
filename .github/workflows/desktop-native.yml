@@ -314,6 +314,8 @@ jobs:
           SHADOWPLAYER_LAYOUT_EVIDENCE: '1'
         run: |
           set -euo pipefail
+          # OpenAI-Codex_LayoutPrivate: keep synthetic snapshots private.
+          umask 077
           # OpenAI-Codex_LayoutCI
           [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_ARCH" == X64 ]]
           [[ "$GITHUB_JOB" == native && "$CARGO_TARGET_DIR" == "$RUNNER_TEMP/shadowplayer-desktop-target" ]]
