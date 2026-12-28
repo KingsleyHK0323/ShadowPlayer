@@ -1,0 +1,6 @@
+# OpenAI-Codex_SourceCode01
+version = 3
+
+[[package]]
+name = "shadowplayer_frame_grid"
+version = "0.1.0"

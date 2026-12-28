@@ -2,6 +2,7 @@
 
 ## 1.0.2 — Linux packaging candidate (unreleased)
 
+- Bundle the native frame-grid library built offline with the hosted Rust toolchain and require the GUI self-check. <!-- OpenAI-Codex_SourceCode02 -->
 - Set the Linux product label, Debian package version, and versioned artifact
   names for Snapshot v1.0.2. Keep the installer layout and executable names.
 - Match the installed first-run notice and public inventory to 1.0.2. Keep the

@@ -1,6 +1,7 @@
 # PyInstaller one-folder build for ShadowPlayer Snapshot v1.0.2 on Windows.
 # OpenAI-Codex
 # OpenAI-Codex_SourceCode02
+# OpenAI-Codex_SourceCode03
 
 from pathlib import Path
 import os
@@ -14,6 +15,10 @@ spec_dir = Path(SPECPATH).resolve()
 source_root = spec_dir.parents[2]
 python_root = source_root / "src" / "python"
 package_root = python_root / "shadowplayer_worker"
+native_library = source_root / "src" / "rust" / "frame_grid" / "target" / "release" / "shadowplayer_frame_grid.dll"
+if (not native_library.is_file() or native_library.is_symlink()
+        or bool(getattr(native_library.lstat(), "st_file_attributes", 0) & 0x400)):
+    raise SystemExit("The release frame grid library is unavailable.")
 gui_entry = spec_dir / "entry_gui.py"
 practice_entry = spec_dir / "entry_practice.py"
 icon_ico = package_root / "assets" / "shadowplayer-app-icon.ico"
@@ -118,7 +123,7 @@ def merge_data_toc(*toc_lists):
 gui_analysis = Analysis(
     [str(gui_entry)],
     pathex=[str(python_root)],
-    binaries=pil_binaries,
+    binaries=pil_binaries + [(str(native_library), "shadowplayer_native")],
     datas=pil_datas + icon_datas,
     hiddenimports=gui_hiddenimports,
     hookspath=[],

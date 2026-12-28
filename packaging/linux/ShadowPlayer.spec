@@ -1,6 +1,7 @@
 # PyInstaller one-folder build for the Linux x86-64 Snapshot v1.0.2.
 # OpenAI-Codex_linux_packaging
 # Signature: OpenAI-Codex_Snapshot102_SC04
+# OpenAI-Codex_SourceCode03
 
 from pathlib import Path
 import os
@@ -15,6 +16,10 @@ spec_dir = Path(SPECPATH).resolve()
 source_root = spec_dir.parents[1]
 python_root = source_root / "src" / "python"
 package_root = python_root / "shadowplayer_worker"
+native_library = source_root / "src" / "rust" / "frame_grid" / "target" / "release" / "libshadowplayer_frame_grid.so"
+if (not native_library.is_file() or native_library.is_symlink()
+        or bool(getattr(native_library.lstat(), "st_file_attributes", 0) & 0x400)):
+    raise SystemExit("The release frame grid library is unavailable.")
 gui_entry = spec_dir / "entry_gui.py"
 practice_entry = spec_dir / "entry_practice.py"
 xlib_hook = spec_dir / "hook-Xlib.py"
@@ -83,7 +88,7 @@ def merge_toc(*toc_lists):
 gui_analysis = Analysis(
     [str(gui_entry)],
     pathex=[str(python_root)],
-    binaries=pil_binaries,
+    binaries=pil_binaries + [(str(native_library), "shadowplayer_native")],
     datas=pil_datas + package_datas,
     hiddenimports=all_hiddenimports,
     hookspath=[str(spec_dir)],

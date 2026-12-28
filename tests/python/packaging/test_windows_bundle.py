@@ -174,6 +174,7 @@ def fake_gui_bundle(root: Path, *, commit=PUBLIC_COMMIT, notices=True):
         "shadowplayer_worker.learning.learning_comparison": types.SimpleNamespace(),
         "shadowplayer_worker.learning.learning_package": types.SimpleNamespace(),
         "shadowplayer_worker.learning.visual_package_check": visual_package_check,
+        "shadowplayer_worker.perception.frame_grid_native": types.SimpleNamespace(native_self_check=lambda: True),
         "shadowplayer_worker.workspace.learning_workspace_store": types.SimpleNamespace(),
         "shadowplayer_worker.providers.historical_review": types.SimpleNamespace(),
         "shadowplayer_worker.providers.ai_assist": types.SimpleNamespace(),
@@ -282,6 +283,14 @@ class EntryPointTests(unittest.TestCase):
         with patch.object(entry_gui, "_runtime_self_check") as check:
             self.assertEqual(entry_gui.main(["--unexpected"]), 2)
             check.assert_not_called()
+
+    # OpenAI-Codex_SourceCode03: reject a missing or invalid frozen native grid.
+    def test_frozen_launch_rejects_an_unavailable_native_grid(self):
+        with (patch.object(entry_gui.sys, "frozen", True, create=True),
+              patch.object(entry_gui, "_native_grid_is_ready", return_value=False) as probe):
+            with self.assertRaisesRegex(RuntimeError, "native frame grid is unavailable"):
+                entry_gui.main([])
+        probe.assert_called_once_with()
 
     def test_gui_default_calls_the_existing_app_entry_only(self):
         calls = []
@@ -465,6 +474,35 @@ class EntryPointTests(unittest.TestCase):
                             expected_calls.append("visual")
                     self.assertEqual(calls, expected_calls)
                     self.assertIs(actual, reason == "both pass")
+
+    def test_gui_runtime_check_requires_a_strict_native_grid_probe(self):
+        name = "shadowplayer_worker.perception.frame_grid_native"
+        visual = "shadowplayer_worker.learning.visual_package_check"
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle, internal, modules, _opened, _interpreter = fake_gui_bundle(Path(temporary))
+            with (patch.object(entry_gui, "_learning_project_roundtrip_self_check", return_value=True),
+                  patch.object(modules[visual], "visual_bundle_ready", return_value=True)):
+                for reason, module in (
+                    ("missing", None),
+                    ("missing function", types.SimpleNamespace()),
+                    ("non-callable", types.SimpleNamespace(native_self_check=True)),
+                    ("false", types.SimpleNamespace(native_self_check=lambda: False)),
+                    ("none", types.SimpleNamespace(native_self_check=lambda: None)),
+                    ("truthy", types.SimpleNamespace(native_self_check=lambda: 1)),
+                    ("raised", types.SimpleNamespace(native_self_check=lambda: 1 / 0)),
+                    ("true", types.SimpleNamespace(native_self_check=lambda: True)),
+                ):
+                    with self.subTest(reason=reason):
+                        if module is None:
+                            modules.pop(name, None)
+                        else:
+                            modules[name] = module
+                        actual = entry_gui._runtime_self_check(
+                            import_module=modules.__getitem__, platform_name="win32", pointer_bytes=8,
+                            frozen=True, executable=str(bundle / "ShadowPlayer.exe"),
+                            internal_root=str(internal), version_info=(3, 14, 11),
+                        )
+                        self.assertIs(actual, reason == "true")
 
     def test_gui_runtime_check_rejects_bad_commit_or_missing_tk_resource(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1023,6 +1061,9 @@ class ManifestTests(unittest.TestCase):
         self.assertIn("merge_toc(gui_analysis.binaries, practice_analysis.binaries)", spec)
         self.assertIn("merge_data_toc(gui_analysis.datas, practice_analysis.datas)", spec)
         self.assertIn("commit_file", spec)
+        self.assertIn('"target" / "release" / "shadowplayer_frame_grid.dll"', spec)
+        self.assertIn('binaries=pil_binaries + [(str(native_library), "shadowplayer_native")]', spec)
+        self.assertIn("not native_library.is_file()", spec)
 
     def test_app_and_practice_version_resources_use_the_102_identity(self):
         expected = (

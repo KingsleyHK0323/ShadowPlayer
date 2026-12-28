@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 from io import BytesIO
 import math
 import re
+import sys
 import unicodedata
 from typing import Literal, Sequence
 
@@ -1003,6 +1004,64 @@ def _validate_grid(value, name: str) -> int:
     return value
 
 
+def _grid_visible_areas(
+    width: int, height: int, rows: int, columns: int, masks: Sequence[PixelBox],
+) -> tuple[int, ...]:
+    """Compute exact per-cell visible areas from bounded half-open mask geometry."""
+    x_edges = [column * width // columns for column in range(columns + 1)]
+    areas = []
+    for row in range(rows):
+        top, bottom = row * height // rows, (row + 1) * height // rows
+        row_masks = [box for box in masks if box[1] < bottom and box[3] > top]
+        edges = sorted({top, bottom} | {
+            edge for _, y0, _, y1 in row_masks for edge in (y0, y1)
+            if top < edge < bottom
+        })
+        row_areas = [(x_edges[col + 1] - x_edges[col]) * (bottom - top)
+                     for col in range(columns)]
+        for y0, y1 in zip(edges, edges[1:]):
+            intervals = sorted((x0, x1) for x0, start, x1, end in row_masks
+                               if start < y1 and end > y0)
+            merged = []
+            for start, end in intervals:
+                if merged and start <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+                else:
+                    merged.append((start, end))
+            col = 0
+            for start, end in merged:
+                while col < columns and x_edges[col + 1] <= start:
+                    col += 1
+                while col < columns and x_edges[col] < end:
+                    covered = min(x_edges[col + 1], end) - max(x_edges[col], start)
+                    row_areas[col] -= covered * (y1 - y0)
+                    if x_edges[col + 1] >= end:
+                        break
+                    col += 1
+        areas.extend(row_areas)
+    return tuple(areas)
+
+
+def _validate_native_grid_counts(counts, areas: tuple[int, ...], threshold: int) -> None:
+    """Reject malformed or inconsistent native results without rescanning pixels."""
+    from . import frame_grid_native
+
+    def invalid():
+        raise frame_grid_native.NativeGridError("The native frame grid returned invalid counts")
+
+    if type(counts) is not tuple or len(counts) != len(areas):
+        invalid()
+    for cell, area in zip(counts, areas):
+        if (type(cell) is not tuple or len(cell) != 3
+                or any(type(value) is not int for value in cell)):
+            invalid()
+        visible, changed, intensity = cell
+        if (visible != area or not 0 <= changed <= visible
+                or not changed * (threshold + 1) <= intensity
+                <= changed * 255 + (visible - changed) * threshold):
+            invalid()
+
+
 def summarize_frame_changes(
     previous,
     current,
@@ -1067,6 +1126,22 @@ def summarize_frame_changes(
             for x0, y0, x1, y1 in masks:
                 draw.rectangle((x0, y0, x1 - 1, y1 - 1), fill=0)
 
+        from . import frame_grid_native
+
+        native_counts = None
+        if frame_grid_native.native_available():
+            native_counts = frame_grid_native.grid_counts(
+                max_channel_difference.tobytes(), visible_mask.tobytes(),
+                width, height, rows, columns, threshold,
+            )
+        elif getattr(sys, "frozen", False):
+            raise frame_grid_native.NativeGridError("The native frame grid is unavailable")
+        if native_counts is not None:
+            areas = _grid_visible_areas(width, height, rows, columns, masks)
+            if sum(areas) != visible_pixels:
+                raise frame_grid_native.NativeGridError("The frame grid mask area is inconsistent")
+            _validate_native_grid_counts(native_counts, areas, threshold)
+
         regions = []
         changed_pixels = 0
         intensity_total = 0.0
@@ -1077,24 +1152,30 @@ def summarize_frame_changes(
                 x0 = column * width // columns
                 x1 = (column + 1) * width // columns
                 bounds = (x0, y0, x1, y1)
-                cell_visible = visible_mask.crop(bounds)
-                visible_count = cell_visible.histogram()[255]
-                if not visible_count:
-                    cell_visible.close()
-                    continue
-                cell = max_channel_difference.crop(bounds)
-                changed_mask = cell.point(
-                    lambda value: 255 if value > threshold else 0,
-                )
-                try:
-                    cell_changed = changed_mask.histogram(mask=cell_visible)[255]
-                    mean_intensity = (
-                        ImageStat.Stat(cell, mask=cell_visible).mean[0] / 255.0
+                if native_counts is None:
+                    cell_visible = visible_mask.crop(bounds)
+                    visible_count = cell_visible.histogram()[255]
+                    if not visible_count:
+                        cell_visible.close()
+                        continue
+                    cell = max_channel_difference.crop(bounds)
+                    changed_mask = cell.point(
+                        lambda value: 255 if value > threshold else 0,
                     )
-                finally:
-                    changed_mask.close()
-                    cell_visible.close()
-                    cell.close()
+                    try:
+                        cell_changed = changed_mask.histogram(mask=cell_visible)[255]
+                        mean_intensity = (
+                            ImageStat.Stat(cell, mask=cell_visible).mean[0] / 255.0
+                        )
+                    finally:
+                        changed_mask.close()
+                        cell_visible.close()
+                        cell.close()
+                else:
+                    visible_count, cell_changed, intensity_sum = native_counts[row * columns + column]
+                    if not visible_count:
+                        continue
+                    mean_intensity = (intensity_sum / visible_count) / 255.0
                 intensity_total += mean_intensity * visible_count
                 if cell_changed:
                     changed_pixels += cell_changed

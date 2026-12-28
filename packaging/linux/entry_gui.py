@@ -226,6 +226,16 @@ def _icon_is_ready(importer, internal: Path) -> bool:
         return False
 
 
+def _native_grid_is_ready(importer=None):
+    # OpenAI-Codex_SourceCode03: never substitute the Python path for a frozen probe.
+    importer = importlib.import_module if importer is None else importer
+    try:
+        module = importer("shadowplayer_worker.perception.frame_grid_native")
+        return module.native_self_check() is True
+    except Exception:
+        return False
+
+
 def _runtime_self_check(*, importer=None, platform_name=None, pointer_bytes=None,
                         frozen=None, executable=None, internal_root=None, version_info=None):
     importer = importlib.import_module if importer is None else importer
@@ -288,6 +298,8 @@ def _runtime_self_check(*, importer=None, platform_name=None, pointer_bytes=None
             return None
         if not _language_api_is_ready(importer) or not _workspace_api_is_ready(importer):
             return None
+        if not _native_grid_is_ready(importer):
+            return None
         # OpenAI-Codex_SourceCode05: verify the shared in-memory visual bundle after the runtime gates.
         visual_check = importer("shadowplayer_worker.learning.visual_package_check")
         if visual_check.visual_bundle_ready() is not True:
@@ -319,6 +331,9 @@ def main(argv=None) -> int:
         return 0
     if arguments:
         sys.stderr.write("ShadowPlayer does not accept these arguments.\n")
+        return 2
+    if getattr(sys, "frozen", False) and not _native_grid_is_ready():
+        sys.stderr.write("ShadowPlayer native frame grid is unavailable.\n")
         return 2
     from shadowplayer_worker.app.scope_preview import main as launch_app
 

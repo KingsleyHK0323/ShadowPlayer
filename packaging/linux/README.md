@@ -7,6 +7,8 @@ has been built, tested, installed, or released. The planned release title is
 
 ## Hosted build
 
+The hosted build uses the runner's preinstalled Rust toolchain to compile the dependency-free frame-grid library offline before bundling. The bundle requires its native self-check; end users do not need Rust. <!-- OpenAI-Codex_SourceCode02 -->
+
 The build accepts only GitHub-hosted Ubuntu 24.04 x86-64 with CPython 3.14.11
 inside a fresh virtual environment. Its command is:
 

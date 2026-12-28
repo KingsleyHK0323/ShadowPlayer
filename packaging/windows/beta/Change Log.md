@@ -2,6 +2,7 @@
 
 ## Unreleased Windows Snapshot v1.0.2 candidate
 
+- Bundle the native frame-grid library built offline with the hosted Rust toolchain and require the GUI self-check. <!-- OpenAI-Codex_SourceCode02 -->
 - Advance the Windows x64 payload, manifest, MSI, and PE version identities to 1.0.2. Use a new ProductCode and preserve the UpgradeCode and component keys.
 - Plan verified source recovery from either published v1.0.0 or Snapshot v1.0.1 MSI embedded in the candidate Setup. Select the source only for a unique, exact current-user predecessor.
 - Expand hosted Windows validation to ten planned cases across fresh installs and both earlier MSI and Setup paths. Record no passing results or release publication here.

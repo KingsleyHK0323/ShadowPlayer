@@ -14,6 +14,7 @@ on:
       - tests/**
       - packaging/linux/**
       - packaging/windows/beta/requirements-build.txt
+      - .github/scripts/verify_rust_grid_build.py
       - .github/workflows/linux-beta.yml
   workflow_dispatch:
 
@@ -59,6 +60,13 @@ jobs:
         run: |
           set -euo pipefail
           required=(
+            # OpenAI-Codex_GitHubREPOManager01
+            src/rust/frame_grid/Cargo.toml
+            src/rust/frame_grid/Cargo.lock
+            src/rust/frame_grid/src/lib.rs
+            src/python/shadowplayer_worker/perception/frame_grid_native.py
+            tests/python/integration/verify_rust_grid.py
+            .github/scripts/verify_rust_grid_build.py
             packaging/linux/dependencies.py
             packaging/linux/build.py
             packaging/linux/inventory.py
@@ -148,6 +156,19 @@ jobs:
           command -v dpkg-deb >/dev/null
           command -v file >/dev/null
           command -v readelf >/dev/null
+
+      - name: Build and test the offline Rust frame grid
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I -B .github/scripts/verify_rust_grid_build.py
+
+      - name: Verify the native frame grid against Python
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
+          python -B tests/python/integration/verify_rust_grid.py
 
       - name: Run the complete Python suite without hiding platform skips
         shell: bash
@@ -820,6 +841,13 @@ jobs:
         run: |
           set -euo pipefail
           required=(
+            # OpenAI-Codex_GitHubREPOManager01
+            src/rust/frame_grid/Cargo.toml
+            src/rust/frame_grid/Cargo.lock
+            src/rust/frame_grid/src/lib.rs
+            src/python/shadowplayer_worker/perception/frame_grid_native.py
+            tests/python/integration/verify_rust_grid.py
+            .github/scripts/verify_rust_grid_build.py
             packaging/linux/dependencies.py
             packaging/linux/build.py
             packaging/linux/inventory.py
@@ -1082,6 +1110,19 @@ jobs:
           [[ "$actual_sorted" == "$expected_sorted" ]]
           export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
           python -B tests/python/integration/verify_linux_exchange.py verify "$EXCHANGE_DIRECTORY"
+
+      - name: Build and test the offline Rust frame grid
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I -B .github/scripts/verify_rust_grid_build.py
+
+      - name: Verify the native frame grid against Python
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
+          python -B tests/python/integration/verify_rust_grid.py
 
       - name: Build the unsigned Linux 1.0.2 packages
         id: package

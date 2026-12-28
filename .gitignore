@@ -18,3 +18,6 @@ __pycache__/
 # .NET build output.
 bin/
 obj/
+
+# OpenAI-Codex_GitHubREPOManager01
+/src/rust/frame_grid/target/

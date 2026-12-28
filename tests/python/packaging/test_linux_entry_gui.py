@@ -14,6 +14,7 @@ from uuid import uuid4
 
 _ROOT = Path(__file__).resolve().parents[3]
 _VISUAL_CHECK = "shadowplayer_worker.learning.visual_package_check"
+_NATIVE_CHECK = "shadowplayer_worker.perception.frame_grid_native"
 _COMMIT = "0123456789abcdef0123456789abcdef01234567"
 _FAILURE = "ShadowPlayer Linux self-check failed.\n"
 
@@ -50,6 +51,7 @@ class LinuxEntryGuiTests(unittest.TestCase):
             "shadowplayer_worker.practice.practice_host": SimpleNamespace(PracticeHost=Mock()),
             "shadowplayer_worker.practice.practice_target": SimpleNamespace(_main=Mock()),
             "PIL._imaging": object(),
+            _NATIVE_CHECK: SimpleNamespace(native_self_check=Mock(return_value=True)),
             "tkinter": SimpleNamespace(Tcl=Mock(return_value=tcl), TclVersion=8.6, TkVersion=8.6),
             "_tkinter": SimpleNamespace(TCL_VERSION="8.6", TK_VERSION="8.6"),
         }
@@ -140,6 +142,45 @@ class LinuxEntryGuiTests(unittest.TestCase):
         self.importer.side_effect = import_with_order_check
         self.assertEqual(self._check(), _COMMIT)
         visual.assert_called_once_with()
+
+    # OpenAI-Codex_SourceCode03: a frozen check must use the native probe.
+    def test_native_probe_rejects_missing_broken_and_non_true_results(self):
+        for name, module in (
+            ("missing", None),
+            ("missing function", SimpleNamespace()),
+            ("non-callable", SimpleNamespace(native_self_check=True)),
+            ("false", SimpleNamespace(native_self_check=Mock(return_value=False))),
+            ("none", SimpleNamespace(native_self_check=Mock(return_value=None))),
+            ("truthy", SimpleNamespace(native_self_check=Mock(return_value=1))),
+            ("raised", SimpleNamespace(native_self_check=Mock(side_effect=ValueError("synthetic")))),
+        ):
+            with self.subTest(name=name):
+                if module is None:
+                    self.modules.pop(_NATIVE_CHECK, None)
+                else:
+                    self.modules[_NATIVE_CHECK] = module
+                self.importer.reset_mock()
+                self.assertEqual(self._run_cli("--self-check"), (2, "", _FAILURE))
+                self.assertIn(call(_NATIVE_CHECK), self.importer.call_args_list)
+                self.assertNotIn(call(_VISUAL_CHECK), self.importer.call_args_list)
+                probe = getattr(module, "native_self_check", None)
+                if callable(probe):
+                    probe.assert_called_once_with()
+
+    def test_frozen_launch_rejects_an_unavailable_native_grid(self):
+        stderr = StringIO()
+        with (patch.object(self.entry.sys, "frozen", True, create=True),
+              patch.object(self.entry, "_native_grid_is_ready", return_value=False) as probe,
+              redirect_stderr(stderr)):
+            self.assertEqual(self.entry.main([]), 2)
+        probe.assert_called_once_with()
+        self.assertEqual(stderr.getvalue(), "ShadowPlayer native frame grid is unavailable.\n")
+
+    def test_linux_spec_bundles_only_the_release_native_grid(self):
+        spec = (_ROOT / "packaging" / "linux" / "ShadowPlayer.spec").read_text(encoding="utf-8")
+        self.assertIn('"target" / "release" / "libshadowplayer_frame_grid.so"', spec)
+        self.assertIn('binaries=pil_binaries + [(str(native_library), "shadowplayer_native")]', spec)
+        self.assertIn("not native_library.is_file()", spec)
 
     def test_existing_failures_do_not_load_the_visual_probe(self):
         for original_guard, rejected in (

@@ -161,6 +161,19 @@ python -B -m unittest discover -s tests/python -t . -v
 
 The next candidate is **Snapshot Version 1.0.2**, with planned tag `Snapshot-v1.0.2`. The Quick start above applies to the published Windows x64 Snapshot v1.0.1. See the [Windows candidate guide](packaging/windows/beta/ReleaseInstructions.md) for x64 Setup and MSI, and the [Linux packaging notes](packaging/linux/README.md) for the Ubuntu 24.04 x86-64 DEB and tar.gz. <!-- OpenAI-Codex_SourceCode01 -->
 
+**Frame-grid source and packages**
+
+The unreleased candidate adds a dependency-free Rust core and Python bridge for masked difference-grid statistics. The native core receives difference and visibility bytes, never original images, and keeps no persistent records. Python/Tk, AI and permission handling retain their existing roles.
+
+From the source root, with a Rust toolchain already installed
+
+```text
+cargo test --manifest-path src/rust/frame_grid/Cargo.toml --frozen --offline --release --target-dir src/rust/frame_grid/target
+cargo build --manifest-path src/rust/frame_grid/Cargo.toml --frozen --offline --release --target-dir src/rust/frame_grid/target
+```
+
+Hosted packaging uses the runner's preinstalled Rust tools. Unbuilt source retains the Pillow fallback; Windows and Linux bundles require the native self-check. End users do not need Rust. <!-- OpenAI-Codex_SourceCode02 -->
+
 **Desktop and language**
 
 - Windows and Linux share **Home**, **Game Monitor**, **Teach**, **Imitate**, **AI assist** and **Learning data**. In **Settings → Display language**, choose English (US), English (UK), Traditional Chinese (Hong Kong or Taiwan), or Simplified Chinese. Teach controls, guidance and scores use those languages. The six vector navigation icons keep their text labels in narrow windows. The desktop uses the system title bar and standard window controls. On Linux, Tk can use the bundled PNG if the ICO fails to load. Field borders and keyboard focus have clearer contrast, and primary buttons distinguish hover, press and disabled states. <!-- OpenAI-Codex_SourceCode04 -->

@@ -544,6 +544,101 @@ class ScopeReadingTests(unittest.TestCase):
         before.close()
         after.close()
 
+    def test_native_grid_uses_only_masked_composited_differences(self):
+        from unittest.mock import patch
+        from shadowplayer_worker.perception import frame_grid_native
+
+        before = Image.new("RGBA", (5, 3), (0, 0, 0, 255))
+        after = before.copy()
+        try:
+            after.putpixel((0, 0), (20, 0, 0, 255))
+            after.putpixel((4, 0), (12, 0, 0, 255))
+            after.putpixel((0, 1), (40, 0, 0, 255))
+            after.putpixel((0, 2), (255, 90, 40, 0))
+            after.putpixel((4, 2), (255, 0, 0, 255))
+            after.putpixel((1, 0), (250, 0, 0, 255))
+            masks = ((1, 0, 3, 2), (2, 1, 4, 3))
+            options = dict(grid_rows=2, grid_columns=2, threshold=12, masks=masks)
+            counts = ((1, 1, 20), (2, 0, 12), (3, 1, 40), (2, 1, 255))
+            with (patch.object(frame_grid_native, "native_available", return_value=False) as available,
+                  patch.object(frame_grid_native, "grid_counts") as native):
+                expected = summarize_frame_changes(before, after, **options)
+            available.assert_called_once_with()
+            native.assert_not_called()
+            with (patch.object(frame_grid_native, "native_available", return_value=True),
+                  patch.object(frame_grid_native, "grid_counts", return_value=None) as fallback):
+                self.assertEqual(summarize_frame_changes(before, after, **options), expected)
+            fallback.assert_called_once()
+            with (patch.object(frame_grid_native, "native_available", return_value=True),
+                  patch.object(frame_grid_native, "grid_counts", return_value=counts) as native):
+                actual = summarize_frame_changes(before, after, **options)
+            self.assertEqual(actual, expected)
+            native.assert_called_once_with(
+                bytes((20, 0, 0, 0, 12, 40, 0, 0, 0, 0, 0, 0, 0, 0, 255)),
+                bytes((255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 0, 0, 255)),
+                5, 3, 2, 2, 12,
+            )
+            self.assertEqual(actual.visible_pixels, 8)
+            self.assertEqual(actual.changed_pixels, 3)
+            self.assertEqual([(r.row, r.column) for r in actual.regions],
+                             [(0, 0), (1, 0), (1, 1)])
+        finally:
+            before.close()
+            after.close()
+
+    def test_native_grid_rejects_inconsistent_counts_and_preserves_early_exits(self):
+        from unittest.mock import patch
+        from shadowplayer_worker.perception import frame_grid_native
+
+        before = Image.new("RGB", (4, 2), "black")
+        after = Image.new("RGB", (4, 2), "white")
+        try:
+            options = dict(grid_rows=1, grid_columns=2, threshold=12,
+                           masks=((0, 0, 1, 2),))
+            invalid = (
+                (), ((2, 2, 510), (4, 4, 1020)),
+                ((2, 2, 510), (4, True, 1020)),
+                ((2, 3, 510), (4, 4, 1020)),
+                ((2, 2, 23), (4, 4, 1020)),
+                ((2, 2, 511), (4, 4, 1020)),
+            )
+            for counts in invalid:
+                with self.subTest(counts=counts):
+                    with (patch.object(frame_grid_native, "native_available", return_value=True),
+                          patch.object(frame_grid_native, "grid_counts", return_value=counts)):
+                        with self.assertRaises(frame_grid_native.NativeGridError):
+                            summarize_frame_changes(before, after, **options)
+            with (patch.object(frame_grid_native, "native_available") as available,
+                  patch.object(frame_grid_native, "grid_counts") as native):
+                self.assertFalse(summarize_frame_changes(None, after, **options).baseline_available)
+                with self.assertRaisesRegex(ValueError, "fully masked"):
+                    summarize_frame_changes(before, after, masks=((0, 0, 4, 2),))
+                with self.assertRaisesRegex(ValueError, "dimensions must match"):
+                    other = Image.new("RGB", (3, 2))
+                    try:
+                        summarize_frame_changes(other, after)
+                    finally:
+                        other.close()
+                available.assert_not_called()
+                native.assert_not_called()
+            with (patch.object(frame_grid_native, "native_available",
+                               side_effect=frame_grid_native.NativeGridError("Invalid native library")),
+                  patch.object(frame_grid_native, "grid_counts") as native):
+                with self.assertRaisesRegex(frame_grid_native.NativeGridError, "Invalid native library"):
+                    summarize_frame_changes(before, after, **options)
+                native.assert_not_called()
+            with (patch.object(sys, "frozen", True, create=True),
+                  patch.object(frame_grid_native, "native_available", return_value=False),
+                  patch.object(frame_grid_native, "grid_counts") as native):
+                with self.assertRaises(frame_grid_native.NativeGridError):
+                    summarize_frame_changes(before, after, **options)
+                native.assert_not_called()
+        finally:
+            before.close()
+            after.close()
+
+    # OpenAI-Codex_SourceCode05
+
     def test_local_sentinel_change_reports_only_its_grid_cell(self):
         before = Image.new("RGB", (16, 16), "black")
         after = before.copy()

@@ -174,6 +174,16 @@ def _learning_project_roundtrip_self_check() -> bool:
         return False
 
 
+def _native_grid_is_ready(importer=None):
+    # OpenAI-Codex_SourceCode03: never substitute the Python path for a frozen probe.
+    importer = importlib.import_module if importer is None else importer
+    try:
+        module = importer("shadowplayer_worker.perception.frame_grid_native")
+        return module.native_self_check() is True
+    except Exception:
+        return False
+
+
 def _runtime_self_check(
     *,
     import_module=None,
@@ -375,7 +385,9 @@ def _runtime_self_check(
             return False
         # OpenAI-Codex_SourceCode04: run the shared in-memory probe only after the existing checks.
         visual_package_check = importer("shadowplayer_worker.learning.visual_package_check")
-        return visual_package_check.visual_bundle_ready() is True
+        if visual_package_check.visual_bundle_ready() is not True:
+            return False
+        return _native_grid_is_ready(importer)
     except Exception:
         return False
 
@@ -387,6 +399,8 @@ def main(argv=None) -> int:
     if arguments:
         return 2
 
+    if getattr(sys, "frozen", False) and not _native_grid_is_ready():
+        raise RuntimeError("ShadowPlayer native frame grid is unavailable.")
     from shadowplayer_worker.app.scope_preview import main as launch_app
 
     launch_app([])
