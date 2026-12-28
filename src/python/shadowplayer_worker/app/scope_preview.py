@@ -9134,6 +9134,8 @@ def main(argv=None, *, _dpi_context_active=False):
         state="disabled",
     )
     temporal_strategy_button.grid(row=1, column=0, sticky="w", pady=1)
+    # OpenAI-Codex_SourceCode05: invalidate pending focus when strategy availability changes.
+    imitate_strategy_focus_epoch = [0]
     imitation_strategy_status = tk.StringVar(
         master=root,
         value=current_imitation_guidance(),
@@ -13178,6 +13180,9 @@ def main(argv=None, *, _dpi_context_active=False):
     def update_imitation_strategy_controls():
         temporal_available = temporal_policy is not None
         practice_active = practice_window is not None
+        if (playstyle_strategy_button.instate(("!disabled",)) != (not practice_active)
+                or temporal_strategy_button.instate(("!disabled",)) != (temporal_available and not practice_active)):
+            imitate_strategy_focus_epoch[0] += 1
         playstyle_strategy_button.configure(
             state="disabled" if practice_active else "normal",
         )
@@ -18496,6 +18501,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 practice_run = None
                 context["run"] = None
                 return False
+            imitate_strategy_focus_epoch[0] += 1
             playstyle_strategy_button.configure(state="disabled")
             temporal_strategy_button.configure(state="disabled")
             schedule_practice_poll(context)
@@ -19276,7 +19282,13 @@ def main(argv=None, *, _dpi_context_active=False):
 
     def training_guide_focus_target(page, *, source_page, intent=None):
         if page == "imitate" and intent == "imitate_strategy":
-            return temporal_strategy_button if imitation_strategy.get() == "Temporal" else playstyle_strategy_button
+            selected = temporal_strategy_button if imitation_strategy.get() == "Temporal" else playstyle_strategy_button
+            if source_page != "teach" or selected.instate(("!disabled",)):
+                return selected
+            # Focus an available choice without selecting it or starting a round.
+            if selected is temporal_strategy_button and playstyle_strategy_button.instate(("!disabled",)):
+                return playstyle_strategy_button
+            return None
         if page == "learning_data":
             if learning_tabs.select() != str(learning_content):
                 return None
@@ -19417,6 +19429,7 @@ def main(argv=None, *, _dpi_context_active=False):
                 getattr(model, "sample_count", 0), getattr(model, "ready", False),
                 imitation_strategy.get(), numeric_selection_epoch[0], language.current(),
                 learning_tabs.select() if page == "learning_data" else None, export_state,
+                imitate_strategy_focus_epoch[0] if explicit_teach else None,
             )
 
         def target_is_available(target):
@@ -19453,6 +19466,9 @@ def main(argv=None, *, _dpi_context_active=False):
                         and owns_navigation(owned_focus()) and model is expected_model
                         and pending_teach_outcome is expected_pending and temporal_runtime_policy is expected_runtime
                         and focus_state() == expected_state and target_is_available(target)
+                        and (not explicit_teach or training_guide_focus_target(
+                            page, source_page=source_page, intent="imitate_strategy",
+                        ) is target)
                         and guide_intent_is_current())
 
             def reveal(control, *, current):

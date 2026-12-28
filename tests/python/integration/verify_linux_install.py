@@ -781,6 +781,34 @@ def _installed_home_resources(process: subprocess.Popen, image: tuple) -> tuple[
         return None, None
 
 
+# OpenAI-Codex_SourceCode02: sample only the verified installed home process.
+def _installed_home_idle_sample(process, image, *, clock=None, pause=None, resources=None):
+    clock = _sample_timestamp_ns if clock is None else clock
+    pause = time.sleep if pause is None else pause
+    resources = _installed_home_resources if resources is None else resources
+    _require_running_image(process, image)
+    started = clock()
+    rss_start, cpu_start = resources(process, image)
+    pause(3.0)
+    finished = clock()
+    _require_running_image(process, image)
+    rss_end, cpu_end = resources(process, image)
+    _require_running_image(process, image)
+    elapsed = _sample_elapsed_ms(started, finished)
+    delta = (cpu_end - cpu_start if elapsed is not None and type(cpu_start) is int
+             and type(cpu_end) is int and 0 <= cpu_start <= cpu_end else None)
+    return elapsed, delta, rss_start, rss_end
+
+
+def _installed_home_idle_sample_line(sample):
+    def metric(value):
+        return str(value) if type(value) is int and value >= 0 else "unavailable"
+
+    elapsed, delta, rss_start, rss_end = sample
+    return (f"INSTALLED_HOME_IDLE_SAMPLE elapsed_ms={metric(elapsed)} cpu_delta_ms={metric(delta)} "
+            f"rss_start_bytes={metric(rss_start)} rss_end_bytes={metric(rss_end)}")
+
+
 def _installed_home_sample_line(sample: tuple[int | None, ...]) -> str:
     def metric(value: int | None) -> str:
         return str(value) if type(value) is int and value >= 0 else "unavailable"
@@ -1001,7 +1029,10 @@ def _resize_home(connection, read_home, window_id, window, size, controls, *, X)
 
 
 def _check_installed_home(executable: Path, *, environment: dict[str, str], image: tuple,
-                          connection, root, X, Xatom, xevent, client_list_atom: int) -> tuple[int | None, ...]:
+                          connection, root, X, Xatom, xevent, client_list_atom: int) -> tuple[
+                              int | None, int | None, int | None, int | None,
+                              tuple[int | None, int | None, int | None, int | None],
+                          ]:
     startup_started = _sample_timestamp_ns()
     process = _start_installed_app(executable, environment)
     try:
@@ -1019,6 +1050,7 @@ def _check_installed_home(executable: Path, *, environment: dict[str, str], imag
         startup_finished = _sample_timestamp_ns()
         _require(initial is not None, "home_empty_content")
         rss_bytes, cpu_ms = _installed_home_resources(process, image)
+        idle_sample = _installed_home_idle_sample(process, image)
         window, (original_size, controls) = initial
         width, height = original_size
         resized_size = (width - 160 if width >= 960 else width + 160, height)
@@ -1043,7 +1075,7 @@ def _check_installed_home(executable: Path, *, environment: dict[str, str], imag
             connection, root, process.pid, X=X, Xatom=Xatom, client_list_atom=client_list_atom,
         ), "home_window_persisted")
         return (_sample_elapsed_ms(startup_started, startup_finished), rss_bytes, cpu_ms,
-                _sample_elapsed_ms(close_started, close_finished))
+                _sample_elapsed_ms(close_started, close_finished), idle_sample)
     finally:
         if process.poll() is None:
             _stop_direct_process(process)
@@ -1242,7 +1274,8 @@ def main(argv=None) -> int:
         print("LINUX_INSTALL_QA_FAIL:unexpected", file=sys.stderr)
         return 1
     print("LINUX_INSTALLED_HOME_OK")
-    print(_installed_home_sample_line(home_sample))
+    print(_installed_home_sample_line(home_sample[:4]))
+    print(_installed_home_idle_sample_line(home_sample[4]))
     print("LINUX_INSTALL_QA_OK")
     return 0
 

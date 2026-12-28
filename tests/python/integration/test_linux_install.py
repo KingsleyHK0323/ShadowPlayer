@@ -307,6 +307,7 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         with (
             patch.object(verifier, "time", HomeClock()),
             patch.object(verifier, "_installed_home_resources", return_value=(4096, 20)) as resources,
+            patch.object(verifier, "_installed_home_idle_sample", return_value=(3000, 0, 4096, 4096)) as idle,
             patch.object(verifier, "_start_installed_app", return_value=process),
             patch.object(verifier, "_wait_installed_client", return_value=(901, window)) as wait,
             patch.object(verifier, "_read_home", side_effect=layouts) as read_home,
@@ -320,6 +321,7 @@ class InstalledLinuxWindowTests(unittest.TestCase):
                 root=self.root, X=X, Xatom=Xatom, xevent=None, client_list_atom=CLIENT_LIST,
             )
         resources.assert_called_once_with(process, (1,))
+        idle.assert_called_once_with(process, (1,))
         self.assertEqual(sample[1:3], (4096, 20))
         self.assertIsNotNone(sample[0])
         self.assertIsNotNone(sample[3])
@@ -358,6 +360,46 @@ class InstalledLinuxWindowTests(unittest.TestCase):
                 sync.assert_called_once_with()
                 self.assertEqual(handled, [1])
                 self.assertEqual(stderr.getvalue(), "")
+
+    # OpenAI-Codex_SourceCode02: no real wait or process is used by these checks.
+    def test_idle_sample_interval_and_unavailable_metrics(self):
+        process, image = Mock(pid=777), (1,)
+        for times, readings, expected in (
+            ((0, 3_000_000_000), ((4096, 20), (8192, 27)), (3000, 7, 4096, 8192)),
+            ((10, 9), ((4096, 20), (8192, 27)), (None, None, 4096, 8192)),
+            ((0, 3_000_000_000), ((None, 20), (8192, 19)), (3000, None, None, 8192)),
+            ((None, None), ((None, None), (None, None)), (None, None, None, None)),
+        ):
+            with self.subTest(times=times, readings=readings):
+                clock, pause, resources = Mock(side_effect=times), Mock(), Mock(side_effect=readings)
+                with patch.object(verifier, "_require_running_image") as identity:
+                    sample = verifier._installed_home_idle_sample(
+                        process, image, clock=clock, pause=pause, resources=resources,
+                    )
+                self.assertEqual(sample, expected)
+                pause.assert_called_once_with(3.0)
+                self.assertEqual(resources.call_args_list, [call(process, image), call(process, image)])
+                self.assertEqual(identity.call_args_list, [call(process, image)] * 3)
+        self.assertEqual(
+            verifier._installed_home_idle_sample_line((None, None, None, 8192)),
+            "INSTALLED_HOME_IDLE_SAMPLE elapsed_ms=unavailable cpu_delta_ms=unavailable "
+            "rss_start_bytes=unavailable rss_end_bytes=8192",
+        )
+
+    def test_idle_sample_rejects_changed_source(self):
+        process, image = Mock(pid=777), (1,)
+        resources, pause = Mock(return_value=(4096, 20)), Mock()
+        with patch.object(verifier, "_require_running_image",
+                          side_effect=[None, verifier.AcceptanceFailure("gui_image_identity")]):
+            with self.assertRaisesRegex(verifier.AcceptanceFailure, "^gui_image_identity$"):
+                verifier._installed_home_idle_sample(
+                    process, image, clock=Mock(side_effect=(0, 3_000_000_000)),
+                    pause=pause, resources=resources,
+                )
+        resources.assert_called_once_with(process, image)
+        pause.assert_called_once_with(3.0)
+
+
 
     # OpenAI-Codex_SourceCode04
     def test_home_resources_are_bounded_and_use_kernel_units(self):
@@ -460,6 +502,8 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         with (
             patch.object(verifier, "time", clock),
             patch.object(verifier, "_installed_home_resources", return_value=(None, None)),
+            # OpenAI-Codex_SourceCode02: keep this resize test on its own clock.
+            patch.object(verifier, "_installed_home_idle_sample", return_value=(3000, None, None, None)),
             patch.object(verifier, "_start_installed_app", return_value=process),
             patch.object(verifier, "_wait_installed_client", return_value=(901, window)),
             patch.object(verifier, "_read_home", autospec=True, side_effect=layout) as read_home,
@@ -602,7 +646,7 @@ class InstalledLinuxProfileTests(unittest.TestCase):
                     patch.object(verifier, "_check_practice_child"),
                     patch.object(verifier, "_new_returning_profile",
                                  return_value=(profile, settings, verifier.PROFILE_FILENAMES, ("original",))),
-                    patch.object(verifier, "_check_installed_home", return_value=(12, 4096, None, 7)),
+                    patch.object(verifier, "_check_installed_home", return_value=(12, 4096, None, 7, (3000, 0, 4096, 4096))),
                     patch.object(verifier, "_returning_settings_snapshot",
                                  return_value=("changed",) if failure else ("original",)),
                     redirect_stdout(stdout),
@@ -616,6 +660,7 @@ class InstalledLinuxProfileTests(unittest.TestCase):
                     self.assertEqual(stdout.getvalue().splitlines(), [
                         "LINUX_INSTALLED_HOME_OK",
                         "INSTALLED_HOME_SAMPLE startup_ms=12 rss_bytes=4096 cpu_ms=unavailable close_ms=7",
+                        "INSTALLED_HOME_IDLE_SAMPLE elapsed_ms=3000 cpu_delta_ms=0 rss_start_bytes=4096 rss_end_bytes=4096",
                         "LINUX_INSTALL_QA_OK",
                     ])
                     self.assertEqual(stderr.getvalue(), "")

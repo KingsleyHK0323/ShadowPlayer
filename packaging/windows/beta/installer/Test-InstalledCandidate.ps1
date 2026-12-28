@@ -893,6 +893,56 @@ function Test-InstalledReturningHome {
                 if ($cpu -ge 0) { $cpuMs = $cpu.ToString([Globalization.CultureInfo]::InvariantCulture) }
             } catch { }
         }
+        # OpenAI-Codex_SourceCode01: Sample only this verified process at the same home window.
+        $verifiedProcessHandle = $process.Handle
+        $idleSamples = @()
+        $idleStartTick = $null
+        $idleEndTick = $null
+        foreach ($idlePhase in @('start', 'end')) {
+            if ($idlePhase -eq 'end') { Start-Sleep -Milliseconds 3000 }
+            if ($process.HasExited -or $process.Id -ne $processId -or $process.Handle -ne $verifiedProcessHandle) {
+                throw 'The verified installed GUI process changed during idle sampling.'
+            }
+            Assert-InstalledGuiImage -Process $process -ExecutablePath $ExecutablePath
+            $idleWindows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($processId))
+            if ($idleWindows.Count -ne 1 -or $idleWindows[0].Handle -ne $homeHandle -or
+                $idleWindows[0].Title -cne 'ShadowPlayer' -or $idleWindows[0].Minimized -or
+                -not [ShadowPlayerFirstRunUi.NativeWindow]::HasMappedTkContent($homeHandle, $processId) -or
+                -not [ShadowPlayerFirstRunUi.NativeWindow]::IsResponsive($homeHandle, $processId, 3000)) {
+                throw 'The verified installed home window changed during idle sampling.'
+            }
+            try {
+                $tick = [Diagnostics.Stopwatch]::GetTimestamp()
+                if ($idlePhase -eq 'start') { $idleStartTick = $tick } else { $idleEndTick = $tick }
+            } catch { }
+            $idleRss = 'unavailable'
+            $idleCpuTicks = $null
+            try {
+                $process.Refresh()
+                try {
+                    $rss = $process.WorkingSet64
+                    if ($rss -gt 0) { $idleRss = $rss.ToString([Globalization.CultureInfo]::InvariantCulture) }
+                } catch { }
+                try {
+                    $ticks = $process.TotalProcessorTime.Ticks
+                    if ($ticks -ge 0) { $idleCpuTicks = $ticks }
+                } catch { }
+            } catch { }
+            $idleSamples += @{ Rss = $idleRss; CpuTicks = $idleCpuTicks }
+        }
+        $idleElapsed = 'unavailable'
+        $idleCpuDelta = 'unavailable'
+        if ($null -ne $idleStartTick -and $null -ne $idleEndTick -and
+            $idleEndTick -gt $idleStartTick -and [Diagnostics.Stopwatch]::Frequency -gt 0) {
+            $elapsed = [long][Math]::Floor(($idleEndTick - $idleStartTick) * 1000.0 / [Diagnostics.Stopwatch]::Frequency)
+            $idleElapsed = $elapsed.ToString([Globalization.CultureInfo]::InvariantCulture)
+        }
+        if ($null -ne $idleSamples[0].CpuTicks -and $null -ne $idleSamples[1].CpuTicks -and
+            $idleSamples[1].CpuTicks -ge $idleSamples[0].CpuTicks) {
+            $delta = [long][Math]::Floor(($idleSamples[1].CpuTicks - $idleSamples[0].CpuTicks) / 10000.0)
+            $idleCpuDelta = $delta.ToString([Globalization.CultureInfo]::InvariantCulture)
+        }
+        $script:installedHomeIdleSample = 'INSTALLED_HOME_IDLE_SAMPLE elapsed_ms={0} cpu_delta_ms={1} rss_start_bytes={2} rss_end_bytes={3}' -f $idleElapsed, $idleCpuDelta, $idleSamples[0].Rss, $idleSamples[1].Rss
         $confirmedWindows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($processId))
         if ($confirmedWindows.Count -ne 1 -or $confirmedWindows[0].Handle -ne $homeHandle -or
             $confirmedWindows[0].Title -cne 'ShadowPlayer' -or $confirmedWindows[0].Minimized -or
@@ -2495,6 +2545,7 @@ if ($isSetupUpgradeScenario -and $legacyCachePresent) { Write-Output 'SHADOWPLAY
 Write-Host ("SHADOWPLAYER_HOSTED_IDENTITY_OK kind={0} scenario={1}" -f $Kind.ToLowerInvariant(),$Scenario.ToLowerInvariant())
 Write-Output ("Hosted {0} {1} install, self-check, first-run UI Cancel-close, and identity-scoped uninstall passed (installer return code {2})." -f $Kind,$Scenario,$installReturnCode)
 if ($Scenario -ceq 'fresh') { Write-Output $script:installedHomeSample }
+if ($Scenario -ceq 'fresh') { Write-Output $script:installedHomeIdleSample }
 if ($Scenario -ceq 'fresh') {
     Write-Output ('INSTALL_PAYLOAD_SAMPLE kind={0} artifact_bytes={1} files={2} payload_bytes={3} install_ms={4}' -f $Kind.ToLowerInvariant(),$artifactBytes,$payloadFiles,$payloadBytes,$installMs)
 }

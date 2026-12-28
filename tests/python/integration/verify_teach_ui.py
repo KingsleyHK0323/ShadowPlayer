@@ -939,6 +939,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                 _check(capture is None, "ISOLATION", "UNEXPECTED_CANVAS_CAPTURE_ADAPTER")
             self._generation = 0
             self._result = None
+            self._closed = False
 
         @property
         def generation(self):
@@ -949,6 +950,7 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
             return False
 
         def request(self, window_handle, expected_size=None):
+            _check(not self._closed, "CAPTURE", "CANVAS_CAPTURE_CLOSED")
             if linux:
                 _check(expected_size == (480, 300), "ISOLATION", "LINUX_CAPTURE_SIZE_MISMATCH")
             else:
@@ -990,6 +992,12 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
             if self._result is not None:
                 self._close_frame(self._result[1])
                 self._result = None
+
+        # OpenAI-Codex_SourceCode04: release pending synthetic frames on canvas destruction.
+        def close(self):
+            if not self._closed:
+                self._closed = True
+                self.invalidate()
 
         @staticmethod
         def _close_frame(frame):

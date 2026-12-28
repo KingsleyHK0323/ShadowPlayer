@@ -4075,7 +4075,7 @@ class ScopeTests(unittest.TestCase):
             learning_summary=learning_summary, learning_open_teach_button=Mock(),
             learning_quality_label=object(), learning_quality_summary=Mock(),
             model_source=None, format_quality_summary=Mock(return_value=""), workspace_panel=None,
-            playstyle_strategy_button=Mock(), temporal_strategy_button=Mock(),
+            playstyle_strategy_button=Mock(), temporal_strategy_button=Mock(), imitate_strategy_focus_epoch=[0],
             teach_round_active=False, teach_round_busy=False, teach_round_serial=0,
             pending_teach_outcome=None, refresh_teach_supplement_summary=Mock(),
             teach_supplement_start_button=None, teach_supplement_review_button=Mock(),
@@ -6055,7 +6055,7 @@ class ScopeTests(unittest.TestCase):
         source = Path(scope_module.__file__)
         main = next(node for node in ast.parse(source.read_text(encoding="utf-8")).body
                     if isinstance(node, ast.FunctionDef) and node.name == "main")
-        names = {"training_guide_focus_target", "follow_training_guide"}
+        names = {"training_guide_focus_target", "follow_training_guide", "update_imitation_strategy_controls"}
         callbacks = [node for node in main.body if isinstance(node, ast.FunctionDef) and node.name in names]
         self.assertEqual({node.name for node in callbacks}, names)
         root = Mock(name="root")
@@ -6083,7 +6083,8 @@ class ScopeTests(unittest.TestCase):
                    model=SimpleNamespace(sample_count=12, ready=True), pending_teach_outcome=None,
                    temporal_runtime_policy=object(), imitation_strategy=SimpleNamespace(get=lambda: selected[0]),
                    playstyle_strategy_button=playstyle, temporal_strategy_button=temporal,
-                   language=SimpleNamespace(current=lambda: "en-US"))
+                   imitate_strategy_focus_epoch=[0], temporal_policy=object(), practice_window=None,
+                   refresh_imitation_guidance=Mock(), language=SimpleNamespace(current=lambda: "en-US"))
         exec(compile(ast.Module(body=callbacks, type_ignores=[]), str(source), "exec"), env)
         for strategy, target in (("PlayStyle", playstyle), ("Temporal", temporal)):
             with self.subTest(strategy=strategy):
@@ -6114,6 +6115,55 @@ class ScopeTests(unittest.TestCase):
                 root.grab_current.return_value = None
                 target.invoke.assert_not_called()
                 target.focus_set.assert_not_called()
+
+        # OpenAI-Codex_SourceCode05: availability changes invalidate the original handoff.
+        enabled = {playstyle: True, temporal: True}
+        for control in (playstyle, temporal):
+            control.instate.side_effect = lambda _spec, control=control: enabled[control]
+            control.configure.side_effect = lambda *, state, control=control: enabled.__setitem__(control, state == "normal")
+
+        def request_handoff():
+            schedule.reset_mock()
+            env.update(active_page="teach", frame_search_page_revision=4)
+            root.focus_displayof.return_value = source_focus
+
+            def navigate_to_imitate():
+                env.update(active_page="imitate", frame_search_page_revision=5)
+                root.focus_displayof.return_value = nav
+
+            env["follow_training_guide"]("teach", "imitate", navigate=navigate_to_imitate)
+
+        selected[0] = "Temporal"
+        env.update(temporal_policy=None, temporal_runtime_policy=None)
+        env["update_imitation_strategy_controls"]()
+        request_handoff()
+        schedule.assert_called_once()
+        args, kwargs = schedule.call_args
+        self.assertIs(args[1], playstyle)
+        self.assertTrue(kwargs["is_current"]())
+        env["practice_window"] = object()
+        env["update_imitation_strategy_controls"]()
+        env["practice_window"] = None
+        env["update_imitation_strategy_controls"]()
+        self.assertFalse(kwargs["is_current"]())
+        self.assertEqual(selected[0], "Temporal")
+
+        env["practice_window"] = object()
+        env["update_imitation_strategy_controls"]()
+        request_handoff()
+        schedule.assert_not_called()
+        self.assertEqual(env["root"]._shadowplayer_guide_outcome, "TARGET_NOT_FOUND")
+
+        env.update(practice_window=None, temporal_policy=object(), temporal_runtime_policy=object())
+        env["update_imitation_strategy_controls"]()
+        request_handoff()
+        schedule.assert_called_once()
+        self.assertIs(schedule.call_args.args[1], temporal)
+        self.assertTrue(schedule.call_args.kwargs["is_current"]())
+        self.assertEqual(selected[0], "Temporal")
+        for control in (playstyle, temporal):
+            control.invoke.assert_not_called()
+            control.focus_set.assert_not_called()
 
         # Ordinary page navigation and an active Teach round must not schedule a handoff.
         for source_page, busy in (("imitate", False), ("teach", True)):
@@ -16527,7 +16577,7 @@ class PreviewThumbnailOwnershipTests(unittest.TestCase):
 
         clock = SimpleNamespace(astimezone=lambda: SimpleNamespace(isoformat=lambda **_kwargs: "fixture"))
         namespace = dict(
-            stop_event=stop_event, results=results, preview_lock=CheckedLock(),
+            stop_event=stop_event, api=object(), results=results, preview_lock=CheckedLock(),
             thumbnails=thumbnails, preview_results=results, preview_thumbnails=thumbnails,
             preview_display_size=[(320, 180)], numeric_selection_epoch=[0],
             publish_preview_entry=publish_preview_entry, foreground_scope_is_current=lambda *_args: True,

@@ -423,21 +423,32 @@ def _run_hosted_ui_check() -> tuple[str, str]:
             self.enabled_sources = frozenset()
             return True
 
+    capture_requested = False
+
     class SyntheticCanvasCaptureWorker:
         def __init__(self, *, capture=None):
             _require(capture is None, "The input UI check must not use a capture adapter")
             self.generation = 0
             self.busy = False
+            self._closed = False
 
         def invalidate(self):
             self.generation += 1
             self.busy = False
 
         def request(self, _canvas_handle, expected_size=None):
+            nonlocal capture_requested
+            capture_requested = True
             raise AssertionError("The input UI check must not request a screen capture")
 
         def poll(self):
             return None
+
+        # OpenAI-Codex_SourceCode04: invalidate the synthetic worker only once.
+        def close(self):
+            if not self._closed:
+                self._closed = True
+                self.invalidate()
 
         def _close_frame(self, _frame):
             return None
@@ -827,6 +838,7 @@ def _run_hosted_ui_check() -> tuple[str, str]:
         except tk.TclError:
             pass
     _raise_callback_failure(callback_errors, "cleanup")
+    _require(not capture_requested, "The input UI check requested a screen capture")
     return python_version, tk_version
 
 

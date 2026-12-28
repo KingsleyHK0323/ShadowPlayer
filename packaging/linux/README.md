@@ -137,6 +137,14 @@ responds to resizing, and requests a normal close. It then verifies that the
 synthetic settings and learning fixture are unchanged. Each successful installed
 launch check prints `LINUX_INSTALLED_HOME_OK`. <!-- OpenAI-Codex_SourceCode04 -->
 
+After all checks succeed, INSTALLED_HOME_IDLE_SAMPLE reports elapsed time,
+the change in cumulative user and kernel CPU milliseconds, and resident bytes
+at both ends of a roughly three-second idle interval on the same direct child.
+Missing or reversed measurements are unavailable. This short sample does not
+measure long-term resource use, game performance or whole-system load.
+<!-- OpenAI-Codex_SourceCode02 -->
+
+
 After all checks succeed, `INSTALLED_HOME_SAMPLE` reports startup and normal
 close durations in milliseconds, plus the verified direct child's resident
 bytes and cumulative user and kernel CPU milliseconds at the first stable home
