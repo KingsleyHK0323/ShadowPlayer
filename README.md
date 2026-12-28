@@ -70,19 +70,19 @@ The website is available in 18 languages. The homepage screen-capture explanatio
 
 | Version | Availability |
 | --- | --- |
-| Snapshot v1.0.1 | [Windows x64 release record](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.0.1) retained. Only the checksum list remains. No installer is currently available. <!-- OpenAI-Codex_Snap110Site02 --> |
-| Snapshot Version 1.1.0 (unreleased) | Planned tag: Snapshot-v1.1.0. No public download is available. <!-- OpenAI-Codex_Snap110Site01 --> |
+| Snapshot v1.0.1 | [Windows x64 release record](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.0.1) retained as history. |
+| Snapshot Version 1.1.0 | [Published snapshot](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.1.0) for Windows x64 and Linux x86-64. <!-- OpenAI-Codex_Website02 --> |
 | Version 1.0.1 Public Beta | Reserved. No download is available. |
 
 Use [Releases and downloads](https://kingsleyhk0323.github.io/ShadowPlayer/#releases) to check the tag. Installer links appear only for a complete, verified set. When available, compare the SHA-256 for the exact installer you choose. A matching hash identifies the file. The installers are unsigned. The older v1.0.0 beta and 0.0.1 UI preview remain historical versions.
 
-Linux support is in development, with no public Linux installer. Hosted Windows checks cover specific installation and sample-file tasks. Real gameplay, physical input devices, and broad model compatibility still need verification.
+Windows supports new installations only. Linux offers a .deb package, a tar archive and a SHA-256 checksum list. Linux testing covered Ubuntu 24.04 x86-64, with Wayland capture limited to eligible XWayland windows. Local and cloud AI connections are coming soon. Real gameplay, physical input devices and broad model compatibility still need verification.
 
 ### Player and installation records
 
 Valid film share URLs retain an explicit English language. Retry restores playback without taking focus from a visitor who has moved elsewhere; closing the player returns focus to its film card.
 
-The installation-record selector prefers the verified Snapshot v1.0.1 Setup when available. The compact download entry leads to Releases and downloads. Windows records remain scoped to the selected published installer.
+Installation records remain scoped to the selected verified Windows installer or Linux package. The compact download entry leads to Releases and downloads.
 
 For Windows CI, review the overall workflow conclusion and the tested source SHA together. Python test counts describe a separate test step and do not establish the workflow conclusion. Hosted checks do not establish real-device or game compatibility.
 
@@ -127,3 +127,5 @@ Copyright © 2026 Kingsley. Third-party materials are subject to their own terms
 Open website pull requests against the [Website branch](https://github.com/KingsleyHK0323/ShadowPlayer/tree/Website). Report a website problem through [GitHub Issues](https://github.com/KingsleyHK0323/ShadowPlayer/issues), discuss it on [Discord](https://discord.gg/aaUQVJeCgC), or email [Kingsley](mailto:kingsleygithub@outlook.com).
 
 <!-- Modified by: OpenAI-Codex_ReadmeArchitect01_W02, OpenAI-Codex_ReadmeArchitect02_W02, OpenAI-Codex_Website03 -->
+
+<!-- OpenAI-Codex_Website02 -->

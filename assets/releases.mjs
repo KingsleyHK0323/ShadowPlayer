@@ -2,8 +2,31 @@
 
 const page = document.querySelector("[data-release-library]");
 const siteRoot = new URL("../", import.meta.url);
-const copyUrl = new URL("./release-strings.json?v=dev52-release-1", import.meta.url);
+const copyUrl = new URL("./release-strings.json?v=snapshot110-1", import.meta.url);
 const repository = "https://github.com/KingsleyHK0323/ShadowPlayer";
+const publicLinuxManifest = [
+  {
+    "kind": "deb",
+    "name": "ShadowPlayer_1.1.0_amd64.deb",
+    "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/ShadowPlayer_1.1.0_amd64.deb",
+    "sha256": "1becf4544aba940db3121bd5b06af3cb2db58a14a868d13f4d12795ceb215faf",
+    "size": 36046960
+  },
+  {
+    "kind": "tar",
+    "name": "ShadowPlayer_1.1.0_linux-x86_64.tar.gz",
+    "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/ShadowPlayer_1.1.0_linux-x86_64.tar.gz",
+    "sha256": "a726e60e5f805889676c5f4bc35c21fa38cf853cf1f4a1b3fb45e0e74adf429f",
+    "size": 49760598
+  },
+  {
+    "kind": "linuxChecksums",
+    "name": "SHA256SUMS-linux-x86_64.txt",
+    "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/SHA256SUMS-linux-x86_64.txt",
+    "sha256": "017cbfb51c13a50acf4f4deed056fcb35697ffa6fab61141154778b2646b8dc3",
+    "size": 200
+  }
+];
 const localeCodes = new Set(["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"]);
 const english = Object.freeze({
   sectionHeading: "Releases and downloads",
@@ -44,6 +67,9 @@ const english = Object.freeze({
   releaseUnavailable: "Release data is unavailable. Check GitHub Releases directly.",
   sourceRevision: "Source revision",
   websiteRevision: "Website revision",
+  freshOnly: "Windows: New installations only. If ShadowPlayer is already installed, keep it and wait for an upgrade package.",
+  linuxDownloads: "Linux x86-64 (tested on Ubuntu 24.04)",
+  linuxChecksums: "Linux checksums",
   sbomNotice: "The dependency list covers the source build. Installer contents may differ."
 });
 
@@ -325,6 +351,71 @@ if (page) {
     }
   }
 
+  function isPublicSnapshot(release) {
+    return release?.tag === "Snapshot-v1.1.0" && release.version === "1.1.0" && release.channel === "snapshot";
+  }
+
+  function verifiedLinuxAssets(release, version) {
+    if (!isPublicSnapshot(release) || !Array.isArray(version?.linuxAssets)
+      || version.linuxAssets.length !== publicLinuxManifest.length) return null;
+    const seen = new Set();
+    for (const asset of version.linuxAssets) {
+      if (!asset || typeof asset !== "object" || Array.isArray(asset) || Object.keys(asset).length !== 5) return null;
+      const expected = publicLinuxManifest.find((item) => item.kind === asset.kind);
+      if (!expected || seen.has(asset.kind) || !Object.keys(expected).every((key) => asset[key] === expected[key])) return null;
+      seen.add(asset.kind);
+    }
+    return seen.size === publicLinuxManifest.length ? publicLinuxManifest : null;
+  }
+
+  function releaseCopyNode(tag, key, className) {
+    const node = document.createElement(tag);
+    node.className = className;
+    node.dataset.releaseCopy = key;
+    node.textContent = copy(key);
+    return node;
+  }
+
+  function appendPublicLinux(release, version) {
+    if (!isPublicSnapshot(release) || !assetArea || !assetList) return;
+    const notice = releaseCopyNode("p", "freshOnly", "release-notice release-fresh-only");
+    notice.setAttribute("data-release-fresh-only", "");
+    assetArea.insertBefore(notice, assetList);
+    const assets = verifiedLinuxAssets(release, version);
+    if (!assets) return;
+    const group = document.createElement("section");
+    group.className = "release-linux";
+    group.setAttribute("data-release-linux", "");
+    group.append(releaseCopyNode("h4", "linuxDownloads", "release-linux-heading"));
+    const list = document.createElement("ul");
+    for (const asset of assets) {
+      const item = document.createElement("li");
+      const link = document.createElement("a");
+      link.className = "release-download-link";
+      link.href = asset.url;
+      link.download = asset.name;
+      link.setAttribute("data-release-linux-asset", "");
+      link.dataset.kind = asset.kind;
+      if (asset.kind === "linuxChecksums") link.append(releaseCopyNode("span", "linuxChecksums", ""));
+      const filename = document.createElement("code");
+      filename.className = "release-asset-name";
+      filename.dir = "ltr";
+      filename.textContent = asset.name;
+      link.append(filename);
+      const digestRow = document.createElement("p");
+      digestRow.className = "release-digest";
+      const digest = document.createElement("code");
+      digest.dir = "ltr";
+      digest.setAttribute("data-release-linux-sha256", "");
+      digest.textContent = asset.sha256;
+      digestRow.append(releaseCopyNode("span", "sha256", ""), document.createTextNode(": "), digest);
+      item.append(link, digestRow);
+      list.append(item);
+    }
+    group.append(list);
+    assetArea.append(group);
+  }
+
   function renderCurrent(release, version) {
     if (!release?.available || !current) {
       if (status) {
@@ -394,6 +485,7 @@ if (page) {
       }
       assetList.append(item);
     }
+    appendPublicLinux(release, version);
     assetArea.hidden = false;
   }
 
@@ -567,7 +659,7 @@ if (page) {
     ]);
     const latest = validateRelease(latestRaw);
     const version = validateRelease(versionRaw);
-    renderCurrent(latest, versionRaw && version ? { ...version, downloadUrl: versionRaw.downloadUrl, sha256: versionRaw.sha256 } : null);
+    renderCurrent(latest, versionRaw && version ? { ...version, downloadUrl: versionRaw.downloadUrl, sha256: versionRaw.sha256, linuxAssets: versionRaw.linuxAssets } : null);
     testPayload = testsRaw;
     testsLoaded = true;
     renderTests(testPayload);
@@ -595,3 +687,4 @@ if (page) {
 }
 
 // Modified by: OpenAI-Codex_Dev52
+// Modified by: OpenAI-Codex_Snapshot110_Web01

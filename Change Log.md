@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Document Snapshot Version 1.1.0 for Windows x64 and Linux x86-64. Windows supports new installations only. Describe Linux package and checksum verification, AI connections coming soon, and hidden links when installer files are missing. <!-- OpenAI-Codex_Website02 -->
+
 - Keep the release information page available for historical releases with only a verified SHA256SUMS.txt, without installer links. Validate complete three-file installer sets separately from releases with no installers. Hosted validation is pending. <!-- OpenAI-Codex_Website02 -->
 
 - Read the homepage screen-capture explanation and the guide image-consent explanation in the interface language. Film subtitles remain independently selectable. <!-- OpenAI-Codex_Website01_Dev52 -->

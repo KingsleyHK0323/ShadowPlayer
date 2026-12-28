@@ -1,4 +1,5 @@
 {
+  "snapshot110By": "OpenAI-Codex_Web03",
   "guideLocaleBy": "OpenAI-Codex_Website03",
   "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
@@ -1454,6 +1455,16 @@
     "Not verified on real devices": "Gerçek cihazlarda doğrulanmadı",
     "The website previews use simulated actions.": "Site önizlemeleri benzetilmiş eylemler kullanır.",
     "The route board learns from your examples and compares your next move.": "Rota tahtası örneklerinizden öğrenir ve sonraki hamlenizi karşılaştırır.",
-    "Real gameplay and physical input devices still need testing.": "Gerçek oyun ve fiziksel girdi cihazları hâlâ test edilmelidir."
+    "Real gameplay and physical input devices still need testing.": "Gerçek oyun ve fiziksel girdi cihazları hâlâ test edilmelidir.",
+    "Download ShadowPlayer Snapshot 1.1.0 for Windows x64 or Linux x86-64. Teach a local model with Signal Catch and review your learning files.": "Windows x64 veya Linux x86-64 için ShadowPlayer Snapshot 1.1.0 sürümünü indirin. Signal Catch ile yerel bir modeli eğitin ve öğrenme dosyalarınızı inceleyin.",
+    "Choose a ShadowPlayer Snapshot 1.1.0 package for Windows x64 or Linux x86-64, check its SHA-256 and review installation and compatibility limits.": "Windows x64 veya Linux x86-64 için bir ShadowPlayer Snapshot 1.1.0 paketi seçin, SHA-256 değerini doğrulayın ve kurulum ile uyumluluk sınırlarını inceleyin.",
+    "Use ShadowPlayer Snapshot 1.1.0 on Windows x64 or Linux x86-64 to teach a local model, review learning files and explore the browser demos.": "ShadowPlayer Snapshot 1.1.0 sürümünü Windows x64 veya Linux x86-64 üzerinde yerel bir modeli eğitmek, öğrenme dosyalarını incelemek ve tarayıcı demolarını keşfetmek için kullanın.",
+    "Snapshot 1.1.0 supports local learning on Windows x64 and Linux x86-64. Local and cloud AI connections are coming soon.": "Snapshot 1.1.0, Windows x64 ve Linux x86-64 üzerinde yerel öğrenmeyi destekler. Yerel ve bulut yapay zekâ bağlantıları yakında sunulacak.",
+    "Coming soon": "Yakında",
+    "Local learning is available. Local and cloud AI connections are coming soon.": "Yerel öğrenme kullanılabilir. Yerel ve bulut yapay zekâ bağlantıları yakında sunulacak.",
+    "Choose one unsigned package and verify its SHA-256. Windows supports new installations only. If ShadowPlayer is installed, keep it and wait for an upgrade package.": "İmzasız bir paket seçin ve SHA-256 değerini doğrulayın. Windows yalnızca yeni kurulumları destekler. ShadowPlayer zaten kuruluysa koruyun ve bir yükseltme paketi bekleyin.",
+    "Linux packages were tested on Ubuntu 24.04 x86-64. On Wayland, capture is limited to eligible XWayland windows.": "Linux paketleri Ubuntu 24.04 x86-64 üzerinde test edildi. Wayland üzerinde yakalama yalnızca uygun XWayland pencereleriyle sınırlıdır.",
+    "AI assist is unavailable in Snapshot 1.1.0. The provider details below describe an earlier prototype.": "Snapshot 1.1.0 içinde yapay zekâ yardımı kullanılamaz. Aşağıdaki sağlayıcı ayrıntıları önceki bir prototipi açıklar.",
+    "Cancel the upgrade if Windows asks for a missing MSI. Snapshot 1.1.0 cannot upgrade an older version of ShadowPlayer.": "Windows eksik bir MSI isterse yükseltmeyi iptal edin. Snapshot 1.1.0, ShadowPlayer'ın eski bir sürümünü yükseltemez."
   }
 }

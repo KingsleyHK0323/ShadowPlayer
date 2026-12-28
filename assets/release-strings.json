@@ -1,9 +1,12 @@
 {
   "version": 1,
-  "modifiedBy": "OpenAI-Codex_Dev52",
+  "modifiedBy": "OpenAI-Codex_Web03",
   "previouslyModifiedBy": "OpenAI-Codex_Website03",
   "messages": {
     "en": {
+      "freshOnly": "Windows: New installations only. If ShadowPlayer is already installed, keep it and wait for an upgrade package.",
+      "linuxDownloads": "Linux x86-64 (tested on Ubuntu 24.04)",
+      "linuxChecksums": "Linux checksums",
       "sectionHeading": "Releases and downloads",
       "sectionIntro": "Downloads are checked against SHA-256. This does not verify a publisher signature.",
       "notFinalRelease": "Prototype builds for testing. Game and device compatibility still needs verification.",
@@ -45,6 +48,9 @@
       "sbomNotice": "The dependency list covers the source build. Installer contents may differ."
     },
     "zh-Hant": {
+      "freshOnly": "Windows：僅限全新安裝。若已安裝 ShadowPlayer，請保留現有版本並等待升級套件。",
+      "linuxDownloads": "Linux x86-64（已在 Ubuntu 24.04 測試）",
+      "linuxChecksums": "Linux 校驗碼",
       "sectionHeading": "版本與下載項目",
       "sectionIntro": "下載檔會以 SHA-256 核對。這不代表已驗證發行者簽章。",
       "notFinalRelease": "供測試用的原型版本。遊戲及裝置相容性仍需驗證。",
@@ -86,6 +92,9 @@
       "sbomNotice": "相依清單涵蓋來源建置。安裝程式內容可能不同。"
     },
     "zh-Hans": {
+      "freshOnly": "Windows：仅限全新安装。若已安装 ShadowPlayer，请保留现有版本并等待升级软件包。",
+      "linuxDownloads": "Linux x86-64（已在 Ubuntu 24.04 测试）",
+      "linuxChecksums": "Linux 校验和",
       "sectionHeading": "版本与下载",
       "sectionIntro": "下载文件会使用 SHA-256 校验。这不代表已验证发布者签名。",
       "notFinalRelease": "供测试使用的原型版本。游戏和设备兼容性仍需验证。",
@@ -127,6 +136,9 @@
       "sbomNotice": "依赖项列表涵盖源代码构建。安装程序内容可能不同。"
     },
     "ja": {
+      "freshOnly": "Windows：新規インストールのみ。導入済みの場合はそのまま保持し、更新パッケージをお待ちください。",
+      "linuxDownloads": "Linux x86-64（Ubuntu 24.04 でテスト済み）",
+      "linuxChecksums": "Linux チェックサム",
       "sectionHeading": "リリースとダウンロード",
       "sectionIntro": "ダウンロードは SHA-256 で照合されます。これは発行者の署名を検証するものではありません。",
       "notFinalRelease": "テスト用のプロトタイプビルドです。ゲームおよびデバイスとの互換性は引き続き検証が必要です。",
@@ -168,6 +180,9 @@
       "sbomNotice": "依存関係一覧はソースビルドを対象としています。インストーラーの内容とは異なる場合があります。"
     },
     "ko": {
+      "freshOnly": "Windows: 새 설치만 가능. 이미 설치되어 있다면 유지하고 업그레이드 패키지를 기다리세요.",
+      "linuxDownloads": "Linux x86-64(Ubuntu 24.04에서 테스트)",
+      "linuxChecksums": "Linux 체크섬",
       "sectionHeading": "릴리스 및 다운로드",
       "sectionIntro": "다운로드는 SHA-256으로 확인합니다. 이는 게시자 서명을 검증하지 않습니다.",
       "notFinalRelease": "테스트용 프로토타입 빌드입니다. 게임 및 장치 호환성은 계속 검증이 필요합니다.",
@@ -209,6 +224,9 @@
       "sbomNotice": "종속성 목록은 소스 빌드를 기준으로 합니다. 설치 프로그램 내용은 다를 수 있습니다."
     },
     "fr": {
+      "freshOnly": "Windows : nouvelles installations uniquement. Si ShadowPlayer est déjà installé, conservez-le et attendez un paquet de mise à niveau.",
+      "linuxDownloads": "Linux x86-64 (testé sur Ubuntu 24.04)",
+      "linuxChecksums": "Sommes de contrôle Linux",
       "sectionHeading": "Versions et téléchargements",
       "sectionIntro": "Les téléchargements sont vérifiés par rapport au SHA-256. Cela ne vérifie pas la signature de l'éditeur.",
       "notFinalRelease": "Versions prototypes destinées aux tests. La compatibilité avec les jeux et les appareils reste à vérifier.",
@@ -250,6 +268,9 @@
       "sbomNotice": "La liste des dépendances couvre la compilation depuis les sources. Le contenu des installateurs peut différer."
     },
     "de": {
+      "freshOnly": "Windows: nur Neuinstallationen. Behalten Sie eine vorhandene ShadowPlayer-Installation und warten Sie auf ein Upgrade-Paket.",
+      "linuxDownloads": "Linux x86-64 (auf Ubuntu 24.04 getestet)",
+      "linuxChecksums": "Linux-Prüfsummen",
       "sectionHeading": "Releases und Downloads",
       "sectionIntro": "Downloads werden mit SHA-256 abgeglichen. Dadurch wird keine Herausgebersignatur überprüft.",
       "notFinalRelease": "Prototypversionen zu Testzwecken. Die Kompatibilität mit Spielen und Geräten muss weiterhin geprüft werden.",
@@ -291,6 +312,9 @@
       "sbomNotice": "Die Abhängigkeitsliste bezieht sich auf den Quellbuild. Der Inhalt der Installer kann abweichen."
     },
     "es": {
+      "freshOnly": "Windows: solo instalaciones nuevas. Si ShadowPlayer ya está instalado, consérvalo y espera un paquete de actualización.",
+      "linuxDownloads": "Linux x86-64 (probado en Ubuntu 24.04)",
+      "linuxChecksums": "Sumas de comprobación de Linux",
       "sectionHeading": "Versiones y descargas",
       "sectionIntro": "Las descargas se comprueban con SHA-256. Esto no verifica la firma del editor.",
       "notFinalRelease": "Versiones prototipo para pruebas. La compatibilidad con juegos y dispositivos aún debe verificarse.",
@@ -332,6 +356,9 @@
       "sbomNotice": "La lista de dependencias cubre la compilación desde el código fuente. El contenido del instalador puede diferir."
     },
     "pt-BR": {
+      "freshOnly": "Windows: apenas novas instalações. Se o ShadowPlayer já estiver instalado, mantenha-o e aguarde um pacote de atualização.",
+      "linuxDownloads": "Linux x86-64 (testado no Ubuntu 24.04)",
+      "linuxChecksums": "Somas de verificação do Linux",
       "sectionHeading": "Versões e downloads",
       "sectionIntro": "Os downloads são verificados pelo SHA-256. Isso não verifica a assinatura do publicador.",
       "notFinalRelease": "Versões de protótipo para testes. A compatibilidade com jogos e dispositivos ainda precisa ser verificada.",
@@ -373,6 +400,9 @@
       "sbomNotice": "A lista de dependências abrange a compilação do código-fonte. O conteúdo dos instaladores pode ser diferente."
     },
     "it": {
+      "freshOnly": "Windows: solo nuove installazioni. Se ShadowPlayer è già installato, mantienilo e attendi un pacchetto di aggiornamento.",
+      "linuxDownloads": "Linux x86-64 (testato su Ubuntu 24.04)",
+      "linuxChecksums": "Somme di controllo Linux",
       "sectionHeading": "Versioni e download",
       "sectionIntro": "I download vengono confrontati con SHA-256. Questo non verifica la firma dell'editore.",
       "notFinalRelease": "Versioni prototipo per i test. La compatibilità con giochi e dispositivi deve ancora essere verificata.",
@@ -414,6 +444,9 @@
       "sbomNotice": "L’elenco delle dipendenze riguarda la build dal codice sorgente. Il contenuto dei programmi di installazione può variare."
     },
     "ru": {
+      "freshOnly": "Windows: только новая установка. Если ShadowPlayer уже установлен, сохраните его и дождитесь пакета обновления.",
+      "linuxDownloads": "Linux x86-64 (проверено на Ubuntu 24.04)",
+      "linuxChecksums": "Контрольные суммы Linux",
       "sectionHeading": "Релизы и загрузки",
       "sectionIntro": "Загрузки сверяются по SHA-256. Это не подтверждает подпись издателя.",
       "notFinalRelease": "Прототипные сборки для тестирования. Совместимость с играми и устройствами ещё нужно проверить.",
@@ -455,6 +488,9 @@
       "sbomNotice": "Список зависимостей относится к сборке из исходного кода. Содержимое установщиков может отличаться."
     },
     "pl": {
+      "freshOnly": "Windows: tylko nowe instalacje. Jeśli ShadowPlayer jest już zainstalowany, zachowaj go i poczekaj na pakiet aktualizacji.",
+      "linuxDownloads": "Linux x86-64 (test na Ubuntu 24.04)",
+      "linuxChecksums": "Sumy kontrolne Linux",
       "sectionHeading": "Wydania i pobieranie",
       "sectionIntro": "Pobrane pliki są porównywane z sumą SHA-256. Nie weryfikuje to podpisu wydawcy.",
       "notFinalRelease": "Wersje prototypowe do testów. Kompatybilność z grami i urządzeniami nadal wymaga weryfikacji.",
@@ -496,6 +532,9 @@
       "sbomNotice": "Lista zależności obejmuje kompilację ze źródeł. Zawartość instalatorów może się różnić."
     },
     "tr": {
+      "freshOnly": "Windows: yalnızca yeni kurulumlar. ShadowPlayer zaten kuruluysa koruyun ve bir yükseltme paketi bekleyin.",
+      "linuxDownloads": "Linux x86-64 (Ubuntu 24.04 üzerinde test edildi)",
+      "linuxChecksums": "Linux sağlama toplamları",
       "sectionHeading": "Sürümler ve indirmeler",
       "sectionIntro": "İndirilen dosyalar SHA-256 ile karşılaştırılır. Bu, yayıncı imzasını doğrulamaz.",
       "notFinalRelease": "Test amaçlı prototip derlemeleri. Oyun ve cihaz uyumluluğunun hâlâ doğrulanması gerekiyor.",
@@ -537,6 +576,9 @@
       "sbomNotice": "Bağımlılık listesi kaynak derlemeyi kapsar. Yükleyici içeriği farklı olabilir."
     },
     "ar": {
+      "freshOnly": "Windows: التثبيت الجديد فقط. إذا كان ShadowPlayer مثبتًا، فاحتفظ به وانتظر حزمة ترقية.",
+      "linuxDownloads": "Linux x86-64 (اختُبر على Ubuntu 24.04)",
+      "linuxChecksums": "مجاميع التحقق لنظام Linux",
       "sectionHeading": "الإصدارات والتنزيلات",
       "sectionIntro": "تتم مطابقة التنزيلات مع SHA-256. لا يتحقق ذلك من توقيع الناشر.",
       "notFinalRelease": "إصدارات أولية للاختبار. ما زال توافق الألعاب والأجهزة بحاجة إلى التحقق.",
@@ -578,6 +620,9 @@
       "sbomNotice": "تغطي قائمة التبعيات بناء المصدر. قد يختلف محتوى المثبّتات."
     },
     "hi": {
+      "freshOnly": "Windows: केवल नया इंस्टॉलेशन। यदि ShadowPlayer पहले से इंस्टॉल है, तो उसे रखें और अपग्रेड पैकेज की प्रतीक्षा करें।",
+      "linuxDownloads": "Linux x86-64 (Ubuntu 24.04 पर जाँचा गया)",
+      "linuxChecksums": "Linux चेकसम",
       "sectionHeading": "रिलीज़ और डाउनलोड",
       "sectionIntro": "डाउनलोड की गई फ़ाइलों का SHA-256 से मिलान किया जाता है। इससे प्रकाशक के हस्ताक्षर की पुष्टि नहीं होती।",
       "notFinalRelease": "परीक्षण के लिए प्रोटोटाइप बिल्ड। गेम और डिवाइस की संगतता की अभी पुष्टि की जानी है।",
@@ -619,6 +664,9 @@
       "sbomNotice": "निर्भरता सूची स्रोत बिल्ड को कवर करती है। इंस्टॉलर की सामग्री अलग हो सकती है।"
     },
     "id": {
+      "freshOnly": "Windows: hanya instalasi baru. Jika ShadowPlayer sudah terpasang, pertahankan dan tunggu paket peningkatan.",
+      "linuxDownloads": "Linux x86-64 (diuji pada Ubuntu 24.04)",
+      "linuxChecksums": "Checksum Linux",
       "sectionHeading": "Rilis dan unduhan",
       "sectionIntro": "Unduhan dicocokkan dengan SHA-256. Ini tidak memverifikasi tanda tangan penerbit.",
       "notFinalRelease": "Build prototipe untuk pengujian. Kompatibilitas game dan perangkat masih perlu diverifikasi.",
@@ -660,6 +708,9 @@
       "sbomNotice": "Daftar dependensi mencakup build dari sumber. Isi penginstal mungkin berbeda."
     },
     "th": {
+      "freshOnly": "Windows: รองรับเฉพาะการติดตั้งใหม่ หากติดตั้ง ShadowPlayer แล้ว ให้เก็บไว้และรอแพ็กเกจอัปเกรด",
+      "linuxDownloads": "Linux x86-64 (ทดสอบบน Ubuntu 24.04)",
+      "linuxChecksums": "ผลรวมตรวจสอบ Linux",
       "sectionHeading": "รุ่นเผยแพร่และดาวน์โหลด",
       "sectionIntro": "ไฟล์ที่ดาวน์โหลดจะตรวจสอบเทียบกับ SHA-256 การตรวจนี้ไม่ได้ยืนยันลายเซ็นของผู้เผยแพร่",
       "notFinalRelease": "บิลด์ต้นแบบสำหรับการทดสอบ ความเข้ากันได้กับเกมและอุปกรณ์ยังต้องได้รับการตรวจสอบ",
@@ -701,6 +752,9 @@
       "sbomNotice": "รายการ dependencies ครอบคลุมการ build จากซอร์ส เนื้อหาในตัวติดตั้งอาจแตกต่างกัน"
     },
     "vi": {
+      "freshOnly": "Windows: chỉ cài đặt mới. Nếu đã cài ShadowPlayer, hãy giữ nguyên và chờ gói nâng cấp.",
+      "linuxDownloads": "Linux x86-64 (đã thử nghiệm trên Ubuntu 24.04)",
+      "linuxChecksums": "Tổng kiểm tra Linux",
       "sectionHeading": "Bản phát hành và tải xuống",
       "sectionIntro": "Tệp tải xuống được đối chiếu bằng SHA-256. Việc này không xác minh chữ ký của nhà phát hành.",
       "notFinalRelease": "Bản dựng nguyên mẫu dành cho thử nghiệm. Khả năng tương thích với trò chơi và thiết bị vẫn cần được xác minh.",

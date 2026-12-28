@@ -308,3 +308,31 @@ main > #releases > .release-wrap {
   .hero--statement .release-hero-link > span { min-inline-size: 0; }
   .hero--statement .release-hero-link:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 }
+
+/* Public Snapshot download groups */
+.release-fresh-only {
+  margin-block: .5rem .8rem;
+  color: #ffce8d;
+  overflow-wrap: anywhere;
+}
+
+.release-linux {
+  min-inline-size: 0;
+  margin-block-start: 1.2rem;
+  padding-block-start: 1rem;
+  border-block-start: 1px solid #385660;
+}
+
+.release-linux-heading {
+  margin-block: 0 .6rem;
+  overflow-wrap: anywhere;
+}
+
+.release-linux [data-release-linux-sha256] {
+  direction: ltr;
+  unicode-bidi: isolate;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* Modified by: OpenAI-Codex_Snapshot110_Web01 */

@@ -1,4 +1,5 @@
 {
+  "snapshot110By": "OpenAI-Codex_Web03",
   "guideLocaleBy": "OpenAI-Codex_Website03",
   "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
@@ -1452,7 +1453,17 @@
     "Not verified on real devices": "尚未以真實裝置驗證",
     "The website previews use simulated actions.": "網站預覽使用模擬動作。",
     "The route board learns from your examples and compares your next move.": "路線棋盤會從你的範例學習，並比較你的下一步。",
-    "Real gameplay and physical input devices still need testing.": "實際遊戲操作與實體輸入裝置仍需測試。"
+    "Real gameplay and physical input devices still need testing.": "實際遊戲操作與實體輸入裝置仍需測試。",
+    "Download ShadowPlayer Snapshot 1.1.0 for Windows x64 or Linux x86-64. Teach a local model with Signal Catch and review your learning files.": "下載適用於 Windows x64 或 Linux x86-64 的 ShadowPlayer Snapshot 1.1.0。使用 Signal Catch 教導本機模型並檢視學習檔案。",
+    "Choose a ShadowPlayer Snapshot 1.1.0 package for Windows x64 or Linux x86-64, check its SHA-256 and review installation and compatibility limits.": "選擇適用於 Windows x64 或 Linux x86-64 的 ShadowPlayer Snapshot 1.1.0 套件，核對 SHA-256 並查看安裝及相容性限制。",
+    "Use ShadowPlayer Snapshot 1.1.0 on Windows x64 or Linux x86-64 to teach a local model, review learning files and explore the browser demos.": "在 Windows x64 或 Linux x86-64 上使用 ShadowPlayer Snapshot 1.1.0 教導本機模型、檢視學習檔案並探索瀏覽器示範。",
+    "Snapshot 1.1.0 supports local learning on Windows x64 and Linux x86-64. Local and cloud AI connections are coming soon.": "Snapshot 1.1.0 支援在 Windows x64 和 Linux x86-64 上進行本機學習。本機及雲端 AI 連線即將推出。",
+    "Coming soon": "即將推出",
+    "Local learning is available. Local and cloud AI connections are coming soon.": "本機學習已可使用。本機及雲端 AI 連線即將推出。",
+    "Choose one unsigned package and verify its SHA-256. Windows supports new installations only. If ShadowPlayer is installed, keep it and wait for an upgrade package.": "選擇一個未簽署的套件並核對其 SHA-256。Windows 僅支援全新安裝。若已安裝 ShadowPlayer，請保留現有版本並等待升級套件。",
+    "Linux packages were tested on Ubuntu 24.04 x86-64. On Wayland, capture is limited to eligible XWayland windows.": "Linux 套件已在 Ubuntu 24.04 x86-64 上測試。在 Wayland 上，擷取僅限符合條件的 XWayland 視窗。",
+    "AI assist is unavailable in Snapshot 1.1.0. The provider details below describe an earlier prototype.": "Snapshot 1.1.0 無法使用 AI 輔助。下方供應商資訊說明的是較早的原型。",
+    "Cancel the upgrade if Windows asks for a missing MSI. Snapshot 1.1.0 cannot upgrade an older version of ShadowPlayer.": "若 Windows 要求提供遺失的 MSI，請取消升級。Snapshot 1.1.0 無法升級舊版 ShadowPlayer。"
   },
   "modifiedBy": "OpenAI-Codex"
 }

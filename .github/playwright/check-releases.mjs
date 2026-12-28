@@ -8,6 +8,31 @@ const REPO = "https://github.com/KingsleyHK0323/ShadowPlayer";
 const LIVE = "https://kingsleyhk0323.github.io/ShadowPlayer/";
 const PREFIX = "/ShadowPlayer/";
 const LOCALES = ["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"];
+// Expected public metadata is independent of the page's rendering code.
+const SNAPSHOT_LINUX = [
+  { kind: "deb", name: "ShadowPlayer_1.1.0_amd64.deb", size: 36046960, sha256: "1becf4544aba940db3121bd5b06af3cb2db58a14a868d13f4d12795ceb215faf" },
+  { kind: "tar", name: "ShadowPlayer_1.1.0_linux-x86_64.tar.gz", size: 49760598, sha256: "a726e60e5f805889676c5f4bc35c21fa38cf853cf1f4a1b3fb45e0e74adf429f" },
+  { kind: "linuxChecksums", name: "SHA256SUMS-linux-x86_64.txt", size: 200, sha256: "017cbfb51c13a50acf4f4deed056fcb35697ffa6fab61141154778b2646b8dc3" }
+].map((asset) => ({ ...asset, url: REPO + "/releases/download/Snapshot-v1.1.0/" + asset.name }));
+
+function isPublicSnapshot(seed) {
+  return seed.latest.tag === "Snapshot-v1.1.0" && seed.latest.version === "1.1.0"
+    && seed.latest.channel === "snapshot" && seed.latest.verified === true;
+}
+
+function expectedLinuxAssets(seed) {
+  if (!isPublicSnapshot(seed) || !Array.isArray(seed.version.linuxAssets)
+    || seed.version.linuxAssets.length !== SNAPSHOT_LINUX.length) return [];
+  const seen = new Set();
+  for (const asset of seed.version.linuxAssets) {
+    const expected = SNAPSHOT_LINUX.find((item) => item.kind === asset?.kind);
+    if (!expected || seen.has(asset.kind) || Object.keys(asset).length !== 5
+      || !Object.keys(expected).every((key) => asset[key] === expected[key])) return [];
+    seen.add(asset.kind);
+  }
+  return seen.size === SNAPSHOT_LINUX.length ? SNAPSHOT_LINUX : [];
+}
+
 let passed = 0;
 const failures = [];
 
@@ -160,7 +185,7 @@ async function liveSeed(page) {
 async function messages(page, root) {
   return root
     ? (await readJson(root, "assets/release-strings.json")).messages
-    : (await pageJson(page, "assets/release-strings.json?v=dev52-release-1")).messages;
+    : (await pageJson(page, "assets/release-strings.json?v=snapshot110-1")).messages;
 }
 
 function copy(dictionary, locale, key) { return dictionary[locale]?.[key] || dictionary.en?.[key] || key; }
@@ -243,6 +268,17 @@ async function assertView(page, seed, dictionary, base, label) {
       assetAreaVisible: Boolean(document.querySelector("[data-release-assets]")?.getClientRects().length),
       finalStatusVisible: Boolean(finalStatus && !finalStatus.hidden && finalStatus.getClientRects().length),
       finalStatusText: finalStatus?.textContent.trim() || "",
+      freshVisible: Boolean(current.querySelector("[data-release-fresh-only]")?.getClientRects().length),
+      freshText: current.querySelector("[data-release-fresh-only]")?.textContent.trim() || "",
+      linuxVisible: Boolean(current.querySelector("[data-release-linux]")?.getClientRects().length),
+      linuxHeading: current.querySelector('[data-release-linux] [data-release-copy="linuxDownloads"]')?.textContent.trim() || "",
+      linuxAssets: [...current.querySelectorAll("[data-release-linux-asset]")].map((a) => ({
+        kind: a.dataset.kind, href: a.href, name: a.getAttribute("download"),
+        displayName: a.querySelector(".release-asset-name")?.textContent.trim() || "",
+        dir: a.querySelector(".release-asset-name")?.dir || "",
+        sha: a.closest("li")?.querySelector("[data-release-linux-sha256]")?.textContent.trim() || "",
+        checksumLabel: a.querySelector('[data-release-copy="linuxChecksums"]')?.textContent.trim() || ""
+      })),
       channel: current.querySelector("[data-release-channel]").textContent.trim(),
       releaseUrl: current.querySelector("[data-release-url]").href,
       assets: [...document.querySelectorAll("[data-release-asset]")].map((a) => {
@@ -297,6 +333,20 @@ async function assertView(page, seed, dictionary, base, label) {
       && item.displayNameDir === "ltr" && item.displayNameVisible && item.displayNameFont.includes("monospace")
       && item.displayNameSelectable && !item.displayNameOverflow && item.sha === expected.sha256,
       label + ": visible asset name, URL, or digest differs from metadata.");
+  }
+  const linux = expectedLinuxAssets(seed);
+  check(view.freshVisible === isPublicSnapshot(seed)
+    && view.freshText === (isPublicSnapshot(seed) ? copy(dictionary, locale, "freshOnly") : ""),
+    label + ": Windows fresh-install notice differs.");
+  check(view.linuxVisible === (linux.length > 0) && view.linuxAssets.length === linux.length
+    && view.linuxHeading === (linux.length ? copy(dictionary, locale, "linuxDownloads") : ""),
+    label + ": Linux download group visibility or heading differs.");
+  for (const expected of linux) {
+    const item = view.linuxAssets.find((asset) => asset.kind === expected.kind);
+    check(item && item.href === expected.url && item.name === expected.name && item.displayName === expected.name
+      && item.dir === "ltr" && item.sha === expected.sha256
+      && item.checksumLabel === (expected.kind === "linuxChecksums" ? copy(dictionary, locale, "linuxChecksums") : ""),
+      label + ": Linux asset, digest, or label differs for " + expected.kind + ".");
   }
   const conclusionKeys = new Map([["success", "ciSuccess"], ["failure", "ciFailure"], ["cancelled", "ciCancelled"],
     ["timed_out", "ciTimedOut"], ["action_required", "ciActionRequired"], ["neutral", "ciNeutral"],
@@ -374,9 +424,15 @@ async function layoutLocaleAndKeys(page, seed, dictionary, base, label) {
   await picker.selectOption("ar");
   await page.waitForFunction(() => document.documentElement.lang === "ar" && document.documentElement.dir === "rtl", null, { timeout: 8000 });
   await assertView(page, seed, dictionary, base, label + " Arabic");
-  const rtlFiles = await page.locator(".release-asset-name").evaluateAll((nodes) => nodes.map((node) => ({
+  const rtlFiles = await page.locator("[data-release-asset] .release-asset-name").evaluateAll((nodes) => nodes.map((node) => ({
     text: node.textContent.trim(), dir: node.dir, visible: Boolean(node.getClientRects().length)
   })));
+  const rtlLinux = await page.locator("[data-release-linux-asset] .release-asset-name").evaluateAll((nodes) => nodes.map((node) => ({
+    text: node.textContent.trim(), dir: node.dir, visible: Boolean(node.getClientRects().length)
+  })));
+  const expectedLinux = expectedLinuxAssets(seed);
+  check(rtlLinux.length === expectedLinux.length && rtlLinux.every((file) => file.dir === "ltr" && file.visible
+    && expectedLinux.some((asset) => asset.name === file.text)), label + ": Arabic Linux filenames are wrong.");
   check((await page.locator("#release-heading").textContent())?.trim() === copy(dictionary, "ar", "sectionHeading")
     && (await page.locator("[data-release-tag]").textContent())?.trim() === seed.latest.tag
     && await page.locator("[data-release-asset]").count() === (seed.latest.verified ? 3 : 0)
@@ -483,8 +539,58 @@ function previewReleaseState(seed, complete) {
   return result;
 }
 
+// Build isolated metadata fixtures without requesting or downloading release assets.
+function previewSnapshot110State(seed, version = "1.1.0") {
+  const result = previewReleaseState(seed, true);
+  const latest = result.latest;
+  const oldTag = latest.tag;
+  const row = result.releases.releases.find((item) => item.tag === oldTag);
+  const change = result.changes.releases.find((item) => item.tag === oldTag);
+  check(row && change, "Snapshot preview requires matching history and changes.");
+  const tag = "Snapshot-v" + version;
+  const assets = latest.assets.map((asset) => {
+    const name = asset.kind === "setup" ? "ShadowPlayer_" + version + "_x64-setup.exe"
+      : asset.kind === "msi" ? "ShadowPlayer_" + version + "_x64_en-US.msi" : "SHA256SUMS.txt";
+    return { ...asset, name, url: REPO + "/releases/download/" + tag + "/" + name };
+  });
+  Object.assign(latest, { tag, version, channel: "snapshot", url: REPO + "/releases/tag/" + tag, assets });
+  const { schemaVersion, ...historyFields } = latest;
+  Object.assign(row, historyFields);
+  Object.assign(change, { tag });
+  result.releases.releases = result.releases.releases.filter((item) => item === row || item.tag !== tag);
+  result.changes.releases = result.changes.releases.filter((item) => item === change || item.tag !== tag);
+  const setup = assets.find((asset) => asset.kind === "setup");
+  Object.assign(result.version, historyFields, {
+    schemaVersion, downloadUrl: setup.url, sha256: setup.sha256,
+    linuxAssets: structuredClone(SNAPSHOT_LINUX)
+  });
+  verifySeed(result);
+  return result;
+}
+
+async function snapshotPlatformCases(browser, base, seed, dictionary) {
+  const full = previewSnapshot110State(seed);
+  await previewStateCase(browser, base, full, dictionary, "preview snapshot 1.1.0");
+  const cases = [
+    ["preview linux missing", (value) => { delete value.version.linuxAssets; }],
+    ["preview linux partial", (value) => { value.version.linuxAssets.pop(); }],
+    ["preview linux digest", (value) => { value.version.linuxAssets[0].sha256 = "f".repeat(64); }],
+    ["preview linux URL", (value) => { value.version.linuxAssets[0].url = "https://example.invalid/ShadowPlayer.deb"; }],
+    ["preview linux kind", (value) => { value.version.linuxAssets[0].kind = "tar"; }],
+    ["preview linux size", (value) => { value.version.linuxAssets[1].size += 1; }],
+    ["preview linux extra field", (value) => { value.version.linuxAssets[0].unexpected = true; }]
+  ];
+  for (const [name, mutate] of cases) {
+    const invalid = structuredClone(full);
+    mutate(invalid);
+    await previewStateCase(browser, base, invalid, dictionary, name);
+  }
+  await previewStateCase(browser, base, previewSnapshot110State(seed, "1.1.1"), dictionary, "preview other snapshot");
+  await previewStateCase(browser, base, previewReleaseState(full, false), dictionary, "preview snapshot checksum only");
+}
+
 function metadataOverrides(seed) {
-  return { "data/latest-release.json": seed.latest, "version.json": seed.version, "data/releases.json": seed.releases };
+  return { "data/latest-release.json": seed.latest, "version.json": seed.version, "data/releases.json": seed.releases, "data/changes.json": seed.changes };
 }
 
 async function previewStateCase(browser, base, seed, dictionary, name) {
@@ -542,7 +648,7 @@ async function runEngine(name, type, base, root, seed) {
       await page.goto(base, { waitUntil: "domcontentloaded", timeout: 20000 });
       const data = root ? seed : await liveSeed(page);
       dict = root ? (await readJson(root, "assets/release-strings.json")).messages
-        : (await pageJson(page, "assets/release-strings.json?v=dev52-release-1")).messages;
+        : (await pageJson(page, "assets/release-strings.json?v=snapshot110-1")).messages;
       check(dict && dict.en, name + ": release translations are missing.");
       await assertView(page, data, dict, base, name);
       await layoutLocaleAndKeys(page, data, dict, base, name);
@@ -554,6 +660,7 @@ async function runEngine(name, type, base, root, seed) {
     if (root) {
       await previewStateCase(browser, base, previewReleaseState(seed, true), dict, "preview complete set");
       await previewStateCase(browser, base, previewReleaseState(seed, false), dict, "preview checksum only");
+      await snapshotPlatformCases(browser, base, seed, dict);
       await failureCases(browser, base, seed);
     }
   } catch (error) {
@@ -601,3 +708,5 @@ try {
 // Modified by: OpenAI-Codex_Website02
 // Modified by: OpenAI-Codex_Snap110Browser01
 // Modified by: OpenAI-Codex_Snap110Browser02
+
+// Modified by: OpenAI-Codex_snapshot110_qa

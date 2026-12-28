@@ -20,7 +20,8 @@ const keys = ["sectionHeading", "sectionIntro", "latestRelease", "published", "c
   "assetsUnavailable", "testsHeading", "testsUnavailable", "passed", "skipped", "failed", "viewTestRun",
   "updatesHeading", "atomFeed", "docsHeading", "openRelease", "releaseUnavailable", "sourceRevision",
   "websiteRevision", "sbomNotice", "notFinalRelease",
-  "ciConclusion", "pythonCounts", "ciSuccess", "ciFailure", "ciCancelled", "ciTimedOut", "ciActionRequired", "ciNeutral", "ciSkipped", "ciStale"];
+  "ciConclusion", "pythonCounts", "ciSuccess", "ciFailure", "ciCancelled", "ciTimedOut", "ciActionRequired", "ciNeutral", "ciSkipped", "ciStale",
+  "freshOnly", "linuxDownloads", "linuxChecksums"];
 let passed = 0;
 
 function test(name, action) {
@@ -72,7 +73,7 @@ test("download names and release qualification have English fallbacks", () => {
   }
 });
 
-test("18 locale dictionaries have exactly 39 nonempty keys", () => {
+test("18 locale dictionaries have exactly 42 nonempty keys", () => {
   assert.equal(payload.version, 1);
   assert.deepEqual(Object.keys(messages).sort(), [...locales].sort());
   assert.deepEqual(Object.keys(messages.en).sort(), [...keys].sort());
@@ -85,6 +86,23 @@ test("18 locale dictionaries have exactly 39 nonempty keys", () => {
   assert.equal(messages.en.sbomNotice, "The dependency list covers the source build. Installer contents may differ.");
   assert.equal(messages.en.sectionIntro, "Downloads are checked against SHA-256. This does not verify a publisher signature.");
   assert.equal(messages.en.notFinalRelease, "Prototype builds for testing. Game and device compatibility still needs verification.");
+  assert.equal(messages.en.freshOnly, "Windows: New installations only. If ShadowPlayer is already installed, keep it and wait for an upgrade package.");
+  assert.equal(messages.en.linuxDownloads, "Linux x86-64 (tested on Ubuntu 24.04)");
+  assert.equal(messages.en.linuxChecksums, "Linux checksums");
+});
+
+test("snapshot 1.1.0 platform downloads and fresh-install notice have independent checks", () => {
+  for (const value of ["data-release-fresh-only", "data-release-linux", "data-release-linux-asset",
+    "data-release-linux-sha256", "linuxAssets", "freshOnly", "linuxDownloads", "linuxChecksums",
+    "Snapshot-v1.1.0", "ShadowPlayer_1.1.0_amd64.deb", "ShadowPlayer_1.1.0_linux-x86_64.tar.gz",
+    "SHA256SUMS-linux-x86_64.txt"]) {
+    assert.ok(releaseScript.includes(value), "Missing snapshot platform rule " + value);
+  }
+  for (const value of ["data-release-fresh-only", "data-release-linux-asset", "data-release-linux-sha256",
+    "preview snapshot 1.1.0", "preview linux missing", "preview linux digest", "preview linux URL", "preview linux kind"]) {
+    assert.ok(browserScript.includes(value), "Missing snapshot browser coverage " + value);
+  }
+  assert.ok(releaseScript.includes("release-strings.json?v=snapshot110-1"));
 });
 
 test("release data requests and links are fixed and same-origin checked", () => {
@@ -148,3 +166,5 @@ test("static suite does not launch Playwright or depend on generated release dat
 console.log("PASS release-sync-regressions: " + passed + " checks");
 // OpenAI-Codex_Website01QA
 // Modified by: OpenAI-Codex_Dev52
+
+// Modified by: OpenAI-Codex_snapshot110_qa

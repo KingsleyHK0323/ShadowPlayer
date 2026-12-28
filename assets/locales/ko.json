@@ -1,4 +1,5 @@
 {
+  "snapshot110By": "OpenAI-Codex_Web03",
   "guideLocaleBy": "OpenAI-Codex_Website03",
   "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
@@ -1452,7 +1453,17 @@
     "Not verified on real devices": "실제 기기에서 미검증",
     "The website previews use simulated actions.": "웹사이트 미리보기는 모의 동작을 사용합니다.",
     "The route board learns from your examples and compares your next move.": "경로 보드는 사용자의 예제에서 학습하고 다음 동작을 비교합니다.",
-    "Real gameplay and physical input devices still need testing.": "실제 게임 플레이와 물리 입력 장치는 추가 테스트가 필요합니다."
+    "Real gameplay and physical input devices still need testing.": "실제 게임 플레이와 물리 입력 장치는 추가 테스트가 필요합니다.",
+    "Download ShadowPlayer Snapshot 1.1.0 for Windows x64 or Linux x86-64. Teach a local model with Signal Catch and review your learning files.": "Windows x64 또는 Linux x86-64용 ShadowPlayer Snapshot 1.1.0을 다운로드하세요. Signal Catch로 로컬 모델을 가르치고 학습 파일을 검토하세요.",
+    "Choose a ShadowPlayer Snapshot 1.1.0 package for Windows x64 or Linux x86-64, check its SHA-256 and review installation and compatibility limits.": "Windows x64 또는 Linux x86-64용 ShadowPlayer Snapshot 1.1.0 패키지를 선택하고 SHA-256을 확인한 뒤 설치 및 호환성 제한을 살펴보세요.",
+    "Use ShadowPlayer Snapshot 1.1.0 on Windows x64 or Linux x86-64 to teach a local model, review learning files and explore the browser demos.": "Windows x64 또는 Linux x86-64에서 ShadowPlayer Snapshot 1.1.0으로 로컬 모델을 가르치고 학습 파일과 브라우저 데모를 살펴보세요.",
+    "Snapshot 1.1.0 supports local learning on Windows x64 and Linux x86-64. Local and cloud AI connections are coming soon.": "Snapshot 1.1.0은 Windows x64와 Linux x86-64에서 로컬 학습을 지원합니다. 로컬 및 클라우드 AI 연결은 추후 제공됩니다.",
+    "Coming soon": "출시 예정",
+    "Local learning is available. Local and cloud AI connections are coming soon.": "로컬 학습을 사용할 수 있습니다. 로컬 및 클라우드 AI 연결은 추후 제공됩니다.",
+    "Choose one unsigned package and verify its SHA-256. Windows supports new installations only. If ShadowPlayer is installed, keep it and wait for an upgrade package.": "서명되지 않은 패키지 하나를 선택하고 SHA-256을 확인하세요. Windows는 새 설치만 지원합니다. 이미 ShadowPlayer가 설치되어 있다면 유지하고 업그레이드 패키지를 기다리세요.",
+    "Linux packages were tested on Ubuntu 24.04 x86-64. On Wayland, capture is limited to eligible XWayland windows.": "Linux 패키지는 Ubuntu 24.04 x86-64에서 테스트했습니다. Wayland에서는 캡처가 조건에 맞는 XWayland 창으로 제한됩니다.",
+    "AI assist is unavailable in Snapshot 1.1.0. The provider details below describe an earlier prototype.": "Snapshot 1.1.0에서는 AI 지원을 사용할 수 없습니다. 아래 공급자 정보는 이전 프로토타입을 설명합니다.",
+    "Cancel the upgrade if Windows asks for a missing MSI. Snapshot 1.1.0 cannot upgrade an older version of ShadowPlayer.": "Windows가 누락된 MSI를 요청하면 업그레이드를 취소하세요. Snapshot 1.1.0은 이전 버전의 ShadowPlayer를 업그레이드할 수 없습니다."
   },
   "guideSync47By": "OpenAI-Codex_GuideSync47",
   "signature": "OpenAI-Codex"

@@ -160,7 +160,7 @@ for (const catalog of catalogs) {
 }
 assert.equal(catalogs[0].messages["AI gameplay assistant for gamers"], "AI gameplay assistant for gamers");
 assert.notEqual(catalogs.find((catalog) => catalog.locale === "zh-Hant").messages["AI gameplay assistant for gamers"], catalogs[0].messages["AI gameplay assistant for gamers"]);
-assert.equal(sourceKeys.length, 1441, "The locale source dictionary includes the separate capture and guide sentences.");
+assert.equal(sourceKeys.length, 1451, "The locale source dictionary includes the separate capture and guide sentences.");
 for (const catalog of catalogs) {
   for (const key of ["Menu", "Open navigation", "Close navigation"]) {
     assert.ok(catalog.messages[key], `${catalog.locale} is missing ${key}.`);
@@ -360,7 +360,7 @@ assert.ok(i18n.includes('if (!anchor || anchor.hasAttribute("download")) return;
 assert.ok(i18n.includes('if (anchor.hasAttribute("download")) return;'),
   "Bulk locale changes preserve download links.");
 assert.match(i18n, /locale-navigation\.mjs\?v=ux47-1/, "The locale helper uses the current cache revision.");
-assert.match(read("assets/i18n-boot.js"), /i18n\.js\?v=uxjourney03-1&rev=capturelocale52"/, "The bootstrap loads the current locale module.");
+assert.match(read("assets/i18n-boot.js"), /i18n\.js\?v=uxjourney03-1&rev=snapshot110"/, "The bootstrap loads the current locale module.");
 assert.match(read("assets/i18n-boot.js"), /import\("\.\/route-demo\.js\?v=uxjourney03-1"\)/, "The homepage route demo uses the current cache revision.");
 assert.match(read("assets/legal.js"), /i18n\.js\?v=uxjourney03-1/, "Legal pages use the same locale revision.");
 assert.match(read("legal.html"), /legal\.js\?v=uxfix04-1/, "Legal pages load the current bootstrap.");
@@ -386,7 +386,7 @@ for (const page of ["guide.html", "installed-files.html"]) {
   assert.ok(html.includes("https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/v1.0.0"), "Official fixed release link.");
   assert.ok(html.includes("ShadowPlayer_1.0.0_x64_en-US.msi"), "Original MSI is identified.");
 }
-assert.match(read("assets/i18n.js"), /\.json\?v=capturelocale52-1/, "Locale files use the current revision.");
+assert.match(read("assets/i18n.js"), /\.json\?v=snapshot110-1/, "Locale files use the current revision.");
 for (const catalog of catalogs) {
   for (const key of [
     "Snapshot v1.0.1 is an unsigned Windows x64 test build for preparing and reopening synthetic learning files. It is not a complete game-playing application.",
@@ -398,7 +398,7 @@ for (const catalog of catalogs) {
 for (const page of ["index.html", "guide.html"]) {
   const bootstrap = read(page).match(/<script\b[^>]*\bsrc="(assets\/i18n-boot\.js\?[^"]+)"/i);
   assert.ok(bootstrap, page + " loads the locale bootstrap.");
-  assert.equal(bootstrap[1], "assets/i18n-boot.js?v=uxjourney03-1&amp;rev=capturelocale52", page + " uses the current locale revision.");
+  assert.equal(bootstrap[1], "assets/i18n-boot.js?v=uxjourney03-1&amp;rev=snapshot110", page + " uses the current locale revision.");
 }
 // The status paragraphs are translated independently, using their actual HTML text as keys.
 const statusSection = read("index.html").match(/<section\b[^>]*\bid="status"[^>]*>([\s\S]*?)<\/section>/i);
@@ -457,3 +457,37 @@ for (const file of [...appScreens, "installed-files.html"]) {
 // OpenAI-Codex_Dev52
 // Modified by: OpenAI-Codex_GuideLocale
 // Modified by: OpenAI-Codex_DictionaryRev
+
+// Verify the published snapshot descriptions and independently translated copy.
+const snapshotCopy = {
+  "home": "Download ShadowPlayer Snapshot 1.1.0 for Windows x64 or Linux x86-64. Teach a local model with Signal Catch and review your learning files.",
+  "guide": "Choose a ShadowPlayer Snapshot 1.1.0 package for Windows x64 or Linux x86-64, check its SHA-256 and review installation and compatibility limits.",
+  "usage": "Use ShadowPlayer Snapshot 1.1.0 on Windows x64 or Linux x86-64 to teach a local model, review learning files and explore the browser demos.",
+  "status": "Snapshot 1.1.0 supports local learning on Windows x64 and Linux x86-64. Local and cloud AI connections are coming soon.",
+  "coming": "Coming soon",
+  "alt": "Local learning is available. Local and cloud AI connections are coming soon.",
+  "install": "Choose one unsigned package and verify its SHA-256. Windows supports new installations only. If ShadowPlayer is installed, keep it and wait for an upgrade package.",
+  "linux": "Linux packages were tested on Ubuntu 24.04 x86-64. On Wayland, capture is limited to eligible XWayland windows.",
+  "model": "AI assist is unavailable in Snapshot 1.1.0. The provider details below describe an earlier prototype.",
+  "old": "Cancel the upgrade if Windows asks for a missing MSI. Snapshot 1.1.0 cannot upgrade an older version of ShadowPlayer."
+};
+for (const catalog of catalogs) {
+  for (const key of Object.values(snapshotCopy)) {
+    assert.ok(typeof catalog.messages[key] === "string" && catalog.messages[key].trim(), catalog.locale + " is missing snapshot copy.");
+    if (catalog.locale !== "en") assert.notEqual(catalog.messages[key], key, catalog.locale + " retains English snapshot copy.");
+  }
+}
+for (const [page, key] of [["index.html", "home"], ["guide.html", "guide"], ["usage-guide.html", "usage"]]) {
+  const html = read(page);
+  const expected = snapshotCopy[key];
+  for (const pattern of [/<meta\b[^>]*name="description"[^>]*content="([^"]+)"/i, /<meta\b[^>]*property="og:description"[^>]*content="([^"]+)"/i, /<meta\b[^>]*name="twitter:description"[^>]*content="([^"]+)"/i, /<p\b[^>]*data-seo-summary[^>]*>([^<]+)<\/p>/i]) {
+    assert.equal(html.match(pattern)?.[1], expected, page + " has consistent public descriptions.");
+  }
+  const ld = html.match(/<script\b[^>]*id="shadowplayer-seo"[^>]*>([\s\S]*?)<\/script>/i);
+  assert.ok(ld, page + " has structured metadata.");
+  assert.equal(JSON.parse(ld[1])["@graph"].find((item) => item["@type"] === "WebPage")?.description, expected);
+}
+for (const [page, key] of [["index.html", "status"], ["guide.html", "status"], ["usage-guide.html", "status"], ["guide.html", "install"], ["guide.html", "old"], ["guide.html", "model"], ["guide.html", "linux"], ["app-ui/index.html", "linux"]]) {
+  assert.ok(read(page).includes(snapshotCopy[key]), page + " includes " + key + " copy.");
+}
+// Modified by: OpenAI-Codex_Website02

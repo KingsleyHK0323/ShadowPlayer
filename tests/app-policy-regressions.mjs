@@ -54,7 +54,7 @@ const sourceLocale = readJson("assets/locales/en.json").messages;
 assert.deepEqual(Object.keys(sourcePolicy.messages).sort(), sortedPolicyKeys, "English policy catalog contains the original 56 and 40 added keys.");
 assert.ok(sourcePolicy.modifiedBy?.includes("OpenAI-Codex"), "English policy catalog is signed.");
 assert.deepEqual(uiKeys.filter((key) => !(key in sourceLocale)), [], "English locale source contains every new Settings label.");
-assert.equal(Object.keys(sourceLocale).length, 1441, "The English locale count includes eight Windows app policy labels, 66 UX47 labels, 12 status labels, 11 journey labels and the separate capture and guide labels.");
+assert.equal(Object.keys(sourceLocale).length, 1451, "The English locale count includes the existing labels and ten Snapshot 1.1.0 labels.");
 
 // Preserve the original Website policy wording with per-locale hashes that work
 // from a source archive and do not depend on the current Git HEAD.
@@ -108,7 +108,7 @@ assert.deepEqual([...new Set(policyElements)].sort((left, right) => Number(left.
 assert.equal(policyElements.length, policyKeys.length, "Policy keys are not duplicated in the HTML template.");
 assert.match(html, /This section covers only this website and its browser features, not the Windows application\./);
 assert.match(html, /<script\s+type="module"\s+src="assets\/legal\.js\?v=uxfix04-1"/);
-assert.ok(read("assets/i18n.js").includes("encodeURIComponent(code)}.json?v=capturelocale52-1"), "Locale catalog requests use the current cache revision.");
+assert.ok(read("assets/i18n.js").includes("encodeURIComponent(code)}.json?v=snapshot110-1"), "Locale catalog requests use the current cache revision.");
 assert.match(read("assets/legal.js"), /i18n\.js\?v=uxjourney03-1/, "Legal pages import the current locale module.");
 assert.match(read("assets/legal.js"), /\.policy-index a, \.policy-footer nav a/);
 assert.doesNotMatch(read("assets/legal.js"), /\.policy-footer nav[^\n]*setAttribute\(["']aria-label/);
@@ -184,3 +184,4 @@ console.log(`App policy regressions passed: ${locales.length} locale catalogs, $
 // Modified by: OpenAI-Codex_Website02
 // Modified by: OpenAI-Codex_GuideLocale
 // Modified by: OpenAI-Codex_DictionaryRev
+// Modified by: OpenAI-Codex_Website02
