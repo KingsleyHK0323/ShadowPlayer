@@ -3,6 +3,7 @@
 ## Unreleased Windows Snapshot v1.1.0 candidate
 
 - Advance Windows payload, PE and installer identities to 1.1.0 with a distinct ProductCode. Preserve the UpgradeCode, component keys and historical recovery baselines. Plan separate `-FreshOnly` MSI and Setup checks for clean installation, launch and removal. The default full mode still requires both verified predecessor MSIs and complete upgrade validation. <!-- OpenAI-Codex_SourceCode01, OpenAI-Codex_SourceCode05 -->
+- After clean-install and removal checks, plan isolated synthetic related-MSI fixtures on disposable GitHub Windows hosts. For both Setup and MSI, require refusal without changes for 1.0.0, 1.0.9, 1.1.0 with a different ProductCode, and 1.1.1, preserving the installed fixture and user files and recording the corresponding failure stage. Synthetic cases do not replace upgrade validation with the original installers. <!-- OpenAI-Codex_SourceCode05 -->
 
 ## Earlier unreleased Windows Snapshot v1.0.2 draft (superseded)
 

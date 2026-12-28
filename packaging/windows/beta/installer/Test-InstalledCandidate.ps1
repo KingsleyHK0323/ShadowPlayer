@@ -1034,7 +1034,8 @@ function Test-HostedSetupSourceEvidence {
 }
 
 function Get-InstallerReturnCode {
-    param([Parameter(Mandatory = $true)][string]$Executable, [Parameter(Mandatory = $true)][string[]]$Arguments, [Parameter(Mandatory = $true)][string]$WorkingDirectory)
+    param([Parameter(Mandatory = $true)][string]$Executable, [Parameter(Mandatory = $true)][string[]]$Arguments, [Parameter(Mandatory = $true)][string]$WorkingDirectory, [switch]$TrackFreshRefusal)
+    if ($TrackFreshRefusal) { $script:freshRefusalPhase = 'fixture process prepare' }
     $startInfo = [Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = $Executable
     $startInfo.WorkingDirectory = $WorkingDirectory
@@ -1047,7 +1048,9 @@ function Get-InstallerReturnCode {
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $startInfo
     try {
+        if ($TrackFreshRefusal) { $script:freshRefusalPhase = 'fixture process start' }
         if (-not $process.Start()) { throw 'process start failed' }
+        if ($TrackFreshRefusal) { $script:freshRefusalPhase = 'fixture process wait' }
         [void]$process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
         [void]$process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
         if (-not $process.WaitForExit(180000)) {
@@ -1055,6 +1058,7 @@ function Get-InstallerReturnCode {
 
             throw 'process timed out after 180 seconds'
         }
+        if ($TrackFreshRefusal) { $script:freshRefusalPhase = 'fixture install' }
         return [int]$process.ExitCode
     }
     finally { $process.Dispose() }
@@ -1117,12 +1121,13 @@ function New-SyntheticRelatedMsi {
         Add-MsiRow -Installer $installer -Database $database -Table 'Component' -Columns @('Component','ComponentId','Directory_','Attributes','KeyPath') -Values @('FixtureComponent',$component,'TARGETDIR',260,'FixtureMarker')
         Add-MsiRow -Installer $installer -Database $database -Table 'FeatureComponents' -Columns @('Feature_','Component_') -Values @('Fixture','FixtureComponent')
         Add-MsiRow -Installer $installer -Database $database -Table 'Registry' -Columns @('Registry','Root','Key','Name','Value','Component_') -Values @('FixtureMarker',1,$registryPath,'Identity',$nonce,'FixtureComponent')
-        foreach ($row in @(
+        $sequenceRows = @(
             @('CostInitialize',800), @('FileCost',900), @('CostFinalize',1000),
             @('InstallValidate',1400), @('InstallInitialize',1500), @('ProcessComponents',1600),
             @('UnpublishFeatures',1800), @('RemoveRegistryValues',2600), @('WriteRegistryValues',5000),
             @('RegisterProduct',6100), @('PublishFeatures',6300), @('PublishProduct',6400), @('InstallFinalize',6600)
-        )) {
+        )
+        foreach ($row in $sequenceRows) {
             Add-MsiRow -Installer $installer -Database $database -Table 'InstallExecuteSequence' -Columns @('Action','Sequence') -Values $row
         }
         $summary = $database.SummaryInformation(20)
@@ -1130,10 +1135,10 @@ function New-SyntheticRelatedMsi {
         $summary.Property(9) = $package
         $summary.Property(14) = 200
         $summary.Property(15) = 0
-        $summary.Persist()
+        [void]$summary.Persist()
         Release-ComReference $summary
         $summary = $null
-        $database.Commit()
+        [void]$database.Commit()
     }
     finally {
         Release-ComReference $summary
@@ -1152,6 +1157,27 @@ function New-SyntheticRelatedMsi {
             $properties['ProductVersion'] -cne $Version -or $properties['ProductName'] -cne $name -or
             [string]$summary.Property(9) -cne $package) {
             throw 'Synthetic MSI identity verification failed.'
+        }
+        # OpenAI-Codex_SourceCode03: verify registry-only tables and the action sequence.
+        $registryRows = @(Read-MsiRows -Database $database -Table 'Registry' -Columns @('Registry','Root','Key','Name','Value','Component_'))
+        $componentRows = @(Read-MsiRows -Database $database -Table 'Component' -Columns @('Component','ComponentId','Directory_','Attributes','KeyPath'))
+        $featureRows = @(Read-MsiRows -Database $database -Table 'FeatureComponents' -Columns @('Feature_','Component_'))
+        $actions = @(Read-MsiRows -Database $database -Table 'InstallExecuteSequence' -Columns @('Action','Condition','Sequence'))
+        if ($registryRows.Count -ne 1 -or $registryRows[0].Registry -cne 'FixtureMarker' -or
+            $registryRows[0].Root -cne '1' -or $registryRows[0].Key -cne $registryPath -or
+            $registryRows[0].Name -cne 'Identity' -or $registryRows[0].Value -cne $nonce -or
+            $registryRows[0].Component_ -cne 'FixtureComponent' -or
+            $componentRows.Count -ne 1 -or $componentRows[0].Component -cne 'FixtureComponent' -or
+            $componentRows[0].ComponentId -cne $component -or $componentRows[0].Directory_ -cne 'TARGETDIR' -or
+            $componentRows[0].Attributes -cne '260' -or $componentRows[0].KeyPath -cne 'FixtureMarker' -or
+            $featureRows.Count -ne 1 -or $featureRows[0].Feature_ -cne 'Fixture' -or
+            $featureRows[0].Component_ -cne 'FixtureComponent' -or $actions.Count -ne $sequenceRows.Count) {
+            throw 'Synthetic MSI table verification failed.'
+        }
+        foreach ($expectedRow in $sequenceRows) {
+            if (@($actions | Where-Object {
+                $_.Action -ceq $expectedRow[0] -and $null -eq $_.Condition -and $_.Sequence -ceq [string]$expectedRow[1]
+            }).Count -ne 1) { throw 'Synthetic MSI action sequence verification failed.' }
         }
     }
     finally {
@@ -1221,6 +1247,33 @@ function Assert-FreshOnlyMsiContract {
     finally { Release-ComReference $database; Release-ComReference $installer }
 }
 
+# OpenAI-Codex_SourceCode03: expose only fixed exception categories and script line numbers.
+function Save-FreshRefusalDiagnostic {
+    param([Parameter(Mandatory = $true)]$ErrorRecord)
+    if ($null -ne $script:freshRefusalDiagnostic) { return }
+    $line = 'unavailable'
+    $stack = [string]$ErrorRecord.ScriptStackTrace
+    $match = [regex]::Match($stack, [regex]::Escape($PSCommandPath) + ': line ([0-9]+)', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ($match.Success) { $line = $match.Groups[1].Value }
+    elseif ($null -ne $ErrorRecord.InvocationInfo -and $ErrorRecord.InvocationInfo.ScriptName -ceq $PSCommandPath) {
+        $number = Get-PositiveInvocationScriptLine -ErrorRecord $ErrorRecord
+        if ($null -ne $number) { $line = [string]$number }
+    }
+    $category = 'other'
+    $exception = $ErrorRecord.Exception
+    for ($depth = 0; $null -ne $exception -and $depth -lt 8; $depth++) {
+        if ($exception -is [System.Management.Automation.ParameterBindingException]) { $category = 'parameter-binding' }
+        elseif ($exception -is [Runtime.InteropServices.COMException]) { $category = 'com' }
+        elseif ($exception -is [ComponentModel.Win32Exception]) { $category = 'win32' }
+        elseif ($exception -is [UnauthorizedAccessException]) { $category = 'access' }
+        elseif ($exception -is [IO.IOException]) { $category = 'io' }
+        elseif ($exception -is [InvalidOperationException]) { $category = 'invalid-operation' }
+        elseif ($exception -is [System.Management.Automation.RuntimeException] -and $category -eq 'other') { $category = 'powershell' }
+        $exception = $exception.InnerException
+    }
+    $script:freshRefusalDiagnostic = @{ Line = $line; Type = $category }
+}
+
 function Test-FreshOnlyRelatedProductRefusal {
     param(
         [Parameter(Mandatory = $true)][ValidateSet('msi','exe')][string]$Kind,
@@ -1245,20 +1298,44 @@ function Test-FreshOnlyRelatedProductRefusal {
     Assert-NoReparseAncestors -Path $directory
     foreach ($version in @('1.0.0','1.0.9','1.1.0','1.1.1')) {
         $script:freshRefusalPhase = 'fixture creation'
-        $fixture = New-SyntheticRelatedMsi -Directory $directory -Version $version
+        $script:freshRefusalVersion = $version
+        $script:freshRefusalState = 'unavailable'
+        $script:freshRefusalResult = 'unavailable'
+        $fixtureOutput = @(New-SyntheticRelatedMsi -Directory $directory -Version $version)
+        if ($fixtureOutput.Count -ne 1 -or $fixtureOutput[0] -isnot [Collections.IDictionary]) {
+            throw 'Synthetic fixture output was not a single identity.'
+        }
+        $fixture = $fixtureOutput[0]
+        foreach ($field in @('Product','Package','Name','Version','RegistryPath','Marker','MsiPath','MsiHash','SentinelPath','SentinelHash')) {
+            if (-not $fixture.Contains($field) -or $fixture[$field] -isnot [string] -or [string]::IsNullOrWhiteSpace($fixture[$field])) {
+                throw 'Synthetic fixture identity is incomplete.'
+            }
+        }
+        if ($fixture.Count -ne 10 -or $fixture.Version -cne $version -or $fixture.Marker -cnotmatch '^[0-9a-f]{32}$' -or
+            $fixture.RegistryPath -cne ("Software\ShadowPlayerHostedSynthetic\" + $fixture.Marker) -or
+            $fixture.MsiPath -cne (Join-Path $directory ("synthetic-" + $fixture.Marker + '.msi')) -or
+            $fixture.SentinelPath -cne (Join-Path $directory ("synthetic-" + $fixture.Marker + '.txt')) -or
+            $fixture.MsiHash -notmatch '^[0-9A-Fa-f]{64}$' -or $fixture.SentinelHash -notmatch '^[0-9A-Fa-f]{64}$') {
+            throw 'Synthetic fixture identity is invalid.'
+        }
         $attempted = $false
         $checkFailure = $null
         $cleanupFailure = $null
-        $phase = 'fixture install'
+        $phase = 'fixture preflight'
         $script:freshRefusalPhase = $phase
         try {
-            if ([ShadowPlayerBeta.CurrentUserMsiRegistration]::SingleRelatedProduct() -or
-                (Get-ProductState -ProductCode $fixture.Product) -ne -1) {
+            $related = [ShadowPlayerBeta.CurrentUserMsiRegistration]::SingleRelatedProduct()
+            $state = Get-ProductState -ProductCode $fixture.Product
+            if ($state -ge -7 -and $state -le 5) { $script:freshRefusalState = [string]$state }
+            if ($related -or $state -ne -1) {
                 throw 'A related or matching product appeared before fixture installation.'
             }
+            $phase = 'fixture install'
+            $script:freshRefusalPhase = $phase
             $attempted = $true
             $fixtureLog = Join-Path $directory ("fixture-" + $fixture.Marker + '.log')
-            $code = Get-InstallerReturnCode -Executable $MsiExec -Arguments @('/i',$fixture.MsiPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$fixtureLog) -WorkingDirectory $directory
+            $code = Get-InstallerReturnCode -Executable $MsiExec -Arguments @('/i',$fixture.MsiPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$fixtureLog) -WorkingDirectory $RunnerTemporaryDirectory -TrackFreshRefusal
+            $script:freshRefusalResult = [string]$code
             if ($code -notin @(0,3010)) {
                 $phase = "fixture install (exit $code)"
                 $script:freshRefusalPhase = $phase
@@ -1266,12 +1343,15 @@ function Test-FreshOnlyRelatedProductRefusal {
             }
             $phase = 'fixture identity'
             $script:freshRefusalPhase = $phase
+            $state = Get-ProductState -ProductCode $fixture.Product
+            $script:freshRefusalState = if ($state -ge -7 -and $state -le 5) { [string]$state } else { 'unavailable' }
             Assert-SyntheticRelatedIdentity -Fixture $fixture
             $phase = 'candidate refusal'
             $script:freshRefusalPhase = $phase
             $log = Join-Path $directory ("refusal-" + $fixture.Marker + '.log')
             if ($Kind -ceq 'msi') {
-                $code = Get-InstallerReturnCode -Executable $MsiExec -Arguments @('/i',$MsiPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$log) -WorkingDirectory $directory
+                $code = Get-InstallerReturnCode -Executable $MsiExec -Arguments @('/i',$MsiPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$log) -WorkingDirectory $RunnerTemporaryDirectory
+                $script:freshRefusalResult = [string]$code
                 if ($code -ne 1603 -or -not (Test-Path -LiteralPath $log -PathType Leaf)) {
                     $phase = "MSI refusal (exit $code)"
                     $script:freshRefusalPhase = $phase
@@ -1288,7 +1368,8 @@ function Test-FreshOnlyRelatedProductRefusal {
                 }
             }
             else {
-                $code = Get-InstallerReturnCode -Executable $SetupPath -Arguments @('--ci-silent') -WorkingDirectory $directory
+                $code = Get-InstallerReturnCode -Executable $SetupPath -Arguments @('--ci-silent') -WorkingDirectory $RunnerTemporaryDirectory
+                $script:freshRefusalResult = [string]$code
                 if ($code -ne 0x535001) {
                     $phase = "Setup refusal (exit $code)"
                     $script:freshRefusalPhase = $phase
@@ -1301,14 +1382,17 @@ function Test-FreshOnlyRelatedProductRefusal {
             Assert-GuardedProductAbsent -ProductCode $script:expectedProductCode
             if (Test-Path -LiteralPath $InstallRoot) { throw 'The candidate installation directory appeared after refusal.' }
         }
-        catch { $checkFailure = $phase }
+        catch {
+            $checkFailure = $phase
+            Save-FreshRefusalDiagnostic -ErrorRecord $_
+        }
         finally {
             if ($attempted) {
                 try {
                     if ((Get-ProductState -ProductCode $fixture.Product) -ne -1) {
                         Assert-SyntheticRelatedIdentity -Fixture $fixture
                         $uninstallLog = Join-Path $directory ("uninstall-" + $fixture.Marker + '.log')
-                        $uninstallCode = Get-InstallerReturnCode -Executable $MsiExec -Arguments @('/x',$fixture.Product,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$uninstallLog) -WorkingDirectory $directory
+                        $uninstallCode = Get-InstallerReturnCode -Executable $MsiExec -Arguments @('/x',$fixture.Product,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$uninstallLog) -WorkingDirectory $RunnerTemporaryDirectory
                         if ($uninstallCode -notin @(0,3010) -or (Get-ProductState -ProductCode $fixture.Product) -ne -1) {
                             $cleanupFailure = "removal exit $uninstallCode or retained registration"
                         }
@@ -2828,12 +2912,19 @@ if ($null -ne $cleanupFailure) {
 # OpenAI-Codex_SourceCode03: run refusal cases only after the normal install and removal succeeded.
 if ($env:GITHUB_JOB -ceq 'installed-fresh') {
     $script:freshRefusalPhase = 'preflight'
+    $script:freshRefusalVersion = 'unavailable'
+    $script:freshRefusalState = 'unavailable'
+    $script:freshRefusalResult = 'unavailable'
+    $script:freshRefusalDiagnostic = $null
     try {
         Test-FreshOnlyRelatedProductRefusal -Kind $Kind -MsiPath $msiPath -SetupPath $setupPath `
             -RunnerTemporaryDirectory $runnerTemp -InstallRoot $installRoot -MsiExec $msiexecPath
     }
     catch {
-        Write-Output ("FRESH_ONLY_REFUSAL_FAILED phase={0}" -f $script:freshRefusalPhase)
+        Save-FreshRefusalDiagnostic -ErrorRecord $_
+        Write-Output ("FRESH_ONLY_REFUSAL_FAILED phase={0} version={1} state={2} result={3} line={4} type={5}" -f
+            $script:freshRefusalPhase,$script:freshRefusalVersion,$script:freshRefusalState,
+            $script:freshRefusalResult,$script:freshRefusalDiagnostic.Line,$script:freshRefusalDiagnostic.Type)
         exit 1
     }
     Write-Output ("SHADOWPLAYER_FRESH_ONLY_REFUSAL_OK kind={0}" -f $Kind.ToLowerInvariant())
