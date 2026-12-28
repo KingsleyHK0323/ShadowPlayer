@@ -45,6 +45,15 @@ def _localized_template(template, code, *values):
     return language.text(template, code).format(*values)
 
 
+# OpenAI-Codex_SourceCode05: distinguish this build from the retained AI disclosure.
+_AI_BUILD_NOTICE = {
+    "en-US": "AI assist is coming soon in this build. The following describes AI-enabled versions only. No local or cloud model requests are sent.",
+    "en-GB": "AI assist is coming soon in this build. The following describes AI-enabled versions only. No local or cloud model requests are sent.",
+    "zh-HK": "此版本的 AI 輔助即將推出。以下內容僅適用於已啟用 AI 的版本。此版本不會傳送本機或雲端模型要求。",
+    "zh-TW": "此版本的 AI 輔助即將推出。以下內容僅適用於已啟用 AI 的版本。此版本不會傳送本機或雲端模型請求。",
+    "zh-CN": "此版本的 AI 辅助即将推出。以下内容仅适用于已启用 AI 的版本。此版本不会发送本地或云端模型请求。",
+}
+
 def _localized_disclosure_text(current_year, code=None):
     selected_code = language.current() if code is None else code
     source = build_disclosure_text(current_year)
@@ -70,6 +79,8 @@ def _localized_disclosure_text(current_year, code=None):
         else:
             translated = language.text(content, selected_code)
         rendered.append(translated + ending)
+        if content == "OPTIONAL AI AND DATA SHARING" and ending:
+            rendered.append(_AI_BUILD_NOTICE.get(selected_code, _AI_BUILD_NOTICE["en-US"]) + ending)
     return "".join(rendered)
 
 
@@ -164,7 +175,7 @@ _NOTICE_GUIDANCE = {
     "en-US": (
         "Key points",
         "Local capture requires your authorization. A selected screen region may include overlapping windows. Black masks replace excluded pixels.\n"
-        "AI is optional. Each request needs confirmation. Cloud providers receive the data you confirm and apply their own terms.\n"
+        "AI assist is unavailable. No local or cloud model requests are sent.\n"
         "A separately confirmed selected-window action can send one direction key. The app cannot verify that a game acted on it.\n"
         "Learning files and exports stay at the locations you choose. Logs may contain provider names and review reasons. Inspect files before sharing.",
         "Show full notice", "Hide full notice",
@@ -172,7 +183,7 @@ _NOTICE_GUIDANCE = {
     "en-GB": (
         "Key points",
         "Local capture requires your authorisation. A selected screen region may include overlapping windows. Black masks replace excluded pixels.\n"
-        "AI is optional. Each request needs confirmation. Cloud providers receive the data you confirm and apply their own terms.\n"
+        "AI assist is unavailable. No local or cloud model requests are sent.\n"
         "A separately confirmed selected-window action can send one direction key. The app cannot verify that a game acted on it.\n"
         "Learning files and exports stay at the locations you choose. Logs may contain provider names and review reasons. Inspect files before sharing.",
         "Show full notice", "Hide full notice",
@@ -180,7 +191,7 @@ _NOTICE_GUIDANCE = {
     "zh-HK": (
         "重點摘要",
         "本機擷取須由你授權。所選螢幕區域可能包含重疊視窗。黑色遮罩會取代排除範圍的像素。\n"
-        "AI 是選用功能。每次要求均須確認。雲端供應商會收到你確認的資料，並採用其自身條款。\n"
+        "AI 輔助尚未開放，不會傳送本機或雲端模型要求。\n"
         "另行確認的指定視窗操作可傳送一次方向鍵。程式無法核實遊戲是否執行該動作。\n"
         "學習檔案及匯出資料留在你選擇的位置。記錄可能包含供應商名稱及覆核理由。分享前請檢查檔案。",
         "顯示完整告知", "收起完整告知",
@@ -188,7 +199,7 @@ _NOTICE_GUIDANCE = {
     "zh-TW": (
         "重點摘要",
         "本機擷取須經你授權。所選螢幕區域可能包含重疊視窗。黑色遮罩會取代排除範圍的像素。\n"
-        "AI 是選用功能。每次要求都須確認。雲端供應商會收到你確認的資料，並適用其自身條款。\n"
+        "AI 輔助尚未開放，不會傳送本機或雲端模型請求。\n"
         "另行確認的指定視窗操作可傳送一次方向鍵。程式無法驗證遊戲是否執行該動作。\n"
         "學習檔案及匯出資料留在你選擇的位置。紀錄可能包含供應商名稱及覆核理由。分享前請檢查檔案。",
         "顯示完整告知", "收合完整告知",
@@ -196,7 +207,7 @@ _NOTICE_GUIDANCE = {
     "zh-CN": (
         "重点摘要",
         "本机捕获需要你授权。所选屏幕区域可能包含重叠窗口。黑色遮罩会替换排除范围的像素。\n"
-        "AI 是可选功能。每次请求都需要确认。云服务提供商会收到你确认的数据，并适用其自身条款。\n"
+        "AI 辅助暂未开放，不会发送本地或云端模型请求。\n"
         "单独确认的指定窗口操作可发送一次方向键。程序无法验证游戏是否执行该动作。\n"
         "学习文件和导出数据保存在你选择的位置。记录可能包含提供商名称和审核理由。分享前请检查文件。",
         "显示完整告知", "收起完整告知",

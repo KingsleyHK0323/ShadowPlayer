@@ -99,6 +99,8 @@ class Value:
 class PendingMaskTests(unittest.TestCase):
     def fixture(self):
         namespace = dict(vars(scope_preview))
+        # OpenAI-Codex_SourceCode04: isolate the legacy AI-enabled simulation.
+        namespace["AI_ASSIST_AVAILABLE"] = True
         epoch = ReviewEpoch()
         consent = Value(True)
         session = SimpleNamespace(generation=6)
@@ -224,6 +226,131 @@ class PendingMaskTests(unittest.TestCase):
             "finish_ai_request", "expire_ai_review", "poll_ai",
         ))
         return namespace, client
+
+    # OpenAI-Codex_SourceCode04: exercise the production disabled-AI entry points.
+    def test_disabled_ai_entries_and_independent_controls(self):
+        from shadowplayer_worker.providers import AI_ASSIST_AVAILABLE
+
+        self.assertIs(AI_ASSIST_AVAILABLE, False)
+        self.assertIs(scope_preview.AI_ASSIST_AVAILABLE, False)
+        app, client = self.fixture()
+        app["AI_ASSIST_AVAILABLE"] = AI_ASSIST_AVAILABLE
+        install_callbacks(app, (
+            "configure_ai", "request_historical_review", "review_ai",
+            "adopt_historical_suggestion", "reject_historical_suggestion",
+            "update_historical_controls", "run_one_export_at_a_time",
+            "export_historical_comparison", "open_historical_ai_configuration",
+        ))
+        forbidden = Mock(side_effect=AssertionError("Disabled AI must not perform work"))
+        for name in ("current_configured_secrets", "review_ai_request",
+                     "prepare_historical_review", "add_accepted_action_label",
+                     "append_reviewed_ai_example"):
+            app[name] = forbidden
+        app["export_operation_active"] = [False]
+        for name in ("export_button", "learning_export_button", "export_comparison_button",
+                     "visual_export_button", "export_numeric_button"):
+            app[name] = Mock()
+        app["update_review_selection_controls"] = Mock()
+        app["MultimodalClient"] = client
+        original_frame = app["frame"]
+        epoch_ticket = app["ai_review_epoch"].begin()
+        for name, args in (
+            ("configure_ai", ()), ("configure_ai", (object(),)),
+            ("inspect_with_ai", ()), ("inspect_with_ai", ("scope_reading",)),
+            ("request_historical_review", ()), ("review_ai", (True,)),
+            ("review_ai", (False,)), ("adopt_historical_suggestion", ()),
+            ("reject_historical_suggestion", ()), ("export_historical_comparison", ()),
+            ("open_historical_ai_configuration", ()), ("update_historical_controls", ()),
+        ):
+            with self.subTest(entry=name, args=args):
+                self.assertIsNone(app[name](*args))
+        self.assertIs(app["frame"], original_frame)
+        self.assertTrue(app["ai_review_epoch"].current(epoch_ticket))
+        self.assertIsNone(app["ai_active_mailbox"])
+        self.assertEqual(app["export_operation_active"], [False])
+        self.assertEqual(client.mock_calls, [])
+        forbidden.assert_not_called()
+        app.update(
+            export_training=Value(False), export_model=Value(False), export_log=Value(True),
+            export_review_provenance=Value(False), model=None, log_lines=["synthetic"],
+            ai_reviews=SimpleNamespace(records=()), visual_export_tree=None, review_examples=(),
+            review_provenance_choice=Mock(), export_button=Mock(), learning_export_button=Mock(),
+            refresh_learning_summary=Mock(),
+        )
+        install_callbacks(app, ("update_export_button",))
+        app["update_export_button"] = Mock(wraps=app["update_export_button"])
+        for mode, state in ((True, "normal"), (False, "disabled")):
+            app["mask_mode"] = mode
+            app["mask_cancel_button"].reset_mock()
+            app["update_ai_buttons"]()
+            app["mask_cancel_button"].configure.assert_called_once_with(state=state)
+        self.assertEqual(app["update_export_button"].call_count, 2)
+        self.assertEqual(app["refresh_learning_summary"].call_count, 2)
+        for name in ("export_button", "learning_export_button"):
+            self.assertEqual(app[name].configure.call_args_list, [call(state="normal")] * 2)
+        app["ai_inspect_button"].configure.assert_not_called()
+        app["ai_page_read_button"].configure.assert_not_called()
+
+    # OpenAI-Codex_SourceCode04: verify page transitions without starting AI scope checks.
+    def test_disabled_ai_page_stops_scope_checks_and_clears_scope(self):
+        app, _client = self.fixture()
+        app.update(
+            AI_ASSIST_AVAILABLE=False, active_page="home",
+            page_frames={page: object() for page in ("home", "ai_assist", "monitor")},
+            frame_search_page_revision=0, monitor_capture_recovery=[None],
+            numeric_selection_epoch=[0], export_review_epoch=[0],
+            export_review_provenance=Value(False), ai_signal_binding=None,
+            one_direction_action_panel=None, scope_check_loop=Mock(), desktop_shell=Mock(), status=Mock(),
+            page_transition_actions=Mock(return_value=()),
+        )
+        for name in ("cancel_visual_mouse_click", "clear_frame_search", "clear_location_preview",
+                     "clear_scene_history", "clear_numeric_reading", "clear",
+                     "update_source_policy_controls", "update_teach_supplement_controls",
+                     "show_home_panel", "refresh"):
+            app[name] = Mock()
+        install_callbacks(app, ("show_page",))
+        app["show_page"]("ai_assist")
+        self.assertEqual(app["active_page"], "ai_assist")
+        app["clear"].assert_called_once()
+        app["scope_check_loop"].start.assert_not_called()
+        app["scope_check_loop"].stop.assert_called_once()
+        app["show_page"]("home")
+        app["scope_check_loop"].start.assert_not_called()
+        app["show_page"]("monitor")
+        app["scope_check_loop"].start.assert_called_once()
+        self.assertEqual(app["scope_check_loop"].stop.call_count, 2)
+        self.assertEqual([c.args[0] for c in app["desktop_shell"].raise_page.call_args_list],
+                         ["ai_assist", "home", "monitor"])
+
+    # OpenAI-Codex_SourceCode04: check the real focus registration and explicit Teach command.
+    def test_disabled_ai_focus_targets_the_open_teach_button(self):
+        app, _client = self.fixture()
+        coming_soon, configure = object(), object()
+        pages = ("home", "monitor", "teach", "imitate", "ai_assist", "learning_data")
+        app.update(
+            AI_ASSIST_AVAILABLE=False, ai_coming_soon_teach=coming_soon,
+            ai_page_config_button=configure, content_headings={page: object() for page in pages},
+            desktop_shell=Mock(), monitor_scroll_canvas=object(),
+            available_content_control=lambda *widgets: widgets[0],
+            learning_first_content_control=Mock(), content_skip_allowed=Mock(),
+        )
+        install_callbacks(app, ("register_content_navigation",))
+        app["register_content_navigation"]()
+        registrations = app["desktop_shell"].register_content_target.call_args_list
+        self.assertEqual(len(registrations), len(pages))
+        ai = next(call for call in registrations if call.args[0] == "ai_assist")
+        self.assertIs(ai.kwargs["first_control"](), coming_soon)
+        button = next(node for node in ast.walk(_MAIN)
+                      if isinstance(node, ast.Call) and any(
+                          kw.arg == "name" and isinstance(kw.value, ast.Constant)
+                          and kw.value.value == "ai_coming_soon_teach" for kw in node.keywords))
+        command = next(kw.value for kw in button.keywords if kw.arg == "command")
+        self.assertIsInstance(command, ast.Lambda)
+        self.assertIsInstance(command.body, ast.Call)
+        self.assertIsInstance(command.body.func, ast.Name)
+        self.assertEqual(command.body.func.id, "show_page")
+        self.assertEqual([arg.value for arg in command.body.args if isinstance(arg, ast.Constant)],
+                         ["teach"])
 
     def assert_vision_state(self, app, state, *, consent_state=None):
         for name in _VISION_CONTROLS:

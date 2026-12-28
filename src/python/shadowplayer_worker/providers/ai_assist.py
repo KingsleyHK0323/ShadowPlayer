@@ -22,6 +22,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from shadowplayer_worker import providers as _providers
 from shadowplayer_worker.perception.scope_reading import SCENE_KINDS
 from shadowplayer_worker.providers.ollama_local import (
     LocalModelIdentity, OllamaLocalClient, OllamaLocalError,
@@ -980,6 +981,7 @@ class MultimodalClient:
             (OllamaLocalClient() if local_verifier is None else local_verifier)
             if config.provider == "ollama_local" else None
         )
+        self._uses_default_transport = transport is None
         self._check_ollama_local_http = transport is None and config.provider == "ollama_local"
         if transport is not None:
             self._transport = transport
@@ -1506,6 +1508,9 @@ class MultimodalClient:
     def _inspect_prepared(self, prepared, *, historical_local, authorize_send,
                           preflight_is_current, local_expected_identity, local_expected_endpoint,
                           transport_timeout, inspection):
+        # OpenAI-Codex_SourceCode02: Reject the default transport before any provider work.
+        if self._uses_default_transport and _providers.AI_ASSIST_AVAILABLE is not True:
+            raise ProviderError("AI assist is not available.")
         purpose = prepared.purpose
         extended_local_signal = inspection is not None and inspection.selection is not None
         if self.config.provider == "ollama_local":

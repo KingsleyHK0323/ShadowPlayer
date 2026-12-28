@@ -788,6 +788,12 @@ class NoticeStorageTests(unittest.TestCase):
 
 
 class DialogMockTests(unittest.TestCase):
+    # OpenAI-Codex_SourceCode05: check the summary without changing notice acceptance.
+    def test_notice_summary_marks_ai_unavailable_in_each_language(self):
+        messages = ("AI assist is unavailable. No local or cloud model requests are sent.", "AI assist is unavailable. No local or cloud model requests are sent.", "AI 輔助尚未開放，不會傳送本機或雲端模型要求。", "AI 輔助尚未開放，不會傳送本機或雲端模型請求。", "AI 辅助暂未开放，不会发送本地或云端模型请求。")
+        for code, message in zip(("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"), messages):
+            with self.subTest(code=code):
+                self.assertIn(message, notice_ui._notice_guidance(code)[1])
     def run_notice(self, action):
         tk = FakeTk(action)
         ttk = FakeTtk()

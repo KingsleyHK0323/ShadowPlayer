@@ -89,6 +89,24 @@ class FakeHTTPConnection:
         self.closed = True
 
 
+class DisabledOllamaTransportTests(unittest.TestCase):
+    # OpenAI-Codex_SourceCode02: Listing and verification must not open a connection.
+    def test_default_metadata_transport_is_blocked(self):
+        from shadowplayer_worker.providers import AI_ASSIST_AVAILABLE
+
+        self.assertIs(AI_ASSIST_AVAILABLE, False)
+        with patch("shadowplayer_worker.providers.ollama_local.http.client.HTTPConnection") as connection:
+            client = OllamaLocalClient()
+            for operation in (
+                lambda: client.list_models(ENDPOINT),
+                lambda: client.verify_model(ENDPOINT, MODEL, "text"),
+            ):
+                with self.assertRaisesRegex(OllamaLocalError, "AI assist is not available") as raised:
+                    operation()
+                self.assertIs(raised.exception.code, OllamaLocalErrorCode.REQUEST_INVALID)
+            connection.assert_not_called()
+
+
 class OllamaLocalMetadataTests(unittest.TestCase):
     def test_import_does_not_load_tk_or_pillow(self):
         self.assertNotIn("tkinter", ollama_imported_modules)
@@ -333,6 +351,7 @@ class OllamaLocalMetadataTests(unittest.TestCase):
                     )
                 self.assertLessEqual(len(transport.calls), 2)
 
+    @patch("shadowplayer_worker.providers.AI_ASSIST_AVAILABLE", True)
     def test_transport_has_no_proxy_auth_or_redirect_behavior_and_bounds_reads(self):
         response = FakeHTTPResponse(tags_payload(tag()))
         connection = FakeHTTPConnection("unused", 0, 0)
@@ -458,6 +477,7 @@ class OllamaLocalMetadataTests(unittest.TestCase):
         self.assertNotIn(secret, str(raised.exception))
 
 
+    @patch("shadowplayer_worker.providers.AI_ASSIST_AVAILABLE", True)
     def test_diagnostic_reasons_distinguish_metadata_transport_http_and_payload(self):
         private_detail = "synthetic-private-model-and-response-detail"
         cases = (
@@ -523,6 +543,7 @@ class OllamaLocalMetadataTests(unittest.TestCase):
         response.getheader.assert_not_called()
         self.assertTrue(connection.closed)
 
+    @patch("shadowplayer_worker.providers.AI_ASSIST_AVAILABLE", True)
     def test_http_framing_failure_classification_matches_at_both_metadata_layers(self):
         # OpenAI-Codex_SourceCode05: exercise both concrete HTTP and injected transports.
         private = "synthetic-private-http-frame"
@@ -563,6 +584,7 @@ class OllamaLocalMetadataTests(unittest.TestCase):
                 if isinstance(failure, http.client.IncompleteRead):
                     response.read.assert_called_once_with(MAX_METADATA_BYTES + 1)
 
+    @patch("shadowplayer_worker.providers.AI_ASSIST_AVAILABLE", True)
     def test_http_short_fixed_length_body_is_rejected_even_if_it_parses_as_json(self):
         raw = tags_payload(tag())
         for expected_length in (len(raw), len(raw) + 7):

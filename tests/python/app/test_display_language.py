@@ -102,6 +102,16 @@ class DisplayLanguageCoreTests(unittest.TestCase):
             "Teach": ("Teach", "示範教學", "示範教學", "示范教学"),
             "Imitate": ("Imitate", "模仿", "模仿", "模仿"),
             "AI assist": ("AI assist", "AI 輔助", "AI 輔助", "AI 辅助"),
+            # OpenAI-Codex_SourceCode05: verify optional AI labels.
+            "Coming soon": ("Coming soon", "即將推出", "即將推出", "即将推出"),
+            "Teach Signal Catch locally, or label examples in an approved view. AI assist is coming soon. ShadowPlayer does not take over a game.": (
+                "Teach Signal Catch locally, or label examples in an approved view. AI assist is coming soon. ShadowPlayer does not take over a game.",
+                "在本機進行 Signal Catch 示範教學，或在已授權的畫面中標註範例。AI 輔助即將推出。ShadowPlayer 不會接管遊戲。",
+                "在本機進行 Signal Catch 示範教學，或在經授權的畫面中標記範例。AI 輔助即將推出。ShadowPlayer 不會接管遊戲。",
+                "在本地进行 Signal Catch 示范教学，或在已授权的画面中标注示例。AI 辅助即将推出。ShadowPlayer 不会接管游戏。",
+            ),
+            "AI assist · Coming soon": ("AI assist · Coming soon", "AI 輔助 · 即將推出", "AI 輔助 · 即將推出", "AI 辅助 · 即将推出"),
+            "AI assist is optional. Teach, Imitate and Learning data work without a local or cloud AI model.": ("AI assist is optional. Teach, Imitate and Learning data work without a local or cloud AI model.", "AI 輔助為選用功能。示範教學、模仿及學習資料無需本機或雲端 AI 模型亦可使用。", "AI 輔助為選用功能。示範教學、模仿與學習資料無須本機或雲端 AI 模型即可使用。", "AI 辅助为可选功能。示范教学、模仿和学习数据无需本地或云端 AI 模型即可使用。"),
             "Learning data": ("Learning data", "學習資料", "學習資料", "学习数据"),
             "Settings": ("Settings", "設定", "設定", "设置"),
             "Save": ("Save", "儲存", "儲存", "保存"),

@@ -733,6 +733,39 @@ def _open_ai_configuration(root, language, code: str):
     return _new_top_level(root, before, "MODEL", "AI_CONFIGURATION_DIALOG_NOT_OPENED")
 
 
+# OpenAI-Codex_SourceCode03: retain provider defaults as an isolated, offline contract.
+def _check_ai_coming_soon_language(root, language, ai_assist, code, state):
+    from verify_shell_common import check_ai_coming_soon, open_navigation, reveal
+
+    ai_button = _navigation_buttons(root, code)[EXPECTED_NAVIGATION[code][4]]
+    open_navigation(root, ai_button)
+    reveal(root, ai_button)
+    ai_button.invoke()
+    root.update()
+    check_ai_coming_soon(root, code)
+    _check(language.current() == code, "SETTINGS", "AI_LANGUAGE_CHANGED")
+
+    providers = ai_assist.PROVIDER_LABELS
+    _check(set(providers) == {
+        "deepseek", "anthropic", "openai", "openrouter", "moonshot",
+        "ollama_cloud", "ollama_local", "custom",
+    } and len(set(providers.values())) == len(providers), "IMMUTABLE", "PROVIDER_VALUES_CHANGED")
+    snapshot = []
+    for provider, label in providers.items():
+        mode, endpoint = ai_assist.provider_defaults(provider)
+        model = ai_assist.default_model_selection(provider)
+        shown = ai_assist.model_selection_display(provider, model)
+        _check(bool(label) and mode in ("local", "cloud") and bool(endpoint)
+               and ai_assist.model_selection_value(provider, shown) == model,
+               "IMMUTABLE", "PROVIDER_DEFAULT_CHANGED")
+        snapshot.append((provider, label, mode, endpoint, model, shown))
+    snapshot = tuple(snapshot)
+    if state.get("provider_default_snapshot") is None:
+        state["provider_default_snapshot"] = snapshot
+    else:
+        _check(state["provider_default_snapshot"] == snapshot, "IMMUTABLE", "MODEL_OR_PROVIDER_CHANGED_BY_LANGUAGE")
+
+
 def _read_model_values(root, language, ai_assist, code: str, state) -> None:
     from verify_shell_common import open_navigation, reveal
 
@@ -1072,7 +1105,7 @@ def _drive_main_shell(root, tk, ttk, language, display_choices, ai_assist,
 
         _visit_navigation(root, code)
         _assert_identity(root, code)
-        _read_model_values(root, language, ai_assist, code, state)
+        _check_ai_coming_soon_language(root, language, ai_assist, code, state)
         _monitor_data_entry(root, language, code, state)
 
     if "en-GB_settings_heading" in state and "en-US_settings_heading" in state:
@@ -1230,6 +1263,7 @@ def _run() -> int:
         "notice_write_calls": 0,
         "blocked_calls": [],
         "model_values": None,
+        "provider_default_snapshot": None,  # OpenAI-Codex_SourceCode03
         "data_sentinel_set": False,
         "preference_access": {
             "notice": {"path": 0, "saved_language": 0, "read": 0, "load": 0, "save": 0},

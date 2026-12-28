@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 import uuid
 import webbrowser
 
+from shadowplayer_worker.providers import AI_ASSIST_AVAILABLE
 from shadowplayer_worker.learning.play_style import PlayStyle, _Sample as PlayStyleSample
 from shadowplayer_worker.providers.ai_assist import (
     LOCAL_SIGNAL_EXTENDED_APP_WAIT_SECONDS, LocalSignalWaitSelection,
@@ -6696,7 +6697,7 @@ def main(argv=None, *, _dpi_context_active=False):
     for page, title, subtitle in (
         ("teach", "Teach · Signal Catch", "Learn only from actions delivered to the in-app practice canvas."),
         ("imitate", "Imitate · Signal Catch", "Use the local demonstration model in the in-app practice canvas."),
-        ("ai_assist", "AI assist", "Review one explicitly authorized scope; suggestions never control a game."),
+        ("ai_assist", "AI assist", "AI assist · Coming soon"),
         ("learning_data", "Learning data", "Manage the local Signal Catch demonstration and combined model ZIP."),
     ):
         shell = ttk.Frame(page_frames[page], style="Shell.TFrame", padding=feature_shell_padding)
@@ -6706,7 +6707,8 @@ def main(argv=None, *, _dpi_context_active=False):
         heading = ttk.Label(header, text=title, style="Title.TLabel", takefocus=False)
         heading.pack(anchor="w")
         content_headings[page] = heading
-        ttk.Label(header, text=subtitle, style="Muted.TLabel").pack(anchor="w", pady=(3, 0))
+        if subtitle and (page != "ai_assist" or AI_ASSIST_AVAILABLE):
+            ttk.Label(header, text=subtitle, style="Muted.TLabel").pack(anchor="w", pady=(3, 0))
         content = ttk.Frame(shell, style="Panel.TFrame", padding=feature_content_padding)
         content.pack(fill="both", expand=True)
         feature_page_content[page] = content
@@ -6772,8 +6774,7 @@ def main(argv=None, *, _dpi_context_active=False):
     home_learning_card.pack(fill="x", pady=4)
     ttk.Label(home_learning_card, text="LEARNING AND AI", style="Section.TLabel").pack(anchor="w")
     ttk.Label(home_learning_card,
-              text=("Teach Signal Catch locally, or label examples in an approved view. "
-                    "AI reviews need your confirmation. ShadowPlayer does not take over a game."),
+              text="Teach Signal Catch locally, or label examples in an approved view. AI assist is coming soon. ShadowPlayer does not take over a game.",
               wraplength=650, justify="left").pack(anchor="w", pady=(4, 0))
     home_learning_intro = ttk.Label(
         home_learning_card,
@@ -7579,14 +7580,16 @@ def main(argv=None, *, _dpi_context_active=False):
     monitor_vision_guidance = ttk.Label(
         center, textvariable=vision_review_guidance, wraplength=320, justify="left", style="Muted.TLabel",
     )
+    monitor_ai_controls_host = toolbar_bottom if AI_ASSIST_AVAILABLE else ttk.Frame(toolbar_bottom, style="Panel.TFrame")
     vision_scope_review_check = ttk.Checkbutton(
-        toolbar_bottom,
+        monitor_ai_controls_host,
         text="I reviewed this selected image and its blacked-out exclusions; allow one vision request",
         variable=vision_scope_reviewed, command=lambda: monitor_vision_consent_changed(), state="disabled",
     )
     vision_scope_review_check.pack(side="left", anchor="w")
     monitor_vision_consent_slot = ttk.Frame(center, style="Panel.TFrame", height=1)
-    monitor_vision_consent_slot.pack(fill="x", pady=(0, 4))
+    if AI_ASSIST_AVAILABLE:
+        monitor_vision_consent_slot.pack(fill="x", pady=(0, 4))
     monitor_vision_consent_copy = tk.StringVar(value="")
     monitor_vision_consent_label = ttk.Label(
         monitor_vision_consent_slot, textvariable=monitor_vision_consent_copy, wraplength=520,
@@ -7884,8 +7887,10 @@ def main(argv=None, *, _dpi_context_active=False):
     ai_model_selection_needed = [False]
     ai_text = tk.StringVar(value="")
     ai_config_label = tk.StringVar(value="AI model: not configured (offline by default)")
-    ttk.Label(right, textvariable=ai_config_label, wraplength=270).pack(anchor="w", pady=(2, 4))
-    ai_toolbar = ttk.Frame(right, style="Panel.TFrame")
+    # OpenAI-Codex_SourceCode01: Keep legacy AI widgets outside the visible layout.
+    ai_monitor_host = right if AI_ASSIST_AVAILABLE else ttk.Frame(right, style="Panel.TFrame")
+    ttk.Label(ai_monitor_host, textvariable=ai_config_label, wraplength=270).pack(anchor="w", pady=(2, 4))
+    ai_toolbar = ttk.Frame(ai_monitor_host, style="Panel.TFrame")
     ai_toolbar.pack(fill="x", pady=(3, 0))
     ai_toolbar_top = ttk.Frame(ai_toolbar, style="Panel.TFrame")
     ai_toolbar_top.pack(fill="x")
@@ -7925,6 +7930,22 @@ def main(argv=None, *, _dpi_context_active=False):
     ai_reject_button.pack(side="left", expand=True, fill="x", padx=(2, 0), pady=2)
 
     ai_content = feature_page_content["ai_assist"]
+    ai_coming_soon = ttk.Frame(ai_content, name="ai_coming_soon", style="Panel.TFrame")
+    ttk.Label(ai_coming_soon, text="Coming soon", style="Title.TLabel").pack(anchor="w")
+    ttk.Label(
+        ai_coming_soon,
+        text="AI assist is optional. Teach, Imitate and Learning data work without a local or cloud AI model.",
+        wraplength=640, justify="left", style="Muted.TLabel",
+    ).pack(fill="x", anchor="w", pady=(4, 10))
+    ai_coming_soon_teach = ttk.Button(
+        ai_coming_soon, name="ai_coming_soon_teach", text="Open Teach",
+        command=lambda: show_page("teach"), takefocus=True,
+    )
+    ai_coming_soon_teach.pack(anchor="w")
+    if not AI_ASSIST_AVAILABLE:
+        ai_coming_soon.pack(anchor="w", fill="x")
+        # Keep legacy controls unmounted for callback and data compatibility.
+        ai_content = ttk.Frame(ai_content, style="Panel.TFrame")
     ai_scope_summary = tk.StringVar(value="No selected scope. Return to Game Monitor and explicitly allow one window first.")
     ttk.Label(ai_content, textvariable=ai_config_label, style="Section.TLabel").pack(anchor="w")
     ttk.Label(ai_content, textvariable=ai_scope_summary, wraplength=1180,
@@ -8012,8 +8033,8 @@ def main(argv=None, *, _dpi_context_active=False):
     ai_detail_text.pack(side="left", fill="both", expand=True)
     ai_detail_scroll.configure(command=ai_detail_text.yview)
     ai_detail_scroll.pack(side="right", fill="y")
-    ttk.Label(right, text="AI REVIEW", style="Section.TLabel").pack(anchor="w", pady=(3, 0))
-    ai_result_frame = ttk.Frame(right, style="Panel.TFrame")
+    ttk.Label(ai_monitor_host, text="AI REVIEW", style="Section.TLabel").pack(anchor="w", pady=(3, 0))
+    ai_result_frame = ttk.Frame(ai_monitor_host, style="Panel.TFrame")
     ai_result_frame.pack(fill="x", expand=False, pady=(4, 6))
     ai_result_scroll = ttk.Scrollbar(ai_result_frame, orient="vertical")
     ai_result_text = tk.Text(
@@ -8024,7 +8045,7 @@ def main(argv=None, *, _dpi_context_active=False):
     ai_result_text.pack(side="left", fill="both", expand=True)
     ai_result_scroll.configure(command=ai_result_text.yview)
     ai_result_scroll.pack(side="right", fill="y")
-    make_location_panel(right, "monitor_ai", selector=True).pack(fill="x", pady=3)
+    make_location_panel(ai_monitor_host, "monitor_ai", selector=True).pack(fill="x", pady=3)
     make_location_panel(ai_content, "ai", selector=True).pack(fill="x", pady=3)
     ttk.Label(ai_content, textvariable=status, wraplength=1180,
               justify="left").pack(anchor="w", pady=(8, 0))
@@ -8043,6 +8064,8 @@ def main(argv=None, *, _dpi_context_active=False):
         replace_text_contents(ai_result_text, result + history)
 
     def refresh_ai_entry_guidance(*_args):
+        if not AI_ASSIST_AVAILABLE:
+            return
         _detail, hint = ai_entry_guidance(ai_config, ai_local_model_proof)
         ai_text_mode_copy.set(language.text(hint) if hint else "")
         if hint and not ai_text_mode_label.winfo_manager():
@@ -8589,8 +8612,10 @@ def main(argv=None, *, _dpi_context_active=False):
         command=lambda: load_comparison_set(),
     )
     load_comparison_button.pack(side="left", padx=6)
+    # OpenAI-Codex_SourceCode01: Historical AI actions remain unmounted while unavailable.
+    historical_host = review_panel if AI_ASSIST_AVAILABLE else ttk.Frame(review_panel, style="Panel.TFrame")
     ttk.Label(
-        review_panel,
+        historical_host,
         text=("Before this review, choose Configure AI… here to verify a text-only Ollama local model. "
               "No screen permission or new frame is needed. Then compare completed manual rows with at "
               "least one human holdout. Select one completed, unused manual direction from training. Its dx/dy must "
@@ -8607,14 +8632,14 @@ def main(argv=None, *, _dpi_context_active=False):
     )
     historical_suggestion_text = tk.StringVar(master=root, value="No local historical suggestion is ready.")
     ttk.Label(
-        review_panel, textvariable=historical_review_status,
+        historical_host, textvariable=historical_review_status,
         wraplength=1120, justify="left",
     ).pack(anchor="w", pady=(0, 3))
     ttk.Label(
-        review_panel, textvariable=historical_suggestion_text,
+        historical_host, textvariable=historical_suggestion_text,
         wraplength=1120, justify="left",
     ).pack(anchor="w", pady=(0, 3))
-    historical_review_actions = ttk.Frame(review_panel, style="Panel.TFrame")
+    historical_review_actions = ttk.Frame(historical_host, style="Panel.TFrame")
     historical_review_actions.pack(fill="x", pady=(2, 0))
     historical_review_actions.columnconfigure(0, weight=1)
     historical_review_actions.columnconfigure(1, weight=1)
@@ -8643,6 +8668,18 @@ def main(argv=None, *, _dpi_context_active=False):
         command=lambda: open_historical_ai_configuration(), takefocus=True,
     )
     historical_config_button.grid(row=2, column=0, columnspan=2, sticky="w", pady=2)
+    if not AI_ASSIST_AVAILABLE:
+        for button in (
+            monitor_configure_ai_button, ai_inspect_button, ai_read_button,
+            ai_accept_button, ai_reject_button, ai_page_config_button,
+            ai_page_inspect_button, ai_page_read_button, ai_page_vision_check,
+            ai_page_accept_button, ai_page_reject_button, vision_scope_review_check,
+            ai_scope_monitor_button, ai_mask_tools_button, historical_config_button,
+            historical_request_button, historical_adopt_button, historical_reject_button,
+            historical_export_button,
+        ):
+            button.configure(state="disabled")
+
     review_tree.bind(
         "<<TreeviewSelect>>",
         lambda _event: (
@@ -11724,6 +11761,8 @@ def main(argv=None, *, _dpi_context_active=False):
         )
 
     def update_historical_controls():
+        if not AI_ASSIST_AVAILABLE:
+            return
         selected_ids = tuple(review_tree.selection())
         current = historical_binding_is_current()
         configured = historical_local_configuration_is_current()
@@ -11955,6 +11994,8 @@ def main(argv=None, *, _dpi_context_active=False):
         update_historical_controls()
 
     def request_historical_review():
+        if not AI_ASSIST_AVAILABLE:
+            return
         nonlocal ai_request_serial, historical_review_generation
         nonlocal historical_review_busy, historical_review_busy_kind
         nonlocal historical_review_mailbox, historical_review_plan
@@ -12258,6 +12299,8 @@ def main(argv=None, *, _dpi_context_active=False):
         historical_review_after = callback_id[0]
 
     def reject_historical_suggestion():
+        if not AI_ASSIST_AVAILABLE:
+            return
         if historical_review_suggestion is None:
             historical_review_status.set("There is no current suggestion to reject.")
             return
@@ -12325,6 +12368,8 @@ def main(argv=None, *, _dpi_context_active=False):
         update_ai_buttons()
 
     def adopt_historical_suggestion():
+        if not AI_ASSIST_AVAILABLE:
+            return
         nonlocal historical_review_generation, historical_review_busy
         nonlocal historical_review_busy_kind, historical_comparison_result
         nonlocal historical_review_results
@@ -12438,6 +12483,8 @@ def main(argv=None, *, _dpi_context_active=False):
 
     @run_one_export_at_a_time
     def export_historical_comparison():
+        if not AI_ASSIST_AVAILABLE:
+            return
         plan = historical_review_plan
         suggestion = historical_review_suggestion
         result = historical_comparison_result
@@ -13568,6 +13615,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 and signal_review_frame_fit(frame) == "exact")
 
     def update_ai_scope_summary(*, vision_review_needed=False):
+        if not AI_ASSIST_AVAILABLE:
+            return
         needs_scope = frame is None or source_rect is None or source_size is None or source_label is None
         crop_hint = (
             _SIGNAL_REVIEW_CROP_GUIDANCE.get(signal_review_frame_fit(frame))
@@ -13639,6 +13688,8 @@ def main(argv=None, *, _dpi_context_active=False):
         return ""
 
     def update_vision_review_guidance(message):
+        if not AI_ASSIST_AVAILABLE:
+            return
         if vision_review_guidance.get() == message:
             return
         vision_review_guidance.set(message)
@@ -13649,6 +13700,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 label.pack_forget()
 
     def update_monitor_vision_consent_hint(show):
+        if not AI_ASSIST_AVAILABLE:
+            return
         hint = monitor_ui.text("vision_consent_hint", language.current()) if show else ""
         if monitor_vision_consent_copy.get() != hint:
             monitor_vision_consent_copy.set(hint)
@@ -13704,6 +13757,10 @@ def main(argv=None, *, _dpi_context_active=False):
         update_ai_buttons()
 
     def update_ai_buttons():
+        mask_cancel_button.configure(state="normal" if mask_mode is True else "disabled")
+        if not AI_ASSIST_AVAILABLE:
+            update_export_button()
+            return
         busy = ai_worker_busy or ai_review_busy or historical_review_busy
         scope_blocked = busy or mask_mode is not False
         can_inspect = frame is not None and not scope_blocked
@@ -13743,7 +13800,6 @@ def main(argv=None, *, _dpi_context_active=False):
             consent_state == "normal" and not reviewed and monitor_vision_consent_is_visible(),
         )
         ai_page_vision_check.configure(state="disabled")
-        mask_cancel_button.configure(state="normal" if mask_mode is True else "disabled")
         suggestion = getattr(ai_inspection, "suggestion", None)
         actionable = (
             suggestion is not None and suggestion.action is not None
@@ -18931,6 +18987,9 @@ def main(argv=None, *, _dpi_context_active=False):
             )
             invalidate_comparison_view()
             clear_visual_evaluation()
+        # OpenAI-Codex_SourceCode01: The placeholder never retains external scope.
+        if page == "ai_assist" and not AI_ASSIST_AVAILABLE:
+            clear("Page changed; the selected external scope and retained frame were cleared.")
         for action in page_transition_actions(previous_page, page):
             if action == "stop_play":
                 if teach_controller is not None:
@@ -18938,6 +18997,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 if imitate_controller is not None:
                     imitate_controller.stop("Imitate page left; the in-app round and short-term memory were cleared.")
             elif action == "pause_scope":
+                if not AI_ASSIST_AVAILABLE:
+                    continue
                 stop_visual_teaching(
                     "Game Monitor was left; visual teaching stopped and its region permission was cleared."
                 )
@@ -18953,7 +19014,7 @@ def main(argv=None, *, _dpi_context_active=False):
             ai_signal_binding = None
             update_ai_buttons()
         update_teach_supplement_controls()
-        if page in ("monitor", "ai_assist"):
+        if page == "monitor" or (page == "ai_assist" and AI_ASSIST_AVAILABLE):
             scope_check_loop.start()
         else:
             scope_check_loop.stop()
@@ -18968,9 +19029,12 @@ def main(argv=None, *, _dpi_context_active=False):
             else:
                 refresh()
         elif page == "ai_assist":
-            update_ai_buttons()
-            if frame is None:
-                status.set("No AI scope is active. Return to Game Monitor and explicitly allow a window or display region.")
+            if AI_ASSIST_AVAILABLE:
+                update_ai_buttons()
+                if frame is None:
+                    status.set("No AI scope is active. Return to Game Monitor and explicitly allow a window or display region.")
+            else:
+                status.set("AI assist · Coming soon")
         elif page == "learning_data":
             refresh_learning_summary()
         elif page == "imitate":
@@ -18983,6 +19047,8 @@ def main(argv=None, *, _dpi_context_active=False):
             show_page("teach")
 
     def open_historical_ai_configuration():
+        if not AI_ASSIST_AVAILABLE:
+            return
         if active_page == "learning_data" and learning_tabs.select() == str(learning_content):
             configure_ai(historical_config_button)
 
@@ -22455,6 +22521,8 @@ def main(argv=None, *, _dpi_context_active=False):
         update_ai_buttons()
 
     def configure_ai(opener=None):
+        if not AI_ASSIST_AVAILABLE:
+            return
         nonlocal ai_config, ai_local_model_proof
         existing = ai_config_dialog[0]
         if existing is not None:
@@ -23601,6 +23669,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 pass
 
     def inspect_with_ai(purpose="signal_review"):
+        if not AI_ASSIST_AVAILABLE:
+            return
         nonlocal ai_worker_busy, ai_worker_token, ai_worker_after, ai_inspection, ai_observation, ai_reviewed
         nonlocal ai_worker_scope, ai_active_mailbox, ai_request_serial, ai_result_request_token
         nonlocal reading_baseline, reading_baseline_scope
@@ -24240,6 +24310,8 @@ def main(argv=None, *, _dpi_context_active=False):
             pass
 
     def review_ai(accepted):
+        if not AI_ASSIST_AVAILABLE:
+            return
         nonlocal model, model_source, model_source_category, ai_reviewed, review_examples
         nonlocal ai_reviews, ai_review_busy, ai_review_token
         nonlocal ai_inspection, ai_observation, ai_result_request_token
@@ -25274,7 +25346,7 @@ def main(argv=None, *, _dpi_context_active=False):
         update_ai_buttons()
 
     def check():
-        if active_page not in ("monitor", "ai_assist"):
+        if active_page != "monitor" and not (active_page == "ai_assist" and AI_ASSIST_AVAILABLE):
             return
         if target is not None or frame is not None:
             if not _current_visual_source_is_current(target, source_label):
@@ -25295,7 +25367,7 @@ def main(argv=None, *, _dpi_context_active=False):
 
     scope_check_loop = ScopeCheckLoop(
         root.after, root.after_cancel,
-        lambda: active_page in ("monitor", "ai_assist"), check,
+        lambda: active_page == "monitor" or (active_page == "ai_assist" and AI_ASSIST_AVAILABLE), check,
     )
 
     def game_policy_changed(updated, reason):
@@ -26004,7 +26076,10 @@ def main(argv=None, *, _dpi_context_active=False):
             "monitor": lambda: available_content_control(picker),
             "teach": lambda: available_content_control(initial_teach_content_control()),
             "imitate": lambda: available_content_control(imitate_game_canvas),
-            "ai_assist": lambda: available_content_control(ai_scope_monitor_button, ai_page_config_button),
+            "ai_assist": lambda: (
+                available_content_control(ai_scope_monitor_button, ai_page_config_button) if AI_ASSIST_AVAILABLE
+                else available_content_control(ai_coming_soon_teach)
+            ),
             "learning_data": learning_first_content_control,
         }
         for page, first_control in first_controls.items():

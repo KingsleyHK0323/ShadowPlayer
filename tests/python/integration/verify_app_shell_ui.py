@@ -314,8 +314,10 @@ def _last_traceback_line(tb) -> int:
 
 # OpenAI-Codex_SourceCode02: encode Home focus evidence in the existing bounded failure marker.
 _HOME_FOCUS_TARGETS = {
+    "ai_coming_soon_teach": "AI_COMING_SOON_TEACH",  # OpenAI-Codex_SourceCode03
     "ai_open_game_monitor": "AI_OPEN_GAME_MONITOR",
     "MONITOR_SOURCE_PICKER": "MONITOR_SOURCE_PICKER",
+    "monitor_auto_follow": "MONITOR_AUTO_FOLLOW",  # OpenAI-Codex_SourceCode03
     "monitor_configure_ai": "MONITOR_CONFIGURE_AI",
     "historical_configure_ai": "HISTORICAL_CONFIGURE_AI",
     "learning_open_teach": "LEARNING_OPEN_TEACH",
@@ -1830,7 +1832,7 @@ def _verify_native_practice_capture(tk, scope_preview, practice_host, practice_t
 def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from verify_shell_common import (
-        SELECTED_STYLE, ShellCheckFailure, ShellLayoutTrace, check_ai_request_review, check_home_steps,
+        SELECTED_STYLE, ShellCheckFailure, ShellLayoutTrace, check_ai_coming_soon, check_no_ai_controls, check_ai_request_review, check_home_steps,
         check_shell_layout, check_update_refusal, declined_update_checks,
         check_located_action_review,
         check_search_area_picker,
@@ -2131,6 +2133,9 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
                 if label == "Teach":
                     _check_teach_viewport(root, selected_pages)
 
+                # OpenAI-Codex_SourceCode03: retain the non-AI page checks on both hosts.
+                if label in ("Game Monitor", "Learning data"):
+                    check_no_ai_controls(root)
                 if label == "Game Monitor":
                     authorized_window_labels = _labels(root, "AUTHORIZED WINDOW")
                     _check(len(authorized_window_labels) == 1,
@@ -2192,13 +2197,8 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
                     )
 
                 if label == "AI assist":
-                    ai_page = _page_from_title(root, "AI assist")
-                    for action_label in UNAUTHORIZED_ACTION_BUTTONS:
-                        action_matches = _buttons(ai_page, action_label)
-                        _check(len(action_matches) == 1,
-                               "UNAUTHORIZED", "ACTION_BUTTON_NOT_UNIQUE")
-                        _check(str(action_matches[0].cget("state")) == "disabled",
-                               "UNAUTHORIZED", "ACTION_BUTTON_ENABLED_WITHOUT_SCOPE")
+                    # OpenAI-Codex_SourceCode03: verify the default page before the isolated review.
+                    check_ai_coming_soon(root)
                     enter_phase(root, _DriverPhase.AI_REQUEST_REVIEW)
                     try:
                         check_ai_request_review(root, review_client_type)
@@ -2206,17 +2206,6 @@ def _run_ui(runner_temp: Path, source_root: Path, budget: _UiBudget) -> int:
                         raise _CheckFailure(
                             error.stage, error.code, _last_traceback_line(error.__traceback__),
                         ) from None
-                    configure_matches = _buttons(ai_page, "Configure AI…")
-                    _check(len(configure_matches) == 1,
-                           "PROVIDER_DIALOG", "CONFIGURE_BUTTON_NOT_UNIQUE")
-                    enter_phase(root, _DriverPhase.PROVIDER_DIALOG)
-                    configure_matches[0].invoke()
-                    root.update_idletasks()
-                    _check(state["failure"] is None,
-                           "PROVIDER_DIALOG", "CONFIGURE_CALLBACK_ERROR")
-                    _check_provider_dialog(
-                        root, state, ai_assist, scope_preview, ollama_local, tk, patch,
-                    )
 
             enter_phase(root, _DriverPhase.HOME_RETURN)
             open_navigation(root, navigation["Home"])

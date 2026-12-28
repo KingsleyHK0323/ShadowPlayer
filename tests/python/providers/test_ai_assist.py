@@ -109,6 +109,42 @@ class MultimodalClient(_MultimodalClient):
         return super().inspect(*args, **kwargs)
 
 
+class DisabledAITransportTests(unittest.TestCase):
+    # OpenAI-Codex_SourceCode02: Prepared data remains readable without a real send.
+    def test_default_chat_is_blocked_without_opening_transport(self):
+        from shadowplayer_worker.providers import AI_ASSIST_AVAILABLE
+
+        self.assertIs(AI_ASSIST_AVAILABLE, False)
+        providers = ("deepseek", "anthropic", "openai", "openrouter", "moonshot",
+                     "ollama_cloud", "ollama_local", "custom")
+        for provider in providers:
+            with self.subTest(provider=provider):
+                mode, endpoint = PROVIDER_DEFAULTS[provider]
+                config = ProviderConfig(
+                    mode, endpoint, "offline:latest" if provider == "ollama_local" else "offline",
+                    api_key="synthetic-offline-key" if mode == "cloud" else "", provider=provider,
+                )
+                transport, verifier = Mock(), Mock()
+                authorize, preflight = Mock(return_value=True), Mock(return_value=True)
+                with patch("shadowplayer_worker.providers.ai_assist.build_opener",
+                           return_value=Mock(open=transport)):
+                    client = _MultimodalClient(config, local_verifier=verifier)
+                context = {"dx": 0, "dy": 1}
+                prepared = client.prepare_request(None, context)
+                self.assertFalse(prepared.preview()["image_sent"])
+                with self.assertRaisesRegex(ProviderError, "AI assist is not available"):
+                    client.inspect(
+                        None, context, confirmed=True, prepared_request=prepared,
+                        authorize_send=authorize, preflight_is_current=preflight,
+                        local_expected_identity=LocalModelIdentity(config.model, "a" * 64, 1),
+                        local_expected_endpoint=endpoint,
+                    )
+                verifier.verify_model.assert_not_called()
+                transport.assert_not_called()
+                preflight.assert_not_called()
+                authorize.assert_not_called()
+
+
 class ModelSelectionTests(unittest.TestCase):
     def test_defaults_and_explicit_models_never_fall_back(self):
         providers = ("deepseek", "anthropic", "openai", "openrouter", "moonshot",
@@ -2223,6 +2259,7 @@ class OllamaLongModelTests(unittest.TestCase):
                     ledger.record(suggestion, False, "", mode=mode, model="m" * 129, provider=provider)
                 self.assertEqual(len(ledger.records), 1)
 
+    @patch("shadowplayer_worker.providers.AI_ASSIST_AVAILABLE", True)
     def test_metadata_http_rejection_stops_before_chat(self):
         endpoint = PROVIDER_DEFAULTS["ollama_local"][1]
         model = "model:latest"
@@ -2253,6 +2290,7 @@ class OllamaLongModelTests(unittest.TestCase):
         chat.assert_not_called()
 
 
+@patch("shadowplayer_worker.providers.AI_ASSIST_AVAILABLE", True)
 class OllamaLocalChatHttpTests(unittest.TestCase):
     # OpenAI-Codex_SourceCode03: use the default adapter path with an offline opener.
     def setUp(self):

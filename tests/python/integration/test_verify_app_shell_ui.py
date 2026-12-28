@@ -238,6 +238,8 @@ class TestHomeStepsFocusDiagnostics(unittest.TestCase):
 
     def test_known_focus_targets_remain_distinguishable_at_the_same_source_line(self):
         for target, expected in (
+            ("ai_coming_soon_teach", "ACTION_FOCUS_MISMATCH_AI_COMING_SOON_TEACH"),  # OpenAI-Codex_SourceCode03
+            ("monitor_auto_follow", "ACTION_FOCUS_MISMATCH_MONITOR_AUTO_FOLLOW"),  # OpenAI-Codex_SourceCode03
             ("ai_open_game_monitor", "ACTION_FOCUS_MISMATCH_AI_OPEN_GAME_MONITOR"),
             ("MONITOR_SOURCE_PICKER", "ACTION_FOCUS_MISMATCH_MONITOR_SOURCE_PICKER"),
             ("monitor_configure_ai", "ACTION_FOCUS_MISMATCH_MONITOR_CONFIGURE_AI"),

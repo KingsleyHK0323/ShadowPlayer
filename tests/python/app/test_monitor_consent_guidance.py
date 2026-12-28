@@ -121,6 +121,21 @@ def _bounds_widget(bounds, offset):
 
 
 class MonitorConsentGuidanceTests(unittest.TestCase):
+    # OpenAI-Codex_SourceCode05: keep capture consent separate from unavailable AI.
+    def test_unavailable_ai_copy_preserves_capture_warnings(self):
+        from shadowplayer_worker.app import monitor_ui
+
+        messages = ("AI assist is unavailable. No local or cloud model requests are sent.", "AI assist is unavailable. No local or cloud model requests are sent.", "AI 輔助尚未開放，不會傳送本機或雲端模型要求。", "AI 輔助尚未開放，不會傳送本機或雲端模型請求。", "AI 辅助暂未开放，不会发送本地或云端模型请求。")
+        hints = ("Review the retained frame locally. Masks are optional. AI assist is unavailable. No local or cloud model requests are sent.", "Review the retained frame locally. Masks are optional. AI assist is unavailable. No local or cloud model requests are sent.", "請在本機檢視保留的畫格。遮罩為選用。AI 輔助尚未開放，不會傳送本機或雲端模型要求。", "請在本機檢視保留的影格。遮罩為選用。AI 輔助尚未開放，不會傳送本機或雲端模型請求。", "请在本地检查保留的画面。遮罩为可选。AI 辅助暂未开放，不会发送本地或云端模型请求。")
+        for index, code in enumerate(("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")):
+            with self.subTest(code=code):
+                self.assertEqual(monitor_ui.text("ai", code), messages[index])
+                self.assertEqual(monitor_ui.text("vision_consent_hint", code), hints[index])
+                window = monitor_ui.text("window_prompt", code, "Sample window", 42)
+                self.assertIn("Sample window", window)
+                self.assertIn("42", window)
+                self.assertTrue(window.endswith(messages[index]))
+                self.assertTrue(monitor_ui.text("region_prompt", code).endswith(messages[index]))
     def test_explicit_return_reveals_once_without_moving_focus_or_approving(self):
         root, env, navigation = _return_fixture()
         expected = env["retained_scope_snapshot"]()

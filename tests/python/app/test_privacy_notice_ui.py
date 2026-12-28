@@ -326,6 +326,30 @@ class NoticeGuidanceInteractionTests(unittest.TestCase):
     def _widget(self, widgets, kind, text):
         return next(w for w in widgets if w.kind == kind and w.options.get("text") == text)
 
+    # OpenAI-Codex_SourceCode05: preserve the full disclosure across languages.
+    def test_ai_build_notice_preserves_original_disclosure_in_each_language(self):
+        notes = {
+            "en-US": "AI assist is coming soon in this build. The following describes AI-enabled versions only. No local or cloud model requests are sent.",
+            "en-GB": "AI assist is coming soon in this build. The following describes AI-enabled versions only. No local or cloud model requests are sent.",
+            "zh-HK": "此版本的 AI 輔助即將推出。以下內容僅適用於已啟用 AI 的版本。此版本不會傳送本機或雲端模型要求。",
+            "zh-TW": "此版本的 AI 輔助即將推出。以下內容僅適用於已啟用 AI 的版本。此版本不會傳送本機或雲端模型請求。",
+            "zh-CN": "此版本的 AI 辅助即将推出。以下内容仅适用于已启用 AI 的版本。此版本不会发送本地或云端模型请求。",
+        }
+        year = 2026
+        source = notice_ui.build_disclosure_text(year)
+        legacy = next(line for line in source.splitlines()
+                      if line.startswith("AI is offline and unconfigured by default,"))
+        for code, note in notes.items():
+            with self.subTest(code=code):
+                body = notice_ui._localized_disclosure_text(year, code)
+                heading = notice_ui.language.text("OPTIONAL AI AND DATA SHARING", code)
+                lines = body.splitlines()
+                self.assertEqual(body.count(note), 1)
+                self.assertEqual(lines[lines.index(heading) + 1], note)
+                self.assertIn(notice_ui.language.text(legacy, code), body)
+                if code == "en-US":
+                    self.assertEqual(body.replace(note + chr(10), "", 1), source)
+
     def test_summary_expansion_language_and_full_disclosure(self):
         def interact(_root, widgets):
             show = self._widget(widgets, "Button", "Show full notice")

@@ -285,6 +285,8 @@ class HistoricalLocalFailureTests(unittest.TestCase):
             self.assertNotIn(self.endpoint, message)
             self.assertNotIn(self.model, message)
 
+    # OpenAI-Codex_SourceCode02: Exercise only this synthetic HTTP adapter case.
+    @patch("shadowplayer_worker.providers.AI_ASSIST_AVAILABLE", True)
     def test_show_failure_keeps_the_specific_local_diagnostic_without_authorizing_chat(self):
         # OpenAI-Codex_SourceCode02
         private_detail = "synthetic-private-metadata-detail"

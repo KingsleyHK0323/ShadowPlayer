@@ -11,6 +11,8 @@ import math
 import re
 from urllib.parse import urlsplit
 
+from shadowplayer_worker import providers as _providers
+
 
 MAX_METADATA_BYTES = 256 * 1024
 MAX_SHOW_BYTES = 4 * 1024 * 1024
@@ -280,6 +282,9 @@ def _metadata_transport_error(error: OSError | http.client.HTTPException) -> Oll
 
 
 def _http_json_transport(url: str, body: bytes | None, timeout: float, response_limit: int) -> bytes:
+    # OpenAI-Codex_SourceCode02: The default metadata transport must never query a disabled provider.
+    if _providers.AI_ASSIST_AVAILABLE is not True:
+        raise OllamaLocalError("AI assist is not available.", code=OllamaLocalErrorCode.REQUEST_INVALID)
     try:
         parsed = urlsplit(url)
         address = ipaddress.ip_address(parsed.hostname or "")

@@ -130,7 +130,8 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
     def read_permission(self, path):
         return desktop_shell.load_update_permission(path, scope_preview.APP_PREFERENCE_SCHEMA)
 
-    def bind(self, path, root, state, *, language_code="en-US"):
+    def bind(self, path, root, state, *, language_code="en-US", ai_available=True):
+        # OpenAI-Codex_SourceCode04: keep legacy AI rendering explicitly isolated.
         choice = Mock(get=Mock(return_value=state.permission is True))
         dialog = Mock()
         writer = Mock(wraps=scope_preview.save_app_preferences)
@@ -138,7 +139,9 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
         storage = Mock(get=Mock(return_value=False))
         languages = {"en-US": "English (US)"}
         ai_detail_text, ai_result_text = Mock(), Mock()
+        ai_guidance = Mock(wraps=scope_preview.ai_entry_guidance)
         env = dict(
+            AI_ASSIST_AVAILABLE=ai_available,  # OpenAI-Codex_SourceCode04.
             sys=sys, Path=Path, preferences_file=path, save_app_preferences=writer,
             linux_require_local_path=linux_storage.require_local_path,
             linux_ensure_private_directory=linux_storage.ensure_private_directory,
@@ -161,7 +164,7 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
             refresh_monitor_presentation=Mock(), show_home_panel=Mock(), dialog=dialog,
             # OpenAI-Codex_SourceCode04: supply the unconfigured AI views refreshed by Settings Save.
             ai_config=None, ai_local_model_proof=None, ai_model_selection_needed=[False],
-            ai_entry_guidance=scope_preview.ai_entry_guidance,
+            ai_entry_guidance=ai_guidance,
             ai_text=Mock(get=Mock(return_value="")), numeric_history_text=Mock(get=Mock(return_value="")),
             scene_category_history_text=Mock(get=Mock(return_value="")),
             ai_text_mode_copy=Mock(), ai_text_mode_label=Mock(winfo_manager=Mock(return_value="")),
@@ -173,7 +176,7 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
         return SimpleNamespace(
             permission=permission, save=save, mark=mark, close=close,
             choice=choice, dialog=dialog, writer=writer,
-            ai_result_views=(ai_detail_text, ai_result_text),
+            ai_result_views=(ai_detail_text, ai_result_text), ai_guidance=ai_guidance,
         )
 
     def start(self, path, *, language_code="en-US"):
@@ -208,6 +211,27 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
         self.assertIs(self.read_permission(path), remember)
         self.assertIs(json.loads(path.read_bytes())["storage_consent"], False)
         return root, state
+
+    # OpenAI-Codex_SourceCode04: saving preferences must work without refreshing AI content.
+    def test_saving_update_preferences_with_ai_unavailable(self):
+        self.assertIs(scope_preview.AI_ASSIST_AVAILABLE, False)
+        path = self.profile_path()
+        root, state = self.assert_prompts(path, remember=True)
+        self.assertTrue(state.allowed())
+        settings = self.bind(path, root, state, ai_available=False)
+        settings.choice.get.return_value = False
+        settings.mark()
+        settings.save()
+
+        settings.writer.assert_called_once()
+        settings.dialog.destroy.assert_called_once_with()
+        self.assertIs(self.read_permission(path), False)
+        self.assertFalse(state.allowed())
+        settings.ai_guidance.assert_not_called()
+        for view in settings.ai_result_views:
+            self.assertEqual(view.mock_calls, [])
+        self.service.check.assert_not_called()
+        self.network.assert_not_called()
 
     def test_accept_reopen_cancel_settings_and_revoke_before_late_offer(self):
         path = self.profile_path()

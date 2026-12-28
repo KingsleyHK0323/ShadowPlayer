@@ -160,6 +160,7 @@ class HistoricalReviewLifecycleTests(unittest.TestCase):
         holdout = object()
         scope_content = ".learning_content"
         state = _historical_callbacks(dict(
+            AI_ASSIST_AVAILABLE=True,  # OpenAI-Codex_SourceCode02: Isolated synthetic callback only.
             root=timer, monotonic=timer.monotonic, Thread=as_thread,
             Queue=Queue, Empty=Empty,
             MultimodalClient=lambda config: ai_assist.MultimodalClient(

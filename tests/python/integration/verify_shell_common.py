@@ -635,13 +635,7 @@ class _ContentSkipProbe:
                 canvas = canvas.master
             self.fail("SKIP_IMITATE_VIEWPORT", page)
         if page == "ai_assist":
-            openers = [item for item in widgets(page_body) if item.winfo_name() == "ai_open_game_monitor"]
-            if len(openers) != 1:
-                self.fail("SKIP_AI_ACTION_NOT_UNIQUE", page)
-            opener = openers[0]
-            if opener.winfo_viewable() and not opener.instate(("disabled",)):
-                return opener
-            return button(page_body, display_language.text("Configure AI…"), allow_wrap=True)
+            return check_ai_coming_soon(root)
         if visual:
             projects = [item for item in widgets(learning_tab) if item.winfo_class() == "TCombobox"
                         and item.instate(("readonly", "!disabled"))]
@@ -821,6 +815,109 @@ def check_home_steps(root, labels, step_labels=HOME_STEPS, *, check_skip_budget=
     if skip_probe.pages != set(_CONTENT_SKIP_HEADINGS):
         _content_skip_failure(root, "SKIP_PAGES_INCOMPLETE", "home")
     root._hosted_content_skip_verified = True
+
+
+# OpenAI-Codex_SourceCode03: inspect the default AI page without enabling provider controls.
+def check_ai_coming_soon(root, code=None):
+    from shadowplayer_worker.app import display_language
+
+    code = display_language.current() if code is None else code
+    if code != display_language.current():
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "AI_LANGUAGE_NOT_CURRENT", root)
+    panels = [item for item in widgets(root) if item.winfo_name() == "ai_coming_soon"
+              and item.winfo_viewable() == 1 and item.winfo_toplevel() is root]
+    if len(panels) != 1:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "AI_COMING_SOON_NOT_UNIQUE", root)
+    heading_caption = display_language.text("AI assist", code)
+    headings = [item for item in widgets(root) if item.winfo_class() == "TLabel"
+                and item.winfo_toplevel() is root and item.winfo_viewable() == 1
+                and str(item.cget("style")) == CONTENT_HEADING_STYLE
+                and _caption_matches(displayed_text(item), heading_caption)]
+    if len(headings) != 1:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "AI_HEADING_NOT_UNIQUE", root)
+    header_labels = [item for item in headings[0].master.winfo_children()
+                     if item.winfo_class() in ("Label", "TLabel") and item.winfo_viewable() == 1]
+    if header_labels != headings:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "AI_DUPLICATE_SUBTITLE", root)
+    for source in (
+        "Coming soon",
+        "AI assist is optional. Teach, Imitate and Learning data work without a local or cloud AI model.",
+    ):
+        caption = display_language.text(source, code)
+        if not caption or (code.startswith("zh-") and caption == source):
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "AI_TRANSLATION_MISSING", root)
+        labels = [item for item in widgets(panels[0]) if item.winfo_class() in ("Label", "TLabel")
+                  and item.winfo_toplevel() is root and item.winfo_viewable() == 1
+                  and _caption_matches(displayed_text(item), caption)]
+        if len(labels) != 1:
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "AI_COPY_NOT_UNIQUE", root)
+    caption = display_language.text("Open Teach", code)
+    if not caption or (code.startswith("zh-") and caption == "Open Teach"):
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "AI_TRANSLATION_MISSING", root)
+    actions = [item for item in widgets(root) if item.winfo_name() == "ai_coming_soon_teach"]
+    if (len(actions) != 1 or actions[0].winfo_class() != "TButton"
+            or actions[0].winfo_toplevel() is not root or actions[0].winfo_viewable() != 1
+            or actions[0].instate(("disabled",))
+            or not _caption_matches(displayed_text(actions[0]), caption)):
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "AI_TEACH_ACTION_UNAVAILABLE", root)
+    check_no_ai_controls(root, code)
+    return actions[0]
+
+
+def check_no_ai_controls(root, code=None):
+    from shadowplayer_worker.app import display_language
+
+    code = display_language.current() if code is None else code
+    names = {"monitor_configure_ai", "historical_configure_ai", "ai_provider", "ai_provider_dialog",
+             "ai_model", "ai_endpoint", "ai_api_key", "ai_open_game_monitor", "ai_open_mask_tools"}
+    captions = tuple(display_language.text(source, code) for source in (
+        "Configure AI…", "AI review selected scope…", "Read selected region (vision)…",
+        "Accept training label…", "Reject suggestion…",
+        "I reviewed this selected image and its blacked-out exclusions; allow one vision request",
+        "Reviewed selected image and blacked-out exclusions; allow one vision request",
+        "Review selected row with local AI…", "Adopt suggestion for comparison…", "Reject suggestion",
+    ))
+    for item in widgets(root):
+        if item.winfo_viewable() != 1:
+            continue
+        if item.winfo_name() == "ai_provider_dialog":
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "AI_CONTROL_VISIBLE", root)
+        if item.winfo_toplevel() is not root:
+            continue
+        if item.winfo_name() in names:
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "AI_CONTROL_VISIBLE", root)
+        if item.winfo_class() in ("Button", "TButton", "Checkbutton", "TCheckbutton") and any(
+                _caption_matches(displayed_text(item), caption) for caption in captions):
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "AI_CONTROL_VISIBLE", root)
+
+
+def _focus_ai_soon_action(root):
+    action = check_ai_coming_soon(root)
+    try:
+        _tab_traversal(root, stop_at=action)
+    except AssertionError:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "ACTION_NOT_REACHED_BY_TAB", root,
+                                target="ai_coming_soon_teach") from None
+    if (failure := _empty_state_action_focus_failure(root, action, "ai_coming_soon_teach")) is not None:
+        raise failure
+    return action
+
+
+def _check_ai_soon_narrow(root):
+    original_size = (root.winfo_width(), root.winfo_height())
+    original_geometry = root.geometry()
+    original_focus = root.focus_get()
+    dialogs = {item for item in root.winfo_children() if item.winfo_toplevel() is item}
+    try:
+        _resize(root, 720, 540)
+        _focus_ai_soon_action(root)
+        if {item for item in root.winfo_children() if item.winfo_toplevel() is item} != dialogs:
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "AI_TAB_OPENED_DIALOG", root)
+    finally:
+        _resize(root, *original_size, geometry=original_geometry)
+        if original_focus is not None and original_focus.winfo_viewable():
+            original_focus.focus_set()
+            _layout_update(root)
 
 
 # OpenAI-Codex_SourceCode01
@@ -1033,14 +1130,22 @@ def _check_empty_state_actions(root, labels, *, check_skip=None):
     if home_action.winfo_toplevel() is not root or not home_action.instate(("!disabled",)):
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "HOME_INITIAL_ACTION_UNAVAILABLE", root)
     activate("ai_assist")
+    action = check_ai_coming_soon(root, code)
     if check_skip is not None:
         check_skip("ai_assist")
-    monitor_action, focus_failure = _focus_empty_state_action(root, "ai_open_game_monitor", "Open Game Monitor")
-    if focus_failure is not None:
-        raise focus_failure
-    monitor_action.invoke()
-    root.update()
-    require_page("monitor", "ai_open_game_monitor")
+    _check_ai_soon_narrow(root)
+    action = _focus_ai_soon_action(root)
+    dialogs_before_ai = {item for item in root.winfo_children() if item.winfo_toplevel() is item}
+    with patch.object(EmbeddedPlayController, "start", autospec=True, return_value=False) as start_round:
+        action.invoke()
+        root.update()
+        if start_round.call_count:
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "AI_TEACH_STARTED_ROUND", root)
+    require_page("teach", "ai_coming_soon_teach")
+    if {item for item in root.winfo_children() if item.winfo_toplevel() is item} != dialogs_before_ai:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "AI_TEACH_OPENED_DIALOG", root)
+    activate("monitor")
+    check_no_ai_controls(root, code)
 
     try:
         start_preview = button(root, _shell_caption("Start preview"), allow_wrap=True)
@@ -1075,8 +1180,10 @@ def _check_empty_state_actions(root, labels, *, check_skip=None):
     if (focus_failure := _empty_state_action_focus_failure(root, picker, "MONITOR_SOURCE_PICKER")) is not None:
         raise focus_failure
 
+    # OpenAI-Codex_SourceCode03: check the remaining non-AI Monitor control.
+    check_no_ai_controls(root, code)
     _check_narrow_monitor_toolbar(root, preview[0])
-    require_page("monitor", "monitor_configure_ai")
+    require_page("monitor", "MONITOR_PREVIEW")
     if (any(not control.instate(("disabled",)) for control in (start_preview, pause_preview, stop_preview))
             or any(preview[0].type(item) == "image" for item in preview[0].find_all())):
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TAB_CHANGED_CAPTURE_SCOPE", root)
@@ -1084,9 +1191,7 @@ def _check_empty_state_actions(root, labels, *, check_skip=None):
         check_skip("monitor")
 
     activate("learning_data")
-    _, focus_failure = _focus_empty_state_action(root, "historical_configure_ai", "Configure AI…")
-    if focus_failure is not None:
-        raise focus_failure
+    check_no_ai_controls(root, code)
     # Start the next Tab walk from the selected page's navigation button.
     reveal(root, nav["learning_data"], focus=True, target="LEARNING_NAV")
     target = "learning_open_teach"
@@ -1162,16 +1267,38 @@ def _check_empty_state_actions(root, labels, *, check_skip=None):
 
 
 # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_SourceCode03: preserve the Monitor's non-AI keyboard scrolling check.
 def _check_narrow_monitor_toolbar(root, preview):
-    """Verify native Tab reveals the right-hand Monitor control without activating it."""
-    name, caption = "monitor_configure_ai", "Configure AI…"
-    control = _empty_state_action(root, name, caption)
+    from shadowplayer_worker.app import display_language
+
+    name = "monitor_auto_follow"
+    caption = display_language.text("Auto-follow log (clear to scroll manually)")
+    matches = [item for item in widgets(root) if item.winfo_class() == "TCheckbutton"
+               and item.winfo_toplevel() is root and item.winfo_viewable() == 1
+               and _caption_matches(displayed_text(item), caption)]
+    if len(matches) != 1 or matches[0].instate(("disabled",)):
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_AUTO_FOLLOW_UNAVAILABLE", root, target=name)
+    control = matches[0]
+    selected = control.instate(("selected",))
     viewport = control.master
     while viewport is not None and viewport.winfo_class() != "Canvas":
         viewport = viewport.master
     if (viewport is None or viewport.winfo_toplevel() is not root
             or not any(item is preview for item in widgets(viewport))):
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TOOLBAR_VIEWPORT_MISMATCH", root, target=name)
+
+    # Only the screen locator has no selector. The AI locator must remain unmounted.
+    locator_caption = display_language.text("Locate a result on the frame")
+    review_caption = display_language.text("AI REVIEW")
+    for item in widgets(viewport):
+        if item.winfo_toplevel() is not root or item.winfo_viewable() != 1:
+            continue
+        if item.winfo_class() in ("Label", "TLabel") and _caption_matches(displayed_text(item), review_caption):
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_AI_REVIEW_VISIBLE", root, target=name)
+        if (item.winfo_class() == "TLabelframe"
+                and _caption_matches(str(item.cget("text")), locator_caption)
+                and any(child.winfo_class() == "TCombobox" for child in item.winfo_children())):
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_AI_LOCATOR_VISIBLE", root, target=name)
 
     original_size = (root.winfo_width(), root.winfo_height())
     original_geometry = root.geometry()
@@ -1188,21 +1315,23 @@ def _check_narrow_monitor_toolbar(root, preview):
         viewport.xview_moveto(0.0)
         _layout_update(root)
         bounds = _relative_bounds(control, viewport)
-        if root.focus_get() is not preceding or viewport.xview()[0] != 0.0 or bounds[0] < bounds[4]:
+        inset = _canvas_inset(viewport)
+        if (root.focus_get() is not preceding or viewport.xview()[0] != 0.0
+                or bounds[0] < inset or bounds[0] + bounds[2] <= bounds[4] - inset):
             raise ShellCheckFailure(
                 "SHELL_EMPTY_STATE", "MONITOR_TOOLBAR_NOT_OFFSCREEN_AT_LEFT_EDGE",
                 root, target=name, geometry=bounds,
             )
         preceding.event_generate("<KeyPress-Tab>", when="tail")
         _layout_update(root)
-        if (focus_failure := _empty_state_action_focus_failure(root, control, name)) is not None:
-            raise focus_failure
+        if (failure := _empty_state_action_focus_failure(root, control, name)) is not None:
+            raise failure
         if viewport.xview()[0] <= 0.0:
             raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TOOLBAR_DID_NOT_SCROLL", root, target=name)
-        dialogs = {item for item in root.winfo_children() if item.winfo_toplevel() is item}
-        if dialogs != original_dialogs:
+        if {item for item in root.winfo_children() if item.winfo_toplevel() is item} != original_dialogs:
             raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TAB_OPENED_DIALOG", root, target=name)
-        _check_provider_keyboard_dialog(root, control, original_dialogs)
+        if control.instate(("selected",)) != selected:
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_AUTO_FOLLOW_CHANGED", root, target=name)
     finally:
         _resize(root, *original_size, geometry=original_geometry)
         if original_focus is not None and original_focus.winfo_viewable():
@@ -1211,7 +1340,7 @@ def _check_narrow_monitor_toolbar(root, preview):
         viewport.xview_moveto(original_view[0])
         viewport.yview_moveto(original_view[1])
         _layout_update(root)
-    if (root.focus_get() is not original_focus
+    if (root.focus_get() is not original_focus or control.instate(("selected",)) != selected
             or abs(viewport.xview()[0] - original_view[0]) > 0.01
             or abs(viewport.yview()[0] - original_view[1]) > 0.01):
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TOOLBAR_STATE_NOT_RESTORED", root, target=name)

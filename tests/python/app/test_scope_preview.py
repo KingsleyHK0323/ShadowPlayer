@@ -3916,6 +3916,7 @@ class ScopeTests(unittest.TestCase):
         workspace, visual_tab = "workspace", "visual"
         tabs = Mock(select=Mock(return_value=workspace))
         env = dict(
+            AI_ASSIST_AVAILABLE=True,  # OpenAI-Codex_SourceCode04: isolate legacy focus order.
             root=root, tk=tk, ttk=SimpleNamespace(Widget=type("TtkWidget", (), {})),
             desktop_shell=shell, content_headings=headings, monitor_scroll_canvas=monitor_viewport,
             active_page="home", frame_search_shutdown=False, close_confirmation_active=[False],
@@ -4982,6 +4983,7 @@ class ScopeTests(unittest.TestCase):
         scene = Mock(get=Mock(return_value="Original scene history"))
         translate = Mock(side_effect=lambda source: "translated " + source)
         env = dict(
+            AI_ASSIST_AVAILABLE=True,  # OpenAI-Codex_SourceCode04: isolated legacy AI guidance.
             ai_text=text, ai_config=None, ai_local_model_proof=None, ai_model_selection_needed=[False],
             ai_detail_text=detail, ai_result_text=monitor_result, ai_response_heading=heading,
             ai_text_mode_copy=toolbar_copy, ai_text_mode_label=label,
@@ -5086,6 +5088,7 @@ class ScopeTests(unittest.TestCase):
         captions = {"en-US": "Review the current frame for consent.", "zh-HK": "檢視目前畫面後再同意。"}
         translator = Mock(side_effect=lambda _key, code: captions[code])
         env = dict(
+            AI_ASSIST_AVAILABLE=True,  # OpenAI-Codex_SourceCode04: isolated legacy consent guidance.
             ttk=SimpleNamespace(Label=Mock(return_value=probe)),
             monitor_ui=SimpleNamespace(text=translator), language=SimpleNamespace(current=lambda: locale[0]),
             monitor_vision_consent_copy=copy, monitor_vision_consent_label=label,
@@ -5157,6 +5160,7 @@ class ScopeTests(unittest.TestCase):
                 button = Mock(winfo_manager=Mock(return_value=""))
                 toolbar = object()
                 env = dict(
+                    AI_ASSIST_AVAILABLE=True,  # OpenAI-Codex_SourceCode04: isolated legacy guidance.
                     frame=SimpleNamespace(width=480, height=300), source_rect=(0, 0, 480, 300),
                     source_size=(480, 300), source_label="Synthetic", frame_timestamp=None, photo=None,
                     mask_mode=False, crop_mode=False, active_page="ai_assist", preview_running=False,
@@ -9152,6 +9156,7 @@ class ScopeTests(unittest.TestCase):
         )
         namespace = vars(scope_module).copy()
         namespace.update(
+            AI_ASSIST_AVAILABLE=True,  # OpenAI-Codex_SourceCode04: isolated legacy AI path.
             Queue=Queue, Empty=Empty, SimpleNamespace=SimpleNamespace,
             Epoch=Epoch, Value=Value, examples=examples,
             selected_ids=selected_ids,
@@ -9322,6 +9327,7 @@ class ScopeTests(unittest.TestCase):
                    "            historical_binding_is_current, state)\n")
         env = vars(scope_module).copy()
         env.update(
+            AI_ASSIST_AVAILABLE=True,  # OpenAI-Codex_SourceCode04: isolated legacy AI path.
             Queue=Queue, ReviewEpoch=ReviewEpoch, root=root, model=model, dataset=dataset, examples=examples,
             stale_permit=stale_permit, stale_mailbox=stale_mailbox, ai_send_gate=send_gate,
             historical_review_status=historical_status, historical_suggestion_text=Mock(),
@@ -10696,6 +10702,7 @@ class ScopeTests(unittest.TestCase):
                     )
                     env = dict(vars(scope_module))
                     env.update(
+                        AI_ASSIST_AVAILABLE=True,  # OpenAI-Codex_SourceCode04: isolated legacy AI path.
                                                 ProviderError=ProviderError, REVIEW_ERROR=REVIEW_ERROR, RequestReviewError=RequestReviewError,
                         build_request_review=build_request_review, prepare_masked_png=prepare_masked_png,
                         Image=Image, ai_signal_binding=None,
@@ -10928,6 +10935,7 @@ class ScopeTests(unittest.TestCase):
         add_label = Mock()
         env = dict(vars(scope_module))
         env.update(
+            AI_ASSIST_AVAILABLE=True,  # OpenAI-Codex_SourceCode04: isolated legacy AI path.
             ScopeMaskIntersectionError=ScopeMaskIntersectionError, verify_scope_reading=verify_scope_reading,
             verify_signal_review_evidence=verify_signal_review_evidence,
             review_scope_reading_scene=review_scope_reading_scene,
@@ -11414,6 +11422,7 @@ class ScopeTests(unittest.TestCase):
 
         fake_ttk = SimpleNamespace(Frame=Widget, Label=Widget, Combobox=Widget, Entry=Widget, Button=Widget)
         env = dict(
+            AI_ASSIST_AVAILABLE=True,  # OpenAI-Codex_SourceCode04: isolated legacy AI path.
             tk=SimpleNamespace(Toplevel=Widget, StringVar=FakeVar, TclError=RuntimeError), ttk=fake_ttk,
             root=object(), PROVIDER_LABELS=PROVIDER_LABELS, OPENROUTER_FREE_LABEL=OPENROUTER_FREE_LABEL,
             ProviderConfig=ProviderConfig, ProviderError=ProviderError, provider_defaults=provider_defaults,
@@ -11712,6 +11721,7 @@ class ScopeTests(unittest.TestCase):
         fake_root = FakeRoot()
         fake_client = FakeMetadataClient()
         env = dict(
+            AI_ASSIST_AVAILABLE=True,  # OpenAI-Codex_SourceCode04: isolated legacy AI path.
             tk=SimpleNamespace(Toplevel=Widget, StringVar=FakeVar, TclError=RuntimeError),
             ttk=SimpleNamespace(Frame=Widget, Label=Widget, Combobox=Widget,
                                 Entry=Widget, Button=Widget),
@@ -15647,6 +15657,7 @@ class HistoricalPairedComparisonDisplayCallbackTests(unittest.TestCase):
         )
 
         namespace = {
+            "AI_ASSIST_AVAILABLE": True,  # OpenAI-Codex_SourceCode04: isolated legacy AI path.
             "Queue": Queue,
             "Empty": Empty,
             "SimpleNamespace": SimpleNamespace,

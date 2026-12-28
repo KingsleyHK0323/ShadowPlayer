@@ -559,7 +559,7 @@ def _check_linux_update_choices(root, reveal):
 def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from verify_shell_common import (
-        SELECTED_STYLE, ShellCheckFailure, check_ai_request_review, check_home_steps,
+        SELECTED_STYLE, ShellCheckFailure, check_ai_coming_soon, check_no_ai_controls, check_ai_request_review, check_home_steps,
         check_shell_layout, check_update_refusal, declined_update_checks, displayed_text,
         check_located_action_review,
         check_search_area_picker,
@@ -896,6 +896,9 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                          "NAVIGATION", "PAGE_SELECTION_MISMATCH")
                 state["page_trace"].append(label)
 
+                # OpenAI-Codex_SourceCode03: retain the non-AI page checks on both hosts.
+                if label in ("Game Monitor", "Learning data"):
+                    check_no_ai_controls(root)
                 if label == "Game Monitor":
                     monitor_page = _page_from_title(root, "Game Monitor")
                     allow_matches = _buttons(monitor_page, "Allow selected window")
@@ -949,19 +952,8 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
                              "IMITATE", "IMITATE_ENABLED_WITHOUT_READY_POLICY")
 
                 if label == "AI assist":
-                    ai_page = _page_from_title(root, "AI assist")
-                    for action_label in UNAUTHORIZED_AI_ACTIONS:
-                        action_matches = _buttons(ai_page, action_label)
-                        _require(len(action_matches) == 1,
-                                 "AI_SCOPE", "UNAUTHORIZED_ACTION_NOT_UNIQUE")
-                        _require(str(action_matches[0].cget("state")) == "disabled",
-                                 "AI_SCOPE", "UNAUTHORIZED_ACTION_ENABLED")
-                    _require(_callback_value(
-                        ai_page,
-                        "No selected scope. Return to Game Monitor and explicitly allow one window or choose one display region.",
-                    ),
-                        "AI_SCOPE", "NO_SCOPE_STATE_NOT_VISIBLE",
-                    )
+                    # OpenAI-Codex_SourceCode03: provider review remains isolated from the default page.
+                    check_ai_coming_soon(root)
                     state["callback_phase"] = _CallbackPhase.AI_REQUEST_REVIEW
                     try:
                         check_ai_request_review(root, review_client_type)
