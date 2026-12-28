@@ -1,7 +1,8 @@
 //! Masked frame-difference grid counts for ShadowPlayer.
 //! OpenAI-Codex_SourceCode01
+//! OpenAI-Codex_grid_refinement
 
-use std::mem::{align_of, size_of};
+use std::mem::{align_of, size_of, MaybeUninit};
 use std::slice;
 
 const MAX_AXIS: u32 = 8192;
@@ -36,7 +37,7 @@ fn count_cells(
     rows: usize,
     cols: usize,
     threshold: u32,
-    output: &mut [u64],
+    output: &mut [MaybeUninit<u64>],
 ) {
     for row in 0..rows {
         let top = row * height / rows;
@@ -62,9 +63,9 @@ fn count_cells(
                 }
             }
             let offset = (row * cols + col) * 3;
-            output[offset] = visible_count;
-            output[offset + 1] = changed_count;
-            output[offset + 2] = intensity_sum;
+            output[offset].write(visible_count);
+            output[offset + 1].write(changed_count);
+            output[offset + 2].write(intensity_sum);
         }
     }
 }
@@ -145,14 +146,10 @@ pub unsafe extern "C" fn sp_grid_count_v1(
         return INVALID;
     }
 
-    // SAFETY: The caller supplies an exclusive, aligned writable output range.
-    // Initialize it without reading potentially uninitialized u64 values.
-    for index in 0..out_len {
-        unsafe { out.add(index).write(0) };
-    }
-    // SAFETY: All elements are now initialized and the range is disjoint from
-    // both shared inputs. The slice is used only during this call.
-    let output = unsafe { slice::from_raw_parts_mut(out, out_len) };
+    // SAFETY: The caller supplies an exclusive, aligned writable output range,
+    // disjoint from both inputs. MaybeUninit has the same layout as u64 and
+    // permits uninitialized storage. count_cells writes every element once.
+    let output = unsafe { slice::from_raw_parts_mut(out.cast::<MaybeUninit<u64>>(), out_len) };
     count_cells(delta, visible, width, height, rows, cols, threshold, output);
     0
 }
@@ -224,6 +221,26 @@ mod tests {
         // SAFETY: A successful call initializes every output element.
         let result = unsafe { [output[0].assume_init(), output[1].assume_init(), output[2].assume_init()] };
         assert_eq!(result, [2, 1, 13]);
+    }
+
+    #[test]
+    fn overwrites_every_cell_including_empty_cells() {
+        let delta: Vec<u8> = (1..=15).collect();
+        for visible in [
+            [0_u8; 15],
+            [255_u8; 15],
+            [255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255],
+        ] {
+            let mut output = [u64::MAX; 18];
+            let status = unsafe {
+                sp_grid_count_v1(
+                    delta.as_ptr(), 15, visible.as_ptr(), 15, 5, 3, 2, 3, 7,
+                    output.as_mut_ptr(), output.len(),
+                )
+            };
+            assert_eq!(status, 0);
+            assert_eq!(output.as_slice(), reference(&delta, &visible, 5, 3, 2, 3, 7).as_slice());
+        }
     }
 
     #[test]

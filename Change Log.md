@@ -4,6 +4,7 @@
 
 The planned tag is `Snapshot-v1.0.2`. The published Windows x64 Snapshot remains v1.0.1. The candidate checks below remain part of acceptance. Real devices, external games and live models require separate verification.
 
+- Write each Rust grid output statistic directly into caller-provided storage after validation, removing the redundant zeroing pass. Add a multi-cell sentinel-output regression. <!-- OpenAI-Codex_grid_refinement -->
 - Add a dependency-free Rust frame-grid core and Python bridge for masked difference statistics. Keep original images, persistent records, models and permissions outside the native core.
 - Align direct imports and first-load handling, and distinguish full-summary timing from whole-process memory in the separate default and masked benchmark cases. <!-- OpenAI-Codex_SourceCode02 -->
 - Limit **Analyze Signal Catch** to a retained 480×300 masked snapshot, with source rechecks, cancellation and stale-result rejection; one frame does not advance history or use the Rust grid. <!-- OpenAI-Codex_SourceCode02 -->

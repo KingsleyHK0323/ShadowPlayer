@@ -166,6 +166,7 @@ The next candidate is **Snapshot Version 1.0.2**, with planned tag `Snapshot-v1.
 The unreleased candidate adds a dependency-free Rust core and Python bridge for masked difference-grid statistics.
 After authorized preprocessing, the native core receives difference and visibility bytes, never original images.
 It keeps no persistent records.
+The core writes each output statistic directly after validating all inputs; callers may provide uninitialized output storage. <!-- OpenAI-Codex_grid_refinement -->
 Python/Tk, AI and permission handling retain their existing roles.
 Windows window and region capture and Linux X11 often return opaque RGB. For exact Pillow Images in RGB mode with no metadata, summaries apply the same black masks to an independent copy. Images with metadata or color keys, transparent images and palettes retain the existing path.
 Partially transparent RGBA frames are composited onto black without serializing and reopening the full image. The AI PNG path and the two single-channel inputs to Rust remain unchanged. <!-- OpenAI-Codex_SourceCode03 -->
