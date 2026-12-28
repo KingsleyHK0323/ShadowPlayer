@@ -63,6 +63,7 @@ pub struct Workspace {
     draft: String,
     session_valid: bool,
     trained: Option<Value>,
+    trained_sources: Option<Value>,
     loaded: Option<Value>,
     loaded_origin: Option<ZipOrigin>,
     handoff_origin: Option<ZipOrigin>,
@@ -72,6 +73,59 @@ pub struct Workspace {
 fn string_model(values: &[String]) -> slint::ModelRc<slint::SharedString> {
     let values: Vec<slint::SharedString> = values.iter().map(|s| s.as_str().into()).collect();
     Rc::new(slint::VecModel::from(values)).into()
+}
+
+fn step_action(lang: i32, action: &str) -> Option<slint::SharedString> {
+    let (us, gb, hk, tw, cn) = match action {
+        "database_row_insert" => ("Added database row", "Added database row", "已新增資料庫記錄", "已新增資料庫記錄", "已添加数据库记录"),
+        "database_row_update" => ("Updated database row", "Updated database row", "已更新資料庫記錄", "已更新資料庫記錄", "已更新数据库记录"),
+        "database_row_delete" => ("Removed database row", "Removed database row", "已移除資料庫記錄", "已移除資料庫記錄", "已移除数据库记录"),
+        "database_import_json" => ("Imported JSON or JSONL records", "Imported JSON or JSONL records", "已匯入 JSON 或 JSONL 記錄", "已匯入 JSON 或 JSONL 記錄", "已导入 JSON 或 JSONL 记录"),
+        "database_export_jsonl" => ("Exported JSONL copy", "Exported JSONL copy", "已匯出 JSONL 副本", "已匯出 JSONL 副本", "已导出 JSONL 副本"),
+        "save_text" => ("Saved learning-data file", "Saved learning-data file", "已儲存學習資料檔案", "已儲存學習資料檔案", "已保存学习数据文件"),
+        "format_draft" => ("Formatted draft", "Formatted draft", "已格式化草稿", "已格式化草稿", "已格式化草稿"),
+        "undo_draft" => ("Undid draft edit", "Undid draft edit", "已復原草稿編輯", "已復原草稿編輯", "已撤销草稿编辑"),
+        "redo_draft" => ("Redid draft edit", "Redid draft edit", "已重做草稿編輯", "已重做草稿編輯", "已重做草稿编辑"),
+        "rename_item" => ("Renamed workspace item", "Renamed workspace item", "已重新命名工作區項目", "已重新命名工作區項目", "已重命名工作区项目"),
+        "move_items" => ("Moved workspace items", "Moved workspace items", "已移動工作區項目", "已移動工作區項目", "已移动工作区项目"),
+        "import_items" => ("Imported copies", "Imported copies", "已匯入副本", "已匯入副本", "已导入副本"),
+        "export_items" => ("Exported copies", "Exported copies", "已匯出副本", "已匯出副本", "已导出副本"),
+        "move_to_recovery" => ("Moved items to recovery", "Moved items to recovery", "已移至復原區", "已移至復原區", "已移至恢复区"),
+        "restore_recovery_item" => ("Restored recovery item", "Restored recovery item", "已還原復原區項目", "已還原復原區項目", "已恢复恢复区项目"),
+        "undo_recovery_batch" => ("Restored recovery batch", "Restored recovery batch", "已還原整批項目", "已還原整批項目", "已恢复整批项目"),
+        "create_file" => ("Created learning-data file", "Created learning-data file", "已建立學習資料檔案", "已建立學習資料檔案", "已创建学习数据文件"),
+        "create_folder" => ("Created folder", "Created folder", "已建立資料夾", "已建立資料夾", "已创建文件夹"),
+        "create_game_folder" => ("Created game folder", "Created game folder", "已建立遊戲資料夾", "已建立遊戲資料夾", "已创建游戏文件夹"),
+        "edit_draft" => ("Edited draft", "Edited draft", "已編輯草稿", "已編輯草稿", "已编辑草稿"),
+        "create_database" => ("Created SQLite database", "Created SQLite database", "已建立 SQLite 資料庫", "已建立 SQLite 資料庫", "已创建 SQLite 数据库"),
+        "connect_game_folder" => ("Connected game folder", "Connected game folder", "已連接遊戲資料夾", "已連接遊戲資料夾", "已连接游戏文件夹"),
+        _ => return None,
+    };
+    Some(tr(lang, us, gb, hk, tw, cn))
+}
+
+fn step_text(lang: i32, raw: &str) -> String {
+    let unknown = || tr(lang, "Unrecognized step", "Unrecognised step",
+        "無法辨識的步驟", "無法辨識的步驟", "无法识别的步骤").to_string();
+    let Some((number, rest)) = raw.split_once(": ") else { return unknown() };
+    if number.is_empty() || number.starts_with('0') || !number.bytes().all(|b| b.is_ascii_digit())
+        || number.parse::<u64>().is_err()
+    {
+        return unknown();
+    }
+    let Some((action, rest)) = rest.split_once(" | ") else { return unknown() };
+    // The target may itself contain the separator. Only the final field is the scope.
+    let Some((target, scope)) = rest.rsplit_once(" | ") else { return unknown() };
+    if target.is_empty() || target.chars().count() > 160 || target.chars().any(char::is_control) {
+        return unknown();
+    }
+    let Some(action) = step_action(lang, action) else { return unknown() };
+    let scope = match scope {
+        "draft" => tr(lang, "Draft", "Draft", "草稿", "草稿", "草稿"),
+        "saved" => tr(lang, "Saved", "Saved", "已儲存", "已儲存", "已保存"),
+        _ => return unknown(),
+    };
+    format!("{number} · {action} · {target} · {scope}")
 }
 
 fn valid_index(index: i32, len: usize) -> bool {
@@ -139,6 +193,58 @@ fn valid_rows(rows: &Value) -> bool {
     diverse
 }
 
+fn valid_demonstration(rows: &Value, sources: &Value) -> bool {
+    if !valid_rows(rows) {
+        return false;
+    }
+    let (Some(rows), Some(sources)) = (rows.as_array(), sources.as_array()) else { return false };
+    if rows.len() != sources.len() || rows[0][0].as_f64() != Some(0.0) {
+        return false;
+    }
+    rows.iter().zip(sources).all(|(row, source)| {
+        row[0].as_f64().is_some_and(|time| time >= 0.0) && match source.as_str() {
+            Some("manual_keyboard" | "manual_pointer") => row[3].is_i64(),
+            Some("manual_game_controller") => row[3].is_f64(),
+            Some("unknown") => row[3].is_i64() || row[3].is_f64(),
+            _ => false,
+        }
+    })
+}
+
+// A reply must still refer to the same selected database before its draft can be reset.
+fn record_result(op: &str, previous: Option<&Snapshot>, next: &Snapshot) -> Option<bool> {
+    if !matches!(op, "record-create" | "record-save" | "record-delete") {
+        return None;
+    }
+    let old = previous?;
+    if old.root_index < 0 || old.file_index < 0 || next.root_index < 0 || next.file_index < 0
+        || old.workspace_path.is_empty() || old.file_name.is_empty()
+        || old.workspace_path != next.workspace_path || old.file_name != next.file_name
+        || next.warning.as_deref().is_some_and(|warning| warning != "step_unavailable")
+        || (next.changed && op != "record-delete" && next.record_index < 0)
+        || (next.changed && op == "record-delete" && next.record_index != -1)
+    {
+        return None;
+    }
+    Some(next.changed)
+}
+
+fn reset_record_draft(ui: &DeskWindow) {
+    let desk = ui.global::<Desk>();
+    desk.set_record_dirty(false);
+    desk.set_record_reset(desk.get_record_reset().wrapping_add(1));
+}
+
+fn record_draft_blocked(ui: &DeskWindow) {
+    let lang = ui.global::<Desk>().get_lang();
+    set_status(ui, true, tr(lang,
+        "Save or discard the current record draft before changing the workspace selection.",
+        "Save or discard the current record draft before changing the workspace selection.",
+        "切換工作區選取項目前，請先儲存或捨棄目前的記錄草稿。",
+        "切換工作區選取項目前，請先儲存或捨棄目前的記錄草稿。",
+        "切换工作区所选项目前，请先保存或放弃当前记录草稿。"));
+}
+
 fn valid_digest(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
@@ -197,7 +303,7 @@ fn relative_json(value: &str) -> bool {
 fn operation(op: &str) -> bool {
     matches!(op, "root-open" | "root-create" | "root-switch" | "files" | "file-open"
         | "new-json" | "save" | "trash" | "restore" | "db" | "db-page" | "record"
-        | "record-create" | "record-save" | "record-delete" | "load" | "export")
+        | "record-create" | "record-save" | "record-delete" | "record-discard" | "load" | "export")
 }
 
 fn valid_value(op: &str, value: &str) -> bool {
@@ -213,6 +319,18 @@ fn valid_value(op: &str, value: &str) -> bool {
             value.len() <= MAX_DOCUMENT && (op == "save" || !value.is_empty()),
         _ => value.is_empty(),
     }
+}
+
+fn record_discard_ready(busy: bool, record_dirty: bool, value: &str) -> bool {
+    !busy && record_dirty && value.is_empty()
+}
+
+fn record_action_with_draft(op: &str) -> bool {
+    matches!(op, "record-create" | "record-save")
+}
+
+fn prompt_matches(prompt: Option<&(String, String)>, op: &str, value: &str) -> bool {
+    prompt.is_some_and(|(pending_op, pending_value)| pending_op == op && pending_value == value)
 }
 
 fn needs_confirmation(op: &str, dirty: bool) -> bool {
@@ -256,6 +374,7 @@ fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
         "restore" => tr(lang, "Confirm restoration", "Confirm restoration", "確認還原", "確認還原", "确认还原"),
         "load" => tr(lang, "Load the validated base model?", "Load the validated base model?", "要載入已驗證的基礎模型嗎？", "要載入已驗證的基礎模型嗎？", "要载入已验证的基础模型吗？"),
         "export" => tr(lang, "Confirm local ZIP export", "Confirm local ZIP export", "確認匯出本機 ZIP", "確認匯出本機 ZIP", "确认导出本地 ZIP"),
+        "record-discard" => tr(lang, "Discard record draft?", "Discard record draft?", "要捨棄記錄草稿嗎？", "要捨棄記錄草稿嗎？", "要放弃记录草稿吗？"),
         _ => tr(lang, "Discard unsaved changes?", "Discard unsaved changes?", "要捨棄未儲存的變更嗎？", "要捨棄未儲存的變更嗎？", "要放弃未保存的更改吗？"),
     };
     let detail = match op {
@@ -266,6 +385,11 @@ fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
             "在所选位置创建新项目，现有项目会保留。"),
         "save" => tr(lang, "The selected document will be written. A recovery copy is retained by the workspace service.", "The selected document will be written. A recovery copy is retained by the workspace service.", "將寫入所選文件。工作區服務會保留復原副本。", "將寫入所選文件。工作區服務會保留復原副本。", "将写入所选文档。工作区服务会保留恢复副本。"),
         "record-save" => tr(lang, "The selected database record will be updated.", "The selected database record will be updated.", "將更新所選資料庫記錄。", "將更新所選資料庫記錄。", "将更新所选数据库记录。"),
+        "record-discard" => tr(lang,
+            "Only the record draft will be discarded. The document draft is kept.",
+            "Only the record draft will be discarded. The document draft is kept.",
+            "只會捨棄記錄草稿，文件草稿會保留。", "只會捨棄記錄草稿，文件草稿會保留。",
+            "只会放弃记录草稿，文档草稿会保留。"),
         "trash" => tr(lang, "Move the selected file to workspace trash.", "Move the selected file to workspace bin.", "將所選檔案移至工作區回收筒。", "將所選檔案移至工作區垃圾桶。", "将所选文件移至工作区回收站。"),
         "record-delete" => tr(lang, "Remove the selected database record; a recovery copy is retained.", "Remove the selected database record; a recovery copy is retained.", "將移除所選資料庫記錄，並保留復原副本。", "將移除所選資料庫記錄，並保留復原副本。", "将移除所选数据库记录，并保留恢复副本。"),
         "restore" => tr(lang, "Restore the most recent eligible item from workspace trash.", "Restore the most recent eligible item from the workspace bin.", "從工作區回收筒還原最近可還原的項目。", "從工作區垃圾桶還原最近可還原的項目。", "从工作区回收站恢复最近可恢复的项目。"),
@@ -324,6 +448,16 @@ impl Workspace {
         self.snapshot.as_ref().is_some_and(|s| self.draft != s.document)
     }
 
+    /// Refresh only the visible Steps after the display language changes.
+    pub fn refresh_language(&self, ui: &DeskWindow) {
+        if let Some(snapshot) = self.snapshot.as_ref() {
+            let desk = ui.global::<Desk>();
+            let lang = desk.get_lang();
+            let labels: Vec<String> = snapshot.steps.iter().map(|raw| step_text(lang, raw)).collect();
+            desk.set_steps(string_model(&labels));
+        }
+    }
+
     fn publish(&self, ui: &DeskWindow) {
         let Some(s) = self.snapshot.as_ref() else { return };
         let desk = ui.global::<Desk>();
@@ -333,7 +467,7 @@ impl Workspace {
         desk.set_file_index(s.file_index);
         desk.set_file_name(s.file_name.as_str().into());
         desk.set_document(self.draft.as_str().into());
-        desk.set_steps(string_model(&s.steps));
+        self.refresh_language(ui);
         desk.set_records(string_model(&s.records));
         desk.set_record_index(s.record_index);
         desk.set_record_page(s.record_page);
@@ -385,10 +519,29 @@ impl Workspace {
             }
             return true;
         }
+        if op == "record-discard" {
+            let record_dirty = ui.global::<Desk>().get_record_dirty();
+            if !record_discard_ready(self.busy(), record_dirty, value) {
+                self.prompt = None;
+                refused(ui);
+            } else if confirmed {
+                if !prompt_matches(self.prompt.take().as_ref(), op, value) {
+                    refused(ui);
+                    return true;
+                }
+                ui.global::<Desk>().set_confirming(false);
+                reset_record_draft(ui);
+            } else {
+                self.prompt = Some((op.to_owned(), value.to_owned()));
+                prompt_for(ui, op, value, false);
+            }
+            return true;
+        }
         if op == "discard" {
+            let record_dirty = ui.global::<Desk>().get_record_dirty();
             if !value.is_empty() || self.busy() {
                 refused(ui);
-            } else if !confirmed && self.dirty() {
+            } else if !confirmed && (self.dirty() || record_dirty) {
                 self.prompt = Some((op.to_owned(), value.to_owned()));
                 prompt_for(ui, op, value, true);
             } else if confirmed {
@@ -398,7 +551,16 @@ impl Workspace {
                     self.draft = s.document.clone();
                 }
                 self.publish(ui);
+                if record_dirty {
+                    reset_record_draft(ui);
+                }
             }
+            return true;
+        }
+        // A record buffer belongs to the current database and selection. Do not
+        // publish a different workspace snapshot over an unconfirmed draft.
+        if ui.global::<Desk>().get_record_dirty() && !record_action_with_draft(op) {
+            record_draft_blocked(ui);
             return true;
         }
         if self.busy() || !valid_value(op, value) || !self.selected(op, value)
@@ -414,7 +576,7 @@ impl Workspace {
         }
         let must_confirm = needs_confirmation(op, self.dirty() && !matches!(op, "load" | "export"));
         if confirmed {
-            if self.prompt.take().as_ref().map_or(true, |(p, v)| p != op || v != value) {
+            if !prompt_matches(self.prompt.take().as_ref(), op, value) {
                 refused(ui);
                 return true;
             }
@@ -464,14 +626,7 @@ impl Workspace {
 
         let (remote_op, params) = match op {
             "load" => ("load_zip".to_owned(), json!({ "path": value })),
-            "export" => {
-                let mut params = json!({ "path": value, "rows": self.trained });
-                if let Some(origin) = self.trained_origin.as_ref() {
-                    params["original_sha256"] = json!(origin.sha256);
-                    params["original_path"] = json!(origin.path);
-                }
-                ("export_zip".to_owned(), params)
-            }
+            "export" => ("export_zip".to_owned(), self.export_params(value)),
             _ => (format!("workspace_{}", op.replace('-', "_")),
                 json!({ "value": value, "confirmed": confirmed })),
         };
@@ -654,11 +809,34 @@ impl Workspace {
                 "文档已重新打开，草稿已保留。保存前请与当前文件核对。"));
             return;
         }
+        let record_change = if matches!(pending.op.as_str(), "record-create" | "record-save" | "record-delete") {
+            match record_result(&pending.op, self.snapshot.as_ref(), &snapshot) {
+                Some(true) => true,
+                Some(false) => {
+                    let lang = ui.global::<Desk>().get_lang();
+                    set_status(ui, true, tr(lang,
+                        "No record change was reported. Your draft is retained.",
+                        "No record change was reported. Your draft is retained.",
+                        "未回報記錄變更。草稿已保留。", "未回報記錄變更。草稿已保留。",
+                        "未报告记录更改。草稿已保留。"));
+                    return;
+                }
+                None => {
+                    self.worker.cancel();
+                    self.invalidate(ui);
+                    failed(ui);
+                    return;
+                }
+            }
+        } else { false };
         let changed = snapshot.changed;
         self.draft = snapshot.document.clone();
         self.snapshot = Some(snapshot);
         self.session_valid = true;
         self.publish(ui);
+        if record_change {
+            reset_record_draft(ui);
+        }
         let lang = ui.global::<Desk>().get_lang();
         let message = if changed {
             tr(lang, "Workspace updated.", "Workspace updated.", "工作區已更新。", "工作區已更新。", "工作区已更新。")
@@ -716,11 +894,35 @@ impl Workspace {
         self.pending.is_some() || self.worker.busy() || self.zip_worker.busy()
     }
 
-    /// Supply the shell's last validated trained model for explicit export.
+    /// Supply a validated model without claiming known demonstration sources.
     pub fn sync_model(&mut self, rows: Value) {
+        self.trained_sources = None;
         self.trained_origin = self.handoff_origin.take()
             .filter(|origin| origin.rows == rows && valid_rows(&rows));
         self.trained = if valid_rows(&rows) { Some(rows) } else { None };
+    }
+
+    /// Bind sources only after the shell has successfully trained and installed these rows.
+    pub fn sync_demonstration(&mut self, rows: Value, sources: Value) -> bool {
+        if !valid_demonstration(&rows, &sources) {
+            return false;
+        }
+        self.handoff_origin = None;
+        self.trained_origin = None;
+        self.trained = Some(rows);
+        self.trained_sources = Some(sources);
+        true
+    }
+
+    fn export_params(&self, path: &str) -> Value {
+        let mut params = json!({ "path": path, "rows": self.trained });
+        if let Some(origin) = self.trained_origin.as_ref() {
+            params["original_sha256"] = json!(origin.sha256);
+            params["original_path"] = json!(origin.path);
+        } else if let Some(sources) = self.trained_sources.as_ref() {
+            params["sample_sources"] = sources.clone();
+        }
+        params
     }
 
     /// Take a validated ZIP candidate once. Adoption belongs to the shell.
@@ -779,6 +981,96 @@ mod tests {
 
     fn rows() -> Value {
         Value::Array((0..12).map(|i| json!([i as f64, 2.0, 3.0, (i % 3) - 1])).collect())
+    }
+
+    #[test]
+    fn demonstration_sources_are_typed_and_committed_only_after_validation() {
+        let mut samples = rows();
+        samples[1][3] = json!(0.5);
+        let mut sources = Value::Array(vec![json!("manual_keyboard"); 12]);
+        sources[1] = json!("manual_game_controller");
+        sources[2] = json!("manual_pointer");
+        sources[3] = json!("unknown");
+        assert!(valid_demonstration(&samples, &sources));
+        let mut workspace = Workspace::default();
+        assert!(workspace.sync_demonstration(samples.clone(), sources.clone()));
+        assert_eq!(workspace.export_params("new.zip")["sample_sources"], sources);
+        assert!(workspace.export_params("new.zip").get("original_sha256").is_none());
+
+        for (row, source) in [
+            (0, "manual_game_controller"), (1, "manual_keyboard"), (1, "manual_pointer"),
+            (0, "reviewed_ai_annotation"), (0, ""),
+        ] {
+            let mut bad = sources.clone();
+            bad[row] = json!(source);
+            assert!(!workspace.sync_demonstration(samples.clone(), bad));
+            assert_eq!(workspace.trained.as_ref(), Some(&samples));
+            assert_eq!(workspace.trained_sources.as_ref(), Some(&sources));
+        }
+        let mut bad_time = samples.clone();
+        bad_time[0][0] = json!(1.0);
+        assert!(!workspace.sync_demonstration(bad_time, sources.clone()));
+        assert!(!workspace.sync_demonstration(samples.clone(), json!([])));
+        assert_eq!(workspace.trained_sources.as_ref(), Some(&sources));
+        workspace.sync_model(samples.clone());
+        assert!(workspace.trained_sources.is_none());
+        assert!(workspace.export_params("new.zip").get("sample_sources").is_none());
+
+        workspace.handoff_origin = Some(ZipOrigin {
+            path: "/model.zip".into(), sha256: "a".repeat(64), rows: samples.clone(),
+        });
+        workspace.sync_model(samples);
+        let params = workspace.export_params("copy.zip");
+        assert_eq!(params["original_sha256"], json!("a".repeat(64)));
+        assert!(params.get("sample_sources").is_none());
+    }
+
+    #[test]
+    fn record_discard_requires_a_current_empty_request_and_a_record_draft() {
+        assert!(operation("record-discard"));
+        assert!(record_discard_ready(false, true, ""));
+        assert!(!record_discard_ready(true, true, ""));
+        assert!(!record_discard_ready(false, false, ""));
+        assert!(!record_discard_ready(false, true, "unexpected"));
+        let pending = Some(("record-discard".to_owned(), String::new()));
+        assert!(prompt_matches(pending.as_ref(), "record-discard", ""));
+        assert!(!prompt_matches(None, "record-discard", ""));
+        assert!(!prompt_matches(pending.as_ref(), "discard", ""));
+        assert!(!prompt_matches(pending.as_ref(), "record-discard", "unexpected"));
+        assert!(record_action_with_draft("record-create"));
+        assert!(record_action_with_draft("record-save"));
+        for op in ["record-delete", "record", "load", "export", "root-switch", "save"] {
+            assert!(!record_action_with_draft(op));
+        }
+    }
+
+    #[test]
+    fn record_reset_requires_a_confirmed_change_in_the_same_database() {
+        let data = json!({
+            "roots": ["/game"], "root_index": 0, "files": ["data.sqlite3"],
+            "file_index": 0, "file_name": "data.sqlite3", "document": "{}",
+            "steps": [], "records": ["1"], "record_index": 0, "record_page": 0,
+            "more_records": false, "can_save": false, "dirty": false,
+            "workspace_path": "/game", "changed": false
+        });
+        let old: Snapshot = serde_json::from_value(data).unwrap();
+        let mut next = old.clone();
+        assert_eq!(record_result("record-save", Some(&old), &next), Some(false));
+        next.changed = true;
+        assert_eq!(record_result("record-save", Some(&old), &next), Some(true));
+        assert_eq!(record_result("record-create", Some(&old), &next), Some(true));
+        assert_eq!(record_result("record-delete", Some(&old), &next), None);
+        next.record_index = -1;
+        assert_eq!(record_result("record-delete", Some(&old), &next), Some(true));
+        next.workspace_path = "/other".into();
+        assert_eq!(record_result("record-delete", Some(&old), &next), None);
+        next.workspace_path = old.workspace_path.clone();
+        next.file_name = "other.sqlite3".into();
+        assert_eq!(record_result("record-delete", Some(&old), &next), None);
+        next.file_name = old.file_name.clone();
+        next.warning = Some("confirmation_required".into());
+        assert_eq!(record_result("record-delete", Some(&old), &next), None);
+        assert_eq!(record_result("record", Some(&old), &next), None);
     }
 
     #[test]
@@ -886,6 +1178,55 @@ mod tests {
     }
 
     #[test]
+    fn steps_project_each_language_without_changing_the_history() {
+        let raw = "42: edit_draft | game | 名稱: 🧪.json | draft";
+        let expected = [
+            "42 · Edited draft · game | 名稱: 🧪.json · Draft",
+            "42 · Edited draft · game | 名稱: 🧪.json · Draft",
+            "42 · 已編輯草稿 · game | 名稱: 🧪.json · 草稿",
+            "42 · 已編輯草稿 · game | 名稱: 🧪.json · 草稿",
+            "42 · 已编辑草稿 · game | 名稱: 🧪.json · 草稿",
+        ];
+        for (lang, label) in expected.iter().enumerate() {
+            assert_eq!(step_text(lang as i32, raw), *label);
+        }
+        assert_eq!(raw, "42: edit_draft | game | 名稱: 🧪.json | draft");
+        assert_eq!(step_text(3, "7: save_text | data.json | saved"),
+                   "7 · 已儲存學習資料檔案 · data.json · 已儲存");
+        assert_eq!(step_text(4, "7: save_text | data.json | saved"),
+                   "7 · 已保存学习数据文件 · data.json · 已保存");
+    }
+
+    #[test]
+    fn steps_recognize_actions_and_reject_malformed_entries() {
+        for action in [
+            "database_row_insert", "database_row_update", "database_row_delete",
+            "database_import_json", "database_export_jsonl", "save_text", "format_draft",
+            "undo_draft", "redo_draft", "rename_item", "move_items", "import_items",
+            "export_items", "move_to_recovery", "restore_recovery_item", "undo_recovery_batch",
+            "create_file", "create_folder", "create_game_folder", "edit_draft",
+            "create_database", "connect_game_folder",
+        ] {
+            for lang in 0..5 {
+                assert!(step_action(lang, action).is_some());
+            }
+        }
+        for raw in [
+            "", "0: edit_draft | x | draft", "01: edit_draft | x | draft",
+            "1: unknown | x | draft", "1: edit_draft | x | unknown",
+            "1: edit_draft |  | draft", "1: edit_draft | x\n | draft",
+            "1: edit_draft | x", "x: edit_draft | x | draft",
+            "18446744073709551616: edit_draft | x | draft",
+        ] {
+            assert_eq!(step_text(0, raw), "Unrecognized step");
+            assert_eq!(step_text(1, raw), "Unrecognised step");
+            assert_eq!(step_text(2, raw), "無法辨識的步驟");
+            assert_eq!(step_text(3, raw), "無法辨識的步驟");
+            assert_eq!(step_text(4, raw), "无法识别的步骤");
+        }
+    }
+
+    #[test]
     fn action_contract_and_confirmation_are_explicit() {
         assert!(operation("root-open"));
         assert!(!operation("workspace_delete"));
@@ -906,3 +1247,5 @@ mod tests {
 }
 
 // OpenAI-Codex_native111_workspace_sync
+// OpenAI-Codex_StepsLocale
+// OpenAI-Codex_DemonstrationRecords

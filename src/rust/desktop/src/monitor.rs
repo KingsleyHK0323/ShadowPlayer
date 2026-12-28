@@ -1,5 +1,6 @@
 //! Explicitly authorized, local-only Monitor controller and bounded frame analysis.
 //! OpenAI-Codex_Capture
+//! OpenAI-Codex_FrameAge
 
 use crate::cadence::{Cadence, Due, Rates, Stats};
 use crate::messages::tr;
@@ -9,6 +10,19 @@ use serde_json::{json, Value};
 use slint::ComponentHandle;
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
+
+// Request start is a conservative lower bound on capture time. A single
+// capture allows initial engine/window setup; live previews expire sooner.
+const LIVE_MAX_AGE_NS: u64 = 250_000_000;
+const ONCE_MAX_AGE_NS: u64 = 10_000_000_000;
+
+fn frame_max_age(once: bool) -> u64 {
+    if once { ONCE_MAX_AGE_NS } else { LIVE_MAX_AGE_NS }
+}
+
+fn frame_fresh(started_ns: u64, now_ns: u64, once: bool) -> bool {
+    now_ns.checked_sub(started_ns).is_some_and(|age| age <= frame_max_age(once))
+}
 
 #[path = "bar_reader.rs"]
 mod bar_reader;
@@ -155,6 +169,7 @@ fn analyze(hex: &str, width: u32, height: u32, source: (u32, u32),
 struct Job {
     generation: u64,
     frame: u64,
+    started_ns: u64,
     hex: String,
     size: (u32, u32),
     source: (u32, u32),
@@ -163,7 +178,7 @@ struct Job {
     due: Due,
 }
 
-struct Done { generation: u64, frame: u64, due: Due, result: Option<Analysis> }
+struct Done { generation: u64, frame: u64, started_ns: u64, due: Due, result: Option<Analysis> }
 
 #[derive(Default)]
 struct Analyzer {
@@ -183,7 +198,7 @@ impl Analyzer {
                     let result = analyze(&job.hex, job.size.0, job.size.1, job.source,
                         &job.masks, job.previous.as_deref().map(Vec::as_slice), job.due);
                     if out.send(Done { generation: job.generation, frame: job.frame,
-                        due: job.due, result }).is_err() { break; }
+                        started_ns: job.started_ns, due: job.due, result }).is_err() { break; }
                 }
             }).is_err() { return false; }
             self.sender = Some(tx);
@@ -203,7 +218,7 @@ impl Analyzer {
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.pending = false;
                 self.release();
-                Some(Done { generation: 0, frame: 0, due: Due::default(), result: None })
+                Some(Done { generation: 0, frame: 0, started_ns: 0, due: Due::default(), result: None })
             }
         }
     }
@@ -291,7 +306,14 @@ impl Readers {
 }
 
 #[derive(Clone, Copy)]
-enum Request { Sources(u64), Authorize(u64), Frame(u64) }
+enum Request { Sources(u64), Authorize(u64), Frame(u64, u64) }
+
+struct Preview {
+    generation: u64,
+    started_ns: u64,
+    size: (u32, u32),
+    rgb: Arc<Vec<u8>>,
+}
 
 pub struct Monitor {
     worker: Worker,
@@ -310,8 +332,12 @@ pub struct Monitor {
     details: bool,
     image_size: Option<(u32, u32)>,
     previous: Option<((u32, u32), Arc<Vec<u8>>)>,
-    pending_preview: Option<((u32, u32), Arc<Vec<u8>>)>,
+    previous_started_ns: Option<u64>,
+    pending_preview: Option<Preview>,
     last_preview_ns: Option<u64>,
+    displayed_capture_ns: Option<u64>,
+    preview_expired: u64,
+    waiting_fresh: bool,
     last_grid: Option<Vec<Cell>>,
     frame_gaps: u64,
     paint_skips: u64,
@@ -327,7 +353,8 @@ impl Default for Monitor {
             cadence: Cadence::new(rates), origin: Instant::now(), generation: 0,
             request: None, sources: Vec::new(), index: None, scope: Scope::default(),
             authorized: false, live: false, once: false, details: false,
-            image_size: None, previous: None, pending_preview: None, last_preview_ns: None,
+            image_size: None, previous: None, previous_started_ns: None, pending_preview: None, last_preview_ns: None,
+            displayed_capture_ns: None, preview_expired: 0, waiting_fresh: false,
             last_grid: None, frame_gaps: 0, paint_skips: 0, last_frame: None,
             readers: Readers::default(),
         }
@@ -347,8 +374,12 @@ impl Monitor {
         self.live = false;
         self.once = false;
         self.previous = None;
+        self.previous_started_ns = None;
         self.pending_preview = None;
         self.last_preview_ns = None;
+        self.displayed_capture_ns = None;
+        self.preview_expired = 0;
+        self.waiting_fresh = false;
         self.last_grid = None;
         self.frame_gaps = 0;
         self.paint_skips = 0;
@@ -474,7 +505,6 @@ impl Monitor {
                 return;
             }
             if !confirmed {
-                self.readers.arm(stamp, spec);
                 let lang = desk.get_lang();
                 desk.set_prompt(tr(lang, "Confirm reading sample?", "Confirm reading sample?",
                     "確認讀值樣本？", "確認讀值樣本？", "确认读值样本？"));
@@ -492,6 +522,7 @@ impl Monitor {
                         "請確認所選數字列顯示的完整數字。不會開始新擷取。",
                         "请确认所选数字条显示的完整数字。不会开始新捕获。"),
                 };
+                self.readers.arm(stamp, spec);
                 desk.set_prompt_detail(format!("{}\n{}", detail, value).into());
                 desk.set_confirm_label(tr(lang, "Teach", "Teach", "教學", "教學", "教学"));
                 desk.set_confirming(true);
@@ -570,13 +601,21 @@ impl Monitor {
         self.cadence.start(self.generation, self.now());
         self.last_frame = None;
         self.previous = None;
+        self.previous_started_ns = None;
         self.last_grid = None;
         self.frame_gaps = 0;
         self.paint_skips = 0;
+        self.preview_expired = 0;
+        self.waiting_fresh = false;
+        self.pending_preview = None;
+        self.last_preview_ns = None;
+        self.displayed_capture_ns = None;
+        ui.global::<Desk>().set_preview(slint::Image::default());
         self.live = live;
         self.once = !live;
         ui.global::<Desk>().set_running(live);
-        if !self.submit("monitor_frame", json!({}), Request::Frame(self.generation)) {
+        let request = Request::Frame(self.generation, self.now());
+        if !self.submit("monitor_frame", json!({}), request) {
             self.failed(ui);
         }
     }
@@ -680,18 +719,71 @@ impl Monitor {
         true
     }
 
-    fn paint(&mut self, ui: &DeskWindow, immediate: bool) {
-        // Analysis can finish more often than the display needs a new image.
-        // Keep only the newest result; never delay clearing on revocation.
+    fn expired_frame(&mut self, ui: &DeskWindow) {
+        self.previous = None;
+        self.previous_started_ns = None;
+        self.pending_preview = None;
+        self.last_grid = None;
+        self.last_preview_ns = None;
+        self.displayed_capture_ns = None;
+        self.hide_reading_frame(ui);
+        let desk = ui.global::<Desk>();
+        desk.set_preview(slint::Image::default());
+        let expired = tr(desk.get_lang(), "Expired analysis / previews", "Expired analysis / previews",
+            "逾期分析／預覽", "逾期分析／預覽", "过期分析／预览");
+        desk.set_info(format!("{}: {}/{}", expired, self.cadence.stats(self.now()).expired,
+            self.preview_expired).into());
+        if self.once {
+            self.once = false;
+            self.cadence.stop();
+            self.analyzer.release();
+            Self::message(ui, "The single frame expired. Capture another frame when ready.",
+                "The single frame expired. Capture another frame when ready.",
+                "單幀已逾期。準備好後請重新擷取。", "單幀已逾期。準備好後請重新擷取。",
+                "单帧已过期。准备好后请重新捕获。");
+        } else if self.live {
+            self.waiting_fresh = true;
+            Self::message(ui, "Frame expired. Waiting for a fresh frame.",
+                "Frame expired. Waiting for a fresh frame.",
+                "影格已逾期。正在等候新影格。", "影格已逾期。正在等候新影格。",
+                "帧已过期。正在等待新帧。");
+        }
+    }
+
+    fn paint(&mut self, ui: &DeskWindow, immediate: bool) -> bool {
+        // Coalesce display work without extending the capture's lifetime.
         let now = self.now();
         if !immediate && self.last_preview_ns.is_some_and(|t| now.saturating_sub(t) < 33_000_000) {
-            return;
+            return false;
         }
-        let Some(((w, h), rgb)) = self.pending_preview.take() else { return };
+        let Some(preview) = self.pending_preview.take() else { return false };
+        if !self.authorized || preview.generation != self.generation
+            || ui.global::<Desk>().get_page() != 1 { return false; }
+        if !frame_fresh(preview.started_ns, now, immediate) {
+            self.preview_expired = self.preview_expired.saturating_add(1);
+            self.expired_frame(ui);
+            return false;
+        }
+        let (w, h) = preview.size;
         let mut buffer = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(w, h);
-        buffer.make_mut_bytes().copy_from_slice(&rgb);
+        buffer.make_mut_bytes().copy_from_slice(&preview.rgb);
+        // Copying the pixels can itself take time. Recheck before submission.
+        let submitted_ns = self.now();
+        if !frame_fresh(preview.started_ns, submitted_ns, immediate) {
+            self.preview_expired = self.preview_expired.saturating_add(1);
+            self.expired_frame(ui);
+            return false;
+        }
         ui.global::<Desk>().set_preview(slint::Image::from_rgb8(buffer));
-        self.last_preview_ns = Some(now);
+        self.last_preview_ns = Some(submitted_ns);
+        self.displayed_capture_ns = if immediate { None } else { Some(preview.started_ns) };
+        if self.waiting_fresh {
+            self.waiting_fresh = false;
+            Self::message(ui, "Fresh frame received. Monitoring resumed.",
+                "Fresh frame received. Monitoring resumed.",
+                "已收到新影格。監控已恢復。", "已收到新影格。監控已恢復。", "已收到新帧。监控已恢复。");
+        }
+        true
     }
 
     fn report(&self, ui: &DeskWindow, stats: Stats, result: &Analysis, measured: bool) {
@@ -707,11 +799,11 @@ impl Monitor {
         } else {
             tr(lang, "Baseline frame", "Baseline frame", "基準幀", "基準幀", "基准帧")
         };
-        let labels = tr(lang, "Target key/full; measured key/full; skipped (cadence/source/abandoned); display coalesced",
-            "Target key/full; measured key/full; skipped (cadence/source/abandoned); display coalesced",
-            "目標關鍵／完整；實測關鍵／完整；略過（節奏／來源／中止）；合併顯示",
-            "目標關鍵／完整；實測關鍵／完整；略過（節奏／來源／中止）；合併顯示",
-            "目标关键／完整；实测关键／完整；跳过（节奏／来源／中止）；合并显示");
+        let labels = tr(lang, "Target key/full; completed analysis key/full; skipped (cadence/source/abandoned); display coalesced",
+            "Target key/full; completed analysis key/full; skipped (cadence/source/abandoned); display coalesced",
+            "目標關鍵／完整；已完成分析關鍵／完整；略過（節奏／來源／中止）；合併顯示",
+            "目標關鍵／完整；已完成分析關鍵／完整；略過（節奏／來源／中止）；合併顯示",
+            "目标关键／完整；已完成分析关键／完整；跳过（节奏／来源／中止）；合并显示");
         let summary = tr(lang, "Center changed/visible and difference sum; last full grid changed/visible/difference sum",
             "Centre changed/visible and difference sum; last full grid changed/visible/difference sum",
             "中央變動／可見及差值總和；網格變動／可見／差值總和",
@@ -720,11 +812,15 @@ impl Monitor {
         let grid = self.last_grid.as_ref().map(|cells| cells.iter()
             .map(|c| format!("{}/{}/{}", c.changed, c.pixels, c.intensity))
             .collect::<Vec<_>>().join(" ")).unwrap_or_default();
-        let cadence_skips = stats.skipped.saturating_sub(stats.source_dropped).saturating_sub(stats.abandoned);
-        desk.set_info(format!("{}\n{}: {}/{} Hz; {:.1}/{:.1} Hz; {}/{}/{}; {}\n{}: {}/{} / {}; {}",
+        let cadence_skips = stats.skipped.saturating_sub(stats.source_dropped)
+            .saturating_sub(stats.abandoned).saturating_sub(stats.expired);
+        let expired = tr(lang, "Expired analysis / previews", "Expired analysis / previews",
+            "逾期分析／預覽", "逾期分析／預覽", "过期分析／预览");
+        desk.set_info(format!("{}\n{}: {}/{} Hz; {:.1}/{:.1} Hz; {}/{}/{}; {}\n{}: {}/{}\n{}: {}/{} / {}; {}",
             baseline, labels, self.rates.key, self.rates.full, stats.key_hz, stats.full_hz,
             cadence_skips, stats.source_dropped.saturating_add(self.frame_gaps), stats.abandoned,
-            self.paint_skips, summary, result.key.changed, result.key.pixels, result.key.intensity, grid).into());
+            self.paint_skips, expired, stats.expired, self.preview_expired, summary,
+            result.key.changed, result.key.pixels, result.key.intensity, grid).into());
     }
 
     pub fn tick(&mut self, ui: &DeskWindow) {
@@ -735,7 +831,7 @@ impl Monitor {
         if let Some(reply) = self.worker.poll() {
             if let Some((id, kind)) = self.request.take() {
                 if id != reply.id { self.failed(ui); return; }
-                let generation = match kind { Request::Sources(g) | Request::Authorize(g) | Request::Frame(g) => g };
+                let generation = match kind { Request::Sources(g) | Request::Authorize(g) | Request::Frame(g, _) => g };
                 if generation == self.generation && desk.get_page() == 1 {
                     let Ok(mut value) = reply.result else { self.failed(ui); return };
                     match kind {
@@ -767,7 +863,7 @@ impl Monitor {
                                 "Access authorised. Capture only when requested.", "已授權。只在要求時擷取。",
                                 "已授權。只在要求時擷取。", "已授权。仅在请求时捕获。");
                         }
-                        Request::Frame(_) => {
+                        Request::Frame(_, started_ns) => {
                             if !self.authorized || !(self.live || self.once) { return; }
                             let w = value.get("width").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
                             let h = value.get("height").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
@@ -783,14 +879,20 @@ impl Monitor {
                             if let Some(last) = self.last_frame {
                                 self.frame_gaps = self.frame_gaps.saturating_add(frame.saturating_sub(last).saturating_sub(1));
                             }
-                            let due = self.cadence.observe(self.generation, frame, self.now());
+                            let now = self.now();
+                            let due = self.cadence.observe_captured(self.generation, frame, started_ns, now,
+                                frame_max_age(self.once));
                             self.last_frame = Some(frame);
+                            if !frame_fresh(started_ns, now, self.once) {
+                                self.expired_frame(ui); return;
+                            }
                             if !due.key {
                                 if self.once { self.once = false; self.cadence.stop(); }
                             } else {
-                                let previous = self.previous.as_ref().filter(|(size, _)| *size == (w, h))
+                                let previous = self.previous.as_ref().filter(|(size, _)| *size == (w, h)
+                                    && self.previous_started_ns.is_some_and(|t| frame_fresh(t, started_ns, self.once)))
                                     .map(|(_, rgb)| Arc::clone(rgb));
-                                let job = Job { generation: self.generation, frame, hex, size: (w, h),
+                                let job = Job { generation: self.generation, frame, started_ns, hex, size: (w, h),
                                     source, masks: self.scope.masks.clone(), previous, due };
                                 if !self.analyzer.submit(job) { self.failed(ui); return; }
                                 self.image_size = Some((w, h));
@@ -806,18 +908,27 @@ impl Monitor {
                 return;
             }
             if done.generation == self.generation && self.authorized && desk.get_page() == 1 {
+                if !frame_fresh(done.started_ns, self.now(), self.once) {
+                    if !self.cadence.expire(self.generation, done.frame) { self.failed(ui); return; }
+                    self.expired_frame(ui); return;
+                }
                 let Some(result) = done.result else { self.failed(ui); return };
                 if !self.cadence.complete(self.generation, done.frame, done.due.key, done.due.full) {
                     self.failed(ui); return;
                 }
                 let Some((w, h)) = self.image_size else { self.failed(ui); return };
                 if self.pending_preview.is_some() { self.paint_skips = self.paint_skips.saturating_add(1); }
-                self.pending_preview = Some(((w, h), Arc::clone(&result.rgb)));
+                self.pending_preview = Some(Preview { generation: self.generation, started_ns: done.started_ns,
+                    size: (w, h), rgb: Arc::clone(&result.rgb) });
                 self.previous = Some(((w, h), Arc::clone(&result.rgb)));
+                self.previous_started_ns = Some(done.started_ns);
                 if let Some(grid) = result.grid.as_ref() { self.last_grid = Some(grid.clone()); }
                 let once = self.once;
-                self.paint(ui, once);
+                let painted = self.paint(ui, once);
+                // A deferred preview remains queued; a discarded one must not report stale results.
+                if !painted && self.pending_preview.is_none() { return; }
                 if once {
+                    if !painted { return; }
                     if self.pending_preview.is_some() || !self.readers.display(self.generation, done.frame) {
                         self.failed(ui); return;
                     }
@@ -841,17 +952,48 @@ impl Monitor {
                 self.analyzer.release();
             }
         }
+        // A previously submitted live image must not remain visible indefinitely
+        // when capture or analysis stalls. Single captures remain available for reading.
+        if self.authorized && self.live && self.displayed_capture_ns
+            .is_some_and(|started| !frame_fresh(started, self.now(), false))
+        {
+            self.displayed_capture_ns = None;
+            self.last_preview_ns = None;
+            self.preview_expired = self.preview_expired.saturating_add(1);
+            if self.pending_preview.is_none() {
+                self.previous = None; self.previous_started_ns = None; self.last_grid = None;
+            }
+            desk.set_preview(slint::Image::default());
+            self.waiting_fresh = true;
+            Self::message(ui, "Frame expired. Waiting for a fresh frame.",
+                "Frame expired. Waiting for a fresh frame.",
+                "影格已逾期。正在等候新影格。", "影格已逾期。正在等候新影格。", "帧已过期。正在等待新帧。");
+        }
         if self.authorized && self.pending_preview.is_some() { self.paint(ui, false); }
         if self.live && self.authorized && !self.busy() && self.request.is_none()
             && self.cadence.next_delay_ns(self.now()) == Some(0)
-            && !self.submit("monitor_frame", json!({}), Request::Frame(self.generation))
-        { self.failed(ui); }
+        {
+            let request = Request::Frame(self.generation, self.now());
+            if !self.submit("monitor_frame", json!({}), request) { self.failed(ui); }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_age_limits_include_the_boundary_and_reject_clock_rollback() {
+        assert!(frame_fresh(100, 100 + LIVE_MAX_AGE_NS, false));
+        assert!(!frame_fresh(100, 101 + LIVE_MAX_AGE_NS, false));
+        assert!(!frame_fresh(101, 100, false));
+        assert!(!frame_fresh(100, 101 + LIVE_MAX_AGE_NS, false));
+        assert!(frame_fresh(100, 101 + LIVE_MAX_AGE_NS, true));
+        assert!(frame_fresh(100, 100 + ONCE_MAX_AGE_NS, true));
+        assert!(!frame_fresh(100, 101 + ONCE_MAX_AGE_NS, true));
+        assert!(!frame_fresh(101, 100, true));
+    }
 
     #[test]
     fn rectangles_round_outward_without_swapping_axes() {

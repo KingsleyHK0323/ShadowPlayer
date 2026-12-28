@@ -1,8 +1,10 @@
 """Synthetic tests for the native desktop's local device boundary.
 
 OpenAI-Codex_Inputs
+OpenAI-Codex_ControlMap
 """
 
+from dataclasses import replace
 import unittest
 
 from shadowplayer_worker.app.native_devices import NativeDevices
@@ -115,6 +117,85 @@ class NativeDevicesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             devices.handle("devices_test", {"index": 4, "slot": 2, "axis": 0, "focused": False})
         self.assertEqual(backend.calls, [])
+
+    def test_explicit_pov_and_buttons_preserve_neutral_and_direction(self):
+        for control, sample, expected in (
+            ([4, 2, "pov"], replace(reading(), pov=4500, pov_available=True), 1.0),
+            ([4, 2, "pov"], replace(reading(), pov=27000, pov_available=True), -1.0),
+            ([4, 2, "pov"], replace(reading(), pov_available=True), 0.0),
+            ([4, 2, "buttons", 0, 31],
+             replace(reading(), buttons=1 << 31, observed_buttons=frozenset((0, 31))), 1.0),
+            ([4, 2, "buttons", 0, 31],
+             replace(reading(), buttons=1, observed_buttons=frozenset((0, 31))), -1.0),
+            ([4, 2, "buttons", 0, 31],
+             replace(reading(), observed_buttons=frozenset((0, 31))), 0.0),
+        ):
+            with self.subTest(control=control, expected=expected):
+                backend = FakeBackend({2: sample}, {2: "connected"})
+                devices = NativeDevices(backend=backend)
+                result = devices.handle("devices_poll", poll_params(bindings=[control]))
+                self.assertEqual(result, {"value": expected, "states": [[4, "connected"]]})
+                self.assertIs(type(result["value"]), float)
+                self.assertEqual(backend.calls, [((2,), True, True)])
+                devices.close()
+
+    def test_unobserved_controls_never_become_neutral_or_partial_input(self):
+        for control, sample, reason in (
+            ([4, 2, "pov"], replace(reading(), pov_available=False), "pov_unavailable"),
+            ([4, 2, "buttons", 0, 31], reading(), "buttons_unavailable"),
+            ([4, 2, "buttons", 0, 31],
+             replace(reading(), observed_buttons=frozenset((0,))), "buttons_unavailable"),
+        ):
+            with self.subTest(control=control, reason=reason):
+                backend = FakeBackend({2: sample, 5: reading()}, {2: "connected", 5: "connected"})
+                devices = NativeDevices(backend=backend)
+                result = devices.handle("devices_poll", poll_params(
+                    (1 << 4) | (1 << 5), [control, [5, 5, 2]],
+                ))
+                self.assertEqual(result, {"value": None, "states": [[4, reason], [5, "connected"]]})
+                devices.close()
+
+    def test_explicit_control_test_is_focused_and_closes(self):
+        for control, sample, expected in (
+            ({"pov": True}, replace(reading(), pov=27000, pov_available=True), -1.0),
+            ({"buttons": [3, 8]}, replace(reading(), buttons=1 << 8,
+                                        observed_buttons=frozenset((3, 8))), 1.0),
+        ):
+            with self.subTest(control=control):
+                backend = FakeBackend({2: sample}, {2: "connected"})
+                devices = NativeDevices(backend=backend)
+                result = devices.handle("devices_test", {
+                    "index": 4, "slot": 2, "focused": True, **control,
+                })
+                self.assertEqual(result, {"value": expected, "states": [[4, "connected"]]})
+                self.assertEqual(backend.calls, [((2,), True, True)])
+                self.assertEqual(backend.closes, 1)
+
+    def test_rejects_malformed_control_bindings_before_reading(self):
+        for control in (
+            [4, 2, "POV"], [4, 2, "pov", 0], [4, 2, "buttons", 0, 0],
+            [4, 2, "buttons", True, 1], [4, 2, "buttons", -1, 1],
+            [4, 2, "buttons", 0, 32], [4, 2, "buttons", 0], [3, 2, "pov"],
+            [4, 16, "pov"], [4, 2, False],
+        ):
+            with self.subTest(control=control):
+                backend = FakeBackend()
+                devices = NativeDevices(backend=backend)
+                with self.assertRaisesRegex(ValueError, "^invalid_device_request$"):
+                    devices.handle("devices_poll", poll_params(bindings=[control]))
+                self.assertEqual(backend.calls, [])
+                self.assertEqual(backend.closes, 1)
+        for control in (
+            {"pov": False}, {"pov": 1}, {"buttons": [1, 1]}, {"buttons": [0, True]},
+            {"buttons": [0]}, {"axis": 0, "pov": True},
+        ):
+            with self.subTest(control=control):
+                backend = FakeBackend()
+                devices = NativeDevices(backend=backend)
+                with self.assertRaisesRegex(ValueError, "^invalid_device_request$"):
+                    devices.handle("devices_test", {"index": 4, "slot": 2, "focused": True, **control})
+                self.assertEqual(backend.calls, [])
+                self.assertEqual(backend.closes, 1)
 
     def test_unknown_operation_does_not_read(self):
         backend = FakeBackend()

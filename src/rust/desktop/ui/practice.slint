@@ -1,4 +1,4 @@
-// OpenAI-Codex_PracticeAccess
+// OpenAI-Codex_BindingUI
 // OpenAI-Codex_Design02
 // OpenAI-Codex_DesignFix02
 import { Desk } from "state.slint";
@@ -163,6 +163,30 @@ component DeviceToggle inherits FocusScope {
     }
 }
 
+// A labelled, keyboard-editable button number. Validation happens before submission.
+component ButtonNumber inherits Rectangle {
+    in property <string> label;
+    in property <bool> available: true;
+    in-out property <string> value;
+    min-height: 52px;
+    background: #182229;
+    border-width: entry.has-focus ? 2px : 1px;
+    border-color: entry.has-focus ? #eef5fa : #354650;
+    border-radius: 5px;
+    entry := TextInput {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        text <=> root.value;
+        single-line: true;
+        read-only: !root.available;
+        accessible-role: text-input;
+        accessible-label: root.label;
+        color: #eef5fa;
+        font-size: 16px;
+        vertical-alignment: center;
+    }
+}
 export component PracticePage inherits Rectangle {
     background: #0c1014;
     property <bool> teaching: Desk.page == 2;
@@ -170,6 +194,52 @@ export component PracticePage inherits Rectangle {
     property <int> active-device: -1;
     property <int> axis: -1;
     property <int> slot: -1;
+    property <int> binding-kind: -1;
+    property <string> left-number: "";
+    property <string> right-number: "";
+    property <bool> binding-sent: false;
+    pure function valid-button(value: string) -> bool {
+        let n = value.to-int();
+        return n >= 1 && n <= 32 && value == "\{n}";
+    }
+    property <bool> binding-ready: root.active-device >= 4 && root.active-device <= 13
+        && root.slot >= 0 && root.slot <= 15
+        && ((root.binding-kind == 0 && root.axis >= 0 && root.axis <= 5)
+            || root.binding-kind == 1
+            || (root.binding-kind == 2 && root.valid-button(root.left-number)
+                && root.valid-button(root.right-number) && root.left-number != root.right-number));
+    function reset-binding() {
+        root.slot = -1;
+        root.axis = -1;
+        root.binding-kind = -1;
+        root.left-number = "";
+        root.right-number = "";
+        root.binding-sent = false;
+    }
+    function choose-kind(kind: int) {
+        root.binding-kind = kind;
+        root.axis = -1;
+        root.left-number = "";
+        root.right-number = "";
+        root.binding-sent = false;
+    }
+    changed active-device => { root.reset-binding(); }
+    changed slot => { root.binding-sent = false; }
+    changed axis => { root.binding-sent = false; }
+    changed binding-kind => { root.binding-sent = false; }
+    changed left-number => { root.binding-sent = false; }
+    changed right-number => { root.binding-sent = false; }
+    function submit-binding() {
+        if (root.settings-locked || !root.binding-ready) { return; }
+        if (root.binding-kind == 0) {
+            Desk.action("device-bind", "\{root.active-device},\{root.slot},\{root.axis}");
+        } else if (root.binding-kind == 1) {
+            Desk.action("device-bind", "\{root.active-device},\{root.slot},pov");
+        } else {
+            Desk.action("device-bind", "\{root.active-device},\{root.slot},buttons,\{root.left-number.to-int() - 1},\{root.right-number.to-int() - 1}");
+        }
+        root.binding-sent = true;
+    }
     property <[int]> device-bits: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192];
     property <[string]> axes: ["X", "Y", "Z", "R", "U", "V"];
     property <string> key-direction: "0";
@@ -465,18 +535,14 @@ export component PracticePage inherits Rectangle {
                                 }
                             }
                         }
-                        if root.active-device >= 0 && root.selected(root.active-device) : DeskButton {
-                            label: Desk.tx("Read one sample", "Read one sample", "讀取一次樣本", "讀取一次樣本", "读取一次样本");
-                            available: !root.settings-locked;
-                            invoke => { Desk.action("device-test", "\{root.active-device}"); }
-                        }
                         if root.active-device >= 4 && root.selected(root.active-device) : VerticalLayout {
                             spacing: 6px;
                             Text {
-                                text: Desk.tx("Axis binding", "Axis binding", "軸向繫結", "軸向繫結", "轴向绑定");
+                                text: Desk.tx("1 · Choose the controller slot", "1 · Choose the controller slot", "1 · 選擇控制器插槽", "1 · 選擇控制器插槽", "1 · 选择控制器槽位");
                                 color: #eef5fa;
                                 font-size: 16px;
                                 font-weight: 600;
+                                wrap: word-wrap;
                             }
                             Text {
                                 text: root.slot < 0
@@ -484,6 +550,7 @@ export component PracticePage inherits Rectangle {
                                     : Desk.tx("Slot: \{root.slot}", "Slot: \{root.slot}", "插槽：\{root.slot}", "插槽：\{root.slot}", "槽位：\{root.slot}");
                                 color: #a8bbc5;
                                 font-size: 14px;
+                                wrap: word-wrap;
                             }
                             HorizontalLayout {
                                 spacing: 6px;
@@ -499,63 +566,159 @@ export component PracticePage inherits Rectangle {
                                 }
                             }
                             Text {
-                                text: Desk.tx("Choose an axis", "Choose an axis", "選擇軸向", "選擇軸向", "选择轴向");
+                                text: Desk.tx("2 · Choose a control to bind", "2 · Choose a control to bind", "2 · 選擇要繫結的控制項", "2 · 選擇要綁定的控制項", "2 · 选择要绑定的控制项");
+                                color: #eef5fa;
+                                font-size: 16px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+                            DeskButton {
+                                label: Desk.tx("Axis", "Axis", "軸向", "軸向", "轴向");
+                                primary: root.binding-kind == 0;
+                                available: !root.settings-locked && root.slot >= 0;
+                                invoke => { root.choose-kind(0); }
+                            }
+                            DeskButton {
+                                label: Desk.tx("Direction pad (POV)", "Direction pad (POV)", "方向帽（POV）", "方向帽（POV）", "方向帽（POV）");
+                                primary: root.binding-kind == 1;
+                                available: !root.settings-locked && root.slot >= 0;
+                                invoke => { root.choose-kind(1); }
+                            }
+                            DeskButton {
+                                label: Desk.tx("Two buttons", "Two buttons", "兩個按鈕", "兩個按鈕", "两个按钮");
+                                primary: root.binding-kind == 2;
+                                available: !root.settings-locked && root.slot >= 0;
+                                invoke => { root.choose-kind(2); }
+                            }
+                            if root.binding-kind == 0 : VerticalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: Desk.tx("Choose an axis", "Choose an axis", "選擇軸向", "選擇軸向", "选择轴向");
+                                    color: #a8bbc5;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    DeskButton {
+                                        label: "X";
+                                        primary: root.axis == 0;
+                                        available: !root.settings-locked;
+                                        invoke => { root.axis = 0; }
+                                    }
+                                    DeskButton {
+                                        label: "Y";
+                                        primary: root.axis == 1;
+                                        available: !root.settings-locked;
+                                        invoke => { root.axis = 1; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    DeskButton {
+                                        label: "Z";
+                                        primary: root.axis == 2;
+                                        available: !root.settings-locked;
+                                        invoke => { root.axis = 2; }
+                                    }
+                                    DeskButton {
+                                        label: "R";
+                                        primary: root.axis == 3;
+                                        available: !root.settings-locked;
+                                        invoke => { root.axis = 3; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    DeskButton {
+                                        label: "U";
+                                        primary: root.axis == 4;
+                                        available: !root.settings-locked;
+                                        invoke => { root.axis = 4; }
+                                    }
+                                    DeskButton {
+                                        label: "V";
+                                        primary: root.axis == 5;
+                                        available: !root.settings-locked;
+                                        invoke => { root.axis = 5; }
+                                    }
+                                }
+                            }
+                            if root.binding-kind == 1 : Text {
+                                text: Desk.tx("Use the left and right directions of the selected pad.", "Use the left and right directions of the selected pad.", "使用所選方向帽的左右方向。", "使用所選方向帽的左右方向。", "使用所选方向帽的左右方向。");
                                 color: #a8bbc5;
                                 font-size: 14px;
+                                wrap: word-wrap;
                             }
-                            HorizontalLayout {
+                            if root.binding-kind == 2 : VerticalLayout {
                                 spacing: 6px;
-                                DeskButton {
-                                    label: "X";
-                                    primary: root.axis == 0;
-                                    available: !root.settings-locked;
-                                    invoke => { root.axis = 0; }
+                                Text {
+                                    text: Desk.tx("Enter two different button numbers, from 1 to 32.", "Enter two different button numbers, from 1 to 32.", "輸入兩個不同的按鈕編號，範圍為 1 至 32。", "輸入兩個不同的按鈕編號，範圍為 1 至 32。", "输入两个不同的按钮编号，范围为 1 至 32。");
+                                    color: #a8bbc5;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
                                 }
-                                DeskButton {
-                                    label: "Y";
-                                    primary: root.axis == 1;
-                                    available: !root.settings-locked;
-                                    invoke => { root.axis = 1; }
+                                Text {
+                                    text: Desk.tx("Left button (1–32)", "Left button (1–32)", "向左按鈕（1–32）", "向左按鈕（1–32）", "向左按钮（1–32）");
+                                    color: #eef5fa;
+                                    font-size: 15px;
+                                    wrap: word-wrap;
                                 }
-                            }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                DeskButton {
-                                    label: "Z";
-                                    primary: root.axis == 2;
+                                ButtonNumber {
+                                    label: Desk.tx("Left button number", "Left button number", "向左按鈕編號", "向左按鈕編號", "向左按钮编号");
                                     available: !root.settings-locked;
-                                    invoke => { root.axis = 2; }
+                                    value <=> root.left-number;
                                 }
-                                DeskButton {
-                                    label: "R";
-                                    primary: root.axis == 3;
-                                    available: !root.settings-locked;
-                                    invoke => { root.axis = 3; }
+                                Text {
+                                    text: Desk.tx("Right button (1–32)", "Right button (1–32)", "向右按鈕（1–32）", "向右按鈕（1–32）", "向右按钮（1–32）");
+                                    color: #eef5fa;
+                                    font-size: 15px;
+                                    wrap: word-wrap;
                                 }
-                            }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                DeskButton {
-                                    label: "U";
-                                    primary: root.axis == 4;
+                                ButtonNumber {
+                                    label: Desk.tx("Right button number", "Right button number", "向右按鈕編號", "向右按鈕編號", "向右按钮编号");
                                     available: !root.settings-locked;
-                                    invoke => { root.axis = 4; }
+                                    value <=> root.right-number;
                                 }
-                                DeskButton {
-                                    label: "V";
-                                    primary: root.axis == 5;
-                                    available: !root.settings-locked;
-                                    invoke => { root.axis = 5; }
+                                if !root.valid-button(root.left-number) || !root.valid-button(root.right-number) || root.left-number == root.right-number : Text {
+                                    text: Desk.tx("Use two different whole numbers from 1 to 32.", "Use two different whole numbers from 1 to 32.", "請輸入 1 至 32 的兩個不同整數。", "請輸入 1 至 32 的兩個不同整數。", "请输入 1 至 32 的两个不同整数。");
+                                    color: #ffce8d;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
                                 }
                             }
                             DeskButton {
                                 label: Desk.tx("Apply binding", "Apply binding", "套用繫結", "套用繫結", "应用绑定");
-                                available: root.axis >= 0 && root.slot >= 0 && !root.settings-locked;
-                                invoke => { Desk.action("device-bind", "\{root.active-device},\{root.slot},\{root.axis}"); }
+                                primary: true;
+                                available: root.binding-ready && !root.settings-locked;
+                                invoke => { root.submit-binding(); }
+                            }
+                            Text {
+                                text: root.binding-sent
+                                    ? Desk.tx("3 · Check the status, then read one sample.", "3 · Check the status, then read one sample.", "3 · 檢查狀態，再讀取一次樣本。", "3 · 檢查狀態，再讀取一次樣本。", "3 · 检查状态，再读取一次样本。")
+                                    : Desk.tx("Apply the binding before reading a sample.", "Apply the binding before reading a sample.", "請先套用繫結，再讀取樣本。", "請先套用繫結，再讀取樣本。", "请先应用绑定，再读取样本。");
+                                color: #a8bbc5;
+                                font-size: 14px;
+                                wrap: word-wrap;
                             }
                         }
-
-                    }
+                        if root.active-device >= 0 && root.selected(root.active-device) : DeskButton {
+                            label: Desk.tx("Read one sample", "Read one sample", "讀取一次樣本", "讀取一次樣本", "读取一次样本");
+                            available: !root.settings-locked && (root.active-device < 4 || root.binding-sent);
+                            invoke => { Desk.action("device-test", "\{root.active-device}"); }
+                        }
+                        if root.active-device >= 4 && root.binding-sent : Text {
+                            text: Desk.tx("4 · Check the sample result before starting Teach.", "4 · Check the sample result before starting Teach.", "4 · 確認樣本結果後再開始示範。", "4 · 確認樣本結果後再開始示範。", "4 · 检查样本结果后再开始示范。");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        if root.active-device >= 4 && root.binding-sent : Text {
+                            text: Desk.device-status;
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }                    }
                 }
                 Text {
                     text: Desk.tx("Samples: \{Desk.samples}  ·  Hits: \{Desk.hits}  ·  Rounds: \{Desk.rounds}", "Samples: \{Desk.samples}  ·  Hits: \{Desk.hits}  ·  Rounds: \{Desk.rounds}", "樣本：\{Desk.samples}  ·  命中：\{Desk.hits}  ·  回合：\{Desk.rounds}", "樣本：\{Desk.samples}  ·  命中：\{Desk.hits}  ·  回合：\{Desk.rounds}", "样本：\{Desk.samples}  ·  命中：\{Desk.hits}  ·  回合：\{Desk.rounds}");

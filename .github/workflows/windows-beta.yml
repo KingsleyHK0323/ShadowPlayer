@@ -122,6 +122,11 @@ jobs:
             'src/rust/desktop/Cargo.toml',
             'src/rust/desktop/Cargo.lock',
             'tests/python/integration/verify_native_desktop.py',
+            # OpenAI-Codex_GitHubREPOManager02
+            '.github/desktop/upstream-notices.json',
+            'src/rust/desktop/examples/first_journey.rs',
+            'tests/python/integration/verify_native_journey.py',
+            'tests/python/integration/test_verify_native_journey.py',
             'packaging/windows/beta/ShadowPlayer.spec',
             'packaging/windows/beta/validate_bundle.py',
             'packaging/windows/beta/stage_bundle.py',
@@ -776,6 +781,24 @@ jobs:
             $previous = $path
           }
           $manifestHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $env:MANIFEST_PATH).Hash.ToLowerInvariant()
+          # OpenAI-Codex_JourneyCI
+          if (@($files | Where-Object { $_.path -match '(^|/)first_journey(\.exe)?$' }).Count -ne 0) { throw 'The journey probe must not be packaged.' }
+          $probe = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'shadowplayer-journey-probe/first_journey.exe'))
+          if ($env:SHADOWPLAYER_JOURNEY_PROBE -cne $probe -or $env:SHADOWPLAYER_JOURNEY_SHA256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid journey handoff.' }
+          foreach ($path in @($env:RUNNER_TEMP, (Join-Path $env:RUNNER_TEMP 'shadowplayer-journey-probe'), $probe)) {
+            $item = Get-Item -LiteralPath $path -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked journey probe is forbidden.' }
+          }
+          if (-not (Test-Path -LiteralPath $probe -PathType Leaf) -or
+              (Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:SHADOWPLAYER_JOURNEY_SHA256) { throw 'Journey probe hash mismatch.' }
+          $journeyLines = @(& $python -B tests/python/integration/verify_native_journey.py --executable (Join-Path $payload 'ShadowPlayer.exe'))
+          if ($LASTEXITCODE -ne 0) { throw 'Native journey failed.' }
+          $journeyLines | ForEach-Object { Write-Output $_ }
+          $journeyMatches = @($journeyLines | Where-Object { $_ -cmatch '\ANATIVE_JOURNEY_OK elapsed_ms=([1-9][0-9]*)\z' })
+          if ($journeyMatches.Count -ne 1) { throw 'Invalid native journey result.' }
+          $journeyMatch = [regex]::Match($journeyMatches[0], '\ANATIVE_JOURNEY_OK elapsed_ms=([1-9][0-9]*)\z')
+          [long]$elapsed = 0
+          if (-not [long]::TryParse($journeyMatch.Groups[1].Value, [ref]$elapsed) -or $elapsed -gt 300000) { throw 'Native journey exceeded five minutes.' }
           & pwsh -NoLogo -NoProfile -NonInteractive -File packaging/windows/beta/installer/Build-WindowsCandidate.ps1 -PayloadRoot $payload -ManifestPath $env:MANIFEST_PATH -OutputDirectory $env:OUTPUT_DIRECTORY -ExpectedManifestSha256 $manifestHash -FreshOnly
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & pwsh -NoLogo -NoProfile -NonInteractive -File packaging/windows/beta/installer/Test-WindowsCandidatePackage.ps1 -PackageDirectory $env:OUTPUT_DIRECTORY -ManifestPath $env:MANIFEST_PATH -ExpectedManifestSha256 $manifestHash -FreshOnly

@@ -48,6 +48,8 @@ export global Desk {
     in-out property <int> root-index: -1;
     in-out property <int> file-index: -1;
     in-out property <int> record-index: -1;
+    in-out property <bool> record-dirty: false;
+    in-out property <int> record-reset: 0;
     in-out property <int> record-page: 0;
     in-out property <bool> more-records: false;
     in-out property <bool> can-save: false;
@@ -77,3 +79,4 @@ export global Desk {
         return us;
     }
 }
+// OpenAI-Codex_VS_Designer01

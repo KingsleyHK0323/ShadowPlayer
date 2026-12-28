@@ -1,5 +1,6 @@
 //! Numeric Signal Catch practice and a frozen, local PlayStyle predictor.
 //! OpenAI-Codex_Practice
+//! OpenAI-Codex_SampleLedger
 
 use serde_json::{json, Value};
 
@@ -43,12 +44,52 @@ impl Action {
     }
 }
 
+// OpenAI-Codex_SampleLedger: provenance belongs only to recorded samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SampleSource {
+    Keyboard,
+    Pointer,
+    Controller,
+    Unknown,
+}
+
+impl SampleSource {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Keyboard => "manual_keyboard",
+            Self::Pointer => "manual_pointer",
+            Self::Controller => "manual_game_controller",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SampleRecord {
+    id: u64,
+    source: SampleSource,
+}
+
+// Compare only finite floating-point values, within two representable steps.
+fn same_float(value: &Value, expected: f64) -> bool {
+    if !value.is_f64() || !expected.is_finite() { return false; }
+    let Some(actual) = value.as_f64() else { return false };
+    if !actual.is_finite() { return false; }
+    if actual == expected { return true; }
+    fn ordered_bits(value: f64) -> u64 {
+        let bits = value.to_bits();
+        if bits >> 63 != 0 { !bits } else { bits | (1_u64 << 63) }
+    }
+    ordered_bits(actual).abs_diff(ordered_bits(expected)) <= 2
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Sample {
     time: f64,
     dx: f64,
     dy: f64,
     action: Action,
+    record: Option<SampleRecord>,
 }
 
 impl Sample {
@@ -171,6 +212,8 @@ pub struct Practice {
     model: Vec<Sample>,
     model_rows: Value,
     input: Option<Action>,
+    input_source: SampleSource,
+    next_sample_id: u64,
     x: f64,
     y: f64,
     time: f64,
@@ -191,6 +234,8 @@ impl Default for Practice {
             model: Vec::new(),
             model_rows: json!([]),
             input: Some(Action::Discrete(0)),
+            input_source: SampleSource::Unknown,
+            next_sample_id: 1,
             x: WIDTH / 2.0,
             y: 18.0,
             time: 0.0,
@@ -222,6 +267,7 @@ impl Practice {
         self.imitate = imitate;
         self.replace_pending = !imitate;
         self.input = Some(Action::Discrete(0));
+        self.input_source = SampleSource::Unknown;
         self.support = if self.model.is_empty() { Support::Untrained } else { Support::Insufficient };
         true
     }
@@ -230,6 +276,7 @@ impl Practice {
         self.running = false;
         self.paused = false;
         self.input = Some(Action::Discrete(0));
+        self.input_source = SampleSource::Unknown;
         self.replace_pending = false;
     }
 
@@ -238,6 +285,8 @@ impl Practice {
             self.paused = paused;
             if paused {
                 self.input = self.input.map(Action::released);
+                // A host-forced release is not a fresh device observation.
+                self.input_source = SampleSource::Unknown;
             }
         }
     }
@@ -245,6 +294,16 @@ impl Practice {
     pub fn set_input(&mut self, action: i32) {
         if !self.running || self.paused { return; }
         self.input = if (-1..=1).contains(&action) { Some(Action::Discrete(action)) } else { None };
+        self.input_source = SampleSource::Unknown;
+    }
+
+    /// Accept a verified keyboard or shared-pointer event from the host.
+    pub fn set_manual_input(&mut self, action: i32, keyboard: bool) {
+        if !self.running || self.paused { return; }
+        self.set_input(action);
+        if self.input.is_some() {
+            self.input_source = if keyboard { SampleSource::Keyboard } else { SampleSource::Pointer };
+        }
     }
 
     /// Preserve the floating-point label, including 0.0. Invalid input is not a label.
@@ -255,6 +314,7 @@ impl Practice {
         } else {
             None
         };
+        self.input_source = if self.input.is_some() { SampleSource::Controller } else { SampleSource::Unknown };
     }
 
     /// `elapsed_ms` is the increment since the previous tick, never a timestamp.
@@ -278,6 +338,10 @@ impl Practice {
                 self.paused = true;
                 return;
             };
+            if self.next_sample_id == u64::MAX {
+                self.pause(true);
+                return;
+            }
             if self.replace_pending {
                 self.rows.clear();
                 self.replace_pending = false;
@@ -286,7 +350,9 @@ impl Practice {
                 self.stop();
                 return;
             }
-            self.rows.push(Sample { time: self.time, dx, dy, action: input });
+            let record = SampleRecord { id: self.next_sample_id, source: self.input_source };
+            self.rows.push(Sample { time: self.time, dx, dy, action: input, record: Some(record) });
+            self.next_sample_id += 1;
             input.value()
         };
         let dt = elapsed_ms as f64 / 1000.0;
@@ -307,6 +373,46 @@ impl Practice {
     /// Raw examples for the host's train operation, independent of the installed model.
     pub fn rows(&self) -> Value {
         Value::Array(self.rows.iter().map(|sample| sample.json()).collect())
+    }
+
+    /// Match a training reply to the current recorded rows in order.
+    /// The host must also match the reply to its outstanding training request ID.
+    pub fn training_sources(&self, returned: &Value) -> Option<Value> {
+        let rows = returned.as_array()?;
+        if !(MIN_SAMPLES..=CAPACITY).contains(&rows.len()) || rows.len() != self.rows.len() {
+            return None;
+        }
+        let first = self.rows.first()?;
+        if !self.rows.iter().any(|sample| sample.action.value() != first.action.value()) {
+            return None;
+        }
+        let mut sources = Vec::with_capacity(rows.len());
+        let mut previous_id = 0;
+        for (row, sample) in rows.iter().zip(&self.rows) {
+            let record = sample.record?;
+            if record.id <= previous_id
+                || !matches!((record.source, sample.action),
+                    (SampleSource::Keyboard | SampleSource::Pointer, Action::Discrete(_))
+                    | (SampleSource::Controller, Action::Analog(_))
+                    | (SampleSource::Unknown, _))
+            { return None; }
+            previous_id = record.id;
+            let fields = row.as_array()?;
+            if fields.len() != 4
+                || !same_float(&fields[0], sample.time - first.time)
+                || !same_float(&fields[1], sample.dx)
+                || !same_float(&fields[2], sample.dy)
+            {
+                return None;
+            }
+            let action_matches = match sample.action {
+                Action::Discrete(action) => fields[3].is_i64() && fields[3].as_i64() == Some(i64::from(action)),
+                Action::Analog(action) => same_float(&fields[3], action),
+            };
+            if !action_matches { return None; }
+            sources.push(json!(record.source.name()));
+        }
+        Some(Value::Array(sources))
     }
 
     pub fn trained_rows(&self) -> Value {
@@ -348,7 +454,7 @@ impl Practice {
             } else {
                 return false;
             };
-            parsed.push(Sample { time, dx, dy, action });
+            parsed.push(Sample { time, dx, dy, action, record: None });
         }
         let first = parsed[0].action.value();
         if !parsed.iter().any(|sample| sample.action.value() != first) {
@@ -381,12 +487,111 @@ mod tests {
     use super::*;
 
     fn sample(action: Action) -> Sample {
-        Sample { time: 0.0, dx: 10.0, dy: 20.0, action }
+        Sample { time: 0.0, dx: 10.0, dy: 20.0, action, record: None }
     }
 
     fn model_rows() -> Value {
         Value::Array((0..12).map(|i| json!([i as f64 * 0.035, 10.0, 20.0,
             if i < 6 { -1 } else { 1 }])).collect())
+    }
+
+    #[test]
+    fn training_sources_follow_recorded_events_and_reject_mismatched_replies() {
+        let mut practice = Practice::default();
+        assert!(practice.start(false));
+        for _ in 0..3 {
+            practice.set_manual_input(-1, true);
+            practice.tick(35);
+            practice.set_manual_input(1, false);
+            practice.tick(35);
+            practice.set_analog(0.0);
+            practice.tick(35);
+            practice.set_input(0);
+            practice.tick(35);
+        }
+        practice.stop();
+        let rows = practice.rows();
+        let expected = json!([
+            "manual_keyboard", "manual_pointer", "manual_game_controller", "unknown",
+            "manual_keyboard", "manual_pointer", "manual_game_controller", "unknown",
+            "manual_keyboard", "manual_pointer", "manual_game_controller", "unknown"
+        ]);
+        assert_eq!(practice.training_sources(&rows), Some(expected));
+        assert!(rows[2][3].is_f64());
+        assert!(rows[3][3].is_i64());
+
+        let mut changed = rows.clone();
+        changed.as_array_mut().unwrap().swap(0, 1);
+        assert!(practice.training_sources(&changed).is_none());
+        changed = rows.clone();
+        changed[2][3] = json!(0);
+        assert!(practice.training_sources(&changed).is_none());
+        changed = rows.clone();
+        changed[0][3] = json!(-1.0);
+        assert!(practice.training_sources(&changed).is_none());
+        changed = rows.clone();
+        changed.as_array_mut().unwrap().pop();
+        assert!(practice.training_sources(&changed).is_none());
+        changed = rows.clone();
+        changed[1][1] = json!(999.0);
+        assert!(practice.training_sources(&changed).is_none());
+    }
+
+    #[test]
+    fn training_sources_use_relative_time_and_narrow_float_tolerance() {
+        let mut practice = Practice::default();
+        assert!(practice.start(false));
+        for index in 0..MIN_SAMPLES {
+            practice.set_manual_input(if index % 2 == 0 { -1 } else { 1 }, true);
+            practice.tick(35);
+        }
+        practice.stop();
+        for sample in &mut practice.rows { sample.time += 10.0; }
+        let origin = practice.rows[0].time;
+        let rows = Value::Array(practice.rows.iter().map(|sample| {
+            json!([sample.time - origin, sample.dx, sample.dy, sample.action.json()])
+        }).collect());
+        assert!(practice.training_sources(&rows).is_some());
+        assert!(practice.training_sources(&practice.rows()).is_none());
+        let value = rows[1][0].as_f64().unwrap();
+        let mut changed = rows.clone();
+        changed[1][0] = json!(f64::from_bits(value.to_bits() + 2));
+        assert!(practice.training_sources(&changed).is_some());
+        changed[1][0] = json!(f64::from_bits(value.to_bits() + 3));
+        assert!(practice.training_sources(&changed).is_none());
+        changed[1][0] = json!(0);
+        assert!(practice.training_sources(&changed).is_none());
+    }
+
+    #[test]
+    fn replacement_pause_and_capacity_keep_record_ids_aligned() {
+        let mut practice = Practice::default();
+        assert!(practice.start(false));
+        practice.set_manual_input(-1, true);
+        practice.tick(35);
+        let first = practice.rows[0].record.unwrap().id;
+        practice.pause(true);
+        practice.tick(35);
+        practice.pause(false);
+        practice.tick(35);
+        assert_eq!(practice.rows[1].action, Action::Discrete(0));
+        assert_eq!(practice.rows[1].record.unwrap().source, SampleSource::Unknown);
+        practice.stop();
+        assert!(practice.start(false));
+        practice.stop();
+        assert_eq!(practice.rows.len(), 2);
+        assert!(practice.start(false));
+        practice.set_analog(0.0);
+        practice.tick(1);
+        assert_eq!(practice.rows.len(), 1);
+        assert!(practice.rows[0].record.unwrap().id > first);
+        assert_eq!(practice.rows[0].record.unwrap().source, SampleSource::Controller);
+        for _ in 1..CAPACITY { practice.tick(1); }
+        let last = practice.rows.last().unwrap().record.unwrap().id;
+        practice.tick(1);
+        assert!(!practice.running);
+        assert_eq!(practice.rows.len(), CAPACITY);
+        assert_eq!(practice.rows.last().unwrap().record.unwrap().id, last);
     }
 
     #[test]

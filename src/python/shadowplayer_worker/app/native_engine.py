@@ -1,4 +1,4 @@
-"""Local line-oriented engine for the desktop shell. OpenAI-Codex_Engine."""
+"""Local line-oriented engine for the desktop shell. OpenAI-Codex_Engine, OpenAI-Codex_SourceExport."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ _DELEGATES = {
     "devices_": ("native_devices", "NativeDevices"),
 }
 _OP = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", re.ASCII)
+_EXPORT_SOURCES = frozenset({"manual_keyboard", "manual_pointer", "manual_game_controller", "unknown"})
 
 
 class EngineError(Exception):
@@ -156,16 +157,46 @@ def _local_zip(value, *, existing):
     return path
 
 
-def _export(params):
-    from shadowplayer_worker.learning.learning_package import prepare_package_preview, save_package_preview
+def _export_sources(rows, values, policy):
+    """Keep explicit observations aligned by position, including duplicate rows."""
+    _require(type(values) is list and len(values) == len(rows))
+    trained = policy.trained_samples()
+    _require(len(trained) == len(rows))
+    origin = _number(rows[0][0])
+    for row, source, frozen in zip(rows, values, trained, strict=True):
+        _require(type(source) is str and source in _EXPORT_SOURCES)
+        action = row[3]
+        if source in ("manual_keyboard", "manual_pointer"):
+            _require(type(action) is int and action in (-1, 0, 1))
+        elif source == "manual_game_controller":
+            _require(type(action) is float and -1 <= _number(action) <= 1)
+        # Unknown keeps the original integer or float without inferring a device.
+        _require(frozen[:3] == (_number(row[0]) - origin, _number(row[1]), _number(row[2]))
+                 and type(frozen[3]) is type(action) and frozen[3] == action)
+    return tuple(values)
 
-    _keys(params, "rows", "path")
+
+def _export(params):
+    from shadowplayer_worker.learning.learning_package import (
+        aggregate_source_categories, prepare_package_preview, save_package_preview,
+    )
+
+    _require(type(params) is dict)
+    has_sources = "sample_sources" in params
+    _keys(params, "rows", "path", *(("sample_sources",) if has_sources else ()))
     policy = _policy(params["rows"])
+    sources = _export_sources(params["rows"], params["sample_sources"], policy) if has_sources else None
     path = _local_zip(params["path"], existing=False)
     try:
-        # The protocol has no verified source labels. Preserve that uncertainty.
-        preview = prepare_package_preview(policy, source_category="unknown",
-                                          consent_scope="this_local_export_only")
+        if sources is None:
+            # Legacy callers have no per-row observations. Keep the v4 unknown export.
+            preview = prepare_package_preview(policy, source_category="unknown",
+                                              consent_scope="this_local_export_only")
+        else:
+            preview = prepare_package_preview(
+                policy, source_category=aggregate_source_categories(sources),
+                consent_scope="this_local_export_only", sample_sources=sources,
+            )
         save_package_preview(preview, path)
     except OSError:
         raise EngineError("io_error") from None

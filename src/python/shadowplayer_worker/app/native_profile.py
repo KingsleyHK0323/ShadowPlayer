@@ -1,7 +1,8 @@
-"""Local, consent-gated profile operations for the native desktop. OpenAI-Codex_Prefs."""
+"""Local, consent-gated profile operations for the native desktop. OpenAI-Codex_ProfileAtomic."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import math
 import sys
@@ -45,6 +46,30 @@ def _confirmed(value):
         raise ProfileError("confirmation_required")
 
 
+class _Preferences(dict):
+    """Carry verified file identities without persisting additional fields."""
+
+
+def _read_profile_files(store):
+    values, items = [], []
+    for name in reset._NAMES:
+        file = store.read(name)
+        items.append(None if file is None else file.item(name))
+        if file is None:
+            values.append(None)
+        else:
+            if not reset._valid_state(name, file.data):
+                raise ProfileError("storage_unavailable")
+            values.append(reset._json(file.data))
+    preferences = _Preferences(values[0] or {})
+    preferences.preference_item, preferences.notice_item = items
+    return preferences, values[1]
+
+
+def _notice_marker(preferences, decision):
+    return decision, getattr(preferences, "notice_item", None)
+
+
 def _snapshot():
     """Inspect without recovering, creating, or deleting any state."""
     plan = reset.prepare_upgrade_reset()
@@ -57,32 +82,64 @@ def _snapshot():
     with reset._Store(plan.directory) as store:
         if reset._inspect(store) != plan:
             raise ProfileError("storage_unavailable")
-        values = []
-        for name in reset._NAMES:
-            file = store.read(name)
-            if file is None:
-                values.append(None)
-            else:
-                if not reset._valid_state(name, file.data):
-                    raise ProfileError("storage_unavailable")
-                values.append(reset._json(file.data))
-        return plan, values[0] or {}, values[1]
+        preferences, decision = _read_profile_files(store)
+        return plan, preferences, decision
 
 
-def _writable_snapshot():
+def _writable_snapshot(expected_plan, expected_preferences, expected_decision):
     plan, preferences, decision = _snapshot()
     if plan.read_only:
         raise ProfileError("read_only")
     if plan.items:
         raise ProfileError("reset_required")
+    if (plan.directory != expected_plan.directory
+            or plan.directory_identity != expected_plan.directory_identity):
+        raise ProfileError("storage_unavailable")
+    if (_notice_marker(preferences, decision) != _notice_marker(expected_preferences, expected_decision)
+            or (preferences.get("storage_consent") is True)
+            != (expected_preferences.get("storage_consent") is True)):
+        raise ProfileError("consent_changed")
     if not plan.completed:
-        # A fresh profile receives its receipt only at the first explicit write.
-        if reset.ensure_upgrade_receipt() is not True:
+        # Apply this exact reviewed plan; a replaced directory must not receive a receipt.
+        if reset.complete_upgrade_reset(plan, confirmed=False) is not True:
             raise ProfileError("storage_unavailable")
         plan, preferences, decision = _snapshot()
         if not plan.completed or plan.read_only:
             raise ProfileError("storage_unavailable")
     return preferences, decision
+
+@contextmanager
+def _profile_transaction(plan, preferences, decision, *, create=False, grant_updates=False):
+    """Serialize native writers and merge only after rechecking the reviewed state."""
+    if plan.read_only:
+        raise ProfileError("read_only")
+    if create:
+        # Receipt creation acquires its own store lock; never nest the locks.
+        _writable_snapshot(plan, preferences, decision)
+    directory, restricted = reset._startup_profile_directory()
+    if restricted or directory != plan.directory:
+        raise ProfileError("storage_unavailable")
+    reset._require_standard_user()
+    with reset._Store(directory) as store:
+        actual = reset._inspect(store)
+        if (actual.read_only or actual.directory != plan.directory
+                or (plan.directory_identity is not None
+                    and actual.directory_identity != plan.directory_identity)
+                or actual.items or (create and not actual.completed)):
+            raise ProfileError("storage_unavailable")
+        latest, current_decision = _read_profile_files(store)
+        if (_notice_marker(latest, current_decision) != _notice_marker(preferences, decision)
+                or (latest.get("storage_consent") is True)
+                != (preferences.get("storage_consent") is True)):
+            raise ProfileError("consent_changed")
+        if (grant_updates and getattr(latest, "preference_item", None)
+                != getattr(preferences, "preference_item", None)):
+            # Even a repeated withdrawal replaces the file and invalidates a pending grant.
+            raise ProfileError("preferences_changed")
+        store._check_directory()
+        yield latest, current_decision
+        store._check_directory()
+
 
 def _save_preferences(document, *, remember, language, updates):
     # Use the application's existing serializer and preserve unrelated preferences.
@@ -97,7 +154,7 @@ def _save_preferences(document, *, remember, language, updates):
     saved = save_app_preferences(
         path, document.get("sidebar_mode", "quick_links"), remember,
         document.get("recent_projects", ()),
-        display_language=_LANGUAGES[language] if remember else None,
+        display_language=_LANGUAGES[language] if remember and language is not None else None,
         update_check_permission=updates,
     )
     if saved is not True:
@@ -110,6 +167,7 @@ class NativeProfile:
     def __init__(self):
         self._plan = None
         self._accepted = False
+        self._session_notice = None
         self._language = None
         self._closed = False
 
@@ -117,6 +175,7 @@ class NativeProfile:
         """Revoke session-only consent and any unconfirmed reset plan."""
         self._plan = None
         self._accepted = False
+        self._session_notice = None
         self._language = None
         self._closed = True
 
@@ -125,7 +184,9 @@ class NativeProfile:
             return {"reset": True, "accepted": False, "updates": False,
                     "lang": 0, "remember": False}
         remembered_notice = decision is not None and decision["version"] == notice.NOTICE_VERSION
-        accepted = self._accepted or remembered_notice
+        accepted = remembered_notice or (
+            self._accepted and self._session_notice == _notice_marker(preferences, decision)
+        )
         saved_language = preferences.get("display_language")
         lang = self._language
         if lang is None:
@@ -146,7 +207,7 @@ class NativeProfile:
         try:
             return self._handle(op, params)
         except ProfileError as error:
-            if error.code == "storage_unavailable":
+            if error.code in ("storage_unavailable", "consent_changed"):
                 self._plan = None
                 self._accepted = False
                 self._language = None
@@ -194,13 +255,14 @@ class NativeProfile:
             if remember:
                 if plan.read_only:
                     raise ProfileError("read_only")
-                _writable_snapshot()
-                decision_result = notice.complete_notice_decision(
-                    reset._profile_directory() / "notice-acceptance.json", True, True,
-                )
-                if not decision_result.persistence_succeeded:
-                    raise ProfileError("storage_unavailable")
-            self._accepted = True
+                with _profile_transaction(plan, preferences, decision, create=True):
+                    decision_result = notice.complete_notice_decision(
+                        plan.directory / "notice-acceptance.json", True, True,
+                    )
+                    if not decision_result.persistence_succeeded:
+                        raise ProfileError("storage_unavailable")
+            self._accepted = not remember
+            self._session_notice = _notice_marker(preferences, decision) if not remember else None
             self._language = lang
             self._plan = None
             return self._view(*_snapshot())
@@ -223,37 +285,44 @@ class NativeProfile:
         if not self._view(plan, preferences, decision)["accepted"]:
             raise ProfileError("consent_required")
         if op == "profile_forget":
-            if decision is not None:
-                if plan.read_only:
+            if plan.read_only:
+                if decision is not None:
                     raise ProfileError("read_only")
-                _writable_snapshot()
-                if notice.invalidate_notice_decision(
-                    reset._profile_directory() / "notice-acceptance.json"
-                ) is not True:
-                    raise ProfileError("storage_unavailable")
+            else:
+                with _profile_transaction(plan, preferences, decision, create=decision is not None):
+                    if decision is not None and notice.invalidate_notice_decision(
+                        plan.directory / "notice-acceptance.json"
+                    ) is not True:
+                        raise ProfileError("storage_unavailable")
             self._accepted = False
+            self._session_notice = None
             self._language = None
             return self._view(*_snapshot())
         if plan.read_only:
             raise ProfileError("read_only")
         if op == "profile_updates":
             enabled = params["enabled"]
-            if preferences.get("update_check_permission") is not enabled:
-                preferences, _ = _writable_snapshot()
-                language = self._view(plan, preferences, decision)["lang"]
+            # Persist withdrawals even when already disabled, so a pending grant cannot win.
+            with _profile_transaction(
+                    plan, preferences, decision, create=True, grant_updates=enabled) as (latest, _):
+                saved_language = latest.get("display_language")
+                language = (_LANGUAGES.index(saved_language) if saved_language in _LANGUAGES
+                            else (None if latest.get("storage_consent") is True
+                                  else self._view(plan, latest, decision)["lang"]))
                 _save_preferences(
-                    preferences, remember=preferences.get("storage_consent") is True,
+                    latest, remember=latest.get("storage_consent") is True,
                     language=language, updates=enabled,
                 )
         else:
             remember, language = params["remember"], params["lang"]
-            # A session-only language choice does not create a preference file.
-            if remember or preferences.get("storage_consent") is True:
-                preferences, _ = _writable_snapshot()
-                _save_preferences(
-                    preferences, remember=remember, language=language,
-                    updates=preferences.get("update_check_permission"),
-                )
+            write = remember or preferences.get("storage_consent") is True
+            with _profile_transaction(plan, preferences, decision, create=write) as (latest, _):
+                # A session-only language choice never creates a preference file.
+                if write:
+                    _save_preferences(
+                        latest, remember=remember, language=language,
+                        updates=latest.get("update_check_permission"),
+                    )
             self._language = language
         return self._view(*_snapshot())
 

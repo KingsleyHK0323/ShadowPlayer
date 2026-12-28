@@ -1,0 +1,518 @@
+//! Hosted first-journey probe. This example is not included in product bundles.
+//! OpenAI-Codex_JourneyProbe
+
+#[path = "../src/cadence.rs"]
+mod cadence;
+#[path = "../src/devices.rs"]
+mod devices;
+#[path = "../src/messages.rs"]
+mod messages;
+#[path = "../src/monitor.rs"]
+mod monitor;
+#[path = "../src/practice.rs"]
+mod practice;
+#[path = "../src/profile.rs"]
+mod profile;
+#[path = "../src/shell.rs"]
+mod shell;
+#[path = "../src/worker.rs"]
+mod worker;
+#[path = "../src/workspace.rs"]
+mod workspace;
+
+use slint::{ComponentHandle, Timer, TimerMode};
+use std::cell::RefCell;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+slint::include_modules!();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Teach,
+    Replay,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Profile,
+    TeachPage,
+    Left,
+    Release,
+    Right,
+    Paused,
+    PauseHold,
+    Resume,
+    ResumeHold,
+    ResumeInput,
+    StopTeach,
+    Training,
+    ImitatePage,
+    ImitateStart,
+    Imitating,
+    StopImitate,
+    Workspace,
+    ExportPrompt,
+    CancelExport,
+    ExportAgain,
+    Exporting,
+    LoadPrompt,
+    Loading,
+    Exiting,
+}
+
+impl Phase {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Profile => "profile",
+            Self::TeachPage => "teach_start",
+            Self::Left | Self::Release | Self::Right => "teach_input",
+            Self::Paused | Self::PauseHold | Self::Resume | Self::ResumeHold
+            | Self::ResumeInput => "pause",
+            Self::StopTeach | Self::Training => "training",
+            Self::ImitatePage | Self::ImitateStart | Self::Imitating | Self::StopImitate => "imitate",
+            Self::Workspace | Self::ExportPrompt | Self::CancelExport
+            | Self::ExportAgain | Self::Exporting => "export",
+            Self::LoadPrompt | Self::Loading => "load",
+            Self::Exiting => "exit",
+        }
+    }
+
+    fn timeout(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::Profile | Self::Training | Self::Exporting | Self::Loading => 40,
+            _ => 15,
+        })
+    }
+}
+
+fn plain_file(path: &Path) -> Result<bool, &'static str> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() { return Err("unsafe_path"); }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if metadata.file_attributes() & 0x400 != 0 { return Err("unsafe_path"); }
+            }
+            if !metadata.is_file() { return Err("unsafe_path"); }
+            Ok(metadata.len() > 0)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("file_access"),
+    }
+}
+
+fn absent(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn checked_directory(path: &Path) -> bool {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
+        return false;
+    }
+    #[cfg(windows)]
+    if !matches!(path.components().next(), Some(Component::Prefix(p))
+        if matches!(p.kind(), std::path::Prefix::Disk(_))) { return false; }
+    for ancestor in path.ancestors() {
+        let Ok(metadata) = fs::symlink_metadata(ancestor) else { return false };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() { return false; }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 { return false; }
+        }
+    }
+    true
+}
+
+fn checked_tree(path: &Path, _allow_internal_links: bool) -> bool {
+    if !checked_directory(path) { return false; }
+    let mut pending = vec![path.to_path_buf()];
+    let mut entries = 0usize;
+    while let Some(directory) = pending.pop() {
+        let Ok(children) = fs::read_dir(directory) else { return false };
+        for child in children {
+            let Ok(child) = child else { return false };
+            entries += 1;
+            if entries > 100_000 { return false; }
+            let child_path = child.path();
+            let Ok(metadata) = fs::symlink_metadata(&child_path) else { return false };
+            if metadata.file_type().is_symlink() {
+                #[cfg(target_os = "linux")]
+                {
+                    // The host verifies relative PyInstaller links inside _internal.
+                    let internal = path.join("_internal");
+                    if !_allow_internal_links || !child_path.starts_with(&internal) { return false; }
+                    let Ok(target) = fs::read_link(&child_path) else { return false };
+                    let Ok(root) = fs::canonicalize(&internal) else { return false };
+                    let Ok(resolved) = fs::canonicalize(&child_path) else { return false };
+                    if target.is_absolute() || !resolved.starts_with(root) { return false; }
+                    continue;
+                }
+                #[cfg(not(target_os = "linux"))]
+                return false;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if metadata.file_attributes() & 0x400 != 0 { return false; }
+            }
+            if metadata.is_dir() { pending.push(child_path); }
+            else if !metadata.is_file() { return false; }
+        }
+    }
+    true
+}
+
+fn isolated_path() -> Result<PathBuf, &'static str> {
+    if std::env::var_os("SHADOWPLAYER_JOURNEY").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return Err("environment");
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("environment")?);
+    if home.file_name() != Some(std::ffi::OsStr::new("home")) || !checked_directory(&home) {
+        return Err("environment");
+    }
+    let work = home.parent().ok_or("environment")?;
+    if !work.file_name().and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("shadowplayer-journey-"))
+    { return Err("environment"); }
+    let bundle = work.join("bundle");
+    #[cfg(windows)]
+    let config = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("environment")?);
+    #[cfg(target_os = "linux")]
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    #[cfg(not(any(windows, target_os = "linux")))]
+    return Err("environment");
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let expected_config = home.join(if cfg!(windows) { "localappdata" } else { "config" });
+        if config != expected_config || !checked_tree(&home, false) || !checked_tree(&bundle, true) {
+            return Err("environment");
+        }
+        // The production worker resolves the engine relative to the current executable.
+        let exe = std::env::current_exe().map_err(|_| "environment")?;
+        let probe = bundle.join(if cfg!(windows) { "first_journey.exe" } else { "first_journey" });
+        let engine = bundle.join(if cfg!(windows) { "ShadowPlayerEngine.exe" } else { "ShadowPlayerEngine" });
+        if exe != probe || !plain_file(&probe)? || !plain_file(&engine)?
+            || !checked_directory(&bundle.join("_internal"))
+        { return Err("engine_location"); }
+        Ok(home.join("journey.zip"))
+    }
+}
+
+fn action(ui: &DeskWindow, op: &str, value: &str) {
+    ui.global::<Desk>().invoke_action(op.into(), value.into());
+}
+
+struct Journey {
+    mode: Mode,
+    phase: Phase,
+    started: Instant,
+    entered: Instant,
+    zip: PathBuf,
+    count: i32,
+    x: f32,
+    failure: Option<&'static str>,
+    completed: bool,
+    load_confirmed: bool,
+}
+
+impl Journey {
+    fn new(mode: Mode, zip: PathBuf) -> Self {
+        let now = Instant::now();
+        Self { mode, phase: Phase::Profile, started: now, entered: now, zip,
+            count: 0, x: 0.0, failure: None, completed: false, load_confirmed: false }
+    }
+
+    fn go(&mut self, phase: Phase) {
+        self.phase = phase;
+        self.entered = Instant::now();
+    }
+
+    fn fail(&mut self, ui: &DeskWindow, code: &'static str) {
+        self.failure = Some(code);
+        self.go(Phase::Exiting);
+        let desk = ui.global::<Desk>();
+        if desk.get_confirming() { action(ui, "confirm", "no"); }
+        action(ui, "move", "0");
+        action(ui, "stop", "");
+        action(ui, "exit", "");
+        // A failed probe may have an unexpected modal. Never confirm a discard.
+        if desk.get_confirming() { let _ = slint::quit_event_loop(); }
+    }
+
+    fn finish(&mut self, ui: &DeskWindow) {
+        let desk = ui.global::<Desk>();
+        if desk.get_confirming() || desk.get_dirty() || desk.get_running() {
+            self.fail(ui, "exit_state");
+            return;
+        }
+        self.completed = true;
+        self.go(Phase::Exiting);
+        action(ui, "exit", "");
+    }
+
+    fn step(&mut self, ui: &DeskWindow) {
+        if self.phase == Phase::Exiting { return; }
+        if self.started.elapsed() > Duration::from_secs(120) || self.entered.elapsed() > self.phase.timeout() {
+            self.fail(ui, self.phase.code());
+            return;
+        }
+        let desk = ui.global::<Desk>();
+        let path = match self.zip.to_str() {
+            Some(path) => path.to_owned(),
+            None => { self.fail(ui, "path_encoding"); return; }
+        };
+        match self.phase {
+            Phase::Profile => {
+                if !desk.get_profile_ready() || desk.get_busy() { return; }
+                if desk.get_consented() || desk.get_trained() || desk.get_samples() != 0
+                    || desk.get_remember_preferences() || desk.get_check_updates()
+                    || desk.get_notice_text().is_empty() || desk.get_error()
+                { self.fail(ui, "profile_state"); return; }
+                self.go(if self.mode == Mode::Teach { Phase::TeachPage } else { Phase::LoadPrompt });
+                action(ui, "accept", r#"{"remember":false,"lang":0}"#);
+            }
+            Phase::TeachPage => {
+                if !desk.get_consented() || desk.get_busy() { return; }
+                if desk.get_remember_preferences() || desk.get_check_updates() || desk.get_trained() {
+                    self.fail(ui, "consent_state"); return;
+                }
+                if desk.get_page() != 2 { action(ui, "page", "2"); return; }
+                if desk.get_selected_devices() & 1 == 0 {
+                    self.fail(ui, "keyboard_selection"); return;
+                }
+                // Deliver the first real input in the same event turn as Teach.
+                action(ui, "teach", "");
+                if !desk.get_running() || desk.get_paused() || desk.get_samples() != 0 {
+                    self.fail(ui, "teach_start"); return;
+                }
+                self.x = desk.get_player_x();
+                self.go(Phase::Left);
+                action(ui, "move", "-1");
+            }
+            Phase::Left => {
+                if !desk.get_running() || desk.get_paused() { self.fail(ui, "teach_interrupted"); return; }
+                if desk.get_samples() >= 5 && desk.get_player_x() < self.x - 0.003 {
+                    self.count = desk.get_samples();
+                    self.go(Phase::Release);
+                    action(ui, "move", "0");
+                }
+            }
+            Phase::Release => {
+                if !desk.get_running() || desk.get_paused() { self.fail(ui, "teach_interrupted"); return; }
+                if desk.get_samples() >= self.count + 4 {
+                    self.count = desk.get_samples();
+                    self.x = desk.get_player_x();
+                    self.go(Phase::Right);
+                    action(ui, "move", "1");
+                }
+            }
+            Phase::Right => {
+                if !desk.get_running() || desk.get_paused() { self.fail(ui, "teach_interrupted"); return; }
+                if desk.get_samples() >= self.count + 8 && desk.get_player_x() > self.x + 0.003 {
+                    self.go(Phase::Paused);
+                    action(ui, "move", "0");
+                    action(ui, "pause", "");
+                }
+            }
+            Phase::Paused => {
+                if desk.get_paused() {
+                    self.count = desk.get_samples();
+                    self.go(Phase::PauseHold);
+                }
+            }
+            Phase::PauseHold => {
+                if !desk.get_paused() || desk.get_samples() != self.count {
+                    self.fail(ui, "pause_samples"); return;
+                }
+                if self.entered.elapsed() >= Duration::from_millis(100) {
+                    self.go(Phase::Resume);
+                    action(ui, "pause", "");
+                }
+            }
+            Phase::Resume => {
+                if !desk.get_running() || desk.get_samples() != self.count {
+                    self.fail(ui, "resume_samples"); return;
+                }
+                if !desk.get_paused() { self.go(Phase::ResumeHold); }
+            }
+            Phase::ResumeHold => {
+                if !desk.get_running() || desk.get_paused() || desk.get_samples() != self.count {
+                    self.fail(ui, "resume_samples"); return;
+                }
+                // Resume alone must not record; request fresh input only after observing the hold.
+                if self.entered.elapsed() >= Duration::from_millis(150) {
+                    self.x = desk.get_player_x();
+                    self.go(Phase::ResumeInput);
+                    action(ui, "move", "1");
+                }
+            }
+            Phase::ResumeInput => {
+                if !desk.get_running() || desk.get_paused() {
+                    self.fail(ui, "teach_interrupted"); return;
+                }
+                if desk.get_samples() >= self.count + 4 && desk.get_player_x() > self.x + 0.003 {
+                    if desk.get_samples() < 12 { self.fail(ui, "sample_count"); return; }
+                    self.go(Phase::StopTeach);
+                    action(ui, "move", "0");
+                    action(ui, "stop", "");
+                }
+            }
+            Phase::StopTeach => {
+                if desk.get_running() || desk.get_busy() { return; }
+                if desk.get_samples() < 12 || desk.get_trained() {
+                    self.fail(ui, "sample_count"); return;
+                }
+                self.go(Phase::Training);
+                action(ui, "train", "");
+            }
+            Phase::Training => {
+                if desk.get_trained() && !desk.get_busy() {
+                    self.go(Phase::ImitatePage);
+                    action(ui, "page", "3");
+                } else if desk.get_error() { self.fail(ui, "training"); }
+            }
+            Phase::ImitatePage => {
+                if desk.get_page() != 3 || desk.get_busy() || !desk.get_trained() { return; }
+                self.go(Phase::ImitateStart);
+                action(ui, "imitate", "");
+            }
+            Phase::ImitateStart => {
+                if desk.get_running() && !desk.get_paused() {
+                    self.x = desk.get_player_x();
+                    self.go(Phase::Imitating);
+                }
+            }
+            Phase::Imitating => {
+                if !desk.get_running() || desk.get_paused() { self.fail(ui, "imitate_interrupted"); return; }
+                // The taught first direction is left. Require a real supported displacement.
+                if desk.get_player_x() < self.x - 0.002 {
+                    self.go(Phase::StopImitate);
+                    action(ui, "stop", "");
+                }
+            }
+            Phase::StopImitate => {
+                if desk.get_running() || desk.get_busy() { return; }
+                if self.mode == Mode::Replay { self.finish(ui); }
+                else {
+                    self.go(Phase::Workspace);
+                    action(ui, "page", "5");
+                }
+            }
+            Phase::Workspace => {
+                if desk.get_page() != 5 || desk.get_busy() { return; }
+                if !absent(&self.zip) { self.fail(ui, "export_exists"); return; }
+                self.go(Phase::ExportPrompt);
+                action(ui, "export", &path);
+            }
+            Phase::ExportPrompt => {
+                if desk.get_confirming() {
+                    if !absent(&self.zip) { self.fail(ui, "export_early"); return; }
+                    self.go(Phase::CancelExport);
+                    action(ui, "confirm", "no");
+                }
+            }
+            Phase::CancelExport => {
+                if desk.get_confirming() || desk.get_busy() { return; }
+                if !absent(&self.zip) { self.fail(ui, "cancel_wrote"); return; }
+                self.go(Phase::ExportAgain);
+                action(ui, "export", &path);
+            }
+            Phase::ExportAgain => {
+                if desk.get_confirming() {
+                    if !absent(&self.zip) { self.fail(ui, "export_early"); return; }
+                    self.go(Phase::Exporting);
+                    action(ui, "confirm", "yes");
+                }
+            }
+            Phase::Exporting => {
+                if desk.get_busy() || desk.get_confirming() { return; }
+                if desk.get_status().to_string() == "Local ZIP exported." {
+                    if plain_file(&self.zip) != Ok(true) { self.fail(ui, "export_file"); return; }
+                    self.finish(ui);
+                } else if desk.get_error() { self.fail(ui, "export"); }
+            }
+            Phase::LoadPrompt => {
+                if !desk.get_consented() || desk.get_busy() { return; }
+                if desk.get_trained() || plain_file(&self.zip) != Ok(true) {
+                    self.fail(ui, "load_state"); return;
+                }
+                if desk.get_page() != 5 { action(ui, "page", "5"); return; }
+                action(ui, "load", &path);
+                // The next tick observes the actual confirmation, not a synthetic result.
+                self.go(Phase::Loading);
+            }
+            Phase::Loading => {
+                if desk.get_confirming() {
+                    if !self.load_confirmed {
+                        self.load_confirmed = true;
+                        action(ui, "confirm", "yes");
+                    }
+                    return;
+                }
+                if desk.get_trained() && !self.load_confirmed {
+                    self.fail(ui, "load_confirmation"); return;
+                }
+                if desk.get_trained() && !desk.get_busy() {
+                    self.go(Phase::ImitatePage);
+                    action(ui, "page", "3");
+                } else if desk.get_error() { self.fail(ui, "load"); }
+            }
+            Phase::Exiting => {}
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mode = match args.as_slice() {
+        [arg] if arg == "teach" => Mode::Teach,
+        [arg] if arg == "replay" => Mode::Replay,
+        _ => { eprintln!("SHADOWPLAYER_JOURNEY_FAILED arguments"); std::process::exit(1); }
+    };
+    let zip = match isolated_path() {
+        Ok(path) => path,
+        Err(code) => { eprintln!("SHADOWPLAYER_JOURNEY_FAILED {code}"); std::process::exit(1); }
+    };
+    if (mode == Mode::Teach && !absent(&zip))
+        || (mode == Mode::Replay && plain_file(&zip) != Ok(true))
+    {
+        eprintln!("SHADOWPLAYER_JOURNEY_FAILED initial_file");
+        std::process::exit(1);
+    }
+
+    let journey = Rc::new(RefCell::new(Journey::new(mode, zip)));
+    let timer = Rc::new(Timer::default());
+    let hook_journey = Rc::clone(&journey);
+    let hook_timer = Rc::clone(&timer);
+    let result = shell::run_with_hook(false, move |ui: &DeskWindow| {
+        let weak_ui = ui.as_weak();
+        let weak_timer = Rc::downgrade(&hook_timer);
+        hook_timer.start(TimerMode::Repeated, Duration::from_millis(20), move || {
+            let Some(ui) = weak_ui.upgrade() else {
+                if let Some(timer) = weak_timer.upgrade() { timer.stop(); }
+                return;
+            };
+            let mut journey = hook_journey.borrow_mut();
+            journey.step(&ui);
+            if journey.phase == Phase::Exiting {
+                if let Some(timer) = weak_timer.upgrade() { timer.stop(); }
+            }
+        });
+    });
+    timer.stop();
+    let journey = journey.borrow();
+    if matches!(result, Ok(true)) && journey.completed && journey.failure.is_none() {
+        println!("{}", if mode == Mode::Teach {
+            "SHADOWPLAYER_JOURNEY_TEACH_OK"
+        } else { "SHADOWPLAYER_JOURNEY_REPLAY_OK" });
+    } else {
+        eprintln!("SHADOWPLAYER_JOURNEY_FAILED {}", journey.failure.unwrap_or("shutdown"));
+        std::process::exit(1);
+    }
+}

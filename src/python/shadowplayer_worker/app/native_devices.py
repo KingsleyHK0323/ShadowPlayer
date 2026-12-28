@@ -1,6 +1,7 @@
 """Consent-scoped local controller sampling for the native desktop.
 
 OpenAI-Codex_Inputs
+OpenAI-Codex_ControlMap
 """
 
 from __future__ import annotations
@@ -29,13 +30,25 @@ def _keys(params, *names):
         raise ValueError("invalid_device_request")
 
 
-def _binding(index, slot, axis):
+# OpenAI-Codex_ControlMap: accept one explicit control per selected source.
+def _binding(index, slot, control, *buttons):
     index = _integer(index, 4, len(SUPPORTED_SOURCES) - 1)
     slot = _integer(slot, 0, 15)
-    axis = _integer(axis, 0, len(JOYSTICK_AXES) - 1)
+    axis = left = right = None
+    use_pov = False
+    if type(control) is int and not buttons:
+        axis = JOYSTICK_AXES[_integer(control, 0, len(JOYSTICK_AXES) - 1)]
+    elif control == "pov" and not buttons:
+        use_pov = True
+    elif control == "buttons" and len(buttons) == 2:
+        left, right = (_integer(button, 0, 31) for button in buttons)
+        if left == right:
+            raise ValueError("invalid_device_request")
+    else:
+        raise ValueError("invalid_device_request")
     return index, JoystickBinding(
-        JOYSTICK_SOURCES[index - 4], slot, JOYSTICK_AXES[axis],
-        left_button=None, right_button=None, use_pov=False,
+        JOYSTICK_SOURCES[index - 4], slot, axis,
+        left_button=left, right_button=right, use_pov=use_pov,
     )
 
 
@@ -76,13 +89,26 @@ class NativeDevices:
         for index, binding in bindings:
             reading = readings.get(binding.slot)
             status = statuses.get(binding.slot)
-            axis = JOYSTICK_AXES.index(binding.axis)
             if not isinstance(reading, JoystickReading) or type(status) is not str or not (
                 status == "connected" or status.startswith("connected (")
             ):
                 states.append([index, "unavailable"])
-            elif reading.axis_available is not None and not reading.axis_available[axis]:
-                states.append([index, "axis_unavailable"])
+                continue
+            if binding.axis is not None:
+                axis = JOYSTICK_AXES.index(binding.axis)
+                unavailable = reading.axis_available is not None and not reading.axis_available[axis]
+                reason = "axis_unavailable"
+            elif binding.use_pov:
+                unavailable = not reading.pov_available
+                reason = "pov_unavailable"
+            else:
+                # Both buttons must have been observed before a released value is neutral.
+                unavailable = (reading.observed_buttons is None
+                               or binding.left_button not in reading.observed_buttons
+                               or binding.right_button not in reading.observed_buttons)
+                reason = "buttons_unavailable"
+            if unavailable:
+                states.append([index, reason])
             else:
                 values.append(map_joystick_reading(binding, reading))
                 states.append([index, "connected"])
@@ -99,7 +125,7 @@ class NativeDevices:
         bindings = []
         seen = set()
         for entry in params["bindings"]:
-            if type(entry) is not list or len(entry) != 3:
+            if type(entry) is not list or len(entry) not in (3, 5):
                 raise ValueError("invalid_device_request")
             index, binding = _binding(*entry)
             if index in seen or not selected & (1 << index):
@@ -117,17 +143,32 @@ class NativeDevices:
         return self._read(sorted(bindings, key=lambda item: item[0]))
 
     def _test(self, params):
-        _keys(params, "index", "slot", "axis", "focused")
+        if type(params) is not dict:
+            raise ValueError("invalid_device_request")
+        if "axis" in params:
+            _keys(params, "index", "slot", "axis", "focused")
+            control = (params["axis"],)
+        elif "pov" in params:
+            _keys(params, "index", "slot", "pov", "focused")
+            if params["pov"] is not True:
+                raise ValueError("invalid_device_request")
+            control = ("pov",)
+        else:
+            _keys(params, "index", "slot", "buttons", "focused")
+            buttons = params["buttons"]
+            if type(buttons) is not list or len(buttons) != 2:
+                raise ValueError("invalid_device_request")
+            control = ("buttons", *buttons)
         if type(params["focused"]) is not bool or not params["focused"] or self._polling:
             raise ValueError("invalid_device_request")
-        binding = _binding(params["index"], params["slot"], params["axis"])
+        binding = _binding(params["index"], params["slot"], *control)
         try:
             return self._read([binding])
         finally:
             self.close()
 
     def handle(self, op: str, params: dict) -> dict:
-        """Read only selected axes during Teach or one explicitly requested test."""
+        """Read only selected controls during Teach or one explicitly requested test."""
         try:
             if op == "devices_poll":
                 return self._poll(params)

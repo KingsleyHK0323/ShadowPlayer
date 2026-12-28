@@ -1,6 +1,7 @@
 //! Monotonic, latest-frame-only analysis scheduling.
 //!
 //! OpenAI-Codex_native111_clock
+//! OpenAI-Codex_FrameAge
 
 const NS_PER_SECOND: u128 = 1_000_000_000;
 
@@ -44,7 +45,7 @@ pub struct Due {
 /// Cumulative measurements for the current generation.
 ///
 /// Rates count completed work reported by the caller, not requested ticks.
-/// Skipped counts unselected, abandoned, and source-reported dropped frames.
+/// Skipped counts unselected, abandoned, expired, and source-reported dropped frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats {
     pub key_hz: f64,
@@ -57,6 +58,7 @@ pub struct Stats {
     pub source_dropped: u64,
     pub abandoned: u64,
     pub rejected: u64,
+    pub expired: u64,
 }
 
 /// A generation is started once. Stop, clock rollback, or frame rollback
@@ -80,6 +82,7 @@ pub struct Cadence {
     source_dropped: u64,
     abandoned: u64,
     rejected: u64,
+    expired: u64,
     last_report_ns: u64,
 }
 
@@ -103,6 +106,7 @@ impl Cadence {
             source_dropped: 0,
             abandoned: 0,
             rejected: 0,
+            expired: 0,
             last_report_ns: 0,
         }
     }
@@ -134,6 +138,7 @@ impl Cadence {
         self.source_dropped = 0;
         self.abandoned = 0;
         self.rejected = 0;
+        self.expired = 0;
         self.last_report_ns = now_ns;
     }
 
@@ -191,10 +196,14 @@ impl Cadence {
         if let Some((captured_at_ns, max_age_ns)) = capture {
             if captured_at_ns < self.start_ns
                 || captured_at_ns > now_ns
-                || now_ns.saturating_sub(captured_at_ns) > max_age_ns
                 || self.last_capture_ns.is_some_and(|previous| captured_at_ns < previous)
             {
                 self.rejected = self.rejected.saturating_add(1);
+                return none;
+            }
+            if now_ns - captured_at_ns > max_age_ns {
+                self.rejected = self.rejected.saturating_add(1);
+                self.expired = self.expired.saturating_add(1);
                 return none;
             }
             self.last_capture_ns = Some(captured_at_ns);
@@ -242,6 +251,19 @@ impl Cadence {
         true
     }
 
+    /// Discard an issued analysis that exceeded its freshness limit.
+    /// Only the current pending frame may be discarded, and only once.
+    pub fn expire(&mut self, generation: u64, frame_id: u64) -> bool {
+        if !self.active || self.generation != Some(generation)
+            || !self.pending.is_some_and(|(id, _)| id == frame_id)
+        {
+            return false;
+        }
+        self.pending = None;
+        self.expired = self.expired.saturating_add(1);
+        true
+    }
+
     /// Record drops explicitly reported by the capture source.
     pub fn report_dropped(&mut self, generation: u64, count: u64) {
         if self.active && self.generation == Some(generation) {
@@ -261,7 +283,8 @@ impl Cadence {
         Stats {
             key_hz: hz(self.key_count),
             full_hz: hz(self.full_count),
-            skipped: self.unselected.saturating_add(self.source_dropped).saturating_add(self.abandoned),
+            skipped: self.unselected.saturating_add(self.source_dropped)
+                .saturating_add(self.abandoned).saturating_add(self.expired),
             received_hz: hz(self.received),
             received: self.received,
             key_count: self.key_count,
@@ -269,6 +292,7 @@ impl Cadence {
             source_dropped: self.source_dropped,
             abandoned: self.abandoned,
             rejected: self.rejected,
+            expired: self.expired,
         }
     }
 
@@ -412,6 +436,44 @@ mod tests {
         assert_eq!(cadence.observe_captured(1, 5, 129, 131, 20), Due::default());
         assert_eq!(cadence.observe_captured(1, 5, 131, 132, 20), Due::default());
         assert_eq!(cadence.stats(132).rejected, 4);
+    }
+
+    #[test]
+    fn capture_and_completion_expiry_are_bounded_and_generation_scoped() {
+        let mut cadence = Cadence::new(Rates::default());
+        cadence.start(1, 100);
+        assert!(cadence.observe_captured(1, 1, 100, 120, 20).key);
+        assert!(!cadence.expire(2, 1));
+        assert!(!cadence.expire(1, 2));
+        assert!(cadence.expire(1, 1));
+        assert!(!cadence.expire(1, 1));
+        assert!(!cadence.complete(1, 1, true, true));
+        assert_eq!(cadence.observe_captured(1, 2, 121, 142, 20), Due::default());
+        let stats = cadence.stats(142);
+        assert_eq!((stats.expired, stats.rejected, stats.skipped, stats.key_count), (2, 1, 2, 0));
+        cadence.stop();
+        assert!(!cadence.expire(1, 2));
+        cadence.start(2, 200);
+        assert!(!cadence.expire(1, 3));
+        assert!(cadence.observe_captured(2, 3, 200, 200, 20).key);
+        assert!(!cadence.expire(1, 3));
+        assert!(cadence.complete(2, 3, true, true));
+        assert_eq!(cadence.stats(200).expired, 0);
+    }
+
+    #[test]
+    fn rate_change_cannot_complete_a_previous_generation() {
+        let mut cadence = Cadence::new(Rates::default());
+        cadence.start(1, 0);
+        assert!(cadence.observe_captured(1, 1, 0, 0, 10).key);
+        cadence.stop();
+        let mut changed = Cadence::new(Rates::new(360, 180).unwrap());
+        changed.start(2, 100);
+        assert!(changed.observe_captured(2, 1, 100, 100, 10).key);
+        assert!(!changed.complete(1, 1, true, true));
+        assert!(!changed.expire(1, 1));
+        assert!(changed.complete(2, 1, true, true));
+        assert_eq!(changed.stats(100).key_count, 1);
     }
 
     #[test]

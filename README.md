@@ -93,23 +93,15 @@ See the [release sync guide](docs/release-sync.md) for how the summary is genera
 
 ## Native desktop development
 
-Snapshot 1.1.1 is an unpublished candidate. Snapshot 1.1.0 remains the published release. The candidate replaces the desktop shell with a native Rust and Slint interface. Its Windows and Linux packages and full acceptance still require hosted verification.
+Snapshot 1.1.1 is an unpublished Rust/Slint candidate. Snapshot 1.1.0 remains the published release. The desktop uses a local Python engine for learning files and workspace operations. AI assist remains Coming soon.
 
-The shell includes Made with Slint and the built-in AboutSlint view. The Python engine retains local training, workspace and SQLite operations. The shell starts the fixed sibling engine on the first request that needs it, such as checking an existing account profile, listing monitor sources or exporting a learning ZIP. It communicates over bounded local pipes. A fresh profile can present the initial notice without starting the engine. The engine does not open the former Tk interface.
+In **Teach**, select your inputs and bind each controller before starting. Choose its axis, direction hat or button pair. Start Signal Catch and provide fresh input before recording begins. After a pause, provide new input to resume. A release can record neutral when the source was previously held. Stop and train with at least 12 varied examples, then open **Imitate**.
 
-ShadowPlayer has no account registration service. Remembered notice decisions and optional preferences belong to the current operating-system account. The candidate recognizes three historical notice versions and a revoked decision for the bounded reset. A revoked decision does not grant consent. Unknown state is left unchanged for review. A confirmed reset can clear recognized app preferences or the remembered notice decision. User-selected workspaces and exports remain separate. Back them up before installation. Windows and Linux upgrade behavior still requires acceptance verification.
+In **Learning data**, review the source of each example before exporting to a new ZIP. The opt-in v5 export retains exact per-row sources for the adopted model; older ZIPs remain readable. Loading a ZIP does not grant capture or input permission.
 
-### Try the candidate
+Workspace edits remain drafts until saved. Save or discard them before switching or closing. In Game Monitor, use only the authorized source and a fresh frame for readback. Check for updates only with permission, then confirm the download and installer launch separately.
 
-1. Read the first-run notice and choose whether to remember the decision. Display preferences, notice consent and network permission are separate. The five display choices are English (US), English (UK), Traditional Chinese (Hong Kong or Taiwan), and Simplified Chinese (China).
-2. On Home, open Teach and start Signal Catch. Tab to the play area and hold Left or Right to move the paddle. Collect at least 12 varied samples, then Stop and choose Train. Opening the page alone does not record samples.
-3. When training is ready, open Imitate and start the session. Stop when finished, then open Learning data to export a ZIP. Signal Catch is a built-in practice canvas. This does not establish external-game control.
-4. In Learning data, review the selected workspace and changes before saving. Export a learning ZIP to a new file and back up complete workspaces separately. Loading a ZIP does not restore capture or input permission.
-5. In Game Monitor, select a supported window and review the requested scope and masks before authorizing capture. Stop and reauthorize when the source or scope changes. Open Readback tools on a ready, authorized single frame. Choose Calibrate bar or Teach fixed digits, select the visible region, then choose the fill direction or enter the displayed 1–8 digits, including leading zeros. Confirm the sample before capturing a later single frame for Read bar or Read digits. Masks are excluded. These controls and real-window behavior still need compiled and human acceptance verification.
-
-Settings exposes target key-sampling and full-frame analysis rates from 30 / 30 to 360 / 180 Hz. Custom targets range from 30 to 360 Hz, with full-frame analysis no higher than key sampling. The Monitor displays measured rates separately. Targets do not guarantee capture speed or game frame rate.
-
-The candidate includes the native desktop, a separate Python engine, and the Practice helper. ThirdPartyNotices includes the generated native technical notices. The hosted packaging and install checks must verify these files, identities and notices. Physical devices, external games, upgrades from the published installers and full acceptance remain unverified. AI assist remains Coming soon. <!-- OpenAI-Codex_native111_packdocs -->
+The hosted native journey uses synthetic actions. It cannot establish human usability, physical-device or external-game compatibility, or 360 Hz performance. Package and acceptance results remain unverified. <!-- OpenAI-Codex_native111_learning_docs -->
 
 ## Quick start
 

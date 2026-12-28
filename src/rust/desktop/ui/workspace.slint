@@ -76,7 +76,10 @@ export component WorkspacePage inherits Rectangle {
     property <bool> new-file-form: false;
     property <string> folder-path: "";
     property <string> new-name: "";
-    property <string> zip-path: "";
+    property <string> load-path: "";
+    property <string> export-path: "";
+    property <string> zip-path: root.zip-mode == 1 ? root.load-path : root.export-path;
+    property <bool> pending-game-form: root.new-name != "" || root.export-path != "";
     property <string> buffer: Desk.document;
     property <string> incoming: Desk.document;
     property <int> file-selection: Desk.file-index;
@@ -90,26 +93,39 @@ export component WorkspacePage inherits Rectangle {
     property <bool> json-file: root.has-file && (Desk.file-name.ends-with(".json") || Desk.file-name.ends-with(".jsonl") || Desk.file-name.ends-with(".JSON") || Desk.file-name.ends-with(".JSONL"));
     property <bool> new-record: false;
     property <string> record-source: !root.new-record && Desk.record-index >= 0 && Desk.record-index < Desk.records.length ? Desk.records[Desk.record-index] : "";
-    property <string> record-buffer: "";
-    property <bool> record-draft: root.new-record || root.record-buffer != root.record-source;
-    property <int> selected-record: Desk.record-index;
-    property <int> record-count: Desk.records.length;
+    property <string> record-original: root.record-source;
+    property <string> record-buffer: root.record-source;
+    property <bool> record-draft: Desk.record-dirty;
+    property <int> record-generation: Desk.record-reset;
+    property <int> owner-root: -1;
+    property <int> owner-file: -1;
+    property <int> owner-record: -1;
+    property <int> owner-page: 0;
+    property <string> owner-path: "";
+    property <string> owner-name: "";
+    property <bool> record-owner-matches: !Desk.record-dirty ||
+        (root.owner-root == Desk.root-index && root.owner-file == Desk.file-index &&
+         root.owner-record == Desk.record-index && root.owner-page == Desk.record-page &&
+         root.owner-path == Desk.workspace-path && root.owner-name == Desk.file-name);
+    function remember-record-owner() {
+        root.owner-root = Desk.root-index;
+        root.owner-file = Desk.file-index;
+        root.owner-record = Desk.record-index;
+        root.owner-page = Desk.record-page;
+        root.owner-path = Desk.workspace-path;
+        root.owner-name = Desk.file-name;
+    }
     changed record-source => {
-        if (!root.new-record) { root.record-buffer = root.record-source; }
-    }
-    changed selected-record => {
-        root.new-record = false;
-        root.record-buffer = root.record-source;
-    }
-    changed record-count => {
-        if (root.new-record) {
-            root.new-record = false;
+        if (!Desk.record-dirty && !root.new-record) {
+            root.record-original = root.record-source;
             root.record-buffer = root.record-source;
         }
     }
-    function cancel-record() {
+    changed record-generation => {
         root.new-record = false;
+        root.record-original = root.record-source;
         root.record-buffer = root.record-source;
+        Desk.record-dirty = false;
     }
 
     VerticalLayout {
@@ -181,13 +197,13 @@ export component WorkspacePage inherits Rectangle {
                             label: Desk.tx("Load ZIP", "Load ZIP", "載入 ZIP", "載入 ZIP", "载入 ZIP");
                             selected: root.zip-mode == 1;
                             available: !root.record-draft;
-                            invoke => { root.zip-mode = root.zip-mode == 1 ? 0 : 1; root.zip-path = ""; }
+                            invoke => { root.zip-mode = root.zip-mode == 1 ? 0 : 1; }
                         }
                         WorkButton {
                             label: Desk.tx("Export ZIP", "Export ZIP", "匯出 ZIP", "匯出 ZIP", "导出 ZIP");
                             selected: root.zip-mode == 2;
                             available: !root.record-draft;
-                            invoke => { root.zip-mode = root.zip-mode == 2 ? 0 : 2; root.zip-path = ""; }
+                            invoke => { root.zip-mode = root.zip-mode == 2 ? 0 : 2; }
                         }
                     }
                     if root.zip-mode != 0 : VerticalLayout {
@@ -202,14 +218,19 @@ export component WorkspacePage inherits Rectangle {
                         WorkField {
                             label: Desk.tx("Full ZIP path", "Full ZIP path", "完整 ZIP 路徑", "完整 ZIP 路徑", "完整 ZIP 路径");
                             value: root.zip-path;
-                            edit(value) => { root.zip-path = value; }
+                            edit(value) => { if (root.zip-mode == 1) { root.load-path = value; } else { root.export-path = value; } }
                         }
                         WorkButton {
                             label: root.zip-mode == 1
                                 ? Desk.tx("Load", "Load", "載入", "載入", "载入")
                                 : Desk.tx("Export", "Export", "匯出", "匯出", "导出");
-                            available: root.zip-path != "" && !Desk.busy;
+                            available: root.zip-path != "" && !Desk.busy && !Desk.record-dirty && (root.zip-mode != 1 || !root.pending-game-form);
                             invoke => { Desk.action(root.zip-mode == 1 ? "load" : "export", root.zip-path); }
+                        }
+                        WorkButton {
+                            label: Desk.tx("Clear ZIP path", "Clear ZIP path", "清除 ZIP 路徑", "清除 ZIP 路徑", "清除 ZIP 路径");
+                            available: root.zip-path != "";
+                            invoke => { if (root.zip-mode == 1) { root.load-path = ""; } else { root.export-path = ""; } }
                         }
                     }
                     Rectangle { height: 1px; background: #26323b; }
@@ -218,6 +239,19 @@ export component WorkspacePage inherits Rectangle {
                         color: #eef5fa;
                         font-size: 17px;
                         font-weight: 600;
+                    }
+                    if root.pending-game-form : VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: Desk.tx("Clear the pending file name and export path before switching games.", "Clear the pending file name and export path before switching games.", "切換遊戲前，請清除待建立的檔名及匯出路徑。", "切換遊戲前，請清除待建立的檔名及匯出路徑。", "切换游戏前，请清除待创建的文件名和导出路径。");
+                            color: #ffce8d;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        WorkButton {
+                            label: Desk.tx("Clear pending fields", "Clear pending fields", "清除待辦欄位", "清除待辦欄位", "清除待办字段");
+                            invoke => { root.new-name = ""; root.export-path = ""; }
+                        }
                     }
                     if Desk.roots.length == 0 : Text {
                         text: Desk.tx("No workspace selected. Open or create a game folder.", "No workspace selected. Open or create a game folder.", "尚未選擇工作區。請開啟或建立遊戲資料夾。", "尚未選擇工作區。請開啟或建立遊戲資料夾。", "尚未选择工作区。请打开或创建游戏文件夹。");
@@ -233,7 +267,7 @@ export component WorkspacePage inherits Rectangle {
                             for folder[index] in Desk.roots : WorkButton {
                                 label: folder;
                                 selected: index == Desk.root-index;
-                                available: !Desk.busy;
+                                available: !Desk.busy && !Desk.record-dirty && !root.pending-game-form;
                                 invoke => { Desk.action("root-switch", "\{index}"); }
                             }
                         }
@@ -260,12 +294,12 @@ export component WorkspacePage inherits Rectangle {
                             spacing: 8px;
                             WorkButton {
                                 label: Desk.tx("Open folder", "Open folder", "開啟資料夾", "開啟資料夾", "打开文件夹");
-                                available: root.folder-path != "" && !Desk.busy;
+                                available: root.folder-path != "" && !Desk.busy && !Desk.record-dirty && !root.pending-game-form;
                                 invoke => { Desk.action("root-open", root.folder-path); }
                             }
                             WorkButton {
                                 label: Desk.tx("Create folder", "Create folder", "建立資料夾", "建立資料夾", "创建文件夹");
-                                available: root.folder-path != "" && !Desk.busy;
+                                available: root.folder-path != "" && !Desk.busy && !Desk.record-dirty && !root.pending-game-form;
                                 invoke => { Desk.action("root-create", root.folder-path); }
                             }
                         }
@@ -280,7 +314,7 @@ export component WorkspacePage inherits Rectangle {
                         spacing: 8px;
                         WorkButton {
                             label: Desk.tx("Refresh files", "Refresh files", "重新整理檔案", "重新整理檔案", "刷新文件");
-                            available: !Desk.busy;
+                            available: !Desk.busy && !Desk.record-dirty;
                             invoke => { Desk.action("files", ""); }
                         }
                         WorkButton {
@@ -303,7 +337,7 @@ export component WorkspacePage inherits Rectangle {
                         }
                         WorkButton {
                             label: Desk.tx("Create JSON file", "Create JSON file", "建立 JSON 檔案", "建立 JSON 檔案", "创建 JSON 文件");
-                            available: root.new-name != "" && !Desk.busy;
+                            available: root.new-name != "" && !Desk.busy && !Desk.record-dirty;
                             invoke => { Desk.action("new-json", root.new-name); }
                         }
                     }
@@ -320,7 +354,7 @@ export component WorkspacePage inherits Rectangle {
                             for file[index] in Desk.files : WorkButton {
                                 label: file;
                                 selected: index == Desk.file-index;
-                                available: !Desk.busy;
+                                available: !Desk.busy && !Desk.record-dirty;
                                 invoke => { Desk.action("file-open", "\{index}"); }
                             }
                         }
@@ -383,20 +417,20 @@ export component WorkspacePage inherits Rectangle {
                     }
                     if root.database : WorkButton {
                         label: Desk.tx("Open database records", "Open database records", "開啟資料庫記錄", "開啟資料庫記錄", "打开数据库记录");
-                        available: !Desk.busy;
+                        available: !Desk.busy && !Desk.record-dirty;
                         invoke => { root.section = 1; Desk.action("db", ""); }
                     }
                     if root.has-file : HorizontalLayout {
                         spacing: 8px;
                         WorkButton {
                             label: Desk.tx("Move to trash", "Move to trash", "移至回收筒", "移至垃圾桶", "移至回收站");
-                            available: !Desk.busy;
+                            available: !Desk.busy && !Desk.record-dirty;
                             invoke => { Desk.action("trash", ""); }
                         }
                     }
                     WorkButton {
                         label: Desk.tx("Restore from trash", "Restore from trash", "從回收筒還原", "從垃圾桶還原", "从回收站还原");
-                        available: !Desk.busy;
+                        available: !Desk.busy && !Desk.record-dirty;
                         invoke => { Desk.action("restore", ""); }
                     }
                 }
@@ -458,9 +492,9 @@ export component WorkspacePage inherits Rectangle {
                     WorkButton {
                         label: Desk.tx("New record", "New record", "新增記錄", "新增記錄", "新增记录");
                         available: !root.record-draft && !Desk.busy;
-                        invoke => { root.new-record = true; root.record-buffer = "{}"; }
+                        invoke => { root.remember-record-owner(); root.new-record = true; root.record-buffer = "{}"; Desk.record-dirty = true; }
                     }
-                    if root.new-record || Desk.record-index >= 0 : VerticalLayout {
+                    if root.new-record || Desk.record-index >= 0 || Desk.record-dirty : VerticalLayout {
                         spacing: 8px;
                         Text {
                             text: root.new-record
@@ -470,7 +504,12 @@ export component WorkspacePage inherits Rectangle {
                             font-size: 16px;
                             font-weight: 600;
                         }
-                        Rectangle {
+                        if !root.record-owner-matches : Text {
+                            text: Desk.tx("This draft belongs to a different file or record. Discard it before continuing.", "This draft belongs to a different file or record. Discard it before continuing.", "此草稿屬於其他檔案或記錄。請先捨棄草稿再繼續。", "此草稿屬於其他檔案或記錄。請先捨棄草稿再繼續。", "此草稿属于其他文件或记录。请先放弃草稿再继续。");
+                            color: #ffce8d;
+                            wrap: word-wrap;
+                        }
+                        if root.record-owner-matches : Rectangle {
                             height: 180px;
                             background: #101a21;
                             border-width: record-editor.has-focus ? 2px : 1px;
@@ -487,7 +526,7 @@ export component WorkspacePage inherits Rectangle {
                                 wrap: char-wrap;
                                 vertical-alignment: top;
                                 accessible-label: Desk.tx("Record JSON", "Record JSON", "記錄 JSON", "記錄 JSON", "记录 JSON");
-                                edited => { if (!Desk.busy && !Desk.confirming) { root.record-buffer = self.text; } }
+                                edited => { if (!Desk.busy && !Desk.confirming && root.record-owner-matches) { if (!Desk.record-dirty) { root.remember-record-owner(); } root.record-buffer = self.text; Desk.record-dirty = root.new-record || self.text != root.record-original; } }
                             }
                         }
                         if root.record-draft : Text {
@@ -501,14 +540,14 @@ export component WorkspacePage inherits Rectangle {
                             WorkButton {
                                 label: Desk.tx("Save record", "Save record", "儲存記錄", "儲存記錄", "保存记录");
                                 selected: true;
-                                available: root.record-draft && root.record-buffer != "" && !Desk.busy;
+                                available: root.record-draft && root.record-owner-matches && root.record-buffer != "" && !Desk.busy;
                                 invoke => { Desk.action(root.new-record ? "record-create" : "record-save", root.record-buffer); }
                             }
                             WorkButton {
-                                allow-while-blocked: true;
-                                label: Desk.tx("Cancel draft", "Cancel draft", "取消草稿", "取消草稿", "取消草稿");
+                                allow-while-blocked: false;
+                                label: Desk.tx("Discard draft", "Discard draft", "捨棄草稿", "捨棄草稿", "放弃草稿");
                                 available: root.record-draft;
-                                invoke => { root.cancel-record(); }
+                                invoke => { Desk.action("record-discard", ""); }
                             }
                         }
                         WorkButton {
@@ -551,3 +590,4 @@ export component WorkspacePage inherits Rectangle {
         }
     }
 }
+// OpenAI-Codex_VS_Designer01

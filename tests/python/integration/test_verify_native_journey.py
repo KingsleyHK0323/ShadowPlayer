@@ -1,0 +1,246 @@
+"""Synthetic checks for the hosted journey verifier. OpenAI-Codex_JourneyHost."""
+
+from pathlib import Path
+import hashlib
+import os
+import sys
+import json
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+import zipfile
+
+if __package__:
+    from . import verify_native_journey as journey
+else:
+    import verify_native_journey as journey
+
+
+def hosted(system):
+    return {
+        "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_ARCH": "X64", "RUNNER_OS": "Windows" if system == "win32" else "Linux",
+        "ImageOS": "win25" if system == "win32" else "ubuntu24",
+        "GITHUB_REPOSITORY": journey.qa.REPOSITORY, "GITHUB_REF": "refs/heads/Source_Code",
+        "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "a" * 40,
+    }
+
+
+class FakeChild:
+    def __init__(self, lines, *, exit_ok=True):
+        self.lines = iter(lines)
+        self.exit_ok = exit_ok
+        self.finished = False
+        self.closed = False
+        self.deadline = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.closed = True
+
+    def line(self):
+        return next(self.lines)
+
+    def finish(self):
+        journey.qa.require(self.exit_ok, "process_exit")
+        self.finished = True
+
+
+def write_archive(path, version=4, value=1):
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr("manifest.json", json.dumps({"version": version}))
+        archive.writestr("samples.json", json.dumps([value]))
+
+
+class NativeJourneyVerifierTests(unittest.TestCase):
+    def test_only_hosted_source_code_jobs_are_accepted(self):
+        for system in ("win32", "linux"):
+            self.assertEqual(journey.qa.approved_environment(hosted(system), system, "AMD64"), "a" * 40)
+            for key, value in (("RUNNER_ENVIRONMENT", "self-hosted"),
+                               ("GITHUB_REPOSITORY", "other/repo"),
+                               ("GITHUB_REF", "refs/heads/main"),
+                               ("GITHUB_SHA", "A" * 40), ("RUNNER_ARCH", "ARM64")):
+                with self.subTest(system=system, key=key), self.assertRaises(journey.qa.Failure):
+                    journey.qa.approved_environment(dict(hosted(system), **{key: value}), system, "AMD64")
+
+    def test_installed_target_and_probe_are_exact(self):
+        temp = Path(tempfile.gettempdir()).resolve()
+        event = temp / "event.json"
+        env = dict(hosted("win32"), RUNNER_TEMP=str(temp), GITHUB_EVENT_PATH=str(event))
+        target = temp / "ShadowPlayerDist" / "ShadowPlayer_1.1.1_x64" / "ShadowPlayer.exe"
+        public = json.dumps({"repository": {"full_name": journey.qa.REPOSITORY, "private": False}}).encode()
+        with patch.object(journey.qa, "regular_path", side_effect=lambda path, **_: path), \
+                patch.object(journey.qa, "read_small", return_value=public):
+            self.assertEqual(journey.approved_target(target, env, "win32", "AMD64"), (temp, "a" * 40))
+            for other in (target.parent / "other.exe", target.parent.parent / target.name):
+                with self.subTest(other=other), self.assertRaises(journey.qa.Failure):
+                    journey.approved_target(other, env, "win32", "AMD64")
+            with self.assertRaises(journey.qa.Failure):
+                journey.approved_target(target, dict(env, GITHUB_EVENT_PATH=str(temp.parent / "event.json")),
+                                        "win32", "AMD64")
+            private = json.dumps({"repository": {"full_name": journey.qa.REPOSITORY, "private": True}}).encode()
+            with patch.object(journey.qa, "read_small", return_value=private), self.assertRaises(journey.qa.Failure):
+                journey.approved_target(target, env, "win32", "AMD64")
+            probe = temp / "shadowplayer-journey-probe" / "first_journey.exe"
+            probe_env = {"SHADOWPLAYER_JOURNEY_PROBE": str(probe), "SHADOWPLAYER_JOURNEY_SHA256": "a" * 64}
+            self.assertEqual(journey.approved_probe(temp, probe_env, "win32"), (probe, "a" * 64))
+            for key, value in (("SHADOWPLAYER_JOURNEY_PROBE", str(probe.parent / "other.exe")),
+                               ("SHADOWPLAYER_JOURNEY_SHA256", "A" * 64)):
+                with self.subTest(key=key), self.assertRaises(journey.qa.Failure):
+                    journey.approved_probe(temp, dict(probe_env, **{key: value}), "win32")
+
+    def test_linux_install_requires_exact_run_and_attempt(self):
+        temp = Path(tempfile.gettempdir()).resolve()
+        env = dict(hosted("linux"), RUNNER_TEMP=str(temp), GITHUB_EVENT_PATH=str(temp / "event.json"),
+                   GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2")
+        public = json.dumps({"repository": {"full_name": journey.qa.REPOSITORY, "private": False}}).encode()
+        installed = Path("/opt/shadowplayer/ShadowPlayer")
+        staged = temp / "shadowplayer-linux-tar-install-123-2" / journey.qa.INSTALL_FOLDER / "ShadowPlayer"
+        with patch.object(journey.qa, "regular_path", side_effect=lambda path, **_: path), \
+                patch.object(journey.qa, "read_small", return_value=public):
+            for target in (installed, staged):
+                self.assertEqual(journey.approved_target(target, env, "linux", "x86_64"), (temp, "a" * 40))
+            for target in (staged.parent.parent / "ShadowPlayer",
+                           temp / "shadowplayer-linux-tar-install-123-1" / journey.qa.INSTALL_FOLDER / "ShadowPlayer",
+                           temp / "other" / journey.qa.INSTALL_FOLDER / "ShadowPlayer"):
+                with self.subTest(target=target), self.assertRaises(journey.qa.Failure):
+                    journey.approved_target(target, env, "linux", "x86_64")
+            for value in ("", "0", "01", "../123"):
+                for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
+                    with self.subTest(key=key, value=value), self.assertRaises(journey.qa.Failure):
+                        journey.approved_target(installed, dict(env, **{key: value}), "linux", "x86_64")
+
+    def test_probe_requires_single_link_and_matching_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory).resolve()
+            folder = temp / "shadowplayer-journey-probe"
+            folder.mkdir()
+            probe = folder / "first_journey"
+            probe.write_bytes(b"synthetic probe")
+            digest = hashlib.sha256(probe.read_bytes()).hexdigest()
+            env = {"SHADOWPLAYER_JOURNEY_PROBE": str(probe), "SHADOWPLAYER_JOURNEY_SHA256": digest}
+            self.assertEqual(journey.approved_probe(temp, env, "linux"), (probe, digest))
+            journey.verify_probe(probe, digest, time.monotonic() + 30)
+            with self.assertRaises(journey.qa.Failure):
+                journey.verify_probe(probe, "a" * 64, time.monotonic() + 30)
+            os.link(probe, temp / "linked")
+            with self.assertRaises(journey.qa.Failure):
+                journey.approved_probe(temp, env, "linux")
+
+    def test_real_project_loader_requires_observed_keyboard_rows(self):
+        source = str(Path(journey.__file__).resolve().parents[3] / "src" / "python")
+        with patch.object(sys, "path", [source, *sys.path]):
+            from shadowplayer_worker.learning.learning_package import (
+                aggregate_source_categories, prepare_package_preview,
+            )
+            from shadowplayer_worker.learning.play_style import PlayStyle
+
+            def project_bytes(actions, sources):
+                policy = PlayStyle()
+                for index, action in enumerate(actions):
+                    policy.record(index / 10, float(index - 6), float(index + 10), action)
+                self.assertTrue(policy.train())
+                return prepare_package_preview(
+                    policy, source_category=aggregate_source_categories(sources),
+                    consent_scope="this_local_export_only", sample_sources=sources,
+                ).data
+
+            sources = ["manual_keyboard"] * 12
+            actions = [-1, 1] * 6
+            journey.validate_project(project_bytes(actions, sources))
+            for bad_actions, bad_sources in (
+                ([0, 1] * 6, sources),
+                ([-1.0, 1.0] * 6, sources),
+                (actions, ["manual_pointer"] + sources[1:]),
+                (actions, ["unknown"] + sources[1:]),
+            ):
+                with self.subTest(actions=bad_actions, sources=bad_sources), self.assertRaises(journey.qa.Failure):
+                    journey.validate_project(project_bytes(bad_actions, bad_sources))
+            with self.assertRaises(ValueError):
+                journey.validate_project(b"not a ZIP")
+
+    def test_phase_requires_exact_evidence_and_successful_exit(self):
+        expected = journey.EVIDENCE["teach"]
+        for lines, exit_ok, success in (
+            ([expected + b"\n", b""], True, True),
+            ([expected + b"\r\n", b""], True, True),
+            ([b"wrong\n", b""], True, False),
+            ([expected + b"\n", b"extra\n"], True, False),
+            ([expected + b"\n", b""], False, False),
+        ):
+            child = FakeChild(lines, exit_ok=exit_ok)
+            factory = lambda *_: child
+            with self.subTest(lines=lines, exit_ok=exit_ok):
+                if success:
+                    journey.run_phase(None, "teach", {}, "linux", time.monotonic() + 30, factory)
+                    self.assertTrue(child.finished)
+                else:
+                    with self.assertRaises(journey.qa.Failure):
+                        journey.run_phase(None, "teach", {}, "linux", time.monotonic() + 30, factory)
+                self.assertTrue(child.closed)
+
+    def test_expired_budget_never_starts_a_child(self):
+        def forbidden(*_):
+            self.fail("child must not start")
+
+        with self.assertRaises(journey.qa.Failure):
+            journey.run_phase(None, "replay", {}, "linux", time.monotonic() - 1, forbidden)
+
+        child = FakeChild([])
+        def timeout():
+            raise journey.qa.Failure("process_timeout_or_output")
+        child.line = timeout
+        with self.assertRaises(journey.qa.Failure):
+            journey.run_phase(None, "replay", {}, "linux", time.monotonic() + 300, lambda *_: child)
+        self.assertTrue(child.closed)
+        self.assertFalse(child.finished)
+        self.assertLessEqual(child.deadline, time.monotonic() + journey.PHASE_SECONDS)
+
+    def test_links_must_resolve_inside_the_captured_tree(self):
+        journey.validate_links({"dir": ("dir",), "dir/file": ("file", 1, "x"),
+                                "link": ("link", "dir/file")})
+        for entries in (
+            {"link": ("link", "../outside")},
+            {"link": ("link", "/outside")},
+            {"link": ("link", "missing")},
+            {"a": ("link", "b"), "b": ("link", "a")},
+            {"file": ("file", 1, "x"), "link": ("link", "file/child")},
+        ):
+            with self.subTest(entries=entries), self.assertRaises(journey.qa.Failure):
+                journey.validate_links(entries)
+
+    def test_archive_must_be_valid_and_unchanged_after_replay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "journey.zip"
+            write_archive(path)
+            validator = lambda data: self.assertTrue(data.startswith(b"PK"))
+            original = journey.archive_digest(path, validator)
+            self.assertEqual(original, hashlib.sha256(path.read_bytes()).hexdigest())
+            journey.require_archive_unchanged(path, original, validator)
+            write_archive(path, value=2)
+            with self.assertRaises(journey.qa.Failure):
+                journey.require_archive_unchanged(path, original, validator)
+            write_archive(path, version=9)
+            with self.assertRaises(journey.qa.Failure):
+                journey.archive_digest(path, validator)
+
+    def test_tree_copy_is_exclusive_and_matches_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source, copy = root / "internal", root / "copy"
+            source.mkdir()
+            (source / "sub").mkdir()
+            (source / "sub" / "data").write_bytes(b"\x00\xffsynthetic")
+            deadline = time.monotonic() + 30
+            expected = journey.tree_manifest(source, deadline)
+            self.assertEqual(journey.tree_manifest(source, deadline, copy), expected)
+            self.assertEqual(journey.tree_manifest(copy, deadline), expected)
+            with self.assertRaises(FileExistsError):
+                journey.tree_manifest(source, deadline, copy)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,396 @@
+"""Verify the synthetic native first journey on the approved hosted runner.
+
+Run only with --executable <absolute installed ShadowPlayer binary>.
+OpenAI-Codex_JourneyHost
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import stat
+import sys
+import tempfile
+import time
+import zipfile
+
+if __package__:
+    from . import verify_native_desktop as qa
+else:
+    import verify_native_desktop as qa
+
+
+PHASE_SECONDS = 140
+TOTAL_SECONDS = 300
+ARCHIVE_LIMIT = 2 * 1024 * 1024
+TREE_LIMIT = 2 * 1024 * 1024 * 1024
+ENTRY_LIMIT = 100_000
+EVIDENCE = {
+    "teach": b"SHADOWPLAYER_JOURNEY_TEACH_OK",
+    "replay": b"SHADOWPLAYER_JOURNEY_REPLAY_OK",
+}
+
+
+def within_budget(deadline):
+    qa.require(time.monotonic() < deadline, "journey_timeout")
+
+
+def approved_target(executable, env, system, machine):
+    """Require the public Source_Code job and the exact installed location."""
+    sha = qa.approved_environment(env, system, machine)
+    temp = qa.regular_path(Path(env.get("RUNNER_TEMP", "")), directory=True)
+    if system == "win32":
+        allowed = (temp / "ShadowPlayerDist" / "ShadowPlayer_1.1.1_x64" / "ShadowPlayer.exe",)
+    else:
+        run_id, attempt = env.get("GITHUB_RUN_ID", ""), env.get("GITHUB_RUN_ATTEMPT", "")
+        qa.require(re.fullmatch(r"[1-9][0-9]*", run_id) is not None
+                   and re.fullmatch(r"[1-9][0-9]*", attempt) is not None, "invalid_run")
+        staged = temp / f"shadowplayer-linux-tar-install-{run_id}-{attempt}"
+        allowed = (Path("/opt/shadowplayer/ShadowPlayer"), staged / qa.INSTALL_FOLDER / "ShadowPlayer")
+    qa.require(executable in allowed, "unapproved_target")
+    qa.regular_path(executable)
+    event = Path(env.get("GITHUB_EVENT_PATH", ""))
+    qa.require(event.is_relative_to(temp), "invalid_event")
+    metadata = qa.decode(qa.read_small(event, qa.MAX_EVENT))
+    qa.require(type(metadata) is dict and type(metadata.get("repository")) is dict,
+               "invalid_event")
+    repo = metadata["repository"]
+    qa.require(repo.get("full_name") == qa.REPOSITORY and repo.get("private") is False,
+               "invalid_event")
+    return temp, sha
+
+
+def approved_probe(temp, env, system):
+    suffix = ".exe" if system == "win32" else ""
+    expected = temp / "shadowplayer-journey-probe" / ("first_journey" + suffix)
+    qa.require(env.get("SHADOWPLAYER_JOURNEY_PROBE") == str(expected), "unapproved_probe")
+    expected_hash = env.get("SHADOWPLAYER_JOURNEY_SHA256", "")
+    qa.require(re.fullmatch(r"[0-9a-f]{64}", expected_hash) is not None, "invalid_probe_hash")
+    qa.regular_path(expected)
+    return expected, expected_hash
+
+
+def owned_directory(path, system):
+    """Create synthetic Windows state with the token user as owner, even for admins."""
+    if system != "win32":
+        path.mkdir(mode=0o700)
+        return
+
+    from ctypes import wintypes as w
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    pointer = ctypes.c_void_p
+
+    def bind(lib, name, args, result):
+        function = getattr(lib, name)
+        function.argtypes, function.restype = args, result
+        return function
+
+    class Descriptor(ctypes.Structure):
+        _fields_ = [("revision", w.BYTE), ("reserved", w.BYTE), ("control", w.WORD),
+                    ("owner", pointer), ("group", pointer), ("sacl", pointer), ("dacl", pointer)]
+
+    class Attributes(ctypes.Structure):
+        _fields_ = [("length", w.DWORD), ("descriptor", pointer), ("inherit", w.BOOL)]
+
+    current = bind(kernel, "GetCurrentProcess", [], w.HANDLE)
+    close = bind(kernel, "CloseHandle", [w.HANDLE], w.BOOL)
+    open_token = bind(security, "OpenProcessToken", [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)], w.BOOL)
+    token_info = bind(security, "GetTokenInformation",
+                      [w.HANDLE, ctypes.c_int, pointer, w.DWORD, ctypes.POINTER(w.DWORD)], w.BOOL)
+    initialize = bind(security, "InitializeSecurityDescriptor", [pointer, w.DWORD], w.BOOL)
+    set_owner = bind(security, "SetSecurityDescriptorOwner", [pointer, pointer, w.BOOL], w.BOOL)
+    create = bind(kernel, "CreateDirectoryW", [w.LPCWSTR, ctypes.POINTER(Attributes)], w.BOOL)
+    token, size = w.HANDLE(), w.DWORD()
+    qa.require(bool(open_token(current(), 0x0008, ctypes.byref(token))), "sandbox_owner")
+    try:
+        token_info(token, 1, None, 0, ctypes.byref(size))  # TokenUser
+        qa.require(0 < size.value <= 65536, "sandbox_owner")
+        buffer = ctypes.create_string_buffer(size.value)
+        qa.require(bool(token_info(token, 1, buffer, size.value, ctypes.byref(size))), "sandbox_owner")
+        sid = ctypes.cast(buffer, ctypes.POINTER(pointer))[0]
+        descriptor = Descriptor()
+        qa.require(bool(sid) and bool(initialize(ctypes.byref(descriptor), 1))
+                   and bool(set_owner(ctypes.byref(descriptor), sid, False)), "sandbox_owner")
+        attributes = Attributes(ctypes.sizeof(Attributes), ctypes.cast(ctypes.byref(descriptor), pointer), False)
+        qa.require(bool(create(str(path), ctypes.byref(attributes))), "sandbox_owner")
+    finally:
+        close(token)
+
+
+def child_environment(env, home, system):
+    """Pass only display/system necessities and synthetic state locations."""
+    owned_directory(home, system)
+    for name in ("tmp", "appdata", "localappdata", "config", "cache", "data", "state", "runtime"):
+        owned_directory(home / name, system)
+    child = {key: env[key] for key in ("SystemRoot", "WINDIR", "DISPLAY", "XAUTHORITY") if key in env}
+    if system == "win32":
+        qa.require(bool(child.get("SystemRoot")), "invalid_system_root")
+    else:
+        qa.require(bool(child.get("DISPLAY")), "invalid_display")
+    child.update(HOME=str(home), USERPROFILE=str(home), TEMP=str(home / "tmp"), TMP=str(home / "tmp"),
+                 APPDATA=str(home / "appdata"), LOCALAPPDATA=str(home / "localappdata"),
+                 XDG_CONFIG_HOME=str(home / "config"), XDG_CACHE_HOME=str(home / "cache"),
+                 XDG_DATA_HOME=str(home / "data"), XDG_STATE_HOME=str(home / "state"),
+                 XDG_RUNTIME_DIR=str(home / "runtime"), SLINT_BACKEND="winit-software",
+                 SHADOWPLAYER_JOURNEY="1", PYTHONDONTWRITEBYTECODE="1")
+    return child
+
+
+def file_copy_or_hash(source, deadline, destination=None):
+    """Hash a bounded regular file, optionally copying into a new sandbox file."""
+    qa.regular_path(source)
+    before = source.stat()
+    qa.require(0 <= before.st_size <= TREE_LIMIT, "invalid_file")
+    digest = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(source, flags)
+    try:
+        opened = os.fstat(descriptor)
+        qa.require((opened.st_dev, opened.st_ino, opened.st_size) ==
+                   (before.st_dev, before.st_ino, before.st_size), "file_changed")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            output = destination.open("xb") if destination is not None else None
+            try:
+                count = 0
+                while True:
+                    within_budget(deadline)
+                    chunk = stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    count += len(chunk)
+                    qa.require(count <= before.st_size, "file_changed")
+                    digest.update(chunk)
+                    if output is not None:
+                        output.write(chunk)
+            finally:
+                if output is not None:
+                    output.close()
+        after = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+    qa.regular_path(source)
+    latest = source.stat()
+    identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
+    qa.require(count == before.st_size and identity(before) == identity(after) == identity(latest),
+               "file_changed")
+    if destination is not None and os.name != "nt":
+        destination.chmod(stat.S_IMODE(before.st_mode))
+    return before.st_size, digest.hexdigest()
+
+
+def validate_links(entries):
+    """Resolve relative links against the captured tree, without following filesystem links."""
+    for name, entry in entries.items():
+        if entry[0] != "link":
+            continue
+        pending = list(Path(name).parts)
+        resolved = []
+        hops = 0
+        while pending:
+            part = pending.pop(0)
+            resolved.append(part)
+            key = Path(*resolved).as_posix()
+            qa.require(key in entries, "linked_path")
+            item = entries[key]
+            if item[0] == "link":
+                hops += 1
+                qa.require(hops <= 32, "linked_path")
+                target = Path(item[1])
+                qa.require(not target.is_absolute(), "linked_path")
+                normalized = Path(os.path.normpath(str(Path(*resolved[:-1]) / target)))
+                qa.require(".." not in normalized.parts and not normalized.is_absolute(), "linked_path")
+                pending = list(normalized.parts) + pending
+                resolved = []
+            elif pending:
+                qa.require(item[0] == "dir", "linked_path")
+
+
+def tree_manifest(root, deadline, destination=None):
+    """Copy only the internal tree; preserve validated relative links after file copying."""
+    qa.regular_path(root, directory=True)
+    if destination is not None:
+        destination.mkdir()
+    entries, total = {}, 0
+    stack = [Path()]
+    while stack:
+        within_budget(deadline)
+        relative = stack.pop()
+        folder = root / relative
+        qa.regular_path(folder, directory=True)
+        with os.scandir(folder) as listing:
+            for item in listing:
+                within_budget(deadline)
+                rel = relative / item.name
+                key = rel.as_posix()
+                qa.require(len(entries) < ENTRY_LIMIT and key not in entries, "tree_limit")
+                info = item.stat(follow_symlinks=False)
+                reparse = getattr(info, "st_file_attributes", 0) & 0x400
+                if stat.S_ISLNK(info.st_mode):
+                    qa.require(os.name != "nt" and not reparse, "linked_path")
+                    target = os.readlink(item.path)
+                    normalized = Path(os.path.normpath(str(rel.parent / target)))
+                    qa.require(not Path(target).is_absolute() and ".." not in normalized.parts,
+                               "linked_path")
+                    entries[key] = ("link", target)
+                else:
+                    qa.require(not reparse, "linked_path")
+                    if stat.S_ISDIR(info.st_mode):
+                        entries[key] = ("dir",)
+                        if destination is not None:
+                            (destination / rel).mkdir()
+                        stack.append(rel)
+                    else:
+                        qa.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "invalid_file")
+                        total += info.st_size
+                        qa.require(total <= TREE_LIMIT, "tree_limit")
+                        size, digest = file_copy_or_hash(root / rel, deadline,
+                                                         destination / rel if destination is not None else None)
+                        entries[key] = ("file", size, digest)
+    validate_links(entries)
+    if destination is not None:
+        for name, entry in entries.items():
+            if entry[0] == "link":
+                os.symlink(entry[1], destination / name)
+    return entries
+
+
+def verify_probe(probe, expected_hash, deadline):
+    qa.require(file_copy_or_hash(probe, deadline)[1] == expected_hash, "probe_hash_mismatch")
+
+
+def run_phase(probe, phase, env, system, deadline, child_factory=None):
+    within_budget(deadline)
+    factory = child_factory or qa.Child
+    with factory(probe, phase, env, system) as child:
+        child.deadline = min(deadline, time.monotonic() + PHASE_SECONDS)
+        expected = EVIDENCE[phase]
+        line = child.line()
+        qa.require(line in (expected + b"\n", expected + b"\r\n"), "invalid_evidence")
+        qa.require(child.line() == b"", "invalid_evidence")
+        child.finish()
+    within_budget(deadline)
+
+
+def validate_project(data):
+    source = str(Path(__file__).resolve().parents[3] / "src" / "python")
+    sys.path.insert(0, source)
+    try:
+        from shadowplayer_worker.learning.learning_package import load_learning_project_bytes
+        project = load_learning_project_bytes(data)
+        from shadowplayer_worker.learning.learning_package import LearningPackage
+
+        # The journey exports only observed keyboard rows, never a mixed or reviewed model.
+        qa.require(type(project) is LearningPackage and project.package_version == 5
+                   and project.source_category == "manual_keyboard"
+                   and project.consent_scope == "this_local_export_only"
+                   and project.temporal_model is None and not project.temporal_indices
+                   and project.review_provenance is None and project.review_base_version is None,
+                   "invalid_observations")
+        rows = project.trained_samples()
+        qa.require(12 <= len(rows) <= 2048 and len(project.sample_sources) == len(rows)
+                   and all(source == "manual_keyboard" for source in project.sample_sources),
+                   "invalid_observations")
+        previous = 0.0
+        actions = set()
+        for index, row in enumerate(rows):
+            qa.require(len(row) == 4 and all(type(v) in (int, float) and math.isfinite(v) for v in row),
+                       "invalid_observations")
+            timestamp, dx, dy, action = row
+            qa.require((index != 0 or timestamp == 0) and timestamp >= previous
+                       and abs(dx) <= 480 and 0 <= dy <= 300
+                       and type(action) is int and action in (-1, 0, 1), "invalid_observations")
+            previous = timestamp
+            actions.add(action)
+        qa.require({-1, 1} <= actions, "invalid_observations")
+    finally:
+        sys.path.pop(0)
+
+
+def archive_digest(path, validator=validate_project):
+    data = qa.read_small(path, ARCHIVE_LIMIT)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        infos = archive.infolist()
+        qa.require([item.filename for item in infos] == ["manifest.json", "samples.json"]
+                   and not archive.comment and all(not (item.flag_bits & 1)
+                   and 0 <= item.file_size <= ARCHIVE_LIMIT for item in infos)
+                   and sum(item.file_size for item in infos) <= ARCHIVE_LIMIT
+                   and archive.testzip() is None, "invalid_archive")
+        manifest = qa.decode(archive.read("manifest.json"))
+        qa.require(type(manifest) is dict and type(manifest.get("version")) is int
+                   and 1 <= manifest["version"] <= 8, "invalid_archive")
+    validator(data)
+    return hashlib.sha256(data).hexdigest()
+
+
+def require_archive_unchanged(path, expected, validator=validate_project):
+    qa.require(archive_digest(path, validator) == expected, "archive_changed")
+
+
+def verify(executable):
+    started = time.monotonic()
+    # Leave time for owned process-tree cleanup within the overall budget.
+    deadline = started + TOTAL_SECONDS - 10
+    env, system = os.environ, sys.platform
+    temp, sha = approved_target(executable, env, system, platform.machine())
+    engine = qa.installation_files(executable, sha, system)
+    probe, expected_probe_hash = approved_probe(temp, env, system)
+    verify_probe(probe, expected_probe_hash, deadline)
+    original_main = file_copy_or_hash(executable, deadline)
+    work = Path(tempfile.mkdtemp(prefix="shadowplayer-journey-", dir=temp))
+    bundle = work / "bundle"
+    owned_directory(bundle, system)
+    suffix = ".exe" if system == "win32" else ""
+    sandbox_engine = bundle / ("ShadowPlayerEngine" + suffix)
+    sandbox_probe = bundle / ("first_journey" + suffix)
+    engine_hash = file_copy_or_hash(engine, deadline, sandbox_engine)
+    probe_hash = file_copy_or_hash(probe, deadline, sandbox_probe)
+    qa.require(probe_hash[1] == expected_probe_hash, "probe_hash_mismatch")
+    qa.require(file_copy_or_hash(sandbox_engine, deadline) == engine_hash
+               and file_copy_or_hash(sandbox_probe, deadline) == probe_hash, "copy_mismatch")
+    internal = executable.parent / "_internal"
+    original_tree = tree_manifest(internal, deadline)
+    copied_tree = tree_manifest(internal, deadline, bundle / "_internal")
+    qa.require(original_tree == copied_tree
+               and tree_manifest(bundle / "_internal", deadline) == original_tree, "copy_mismatch")
+    home = work / "home"
+    child_env = child_environment(env, home, system)
+    archive = home / "journey.zip"
+    qa.require(not os.path.lexists(archive), "archive_exists")
+    run_phase(sandbox_probe, "teach", child_env, system, deadline)
+    archive_hash = archive_digest(archive)
+    run_phase(sandbox_probe, "replay", child_env, system, deadline)
+    require_archive_unchanged(archive, archive_hash)
+    qa.require(file_copy_or_hash(executable, deadline) == original_main
+               and file_copy_or_hash(engine, deadline) == engine_hash
+               and file_copy_or_hash(probe, deadline) == probe_hash
+               and tree_manifest(internal, deadline) == original_tree, "installation_changed")
+    within_budget(deadline)
+    return int((time.monotonic() - started) * 1000)
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    try:
+        qa.require(len(args) == 2 and args[0] == "--executable", "usage")
+        elapsed = verify(Path(args[1]))
+    except qa.Failure as error:
+        print("NATIVE_JOURNEY_FAIL:" + error.code, file=sys.stderr)
+        return 1
+    except Exception:
+        print("NATIVE_JOURNEY_FAIL:verification_error", file=sys.stderr)
+        return 1
+    print(f"NATIVE_JOURNEY_OK elapsed_ms={elapsed}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

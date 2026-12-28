@@ -2,20 +2,10 @@
 
 ## Snapshot 1.1.1 — Unpublished source-development candidate
 
-- Target fresh Windows installation and automatic replacement of recognized same-account versions, including 1.1.0. Published 1.1.0 Setup and MSI remain fresh-only. The candidate does not require a separate 1.1.0 upgrade package.
-- Plan first-use cleanup of recognized current-account ShadowPlayer-owned data only when retention is declined. Recognize three historical notice versions and a revoked decision. Leave unknown state unchanged for review. Back up before installation. Workspaces, exports, other accounts and installer caches remain outside the cleanup scope.
-- Require verified historical MSI archives and the published 1.1.0 EXE/MSI identities for upgrade validation. Full acceptance remains pending. AI assist remains Coming soon. <!-- OpenAI-Codex_snapshot111_docs -->
-
-
-### Native desktop source and hosted CI
-
-- Add the in-development Rust/Slint 1.19.1 desktop shell and its local Python engine boundary. Retain the earlier Tk interface and .NET/C# host for comparison.
-- Add native navigation, five display languages, consent, Signal Catch Teach and Imitate, restricted window monitoring, workspace and learning ZIP controls. AI assist remains Coming soon.
-- Expose target and measured analysis rates separately. Custom targets accept 30–360 Hz with full-frame analysis no higher than key sampling.
-- Add the native Slint information view and a bounded, on-demand Python engine bridge. The candidate package stages the native desktop, engine and Practice helper with third-party notices.
-- Add local single-frame bar and digit readback controls with user-selected regions, explicit sample confirmation and mask checks. Compilation and human acceptance remain pending.
-- Refine Home guidance and practice controls for the 12-sample, stop, train, imitate and export sequence. Adjust keyboard focus visibility and navigation.
-- Plan hosted Windows and Linux package, install and self-check validation. Published-installer upgrades, human use, physical devices, high-frequency measurements and full acceptance remain unverified. <!-- OpenAI-Codex_native111_packdocs -->
+- Require fresh input to start recording or resume Teach. A verified release can record neutral. Bind controller axes, direction hats or button pairs before teaching.
+- Group recorded sources and retain exact per-row provenance in the opt-in v5 learning ZIP export. Keep older ZIPs readable without restoring permissions.
+- Protect unsaved workspace drafts when switching or closing. Reject stale monitor frames and require separate update check, download and launch consent.
+- The planned native journey uses synthetic actions. Human use, physical devices, external games and 360 Hz performance remain unverified. <!-- OpenAI-Codex_native111_learning_docs -->
 
 ## 2026-12-28 — Snapshot Version 1.1.0
 

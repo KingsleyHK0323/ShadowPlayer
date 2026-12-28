@@ -1,5 +1,7 @@
-"""Synthetic native-profile contracts. OpenAI-Codex_Prefs."""
+"""Synthetic native-profile contracts. OpenAI-Codex_ProfileAtomic."""
 
+from contextlib import contextmanager
+from dataclasses import replace
 import io
 import json
 from pathlib import Path
@@ -30,6 +32,14 @@ class NativeProfileTests(unittest.TestCase):
         self.writable = self.enterContext(mock.patch.object(
             native, "_writable_snapshot", side_effect=lambda: self.state[1:],
         ))
+
+        @contextmanager
+        def transaction(_plan, preferences, decision, *, create=False, grant_updates=False):
+            if create:
+                native._writable_snapshot()
+            yield preferences, decision
+
+        self.enterContext(mock.patch.object(native, "_profile_transaction", transaction))
 
     def test_check_does_not_write_or_accept(self):
         with mock.patch.object(native, "_save_preferences") as save, \
@@ -250,6 +260,137 @@ class PersistenceAdapterTests(unittest.TestCase):
             self.assertEqual(saved["display_language"], "zh-CN")
             self.assertIs(saved["update_check_permission"], False)
             self.assertFalse((directory / "notice-acceptance.json").exists())
+
+
+class ProfileTransactionTests(unittest.TestCase):
+    """Exercise separate native sessions against one synthetic, private profile."""
+
+    def setUp(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        self.directory = Path(temporary).absolute() / "ShadowPlayer"
+        self.enterContext(mock.patch.object(reset, "_profile_directory", return_value=self.directory))
+        self.enterContext(mock.patch.object(
+            reset, "_startup_profile_directory", return_value=(self.directory, False)
+        ))
+        self.enterContext(mock.patch.object(reset, "_require_standard_user"))
+        self.first, self.second = native.NativeProfile(), native.NativeProfile()
+        self.addCleanup(self.first.close)
+        self.addCleanup(self.second.close)
+        for profile in (self.first, self.second):
+            profile.handle("profile_accept", {"remember": False, "lang": 0})
+
+    def interleave(self, operation, other):
+        snapshot = native._snapshot
+        fired = False
+
+        def take_snapshot():
+            nonlocal fired
+            state = snapshot()
+            if not fired:
+                fired = True
+                other()
+            return state
+
+        with mock.patch.object(native, "_snapshot", side_effect=take_snapshot):
+            return operation()
+
+    def saved(self):
+        return json.loads((self.directory / "app-preferences.json").read_text(encoding="utf-8"))
+
+    def test_language_merges_a_later_update_withdrawal(self):
+        self.first.handle("profile_preferences", {"remember": True, "lang": 0})
+        self.first.handle("profile_updates", {"enabled": True})
+        result = self.interleave(
+            lambda: self.first.handle("profile_preferences", {"remember": True, "lang": 3}),
+            lambda: self.second.handle("profile_updates", {"enabled": False}),
+        )
+        saved = self.saved()
+        self.assertEqual(saved["display_language"], "zh-TW")
+        self.assertIs(saved["update_check_permission"], False)
+        self.assertFalse(result["updates"])
+
+    def test_pending_update_grant_cannot_override_even_repeated_withdrawal(self):
+        self.first.handle("profile_updates", {"enabled": False})
+        with mock.patch.object(native, "_save_preferences", wraps=native._save_preferences) as save:
+            with self.assertRaises(native.ProfileError) as error:
+                self.interleave(
+                    lambda: self.first.handle("profile_updates", {"enabled": True}),
+                    lambda: self.second.handle("profile_updates", {"enabled": False}),
+                )
+            self.assertEqual(error.exception.code, "preferences_changed")
+            self.assertEqual(save.call_count, 1)  # Only the explicit withdrawal wrote.
+        self.assertIs(self.saved()["update_check_permission"], False)
+
+    def test_pending_grant_cannot_restore_a_withdrawn_permission(self):
+        self.first.handle("profile_updates", {"enabled": True})
+        with self.assertRaises(native.ProfileError) as error:
+            self.interleave(
+                lambda: self.first.handle("profile_updates", {"enabled": True}),
+                lambda: self.second.handle("profile_updates", {"enabled": False}),
+            )
+        self.assertEqual(error.exception.code, "preferences_changed")
+        self.assertIs(self.saved()["update_check_permission"], False)
+
+    def test_notice_withdrawal_blocks_a_pending_language_write(self):
+        self.first.handle("profile_accept", {"remember": True, "lang": 0})
+        with mock.patch.object(native, "_save_preferences", wraps=native._save_preferences) as save:
+            with self.assertRaises(native.ProfileError) as error:
+                self.interleave(
+                    lambda: self.first.handle("profile_preferences", {"remember": True, "lang": 4}),
+                    lambda: self.second.handle("profile_forget", {"confirmed": True}),
+                )
+            self.assertEqual(error.exception.code, "consent_changed")
+            save.assert_not_called()
+        self.assertFalse(self.first.handle("profile_check", {})["accepted"])
+        self.assertFalse((self.directory / "app-preferences.json").exists())
+
+    def test_session_only_choices_do_not_create_storage(self):
+        self.first.handle("profile_preferences", {"remember": False, "lang": 4})
+        self.first.handle("profile_forget", {"confirmed": True})
+        self.assertFalse(self.directory.exists())
+
+    def test_changed_directory_cannot_receive_a_fresh_receipt(self):
+        plan, preferences, decision = native._snapshot()
+        changed = replace(plan, directory_identity=(-1,))
+        with mock.patch.object(reset, "complete_upgrade_reset", wraps=reset.complete_upgrade_reset) as complete:
+            with self.assertRaises(native.ProfileError) as error:
+                native._writable_snapshot(changed, preferences, decision)
+            self.assertEqual(error.exception.code, "storage_unavailable")
+            complete.assert_not_called()
+        self.assertFalse(self.directory.exists())
+
+    def test_locked_or_replaced_directory_never_writes(self):
+        self.first.handle("profile_preferences", {"remember": True, "lang": 0})
+        path = self.directory / "app-preferences.json"
+        original = path.read_bytes()
+        with mock.patch.object(native, "_save_preferences", wraps=native._save_preferences) as save:
+            with reset._Store(self.directory):
+                with self.assertRaises(native.ProfileError) as error:
+                    self.first.handle("profile_updates", {"enabled": True})
+                self.assertEqual(error.exception.code, "storage_unavailable")
+            save.assert_not_called()
+        self.assertEqual(path.read_bytes(), original)
+        # A storage failure revokes the local session; explicitly accept again.
+        self.first.handle("profile_accept", {"remember": False, "lang": 0})
+
+        snapshot = native._snapshot
+        first_call = True
+
+        def changed_identity():
+            nonlocal first_call
+            state = snapshot()
+            if first_call:
+                first_call = False
+                return replace(state[0], directory_identity=(-1,)), state[1], state[2]
+            return state
+
+        with mock.patch.object(native, "_snapshot", side_effect=changed_identity), \
+                mock.patch.object(native, "_save_preferences", wraps=native._save_preferences) as save:
+            with self.assertRaises(native.ProfileError) as error:
+                self.first.handle("profile_preferences", {"remember": True, "lang": 3})
+            self.assertEqual(error.exception.code, "storage_unavailable")
+            save.assert_not_called()
+        self.assertEqual(path.read_bytes(), original)
 
 
 class NativeProtocolTests(unittest.TestCase):

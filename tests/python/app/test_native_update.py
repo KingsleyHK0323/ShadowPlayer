@@ -5,6 +5,7 @@ OpenAI-Codex_Update
 
 from pathlib import Path
 import sys
+from dataclasses import replace
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -132,6 +133,37 @@ class NativeUpdateTests(unittest.TestCase):
                 self.assert_error(code, lambda: session.handle("update_check", {"consent": True}))
                 self.assert_error("no_offer", lambda: session.handle("update_download", {"consent": True}))
                 self.assertEqual([entry[0] for entry in service.calls], ["check"])
+
+    def test_stable_promotion_and_newer_release_keep_the_verified_offer(self):
+        # OpenAI-Codex_UpdateIntent: exercise the same bound offer through both confirmations.
+        for platform in ("windows", "linux"):
+            for version in ("1.1.1", "1.2.0"):
+                with self.subTest(platform=platform, version=version):
+                    selected = offer(platform, version)
+                    tag = "v" + version
+                    selected = replace(selected, tag=tag, channel="release",
+                                       url=updates._url(tag, selected.name))
+                    session, service = self.session(platform, selected)
+                    result = session.handle("update_check", {"consent": True})
+                    self.assertEqual(result["url"], selected.url)
+                    session.handle("update_download", {"consent": True})
+                    self.assertEqual(session.handle("update_install", {"consent": True}), {"started": True})
+                    self.assertIs(service.calls[2][1].offer, selected)
+
+    def test_release_downgrades_and_mismatched_channels_are_rejected(self):
+        for platform in ("windows", "linux"):
+            selected = offer(platform, "1.1.0")
+            tag = "v1.1.0"
+            old = replace(selected, tag=tag, channel="release", url=updates._url(tag, selected.name))
+            current = offer(platform, "1.1.1")
+            bad_channel = replace(current, channel="release")
+            for candidate in (old, bad_channel):
+                with self.subTest(platform=platform, candidate=candidate):
+                    session, service = self.session(platform, candidate)
+                    with self.assertRaises(native.NativeUpdateError):
+                        session.handle("update_check", {"consent": True})
+                    self.assert_error("no_offer", lambda: session.handle("update_download", {"consent": True}))
+                    self.assertEqual([entry[0] for entry in service.calls], ["check"])
 
     def test_failed_recheck_revokes_previous_offer_and_sanitizes_errors(self):
         session, service = self.session(selected=offer("windows"))

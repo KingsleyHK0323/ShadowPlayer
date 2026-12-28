@@ -1,4 +1,4 @@
-"""Synthetic local protocol tests. OpenAI-Codex_Engine."""
+"""Synthetic local protocol tests. OpenAI-Codex_Engine, OpenAI-Codex_SourceExport."""
 
 import hashlib
 import io
@@ -174,6 +174,100 @@ class NativeEngineTests(unittest.TestCase):
             self.assertEqual(replies[0]["result"]["rows"], rows())
             self.assertEqual(replies[1]["error"], "io_error")
             self.assertEqual(path.read_bytes(), original)
+
+    def test_explicit_sources_survive_training_export_and_reload(self):
+        from shadowplayer_worker.learning.learning_package import load_learning_project_bytes
+
+        actions = [0, 0, 0.0, 0.25, -1, 1, -0.5, 0, 0.5, -1, 1, 1.0]
+        samples = [[50.0 + i // 2, float(i // 2), 10.0, action]
+                   for i, action in enumerate(actions)]
+        known = ["manual_keyboard", "manual_pointer", "manual_game_controller",
+                 "manual_game_controller", "manual_keyboard", "manual_pointer",
+                 "manual_game_controller", "manual_keyboard", "manual_game_controller",
+                 "manual_keyboard", "manual_pointer", "manual_game_controller"]
+        uncertain = list(known)
+        uncertain[3], uncertain[7] = "unknown", "unknown"
+        _, trained = exchange(request(1, "train", rows=samples))
+        self.assertTrue(trained[0]["ok"])
+        frozen = trained[0]["result"]["rows"]
+        self.assertEqual([type(row[3]) for row in frozen], [type(a) for a in actions])
+        self.assertEqual(frozen[0], frozen[1])  # Equal values can have distinct sources.
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).absolute()
+            for label, sources, category in (("known", known, "mixed"),
+                                             ("uncertain", uncertain, "unknown")):
+                with self.subTest(label=label):
+                    path, copy = root / (label + ".zip"), root / (label + "-copy.zip")
+                    _, exported = exchange(request(2, "export_zip", rows=frozen,
+                                                   path=str(path), sample_sources=sources))
+                    self.assertTrue(exported[0]["ok"])
+                    data = path.read_bytes()
+                    digest = hashlib.sha256(data).hexdigest()
+                    self.assertEqual(exported[0]["result"], {"bytes": len(data), "sha256": digest})
+                    project = load_learning_project_bytes(data)
+                    self.assertEqual(project.package_version, 5)
+                    self.assertEqual(project.source_category, category)
+                    self.assertEqual(project.sample_sources, tuple(sources))
+                    self.assertEqual(project.trained_samples(), tuple(map(tuple, frozen)))
+                    self.assertEqual([type(row[3]) for row in project.trained_samples()],
+                                     [type(a) for a in actions])
+                    _, replies = exchange(
+                        request(3, "load_zip", path=str(path))
+                        + request(4, "export_zip", rows=frozen, path=str(copy),
+                                  original_sha256=digest)
+                        + request(5, "export_zip", rows=frozen, path=str(root / "bad.zip"),
+                                  original_sha256=digest, sample_sources=sources)
+                    )
+                    self.assertEqual(replies[0]["result"]["version"], 5)
+                    self.assertEqual(replies[0]["result"]["rows"], frozen)
+                    self.assertEqual(replies[1]["result"], {"bytes": len(data), "sha256": digest})
+                    self.assertEqual(replies[2]["error"], "bad_params")
+                    self.assertEqual(copy.read_bytes(), data)
+                    self.assertEqual(path.read_bytes(), data)
+                    self.assertFalse((root / "bad.zip").exists())
+
+    def test_legacy_export_without_sources_stays_v4_unknown(self):
+        from shadowplayer_worker.learning.learning_package import load_learning_project_bytes
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).absolute() / "legacy.zip"
+            _, replies = exchange(request(1, "export_zip", rows=rows(), path=str(path))
+                                  + request(2, "load_zip", path=str(path)))
+            self.assertTrue(replies[0]["ok"])
+            self.assertEqual(replies[1]["result"]["version"], 4)
+            project = load_learning_project_bytes(path.read_bytes())
+            self.assertEqual(project.package_version, 4)
+            self.assertEqual(project.source_category, "unknown")
+
+    def test_export_sources_reject_invalid_values_and_never_overwrite(self):
+        samples = [[float(i), float(i), 10.0, (-1, 0, 1)[i % 3]] for i in range(12)]
+        sources = ["manual_keyboard"] * len(samples)
+        cases = [(samples, None), (samples, sources[:-1])]
+        for invalid in (True, None, "mixed", "built_in_practice", "reviewed_ai_annotation"):
+            cases.append((samples, [invalid, *sources[1:]]))
+        cases.append((samples, ["manual_game_controller", *sources[1:]]))
+        for source, action in (("manual_keyboard", 0.0), ("manual_pointer", 0.0),
+                               ("manual_game_controller", 0), ("unknown", True),
+                               ("unknown", 2), ("manual_game_controller", 1.5)):
+            changed = [row[:] for row in samples]
+            changed[0][3] = action
+            cases.append((changed, [source, *sources[1:]]))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).absolute() / "existing.zip"
+            path.write_bytes(b"existing")
+            missing = Path(directory).absolute() / "missing.zip"
+            for values, labels in cases:
+                with self.subTest(labels=labels, action=values[0][3]):
+                    _, replies = exchange(request(1, "export_zip", rows=values,
+                                                  path=str(missing), sample_sources=labels))
+                    self.assertEqual(replies[0]["error"], "bad_params")
+                    self.assertFalse(missing.exists())
+            _, replies = exchange(request(2, "export_zip", rows=samples, path=str(path),
+                                          sample_sources=sources)
+                                  + request(3, "train", rows=samples, sample_sources=sources))
+            self.assertEqual([reply["error"] for reply in replies], ["io_error", "bad_params"])
+            self.assertEqual(path.read_bytes(), b"existing")
 
     def test_invalid_zip_and_relative_path_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

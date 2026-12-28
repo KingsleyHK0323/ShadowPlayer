@@ -1,5 +1,6 @@
 //! Local device selection and bounded, consent-scoped controller reads.
 //! OpenAI-Codex_Inputs
+//! OpenAI-Codex_ControlMap
 
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -49,6 +50,57 @@ enum Notice {
     Restart,
 }
 
+// OpenAI-Codex_ControlMap: one explicitly selected control per source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Control {
+    Axis(u8),
+    Pov,
+    Buttons(u8, u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Binding {
+    slot: u8,
+    control: Control,
+}
+
+impl Binding {
+    fn parse(value: &str) -> Option<(usize, Self)> {
+        let parts: Vec<_> = value.split(',').collect();
+        let (source, slot, control) = match parts.as_slice() {
+            [source, slot, "pov"] => (*source, *slot, Control::Pov),
+            [source, slot, "buttons", left, right] => {
+                let left = index(left, 31)? as u8;
+                let right = index(right, 31)? as u8;
+                if left == right { return None; }
+                (*source, *slot, Control::Buttons(left, right))
+            }
+            [source, slot, axis] => (*source, *slot, Control::Axis(index(axis, 5)? as u8)),
+            _ => return None,
+        };
+        let source = index(source, 13).filter(|i| *i >= 4)?;
+        let slot = index(slot, 15)? as u8;
+        Some((source, Self { slot, control }))
+    }
+
+    fn poll_value(self, source: usize) -> serde_json::Value {
+        match self.control {
+            Control::Axis(axis) => json!([source, self.slot, axis]),
+            Control::Pov => json!([source, self.slot, "pov"]),
+            Control::Buttons(left, right) => json!([source, self.slot, "buttons", left, right]),
+        }
+    }
+
+    fn test_value(self, source: usize) -> serde_json::Value {
+        match self.control {
+            Control::Axis(axis) => json!({"index": source, "slot": self.slot, "axis": axis, "focused": true}),
+            Control::Pov => json!({"index": source, "slot": self.slot, "pov": true, "focused": true}),
+            Control::Buttons(left, right) =>
+                json!({"index": source, "slot": self.slot, "buttons": [left, right], "focused": true}),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Request {
     Warm,
@@ -73,7 +125,7 @@ pub struct Devices {
     worker: Worker,
     retiring: Option<JoinHandle<bool>>,
     cleanup_uncertain: bool,
-    bindings: [Option<(u8, u8)>; 14],
+    bindings: [Option<Binding>; 14],
     pending: Option<Pending>,
     deferred: Option<Deferred>,
     opened: bool,
@@ -113,15 +165,15 @@ impl Devices {
         }
         let notice = if self.cleanup_uncertain { Notice::Restart } else { self.notice };
         let words = match notice {
-            Notice::Ready => ["Select inputs and bind controller axes.", "Select inputs and bind controller axes.", "請選擇輸入並綁定控制器軸。", "請選擇輸入並綁定控制器軸。", "请选择输入并绑定控制器轴。"],
-            Notice::Bind => ["Bind each selected controller axis before Teach.", "Bind each selected controller axis before Teach.", "請先綁定每個已選控制器的軸。", "請先綁定每個已選控制器的軸。", "请先绑定每个已选控制器的轴。"],
+            Notice::Ready => ["Select inputs and bind controllers.", "Select inputs and bind controllers.", "請選擇輸入並綁定控制器。", "請選擇輸入並綁定控制器。", "请选择输入并绑定控制器。"],
+            Notice::Bind => ["Bind each selected controller before Teach.", "Bind each selected controller before Teach.", "請先綁定每個已選控制器。", "請先綁定每個已選控制器。", "请先绑定每个已选控制器。"],
             Notice::Busy => ["Reading the selected controller.", "Reading the selected controller.", "正在讀取所選控制器。", "正在讀取所選控制器。", "正在读取所选控制器。"],
-            Notice::Connected => ["Selected axes are available.", "Selected axes are available.", "所選軸可用。", "所選軸可用。", "所选轴可用。"],
+            Notice::Connected => ["Selected controls are available.", "Selected controls are available.", "所選控制項可用。", "所選控制項可用。", "所选控制项可用。"],
             Notice::Unavailable => ["Controller input is unavailable. Stop and check the binding.", "Controller input is unavailable. Stop and check the binding.", "控制器輸入不可用。請停止並檢查綁定。", "控制器輸入無法使用。請停止並檢查綁定。", "控制器输入不可用。请停止并检查绑定。"],
             Notice::StopFirst => ["Stop Teach before changing or testing devices.", "Stop Teach before changing or testing devices.", "請先停止教學再變更或測試裝置。", "請先停止教學再變更或測試裝置。", "请先停止教学再更改或测试设备。"],
             Notice::Invalid => ["Invalid device binding.", "Invalid device binding.", "裝置綁定無效。", "裝置綁定無效。", "设备绑定无效。"],
             Notice::Canvas => ["Test keyboard and pointer input on the Teach canvas.", "Test keyboard and pointer input on the Teach canvas.", "請在教學畫布測試鍵盤及指標輸入。", "請在教學畫布測試鍵盤及指標輸入。", "请在教学画布测试键盘和指针输入。"],
-            Notice::Bound => ["Controller axis bound for this session.", "Controller axis bound for this session.", "已在本次工作階段綁定控制器軸。", "已在本次工作階段綁定控制器軸。", "已在本次会话绑定控制器轴。"],
+            Notice::Bound => ["Controller binding saved for this session.", "Controller binding saved for this session.", "已在本次工作階段儲存控制器綁定。", "已在本次工作階段儲存控制器綁定。", "已在本次会话保存控制器绑定。"],
             Notice::Restart => ["Controller cleanup could not be confirmed. Restart ShadowPlayer.", "Controller cleanup could not be confirmed. Restart ShadowPlayer.", "無法確認控制器已關閉。請重新啟動 ShadowPlayer。", "無法確認控制器已關閉。請重新啟動 ShadowPlayer。", "无法确认控制器已关闭。请重新启动 ShadowPlayer。"],
             Notice::Tested(_) => ["Controller test", "Controller test", "控制器測試", "控制器測試", "控制器测试"],
         };
@@ -227,13 +279,8 @@ impl Devices {
                 }
             }
             "device-bind" => {
-                let parts: Vec<&str> = value.split(',').collect();
-                let binding = if parts.len() == 3 {
-                    index(parts[0], 13).filter(|i| *i >= 4)
-                        .zip(index(parts[1], 15)).zip(index(parts[2], 5))
-                } else { None };
-                if let Some(((i, slot), axis)) = binding {
-                    self.bindings[i] = Some((slot as u8, axis as u8));
+                if let Some((i, binding)) = Binding::parse(value) {
+                    self.bindings[i] = Some(binding);
                     self.notice = Notice::Bound;
                     self.blocked = false;
                 } else {
@@ -244,10 +291,10 @@ impl Devices {
                 match index(value, 13) {
                     Some(i) if i < 4 => self.notice = Notice::Canvas,
                     Some(i) => {
-                        if let Some((slot, axis)) = self.bindings[i] {
-                            self.notice = if self.submit("devices_test", json!({
-                                "index": i, "slot": slot, "axis": axis, "focused": true
-                            }), Request::Test) { Notice::Busy } else { Notice::Unavailable };
+                        if let Some(binding) = self.bindings[i] {
+                            self.notice = if self.submit("devices_test", binding.test_value(i), Request::Test) {
+                                Notice::Busy
+                            } else { Notice::Unavailable };
                         } else {
                             self.notice = Notice::Bind;
                         }
@@ -347,8 +394,7 @@ impl Devices {
                     self.render(ui);
                 } else {
                     let bindings: Vec<_> = indices.iter().map(|i| {
-                        let (slot, axis) = self.bindings[*i].unwrap();
-                        json!([i, slot, axis])
+                        self.bindings[*i].unwrap().poll_value(*i)
                     }).collect();
                     if self.submit("devices_poll", json!({
                         "selected": selected, "bindings": bindings, "focused": true
@@ -363,6 +409,12 @@ impl Devices {
             }
         }
         if language_changed { self.render(ui); }
+    }
+
+    /// Check explicit mappings only. Device availability still requires a fresh read.
+    pub fn bindings_ready(&self, selected: i32) -> bool {
+        selected >= 0 && selected & !DEVICE_MASK == 0
+            && (4..14).all(|i| selected & (1_i32 << i) == 0 || self.bindings[i].is_some())
     }
 
     /// Return each verified response at most once, while its request is still fresh.
@@ -389,5 +441,50 @@ impl Drop for Devices {
         self.retire();
         // Final shutdown must not abandon the bounded reaper.
         if let Some(handle) = self.retiring.take() { let _ = handle.join(); }
+    }
+}
+
+#[cfg(test)]
+mod control_map_tests {
+    use super::{Binding, Control, Devices};
+
+    #[test]
+    fn accepts_only_explicit_canonical_controls() {
+        for (text, control) in [
+            ("4,0,0", Control::Axis(0)),
+            ("13,15,5", Control::Axis(5)),
+            ("4,2,pov", Control::Pov),
+            ("13,15,buttons,0,31", Control::Buttons(0, 31)),
+        ] {
+            assert_eq!(Binding::parse(text).unwrap().1.control, control);
+        }
+        for text in [
+            "3,0,pov", "14,0,pov", "4,16,pov", "4,0,6", "4,0,POV",
+            "4,0,buttons,1,1", "4,0,buttons,0,32", "4,0,buttons,-1,1",
+            "04,0,pov", "4,0,buttons,01,2", "4,0,pov,1",
+        ] {
+            assert!(Binding::parse(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn ipc_preserves_control_kind_and_requires_every_selected_binding() {
+        let mut devices = Devices::default();
+        assert!(devices.bindings_ready(3));
+        assert!(!devices.bindings_ready(1 << 4));
+        let (source, binding) = Binding::parse("4,2,pov").unwrap();
+        assert_eq!(binding.poll_value(source), serde_json::json!([4, 2, "pov"]));
+        assert_eq!(binding.test_value(source),
+            serde_json::json!({"index": 4, "slot": 2, "pov": true, "focused": true}));
+        devices.bindings[source] = Some(binding);
+        let (source, binding) = Binding::parse("13,15,buttons,0,31").unwrap();
+        assert_eq!(binding.poll_value(source), serde_json::json!([13, 15, "buttons", 0, 31]));
+        assert_eq!(binding.test_value(source),
+            serde_json::json!({"index": 13, "slot": 15, "buttons": [0, 31], "focused": true}));
+        assert!(!devices.bindings_ready((1 << 4) | (1 << 13)));
+        devices.bindings[source] = Some(binding);
+        assert!(devices.bindings_ready((1 << 4) | (1 << 13)));
+        assert!(!devices.bindings_ready(-1));
+        assert!(!devices.bindings_ready(1 << 14));
     }
 }

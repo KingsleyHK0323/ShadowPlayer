@@ -242,12 +242,16 @@ class NativeUpdate:
             _fail("closed")
 
     def _validate(self, service, offer):
-        if type(offer) is not Offer or offer.platform != self._platform or offer.channel != "snapshot":
+        if (type(offer) is not Offer or offer.platform != self._platform
+                or offer.channel not in ("snapshot", "release")):
             _fail("check_failed")
         service._validate_offer(offer)
         kind = "setup" if self._platform == "windows" else "deb"
-        if (offer.kind != kind or offer.tag != "Snapshot-v" + offer.version
-                or tuple(map(int, offer.version.split("."))) <= (1, 1, 1)):
+        version = tuple(map(int, offer.version.split(".")))
+        tag = ("Snapshot-v" if offer.channel == "snapshot" else "v") + offer.version
+        # OpenAI-Codex_UpdateIntent: only a stable promotion may share this version.
+        if (offer.kind != kind or offer.tag != tag or version < (1, 1, 1)
+                or (version == (1, 1, 1) and offer.channel != "release")):
             _fail("unsupported")
         return offer
 

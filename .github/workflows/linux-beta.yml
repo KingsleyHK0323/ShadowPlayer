@@ -859,6 +859,11 @@ jobs:
             src/rust/desktop/Cargo.toml
             src/rust/desktop/Cargo.lock
             tests/python/integration/verify_native_desktop.py
+            # OpenAI-Codex_GitHubREPOManager02
+            .github/desktop/upstream-notices.json
+            src/rust/desktop/examples/first_journey.rs
+            tests/python/integration/verify_native_journey.py
+            tests/python/integration/test_verify_native_journey.py
             packaging/linux/dependencies.py
             packaging/linux/build.py
             packaging/linux/inventory.py
@@ -1199,6 +1204,15 @@ jobs:
           binary_hash="$(sha256sum -- "$binary")"
           notice_hash="$(sha256sum -- "$notice")"
           [[ "${binary_hash%% *}" == "$SHADOWPLAYER_NATIVE_DESKTOP_SHA256" && "${notice_hash%% *}" == "$SHADOWPLAYER_NATIVE_NOTICES_SHA256" ]]
+          # OpenAI-Codex_JourneyCI
+          probe="$RUNNER_TEMP/shadowplayer-journey-probe/first_journey"
+          [[ "$SHADOWPLAYER_JOURNEY_PROBE" == "$probe" && "$SHADOWPLAYER_JOURNEY_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          for path in "$RUNNER_TEMP/shadowplayer-journey-probe" "$probe"; do
+            [[ ! -L "$path" && "$(realpath -e -- "$path")" == "$path" ]]
+          done
+          [[ -f "$probe" && -x "$probe" ]]
+          probe_hash="$(sha256sum -- "$probe")"
+          [[ "${probe_hash%% *}" == "$SHADOWPLAYER_JOURNEY_SHA256" ]]
           IFS= read -r header < "$notice"
           [[ "$header" == 'ShadowPlayer native desktop — third-party technical notices' ]]
 
@@ -1332,7 +1346,7 @@ jobs:
           printf '%s\n' 'CANDIDATE_LINUX_HANDOFF_VERIFIED synthetic=1 deb=spy tar=download-only'
 
       - name: Install, launch and remove the Debian package under Xvfb
-        timeout-minutes: 12
+        timeout-minutes: 20
         shell: bash
         env:
           DIST_DIRECTORY: ${{ steps.package.outputs.dist_directory }}
@@ -1419,7 +1433,7 @@ jobs:
           fi
           run_installed_check() {
             local executable="$1"
-            timeout --signal=TERM --kill-after=5s 300s \
+            timeout --signal=TERM --kill-after=5s 660s \
               xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp +extension Composite +extension XTEST' \
               dbus-run-session -- bash -euo pipefail -c '
                 openbox >/dev/null 2>&1 &
@@ -1432,14 +1446,30 @@ jobs:
                 done
                 [[ "$ready" -eq 1 ]]
                 export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
-                python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_install.py" --executable "$1"
-                python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_practice.py" --bundle-root "$(dirname -- "$1")"
-                native_hash="$(sha256sum -- "$1")"
-                notice_hash="$(sha256sum -- "$(dirname -- "$1")/ThirdPartyNotices/shadowplayer-native-notices.txt")"
-                [[ "${native_hash%% *}" == "$SHADOWPLAYER_NATIVE_DESKTOP_SHA256" && "${notice_hash%% *}" == "$SHADOWPLAYER_NATIVE_NOTICES_SHA256" ]]
-                native_result="$(python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_native_desktop.py" --executable "$1")"
-                printf "%s\n" "$native_result"
-                [[ "$native_result" == NATIVE_DESKTOP_OK ]]
+                verify_existing() {
+                  python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_install.py" --executable "$1"
+                  python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_practice.py" --bundle-root "$(dirname -- "$1")"
+                  native_hash="$(sha256sum -- "$1")"
+                  notice_hash="$(sha256sum -- "$(dirname -- "$1")/ThirdPartyNotices/shadowplayer-native-notices.txt")"
+                  [[ "${native_hash%% *}" == "$SHADOWPLAYER_NATIVE_DESKTOP_SHA256" && "${notice_hash%% *}" == "$SHADOWPLAYER_NATIVE_NOTICES_SHA256" ]]
+                  native_result="$(python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_native_desktop.py" --executable "$1")"
+                  printf "%s\n" "$native_result"
+                  [[ "$native_result" == NATIVE_DESKTOP_OK ]]
+                }
+                export -f verify_existing
+                timeout --signal=TERM --kill-after=5s 300s bash -euo pipefail -c "verify_existing \"\$1\"" bash "$1"
+                # OpenAI-Codex_JourneyCI
+                probe="$RUNNER_TEMP/shadowplayer-journey-probe/first_journey"
+                [[ "$SHADOWPLAYER_JOURNEY_PROBE" == "$probe" && "$SHADOWPLAYER_JOURNEY_SHA256" =~ ^[0-9a-f]{64}$ ]]
+                [[ -f "$probe" && -x "$probe" && ! -L "$probe" && "$(realpath -e -- "$probe")" == "$probe" ]]
+                probe_hash="$(sha256sum -- "$probe")"
+                [[ "${probe_hash%% *}" == "$SHADOWPLAYER_JOURNEY_SHA256" ]]
+                journey_result="$(timeout --signal=TERM --kill-after=5s 310s python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_native_journey.py" --executable "$1")"
+                printf "%s\n" "$journey_result"
+                journey_pattern="^NATIVE_JOURNEY_OK elapsed_ms=([1-9][0-9]*)$"
+                [[ "$journey_result" =~ $journey_pattern ]]
+                journey_ms="${BASH_REMATCH[1]}"
+                [[ ${#journey_ms} -le 6 ]] && (( 10#$journey_ms <= 300000 ))
               ' bash "$executable"
           }
           record_inventory installed
@@ -1466,7 +1496,7 @@ jobs:
           record_inventory removed
 
       - name: Extract, launch and remove the portable archive under Xvfb
-        timeout-minutes: 12
+        timeout-minutes: 20
         shell: bash
         env:
           DIST_DIRECTORY: ${{ steps.package.outputs.dist_directory }}
@@ -1531,7 +1561,7 @@ jobs:
           app_sha="$(sha256sum -- "$app" | cut -d ' ' -f 1)"
           practice_sha="$(sha256sum -- "$practice" | cut -d ' ' -f 1)"
           record_inventory installed
-          timeout --signal=TERM --kill-after=5s 300s \
+          timeout --signal=TERM --kill-after=5s 660s \
             xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp +extension Composite +extension XTEST' \
             dbus-run-session -- bash -euo pipefail -c '
               openbox >/dev/null 2>&1 &
@@ -1544,14 +1574,30 @@ jobs:
               done
               [[ "$ready" -eq 1 ]]
               export PYTHONPATH="$GITHUB_WORKSPACE/src/python"
-              python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_install.py" --executable "$1"
-              python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_practice.py" --bundle-root "$(dirname -- "$1")"
-              native_hash="$(sha256sum -- "$1")"
-              notice_hash="$(sha256sum -- "$(dirname -- "$1")/ThirdPartyNotices/shadowplayer-native-notices.txt")"
-              [[ "${native_hash%% *}" == "$SHADOWPLAYER_NATIVE_DESKTOP_SHA256" && "${notice_hash%% *}" == "$SHADOWPLAYER_NATIVE_NOTICES_SHA256" ]]
-              native_result="$(python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_native_desktop.py" --executable "$1")"
-              printf "%s\n" "$native_result"
-              [[ "$native_result" == NATIVE_DESKTOP_OK ]]
+              verify_existing() {
+                python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_install.py" --executable "$1"
+                python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_linux_practice.py" --bundle-root "$(dirname -- "$1")"
+                native_hash="$(sha256sum -- "$1")"
+                notice_hash="$(sha256sum -- "$(dirname -- "$1")/ThirdPartyNotices/shadowplayer-native-notices.txt")"
+                [[ "${native_hash%% *}" == "$SHADOWPLAYER_NATIVE_DESKTOP_SHA256" && "${notice_hash%% *}" == "$SHADOWPLAYER_NATIVE_NOTICES_SHA256" ]]
+                native_result="$(python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_native_desktop.py" --executable "$1")"
+                printf "%s\n" "$native_result"
+                [[ "$native_result" == NATIVE_DESKTOP_OK ]]
+              }
+              export -f verify_existing
+              timeout --signal=TERM --kill-after=5s 300s bash -euo pipefail -c "verify_existing \"\$1\"" bash "$1"
+              # OpenAI-Codex_JourneyCI
+              probe="$RUNNER_TEMP/shadowplayer-journey-probe/first_journey"
+              [[ "$SHADOWPLAYER_JOURNEY_PROBE" == "$probe" && "$SHADOWPLAYER_JOURNEY_SHA256" =~ ^[0-9a-f]{64}$ ]]
+              [[ -f "$probe" && -x "$probe" && ! -L "$probe" && "$(realpath -e -- "$probe")" == "$probe" ]]
+              probe_hash="$(sha256sum -- "$probe")"
+              [[ "${probe_hash%% *}" == "$SHADOWPLAYER_JOURNEY_SHA256" ]]
+              journey_result="$(timeout --signal=TERM --kill-after=5s 310s python -B "$GITHUB_WORKSPACE/tests/python/integration/verify_native_journey.py" --executable "$1")"
+              printf "%s\n" "$journey_result"
+              journey_pattern="^NATIVE_JOURNEY_OK elapsed_ms=([1-9][0-9]*)$"
+              [[ "$journey_result" =~ $journey_pattern ]]
+              journey_ms="${BASH_REMATCH[1]}"
+              [[ ${#journey_ms} -le 6 ]] && (( 10#$journey_ms <= 300000 ))
             ' bash "$app"
           [[ -x "$engine" && ! -L "$engine" && "$(sha256sum -- "$engine" | cut -d ' ' -f 1)" == "$engine_sha" ]]
           [[ -x "$practice" && "$(sha256sum -- "$app" | cut -d ' ' -f 1)" == "$app_sha" ]]

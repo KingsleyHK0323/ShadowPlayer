@@ -9,6 +9,8 @@ import ipaddress
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tomllib
@@ -18,6 +20,25 @@ from urllib.parse import urlsplit
 REPOSITORY = "KingsleyHK0323/ShadowPlayer"
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 SLINT_LICENSE = "LicenseRef-Slint-Royalty-free-2.0"
+# OpenAI-Codex_GitHubREPOManager02
+NOTICE_PINS = {
+    "clipboard-win@5.5.1": {
+        "repository": "https://github.com/DoumanAsh/clipboard-win",
+        "url": "https://github.com/DoumanAsh/clipboard-win/blob/f5c82a7986ab40b61fc11969cdc10a243e73c175/LICENSE",
+        "size": 1338,
+        "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+        "spdx": "BSL-1.0",
+        "crate_sha256": "6972a9d60fcd316c19fb3fd476a164a844692b6941f705552e4787a66217f44c",
+    },
+    "nom@7.1.3": {
+        "repository": "https://github.com/Geal/nom",
+        "url": "https://github.com/rust-bakery/nom/blob/869f8972a4383b13cf89574fda28cb7dbfd56517/LICENSE",
+        "size": 1065,
+        "sha256": "4dbda04344456f09a7a588140455413a9ac59b6b26a1ef7cdf9c800c012d87f0",
+        "spdx": "MIT",
+        "crate_sha256": "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a",
+    },
+}
 LICENSE_NAMES = re.compile(r"^(?:LICENSE|LICENCE|COPYING|COPYRIGHT|NOTICE)(?:[._-].*)?$", re.I)
 PUBLIC_URL = re.compile(r"""https?://[^\s<>"']+""", re.I)
 PRIVATE_TEXT = re.compile(
@@ -63,7 +84,7 @@ class ContractError(ValueError):
 class NoticeErrors(ContractError):
     def __init__(self, errors: list[str], count: int):
         super().__init__("Dependency notice validation failed")
-        self.errors = errors[:10]
+        self.errors = errors[:32]
         self.count = count
 
 
@@ -162,8 +183,165 @@ def license_files(package: dict, registry_root: Path) -> list[tuple[str, str]]:
     return [(path.name, safe_license_text(path, root)) for path in sorted(paths)]
 
 
-def notices(metadata: dict, locked: dict[tuple[str, str], str], registry_root: Path,
-            desktop: Path) -> str:
+def target_triple(platform: str, rustc_verbose: str) -> str:
+    """Require the native host triple used by the hosted package job."""
+    expected = {"win32": "x86_64-pc-windows-msvc", "linux": "x86_64-unknown-linux-gnu"}
+    require(platform in expected, "Unsupported metadata platform")
+    hosts = re.findall(r"^host: ([^\r\n]+)$", rustc_verbose, re.MULTILINE)
+    require(hosts == [expected[platform]], "Unexpected Rust host triple")
+    return expected[platform]
+
+
+def reachable_packages(metadata: dict, locked: dict) -> tuple[dict, list]:
+    """Validate the full package table and walk the platform-filtered resolve graph."""
+    packages, keys, local = {}, set(), []
+    for package in metadata["packages"]:
+        identity = package["id"]
+        key = (package["name"], package["version"])
+        require(isinstance(identity, str) and bool(identity) and identity not in packages,
+                "Invalid or duplicate metadata ID")
+        require(key not in keys, "Duplicate metadata package")
+        keys.add(key)
+        if package["source"] is None:
+            require(key == ("shadowplayer-desktop", "1.1.1"), "Unexpected local metadata package")
+            local.append(identity)
+        else:
+            require(package["source"] == CRATES_IO and key in locked,
+                    "Metadata differs from lockfile")
+        packages[identity] = package
+    resolve = metadata["resolve"]
+    require(isinstance(resolve, dict) and len(local) == 1 and resolve.get("root") == local[0],
+            "Invalid metadata root")
+    nodes = {}
+    for node in resolve["nodes"]:
+        identity, dependencies = node["id"], node["dependencies"]
+        require(identity in packages and identity not in nodes and isinstance(dependencies, list),
+                "Invalid or duplicate resolve node")
+        require(all(isinstance(dep, str) for dep in dependencies), "Invalid dependency ID")
+        nodes[identity] = dependencies
+    require(bool(nodes) and local[0] in nodes, "Empty resolve graph or missing root")
+    require(all(dep in nodes for dependencies in nodes.values() for dep in dependencies),
+            "Missing resolve dependency")
+    visited, pending = set(), [local[0]]
+    while pending:
+        identity = pending.pop()
+        if identity not in visited:
+            visited.add(identity)
+            pending.extend(nodes[identity])
+    return packages, [packages[identity] for identity in visited]
+
+
+def platform_packages(full: dict, filtered: dict, locked: dict) -> tuple[dict, list]:
+    """Check both tables and select only packages reachable on the hosted platform."""
+    full_packages, _ = reachable_packages(full, locked)
+    platform_table, reachable = reachable_packages(filtered, locked)
+    for identity, package in platform_table.items():
+        original = full_packages.get(identity)
+        require(original is not None and all(package[field] == original[field]
+                for field in ("id", "name", "version", "source")), "Platform metadata identity mismatch")
+    return full_packages, [full_packages[package["id"]] for package in reachable]
+
+
+def unique_json_object(pairs: list) -> dict:
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "Duplicate notice evidence key")
+        result[key] = value
+    return result
+
+
+def validate_notice_evidence(document: dict, packages: dict, locked: dict) -> dict:
+    """Verify both pinned upstream texts even when a package is not reachable."""
+    require(isinstance(document, dict) and set(document) == {"schema", "modifiedBy", "texts"}
+            and type(document["schema"]) is int and document["schema"] == 1
+            and document["modifiedBy"] == "OpenAI-Codex_native111_notice_evidence",
+            "Invalid notice evidence schema")
+    texts = document["texts"]
+    require(isinstance(texts, dict) and set(texts) == set(NOTICE_PINS),
+            "Invalid notice evidence entries")
+    by_key = {(p["name"], p["version"]): p for p in packages.values()}
+    for label, pin in NOTICE_PINS.items():
+        key = tuple(label.rsplit("@", 1))
+        package = by_key.get(key)
+        require(package is not None and package["source"] == CRATES_IO
+                and package.get("license") == pin["spdx"]
+                and locked.get(key) == pin["crate_sha256"], "Notice package identity mismatch")
+        repository = (package.get("repository") or "").rstrip("/").removesuffix(".git")
+        require(repository == pin["repository"],
+                "Notice repository mismatch")
+        text = texts[label]
+        require(isinstance(text, str), "Invalid notice text")
+        encoded = text.encode("utf-8", errors="strict")
+        require(len(encoded) == pin["size"] and hashlib.sha256(encoded).hexdigest() == pin["sha256"]
+                and not contains_private_text(text), "Notice text hash or size mismatch")
+    return texts
+
+
+def load_notice_evidence(root: Path, packages: dict, locked: dict) -> dict:
+    path = root / ".github/desktop/upstream-notices.json"
+    info = probe_stat(path, single_link=True)
+    contained(regular(path), root / ".github/desktop")
+    require(info.st_size <= 32768, "Notice evidence exceeds size limit")
+    document = json.loads(path.read_bytes().decode("utf-8", errors="strict"),
+                          object_pairs_hook=unique_json_object)
+    return validate_notice_evidence(document, packages, locked)
+
+
+NOM_EXAMPLES = frozenset(("custom_error", "json", "json_iterator", "iterator", "s_expression", "string"))
+
+
+def validate_package_targets(package: dict, source_root: Path, locked: dict) -> None:
+    """Validate target paths, allowing only the six pinned, absent nom examples."""
+    manifest = contained(regular(Path(package["manifest_path"])), source_root)
+    root = manifest.parent
+    key = (package["name"], package["version"])
+    targets = package["targets"]
+    require(isinstance(targets, list) and bool(targets), "Missing package targets")
+    kinds = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro", "bin",
+             "custom-build", "example", "test", "bench"}
+    for target in targets:
+        kind = target["kind"]
+        require(isinstance(kind, list) and bool(kind) and all(k in kinds for k in kind),
+                "Unknown package target kind")
+        path = Path(target["src_path"])
+        require(path.is_absolute() and ".." not in path.parts
+                and path.resolve(strict=False) == path.absolute()
+                and path.is_relative_to(root), "Invalid package target path")
+        for part in (path, *path.parents):
+            if part == root:
+                break
+            if part.exists() or part.is_symlink():
+                info = part.lstat()
+                require(not (getattr(info, "st_file_attributes", 0) &
+                            getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+                        and not stat.S_ISLNK(info.st_mode), "Linked package target")
+        name = target.get("name")
+        absent_nom_example = (key == ("nom", "7.1.3") and package["source"] == CRATES_IO
+                              and locked.get(key) == NOTICE_PINS["nom@7.1.3"]["crate_sha256"]
+                              and kind == ["example"] and name in NOM_EXAMPLES
+                              and path == root / "examples" / (name + ".rs"))
+        if not path.exists() and absent_nom_example:
+            continue
+        require(path.is_file(), "Missing or invalid package target")
+        contained(regular(path), root)
+
+
+def pinned_local_license(package: dict, registry_root: Path, label: str) -> list[tuple[str, str]]:
+    """Check any bundled license files and the exact local nom LICENSE."""
+    root = contained(regular(Path(package["manifest_path"])), registry_root).parent
+    pin = NOTICE_PINS[label]
+    local = root / "LICENSE"
+    if label == "nom@7.1.3" or local.exists() or local.is_symlink():
+        contained(regular(local), root)
+        data = local.read_bytes()
+        data.decode("utf-8", errors="strict")
+        require(len(data) == pin["size"] and hashlib.sha256(data).hexdigest() == pin["sha256"],
+                "Local pinned license mismatch")
+    return license_files(package, registry_root)
+
+
+def notices(packages: list, locked: dict[tuple[str, str], str], registry_root: Path,
+            desktop: Path, evidence: dict) -> str:
     sections = [
         "ShadowPlayer native desktop — third-party technical notices",
         "Slint is developed by SixtyFPS GmbH and contributors.",
@@ -176,11 +354,10 @@ def notices(metadata: dict, locked: dict[tuple[str, str], str], registry_root: P
     slint = False
     errors = []
     error_count = 0
-    for package in sorted(metadata["packages"], key=lambda p: (p["name"], p["version"])):
+    for package in sorted(packages, key=lambda p: (p["name"], p["version"])):
         try:
             source_root = desktop if package["source"] is None else registry_root
-            for target in package["targets"]:
-                contained(regular(Path(target["src_path"])), source_root)
+            validate_package_targets(package, source_root, locked)
             key = (package["name"], package["version"])
             require(key not in seen, "Duplicate metadata package")
             seen.add(key)
@@ -197,14 +374,20 @@ def notices(metadata: dict, locked: dict[tuple[str, str], str], registry_root: P
             if key[0] == "slint":
                 require(SLINT_LICENSE in license_id, "Slint license reference is missing")
                 slint = True
-            files = license_files(package, registry_root)
-            if not files:
+            label = package_label(package)
+            files = (pinned_local_license(package, registry_root, label) if label in NOTICE_PINS
+                     else license_files(package, registry_root))
+            if not files and label not in NOTICE_PINS:
                 # A dual MIT/Apache package can reference the shared texts collected below.
                 require(license_id in ("MIT", "Apache-2.0", "MIT OR Apache-2.0",
                                        "Apache-2.0 OR MIT"), "Missing local license text")
                 needs_shared.add("MIT" if license_id == "MIT" else "Apache-2.0")
             section = [f"{key[0]} {key[1]}", f"License: {license_id or 'See local license file'}",
                        f"Crates.io SHA256: {locked[key]}"]
+            if label in NOTICE_PINS:
+                pin = NOTICE_PINS[label]
+                section.extend((f"Upstream license: {pin['url']}",
+                                f"License SHA256: {pin['sha256']}", evidence[label]))
             for name, text in files:
                 if "Permission is hereby granted" in text and "THE SOFTWARE IS PROVIDED" in text.upper():
                     shared.add("MIT")
@@ -215,21 +398,98 @@ def notices(metadata: dict, locked: dict[tuple[str, str], str], registry_root: P
             sections.append("\n".join(section))
         except (OSError, ValueError, KeyError, TypeError, UnicodeError) as error:
             error_count += 1
-            if len(errors) < 10:
+            if len(errors) < 32:
                 reason = str(error) if isinstance(error, ContractError) else type(error).__name__
                 errors.append(f"{package_label(package)}: {reason}")
     if error_count:
         raise NoticeErrors(errors, error_count)
     require(needs_shared <= shared, "Required shared license text is missing")
     require(slint and ("shadowplayer-desktop", "1.1.1") in seen, "Missing desktop or Slint metadata")
+    # Retain the verified evidence for both pinned packages on either platform.
+    for label, pin in NOTICE_PINS.items():
+        sections.append(f"Verified upstream evidence: {label}\n{pin['url']}\n"
+                        f"SPDX: {pin['spdx']}\nCrates.io SHA256: {pin['crate_sha256']}\n"
+                        f"License SHA256: {pin['sha256']}\n{evidence[label]}")
     result = "\n\n".join(sections) + "\n"
     require(len(result.encode("utf-8")) <= 32 * 1024 * 1024 and not contains_private_text(result),
             "Notices exceed limits or contain private paths")
     return result
 
 
+# OpenAI-Codex_JourneyProbeFix
+def probe_stat(path: Path, *, directory: bool = False, single_link: bool = False):
+    """Reject links and reparse points while allowing Cargo's source hard links."""
+    info = path.lstat()
+    require(not (getattr(info, "st_file_attributes", 0) &
+                 getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)), "Linked probe path")
+    require(stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode),
+            "Invalid probe path type")
+    require(path.resolve(strict=True) == path.absolute(), "Linked probe path")
+    if not directory:
+        require(info.st_size > 0 and info.st_nlink >= 1 and
+                (not single_link or info.st_nlink == 1), "Invalid probe file")
+    return info
+
+
+def probe_identity(info):
+    """Compare the open file and path before and after copying."""
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def journey_handoff(temp: Path, platform: str) -> tuple[Path, str]:
+    """Copy the fixed Cargo example into a fresh, independent hosted directory."""
+    require(platform in ("win32", "linux"), "Unsupported journey platform")
+    target = temp / "shadowplayer-package-target"
+    examples = target / "release/examples"
+    name = "first_journey.exe" if platform == "win32" else "first_journey"
+    source = examples / name
+    for directory in (temp, target, target / "release", examples):
+        probe_stat(directory, directory=True)
+    original = probe_stat(source)
+    identity = probe_identity(original)
+    with source.open("rb") as incoming:
+        require(probe_identity(os.fstat(incoming.fileno())) == identity, "Journey source changed")
+        digest = hashlib.file_digest(incoming, "sha256").hexdigest()
+        incoming.seek(0)
+        stage = temp / "shadowplayer-journey-probe"
+        stage.mkdir(mode=0o700)
+        stage_info = probe_stat(stage, directory=True)
+        destination = stage / name
+        with destination.open("xb") as outgoing:
+            shutil.copyfileobj(incoming, outgoing, 1024 * 1024)
+            if platform == "linux":
+                os.fchmod(outgoing.fileno(), 0o700)
+        incoming.seek(0)
+        require(hashlib.file_digest(incoming, "sha256").hexdigest() == digest,
+                "Journey source content changed")
+        require(probe_identity(os.fstat(incoming.fileno())) == identity,
+                "Journey source identity changed")
+    require(probe_identity(probe_stat(source)) == identity, "Journey source was replaced")
+    current_stage = probe_stat(stage, directory=True)
+    require((current_stage.st_dev, current_stage.st_ino) == (stage_info.st_dev, stage_info.st_ino),
+            "Journey stage was replaced")
+    staged = probe_stat(destination, single_link=True)
+    require(staged.st_size == original.st_size and
+            (staged.st_dev, staged.st_ino) != (original.st_dev, original.st_ino),
+            "Journey copy is not independent")
+    if platform == "linux":
+        require(os.access(destination, os.X_OK), "Journey copy is not executable")
+    with destination.open("rb") as copied:
+        require(probe_identity(os.fstat(copied.fileno())) == probe_identity(staged),
+                "Journey copy was replaced")
+        require(hashlib.file_digest(copied, "sha256").hexdigest() == digest,
+                "Journey copy hash mismatch")
+    require(probe_identity(probe_stat(destination, single_link=True)) == probe_identity(staged),
+            "Journey copy changed")
+    return destination, digest
+
+
 def main() -> None:
     require(sys.platform in ("win32", "linux"), "Unsupported platform")
+    expected_job = "build" if sys.platform == "win32" else "linux-exchange-package"
+    expected_image = ("win25", "win25-vs2026") if sys.platform == "win32" else ("ubuntu24",)
+    require(os.environ.get("GITHUB_JOB") == expected_job and
+            os.environ.get("ImageOS") in expected_image, "Unexpected package job or image")
     require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and
             os.environ.get("RUNNER_ARCH") == "X64" and
             os.environ.get("GITHUB_ACTIONS") == "true" and
@@ -270,7 +530,8 @@ def main() -> None:
     run(["git", "diff", "--quiet", "HEAD", "--"], root, env)
     run(["git", "ls-files", "--error-unmatch", "--", "src/rust/desktop/Cargo.toml",
          "src/rust/desktop/Cargo.lock", "src/rust/desktop/build.rs",
-         ".github/desktop/Cargo.toml"], root, env)
+         "src/rust/desktop/examples/first_journey.rs",
+         ".github/desktop/Cargo.toml", ".github/desktop/upstream-notices.json"], root, env)
     paths = run(["git", "ls-files", "--stage", "--", "src/rust/desktop",
                  ".github/desktop", ".github/scripts/build_native_desktop.py"], root, env)
     require(bool(paths), "Tracked native sources are required")
@@ -296,11 +557,18 @@ def main() -> None:
                 "Package output must be fresh")
     (temp / "shadowplayer-package-cargo").mkdir()
     run(["cargo", "fetch", "--locked"], desktop, env)
-    metadata = json.loads(run(["cargo", "metadata", "--offline", "--locked",
-                               "--format-version", "1"], desktop, env))
+    triple = target_triple(sys.platform, run(["rustc", "-vV"], root, env))
+    full_metadata = json.loads(run(["cargo", "metadata", "--offline", "--locked",
+                                    "--format-version", "1"], desktop, env))
+    platform_metadata = json.loads(run(["cargo", "metadata", "--offline", "--locked",
+                                        "--format-version", "1", "--filter-platform", triple], desktop, env))
+    packages, reachable = platform_packages(full_metadata, platform_metadata, locked)
+    evidence = load_notice_evidence(root, packages, locked)
     registry = temp / "shadowplayer-package-cargo/registry/src"
-    notice = notices(metadata, locked, registry, desktop)
+    notice = notices(reachable, locked, registry, desktop, evidence)
     run(["cargo", "build", "--release", "--locked", "--offline"], desktop, env)
+    run(["cargo", "build", "--offline", "--release", "--locked", "--example", "first_journey"], desktop, env)
+    journey, journey_digest = journey_handoff(temp, sys.platform)
     binary = temp / "shadowplayer-package-target/release" / (
         "shadowplayer-desktop.exe" if sys.platform == "win32" else "shadowplayer-desktop")
     contained(regular(binary), temp / "shadowplayer-package-target")
@@ -316,8 +584,11 @@ def main() -> None:
         output.write(f"SHADOWPLAYER_NATIVE_NOTICES={notice_path}\n")
         output.write(f"SHADOWPLAYER_NATIVE_DESKTOP_SHA256={digest}\n")
         output.write(f"SHADOWPLAYER_NATIVE_NOTICES_SHA256={notice_digest}\n")
+        output.write(f"SHADOWPLAYER_JOURNEY_PROBE={journey}\n")
+        output.write(f"SHADOWPLAYER_JOURNEY_SHA256={journey_digest}\n")
     print(f"NATIVE_DESKTOP_SHA256={digest}")
     print(f"NATIVE_NOTICES_SHA256={notice_digest}")
+    print(f"JOURNEY_PROBE_SHA256={journey_digest}")
     print(f"NATIVE_SOURCE_SHA={sha}")
 
 

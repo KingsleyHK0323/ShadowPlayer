@@ -1,9 +1,14 @@
 # Authored by: OpenAI-Codex_PackageCI
 """Static contract tests for the native desktop packaging helper."""
 
+import hashlib
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import build_native_desktop as build
 
@@ -87,6 +92,290 @@ class NoticeContractTests(unittest.TestCase):
             license_file.write_text("/home/runner/private", encoding="utf-8")
             with self.assertRaises(ValueError):
                 build.safe_license_text(license_file, root)
+
+
+# OpenAI-Codex_JourneyProbeFix
+class JourneyHandoffTests(unittest.TestCase):
+    def source(self, temp, name="first_journey.exe"):
+        source = temp / "shadowplayer-package-target/release/examples" / name
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"probe")
+        return source
+
+    def test_cargo_hardlink_is_copied_independently(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory).resolve()
+            source = self.source(temp)
+            os.link(source, source.with_name("cargo-dependency"))
+            self.assertGreater(source.stat().st_nlink, 1)
+            copied, digest = build.journey_handoff(temp, "win32")
+            self.assertEqual(copied, temp / "shadowplayer-journey-probe/first_journey.exe")
+            self.assertEqual(copied.stat().st_nlink, 1)
+            self.assertEqual(copied.read_bytes(), b"probe")
+            self.assertEqual(digest, hashlib.sha256(b"probe").hexdigest())
+            self.assertFalse(os.path.samefile(source, copied))
+
+    def test_rejects_reparse_points_and_symlinks(self):
+        for mode, attributes in ((stat.S_IFREG, 0x400), (stat.S_IFLNK, 0)):
+            info = SimpleNamespace(st_mode=mode, st_file_attributes=attributes)
+            with self.subTest(mode=mode, attributes=attributes):
+                with patch.object(Path, "lstat", return_value=info), self.assertRaises(ValueError):
+                    build.probe_stat(Path("unused"))
+
+    def test_occupied_stage_is_never_reused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory).resolve()
+            self.source(temp)
+            stage = temp / "shadowplayer-journey-probe"
+            stage.mkdir()
+            marker = stage / "existing"
+            marker.write_bytes(b"keep")
+            with self.assertRaises(FileExistsError):
+                build.journey_handoff(temp, "win32")
+            self.assertEqual(marker.read_bytes(), b"keep")
+
+    def test_replaced_source_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory).resolve()
+            self.source(temp)
+            with patch.object(build, "probe_identity", side_effect=[(1,), (1,), (1,), (2,)]):
+                with self.assertRaises(ValueError):
+                    build.journey_handoff(temp, "win32")
+
+    def test_corrupt_copy_is_rejected(self):
+        def corrupt(incoming, outgoing, length):
+            outgoing.write(b"X" * len(incoming.read(length)))
+
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory).resolve()
+            self.source(temp)
+            with patch.object(build.shutil, "copyfileobj", side_effect=corrupt):
+                with self.assertRaises(ValueError):
+                    build.journey_handoff(temp, "win32")
+
+    @unittest.skipUnless(build.sys.platform == "linux", "Linux executable mode")
+    def test_linux_copy_is_executable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory).resolve()
+            self.source(temp, "first_journey")
+            copied, _ = build.journey_handoff(temp, "linux")
+            self.assertTrue(os.access(copied, os.X_OK))
+
+    def test_rejects_empty_or_unsupported_probe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory).resolve()
+            self.source(temp).write_bytes(b"")
+            for platform in ("win32", "unsupported"):
+                with self.subTest(platform=platform), self.assertRaises(ValueError):
+                    build.journey_handoff(temp, platform)
+
+
+# OpenAI-Codex_GitHubREPOManager02
+class MetadataGraphTests(unittest.TestCase):
+    def setUp(self):
+        self.packages = [
+            {"id": "root", "name": "shadowplayer-desktop", "version": "1.1.1", "source": None},
+            *({"id": name, "name": name, "version": "1.0.0", "source": build.CRATES_IO}
+              for name in ("build", "macro", "windows", "linux")),
+        ]
+        self.locked = {(p["name"], p["version"]): "a" * 64 for p in self.packages[1:]}
+
+    def metadata(self, platform):
+        return {"packages": self.packages, "resolve": {"root": "root", "nodes": [
+            {"id": "root", "dependencies": ["build", platform]},
+            {"id": "build", "dependencies": ["macro"]},
+            {"id": "macro", "dependencies": ["build"]},
+            {"id": platform, "dependencies": []},
+        ]}}
+
+    def test_target_graph_includes_build_and_proc_macro_dependencies(self):
+        for platform, other in (("windows", "linux"), ("linux", "windows")):
+            with self.subTest(platform=platform):
+                all_packages, reachable = build.reachable_packages(self.metadata(platform), self.locked)
+                self.assertEqual(len(all_packages), 5)
+                self.assertEqual({p["id"] for p in reachable}, {"root", "build", "macro", platform})
+                self.assertNotIn(other, {p["id"] for p in reachable})
+
+    def test_platform_can_omit_other_platform_packages(self):
+        full = self.metadata("windows")
+        filtered = self.metadata("linux")
+        filtered["packages"] = [p for p in filtered["packages"] if p["id"] != "windows"]
+        table, reachable = build.platform_packages(full, filtered, self.locked)
+        self.assertIn("windows", table)
+        self.assertNotIn("windows", {p["id"] for p in reachable})
+        changed = dict(filtered, packages=[dict(p) for p in filtered["packages"]])
+        changed["packages"][-1]["name"] = "other"
+        with self.assertRaises(ValueError):
+            build.platform_packages(full, changed, self.locked | {("other", "1.0.0"): "a" * 64})
+
+    def test_rejects_invalid_graphs(self):
+        import copy
+
+        valid = self.metadata("windows")
+        invalid = []
+        for change in ("empty", "missing-root", "wrong-root", "duplicate-node", "unknown-dependency",
+                       "unknown-node", "duplicate-package", "unlocked-inactive-package"):
+            data = copy.deepcopy(valid)
+            graph = data["resolve"]
+            if change == "empty":
+                graph["nodes"] = []
+            elif change == "missing-root":
+                graph["nodes"].pop(0)
+            elif change == "wrong-root":
+                graph["root"] = "build"
+            elif change == "duplicate-node":
+                graph["nodes"].append(graph["nodes"][0])
+            elif change == "unknown-dependency":
+                graph["nodes"][0]["dependencies"].append("missing")
+            elif change == "unknown-node":
+                graph["nodes"].append({"id": "missing", "dependencies": []})
+            elif change == "duplicate-package":
+                data["packages"].append(data["packages"][0])
+            else:
+                data["packages"][-1]["source"] = "git+https://example.org/repo"
+            invalid.append((change, data))
+        for change, data in invalid:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                build.reachable_packages(data, self.locked)
+
+    def test_requires_exact_native_host_on_both_platforms(self):
+        hosts = {"win32": "x86_64-pc-windows-msvc", "linux": "x86_64-unknown-linux-gnu"}
+        for platform, host in hosts.items():
+            with self.subTest(platform=platform):
+                self.assertEqual(build.target_triple(platform, "rustc 1.95.0\nhost: " + host), host)
+                for invalid in ("", "host: aarch64-unknown-linux-gnu",
+                                "host: " + host + "\nhost: " + host):
+                    with self.assertRaises(ValueError):
+                        build.target_triple(platform, invalid)
+
+
+# OpenAI-Codex_GitHubREPOManager02
+class PackageTargetTests(unittest.TestCase):
+    def test_only_exact_missing_nom_examples_are_allowed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            manifest = root / "Cargo.toml"
+            manifest.write_text("[package]\n", encoding="utf-8")
+            (root / "src").mkdir()
+            (root / "src/lib.rs").write_text("pub fn example() {}\n", encoding="utf-8")
+            targets = [{"kind": ["lib"], "name": "nom", "src_path": str(root / "src/lib.rs")}]
+            targets.extend({"kind": ["example"], "name": name,
+                            "src_path": str(root / "examples" / (name + ".rs"))}
+                           for name in build.NOM_EXAMPLES)
+            package = {"name": "nom", "version": "7.1.3", "source": build.CRATES_IO,
+                       "manifest_path": str(manifest), "targets": targets}
+            locked = {("nom", "7.1.3"): build.NOTICE_PINS["nom@7.1.3"]["crate_sha256"]}
+            build.validate_package_targets(package, root, locked)
+            for target in ({"kind": ["bench"], "name": "json", "src_path": str(root / "examples/json.rs")},
+                           {"kind": ["test"], "name": "json", "src_path": str(root / "tests/json.rs")},
+                           {"kind": ["lib"], "name": "json", "src_path": str(root / "src/missing.rs")},
+                           {"kind": ["example"], "name": "other", "src_path": str(root / "examples/other.rs")},
+                           {"kind": ["example"], "name": "json", "src_path": str(root / "elsewhere/json.rs")},
+                           {"kind": ["example"], "name": "json", "src_path": str(root / "../json.rs")}):
+                with self.subTest(target=target), self.assertRaises(ValueError):
+                    build.validate_package_targets(package | {"targets": [target]}, root, locked)
+            with self.assertRaises(ValueError):
+                build.validate_package_targets(package, root, {})
+            (root / "examples").mkdir()
+            (root / "examples/json.rs").write_text("fn main() {}\n", encoding="utf-8")
+            build.validate_package_targets(package, root, locked)
+
+    def test_pinned_local_license_must_match_upstream_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            manifest = root / "Cargo.toml"
+            manifest.write_text("[package]\n", encoding="utf-8")
+            license_file = root / "LICENSE"
+            content = b"Synthetic license text"
+            license_file.write_bytes(content)
+            package = {"manifest_path": str(manifest)}
+            pin = {"size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+            with patch.dict(build.NOTICE_PINS, {"nom@7.1.3": pin}, clear=True):
+                self.assertEqual(build.pinned_local_license(package, root, "nom@7.1.3")[0][0], "LICENSE")
+                license_file.write_bytes(content + b"x")
+                with self.assertRaises(ValueError):
+                    build.pinned_local_license(package, root, "nom@7.1.3")
+
+
+# OpenAI-Codex_GitHubREPOManager02
+class UpstreamEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.text = "Synthetic license evidence\n"
+        self.pin = {"repository": "https://github.com/example/nom",
+                    "url": "https://github.com/example/nom/blob/commit/LICENSE",
+                    "size": len(self.text.encode("utf-8")),
+                    "sha256": hashlib.sha256(self.text.encode("utf-8")).hexdigest(),
+                    "spdx": "MIT", "crate_sha256": "a" * 64}
+        self.package = {"id": "nom", "name": "nom", "version": "7.1.3",
+                        "source": build.CRATES_IO, "license": "MIT",
+                        "repository": "https://github.com/example/nom"}
+        self.document = {"schema": 1, "modifiedBy": "OpenAI-Codex_native111_notice_evidence",
+                         "texts": {"nom@7.1.3": self.text}}
+        self.locked = {("nom", "7.1.3"): "a" * 64}
+
+    def test_requires_exact_pinned_text_and_package_provenance(self):
+        with patch.dict(build.NOTICE_PINS, {"nom@7.1.3": self.pin}, clear=True):
+            self.assertEqual(build.validate_notice_evidence(
+                self.document, {"nom": self.package}, self.locked), self.document["texts"])
+            for change in ({"source": "git+https://example.org/nom"}, {"license": "Apache-2.0"},
+                           {"repository": "https://github.com/example/other"}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    build.validate_notice_evidence(self.document, {"nom": self.package | change}, self.locked)
+            with self.assertRaises(ValueError):
+                build.validate_notice_evidence(self.document, {"nom": self.package}, {})
+            for text in ("", self.text + "x", self.text.replace("Synthetic", "Different")):
+                with self.subTest(text=text), self.assertRaises(ValueError):
+                    build.validate_notice_evidence(
+                        self.document | {"texts": {"nom@7.1.3": text}}, {"nom": self.package}, self.locked)
+
+    def test_rejects_schema_extra_entries_and_duplicate_keys(self):
+        with patch.dict(build.NOTICE_PINS, {"nom@7.1.3": self.pin}, clear=True):
+            for document in (self.document | {"schema": True}, self.document | {"schema": 2},
+                             self.document | {"modifiedBy": "other"}, self.document | {"extra": 1},
+                             self.document | {"texts": {}},
+                             self.document | {"texts": {"nom@7.1.3": self.text, "other": self.text}}):
+                with self.subTest(document=document), self.assertRaises(ValueError):
+                    build.validate_notice_evidence(document, {"nom": self.package}, self.locked)
+        with self.assertRaises(ValueError):
+            build.unique_json_object([("schema", 1), ("schema", 1)])
+
+    def test_validates_both_pins_even_when_one_is_not_reachable(self):
+        second = self.package | {"id": "clipboard", "name": "clipboard-win", "version": "5.5.1",
+                                 "license": "BSL-1.0", "repository": "https://github.com/example/clipboard"}
+        second_pin = self.pin | {"repository": "https://github.com/example/clipboard",
+                                 "url": "https://github.com/example/clipboard/blob/commit/LICENSE",
+                                 "spdx": "BSL-1.0", "crate_sha256": "b" * 64}
+        pins = {"nom@7.1.3": self.pin, "clipboard-win@5.5.1": second_pin}
+        document = self.document | {"texts": {"nom@7.1.3": self.text, "clipboard-win@5.5.1": self.text}}
+        packages = {"nom": self.package, "clipboard": second}
+        locked = self.locked | {("clipboard-win", "5.5.1"): "b" * 64}
+        root = {"id": "root", "name": "shadowplayer-desktop", "version": "1.1.1", "source": None}
+        full = {"packages": [root, self.package, second], "resolve": {"root": "root", "nodes": [
+            {"id": "root", "dependencies": ["nom", "clipboard"]},
+            {"id": "nom", "dependencies": []}, {"id": "clipboard", "dependencies": []}]}}
+        linux = {"packages": [root, self.package], "resolve": {"root": "root", "nodes": [
+            {"id": "root", "dependencies": ["nom"]}, {"id": "nom", "dependencies": []}]}}
+        with patch.dict(build.NOTICE_PINS, pins, clear=True):
+            table, reachable = build.platform_packages(full, linux, locked)
+            self.assertNotIn("clipboard", {p["id"] for p in reachable})
+            self.assertEqual(build.validate_notice_evidence(document, table, locked), document["texts"])
+            broken = document | {"texts": document["texts"] | {"clipboard-win@5.5.1": self.text + "x"}}
+            with self.assertRaises(ValueError):
+                build.validate_notice_evidence(broken, packages, locked)
+            with self.assertRaises(ValueError):
+                build.validate_notice_evidence(document, {"nom": self.package}, locked)
+
+    def test_real_pins_are_version_specific_and_complete(self):
+        self.assertEqual(set(build.NOTICE_PINS), {"clipboard-win@5.5.1", "nom@7.1.3"})
+        self.assertEqual(build.NOTICE_PINS["clipboard-win@5.5.1"]["spdx"], "BSL-1.0")
+        self.assertEqual(build.NOTICE_PINS["nom@7.1.3"]["spdx"], "MIT")
+        self.assertEqual(build.NOTICE_PINS["nom@7.1.3"]["repository"], "https://github.com/Geal/nom")
+        self.assertEqual(build.NOTICE_PINS["clipboard-win@5.5.1"]["repository"],
+                         "https://github.com/DoumanAsh/clipboard-win")
+        for pin in build.NOTICE_PINS.values():
+            self.assertEqual(len(pin["sha256"]), 64)
+            self.assertEqual(len(pin["crate_sha256"]), 64)
+            self.assertTrue(pin["url"].startswith("https://github.com/"))
 
 
 if __name__ == "__main__":

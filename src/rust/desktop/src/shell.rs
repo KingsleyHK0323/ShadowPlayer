@@ -1,6 +1,10 @@
 //! Desktop coordination. All UI and permission transitions run on the UI thread.
 //! OpenAI-Codex_native111_shell
 //! OpenAI-Codex_native111_focus
+//! OpenAI-Codex_native111_shell_wiring
+//! OpenAI-Codex_native111_shell_guard
+//! OpenAI-Codex_native111_shell_ledger
+//! OpenAI-Codex_native111_shell_update_intent
 
 use crate::cadence::Rates;
 use crate::messages::tr;
@@ -32,6 +36,7 @@ struct Shell {
     pointer: i32,
     last_input: Option<bool>,
     analog_at: Option<Instant>,
+    input_observed: bool,
     unsupported: bool,
     smoke: bool,
     exiting: bool,
@@ -46,8 +51,43 @@ fn confirmation_is_current(confirming: bool, pending: bool, answer: &str) -> boo
     confirming && pending && answer == "yes"
 }
 
+// A pending local profile recheck never consumes or queues a positive answer.
+fn settings_profile_prompt(page: i32, pending: Option<&(String, String)>) -> bool {
+    page == 6 && pending.is_some_and(|(op, value)| matches!(
+        (op.as_str(), value.as_str()),
+        ("check" | "forget" | "download" | "install", "") | ("updates", "true")
+    ))
+}
+
+fn confirmation_waits_for_profile(page: i32, confirming: bool, busy: bool,
+                                  pending: Option<&(String, String)>, answer: &str) -> bool {
+    confirming && busy && answer == "yes" && settings_profile_prompt(page, pending)
+}
+
+fn settings_revocation(page: i32, consented: bool, reset: bool, op: &str, value: &str) -> bool {
+    page == 6 && consented && !reset && op == "updates" && value == "false"
+}
+
+fn is_settings_revocation(ui: &DeskWindow, op: &str, value: &str) -> bool {
+    let desk = ui.global::<Desk>();
+    settings_revocation(desk.get_page(), desk.get_consented(), desk.get_reset_required(), op, value)
+}
+
 fn analog_expired(at: Option<Instant>, now: Instant) -> bool {
     at.is_some_and(|at| now.saturating_duration_since(at) > Duration::from_millis(100))
+}
+
+// A release is evidence only when this source was previously held.
+fn accepts_direction_input(dir: i32, previous: i32, allowed: bool, active: bool) -> bool {
+    allowed && active && (-1..=1).contains(&dir) && (dir != 0 || previous != 0)
+}
+
+fn teaching_controls_ready(selected: i32, bindings_ready: bool) -> bool {
+    selected > 0 && bindings_ready
+}
+
+fn advance_practice(imitate: bool, input_observed: bool) -> bool {
+    imitate || input_observed
 }
 
 fn direction(value: &str) -> Option<i32> {
@@ -78,6 +118,7 @@ impl Shell {
             pointer: 0,
             last_input: None,
             analog_at: None,
+            input_observed: false,
             unsupported: false,
             smoke,
             exiting: false,
@@ -127,18 +168,29 @@ impl Shell {
         self.pointer = 0;
         self.last_input = None;
         self.analog_at = None;
+        self.input_observed = false;
         self.practice.set_input(0);
     }
 
-    fn apply_input(&mut self) {
+    fn observe_input(&mut self) {
+        if !self.input_observed {
+            // Do not count the interval before the first observed input.
+            self.last_tick = Instant::now();
+            self.input_observed = true;
+        }
+    }
+
+    fn apply_input(&mut self, changed_keyboard: bool) {
         self.analog_at = None;
-        let value = match self.last_input {
-            Some(true) if self.keyboard != 0 => self.keyboard,
-            Some(false) if self.pointer != 0 => self.pointer,
-            _ if self.keyboard != 0 => self.keyboard,
-            _ => self.pointer,
+        // Keep the source of the effective input, including a verified release.
+        let (value, keyboard) = match self.last_input {
+            Some(true) if self.keyboard != 0 => (self.keyboard, true),
+            Some(false) if self.pointer != 0 => (self.pointer, false),
+            _ if self.keyboard != 0 => (self.keyboard, true),
+            _ if self.pointer != 0 => (self.pointer, false),
+            _ => (0, changed_keyboard),
         };
-        self.practice.set_input(value);
+        self.practice.set_manual_input(value, keyboard);
     }
 
     fn retire_training(&mut self) {
@@ -213,11 +265,11 @@ impl Shell {
         desk.set_prompt(tr(desk.get_lang(), "Discard unsaved changes?", "Discard unsaved changes?",
             "捨棄未儲存的變更？", "捨棄未儲存的變更？", "放弃未保存的更改？"));
         desk.set_prompt_detail(tr(desk.get_lang(),
-            "The learning workspace has unsaved changes. Discard them to continue, or cancel to keep editing.",
-            "The learning workspace has unsaved changes. Discard them to continue, or cancel to keep editing.",
-            "學習工作區有未儲存的變更。捨棄後可繼續，或取消以繼續編輯。",
-            "學習工作區有未儲存的變更。捨棄後可繼續，或取消以繼續編輯。",
-            "学习工作区有未保存的更改。放弃后可继续，或取消以继续编辑。"));
+            "The learning workspace has an unsaved editor draft or database record. Discard changes to continue, or cancel to keep editing.",
+            "The learning workspace has an unsaved editor draft or database record. Discard changes to continue, or cancel to keep editing.",
+            "學習工作區有未儲存的編輯草稿或資料庫記錄。捨棄變更後可繼續，或取消以繼續編輯。",
+            "學習工作區有未儲存的編輯草稿或資料庫記錄。捨棄變更後可繼續，或取消以繼續編輯。",
+            "学习工作区有未保存的编辑草稿或数据库记录。放弃更改后可继续，或取消以继续编辑。"));
         desk.set_confirm_label(tr(desk.get_lang(), "Discard and continue", "Discard and continue",
             "捨棄並繼續", "捨棄並繼續", "放弃并继续"));
         desk.set_confirming(true);
@@ -239,8 +291,17 @@ impl Shell {
             return;
         }
         if op == "confirm" {
-            self.clear_input();
             let desk = ui.global::<Desk>();
+            if confirmation_waits_for_profile(desk.get_page(), desk.get_confirming(),
+                !self.smoke && self.profile.busy(), self.pending.as_ref(), value) {
+                return;
+            }
+            self.clear_input();
+            // Cancel the local recheck before releasing the confirmation.
+            if value != "yes" && !self.smoke
+                && settings_profile_prompt(desk.get_page(), self.pending.as_ref()) {
+                self.profile.page_changed(ui);
+            }
             let accepted = confirmation_is_current(desk.get_confirming(), self.pending.is_some(), value);
             let pending = self.pending.take();
             if !desk.get_confirming() {
@@ -254,6 +315,17 @@ impl Shell {
             }
             return;
         }
+        if op == "updates" && value == "false" {
+            // Only an authorized Settings revocation can preempt a prompt.
+            if !self.smoke && is_settings_revocation(ui, op, value) {
+                self.pending = None;
+                self.profile.page_changed(ui);
+                ui.global::<Desk>().set_confirming(false);
+                self.profile.handle(ui, op, value, false);
+                self.update_busy(ui);
+            }
+            return;
+        }
         if op == "stop" {
             self.pending = None;
             ui.global::<Desk>().set_confirming(false);
@@ -263,6 +335,9 @@ impl Shell {
         }
         if op == "blur" {
             let desk = ui.global::<Desk>();
+            if !self.smoke && desk.get_page() == 6 {
+                self.profile.page_changed(ui);
+            }
             let active = self.practice.snapshot().running || self.training_id.is_some()
                 || desk.get_authorized() || (!self.smoke && (self.monitor.busy() || self.devices.busy()));
             self.pending = None;
@@ -297,18 +372,21 @@ impl Shell {
                         self.profile.handle(ui, "language", value, false);
                         self.profile.refresh(ui);
                     }
+                    self.workspace.refresh_language(ui);
                 }
             }
             return;
         }
         if op == "decline" || op == "exit" {
-            if desk.get_dirty() && !confirmed {
+            if (desk.get_dirty() || desk.get_record_dirty()) && !confirmed {
                 self.confirm(ui, "exit", "");
                 return;
             }
-            if desk.get_dirty() && !self.smoke {
+            if (desk.get_dirty() || desk.get_record_dirty()) && !self.smoke {
                 self.workspace.handle(ui, "discard", "", true);
             }
+            // A busy workspace or failed discard must keep the window open.
+            if desk.get_dirty() || desk.get_record_dirty() { return; }
             self.shutdown(ui);
             let _ = ui.hide();
             let _ = slint::quit_event_loop();
@@ -332,19 +410,21 @@ impl Shell {
             if !(0..8).contains(&page) || page == desk.get_page() {
                 return;
             }
-            if desk.get_dirty() && !confirmed {
+            if (desk.get_dirty() || desk.get_record_dirty()) && !confirmed {
                 self.confirm(ui, op, value);
                 return;
             }
-            if desk.get_dirty() && !self.smoke {
+            if (desk.get_dirty() || desk.get_record_dirty()) && !self.smoke {
                 self.workspace.handle(ui, "discard", "", true);
-                if desk.get_dirty() {
-                    return;
-                }
             }
+            if desk.get_dirty() || desk.get_record_dirty() { return; }
             self.stop_interaction(ui, false);
             if !self.smoke && desk.get_page() == 5 {
                 self.workspace.stop(ui);
+            }
+            if !self.smoke {
+                // Revoke update confirmation synchronously before leaving the page.
+                self.profile.page_changed(ui);
             }
             desk.set_page(page);
             self.sync_practice(ui);
@@ -380,6 +460,16 @@ impl Shell {
                     || (imitate && desk.get_page() != 3) || (!imitate && desk.get_page() != 2) {
                     return;
                 }
+                if !imitate && !teaching_controls_ready(
+                    desk.get_selected_devices(), self.devices.bindings_ready(desk.get_selected_devices())
+                ) {
+                    say(ui, "Select at least one input and bind each selected controller before starting Teach.",
+                        "Select at least one input and bind each selected controller before starting Teach.",
+                        "請先選擇至少一種輸入，並綁定所有已選控制器，再開始教學。",
+                        "請先選擇至少一種輸入，並綁定所有已選控制器，再開始教學。",
+                        "请先选择至少一种输入，并绑定所有已选控制器，再开始教学。");
+                    return;
+                }
                 self.clear_input();
                 self.unsupported = false;
                 if self.practice.start(imitate) {
@@ -394,6 +484,7 @@ impl Shell {
             "pause" if matches!(desk.get_page(), 2 | 3) => {
                 let view = self.practice.snapshot();
                 if view.running {
+                    // Both pause and resume require fresh input evidence for Teach.
                     self.clear_input();
                     self.practice.pause(!view.paused);
                     if !view.paused && !self.smoke {
@@ -412,10 +503,12 @@ impl Shell {
                     desk.get_selected_devices() & 0b1110 != 0
                 };
                 let view = self.practice.snapshot();
-                if dir == 0 || (allowed && desk.get_page() == 2 && view.running && !view.paused) {
+                let previous = if keyboard { self.keyboard } else { self.pointer };
+                if accepts_direction_input(dir, previous, allowed, desk.get_page() == 2 && view.running && !view.paused) {
                     if keyboard { self.keyboard = dir; } else { self.pointer = dir; }
                     if dir != 0 { self.last_input = Some(keyboard); }
-                    self.apply_input();
+                    self.observe_input();
+                    self.apply_input(keyboard);
                 }
             }
             "train" if desk.get_page() == 2 && !self.smoke => {
@@ -498,6 +591,8 @@ impl Shell {
                     && self.keyboard == 0 && self.pointer == 0 && input.is_finite()
                     && (-1.0..=1.0).contains(&input)
                 {
+                    // Some(0.0) is an observed neutral value, including for a fresh session.
+                    self.observe_input();
                     self.practice.set_analog(input);
                     self.analog_at = Some(Instant::now());
                 }
@@ -518,8 +613,14 @@ impl Shell {
                 if expected == Some(reply.id) {
                     let rows = reply.result.ok().and_then(|v| v.get("rows").cloned());
                     if let Some(rows) = rows {
-                        if self.practice.install_model(&rows) {
-                            self.workspace.sync_model(rows);
+                        // Validate on an isolated model and bind the returned rows to the
+                        // current demonstration ledger before publishing either model.
+                        let mut validation = Practice::default();
+                        let valid = !self.practice.snapshot().running && validation.install_model(&rows);
+                        let sources = self.practice.training_sources(&rows);
+                        let committed = valid && sources.is_some_and(|sources|
+                            self.workspace.sync_demonstration(rows.clone(), sources));
+                        if committed && self.practice.install_model(&rows) {
                             say(ui, "Training complete.", "Training complete.", "訓練完成。", "訓練完成。", "训练完成。");
                         } else {
                             say(ui, "Training result rejected.", "Training result rejected.",
@@ -534,8 +635,16 @@ impl Shell {
         self.reap_training();
         let view = self.practice.snapshot();
         if matches!(desk.get_page(), 2 | 3) && view.running && !view.paused {
-            self.practice.tick(elapsed);
-            let unsupported = self.practice.snapshot().unsupported;
+            if advance_practice(desk.get_page() == 3, self.input_observed) {
+                self.practice.tick(elapsed);
+            }
+            let next = self.practice.snapshot();
+            if !next.running || next.paused {
+                // Never carry held input across a delayed frame or completed round.
+                self.clear_input();
+                if !self.smoke { self.devices.stop(ui); }
+            }
+            let unsupported = next.unsupported;
             if desk.get_page() == 3 && unsupported != self.unsupported {
                 self.unsupported = unsupported;
                 if unsupported {
@@ -571,7 +680,8 @@ fn drain_actions(shell: &mut Shell, ui: &DeskWindow, actions: &Actions) {
         let next = actions.borrow_mut().pop_front();
         let Some((op, value)) = next else { break };
         if op == "stop" || op == "blur" {
-            actions.borrow_mut().clear();
+            // Preserve a valid revocation while dropping stale confirmations.
+            actions.borrow_mut().retain(|(op, value)| is_settings_revocation(ui, op, value));
         }
         shell.dispatch(ui, &op, &value);
     }
@@ -665,9 +775,9 @@ pub fn self_check() -> bool {
     {
         return false;
     }
-    practice.set_input(1);
+    practice.set_manual_input(1, true);
     practice.tick(34);
-    practice.set_input(0);
+    practice.set_manual_input(0, true);
     let view = practice.snapshot();
     let rows = practice.rows();
     practice.pause(true);
@@ -678,6 +788,11 @@ pub fn self_check() -> bool {
 }
 
 pub fn run(smoke: bool) -> Result<bool, slint::PlatformError> {
+    run_with_hook(smoke, |_| {})
+}
+
+// OpenAI-Codex_native111_shell_hook
+pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> Result<bool, slint::PlatformError> {
     let ui = DeskWindow::new()?;
     let state = Rc::new(RefCell::new(Shell::new(smoke)));
     let timer = Rc::new(Timer::default());
@@ -697,9 +812,23 @@ pub fn run(smoke: bool) -> Result<bool, slint::PlatformError> {
                     let mut queue = actions.borrow_mut();
                     let stop_pending = queue.front().is_some_and(|(op, _)| op == "stop");
                     if event.0 == "stop" || !stop_pending {
-                        queue.clear();
+                        queue.retain(|(op, value)| is_settings_revocation(&ui, op, value));
                         queue.push_front(event);
                     }
+                } else if !smoke && ui.global::<Desk>().get_page() == 6
+                    && ui.global::<Desk>().get_consented() && ui.global::<Desk>().get_confirming()
+                    && event.0 == "confirm" && event.1 == "no" {
+                    // A cancellation supersedes any queued positive answer.
+                    let mut queue = actions.borrow_mut();
+                    queue.retain(|(op, _)| op != "confirm");
+                    let index = queue.iter().take_while(|(op, value)|
+                        op == "stop" || op == "blur" || is_settings_revocation(&ui, op, value)).count();
+                    queue.insert(index, event);
+                } else if !smoke && is_settings_revocation(&ui, &event.0, &event.1) {
+                    let mut queue = actions.borrow_mut();
+                    queue.retain(|(op, _)| op != "confirm");
+                    let index = queue.iter().take_while(|(op, _)| op == "stop" || op == "blur").count();
+                    queue.insert(index, event);
                 } else {
                     actions.borrow_mut().push_back(event);
                 }
@@ -731,7 +860,8 @@ pub fn run(smoke: bool) -> Result<bool, slint::PlatformError> {
                 let Ok(mut shell) = state.try_borrow_mut() else {
                     return slint::CloseRequestResponse::KeepWindowShown;
                 };
-                if ui.global::<Desk>().get_dirty() {
+                let desk = ui.global::<Desk>();
+                if desk.get_dirty() || desk.get_record_dirty() {
                     shell.confirm(&ui, "exit", "");
                     return slint::CloseRequestResponse::KeepWindowShown;
                 }
@@ -749,6 +879,7 @@ pub fn run(smoke: bool) -> Result<bool, slint::PlatformError> {
         let actions = Rc::clone(&actions);
         let mut step = 0;
         let mut passed = true;
+        let mut paused_samples = 0;
         smoke_timer.start(TimerMode::Repeated, Duration::from_millis(35), move || {
             let Some(ui) = weak_ui.upgrade() else { return };
             let mut shell = state.borrow_mut();
@@ -779,15 +910,24 @@ pub fn run(smoke: bool) -> Result<bool, slint::PlatformError> {
                 }
                 21 => { shell.dispatch(&ui, "page", "2"); passed &= desk.get_page() == 2; }
                 22 => { shell.dispatch(&ui, "teach", ""); passed &= shell.practice.snapshot().running; }
-                23 => { shell.dispatch(&ui, "move", "1"); }
+                23 => {
+                    passed &= shell.practice.snapshot().samples == 0;
+                    shell.dispatch(&ui, "move", "1");
+                }
                 24 => {
                     shell.dispatch(&ui, "move", "0");
-                    passed &= shell.practice.rows().is_array();
+                    passed &= shell.practice.rows().is_array() && shell.practice.snapshot().samples > 0;
                     shell.dispatch(&ui, "pause", "");
+                    paused_samples = shell.practice.snapshot().samples;
                     passed &= shell.practice.snapshot().paused;
                 }
-                25 => { shell.dispatch(&ui, "pause", ""); passed &= !shell.practice.snapshot().paused; }
+                25 => {
+                    passed &= shell.practice.snapshot().samples == paused_samples;
+                    shell.dispatch(&ui, "pause", "");
+                    passed &= !shell.practice.snapshot().paused;
+                }
                 26 => {
+                    passed &= shell.practice.snapshot().samples == paused_samples;
                     shell.dispatch(&ui, "stop", "");
                     passed &= !shell.practice.snapshot().running;
                     passed &= shell.practice.install_model(&synthetic_model());
@@ -811,6 +951,7 @@ pub fn run(smoke: bool) -> Result<bool, slint::PlatformError> {
     } else {
         schedule(&timer, &period, &state, &actions, &ui);
     }
+    on_ready(&ui);
     let result = ui.run();
     timer.stop();
     smoke_timer.stop();
@@ -833,7 +974,9 @@ pub fn run(smoke: bool) -> Result<bool, slint::PlatformError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{analog_expired, confirmation_is_current, direction, select_delay};
+    use super::{accepts_direction_input, advance_practice, analog_expired, confirmation_is_current,
+        confirmation_waits_for_profile, direction, select_delay, settings_profile_prompt,
+        settings_revocation, teaching_controls_ready};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -853,11 +996,51 @@ mod tests {
     }
 
     #[test]
+    fn settings_recheck_does_not_consume_or_queue_positive_confirmation() {
+        let prompt = Some(("updates".to_owned(), "true".to_owned()));
+        assert!(settings_profile_prompt(6, prompt.as_ref()));
+        assert!(confirmation_waits_for_profile(6, true, true, prompt.as_ref(), "yes"));
+        assert!(!confirmation_waits_for_profile(6, true, true, prompt.as_ref(), "no"));
+        assert!(!confirmation_waits_for_profile(6, true, false, prompt.as_ref(), "yes"));
+        assert!(!confirmation_waits_for_profile(5, true, true, prompt.as_ref(), "yes"));
+        let notice = Some(("accept".to_owned(), String::new()));
+        assert!(!confirmation_waits_for_profile(6, true, true, notice.as_ref(), "yes"));
+        let revoke = Some(("updates".to_owned(), "false".to_owned()));
+        assert!(!settings_profile_prompt(6, revoke.as_ref()));
+    }
+
+    #[test]
+    fn settings_revocation_requires_current_consent_and_exact_value() {
+        assert!(settings_revocation(6, true, false, "updates", "false"));
+        assert!(!settings_revocation(5, true, false, "updates", "false"));
+        assert!(!settings_revocation(6, false, false, "updates", "false"));
+        assert!(!settings_revocation(6, true, true, "updates", "false"));
+        assert!(!settings_revocation(6, true, false, "updates", "true"));
+        assert!(!settings_revocation(6, true, false, "updates", "False"));
+    }
+
+    #[test]
     fn controller_input_expires_without_new_evidence() {
         let now = Instant::now();
         assert!(!analog_expired(None, now));
         assert!(!analog_expired(Some(now), now + Duration::from_millis(100)));
         assert!(analog_expired(Some(now), now + Duration::from_millis(101)));
+    }
+
+    #[test]
+    fn teaching_requires_mapped_controls_and_fresh_input() {
+        assert!(!teaching_controls_ready(0, true));
+        assert!(!teaching_controls_ready(16, false));
+        assert!(teaching_controls_ready(1, true));
+        assert!(!advance_practice(false, false));
+        assert!(advance_practice(false, true));
+        assert!(advance_practice(true, false));
+        assert!(!accepts_direction_input(0, 0, true, true));
+        assert!(accepts_direction_input(0, -1, true, true));
+        assert!(accepts_direction_input(1, 0, true, true));
+        assert!(!accepts_direction_input(1, 0, false, true));
+        assert!(!accepts_direction_input(1, 0, true, false));
+        assert!(!accepts_direction_input(2, 0, true, true));
     }
 
     #[test]
