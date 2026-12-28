@@ -70,11 +70,11 @@ The website is available in 18 languages. The homepage screen-capture explanatio
 
 | Version | Availability |
 | --- | --- |
-| Snapshot v1.0.1 | [Public Windows x64 test package](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.0.1), with unsigned Setup and MSI installers for preparing and reopening sample learning files. |
-| Snapshot Version 1.0.2 (unreleased) | The next planned snapshot. |
+| Snapshot v1.0.1 | [Windows x64 release record](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.0.1) retained. Only the checksum list remains. No installer is currently available. <!-- OpenAI-Codex_Snap110Site02 --> |
+| Snapshot Version 1.1.0 (unreleased) | Planned tag: Snapshot-v1.1.0. No public download is available. <!-- OpenAI-Codex_Snap110Site01 --> |
 | Version 1.0.1 Public Beta | Reserved. No download is available. |
 
-Use [Releases and downloads](https://kingsleyhk0323.github.io/ShadowPlayer/#releases) to check the tag and compare the SHA-256 for the exact installer you choose. A matching hash identifies the file. The installers are unsigned. The older v1.0.0 beta and 0.0.1 UI preview remain historical versions.
+Use [Releases and downloads](https://kingsleyhk0323.github.io/ShadowPlayer/#releases) to check the tag. Installer links appear only for a complete, verified set. When available, compare the SHA-256 for the exact installer you choose. A matching hash identifies the file. The installers are unsigned. The older v1.0.0 beta and 0.0.1 UI preview remain historical versions.
 
 Linux support is in development, with no public Linux installer. Hosted Windows checks cover specific installation and sample-file tasks. Real gameplay, physical input devices, and broad model compatibility still need verification.
 
