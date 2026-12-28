@@ -5,6 +5,7 @@
 The planned tag is `Snapshot-v1.0.2`. The published Windows x64 Snapshot remains v1.0.1. The candidate checks below remain part of acceptance. Real devices, external games and live models require separate verification.
 
 - Add a dependency-free Rust frame-grid core and Python bridge for masked difference statistics. Keep original images, persistent records, models and permissions outside the native core.
+- Align direct imports and first-load handling, and distinguish full-summary timing from whole-process memory in the separate default and masked benchmark cases. <!-- OpenAI-Codex_SourceCode02 -->
 - Require native self-checks in Windows and Linux bundles. Adjust test-double initialization and Tk asynchronous lifecycle checks for the candidate. <!-- OpenAI-Codex_SourceCode02 -->
 - Prepare unsigned Windows x64 Setup and MSI packages at product version `1.0.2` and PE version `1.0.2.0`. Setup checks the current user's installed product and can register the matching verified embedded MSI for one eligible v1.0.0 or Snapshot v1.0.1 installation. Only Setup carries the predecessor MSI files.
 - Plan ten Windows hosted cases. Run both installer formats for a fresh install and upgrades from the published MSI and Setup of each predecessor. Verify the old Setup's temporary MSI is gone, keep the managed cache intact, and check source registration, learning-file preservation and removal. The Setup evidence identifies the selected source before Windows Installer runs. Actual use of the restored source requires separate evidence.

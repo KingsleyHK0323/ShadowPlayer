@@ -595,12 +595,32 @@ class ScopeReadingTests(unittest.TestCase):
         try:
             options = dict(grid_rows=1, grid_columns=2, threshold=12,
                            masks=((0, 0, 1, 2),))
+            # Half-open cells are [0, 2) and [2, 4), with two masked pixels on the left.
+            valid = ((2, 2, 510), (4, 4, 1020))
+            with (patch.object(frame_grid_native, "native_available", return_value=False),
+                  patch.object(frame_grid_native, "grid_counts") as native):
+                pillow = summarize_frame_changes(before, after, **options)
+            native.assert_not_called()
+            with (patch.object(frame_grid_native, "native_available", return_value=True),
+                  patch.object(frame_grid_native, "grid_counts", return_value=valid) as native):
+                actual = summarize_frame_changes(before, after, **options)
+            native.assert_called_once()
+            self.assertEqual(actual, FrameSummary(
+                4, 2, True, 1, 2, 1.0, 1.0,
+                (RegionChange(0, 0, 0, 0, 2, 2, 1.0, 1.0, 2, 2),
+                 RegionChange(0, 1, 2, 0, 4, 2, 1.0, 1.0, 4, 4)),
+                6, 6, 2, 12,
+            ))
+            self.assertEqual(actual, pillow)
+
             invalid = (
-                (), ((2, 2, 510), (4, 4, 1020)),
+                (),
                 ((2, 2, 510), (4, True, 1020)),
                 ((2, 3, 510), (4, 4, 1020)),
                 ((2, 2, 23), (4, 4, 1020)),
                 ((2, 2, 511), (4, 4, 1020)),
+                ((3, 3, 765), (3, 3, 765)),  # Correct total, incorrect cell areas.
+                ((2, 2, 510), (3, 3, 765)),  # Incorrect total.
             )
             for counts in invalid:
                 with self.subTest(counts=counts):

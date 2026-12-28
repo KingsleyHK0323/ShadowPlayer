@@ -21,7 +21,12 @@ from shadowplayer_worker.perception.scope_reading import summarize_frame_changes
 
 BUDGET_SECONDS = 90
 SAMPLES = 20
-CASES = ((512, 288, 8, 8), (1920, 1080, 8, 8), (1920, 1080, 32, 32))
+CASES = (
+    ("masked", 512, 288, 8, 8),
+    ("masked", 1920, 1080, 8, 8),
+    ("masked", 1920, 1080, 32, 32),
+    ("default", 1920, 1080, 8, 8),
+)
 MEMORY_CASE = (1920, 1080, 32, 32)
 
 
@@ -59,6 +64,40 @@ def options_for(width, height, rows, columns):
     )
 
 
+def summarize(before, after, options):
+    if options is None:
+        return summarize_frame_changes(before, after)
+    return summarize_frame_changes(before, after, **options)
+
+
+def check_backend(before, after, options, backend):
+    """Prove the selected path outside the timed region."""
+    if backend == "python":
+        def unexpected_grid(*args, **kwargs):
+            raise AssertionError("Python baseline called the native grid")
+
+        with patch.object(frame_grid_native, "native_available", new=lambda: False), patch.object(
+            frame_grid_native, "grid_counts", new=unexpected_grid
+        ):
+            return summarize(before, after, options)
+    require(backend == "rust" and frame_grid_native.native_available() is True,
+            "Native library unavailable")
+    original = frame_grid_native.grid_counts
+    calls = 0
+
+    def checked_grid(*args, **kwargs):
+        nonlocal calls
+        result = original(*args, **kwargs)
+        require(result is not None, "Native grid fell back")
+        calls += 1
+        return result
+
+    with patch.object(frame_grid_native, "grid_counts", new=checked_grid):
+        result = summarize(before, after, options)
+    require(calls == 1, "Native grid call count mismatch")
+    return result
+
+
 def measure(before, after, options, backend):
     # Patch only the availability gate for the Python baseline. This keeps
     # native byte conversion outside the fallback path and outside patch setup.
@@ -66,22 +105,29 @@ def measure(before, after, options, backend):
             if backend == "python" else nullcontext())
     with gate:
         start = time.perf_counter_ns()
-        summary = summarize_frame_changes(before, after, **options)
+        summary = summarize(before, after, options)
         elapsed = (time.perf_counter_ns() - start) / 1_000_000
     require(summary.baseline_available is True, "Missing comparison baseline")
+    if backend == "rust":
+        require(frame_grid_native.native_available() is True, "Native library unavailable")
     return summary, elapsed
 
 
 def timing_case(case, deadline):
-    width, height, rows, columns = case
+    profile, width, height, rows, columns = case
     before, after = make_frames(width, height)
     try:
-        options = options_for(*case)
+        options = None if profile == "default" else options_for(width, height, rows, columns)
         check_deadline(deadline)
-        python_result, _ = measure(before, after, options, "python")
+        python_result = check_backend(before, after, options, "python")
         check_deadline(deadline)
-        rust_result, _ = measure(before, after, options, "rust")
+        rust_result = check_backend(before, after, options, "rust")
         require(python_result == rust_result, "Warm-up parity mismatch")
+        require((rust_result.grid_rows, rust_result.grid_columns, rust_result.threshold)
+                == (rows, columns, 12 if profile == "default" else 32),
+                "Profile parameters mismatch")
+        require((rust_result.masked_pixels == 0) == (profile == "default"),
+                "Profile masking mismatch")
         samples = {"python": [], "rust": []}
         for index in range(SAMPLES):
             order = ("python", "rust") if index % 2 == 0 else ("rust", "python")
@@ -144,7 +190,7 @@ def memory_child(backend):
     width, height, _, _ = MEMORY_CASE
     before, after = make_frames(width, height)
     try:
-        measure(before, after, options_for(*MEMORY_CASE), backend)
+        check_backend(before, after, options_for(*MEMORY_CASE), backend)
         # This is the entire process peak, including imports and frame creation.
         peak = process_peak_bytes()
         require(peak > 0, "Invalid process peak")
@@ -174,13 +220,15 @@ def run_benchmark():
     require(frame_grid_native.native_available() is True, "Native library unavailable")
     lines = []
     for case in CASES:
-        width, height, rows, columns = case
+        profile, width, height, rows, columns = case
+        threshold = 12 if profile == "default" else 32
         for backend, samples in timing_case(case, deadline).items():
             ordered = sorted(samples)
             p95 = ordered[math.ceil(0.95 * len(ordered)) - 1]
             lines.append(
                 f"RUST_GRID_TIMING width={width} height={height} rows={rows} "
-                f"columns={columns} backend={backend} n={len(samples)} "
+                f"columns={columns} profile={profile} threshold={threshold} "
+                f"backend={backend} n={len(samples)} "
                 f"p50_ms={statistics.median(ordered):.3f} p95_ms={p95:.3f}"
             )
     python_peak = child_peak("python", deadline)
@@ -189,7 +237,8 @@ def run_benchmark():
     width, height, rows, columns = MEMORY_CASE
     lines.append(
         f"RUST_GRID_MEMORY width={width} height={height} rows={rows} columns={columns} "
-        f"scope=process_peak python_peak_rss_bytes={python_peak} rust_peak_rss_bytes={rust_peak}"
+        f"profile=masked threshold=32 scope=process_peak "
+        f"python_peak_rss_bytes={python_peak} rust_peak_rss_bytes={rust_peak}"
     )
     for line in lines:
         print(line)

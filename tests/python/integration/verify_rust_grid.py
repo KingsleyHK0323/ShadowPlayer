@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 from pathlib import Path
 import random
 import sys
@@ -20,18 +19,23 @@ def require(condition, message):
 
 
 def check_native_abi():
-    root = Path(__file__).resolve().parents[3]
+    root = Path(__file__).resolve().parents[3] / "src"
     if sys.platform == "win32":
         library_name = "shadowplayer_frame_grid.dll"
     elif sys.platform.startswith("linux"):
         library_name = "libshadowplayer_frame_grid.so"
     else:
         raise AssertionError("Unsupported hosted platform")
-    library = ctypes.CDLL(str(root / "src/rust/frame_grid/target/release" / library_name))
-    library.sp_grid_abi_v1.argtypes = []
-    library.sp_grid_abi_v1.restype = ctypes.c_uint32
-    require(library.sp_grid_abi_v1() == 1, "Native ABI mismatch")
+    path, source_root, frozen = frame_grid_native._native_path()
+    require(frozen is False and source_root == root
+            and path == root / "rust/frame_grid/target/release" / library_name,
+            "Native source path mismatch")
+    # The production loader must be the first code to bind the library.
     require(frame_grid_native.native_available() is True, "Native library unavailable")
+    binding = frame_grid_native._native_library()
+    require(binding is not None, "Native binding unavailable")
+    library, _ = binding
+    require(library.sp_grid_abi_v1() == 1, "Native ABI mismatch")
     require(frame_grid_native.native_self_check() is True, "Native self-check failed")
 
 

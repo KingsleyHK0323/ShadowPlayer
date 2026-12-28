@@ -11,6 +11,20 @@ import sys
 import unicodedata
 from typing import Literal, Sequence
 
+# OpenAI-Codex_SourceCode01: direct imports must use the bridge beside this file.
+if __package__:
+    from . import frame_grid_native
+else:
+    from importlib.util import module_from_spec, spec_from_file_location
+    from pathlib import Path
+
+    _bridge_path = Path(__file__).resolve().with_name("frame_grid_native.py")
+    _bridge_spec = spec_from_file_location("_shadowplayer_frame_grid_native", _bridge_path)
+    if _bridge_spec is None or _bridge_spec.loader is None:
+        raise ImportError("The sibling frame grid bridge could not be loaded.")
+    frame_grid_native = module_from_spec(_bridge_spec)
+    _bridge_spec.loader.exec_module(frame_grid_native)
+
 
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 8192
@@ -1044,7 +1058,6 @@ def _grid_visible_areas(
 
 def _validate_native_grid_counts(counts, areas: tuple[int, ...], threshold: int) -> None:
     """Reject malformed or inconsistent native results without rescanning pixels."""
-    from . import frame_grid_native
 
     def invalid():
         raise frame_grid_native.NativeGridError("The native frame grid returned invalid counts")
@@ -1125,8 +1138,6 @@ def summarize_frame_changes(
             draw = ImageDraw.Draw(visible_mask)
             for x0, y0, x1, y1 in masks:
                 draw.rectangle((x0, y0, x1 - 1, y1 - 1), fill=0)
-
-        from . import frame_grid_native
 
         native_counts = None
         if frame_grid_native.native_available():

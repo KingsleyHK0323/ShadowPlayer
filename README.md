@@ -172,7 +172,9 @@ cargo test --manifest-path src/rust/frame_grid/Cargo.toml --frozen --offline --r
 cargo build --manifest-path src/rust/frame_grid/Cargo.toml --frozen --offline --release --target-dir src/rust/frame_grid/target
 ```
 
-Hosted packaging uses the runner's preinstalled Rust tools. Unbuilt source retains the Pillow fallback; Windows and Linux bundles require the native self-check. End users do not need Rust. <!-- OpenAI-Codex_SourceCode02 -->
+Hosted packaging uses the runner's preinstalled Rust tools. Direct source imports and frozen bundles use the same masked difference-grid statistics. The fixed-path native loader verifies the ABI on first load. Unbuilt source retains the Pillow fallback; Windows and Linux bundles require the native self-check. End users do not need Rust. <!-- OpenAI-Codex_SourceCode02 -->
+
+GitHub RUST_GRID_TIMING measures complete synthetic frame-summary calls, including Pillow processing and, on the Rust path, byte conversion and the bridge. Each backend has 20 interleaved samples for p50/p95. The default 1920×1080 8×8 case is unmasked at threshold 12; the separate masked case uses threshold 32. RUST_GRID_MEMORY reports whole-process peaks for each backend in independent processes at masked 1080p 32×32. The numbers describe one summary call. Game frame rates require separate measurement. <!-- OpenAI-Codex_SourceCode02 -->
 
 **Desktop and language**
 
