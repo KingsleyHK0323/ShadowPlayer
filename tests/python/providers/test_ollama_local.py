@@ -400,6 +400,8 @@ class OllamaLocalMetadataTests(unittest.TestCase):
             self.assertNotIn(private_detail, str(transport_error.exception))
             self.assertTrue(failed_connection.closed)
 
+    # OpenAI-Codex_SourceCode02: Exercise only the isolated HTTP response fixture.
+    @patch("shadowplayer_worker.providers.AI_ASSIST_AVAILABLE", True)
     def test_success_status_still_rejects_oversized_or_ambiguous_json(self):
         for body in (b" " * (MAX_METADATA_BYTES + 1), b'{"models":[],"models":[]}'):
             with self.subTest(body_bytes=len(body)):

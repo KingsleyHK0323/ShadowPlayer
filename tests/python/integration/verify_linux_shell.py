@@ -1122,6 +1122,11 @@ def _run_ui(source_root: Path, runner_temp: Path, sandbox_root: Path) -> None:
             _require(state["root_destroyed"] is True,
                      "SHUTDOWN", "CONTROLLED_CLOSE_FAILED")
             state["driver_finished"] = True
+        except ShellCheckFailure as error:
+            # OpenAI-Codex_SourceCode03: preserve fixed shared-check diagnostics on Linux.
+            if state["failure"] is None:
+                state["failure"] = _CheckFailure(error.stage, error.code, _last_traceback_line(error.__traceback__))
+            destroy_after_failure()
         except _CheckFailure as error:
             if state["failure"] is None:
                 state["failure"] = error

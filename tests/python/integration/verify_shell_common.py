@@ -1177,6 +1177,24 @@ def _check_empty_state_actions(root, labels, *, check_skip=None):
     picker, = pickers
     if not picker.instate(("readonly", "!disabled")) or picker.current() != -1 or picker.get() != "":
         raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_SOURCE_PICKER_NOT_READONLY_EMPTY", root)
+    # OpenAI-Codex_SourceCode03: use the real content-skip route before inspecting focus.
+    skip, _ = _content_skip_button(root, "monitor")
+    reveal(root, skip, focus=True, target="MONITOR_SOURCE_PICKER")
+    if root.focus_displayof() is not skip:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_SKIP_FOCUS_MISSING", root)
+    for event in ("<KeyPress-space>", "<KeyRelease-space>"):
+        skip.event_generate(event, when="tail")
+    _layout_update(root)
+    heading_caption = display_language.text(_CONTENT_SKIP_HEADINGS["monitor"], code)
+    headings = [item for item, _ in _shell_tree(root, "all")
+                if item.winfo_class() == "TLabel" and item.winfo_toplevel() is root
+                and item.winfo_viewable() == 1 and str(item.cget("style")) == CONTENT_HEADING_STYLE
+                and _caption_matches(displayed_text(item), heading_caption)]
+    if (len(headings) != 1 or root.focus_displayof() is not headings[0]
+            or _clipped_action_bounds(root, headings[0]) is not None):
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_SKIP_HEADING_FOCUS", root)
+    headings[0].event_generate("<KeyPress-Tab>", when="tail")
+    _layout_update(root)
     if (focus_failure := _empty_state_action_focus_failure(root, picker, "MONITOR_SOURCE_PICKER")) is not None:
         raise focus_failure
 
@@ -1316,6 +1334,9 @@ def _check_narrow_monitor_toolbar(root, preview):
         _layout_update(root)
         bounds = _relative_bounds(control, viewport)
         inset = _canvas_inset(viewport)
+        # The Monitor grid has a minimum width. Check its actual canvas extent at this size.
+        if bounds[4] != viewport.winfo_width() or viewport.xview()[1] >= 1.0:
+            raise ShellCheckFailure("SHELL_EMPTY_STATE", "MONITOR_TOOLBAR_NO_HORIZONTAL_OVERFLOW", root, target=name)
         if (root.focus_get() is not preceding or viewport.xview()[0] != 0.0
                 or bounds[0] < inset or bounds[0] + bounds[2] <= bounds[4] - inset):
             raise ShellCheckFailure(

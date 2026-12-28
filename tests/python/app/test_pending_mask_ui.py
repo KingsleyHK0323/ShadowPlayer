@@ -49,15 +49,30 @@ def training_guide_root():
 
 
 
+class _IsolatedOuterBindings(ast.NodeTransformer):
+    # OpenAI-Codex_SourceCode04: nested callbacks may also refer to the original main() state.
+    def __init__(self, names):
+        self.names = names
+
+    def visit_Nonlocal(self, node):
+        outer = [name for name in node.names if name in self.names]
+        local = [name for name in node.names if name not in self.names]
+        statements = []
+        if outer:
+            statements.append(ast.copy_location(ast.Global(names=outer), node))
+        if local:
+            statements.append(ast.copy_location(ast.Nonlocal(names=local), node))
+        return statements
+
+
 def install_callbacks(namespace, names):
     # Run the production closures against isolated state without opening a Tk window.
     functions = [ast.parse(ast.unparse(_CALLBACKS[name])).body[0] for name in names]
     for function in functions:
-        function.body = [
-            ast.copy_location(ast.Global(names=node.names), node)
-            if isinstance(node, ast.Nonlocal) else node
-            for node in function.body
-        ]
+        # Only main() bindings become globals. Nested function-local cells stay nonlocal.
+        outer = {name for node in function.body if isinstance(node, ast.Nonlocal)
+                 for name in node.names}
+        _IsolatedOuterBindings(outer).visit(function)
     module = ast.fix_missing_locations(ast.Module(body=functions, type_ignores=[]))
     exec(compile(module, str(_SOURCE), "exec"), namespace)
 
@@ -1444,7 +1459,7 @@ class PendingMaskTests(unittest.TestCase):
 # OpenAI-Codex_SourceCode01
 class EmptyStateActionTests(unittest.TestCase):
     class Button:
-        def __init__(self, parent, *, name, text, command, takefocus):
+        def __init__(self, parent, *, name=None, text=None, command=None, takefocus=False, **_options):
             self.parent = parent
             self.name = name
             self.text = text
@@ -1456,6 +1471,9 @@ class EmptyStateActionTests(unittest.TestCase):
             return "pack" if self.pack_options is not None else ""
 
         def pack(self, **options):
+            before = options.get("before")
+            if before is not None and getattr(before, "parent", self.parent) is not self.parent:
+                raise AssertionError("Pack anchors must share the widget's parent")
             self.pack_options = options
 
         def pack_forget(self):
@@ -1464,14 +1482,21 @@ class EmptyStateActionTests(unittest.TestCase):
         def invoke(self):
             self.command()
 
-    def add_button(self, app, variable, widget_name, caption):
+    def add_widget(self, app, variable):
+        # OpenAI-Codex_SourceCode04: use the production parent for each isolated widget.
         assignment = next(
             node for node in _MAIN.body if isinstance(node, ast.Assign)
             and any(isinstance(target, ast.Name) and target.id == variable for target in node.targets)
         )
-        app["ttk"] = SimpleNamespace(Button=self.Button)
+        parent = assignment.value.args[0]
+        self.assertIsInstance(parent, ast.Name)
+        app["ttk"] = SimpleNamespace(Button=self.Button, Label=self.Button)
         exec(compile(ast.Module(body=[assignment], type_ignores=[]), str(_SOURCE), "exec"), app)
-        button = app[variable]
+        self.assertIs(app[variable].parent, app[parent.id])
+        return app[variable]
+
+    def add_button(self, app, variable, widget_name, caption):
+        button = self.add_widget(app, variable)
         self.assertEqual(button.name, widget_name)
         self.assertEqual(button.text, caption)
         self.assertIs(button.takefocus, True)
@@ -1479,7 +1504,7 @@ class EmptyStateActionTests(unittest.TestCase):
 
     def test_historical_action_opens_configuration_in_the_current_workspace(self):
         workspace = object()
-        app = dict(active_page="learning_data", historical_review_actions=object(),
+        app = dict(AI_ASSIST_AVAILABLE=True, active_page="learning_data", historical_review_actions=object(),
                    learning_content=workspace, learning_tabs=Mock(), configure_ai=Mock(), show_page=Mock())
         app["learning_tabs"].select.return_value = str(workspace)
         install_callbacks(app, ("open_historical_ai_configuration",))
@@ -1506,15 +1531,15 @@ class EmptyStateActionTests(unittest.TestCase):
             PlayStyle=PlayStyle, MAX_TEACH_ROUND_REVISION=MAX_REVISION,
             teach_round_active=False, teach_round_busy=False, teach_round_serial=0, teach_round_revision=0,
             root=root, tk=tk, frame_search_shutdown=False, frame_search_page_revision=0,
-            refresh_home_primary_action=Mock(),
+            refresh_home_primary_action=Mock(), home_learning_card=object(), learning_content=object(),
             close_confirmation_active=[False], numeric_selection_epoch=[0],
             _schedule_training_guide_focus=scope_preview._schedule_training_guide_focus,
             teach_controller=SimpleNamespace(start_supplement=Mock()),
             imitation_strategy=Value("PlayStyle"), temporal_runtime_policy=None,
             imitation_strategy_status=Value(""), language=display_language, shell_text=shell_text,
         )
-        # OpenAI-Codex_SourceCode03: use the actual anchor for the restored Home intro.
-        app["home_step_hint_label"] = Mock(name="home_step_hint_label")
+        # OpenAI-Codex_SourceCode04: give the Home pack anchor its actual parent.
+        app["home_step_hint_label"] = self.Button(app["home_learning_card"])
         install_callbacks(app, (
             "supplementary_teach_guidance", "pending_teach_guidance", "unavailable_temporal_guidance",
             "current_imitation_guidance", "refresh_imitation_guidance", "refresh_home_onboarding",
@@ -1706,12 +1731,14 @@ class EmptyStateActionTests(unittest.TestCase):
 
         app = self.supplementary_guidance_app()
         app.update(
-            learning_summary=Value(""), learning_quality_summary=Value(""), learning_quality_label=object(),
+            learning_summary=Value(""), learning_quality_summary=Value(""),
+            learning_quality_label=self.Button(app["learning_content"]),
             model_source="keep-examples.zip", format_quality_summary=Mock(return_value="Synthetic quality"),
             workspace_panel=Mock(), show_page=Mock(), home_step_hint=Value(""), home_teach_link=object(),
         )
         for name in ("home_learning_intro", "home_step_guidance", "learning_open_teach_button"):
-            app[name] = self.Button(None, name=name, text="", command=Mock(), takefocus=False)
+            parent = app["learning_content"] if name == "learning_open_teach_button" else app["home_learning_card"]
+            app[name] = self.Button(parent, name=name, text="", command=Mock(), takefocus=False)
             app[name].pack()
         install_callbacks(app, ("refresh_learning_summary",))
         available = app["teach_controller"]
@@ -1801,14 +1828,16 @@ class EmptyStateActionTests(unittest.TestCase):
         # OpenAI-Codex_SourceCode03: execute the three production callbacks against the same state.
         app = self.supplementary_guidance_app()
         app.update(
-            learning_summary=Value(""), learning_quality_summary=Value(""), learning_quality_label=object(),
+            learning_summary=Value(""), learning_quality_summary=Value(""),
+            learning_quality_label=self.Button(app["learning_content"]),
             model_source=Path("synthetic") / "keep-examples.zip",
             format_quality_summary=Mock(), workspace_panel=None,
             home_step_hint=Value(""), home_teach_link=object(),
             numeric_selection_epoch=[0], export_review_epoch=[0], export_review_provenance=Value(False),
         )
         for name in ("home_learning_intro", "home_step_guidance", "learning_open_teach_button"):
-            app[name] = self.Button(None, name=name, text="", command=Mock(), takefocus=False)
+            parent = app["learning_content"] if name == "learning_open_teach_button" else app["home_learning_card"]
+            app[name] = self.Button(parent, name=name, text="", command=Mock(), takefocus=False)
         install_callbacks(app, ("refresh_learning_summary", "export_strategy_changed"))
         pending_text = ("Open Teach and choose Review pending round… to inspect the pending round. "
                         "Your existing examples are kept.")
@@ -1940,7 +1969,7 @@ class EmptyStateActionTests(unittest.TestCase):
         picker.current.return_value = -1
         picker.get.return_value = ""
         app = dict(
-            vars(scope_preview), active_page="ai_assist", ai_content=object(), ai_page_toolbar=object(),
+            vars(scope_preview), AI_ASSIST_AVAILABLE=True, active_page="ai_assist", ai_content=object(),
             ai_scope_summary=Mock(), ai_scope_crop_hint=Mock(), ai_scope_crop_hint_text=Mock(),
             ai_scope_mask_hint=Mock(), ai_mask_tools_button=Mock(), root=root, picker=picker,
             frame=None, photo=None, target=None, source_rect=None, source_size=None, source_label=None,
@@ -1950,6 +1979,10 @@ class EmptyStateActionTests(unittest.TestCase):
                 nav_buttons={"monitor": monitor_nav}, _nav_toggle=nav_toggle,
             ), confirm_monitor_window=Mock(), start_monitoring=Mock(), inspect_with_ai=Mock(),
         )
+
+        app["ai_page_toolbar"] = SimpleNamespace(parent=app["ai_content"])
+        self.add_widget(app, "ai_scope_mask_hint")
+        self.add_button(app, "ai_mask_tools_button", "ai_open_mask_tools", "Open mask tools")
 
         def switch_page(page):
             app.update(active_page=page, frame_search_page_revision=6)
@@ -2147,11 +2180,10 @@ class EmptyStateActionTests(unittest.TestCase):
         tools = SimpleNamespace(open=False, toggle=Mock())
         tools.toggle.invoke.side_effect = lambda: setattr(tools, "open", True)
         app = dict(
-            vars(scope_preview), active_page="ai_assist", ai_content=object(),
-            ai_page_toolbar=object(), ai_scope_summary=Mock(),
-            ai_scope_crop_hint=Mock(), ai_scope_crop_hint_text=Mock(),
-            ai_scope_mask_hint=Mock(), ai_mask_tools_button=Mock(),
-            frame=object(), photo=object(), target=object(), source_rect=(0, 0, 480, 300),
+            vars(scope_preview), AI_ASSIST_AVAILABLE=True, active_page="ai_assist", ai_content=object(),
+            ai_scope_summary=Mock(), ai_scope_crop_hint=Mock(), ai_scope_crop_hint_text=Mock(),
+            frame=SimpleNamespace(width=480, height=300), photo=object(), target=object(),
+            source_rect=(0, 0, 480, 300),
             source_size=(480, 300), source_label="Synthetic local source",
             mask_mode=True, mask_selection_generation=7, start=None, vision_masks=((1, 1, 2, 2),),
             vision_scope_reviewed=Value(False), root=root, mask_cancel_button=Mock(),
@@ -2162,6 +2194,11 @@ class EmptyStateActionTests(unittest.TestCase):
             _current_visual_source_is_current=Mock(return_value=True),
             desktop_shell=SimpleNamespace(nav_buttons={"monitor": navigation}, _nav_toggle=object()),
         )
+        app["ai_page_toolbar"] = SimpleNamespace(parent=app["ai_content"])
+        app["mask_cancel_button"] = Mock()
+        self.add_widget(app, "ai_scope_mask_hint")
+        self.add_button(app, "ai_mask_tools_button", "ai_open_mask_tools", "Open mask tools")
+
         def show_page(page):
             app.update(active_page=page, frame_search_page_revision=app["frame_search_page_revision"] + 1)
         app["show_page"] = Mock(side_effect=show_page)
@@ -2251,7 +2288,7 @@ class EmptyStateActionTests(unittest.TestCase):
 
     def test_ai_crop_action_asks_for_fresh_authorization_if_navigation_clears_the_frame(self):
         app = dict(
-            vars(scope_preview), active_page="ai_assist", ai_content=object(),
+            vars(scope_preview), AI_ASSIST_AVAILABLE=True, active_page="ai_assist", ai_content=object(),
             frame=SimpleNamespace(width=640, height=400), status=Mock(),
             mask_mode=False, monitor_tools=Mock(), root=Mock(), picker=Mock(),
         )
@@ -2283,12 +2320,10 @@ class EmptyStateActionTests(unittest.TestCase):
         target_button = Mock()
         target_button.winfo_viewable.return_value = True
         target_button.instate.return_value = True
-        hint = self.Button(None, name="mask_hint", text="No masks applied. Masks are optional.",
-                           command=Mock(), takefocus=False)
         app = dict(
-            vars(scope_preview), root=root, active_page="ai_assist", ai_content=object(),
-            ai_page_toolbar=object(), ai_scope_summary=Mock(),
-            ai_scope_crop_hint=Mock(), ai_scope_crop_hint_text=Mock(), ai_scope_mask_hint=hint,
+            vars(scope_preview), AI_ASSIST_AVAILABLE=True, root=root, active_page="ai_assist", ai_content=object(),
+            ai_scope_summary=Mock(),
+            ai_scope_crop_hint=Mock(), ai_scope_crop_hint_text=Mock(),
             frame=SimpleNamespace(width=480, height=300), photo=object(), preview_running=False,
             source_rect=(0, 0, 480, 300), source_size=(480, 300), source_label="Synthetic local source",
             target=object(), crop_mode=False, mask_mode=False, vision_masks=(), visual_scope_mode="selected_window",
@@ -2299,6 +2334,9 @@ class EmptyStateActionTests(unittest.TestCase):
             status=Mock(), begin_mask_selection=Mock(), clear=Mock(), inspect_with_ai=Mock(),
             start_monitoring=Mock(), confirm_monitor_window=Mock(),
         )
+
+        app["ai_page_toolbar"] = SimpleNamespace(parent=app["ai_content"])
+        self.add_widget(app, "ai_scope_mask_hint")
 
         def show_page(page):
             app.update(active_page=page, frame_search_page_revision=app["frame_search_page_revision"] + 1)

@@ -79,22 +79,75 @@ class MonitorPresentationTests(unittest.TestCase):
             for code in monitor_ui._CODES:
                 self.assertTrue(monitor_ui.text(key, code, "Window", 42))
 
-    # OpenAI-Codex_SourceCode04: the independent consent hint must describe both steps.
+    # OpenAI-Codex_SourceCode05: local capture does not authorize AI requests.
     def test_vision_consent_hint_has_optional_masks_and_separate_confirmation_in_five_languages(self):
-        english = (
-            "Review the frame, then allow one AI image review. Masks are optional. Confirm separately before sending."
+        from shadowplayer_worker.app import display_language as language
+        from shadowplayer_worker.providers import AI_ASSIST_AVAILABLE
+
+        self.assertIs(AI_ASSIST_AVAILABLE, False)
+        cases = (
+            (
+                "en-US",
+                "AI assist · Coming soon",
+                "Review the retained frame locally. Masks are optional. AI assist is unavailable. No local or cloud model requests are sent.",
+                "AI assist is unavailable. No local or cloud model requests are sent.",
+            ),
+            (
+                "en-GB",
+                "AI assist · Coming soon",
+                "Review the retained frame locally. Masks are optional. AI assist is unavailable. No local or cloud model requests are sent.",
+                "AI assist is unavailable. No local or cloud model requests are sent.",
+            ),
+            (
+                "zh-HK",
+                "AI 輔助 · 即將推出",
+                "請在本機檢視保留的畫格。遮罩為選用。AI 輔助尚未開放，不會傳送本機或雲端模型要求。",
+                "AI 輔助尚未開放，不會傳送本機或雲端模型要求。",
+            ),
+            (
+                "zh-TW",
+                "AI 輔助 · 即將推出",
+                "請在本機檢視保留的影格。遮罩為選用。AI 輔助尚未開放，不會傳送本機或雲端模型請求。",
+                "AI 輔助尚未開放，不會傳送本機或雲端模型請求。",
+            ),
+            (
+                "zh-CN",
+                "AI 辅助 · 即将推出",
+                "请在本地检查保留的画面。遮罩为可选。AI 辅助暂未开放，不会发送本地或云端模型请求。",
+                "AI 辅助暂未开放，不会发送本地或云端模型请求。",
+            ),
         )
-        for code in ("en-US", "en-GB"):
-            self.assertEqual(monitor_ui.text("vision_consent_hint", code), english)
-        for code, expected in (
-            ("zh-HK", ("畫格", "一次", "選用功能", "傳送前須另行確認")),
-            ("zh-TW", ("影格", "一次", "遮罩可選", "傳送前須另行確認")),
-            ("zh-CN", ("画面", "一次", "遮罩可选", "发送前须另行确认")),
-        ):
+        for code, label, hint, status in cases:
             with self.subTest(code=code):
-                hint = monitor_ui.text("vision_consent_hint", code)
-                for phrase in expected:
-                    self.assertIn(phrase, hint)
+                self.assertEqual(language.text("AI assist · Coming soon", code), label)
+                self.assertEqual(monitor_ui.text("vision_consent_hint", code), hint)
+                self.assertEqual(monitor_ui.text("ai", code), status)
+                self.assertTrue(hint.endswith(status))
+
+    # OpenAI-Codex_SourceCode05: capture confirmations remain separate and default to cancel.
+    def test_capture_confirmations_are_independent_in_five_languages(self):
+        parent = object()
+        for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            for decision in (False, True):
+                with self.subTest(code=code, decision=decision):
+                    window_box = Mock(spec=["askokcancel"])
+                    region_box = Mock(spec=["askokcancel"])
+                    window_box.askokcancel.return_value = decision
+                    region_box.askokcancel.return_value = decision
+                    self.assertIs(monitor_ui.confirm_window(
+                        window_box, parent, "Sample window", 42, code), decision)
+                    region_box.askokcancel.assert_not_called()
+                    self.assertIs(monitor_ui.confirm_region(region_box, parent, code), decision)
+                    window_box.askokcancel.assert_called_once_with(
+                        monitor_ui.text("window_title", code),
+                        monitor_ui.text("window_prompt", code, "Sample window", 42),
+                        parent=parent, default="cancel", icon="warning",
+                    )
+                    region_box.askokcancel.assert_called_once_with(
+                        monitor_ui.text("region_title", code),
+                        monitor_ui.text("region_prompt", code),
+                        parent=parent, default="cancel", icon="warning",
+                    )
 
     def test_window_confirmation_is_bounded_and_defaults_to_cancel(self):
         box = Mock()

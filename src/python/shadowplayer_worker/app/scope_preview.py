@@ -7876,8 +7876,10 @@ def main(argv=None, *, _dpi_context_active=False):
     log_scroll.configure(command=log_text_widget.yview)
     log_scroll.pack(side="right", fill="y")
     auto_follow = tk.BooleanVar(value=True)
-    ttk.Checkbutton(right, text="Auto-follow log (clear to scroll manually)",
-                    variable=auto_follow).pack(anchor="w", pady=(5, 9))
+    # OpenAI-Codex_SourceCode01: Reveal the log control when keyboard focus enters it.
+    auto_follow_check = ttk.Checkbutton(right, text="Auto-follow log (clear to scroll manually)",
+                                        variable=auto_follow)
+    auto_follow_check.pack(anchor="w", pady=(5, 9))
     ttk.Separator(right).pack(fill="x", pady=7)
     analysis_text = tk.StringVar(value="No local analysis yet.")
     ttk.Label(right, text="LOCAL ANALYSIS", style="Section.TLabel").pack(anchor="w")
@@ -25985,7 +25987,7 @@ def main(argv=None, *, _dpi_context_active=False):
     update_monitor_buttons()
     picker.bind("<<ComboboxSelected>>", lambda _: clear("Select Allow selected window to preview it."))
     # OpenAI-Codex_SourceCode01: keep Monitor toolbar focus inside its own viewport.
-    for widget in (picker, *monitor_guide.focus_widgets, monitor_tools.toggle,
+    for widget in (picker, auto_follow_check, *monitor_guide.focus_widgets, monitor_tools.toggle,
                    offset_x_box, offset_y_box, *monitor_tool_buttons, frame_search_area_button,
                    frame_search_picker_button, *preview_toolbar.winfo_children(), *ai_toolbar_top.winfo_children(),
                    *ai_toolbar_bottom.winfo_children()):

@@ -559,6 +559,8 @@ class HistoricalLocalWaitTests(unittest.TestCase):
 
             authorizer = Mock(side_effect=authorize)
 
+            # OpenAI-Codex_SourceCode02: Only this synthetic inspection enables the provider.
+            @patch("shadowplayer_worker.providers.AI_ASSIST_AVAILABLE", True)
             def inspect_once():
                 return state["client"].inspect(
                     None, state["context"], confirmed=True,

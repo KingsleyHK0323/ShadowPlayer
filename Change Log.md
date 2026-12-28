@@ -5,6 +5,7 @@
 The planned tag is `Snapshot-v1.0.2`. The published Windows x64 Snapshot remains v1.0.1. The candidate checks below remain part of acceptance. Real devices, external games and live models require separate verification.
 
 - AI assist is Coming soon in this unreleased candidate. Provider configuration and connections are unavailable; saved reviews and local teaching and learning remain accessible. Snapshot v1.0.1 remains the published build. <!-- OpenAI-Codex_SourceCode02 -->
+- In a narrow Game Monitor window, keyboard focus scrolls **Auto-follow log** into view without changing its setting. <!-- OpenAI-Codex_SourceCode02 -->
 - Write each Rust grid output statistic directly into caller-provided storage after validation, removing the redundant zeroing pass. Add a multi-cell sentinel-output regression. For fully visible grids, count each cell by area after validating the entire visibility plane. The core still receives only difference and visibility data. <!-- OpenAI-Codex_SourceCode04 --> <!-- OpenAI-Codex_grid_refinement -->
 - Add a dependency-free Rust frame-grid core and Python bridge for masked difference statistics. Keep original images, persistent records, models and permissions outside the native core.
 - Release the editor controls when closing a Learning data text, SQLite or Steps tab, while retaining unsaved-draft prompts and cancellation. <!-- OpenAI-Codex_SourceCode02 -->
