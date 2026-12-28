@@ -16,6 +16,7 @@ import tempfile
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from http.client import HTTPResponse
 from pathlib import Path
 from socket import gaierror
 from ssl import SSLError
@@ -226,16 +227,31 @@ def _open_request(transport, url, cancel):
         _REQUEST_CANCELLATION.reset(binding)
 
 
+# OpenAI-Codex_SourceCode02: only native HTTPS responses may bypass a filling read().
+def _response_reader(transport, stream, url):
+    if type(transport) is HttpTransport and type(stream) is HTTPResponse and urlsplit(url).scheme == "https":
+        read1 = getattr(stream, "read1", None)
+        if callable(read1):
+            return read1
+    return stream.read
+
+
+def _read_chunk(reader, size, cancel):
+    _require_active(cancel)
+    chunk = _network_call(cancel, reader, size)
+    _require_active(cancel)
+    return chunk
+
+
 def _read(transport, url, limit, cancel):
     chunks = []
     total = 0
     if cancel():
         raise UpdateError("Update cancelled.")
     with _open_request(transport, url, cancel) as stream:
+        reader = _response_reader(transport, stream, url)
         while True:
-            if cancel():
-                raise UpdateError("Update cancelled.")
-            chunk = _network_call(cancel, stream.read, min(65536, limit + 1 - total))
+            chunk = _read_chunk(reader, min(65536, limit + 1 - total), cancel)
             if not chunk:
                 break
             total += len(chunk)
@@ -800,18 +816,16 @@ class UpdateService:
                 if cancel():
                     raise UpdateError("Update cancelled.")
                 with _open_request(self.transport, offer.url, cancel) as source:
+                    reader = _response_reader(self.transport, source, offer.url)
                     while True:
-                        if cancel():
-                            raise UpdateError("Update cancelled.")
-                        chunk = _network_call(cancel, source.read, 65536)
-                        if cancel():
-                            raise UpdateError("Update cancelled.")
+                        chunk = _read_chunk(reader, 65536, cancel)
                         if not chunk:
                             break
                         size += len(chunk)
                         if size > offer.size:
                             _fail()
                         digest.update(chunk)
+                        _require_active(cancel)
                         output.write(chunk)
             if size != offer.size or digest.hexdigest() != offer.sha256:
                 _fail()

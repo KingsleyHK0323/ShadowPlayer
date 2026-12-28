@@ -511,32 +511,54 @@ def preview_diagnostics(deadline):
     after.close()
     try:
         display_size = (960, 540)
-        with closing(before.copy()) as expected:
-            expected.thumbnail(display_size, Image.Resampling.LANCZOS)
-            with closing(_make_preview_thumbnail(before, display_size)) as actual:
-                require(actual.size == expected.size == display_size
-                        and actual.mode == expected.mode
-                        and actual.tobytes() == expected.tobytes(),
-                        "Preview thumbnail pixels differ from the display path")
-        samples = []
-        for _ in range(8):
-            check_deadline(deadline)
-            start = time.perf_counter_ns()
-            thumbnail = _make_preview_thumbnail(before, display_size)
-            elapsed = time.perf_counter_ns() - start
+
+        def copy_thumbnail(image, size):
+            thumbnail = image.copy()
             try:
-                require(thumbnail.size == display_size and elapsed > 0,
-                        "Invalid preview thumbnail measurement")
-            finally:
+                thumbnail.thumbnail(size, Image.Resampling.LANCZOS)
+                return thumbnail
+            except BaseException:
                 thumbnail.close()
-            samples.append(elapsed / 1_000_000)
+                raise
+
+        # OpenAI-Codex_SourceCode04: compare the same source and display bounds.
+        for viewport in (display_size, (851, 471)):
             check_deadline(deadline)
-        ordered = sorted(samples)
+            with closing(copy_thumbnail(before, viewport)) as expected:
+                with closing(_make_preview_thumbnail(before, viewport)) as actual:
+                    require(actual.size == expected.size and actual.mode == expected.mode
+                            and actual.tobytes() == expected.tobytes(),
+                            "Preview thumbnail pixels differ from the display path")
+
+        arms = {"copy_thumbnail": copy_thumbnail, "make_preview_thumbnail": _make_preview_thumbnail}
+        samples = {name: [] for name in arms}
+        for index in range(8):
+            order = tuple(arms) if index % 2 == 0 else tuple(reversed(arms))
+            for name in order:
+                check_deadline(deadline)
+                start = time.perf_counter_ns()
+                thumbnail = arms[name](before, display_size)
+                elapsed = time.perf_counter_ns() - start
+                try:
+                    require(thumbnail.size == display_size and thumbnail.mode == before.mode
+                            and elapsed > 0, "Invalid preview thumbnail measurement")
+                finally:
+                    thumbnail.close()
+                samples[name].append(elapsed / 1_000_000)
+                check_deadline(deadline)
+        ordered = sorted(samples["copy_thumbnail"])
         timing = (
             f"SYNTHETIC_PREVIEW_THUMBNAIL stage=copy_thumbnail width=1920 height=1080 "
             f"display_width=960 display_height=540 n={len(ordered)} "
             f"p50_ms={statistics.median(ordered):.3f} "
             f"p95_ms={ordered[math.ceil(0.95 * len(ordered)) - 1]:.3f}"
+        )
+        product_ordered = sorted(samples["make_preview_thumbnail"])
+        comparison_timing = (
+            f"SYNTHETIC_PREVIEW_THUMBNAIL_COMPARE arm=product stage=make_preview_thumbnail "
+            f"width=1920 height=1080 display_width=960 display_height=540 n={len(product_ordered)} "
+            f"p50_ms={statistics.median(product_ordered):.3f} "
+            f"p95_ms={product_ordered[math.ceil(0.95 * len(product_ordered)) - 1]:.3f}"
         )
     finally:
         before.close()
@@ -597,6 +619,7 @@ def preview_diagnostics(deadline):
         require(results.empty() and not thumbnails, "Stopped preview retained data")
     check_deadline(deadline)
     print(timing)
+    print(comparison_timing)
     print("SYNTHETIC_PREVIEW_QUEUE_OK overwrites=1 stale_rejected=1 "
           "stale_failure_rejected=1 stopped_rejected=1")
 

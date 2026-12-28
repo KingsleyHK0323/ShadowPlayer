@@ -1323,7 +1323,7 @@ jobs:
             install_deb="$downloaded_deb"
             printf '%s\n' 'CANDIDATE_DEB_HANDOFF_MATCHED'
           fi
-          sudo apt-get install --yes "$install_deb"
+          ( TIMEFORMAT='INSTALL_DURATION_SAMPLE kind=deb seconds=%3R'; time sudo apt-get install --yes "$install_deb" )
           [[ -x /opt/shadowplayer/ShadowPlayer && -x /opt/shadowplayer/ShadowPlayerPractice ]]
           [[ -L /usr/bin/shadowplayer && "$(readlink -f /usr/bin/shadowplayer)" == '/opt/shadowplayer/ShadowPlayer' ]]
           [[ "$(sha256sum -- /opt/shadowplayer/ShadowPlayer | cut -d ' ' -f 1)" == "$payload_app_sha" ]]
@@ -1424,7 +1424,7 @@ jobs:
             [[ "$GITHUB_SHA|$GITHUB_RUN_ID|$GITHUB_RUN_ATTEMPT|${archive##*/}|$package_size|$package_digest" == "$CANDIDATE_HANDOFF_RECEIPT" ]]
             printf '%s\n' 'CANDIDATE_TAR_HANDOFF_MATCHED'
           fi
-          tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$extract_root"
+          ( TIMEFORMAT='INSTALL_DURATION_SAMPLE kind=tar seconds=%3R'; time tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$extract_root" )
           app="$extract_root/ShadowPlayer/ShadowPlayer"
           practice="$extract_root/ShadowPlayer/ShadowPlayerPractice"
           [[ -x "$app" && ! -L "$app" && -x "$practice" && ! -L "$practice" ]]
@@ -1523,6 +1523,47 @@ jobs:
           python -B packaging/linux/inventory.py assemble \
             --dist "$DIST_DIRECTORY" --work "$inventory" --output "$inventory/installed-linux.json"
           [[ -f "$inventory/installed-linux.json" && ! -L "$inventory/installed-linux.json" && -s "$inventory/installed-linux.json" ]]
+          # OpenAI-Codex_GitHubREPOManager02
+          python -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          try:
+              run = os.environ["GITHUB_RUN_ID"]
+              attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+              if not (run.isdecimal() and attempt.isdecimal()):
+                  raise ValueError
+              inventory = (Path(os.environ["RUNNER_TEMP"])
+                           / f"shadowplayer-linux-inventory-{run}-{attempt}"
+                           / "installed-linux.json")
+              dist = Path(os.environ["DIST_DIRECTORY"])
+              names = {"deb": "ShadowPlayer_1.0.2_amd64.deb",
+                       "tar": "ShadowPlayer_1.0.2_linux-x86_64.tar.gz"}
+              with inventory.open(encoding="utf-8") as source:
+                  packages = json.load(source)["packages"]
+              if not isinstance(packages, list) or len(packages) != len(names):
+                  raise ValueError
+              samples = {}
+              for package in packages:
+                  kind = package["kind"]
+                  if kind not in names or kind in samples or package["artifact"] != names[kind]:
+                      raise ValueError
+                  files = [entry for entry in package["files"] if entry["kind"] == "file"]
+                  if any(type(entry["size"]) is not int or entry["size"] < 0 for entry in files):
+                      raise ValueError
+                  artifact = dist / names[kind]
+                  if artifact.is_symlink() or not artifact.is_file():
+                      raise ValueError
+                  samples[kind] = (artifact.stat().st_size, len(files),
+                                   sum(entry["size"] for entry in files))
+          except (OSError, ValueError, KeyError, TypeError):
+              raise SystemExit("INSTALL_PAYLOAD_SAMPLE_INVALID") from None
+          for kind in names:
+              artifact_bytes, files, payload_bytes = samples[kind]
+              print(f"INSTALL_PAYLOAD_SAMPLE kind={kind} artifact_bytes={artifact_bytes} "
+                    f"files={files} payload_bytes={payload_bytes}")
+          PY
 
       - name: Upload only the public installed-files inventory
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

@@ -11,7 +11,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 from collections import deque
-from threading import Thread
+from threading import Event, Thread
 
 # OpenAI-Codex_SourceCode04
 # OpenAI-Codex_SourceCode02
@@ -584,13 +584,17 @@ def _commit_workspace_export(root, entries, destination, roots, plan, *, single_
     return workspace.execute_export_plan(plan)
 
 
-def _scan_workspace_tree(roots, options, *, required_root=None):
+def _scan_workspace_tree(roots, options, *, required_root=None, cancel_event=None):
     query, filter_kind, sort_by = options
     scanned = []
+    is_cancelled = cancel_event.is_set if cancel_event is not None else None
     for root in roots:
+        workspace._check_scan_cancelled(is_cancelled)
         try:
+            scan_options = {} if is_cancelled is None else {"is_cancelled": is_cancelled}
             listing = workspace.scan_workspace(
                 root, query=query, filter_kind=filter_kind, sort_by=sort_by, limit=5_000,
+                **scan_options,
             )
         except (OSError, ValueError):
             if root == required_root:
@@ -604,6 +608,7 @@ def _scan_workspace_tree(roots, options, *, required_root=None):
         ordered = []
         pending = deque([""])
         while pending:
+            workspace._check_scan_cancelled(is_cancelled)
             parent = pending.popleft()
             for entry in workspace.sort_entries(tuple(grouped.get(parent, ())), sort_by):
                 ordered.append((parent, entry))
@@ -618,12 +623,13 @@ _TREE_REFRESH_FAILED = "Workspace refresh failed. Use Refresh to try again."
 _TREE_REFRESH_UNREADABLE = "Some workspace folders could not be read. Use Refresh to try again."
 
 
-def _run_tree_scan(result, roots, options):
-    # Only paths, query options and a result channel cross into the worker. OpenAI-Codex_SourceCode02
+def _run_tree_scan(result, roots, options, cancel_event):
+    # Only paths, options, a cancellation event and a result channel cross threads.
+    # OpenAI-Codex_SourceCode03
     if not result.set_running_or_notify_cancel():
         return
     try:
-        scan = _scan_workspace_tree(roots, options)
+        scan = _scan_workspace_tree(roots, options, cancel_event=cancel_event)
     except Exception:
         scan = None
     result.set_result(scan)
@@ -655,6 +661,7 @@ class _WorkspaceTreeRefresh:
         self.previous_status = owner.status_var.get()
         self.root_switch = root_switch
         self.result = Future()
+        self.cancel_event = Event()
         self.timer = None
         self.publication = None
         self.scan_notice = ""
@@ -2276,7 +2283,11 @@ class LearningWorkspacePanel:
         try:
             if root_switch is not None:
                 self._update_controls()
-            worker = Thread(target=_run_tree_scan, args=(job.result, roots, (query, filter_kind, sort_by)), daemon=True)
+            worker = Thread(
+                target=_run_tree_scan,
+                args=(job.result, roots, (query, filter_kind, sort_by), job.cancel_event),
+                daemon=True,
+            )
             job.timer = job.shell.after(20, lambda: self._poll_tree_refresh(job))
             worker.start()
         except (RuntimeError, self.tk.TclError):
@@ -2295,6 +2306,7 @@ class LearningWorkspacePanel:
         if job is None or job.invalid:
             return
         job.invalid = True
+        job.cancel_event.set()
         job.result.cancel()
         if job.publication is not None:
             job.publication.close()
@@ -2314,6 +2326,7 @@ class LearningWorkspacePanel:
         if self._tree_refresh is not job:
             return
         self._tree_refresh = None
+        job.cancel_event.set()
         job.result.cancel()
         if job.timer is not None:
             try:

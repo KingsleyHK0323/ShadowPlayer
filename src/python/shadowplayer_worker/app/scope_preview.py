@@ -5173,6 +5173,31 @@ def _make_preview_thumbnail(image, display_size):
     """Build a display-only copy without modifying the retained capture."""
     from PIL import Image
 
+    # OpenAI-Codex_SourceCode05: resize loaded, unannotated RGB captures directly.
+    if (type(image) is Image.Image and image.mode == "RGB"
+            and type(image.info) is dict and not image.info
+            and getattr(image, "_im", None) is not None
+            and type(display_size) is tuple and len(display_size) == 2
+            and all(type(value) is int and 0 < value <= 8192 for value in display_size)):
+        width, height = image.size
+        x, y = display_size
+        if (0 < width <= 8192 and 0 < height <= 8192
+                and (x < width or y < height)):
+            size = None
+            if x * height >= y * width:
+                quotient, remainder = divmod(y * width, height)
+                if 2 * remainder != height:
+                    size = (quotient + (2 * remainder > height), y)
+            else:
+                quotient, remainder = divmod(x * height, width)
+                lower_error = remainder * (quotient + 1)
+                upper_error = (width - remainder) * quotient
+                if quotient and lower_error != upper_error:
+                    size = (x, quotient + (lower_error > upper_error))
+            if (size is not None and 0 < size[0] <= min(x, width)
+                    and 0 < size[1] <= min(y, height) and size != image.size):
+                return image.resize(size, Image.Resampling.LANCZOS, reducing_gap=2.0)
+
     thumbnail = image.copy()
     try:
         thumbnail.thumbnail(display_size, Image.Resampling.LANCZOS)
@@ -6627,7 +6652,7 @@ def main(argv=None, *, _dpi_context_active=False):
             try:
                 remember = messagebox.askyesno(
                     update_text("Remember automatic update checks", language.current()),
-                    update_text("Allow and save automatic GitHub release checks for future launches on this device?", language.current()),
+                    update_text("Check GitHub for updates now and each time ShadowPlayer starts? Choose No to keep automatic checks off and skip this check. To check once, select “Check for updates…” on Home.", language.current()),
                     parent=root, default="no",
                 )
                 if (not update_state.active or update_state.permission is not None
@@ -13818,6 +13843,96 @@ def main(argv=None, *, _dpi_context_active=False):
             clear_frame_search("Monitoring stopped. Search results were cleared.")
         update_monitor_buttons()
 
+    # OpenAI-Codex_SourceCode01: Revoke only the failed preview generation before cleanup.
+    def _abort_preview_delivery(expected_generation, error):
+        nonlocal preview_stop_event, preview_running, preview_generation
+        nonlocal target, frame, photo, start, source_label, source_rect, source_size, frame_timestamp
+        nonlocal crop_mode, mask_mode, visual_region_mode, visual_region_generation, visual_region_frame_id
+        nonlocal visual_scope_generation, visual_scope_mode, visual_scope_time_origin
+        nonlocal visual_frame_captured_at_ms, visual_frame_captured_at_monotonic
+        nonlocal vision_review_rendered_frame, vision_masks
+        nonlocal reading_baseline, reading_baseline_scope, reading_baseline_frame_id
+        nonlocal reading_baseline_captured_at_ms, reading_baseline_revision
+        with preview_lock:
+            if expected_generation != preview_generation or not preview_running:
+                return
+            if preview_stop_event is not None:
+                preview_stop_event.set()
+            preview_stop_event = None
+            preview_running = False
+            preview_generation += 1
+            revoked_generation = preview_generation
+            retained = frame
+            baseline = reading_baseline
+            reading_baseline = reading_baseline_scope = reading_baseline_frame_id = None
+            reading_baseline_captured_at_ms = None
+            reading_baseline_revision += 1
+            target = frame = photo = start = frame_timestamp = None
+            crop_mode = mask_mode = visual_region_mode = False
+            visual_region_generation = visual_region_frame_id = None
+            source_label = source_rect = source_size = None
+            visual_scope_generation += 1
+            visual_scope_mode = visual_scope_time_origin = None
+            visual_frame_captured_at_ms = visual_frame_captured_at_monotonic = None
+            vision_review_rendered_frame = None
+            vision_masks = []
+
+        def attempt(operation):
+            try:
+                operation()
+                return True
+            except Exception as cleanup_error:
+                error.add_note(f"Preview cleanup failed ({type(cleanup_error).__name__}).")
+                return False
+
+        # OpenAI-Codex_SourceCode01: Detach old authorization images before any cleanup callback.
+        for image in (retained, baseline if baseline is not retained else None):
+            if image is not None:
+                if id(image) in region_delivery_images:
+                    attempt(lambda: close_region_delivery_image(image))
+                else:
+                    attempt(image.close)
+        if preview_generation != revoked_generation or preview_running:
+            return
+        attempt(preview_poll_loop.cancel)
+        if preview_generation != revoked_generation or preview_running:
+            return
+        # Continue draining if one image fails to close.
+        with preview_lock:
+            while preview_generation == revoked_generation and not preview_running:
+                try:
+                    entry = preview_results.get_nowait()
+                except Empty:
+                    break
+                attempt(lambda: _close_preview_entry(entry, preview_thumbnails))
+        if preview_generation != revoked_generation or preview_running:
+            return
+
+        def clear_failed_scope():
+            if clear("Preview delivery failed. Select and authorize the source again.") is False:
+                raise RuntimeError("Preview cleanup did not complete")
+
+        if not attempt(clear_failed_scope):
+            # The core scope is already invalid. Finish independent cleanup where possible.
+            for operation in (
+                lambda: vision_scope_reviewed.set(False),
+                lambda: visual_teach_consent.set(False),
+                lambda: stop_active_practice("page", close_window=True),
+                lambda: invalidate_screen_review(
+                    "The selected source or authorization was cleared. Select current visual projects and review bounds again.",
+                    clear_selection=True,
+                ),
+                lambda: stop_visual_teaching(clear_all_projects=True),
+                cancel_signal_analysis,
+                invalidate_analysis,
+                lambda: canvas.delete("all"),
+            ):
+                if (preview_generation not in (revoked_generation, revoked_generation + 1)
+                        or target is not None or frame is not None or preview_running
+                        or visual_scope_mode is not None):
+                    break
+                attempt(operation)
+
     def publish_preview(entry, stop_event, thumbnail=None):
         return publish_preview_entry(
             preview_results, preview_lock, entry, stop_event, lambda: preview_generation,
@@ -17542,7 +17657,12 @@ def main(argv=None, *, _dpi_context_active=False):
         nonlocal preview_poll_active
         if preview_poll_active:
             if preview_running and expected_generation == preview_generation:
-                preview_poll_loop.schedule(lambda: poll_preview(expected_generation))
+                try:
+                    preview_poll_loop.schedule(lambda: poll_preview(expected_generation))
+                except Exception as error:
+                    # OpenAI-Codex_SourceCode01: The outer poll still owns its guard.
+                    _abort_preview_delivery(expected_generation, error)
+                    raise
             return
         preview_poll_active = True
         try:
@@ -17560,32 +17680,30 @@ def main(argv=None, *, _dpi_context_active=False):
                         preview_render = preview_thumbnails.pop(id(image), None) if image is not None else None
                 except Empty:
                     break
+                image_owned = image is not None
+                delivery_error = None
                 try:
                     if token != preview_generation or not preview_running:
-                        if image is not None:
-                            image.close()
                         continue
                     if not preview_delivery_is_current(api, target, token, preview_generation, preview_running):
-                        if image is not None:
-                            image.close()
                         clear("Foreground or selected-window authorization changed; preview and scope were cleared.")
                         return
                     if error:
                         clear("Monitoring stopped; selected window is no longer available: " + error)
                         break
                     if not isinstance(captured_at, PreviewCaptureStamp):
-                        if image is not None:
-                            image.close()
                         clear("Capture time could not be verified; the old scope was cleared.")
                         return
                     previous = frame
-                    if discard_dimension_mismatch(
+                    if previous is not None and previous.size != image.size:
+                        image_owned = False
+                        discard_dimension_mismatch(
                             previous, image,
                             lambda: clear(
                             "Preview dimensions changed. The previous scope and masks were cleared; "
                             "select and authorize the source again."
                             ),
-                    ):
+                        )
                         return
                     clear_frame_search(
                         "A newer authorized frame arrived. The previous search result was cleared."
@@ -17597,6 +17715,9 @@ def main(argv=None, *, _dpi_context_active=False):
                     )
                     invalidate_analysis(preserve_scene_history=preserve_scene_history)
                     frame = image
+                    image_owned = False
+                    if previous is not None and previous is not image:
+                        previous.close()
                     frame_timestamp = captured_at.wall_time
                     visual_frame_id += 1
                     visual_frame_captured_at_ms = captured_at.elapsed_ms
@@ -17620,8 +17741,6 @@ def main(argv=None, *, _dpi_context_active=False):
                             "A newer authorized frame is available. Preview its exact pixel bounds before review."
                         )
                     clear_visual_prediction("New authorized frame available. Preview a label or record one example.")
-                    if previous is not None:
-                        previous.close()
                     show(preview_render=preview_render, preview_frame=image,
                          preview_token=expected_generation)
                     if (not preview_running or expected_generation != preview_generation
@@ -17630,12 +17749,35 @@ def main(argv=None, *, _dpi_context_active=False):
                     if visual_alignment_context is not None and visual_project.recorder.state == "recording":
                         bind_visual_alignment_frame()
                     note_local_change_frame_arrived()
+                except Exception as error:
+                    delivery_error = error
+                    _abort_preview_delivery(expected_generation, error)
+                    raise
                 finally:
-                    _close_preview_thumbnail(preview_render)
+                    cleanup_error = None
+                    for kind in ("image", "thumbnail"):
+                        try:
+                            if kind == "image":
+                                if image_owned and image is not None:
+                                    image.close()
+                            else:
+                                _close_preview_thumbnail(preview_render)
+                        except Exception as failure:
+                            if delivery_error is not None:
+                                delivery_error.add_note(f"Preview {kind} cleanup failed ({type(failure).__name__}).")
+                            elif cleanup_error is None:
+                                cleanup_error = failure
+                            else:
+                                cleanup_error.add_note(f"Preview {kind} cleanup failed ({type(failure).__name__}).")
+                    if cleanup_error is not None:
+                        raise cleanup_error
             update_monitor_buttons()
             if preview_running and expected_generation == preview_generation:
                 preview_poll_loop.schedule(lambda: poll_preview(expected_generation))
 
+        except Exception as error:
+            _abort_preview_delivery(expected_generation, error)
+            raise
         finally:
             preview_poll_active = False
 
@@ -17709,9 +17851,15 @@ def main(argv=None, *, _dpi_context_active=False):
             )
             update_monitor_buttons()
             return
-        status.set("Selected-window preview is live at up to four snapshots per second.")
-        update_monitor_buttons()
-        preview_poll_loop.schedule(lambda: poll_preview(token))
+        try:
+            status.set("Selected-window preview is live at up to four snapshots per second.")
+            update_monitor_buttons()
+            if preview_running and token == preview_generation:
+                preview_poll_loop.schedule(lambda: poll_preview(token))
+        except Exception as error:
+            # OpenAI-Codex_SourceCode01: A started worker must not run without polling.
+            _abort_preview_delivery(token, error)
+            raise
 
     def pause_monitoring():
         if not preview_running:
@@ -19198,9 +19346,12 @@ def main(argv=None, *, _dpi_context_active=False):
             return None
 
         explicit_home = source_page == "home" and guide_intent in ("review_examples", "load_model", "imitate_strategy")
+        # OpenAI-Codex_SourceCode05: the embedded Teach link is the only Teach-to-Imitate route.
+        explicit_teach = source_page == "teach" and page == "imitate" and guide_intent is None
         if guide_intent is not None and (not explicit_home or home_learning_route()[1:] != (page, guide_intent)):
             return
-        eligible_page = page in ("teach", "learning_data") or (explicit_home and page == "imitate")
+        eligible_page = (page in ("teach", "learning_data") or (explicit_home and page == "imitate")
+                         or (explicit_teach and not (teach_round_active or teach_round_busy)))
         if eligible_page:
             root._shadowplayer_guide_outcome = "INITIAL_FOCUS_BLOCKED"
 
@@ -19218,6 +19369,7 @@ def main(argv=None, *, _dpi_context_active=False):
         had_owned_focus = eligible_page and owned_focus(initial=True) is not None
         # OpenAI-Codex_SourceCode01: bind the review intent before navigation can change the model.
         intent = (guide_intent if explicit_home else
+                  "imitate_strategy" if explicit_teach and had_owned_focus else
                   "review_examples" if had_owned_focus and review_guide_available() else None)
         if intent == "review_examples":
             review_model, review_rows = model, review_examples
@@ -19289,6 +19441,9 @@ def main(argv=None, *, _dpi_context_active=False):
             def guide_intent_is_current():
                 if explicit_home and home_learning_route()[1:] != (page, intent):
                     return False
+                if explicit_teach:
+                    return (not (teach_round_active or teach_round_busy)
+                            and imitation_strategy.get() in ("PlayStyle", "Temporal"))
                 if intent == "review_examples":
                     return model is review_model and review_examples is review_rows and review_guide_available()
                 return not home_export_guide or not home_export_guide_problem()

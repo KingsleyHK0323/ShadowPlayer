@@ -2741,7 +2741,9 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                 threads.assert_called_once()
 
                 pending.pop()()
-                scan.assert_called_once_with((second,), ("", "all", "name"))
+                scan.assert_called_once_with(
+                    (second,), ("", "all", "name"), cancel_event=panel._tree_refresh.cancel_event,
+                )
                 panel.shell.run_next_timer()
                 self.assertEqual(len(tree.rows) - len(original_paths), 64)
                 self.assertEqual(panel.active_root, first)
@@ -2836,7 +2838,7 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                 workers.append(worker)
                 return worker
 
-            def scan(*_args):
+            def scan(*_args, **_kwargs):
                 entered.set()
                 if not release.wait(5):
                     raise AssertionError("The synthetic root scan was not released")
@@ -2895,7 +2897,7 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                 workers.append(worker)
                 return worker
 
-            def scan(*_args):
+            def scan(*_args, **_kwargs):
                 entered.set()
                 if not release.wait(5):
                     raise AssertionError("The synthetic root scan was not released")
@@ -3062,7 +3064,8 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
             def defer(*, target, args, daemon):
                 self.assertTrue(daemon)
                 self.assertIs(target, workspace_ui._run_tree_scan)
-                self.assertEqual(args[1:], ((root,), ("saved", "json", "size")))
+                self.assertEqual(args[1:3], ((root,), ("saved", "json", "size")))
+                self.assertIs(args[3], panel._tree_refresh.cancel_event)
                 return SimpleNamespace(start=lambda: pending.append(lambda: target(*args)))
 
             entries = (("", workspace.WorkspaceEntry("saved.json", source, False, 2, 0)),) + tuple(
@@ -3086,7 +3089,9 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                 self.assertEqual(tree.get_children(""), old_roots)
 
                 pending.pop()()
-                scan.assert_called_once_with((root,), ("saved", "json", "size"))
+                scan.assert_called_once_with(
+                    (root,), ("saved", "json", "size"), cancel_event=panel._tree_refresh.cancel_event,
+                )
                 for total_new_rows in (64, 128):
                     panel.shell.run_next_timer()
                     self.assertTrue(panel.tree_refresh_in_progress)
@@ -3215,6 +3220,7 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                                  else workspace_ui.language.text("Refreshing workspace…"))
                 panel._record_paths_step.assert_not_called()
 
+    # OpenAI-Codex_SourceCode03
     def test_cancelled_running_refresh_keeps_its_slot_until_the_reader_returns(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -3228,7 +3234,7 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                 workers.append(worker)
                 return worker
 
-            def scan(*_args):
+            def scan(*_args, **_kwargs):
                 entered.set()
                 if not release.wait(5):
                     raise AssertionError("Test did not release the synthetic scan")
@@ -3239,7 +3245,10 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                 self.assertTrue(panel.start_tree_refresh())
                 try:
                     self.assertTrue(entered.wait(5))
+                    job = panel._tree_refresh
+                    self.assertFalse(job.cancel_event.is_set())
                     panel.cancel_tree_refresh()
+                    self.assertTrue(job.cancel_event.is_set())
                     panel.shell.run_next_timer()
                     self.assertTrue(panel.tree_refresh_in_progress)
                     self.assertFalse(panel.start_tree_refresh())

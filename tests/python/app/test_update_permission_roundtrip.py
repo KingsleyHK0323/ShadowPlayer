@@ -130,7 +130,7 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
     def read_permission(self, path):
         return desktop_shell.load_update_permission(path, scope_preview.APP_PREFERENCE_SCHEMA)
 
-    def bind(self, path, root, state):
+    def bind(self, path, root, state, *, language_code="en-US"):
         choice = Mock(get=Mock(return_value=state.permission is True))
         dialog = Mock()
         writer = Mock(wraps=scope_preview.save_app_preferences)
@@ -148,8 +148,8 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
             update_text=desktop_shell.update_text, update_failure_text=desktop_shell.update_failure_text,
             home_panel_mode=mode, home_storage_consent=storage, recent_learning_projects=[],
             language=SimpleNamespace(
-                LANGUAGE_NAMES=languages, current=lambda: "en-US", select=Mock(),
-                text=partial(display_language.text, code="en-US"),
+                LANGUAGE_NAMES=languages, current=lambda: language_code, select=Mock(),
+                text=partial(display_language.text, code=language_code),
             ),
             language_names=languages, display_language_choice=Mock(get=Mock(return_value=languages["en-US"])),
             _display_language_code_for_name=scope_preview._display_language_code_for_name,
@@ -176,14 +176,14 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
             ai_result_views=(ai_detail_text, ai_result_text),
         )
 
-    def start(self, path):
+    def start(self, path, *, language_code="en-US"):
         root = Scheduler()
         state = desktop_shell.UpdatePermissionState(self.read_permission(path))
-        callbacks = self.bind(path, root, state)
+        callbacks = self.bind(path, root, state, language_code=language_code)
         state.attach(desktop_shell.start_update_check(
             root, platform=sys.platform, permission=state.permission,
             on_permission=callbacks.permission, permission_current=state.allowed,
-            language="en-US", can_present=lambda: True,
+            language=language_code, can_present=lambda: True,
         ))
         self.addCleanup(state.stop)
         return root, state, callbacks
@@ -345,6 +345,61 @@ class UpdatePermissionRoundTripTests(unittest.TestCase):
         self.assert_abandoned_remember_prompt(close_root, True)
         self.assert_abandoned_remember_prompt(close_root, False)
         self.assert_abandoned_remember_prompt(close_root, DialogClosedError())
+
+    def test_remember_prompt_explains_both_choices_in_each_language(self):
+        # OpenAI-Codex_SourceCode02: exercise real prompt callbacks without transport.
+        key = "Check GitHub for updates now and each time ShadowPlayer starts? Choose No to keep automatic checks off and skip this check. To check once, select “Check for updates…” on Home."
+        messages = {
+            "en-US": key,
+            "en-GB": key,
+            "zh-HK": "要現在及每次啟動 ShadowPlayer 時，透過 GitHub 檢查更新嗎？選擇「否」會略過本次檢查並關閉自動檢查。如只想檢查一次，請在首頁選擇「檢查更新…」。",
+            "zh-TW": "要現在及每次啟動 ShadowPlayer 時，透過 GitHub 檢查更新嗎？選擇「否」會略過本次檢查並關閉自動檢查。若只想檢查一次，請在首頁選擇「檢查更新…」。",
+            "zh-CN": "要现在及每次启动 ShadowPlayer 时通过 GitHub 检查更新吗？选择“否”会跳过本次检查并关闭自动检查。如果只想检查一次，请在首页选择“检查更新…”。",
+        }
+        for code, message in messages.items():
+            for remember in (False, True):
+                with self.subTest(language=code, remember=remember):
+                    path = self.profile_path()
+                    self.prompt.reset_mock()
+                    self.service.reset_mock()
+                    self.prompt.side_effect = [True, remember]
+                    root, state, _callbacks = self.start(path, language_code=code)
+                    root.step()
+                    self.assertEqual(desktop_shell.update_text(key, code), message)
+                    first_message = (
+                        update_ui.translate("Allow automatic GitHub release checks at startup? Change this in Settings.", code)
+                        + "\n" + update_ui.translate("GitHub will receive a request. No account token is sent.", code)
+                    )
+                    self.assertEqual([call.args[1] for call in self.prompt.call_args_list],
+                                     [first_message, message])
+                    self.assertTrue(all(call.kwargs["default"] == "no"
+                                        for call in self.prompt.call_args_list))
+                    self.assertIs(self.read_permission(path), remember)
+                    self.assertIs(state.allowed(), remember)
+                    self.assertEqual(len(self.work), int(remember))
+                    self.service.check.assert_not_called()
+                    if remember:
+                        self.work.pop()()
+                        self.service.check.assert_called_once()
+                        self.assertIs(self.service.check.call_args.kwargs["consent"], True)
+                        root.step()
+                    self.assertFalse(root.pending)
+                    self.assertFalse(self.work)
+                    state.stop()
+
+    def test_declining_initial_prompt_never_checks(self):
+        # OpenAI-Codex_SourceCode02
+        path = self.profile_path()
+        self.prompt.return_value = False
+        root, state, _callbacks = self.start(path)
+        root.step()
+        self.prompt.assert_called_once()
+        self.assertEqual(self.prompt.call_args.kwargs["default"], "no")
+        self.assertIs(self.read_permission(path), False)
+        self.assertFalse(state.allowed())
+        self.assertFalse(root.pending)
+        self.assertFalse(self.work)
+        self.service.check.assert_not_called()
 
     def test_refusing_to_remember_never_starts_or_restores_permission(self):
         path = self.profile_path()

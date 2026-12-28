@@ -2596,12 +2596,13 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         )
 
         workspace = learning_workspace_ui.workspace
-        real_iterdir = Path.iterdir
+        # OpenAI-Codex_SourceCode03: Fail only the workspace enumeration boundary.
+        real_scan_directory = workspace._scan_directory
 
         def fail_synthetic_root_listing(directory):
             if directory == root_a:
                 raise OSError("synthetic_root_scan_detail")
-            return real_iterdir(directory)
+            return real_scan_directory(directory)
 
         original_scope = panel.scope_var.get()
         # The open Steps tab has its own Refresh action under the same workspace shell.
@@ -2609,7 +2610,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
         scope_refresh = find_button(panel.path_entry.master, "Refresh", stage="workspace_scan_refresh")
         panel.scope_var.set("All open roots")
         try:
-            with patch.object(Path, "iterdir", fail_synthetic_root_listing):
+            with patch.object(workspace, "_scan_directory", fail_synthetic_root_listing):
                 try:
                     workspace.scan_workspace(root_a)
                 except workspace.WorkspaceError as error:

@@ -6047,6 +6047,82 @@ class ScopeTests(unittest.TestCase):
         self.assertIs(env["training_guide_focus_target"]("learning_data", source_page="home", intent="load_model"),
                       env["learning_load_button"])
 
+    def test_teach_open_imitate_reveals_current_strategy_without_starting(self):
+        # OpenAI-Codex_SourceCode05: only the explicit Teach link may hand off focus.
+        import tkinter as tk
+        from types import SimpleNamespace
+
+        source = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(source.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = {"training_guide_focus_target", "follow_training_guide"}
+        callbacks = [node for node in main.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        self.assertEqual({node.name for node in callbacks}, names)
+        root = Mock(name="root")
+        root.winfo_viewable.return_value = 1
+        root.grab_current.return_value = None
+        root.tk.splitlist.return_value = (str(root),)
+        nav, toggle, source_focus = Mock(), Mock(), Mock()
+        for control in (nav, toggle, source_focus):
+            control.winfo_toplevel.return_value = root
+            control.winfo_viewable.return_value = 1
+        playstyle, temporal = Mock(), Mock()
+        for control in (playstyle, temporal):
+            control.winfo_toplevel.return_value = root
+            control.winfo_exists.return_value = 1
+            control.winfo_class.return_value = "TRadiobutton"
+            control.instate.return_value = True
+        viewport, schedule, policy_reveal = Mock(), Mock(), Mock()
+        shell = SimpleNamespace(nav_buttons={"imitate": nav}, _nav_toggle=toggle, _nav_visible=True,
+                                _scroll_pages={"imitate": viewport})
+        selected = ["PlayStyle"]
+        env = dict(vars(scope_module), root=root, tk=tk, desktop_shell=shell,
+                   frame_search_shutdown=False, close_confirmation_active=[False], numeric_selection_epoch=[0],
+                   _schedule_training_guide_focus=schedule, reveal_source_policy_focus=policy_reveal,
+                   teach_round_active=False, teach_round_busy=False, teach_round_revision=1, teach_round_serial=1,
+                   model=SimpleNamespace(sample_count=12, ready=True), pending_teach_outcome=None,
+                   temporal_runtime_policy=object(), imitation_strategy=SimpleNamespace(get=lambda: selected[0]),
+                   playstyle_strategy_button=playstyle, temporal_strategy_button=temporal,
+                   language=SimpleNamespace(current=lambda: "en-US"))
+        exec(compile(ast.Module(body=callbacks, type_ignores=[]), str(source), "exec"), env)
+        for strategy, target in (("PlayStyle", playstyle), ("Temporal", temporal)):
+            with self.subTest(strategy=strategy):
+                selected[0] = strategy
+                schedule.reset_mock()
+                viewport.reset_mock()
+                policy_reveal.reset_mock()
+                env.update(active_page="teach", frame_search_page_revision=4)
+                root.focus_displayof.return_value = source_focus
+
+                def navigate():
+                    env.update(active_page="imitate", frame_search_page_revision=5)
+                    root.focus_displayof.return_value = nav
+
+                env["follow_training_guide"]("teach", "imitate", navigate=navigate)
+                schedule.assert_called_once()
+                args, kwargs = schedule.call_args
+                self.assertIs(args[1], target)
+                self.assertTrue(kwargs["is_current"]())
+                kwargs["reveal"](target, current=kwargs["is_current"])
+                viewport.reveal.assert_called_once_with(target)
+                policy_reveal.assert_called_once_with(None, focused=target)
+                selected[0] = "Temporal" if strategy == "PlayStyle" else "PlayStyle"
+                self.assertFalse(kwargs["is_current"]())
+                selected[0] = strategy
+                root.grab_current.return_value = object()
+                self.assertFalse(kwargs["is_current"]())
+                root.grab_current.return_value = None
+                target.invoke.assert_not_called()
+                target.focus_set.assert_not_called()
+
+        # Ordinary page navigation and an active Teach round must not schedule a handoff.
+        for source_page, busy in (("imitate", False), ("teach", True)):
+            schedule.reset_mock()
+            env.update(active_page=source_page, frame_search_page_revision=4, teach_round_active=busy)
+            root.focus_displayof.return_value = source_focus
+            env["follow_training_guide"](source_page, "imitate", navigate=navigate)
+            schedule.assert_not_called()
+
     def test_home_explicit_guide_revalidates_focus_without_invoking_controls(self):
         # OpenAI-Codex_SourceCode05: exercise the real handoff with synthetic Tk ownership.
         import tkinter as tk
@@ -16307,6 +16383,82 @@ class PreviewThumbnailOwnershipTests(unittest.TestCase):
                 self.assertEqual(frame.getpixel((0, 0)), (255, 0, 0))
             finally:
                 thumbnail.close()
+
+    def test_thumbnail_matches_independent_pillow_reference(self):
+        # OpenAI-Codex_SourceCode05: compare the display copy with the original Pillow path.
+        from PIL import Image, ImageDraw
+
+        cases = (
+            ("RGB", (79, 53), (31, 25), False, False),
+            ("RGB", (80, 41), (35, 19), True, False),
+            ("RGBA", (61, 47), (29, 21), True, False),
+            ("RGBA", (17, 13), (80, 60), False, True),
+            ("RGB", (43, 91), (31, 20), False, True),
+            ("RGB", (1, 119), (8, 23), False, False),
+            ("RGB", (121, 1), (23, 8), False, False),
+            ("RGB", (8, 5), (4, 4), False, False),
+            ("RGB", (257, 193), (31, 24), False, False),
+        )
+        alpha_values = (0, 1, 127, 128, 254, 255)
+        for mode, size, viewport, masked, metadata in cases:
+            with self.subTest(mode=mode, size=size, viewport=viewport, masked=masked, metadata=metadata):
+                width, height = size
+                pixels = bytes(
+                    channel
+                    for y in range(height) for x in range(width)
+                    for channel in (
+                        ((x * 29 + y * 13) % 256, (x * 7 + y * 31) % 256, (x * 19 + y * 3) % 256)
+                        + ((alpha_values[(x + 3 * y) % len(alpha_values)],) if mode == "RGBA" else ())
+                    )
+                )
+                frame = Image.frombytes(mode, size, pixels)
+                try:
+                    if masked:
+                        draw = ImageDraw.Draw(frame)
+                        draw.rectangle((0, 0, width // 2, height // 2), fill="black")
+                        draw.rectangle((width // 3, height // 3, width - 1, height - 1), fill="black")
+                    if metadata:
+                        frame.info["synthetic"] = b"thumbnail metadata"
+                    before_pixels, before_info = frame.tobytes(), frame.info.copy()
+                    with frame.copy() as reference:
+                        reference.thumbnail(viewport, Image.Resampling.LANCZOS)
+                        expected_size, expected_mode = reference.size, reference.mode
+                        expected_pixels = reference.tobytes()
+                    thumbnail = scope_module._make_preview_thumbnail(frame, viewport)
+                    try:
+                        self.assertIsNot(thumbnail, frame)
+                        self.assertEqual((thumbnail.size, thumbnail.mode), (expected_size, expected_mode))
+                        self.assertEqual(thumbnail.tobytes(), expected_pixels)
+                        self.assertEqual((frame.size, frame.mode), (size, mode))
+                        self.assertEqual(frame.tobytes(), before_pixels)
+                        self.assertEqual(frame.info, before_info)
+                        frame.close()
+                        frame = None
+                        self.assertEqual(thumbnail.tobytes(), expected_pixels)
+                    finally:
+                        thumbnail.close()
+                finally:
+                    if frame is not None:
+                        frame.close()
+
+    def test_resized_rgb_preview_does_not_copy_the_full_source(self):
+        # OpenAI-Codex_SourceCode05: monitor only this in-memory capture instance.
+        from PIL import Image, ImageDraw
+
+        with Image.new("RGB", (800, 400), "navy") as frame:
+            draw = ImageDraw.Draw(frame)
+            draw.rectangle((0, 0, 399, 199), fill="orange")
+            draw.line((0, 399, 799, 0), fill="white", width=5)
+            before = frame.tobytes()
+            with patch.object(frame, "copy", side_effect=AssertionError("Full source copy")) as source_copy:
+                thumbnail = scope_module._make_preview_thumbnail(frame, (320, 180))
+                source_copy.assert_not_called()
+            try:
+                self.assertEqual((thumbnail.size, thumbnail.mode), ((320, 160), "RGB"))
+                self.assertIsNot(thumbnail, frame)
+            finally:
+                thumbnail.close()
+            self.assertEqual(frame.tobytes(), before)
 
     def test_replaced_stale_and_failed_entries_close_both_images(self):
         results, lock, stop, thumbnails = Queue(maxsize=1), Lock(), Event(), {}

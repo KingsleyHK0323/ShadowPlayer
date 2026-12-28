@@ -2150,6 +2150,8 @@ try {
     }
 
     $currentStep = 'artifact install'
+    $installWatch = $null
+    $installMs = 'unavailable'
     if ($Kind -eq 'exe') {
         $expectedSetupSource = switch ($Scenario) {
             'fresh' { 'FRESH' }
@@ -2197,6 +2199,9 @@ try {
                 }
                 $currentStep = 'artifact install'
             }
+            if ($Scenario -ceq 'fresh') {
+                try { $installWatch = [Diagnostics.Stopwatch]::StartNew() } catch { }
+            }
             if (-not $process.Start()) { throw 'Setup EXE process did not start' }
             $evidenceBuffer = [byte[]]::new(64)
             $evidenceRead = $null
@@ -2212,6 +2217,12 @@ try {
                 throw 'Setup EXE timed out after 180 seconds'
             }
 
+            if ($null -ne $installWatch) {
+                try {
+                    $installWatch.Stop()
+                    $installMs = $installWatch.ElapsedMilliseconds.ToString([Globalization.CultureInfo]::InvariantCulture)
+                } catch { }
+            }
             $installReturnCode = [int]$process.ExitCode
             if ($installReturnCode -in @(0,3010) -and $null -ne $evidenceRead) {
                 $setupSourceEvidenceVerified = Test-HostedSetupSourceEvidence -OutputStream $evidenceStream `
@@ -2230,7 +2241,16 @@ try {
         }
     }
     else {
+        if ($Scenario -ceq 'fresh') {
+            try { $installWatch = [Diagnostics.Stopwatch]::StartNew() } catch { }
+        }
         $installReturnCode = Get-InstallerReturnCode -Executable $msiexecPath -Arguments @('/i',$msiPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$logPath) -WorkingDirectory $runnerTemp
+        if ($null -ne $installWatch) {
+            try {
+                $installWatch.Stop()
+                $installMs = $installWatch.ElapsedMilliseconds.ToString([Globalization.CultureInfo]::InvariantCulture)
+            } catch { }
+        }
     }
     $stateAfterInstall = Get-ProductState -ProductCode $productCode
     if ($stateAfterInstall -ne -1) { $installedByThisTest = $true }
@@ -2314,6 +2334,27 @@ try {
     $currentStep = 'MSI payload extraction'
     $payloadMap = @(Get-InstalledPayloadMapFromMsi -MsiPath $msiPath -TemporaryRoot $runnerTemp)
     Assert-InstalledPayloadMatchesMsi -InstallRoot $installRoot -PayloadMap $payloadMap
+    # OpenAI-Codex_SourceCode03: use only the successfully verified MSI file map.
+    $artifactBytes = 'unavailable'
+    $payloadFiles = 'unavailable'
+    $payloadBytes = 'unavailable'
+    if ($Scenario -ceq 'fresh') {
+        try {
+            $sampleName = if ($Kind -eq 'exe') { $setupName } else { $msiName }
+            $sampleArtifacts = @($artifactItems | Where-Object { $_.Name -ceq $sampleName })
+            if ($sampleArtifacts.Count -eq 1) {
+                $artifactBytes = ([long]$sampleArtifacts[0].Length).ToString([Globalization.CultureInfo]::InvariantCulture)
+            }
+        } catch { }
+        try {
+            if ($payloadMap.Count -gt 0) {
+                $payloadFiles = ([long]$payloadMap.Count).ToString([Globalization.CultureInfo]::InvariantCulture)
+                $totalBytes = [long]0
+                foreach ($payloadEntry in $payloadMap) { $totalBytes += [long]$payloadEntry.Size }
+                $payloadBytes = ([long]$totalBytes).ToString([Globalization.CultureInfo]::InvariantCulture)
+            }
+        } catch { }
+    }
     $currentStep = 'Start Menu shortcut check'
     Assert-Shortcut -ShortcutPath $shortcutPath -ExpectedTarget $guiPath -ExpectedDescription 'ShadowPlayer'
 
@@ -2454,3 +2495,6 @@ if ($isSetupUpgradeScenario -and $legacyCachePresent) { Write-Output 'SHADOWPLAY
 Write-Host ("SHADOWPLAYER_HOSTED_IDENTITY_OK kind={0} scenario={1}" -f $Kind.ToLowerInvariant(),$Scenario.ToLowerInvariant())
 Write-Output ("Hosted {0} {1} install, self-check, first-run UI Cancel-close, and identity-scoped uninstall passed (installer return code {2})." -f $Kind,$Scenario,$installReturnCode)
 if ($Scenario -ceq 'fresh') { Write-Output $script:installedHomeSample }
+if ($Scenario -ceq 'fresh') {
+    Write-Output ('INSTALL_PAYLOAD_SAMPLE kind={0} artifact_bytes={1} files={2} payload_bytes={3} install_ms={4}' -f $Kind.ToLowerInvariant(),$artifactBytes,$payloadFiles,$payloadBytes,$installMs)
+}

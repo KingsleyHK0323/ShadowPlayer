@@ -4,7 +4,7 @@ from copy import deepcopy
 import ast
 from pathlib import Path
 from queue import Empty
-from threading import Lock
+from threading import Event, Lock
 from types import SimpleNamespace
 import sys
 import tkinter as tk
@@ -81,9 +81,14 @@ class _Root:
 class _PollLoop:
     def __init__(self):
         self.callbacks = []
+        self.cancel_calls = 0
 
     def schedule(self, callback):
         self.callbacks.append(callback)
+
+    def cancel(self):
+        self.cancel_calls += 1
+        self.callbacks.clear()
 
 
 class _Epoch:
@@ -330,7 +335,10 @@ class _UIHarness:
         "cancel_signal_analysis",
         "invalidate_analysis",
         "update_preview_display_size",
+        "_abort_preview_delivery",
+        "discard_preview_results",
         "poll_preview",
+        "start_monitoring",
         "pause_monitoring",
         "finish_ai_request",
         "expire_ai_review",
@@ -340,6 +348,7 @@ class _UIHarness:
     def __init__(self):
         self.root = _Root()
         self.poll_loop = _PollLoop()
+        self.thread_factory = unittest.mock.Mock()
         self.preview_results = _PreviewResults()
         self.digit_strip_panel = _DigitStripPanel()
         self.scene_opt_in = _Variable(True)
@@ -391,6 +400,16 @@ class _UIHarness:
         self.base_globals = {
             "Empty": Empty,
             "_close_preview_thumbnail": scope_preview_module._close_preview_thumbnail,
+            "_close_preview_entry": scope_preview_module._close_preview_entry,
+            "close_region_delivery_image": lambda image: image.close(),
+            "stop_visual_teaching": lambda **_kwargs: None,
+            "stop_active_practice": unittest.mock.Mock(),
+            "invalidate_screen_review": unittest.mock.Mock(),
+            "cancel_bar_measurement_gesture": lambda: None,
+            "monitor_frames": lambda *_args: None,
+            "Thread": self.thread_factory,
+            "Event": Event,
+            "isfinite": scope_preview_module.isfinite,
             "PreviewCaptureStamp": scope_preview_module.PreviewCaptureStamp,
             "ScopeMaskIntersectionError": scope_reading.ScopeMaskIntersectionError,
             "review_scope_reading_scene": scope_reading.review_scope_reading_scene,
@@ -428,6 +447,9 @@ class _UIHarness:
             "note_local_change_frame_arrived": lambda: None,
             "show": lambda **_kwargs: None,
             "preview_lock": Lock(),
+            "preview_stop_event": Event(),
+            "region_delivery_images": {},
+            "visual_teach_consent": _Variable(True),
             "preview_display_size": [None],
             "preview_thumbnails": {},
             "preview_poll_active": False,
@@ -442,7 +464,8 @@ class _UIHarness:
             "visual_scope_mode": "selected_window",
             "mask_mode": False,
             "canvas": SimpleNamespace(winfo_viewable=lambda: 1,
-                                      winfo_width=lambda: 328, winfo_height=lambda: 188),
+                                      winfo_width=lambda: 328, winfo_height=lambda: 188,
+                                      delete=lambda *_args: None),
             "ai_config": self.config,
             "api": object(),
             "target": target,
@@ -473,6 +496,18 @@ class _UIHarness:
             "visual_project": SimpleNamespace(recorder=SimpleNamespace(state="idle")),
             "_callback_state": {
                 "signal_analysis_job": None,
+                "reading_baseline": None,
+                "reading_baseline_scope": None,
+                "reading_baseline_frame_id": None,
+                "reading_baseline_captured_at_ms": None,
+                "numeric_selection_epoch": [0],
+                "bar_measurement_generation": 0,
+                "visual_scope_time_origin": 1.0,
+                "one_direction_action_panel": None,
+                "bar_measurement_state": SimpleNamespace(clear_current_values=lambda: None),
+                "bar_roles_confirmed": _Variable(False),
+                "bar_sample_text": _Variable(""),
+                "bar_measurement_status": _Variable(""),
                 "frame": initial_frame,
                 "photo": None,
                 "frame_timestamp": "capture-10",
@@ -526,6 +561,7 @@ class _UIHarness:
             return self.callbacks["clear_scene_history"]()
 
         clear_hook["callback"] = clear_with_reason
+        self.clear_hook = clear_hook
         stop_hook["callback"] = lambda **_kwargs: self.set_state(preview_running=False)
         self.base_globals.pop("_callback_state", None)
 
@@ -663,6 +699,277 @@ class SceneHistoryCallbackTests(unittest.TestCase):
         self.assertEqual(thumbnail.close_calls, 1)
         self.assertFalse(harness.state["preview_poll_active"])
         self.assertEqual(harness.state["preview_thumbnails"], {})
+
+    def test_poll_preview_failure_revokes_current_scope_and_drains_late_frames(self):
+        # OpenAI-Codex_SourceCode01: A failed render must stop its own generation.
+        harness = _UIHarness()
+        old = harness.state["frame"]
+        stop = harness.state["preview_stop_event"]
+        image, thumbnail = _Image("incoming"), _Image("thumbnail")
+        late, late_thumbnail = _Image("late"), _Image("late thumbnail")
+        harness.state["preview_thumbnails"][id(image)] = (thumbnail, (320, 180))
+        harness.state["preview_thumbnails"][id(late)] = (late_thumbnail, (320, 180))
+        harness.preview_results.put((
+            12, image, scope_preview_module.PreviewCaptureStamp("synthetic", 2000, 2.0), None,
+        ))
+
+        def fail_render(**_kwargs):
+            harness.preview_results.put((
+                12, late, scope_preview_module.PreviewCaptureStamp("synthetic", 2001, 2.001), None,
+            ))
+            raise RuntimeError("render failed")
+
+        harness.set_state(show=fail_render)
+        with self.assertRaisesRegex(RuntimeError, "render failed"):
+            harness.callbacks["poll_preview"](12)
+        self.assertTrue(stop.is_set())
+        self.assertFalse(harness.state["preview_running"])
+        self.assertEqual(harness.state["preview_generation"], 13)
+        self.assertIsNone(harness.state["target"])
+        self.assertIsNone(harness.state["frame"])
+        self.assertEqual([item.close_calls for item in (old, image, thumbnail, late, late_thumbnail)],
+                         [1, 1, 1, 1, 1])
+        self.assertEqual(harness.state["preview_thumbnails"], {})
+        self.assertEqual(harness.poll_loop.cancel_calls, 1)
+
+    def test_old_render_failure_cannot_revoke_a_reentrant_new_generation(self):
+        harness = _UIHarness()
+        old_stop = harness.state["preview_stop_event"]
+        new_stop = Event()
+        image, thumbnail = _Image("incoming"), _Image("thumbnail")
+        replacement, queued = _Image("replacement"), _Image("new queued")
+        new_target = object()
+        harness.state["preview_thumbnails"][id(image)] = (thumbnail, (320, 180))
+        harness.preview_results.put((
+            12, image, scope_preview_module.PreviewCaptureStamp("synthetic", 2000, 2.0), None,
+        ))
+
+        def replace_then_fail(**_kwargs):
+            old_stop.set()
+            image.close()
+            harness.set_state(preview_generation=13, preview_running=True,
+                              preview_stop_event=new_stop, frame=replacement, target=new_target)
+            harness.preview_results.put((
+                13, queued, scope_preview_module.PreviewCaptureStamp("synthetic", 3000, 3.0), None,
+            ))
+            raise RuntimeError("old render failed")
+
+        harness.set_state(show=replace_then_fail)
+        with self.assertRaisesRegex(RuntimeError, "old render failed"):
+            harness.callbacks["poll_preview"](12)
+        self.assertFalse(new_stop.is_set())
+        self.assertTrue(harness.state["preview_running"])
+        self.assertEqual(harness.state["preview_generation"], 13)
+        self.assertIs(harness.state["frame"], replacement)
+        self.assertIs(harness.state["target"], new_target)
+        self.assertEqual([item.close_calls for item in (image, thumbnail, replacement, queued)],
+                         [1, 1, 0, 0])
+        self.assertEqual(harness.poll_loop.cancel_calls, 0)
+        self.assertEqual(harness.clear_reasons, [])
+
+    def test_delivery_and_cleanup_errors_preserve_the_original_failure(self):
+        harness = _UIHarness()
+        old = harness.state["frame"]
+        stop = harness.state["preview_stop_event"]
+        image, thumbnail = _Image("incoming"), _Image("thumbnail")
+        primary = RuntimeError("original delivery failure")
+
+        def fail_before_transfer(*_args):
+            raise primary
+
+        def fail_close():
+            image.close_calls += 1
+            raise ValueError("image close failed")
+
+        def fail_clear(*_args, **_kwargs):
+            raise LookupError("clear failed")
+
+        image.close = fail_close
+        harness.clear_hook["callback"] = fail_clear
+        harness.set_state(clear_frame_search=fail_before_transfer)
+        harness.state["preview_thumbnails"][id(image)] = (thumbnail, (320, 180))
+        harness.preview_results.put((
+            12, image, scope_preview_module.PreviewCaptureStamp("synthetic", 2000, 2.0), None,
+        ))
+        with self.assertRaisesRegex(RuntimeError, "original delivery failure") as caught:
+            harness.callbacks["poll_preview"](12)
+        self.assertIs(caught.exception, primary)
+        self.assertTrue(any("ValueError" in note for note in primary.__notes__))
+        self.assertTrue(any("LookupError" in note for note in primary.__notes__))
+        self.assertTrue(stop.is_set())
+        self.assertFalse(harness.state["preview_running"])
+        self.assertIsNone(harness.state["target"])
+        self.assertIsNone(harness.state["frame"])
+        self.assertEqual([item.close_calls for item in (old, image, thumbnail)], [1, 1, 1])
+        self.assertFalse(harness.state["vision_scope_reviewed"].get())
+
+    def test_failed_queue_cleanup_continues_and_incomplete_clear_revokes_consent(self):
+        # OpenAI-Codex_SourceCode01: A failed close must not strand later queued frames.
+        harness = _UIHarness()
+        bad, good = _Image("bad"), _Image("good")
+        thumbnail = _Image("bad thumbnail")
+        incoming = _Image("incoming")
+        deleted = []
+        harness.base_globals["canvas"].delete = deleted.append
+        harness.clear_hook["callback"] = lambda *_args, **_kwargs: False
+
+        def fail_close():
+            bad.close_calls += 1
+            raise ValueError("queued close failed")
+
+        def fail_render(**_kwargs):
+            for image in (bad, good):
+                harness.preview_results.put((
+                    12, image, scope_preview_module.PreviewCaptureStamp("synthetic", 2001, 2.001), None,
+                ))
+            raise RuntimeError("render failed")
+
+        bad.close = fail_close
+        harness.state["preview_thumbnails"][id(bad)] = (thumbnail, (320, 180))
+        harness.preview_results.put((
+            12, incoming, scope_preview_module.PreviewCaptureStamp("synthetic", 2000, 2.0), None,
+        ))
+        harness.set_state(show=fail_render)
+        with self.assertRaisesRegex(RuntimeError, "render failed") as caught:
+            harness.callbacks["poll_preview"](12)
+        self.assertEqual([item.close_calls for item in (bad, good, thumbnail, incoming)], [1, 1, 1, 1])
+        self.assertTrue(any("ValueError" in note for note in caught.exception.__notes__))
+        self.assertFalse(harness.state["vision_scope_reviewed"].get())
+        self.assertIn("all", deleted)
+        self.assertFalse(harness.state["preview_running"])
+
+    def test_started_preview_revokes_on_initial_ui_or_schedule_failure(self):
+        # OpenAI-Codex_SourceCode01: No real worker is started by this fixture.
+        for failure in ("status", "buttons", "schedule"):
+            with self.subTest(failure=failure):
+                harness = _UIHarness()
+                harness.set_state(preview_running=False, preview_stop_event=None)
+                primary = RuntimeError(failure)
+                original_set = harness.status.set
+
+                def set_status(value):
+                    if failure == "status":
+                        raise primary
+                    original_set(value)
+
+                def update_buttons():
+                    if failure == "buttons":
+                        raise primary
+
+                harness.status.set = set_status
+                harness.set_state(update_monitor_buttons=update_buttons)
+                if failure == "schedule":
+                    harness.poll_loop.schedule = unittest.mock.Mock(side_effect=primary)
+                with self.assertRaises(RuntimeError) as caught:
+                    harness.callbacks["start_monitoring"]()
+                self.assertIs(caught.exception, primary)
+                harness.thread_factory.return_value.start.assert_called_once_with()
+                stop = harness.thread_factory.call_args.kwargs["args"][-1]
+                self.assertTrue(stop.is_set())
+                self.assertFalse(harness.state["preview_running"])
+                self.assertIsNone(harness.state["target"])
+
+    def test_preview_pending_schedule_false_keeps_started_worker(self):
+        harness = _UIHarness()
+        harness.set_state(preview_running=False, preview_stop_event=None)
+        harness.poll_loop.schedule = unittest.mock.Mock(return_value=False)
+        harness.callbacks["start_monitoring"]()
+        self.assertTrue(harness.state["preview_running"])
+        self.assertFalse(harness.state["preview_stop_event"].is_set())
+        harness.thread_factory.return_value.start.assert_called_once_with()
+
+    def test_reentrant_schedule_failure_keeps_outer_guard_and_new_generation(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                harness = _UIHarness()
+                old_stop = harness.state["preview_stop_event"]
+                new_stop = Event()
+                new_target, new_frame = object(), _Image("new")
+                primary = RuntimeError("reentrant schedule failed")
+                harness.set_state(preview_poll_active=True)
+
+                def fail_schedule(_callback):
+                    if replace:
+                        old_stop.set()
+                        harness.set_state(preview_generation=13, preview_running=True,
+                                          preview_stop_event=new_stop, target=new_target, frame=new_frame)
+                    raise primary
+
+                harness.poll_loop.schedule = fail_schedule
+                with self.assertRaises(RuntimeError) as caught:
+                    harness.callbacks["poll_preview"](12)
+                self.assertIs(caught.exception, primary)
+                self.assertTrue(harness.state["preview_poll_active"])
+                self.assertFalse(new_stop.is_set())
+                if replace:
+                    self.assertTrue(harness.state["preview_running"])
+                    self.assertIs(harness.state["target"], new_target)
+                    self.assertIs(harness.state["frame"], new_frame)
+                    self.assertEqual(new_frame.close_calls, 0)
+                else:
+                    self.assertTrue(old_stop.is_set())
+                    self.assertFalse(harness.state["preview_running"])
+
+    def test_abort_releases_baseline_before_failing_clear_and_independent_cleanup(self):
+        harness = _UIHarness()
+        frame = harness.state["frame"]
+        baseline = _Image("old authorized baseline")
+        harness.set_state(reading_baseline=baseline, reading_baseline_scope=(7, "old"),
+                          reading_baseline_frame_id=10, reading_baseline_captured_at_ms=1000,
+                          reading_baseline_revision=4)
+        def fail_baseline_close():
+            baseline.close_calls += 1
+            raise OSError("baseline close failed")
+
+        baseline.close = fail_baseline_close
+        primary = RuntimeError("delivery failed")
+        practice_stop = unittest.mock.Mock()
+        review_clear = unittest.mock.Mock(side_effect=ValueError("review cleanup failed"))
+        harness.set_state(stop_active_practice=practice_stop, invalidate_screen_review=review_clear)
+
+        def fail_clear(*_args, **_kwargs):
+            self.assertIsNone(harness.state["reading_baseline"])
+            raise LookupError("numeric cleanup failed")
+
+        harness.clear_hook["callback"] = fail_clear
+        harness.callbacks["_abort_preview_delivery"](12, primary)
+        self.assertEqual((frame.close_calls, baseline.close_calls), (1, 1))
+        self.assertIsNone(harness.state["reading_baseline_scope"])
+        self.assertIsNone(harness.state["reading_baseline_frame_id"])
+        self.assertIsNone(harness.state["reading_baseline_captured_at_ms"])
+        self.assertEqual(harness.state["reading_baseline_revision"], 5)
+        practice_stop.assert_called_once_with("page", close_window=True)
+        review_clear.assert_called_once()
+        self.assertFalse(harness.vision_consent.get())
+        self.assertTrue(any("OSError" in note for note in primary.__notes__))
+        self.assertTrue(any("LookupError" in note for note in primary.__notes__))
+        self.assertTrue(any("ValueError" in note for note in primary.__notes__))
+
+    def test_abort_does_not_clear_reentrant_new_baseline_or_authorization(self):
+        harness = _UIHarness()
+        old_frame = harness.state["frame"]
+        harness.set_state(reading_baseline=old_frame, reading_baseline_scope=(7, "old"))
+        new_frame, new_baseline, new_target = _Image("new frame"), _Image("new baseline"), object()
+        primary = RuntimeError("delivery failed")
+        practice_stop = unittest.mock.Mock()
+        review_clear = unittest.mock.Mock()
+        harness.set_state(stop_active_practice=practice_stop, invalidate_screen_review=review_clear)
+
+        def replace_then_fail(*_args, **_kwargs):
+            harness.set_state(preview_generation=14, preview_running=True, target=new_target,
+                              frame=new_frame, reading_baseline=new_baseline,
+                              reading_baseline_scope=(9, "new"), visual_scope_mode="selected_window")
+            raise LookupError("old clear failed")
+
+        harness.clear_hook["callback"] = replace_then_fail
+        harness.callbacks["_abort_preview_delivery"](12, primary)
+        self.assertEqual(old_frame.close_calls, 1)
+        self.assertEqual((new_frame.close_calls, new_baseline.close_calls), (0, 0))
+        self.assertIs(harness.state["reading_baseline"], new_baseline)
+        self.assertIs(harness.state["target"], new_target)
+        self.assertTrue(harness.state["preview_running"])
+        practice_stop.assert_not_called()
+        review_clear.assert_not_called()
 
     def test_poll_preview_keeps_opted_in_baseline_for_the_next_confirmed_read(self):
         harness = _UIHarness()

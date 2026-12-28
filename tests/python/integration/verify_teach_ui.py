@@ -1418,8 +1418,71 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
             open_button = _page_button(
                 root, "Teach · Signal Catch", "Open Imitate", stage, "OPEN_IMITATE",
             )
-            open_button.invoke()
-            root.update_idletasks()
+            teach = state["controllers"].get("Teach")
+            _check(teach is not None, stage, "TEACH_CONTROLLER_MISSING")
+            policy = teach.policy
+            recorded, trained = tuple(policy.recorded_samples()), tuple(policy.trained_samples())
+            dialogs = {item for item in root.winfo_children() if item.winfo_toplevel() is item}
+            _check(root.grab_current() is None, stage, "OPEN_IMITATE_DIALOG_ALREADY_OPEN")
+            from unittest.mock import patch
+            from shadowplayer_worker.practice.visual_play import EmbeddedPlayController
+
+            # OpenAI-Codex_SourceCode05: observe the existing handoff without moving focus.
+            with patch.object(EmbeddedPlayController, "start", autospec=True, return_value=False) as start_round:
+                open_button.invoke()
+                root.update_idletasks()
+                deadline = min(state["deadline"], state["overall_deadline"], time.monotonic() + 0.5)
+                ready = tk.BooleanVar(master=root, value=False)
+                timer = None
+
+                def selected_strategy():
+                    focused = root.focus_displayof()
+                    if (focused is not None and focused.winfo_toplevel() is root
+                            and focused.winfo_class() == "TRadiobutton"
+                            and focused.instate(("selected", "!disabled"))
+                            and str(focused.cget("text")) == "PlayStyle (position model)"
+                            and _reachable_in_root(root, focused)):
+                        return focused
+                    return None
+
+                def observe_strategy():
+                    nonlocal timer
+                    timer = None
+                    if (selected_strategy() is not None or time.monotonic() >= deadline
+                            or state["failure"] is not None):
+                        ready.set(True)
+                    else:
+                        timer = root.after(POLL_INTERVAL_MS, observe_strategy)
+
+                def stop_on_destroy(event):
+                    if event.widget is root:
+                        ready.set(True)
+
+                binding = root.bind("<Destroy>", stop_on_destroy, add="+")
+                try:
+                    if selected_strategy() is None and time.monotonic() < deadline:
+                        timer = root.after(0, observe_strategy)
+                        root.wait_variable(ready)
+                finally:
+                    if timer is not None:
+                        try:
+                            root.after_cancel(timer)
+                        except tk.TclError:
+                            pass
+                    try:
+                        root.unbind("<Destroy>", binding)
+                    except tk.TclError:
+                        pass
+                    del observe_strategy
+                _check(time.monotonic() < deadline and selected_strategy() is not None,
+                       stage, "OPEN_IMITATE_STRATEGY_FOCUS")
+                _check(not start_round.called and root.grab_current() is None
+                       and {item for item in root.winfo_children() if item.winfo_toplevel() is item} == dialogs,
+                       stage, "OPEN_IMITATE_STARTED_ACTIVITY")
+                imitate = state["controllers"].get("Imitation")
+                _check(imitate is not None and imitate.policy is policy and teach.policy is policy
+                       and tuple(policy.recorded_samples()) == recorded and tuple(policy.trained_samples()) == trained,
+                       stage, "OPEN_IMITATE_CHANGED_MODEL")
         _require_active_navigation(root, "Imitate", stage, "IMITATE_PAGE")
         page = _page(root, "Imitate · Signal Catch", stage)
         imitate_controller = state["controllers"].get("Imitation")

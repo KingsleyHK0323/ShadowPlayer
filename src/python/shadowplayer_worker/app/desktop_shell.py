@@ -973,11 +973,12 @@ _UPDATE_TEXT = {
     "Remember automatic update checks": (
         "Remember automatic update checks", "記住自動更新檢查", "記住自動更新檢查", "记住自动更新检查",
     ),
-    "Allow and save automatic GitHub release checks for future launches on this device?": (
-        "Allow and save automatic GitHub release checks for future launches on this device?",
-        "允許並在此裝置儲存日後啟動時自動檢查 GitHub 發行版本的設定？",
-        "允許並在此裝置儲存日後啟動時自動檢查 GitHub 發行版本的設定？",
-        "允许并在此设备上保存以后启动时自动检查 GitHub 发布版本的设置？",
+    # OpenAI-Codex_SourceCode02: make both outcomes explicit before consent.
+    "Check GitHub for updates now and each time ShadowPlayer starts? Choose No to keep automatic checks off and skip this check. To check once, select “Check for updates…” on Home.": (
+        "Check GitHub for updates now and each time ShadowPlayer starts? Choose No to keep automatic checks off and skip this check. To check once, select “Check for updates…” on Home.",
+        "要現在及每次啟動 ShadowPlayer 時，透過 GitHub 檢查更新嗎？選擇「否」會略過本次檢查並關閉自動檢查。如只想檢查一次，請在首頁選擇「檢查更新…」。",
+        "要現在及每次啟動 ShadowPlayer 時，透過 GitHub 檢查更新嗎？選擇「否」會略過本次檢查並關閉自動檢查。若只想檢查一次，請在首頁選擇「檢查更新…」。",
+        "要现在及每次启动 ShadowPlayer 时通过 GitHub 检查更新吗？选择“否”会跳过本次检查并关闭自动检查。如果只想检查一次，请在首页选择“检查更新…”。",
     ),
     "Turning off automatic checks stops them now. Turning them on takes effect on the next launch.": (
         "Turning off automatic checks stops them now. Turning them on takes effect on the next launch.",

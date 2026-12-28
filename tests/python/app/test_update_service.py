@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from email.message import Message
+from http.client import HTTPResponse
 from pathlib import Path
 from socket import gaierror
 from ssl import SSLCertVerificationError
@@ -646,6 +647,123 @@ class UpdateServiceTests(unittest.TestCase):
             with self.assertRaises(updates.UpdateError):
                 service.install(verified, consent=True)
             launcher.assert_not_called()
+
+    @staticmethod
+    def native_response(data):
+        # OpenAI-Codex_SourceCode02: parse a synthetic HTTP response without a socket.
+        wire = f"HTTP/1.1 200 OK\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data
+        sock = SimpleNamespace(makefile=lambda _mode: io.BytesIO(wire))
+        response = HTTPResponse(sock)
+        response.begin()
+        return response
+
+    def test_native_fragmented_responses_cancel_before_collecting_or_writing(self):
+        # OpenAI-Codex_SourceCode02: cancel inside read1, before its chunk is accepted.
+        for phase in ("metadata", "download"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as folder:
+                release, files = fixture()
+                launcher = Mock()
+                service = updates.UpdateService(Transport([release], files), launcher)
+                offer = self.check(service) if phase == "download" else None
+                service.transport = updates.HttpTransport()
+                cancel = updates.UpdateCancellation()
+                calls, responses = [], []
+                writes = Mock()
+                real_fdopen = os.fdopen
+
+                @contextmanager
+                def track_output(*args, **kwargs):
+                    with real_fdopen(*args, **kwargs) as output:
+                        yield SimpleNamespace(fileno=output.fileno, write=writes)
+
+                def open_response(url):
+                    calls.append(url)
+                    data = json.dumps([release]).encode() if url == updates.RELEASES_API else files[url]
+                    response = self.native_response(data)
+                    read1 = response.read1
+
+                    def cancel_after_read(size):
+                        chunk = read1(min(size, 3))
+                        cancel.set()
+                        return chunk
+
+                    response.read1 = Mock(side_effect=cancel_after_read)
+                    response.read = Mock(side_effect=AssertionError("Native read1 was bypassed"))
+                    responses.append(response)
+                    return response
+
+                with patch.object(updates.HttpTransport, "open", side_effect=open_response), \
+                        patch.object(updates.os, "fdopen", side_effect=track_output):
+                    with self.assertRaisesRegex(updates.UpdateError, "Update cancelled"):
+                        if phase == "metadata":
+                            self.check(service, cancel=cancel)
+                        else:
+                            service.download(offer, folder, consent=True, cancel=cancel)
+                self.assertEqual(calls, [updates.RELEASES_API if phase == "metadata" else offer.url])
+                self.assertEqual(len(responses), 1)
+                responses[0].read1.assert_called_once()
+                responses[0].read.assert_not_called()
+                self.assertTrue(responses[0].closed)
+                writes.assert_not_called()
+                self.assertEqual(list(Path(folder).iterdir()), [])
+                self.assertIsNone(service._verified)
+                if phase == "metadata":
+                    self.assertIsNone(service._offer)
+                launcher.assert_not_called()
+
+    def test_native_fragmented_responses_complete_and_verify(self):
+        # OpenAI-Codex_SourceCode02: bounded fragments still produce the exact verified file.
+        release, files = fixture()
+        launcher = Mock()
+        service = updates.UpdateService(updates.HttpTransport(), launcher)
+        calls, responses = [], []
+
+        def open_response(url):
+            calls.append(url)
+            data = json.dumps([release]).encode() if url == updates.RELEASES_API else files[url]
+            response = self.native_response(data)
+            read1 = response.read1
+            response.read1 = Mock(side_effect=lambda size: read1(min(size, 3)))
+            response.read = Mock(side_effect=AssertionError("Native read1 was bypassed"))
+            responses.append(response)
+            return response
+
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(updates.HttpTransport, "open", side_effect=open_response):
+            offer = self.check(service)
+            verified = service.download(offer, folder, consent=True)
+            self.assertEqual(verified.path.read_bytes(), files[offer.url])
+            self.assertEqual(sha(verified.path.read_bytes()), offer.sha256)
+            self.assertEqual(calls[0], updates.RELEASES_API)
+            self.assertEqual(calls[-1], offer.url)
+            self.assertEqual(len(calls), 3)
+        for response in responses:
+            self.assertGreater(response.read1.call_count, 1)
+            response.read.assert_not_called()
+            self.assertTrue(response.closed)
+        launcher.assert_not_called()
+
+    def test_response_reader_preserves_custom_read_and_missing_read1(self):
+        # OpenAI-Codex_SourceCode02: inherited BytesIO.read1 must not bypass an overridden read.
+        reads = []
+
+        class CustomStream(io.BytesIO):
+            def read(self, size=-1):
+                reads.append(size)
+                return super().read(min(size, 2))
+
+        custom = CustomStream(b"abcdef")
+        transport = SimpleNamespace(open=lambda _url: custom)
+        self.assertEqual(updates._read(transport, updates.RELEASES_API, 6, lambda: False), b"abcdef")
+        self.assertGreater(len(reads), 1)
+        self.assertTrue(custom.closed)
+
+        native = self.native_response(b"abcdef")
+        native.read1 = None
+        with patch.object(updates.HttpTransport, "open", return_value=native):
+            self.assertEqual(updates._read(updates.HttpTransport(), updates.RELEASES_API, 6,
+                                           lambda: False), b"abcdef")
+        self.assertTrue(native.closed)
 
     def test_cancel_during_download_and_existing_file_are_preserved(self):
         service, transport, launcher, _ = self.service()

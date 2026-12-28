@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import difflib
 import hashlib
+from heapq import nsmallest
 import json
 from math import isfinite
 import os
@@ -48,6 +49,11 @@ class WorkspaceError(ValueError):
     """The requested workspace operation is invalid or outside its root."""
 
 
+class WorkspaceScanCancelled(Exception):
+    """A cooperative scan was cancelled before publication."""
+
+
+# OpenAI-Codex_SourceCode03
 class WorkspaceConflict(WorkspaceError):
     """A file changed after it was opened and must not be overwritten."""
 
@@ -2124,6 +2130,31 @@ def _matches_filter(path: Path, is_directory: bool, filter_kind: str) -> bool:
     raise WorkspaceError("Choose a supported workspace filter")
 
 
+def _check_scan_cancelled(is_cancelled):
+    if is_cancelled is not None and is_cancelled():
+        raise WorkspaceScanCancelled()
+
+
+def _scan_directory(folder):
+    # OpenAI-Codex_SourceCode03: Keep enumeration scoped to a closable stream.
+    return os.scandir(folder)
+
+
+def _eligible_scan_children(folder, entries, is_cancelled):
+    iterator = iter(entries)
+    while True:
+        _check_scan_cancelled(is_cancelled)
+        try:
+            entry = next(iterator)
+        except StopIteration:
+            return
+        name = entry.name.casefold()
+        if name in INTERNAL_DIRECTORIES or name.startswith(_STAGING_PREFIXES):
+            continue
+        # Inspect only the name here. Link and path checks remain in scan_workspace.
+        yield folder / entry.name
+
+
 def scan_workspace(
     root: str | os.PathLike[str],
     *,
@@ -2131,6 +2162,7 @@ def scan_workspace(
     filter_kind: str = "all",
     sort_by: str = "name",
     limit: int = MAX_SCAN_ENTRIES,
+    is_cancelled=None,
 ) -> WorkspaceListing:
     """List regular files and folders without following links, bounded by an entry cap."""
     canonical_root = normalize_root(root)
@@ -2148,10 +2180,17 @@ def scan_workspace(
     visited = 0
     truncated = False
     while pending:
+        _check_scan_cancelled(is_cancelled)
         folder = pending.pop()
         try:
             folder = resolve_in_root(canonical_root, folder)
-            children = sorted(folder.iterdir(), key=lambda item: item.name.casefold())
+            # Keep only the sorted prefix needed for the existing global cap.
+            # An individual filesystem call cannot be interrupted.
+            with _scan_directory(folder) as entries:
+                children = nsmallest(
+                    limit - visited + 1, _eligible_scan_children(folder, entries, is_cancelled),
+                    key=lambda item: item.name.casefold(),
+                )
         except (OSError, WorkspaceError):
             # OpenAI-Codex_SourceCode04: An unreadable root is not an empty listing.
             if folder == canonical_root:
@@ -2159,10 +2198,7 @@ def scan_workspace(
             skipped_links += 1
             continue
         for child in children:
-            if child.name.casefold() in INTERNAL_DIRECTORIES:
-                continue
-            if child.name.casefold().startswith(_STAGING_PREFIXES):
-                continue
+            _check_scan_cancelled(is_cancelled)
             visited += 1
             if visited > limit:
                 truncated = True
@@ -2189,6 +2225,7 @@ def scan_workspace(
             entry = WorkspaceEntry(relative, safe_path, is_directory, info.st_size, info.st_mtime_ns)
             candidates[relative] = entry
 
+    _check_scan_cancelled(is_cancelled)
     matching = {
         relative for relative, entry in candidates.items()
         if _matches_filter(entry.path, entry.is_directory, filter_kind)
@@ -2196,6 +2233,7 @@ def scan_workspace(
     }
     included = set(matching)
     for relative in tuple(matching):
+        _check_scan_cancelled(is_cancelled)
         parent = PurePosixPath(relative).parent
         while str(parent) not in {".", ""}:
             included.add(parent.as_posix())

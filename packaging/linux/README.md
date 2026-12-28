@@ -151,6 +151,12 @@ the archive contents and checks removal. The inventory contains relative
 package paths, file sizes and SHA-256 hashes, or permitted link targets.
 It excludes home directories and user files.
 
+The hosted `INSTALL_PAYLOAD_SAMPLE` reports compressed package bytes, regular-file
+count and logical bytes from the verified inventory. It excludes external
+dependencies and system caches and does not measure physical disk usage.
+`INSTALL_DURATION_SAMPLE` distinguishes `apt-get` installation from tar extraction
+of the available package. Neither sample measures network download time. <!-- OpenAI-Codex_SourceCode04 -->
+
 The workflow calls `packaging/linux/inventory.py record` with `--kind`,
 `--stage`, `--dist` and `--work`. The tar removal step also supplies
 `--extract-root`. The `assemble` command takes `--dist`, `--work` and

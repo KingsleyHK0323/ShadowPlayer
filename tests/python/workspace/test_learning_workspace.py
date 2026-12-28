@@ -6,6 +6,7 @@ OpenAI-Codex_SourceCode02
 OpenAI-Codex_SourceCode04
 """
 
+from contextlib import contextmanager
 import hashlib
 import ast
 from dataclasses import replace
@@ -239,9 +240,82 @@ class LearningWorkspaceTests(unittest.TestCase):
             entry.relative for entry in scan_workspace(self.root, filter_kind="zip").entries
         })
 
+    # OpenAI-Codex_SourceCode03
+    def test_scan_cancels_without_reading_the_tail_and_closes_the_stream(self):
+        cancelled = False
+        closed = False
+        seen = []
+
+        def entries():
+            nonlocal cancelled
+            for name in ("a.json", "b.json", "c.json"):
+                seen.append(name)
+                if len(seen) == 2:
+                    cancelled = True
+                yield SimpleNamespace(name=name)
+
+        @contextmanager
+        def synthetic_scan(folder):
+            nonlocal closed
+            self.assertEqual(folder, self.root)
+            try:
+                yield entries()
+            finally:
+                closed = True
+
+        with patch.object(workspace_api, "_scan_directory", synthetic_scan):
+            with self.assertRaises(workspace_api.WorkspaceScanCancelled):
+                scan_workspace(self.root, is_cancelled=lambda: cancelled)
+        self.assertEqual(seen, ["a.json", "b.json"])
+        self.assertTrue(closed)
+
+    # OpenAI-Codex_SourceCode03
+    def test_scan_closes_the_stream_on_listing_failure(self):
+        closed = False
+
+        def entries():
+            yield SimpleNamespace(name="first.json")
+            raise OSError("synthetic private path")
+
+        @contextmanager
+        def failing_scan(folder):
+            nonlocal closed
+            try:
+                yield entries()
+            finally:
+                closed = True
+
+        with patch.object(workspace_api, "_scan_directory", failing_scan):
+            with self.assertRaises(WorkspaceError) as result:
+                scan_workspace(self.root)
+        self.assertTrue(closed)
+        self.assertEqual(str(result.exception), "This workspace folder could not be read. Refresh to try again.")
+        self.assertTrue(result.exception.__suppress_context__)
+
+    # OpenAI-Codex_SourceCode03
+    def test_bounded_scan_preserves_sorted_prefix_and_ignored_entries(self):
+        for name in ("c.json", "a.json", "b.json", ".shadowplayer-transfer-hidden"):
+            (self.root / name).write_text("{}", encoding="utf-8")
+        (self.root / ".shadowplayer-backups").mkdir()
+        original = workspace_api._scan_directory
+        expected = scan_workspace(self.root, limit=2, filter_kind="json")
+
+        @contextmanager
+        def reversed_folder(path):
+            with original(path) as entries:
+                yield iter(sorted(entries, key=lambda entry: entry.name, reverse=True))
+
+        with patch.object(workspace_api, "_scan_directory", reversed_folder):
+            actual = scan_workspace(self.root, limit=2, filter_kind="json")
+        self.assertEqual({entry.relative for entry in actual.entries}, {"a.json", "b.json"})
+        self.assertEqual(set(actual.entries), set(expected.entries))
+        self.assertTrue(actual.truncated)
+        self.assertEqual((actual.skipped_links, actual.skipped_sensitive),
+                         (expected.skipped_links, expected.skipped_sensitive))
+
     # OpenAI-Codex_SourceCode04
     def test_scan_reports_root_listing_failure_without_exposing_the_error(self):
-        with patch.object(Path, "iterdir", side_effect=PermissionError("synthetic private path")):
+        with patch.object(workspace_api, "_scan_directory", side_effect=PermissionError("synthetic private path")):
             with self.assertRaises(WorkspaceError) as result:
                 scan_workspace(self.root)
         self.assertEqual(
@@ -254,14 +328,14 @@ class LearningWorkspaceTests(unittest.TestCase):
         child = self.root / "restricted"
         child.mkdir()
         (self.root / "readable.json").write_text("{}", encoding="utf-8")
-        original = Path.iterdir
+        original = workspace_api._scan_directory
 
         def list_folder(path):
             if path == child:
                 raise PermissionError("synthetic private path")
             return original(path)
 
-        with patch.object(Path, "iterdir", list_folder):
+        with patch.object(workspace_api, "_scan_directory", list_folder):
             listing = scan_workspace(self.root)
         self.assertEqual({entry.relative for entry in listing.entries}, {"restricted", "readable.json"})
         self.assertEqual(listing.skipped_links, 1)

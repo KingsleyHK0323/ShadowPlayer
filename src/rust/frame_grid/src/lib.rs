@@ -70,6 +70,42 @@ fn count_cells(
     }
 }
 
+// OpenAI-Codex_SourceCode04: Count a validated all-visible plane by cell area.
+fn count_all_visible_cells(
+    delta: &[u8],
+    width: usize,
+    height: usize,
+    rows: usize,
+    cols: usize,
+    threshold: u32,
+    output: &mut [MaybeUninit<u64>],
+) {
+    for row in 0..rows {
+        let top = row * height / rows;
+        let bottom = (row + 1) * height / rows;
+        for col in 0..cols {
+            let left = col * width / cols;
+            let right = (col + 1) * width / cols;
+            let visible_count = ((bottom - top) * (right - left)) as u64;
+            let mut changed_count = 0_u64;
+            let mut intensity_sum = 0_u64;
+            for y in top..bottom {
+                let base = y * width;
+                for &value in &delta[base + left..base + right] {
+                    if u32::from(value) > threshold {
+                        changed_count += 1;
+                    }
+                    intensity_sum += u64::from(value);
+                }
+            }
+            let offset = (row * cols + col) * 3;
+            output[offset].write(visible_count);
+            output[offset + 1].write(changed_count);
+            output[offset + 2].write(intensity_sum);
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn sp_grid_abi_v1() -> u32 {
     1
@@ -142,15 +178,22 @@ pub unsafe extern "C" fn sp_grid_count_v1(
     // address arithmetic were checked above. Shared inputs may overlap.
     let delta = unsafe { slice::from_raw_parts(delta, delta_len) };
     let visible = unsafe { slice::from_raw_parts(visible, visible_len) };
-    if visible.iter().any(|&value| value != 0 && value != 255) {
-        return INVALID;
+    let first_non_visible = visible.iter().position(|&value| value != 255);
+    if let Some(first) = first_non_visible {
+        if visible[first..].iter().any(|&value| value != 0 && value != 255) {
+            return INVALID;
+        }
     }
 
     // SAFETY: The caller supplies an exclusive, aligned writable output range,
     // disjoint from both inputs. MaybeUninit has the same layout as u64 and
     // permits uninitialized storage. count_cells writes every element once.
     let output = unsafe { slice::from_raw_parts_mut(out.cast::<MaybeUninit<u64>>(), out_len) };
-    count_cells(delta, visible, width, height, rows, cols, threshold, output);
+    if first_non_visible.is_none() {
+        count_all_visible_cells(delta, width, height, rows, cols, threshold, output);
+    } else {
+        count_cells(delta, visible, width, height, rows, cols, threshold, output);
+    }
     0
 }
 
@@ -272,15 +315,17 @@ mod tests {
             assert_ne!(status, 0);
             assert_eq!(output, [91; 6]);
         }
-        let invalid_visible = [255, 0, 255, 1];
-        let status = unsafe {
-            sp_grid_count_v1(
-                delta.as_ptr(), 4, invalid_visible.as_ptr(), 4, 2, 2, 1, 1, 0,
-                output.as_mut_ptr(), 3,
-            )
-        };
-        assert_ne!(status, 0);
-        assert_eq!(output, [91; 6]);
+        // OpenAI-Codex_SourceCode04: Reject invalid bytes before any output writes.
+        for invalid_visible in [[1, 255, 255, 255], [255, 255, 255, 1], [255, 0, 255, 1]] {
+            let status = unsafe {
+                sp_grid_count_v1(
+                    delta.as_ptr(), 4, invalid_visible.as_ptr(), 4, 2, 2, 1, 1, 0,
+                    output.as_mut_ptr(), 3,
+                )
+            };
+            assert_ne!(status, 0);
+            assert_eq!(output, [91; 6]);
+        }
         for (dp, vp, op) in [
             (ptr::null(), visible.as_ptr(), output.as_mut_ptr()),
             (delta.as_ptr(), ptr::null(), output.as_mut_ptr()),
@@ -378,6 +423,48 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // OpenAI-Codex_SourceCode04: Compare full visibility with the pixel reference.
+    #[test]
+    fn full_visibility_matches_reference_for_uneven_and_narrow_cells() {
+        for (width, height, rows, cols) in [
+            (13_usize, 7_usize, 3_usize, 4_usize),
+            (1, 19, 19, 1),
+            (19, 1, 1, 7),
+            (9, 8, 8, 9),
+        ] {
+            let delta: Vec<u8> = (0..width * height)
+                .map(|index| ((index * 73 + 19) % 256) as u8)
+                .collect();
+            let visible = vec![255_u8; width * height];
+            for threshold in [0, 254] {
+                assert_eq!(
+                    counts(
+                        &delta, &visible, width as u32, height as u32,
+                        rows as u32, cols as u32, threshold,
+                    ),
+                    reference(&delta, &visible, width, height, rows, cols, threshold),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn visibility_modes_match_reference_at_threshold_edges() {
+        let delta = [0, 1, 254, 255, 0, 255, 254, 1, 0, 255, 1, 254, 0, 1, 255];
+        for visible in [
+            [255_u8; 15],
+            [0_u8; 15],
+            [255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255],
+        ] {
+            for threshold in [0, 254] {
+                assert_eq!(
+                    counts(&delta, &visible, 5, 3, 2, 3, threshold),
+                    reference(&delta, &visible, 5, 3, 2, 3, threshold),
+                );
             }
         }
     }
