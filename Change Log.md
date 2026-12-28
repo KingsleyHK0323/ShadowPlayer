@@ -244,7 +244,12 @@ These changes are in development. The public Snapshot v1.0.1 is a separate relea
 <!-- RELEASE-START -->
 ## Release notes
 
-### [Snapshot v1.0.1](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.0.1) — 2026-12-22
+### [Snapshot Version 1.1.0](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.1.0) — 2026-12-28
+- Channel: Snapshot
+- Features: 9 conventional commits; Fixes: 54 conventional commits; Performance: 5 conventional commits; Documentation: 1 conventional commit; Tests: 9 conventional commits; Build: 1 conventional commit.
+- Snapshot builds are not formal acceptance releases.
+
+### [v1.0.1](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.0.1) — 2026-12-22
 - Channel: Snapshot
 - No conventional commits were found between the known release tags.
 - Snapshot builds are not formal acceptance releases.
