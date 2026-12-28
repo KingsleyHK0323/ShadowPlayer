@@ -181,10 +181,14 @@ internal static class SetupLauncher
     [STAThread]
     private static int Main(string[] args)
     {
-        bool silent = args.Length == 1 && string.Equals(args[0], "--ci-silent", StringComparison.Ordinal);
+        // OpenAI-Codex_SourceCode01: CI must explicitly attest to the backup separately from silence.
+        bool silent = (args.Length == 1 || args.Length == 2)
+            && string.Equals(args[0], "--ci-silent", StringComparison.Ordinal)
+            && (args.Length == 1 || string.Equals(args[1], "--backup-confirmed", StringComparison.Ordinal));
+        bool backupConfirmed = silent && args.Length == 2;
         if (args.Length != 0 && !silent)
         {
-            ShowMessage("Setup accepts no custom options. The only supported unattended option is --ci-silent.", "ShadowPlayer Setup", MessageBoxIcon.Error);
+            ShowMessage("Setup accepts --ci-silent and, for a confirmed unattended upgrade, --backup-confirmed.", "ShadowPlayer Setup", MessageBoxIcon.Error);
             return SilentArgumentError;
         }
 
@@ -205,13 +209,18 @@ internal static class SetupLauncher
             }
 
             if (!silent && MessageBox.Show(
-                "Back up any ShadowPlayer data you want to keep before installing. An eligible previous version will be replaced. Choose Cancel to leave it unchanged.",
+                "Back up any ShadowPlayer data you want to keep before installing. An eligible previous version will be replaced. Choose OK only after backing up, or Cancel to leave it unchanged.",
                 "ShadowPlayer Setup", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2) != DialogResult.OK)
             {
                 return 1602;
             }
             RecoveryMsi legacy = SelectRecoveryMsi();
+            if (legacy != null && silent && !backupConfirmed)
+            {
+                // OpenAI-Codex_SourceCode01: Silence alone never authorizes replacement or source staging.
+                return 1602;
+            }
             string setupPath = Assembly.GetExecutingAssembly().Location;
             temporaryDirectory = CreateUniqueDirectory(Path.GetTempPath(), "ShadowPlayerSetup-");
             string msiPath = Path.Combine(temporaryDirectory, CurrentMsiFileName);
@@ -249,7 +258,9 @@ internal static class SetupLauncher
             if (silent)
             {
                 arguments += " /qn REBOOT=ReallySuppress";
+                if (backupConfirmed) { arguments += " SPBACKUPACK=1"; }
             }
+            // The interactive MSI independently requests confirmation before replacing a product.
 
             var startInfo = new ProcessStartInfo
             {

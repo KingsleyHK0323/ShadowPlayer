@@ -56,6 +56,7 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
         cls.workflow = read(ROOT / ".github/workflows/windows-beta.yml")
         cls.installed = read(INSTALLER / "Test-InstalledCandidate.ps1")
         cls.build = read(INSTALLER / "Build-WindowsCandidate.ps1")
+        cls.setup = read(INSTALLER / "SetupLauncher.cs")
         cls.validation = read(INSTALLER / "Test-WindowsCandidatePackage.ps1")
         cls.pins = read(INSTALLER / "WindowsCandidate.MsiTools.psm1")
 
@@ -278,6 +279,35 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
         ):
             self.assertIn(evidence, self.installed)
         self.assertNotIn("IsStandardToken()", self.installed)
+
+    def test_upgrade_requires_explicit_backup_consent(self):
+        # OpenAI-Codex_SourceCode01: Silence is never an acknowledgement.
+        for evidence in (
+            'SPOLDER OR ((UILevel=5 OR UILevel=2) AND SPBACKUPACK="1")', "SPNEWER;SPBACKUPACK",
+            "UILevel=5 AND NOT Installed AND SPOLDER", "BackupConsentDlg",
+            "'CancelButton','CancelButton','CancelButton'",
+            "'ContinueButton','[SPBACKUPACK]','1','1',1",
+            "'ContinueButton','EndDialog','Return','1',2",
+            "'CancelButton','EndDialog','Exit','1',1",
+        ):
+            self.assertIn(evidence, self.build)
+        self.assert_order(self.build, "@('FindRelatedProducts',$null,60)",
+                          "@('LaunchConditions',$null,100)",
+                          "@('InstallInitialize',$null,1500)")
+        self.assertIn('string.Equals(args[1], "--backup-confirmed", StringComparison.Ordinal)', self.setup)
+        self.assertIn("legacy != null && silent && !backupConfirmed", self.setup)
+        self.assertIn('if (backupConfirmed) { arguments += " SPBACKUPACK=1"; }', self.setup)
+        self.assert_order(self.setup, "legacy != null && silent && !backupConfirmed",
+                          'CreateUniqueDirectory(Path.GetTempPath(), "ShadowPlayerSetup-")')
+        for evidence in (
+            "unconfirmed upgrade refusal", "$consentCode -ne 1603", "$consentCode -ne 1602",
+            "LaunchConditions", "$consentCacheHash", "$consentExecutableHash",
+            "Assert-Registration -ProductCode $baseline.ProductCode",
+            "Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles",
+            "$candidateMsiArguments += 'SPBACKUPACK=1'",
+            "$startInfo.ArgumentList.Add('--backup-confirmed')",
+        ):
+            self.assertIn(evidence, self.installed)
 
     def test_fresh_only_remains_explicit_and_full_mode_requires_all(self):
         self.assertIn("DefaultParameterSetName = 'Upgrade'", self.build)

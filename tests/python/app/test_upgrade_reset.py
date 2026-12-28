@@ -1,5 +1,6 @@
-"""Synthetic checks for the bounded 1.1.1 reset contract. OpenAI-Codex_SourceCode05."""
+"""Synthetic checks for the bounded 1.1.1 reset contract. OpenAI-Codex_SourceCode05, OpenAI-Codex_ResetPOSIX."""
 
+import base64
 import ctypes
 import hashlib
 import os
@@ -423,6 +424,182 @@ class UpgradeResetTests(unittest.TestCase):
                 store.read("app-preferences.json")
         self.assertEqual((moved / "app-preferences.json").read_bytes(), self.preferences)
         self.assertEqual(replacement.read_bytes(), b"replacement")
+
+    def _posix_journal(self, store, plan):
+        transaction = uuid.uuid4().hex
+        entries = []
+        for item in plan.items:
+            file = store._verify(item.name, item)
+            entries.append({"name": item.name, "identity": list(item.identity),
+                            "sha256": item.digest, "data": base64.b64encode(file.data).decode("ascii")})
+        data = reset._encode({"schema": "shadowplayer-upgrade-reset-journal/2",
+                              "transaction": transaction, "items": entries})
+        store.create_file(reset._JOURNAL, data)
+        return transaction, data
+
+    @unittest.skipIf(os.name == "nt", "POSIX isolation uses directory descriptors.")
+    def test_replacement_after_verification_is_restored_not_deleted(self):
+        self.write_state()
+        saved = self.directory / "saved-original.json"
+        replacement = b"unrelated replacement"
+        with reset._Store(self.directory) as store:
+            item = store.read(reset._NAMES[0]).item(reset._NAMES[0])
+            rename = store._posix_rename
+            swapped = False
+
+            def swap_before_isolation(source, destination):
+                nonlocal swapped
+                if source == item.name and not swapped:
+                    swapped = True
+                    self.prefs_path.rename(saved)
+                    self.write_fixture(self.prefs_path, replacement)
+                return rename(source, destination)
+
+            with mock.patch.object(store, "_posix_rename", swap_before_isolation):
+                with self.assertRaises(reset.ResetError):
+                    store.remove(item.name, item)
+        self.assertTrue(swapped)
+        self.assertEqual(saved.read_bytes(), self.preferences)
+        self.assertEqual(self.prefs_path.read_bytes(), replacement)
+        self.assertFalse((self.directory / reset._retired(item.name)).exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX isolation uses directory descriptors.")
+    def test_replaced_isolated_link_is_never_unlinked(self):
+        self.write_state()
+        external = self.root / "external.json"
+        saved = self.directory / "saved-original.json"
+        self.write_fixture(external, b"external data")
+        with reset._Store(self.directory) as store:
+            item = store.read(reset._NAMES[0]).item(reset._NAMES[0])
+            unlink = store._unlink_isolated
+
+            def replace_isolated(name, expected):
+                isolated = self.directory / name
+                isolated.rename(saved)
+                os.link(external, isolated)
+                return unlink(name, expected)
+
+            try:
+                with mock.patch.object(store, "_unlink_isolated", replace_isolated):
+                    with self.assertRaises((reset.ResetError, OSError)):
+                        store.remove(item.name, item)
+            except OSError as error:
+                if not saved.exists():
+                    raise
+                raise AssertionError("Unexpected isolation failure") from error
+        self.assertEqual(saved.read_bytes(), self.preferences)
+        self.assertEqual(external.read_bytes(), b"external data")
+        self.assertEqual(self.prefs_path.read_bytes(), b"external data")
+        self.assertEqual(external.stat().st_nlink, 2)
+
+    @unittest.skipIf(os.name == "nt", "POSIX journals contain bounded recovery bytes.")
+    def test_restart_during_rollback_restores_already_removed_state(self):
+        self.write_state()
+        plan = reset._prepare_directory(self.directory)
+        with reset._Store(self.directory) as store:
+            transaction, _ = self._posix_journal(store, plan)
+            for index, item in enumerate(plan.items):
+                store.move(item.name, reset._stage(transaction, index), item)
+            store.create_file(reset._RECEIPT, reset._RECEIPT_BYTES)
+            store.remove(reset._stage(transaction, 0), plan.items[0])
+            receipt = store.read(reset._RECEIPT).item(reset._RECEIPT)
+            store.move(reset._RECEIPT, reset._retired(reset._RECEIPT), receipt)
+        pending = reset._prepare_directory(self.directory)
+        self.assertIsNotNone(pending.journal)
+        self.assertFalse(reset._complete_directory(pending, False))
+        with reset._Store(self.directory) as store:
+            reset._recover(store)
+        self.assertEqual(self.prefs_path.read_bytes(), self.preferences)
+        self.assertEqual(self.notice_path.read_bytes(), self.notice)
+        self.assertFalse(self.receipt.exists())
+        self.assertFalse(self.journal.exists())
+        self.assertFalse((self.directory / reset._retired(reset._RECEIPT)).exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX journal isolation is not used on Windows.")
+    def test_isolated_journal_is_recognized_without_writing_until_confirmed(self):
+        self.write_state()
+        plan = reset._prepare_directory(self.directory)
+        with reset._Store(self.directory) as store:
+            transaction, data = self._posix_journal(store, plan)
+            store.move(plan.items[0].name, reset._stage(transaction, 0), plan.items[0])
+            journal = store.read(reset._JOURNAL).item(reset._JOURNAL)
+            store.move(reset._JOURNAL, reset._retired(reset._JOURNAL), journal)
+        isolated = self.directory / reset._retired(reset._JOURNAL)
+        pending = reset._prepare_directory(self.directory)
+        self.assertTrue(pending.journal_isolated)
+        self.assertFalse(reset._complete_directory(pending, False))
+        self.assertEqual(isolated.read_bytes(), data)
+        self.assertFalse(self.journal.exists())
+        self.assertTrue(reset._complete_directory(pending, True))
+        self.assertFalse(isolated.exists())
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(self.receipt.read_bytes(), reset._RECEIPT_BYTES)
+
+    @unittest.skipIf(os.name == "nt", "POSIX uses deterministic exclusive temporary names.")
+    def test_unverified_temporary_and_corrupt_journal_are_preserved(self):
+        self.write_state()
+        temporary = self.directory / reset._temp_name(reset._JOURNAL)
+        self.write_fixture(temporary, b"partial or unrelated")
+        with self.assertRaises(reset.ResetError):
+            reset._prepare_directory(self.directory)
+        self.assertEqual(temporary.read_bytes(), b"partial or unrelated")
+        self.assertEqual(self.prefs_path.read_bytes(), self.preferences)
+        temporary.unlink()
+        plan = reset._prepare_directory(self.directory)
+        with reset._Store(self.directory) as store:
+            _, data = self._posix_journal(store, plan)
+        damaged = data.replace(b'"data":"', b'"data":"!', 1)
+        self.write_fixture(self.journal, damaged)
+        with self.assertRaises(reset.ResetError):
+            reset._prepare_directory(self.directory)
+        self.assertEqual(self.journal.read_bytes(), damaged)
+        self.assertEqual(self.notice_path.read_bytes(), self.notice)
+
+    @unittest.skipIf(os.name == "nt", "POSIX receipt publication uses a directory sync.")
+    def test_receipt_publication_failure_restores_originals(self):
+        self.write_state()
+        plan = reset._prepare_directory(self.directory)
+        create = reset._Store.create_file
+
+        def fail_after_receipt(store, name, data):
+            result = create(store, name, data)
+            if name == reset._RECEIPT:
+                raise OSError("synthetic receipt sync failure")
+            return result
+
+        with mock.patch.object(reset._Store, "create_file", fail_after_receipt):
+            with self.assertRaises(OSError):
+                reset._complete_directory(plan, True)
+        self.assertEqual(self.prefs_path.read_bytes(), self.preferences)
+        self.assertEqual(self.notice_path.read_bytes(), self.notice)
+        self.assertFalse(self.receipt.exists())
+        self.assertFalse(self.journal.exists())
+        self.assertFalse((self.directory / reset._retired(reset._RECEIPT)).exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX journal removal uses a directory sync.")
+    def test_final_journal_sync_failure_restores_originals(self):
+        self.write_state()
+        plan = reset._prepare_directory(self.directory)
+        remove = reset._Store.remove
+        failed = False
+
+        def fail_after_journal(store, name, item):
+            nonlocal failed
+            result = remove(store, name, item)
+            if name == reset._JOURNAL and not failed:
+                failed = True
+                raise OSError("synthetic journal sync failure")
+            return result
+
+        with mock.patch.object(reset._Store, "remove", fail_after_journal):
+            with self.assertRaises(OSError):
+                reset._complete_directory(plan, True)
+        self.assertTrue(failed)
+        self.assertEqual(self.prefs_path.read_bytes(), self.preferences)
+        self.assertEqual(self.notice_path.read_bytes(), self.notice)
+        self.assertFalse(self.receipt.exists())
+        self.assertFalse(self.journal.exists())
+        self.assertFalse((self.directory / reset._retired(reset._RECEIPT)).exists())
 
     def test_source_and_practice_do_not_enter_reset(self):
         with mock.patch.object(reset.sys, "frozen", False, create=True), \

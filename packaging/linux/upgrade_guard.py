@@ -246,55 +246,294 @@ def deb_preinst(arguments, entries):
     verify_deb(entries)
 
 
-def extract_tar(path, staged, expected, sha):
-    """Extract a previously checked archive into a new private directory."""
-    import shutil
+# OpenAI-Codex_LinuxTreeGuard: operate relative to verified directory descriptors.
+def entry_identity(info):
+    base = (info.st_dev, info.st_ino, info.st_uid, info.st_mode)
+    if stat.S_ISDIR(info.st_mode):
+        return base
+    return base + (info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
-    require(not os.path.lexists(staged), "stage_exists")
-    with path.open("rb") as stream:
+
+def check_entry_at(parent_fd, name, expected, owner):
+    info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    require(info.st_uid == owner, "entry_owner")
+    kind = expected[0]
+    if kind == "dir":
+        require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == expected[1],
+                "entry_directory")
+    elif kind == "link":
+        require(stat.S_ISLNK(info.st_mode) and info.st_nlink == 1
+                and os.readlink(name, dir_fd=parent_fd) == expected[1], "entry_link")
+    else:
+        require(kind == "file" and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) == expected[1] and info.st_size == expected[2],
+                "entry_file")
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+        with os.fdopen(fd, "rb") as stream:
+            require(entry_identity(os.fstat(stream.fileno())) == entry_identity(info), "entry_changed")
+            require(digest(stream, expected[2]) == (expected[2], expected[3]), "entry_hash")
+            require(entry_identity(os.fstat(stream.fileno())) == entry_identity(info), "entry_changed")
+    final = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    require(entry_identity(final) == entry_identity(info), "entry_changed")
+    return entry_identity(info)
+
+
+def open_checked_dir(parent_fd, name, expected, owner, identity):
+    require(check_entry_at(parent_fd, name, expected, owner) == identity, "entry_changed")
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        require(entry_identity(os.fstat(fd)) == identity, "entry_changed")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def snapshot_tree_at(parent_fd, root_name, expected, owner):
+    require(expected.get("", (None,))[0] == "dir", "tree_root")
+    identities = {}
+
+    def visit(directory_fd, name, relative, depth):
+        require(depth <= 128 and relative in expected and relative not in identities, "tree_extra")
+        entry = expected[relative]
+        identity = check_entry_at(directory_fd, name, entry, owner)
+        identities[relative] = identity
+        if entry[0] == "dir":
+            fd = open_checked_dir(directory_fd, name, entry, owner, identity)
+            try:
+                with os.scandir(fd) as children:
+                    for child in children:
+                        child_relative = relative + "/" + child.name if relative else child.name
+                        visit(fd, child.name, child_relative, depth + 1)
+                require(check_entry_at(directory_fd, name, entry, owner) == identity, "entry_changed")
+            finally:
+                os.close(fd)
+
+    visit(parent_fd, root_name, "", 0)
+    require(identities.keys() == expected.keys(), "tree_missing")
+    return identities
+
+
+def rename_at(source_fd, source, destination_fd, destination, flags):
+    # Resolve lazily so importing the verifier on other platforms remains safe.
+    operation = _rename_operation()
+    require(operation(source_fd, os.fsencode(source), destination_fd,
+                      os.fsencode(destination), flags) == 0, "atomic_rename")
+
+
+def _rename_operation():
+    import ctypes
+    if not hasattr(_rename_operation, "operation"):
+        library = ctypes.CDLL(None, use_errno=True)
+        operation = library.renameat2
+        operation.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        operation.restype = ctypes.c_int
+        _rename_operation.operation = operation
+    return _rename_operation.operation
+
+
+def remove_verified_tree_at(parent_fd, root_name, expected, owner, identities, quarantine_parent_fd):
+    import secrets
+
+    require(snapshot_tree_at(parent_fd, root_name, expected, owner) == identities, "tree_changed")
+    quarantine_name = ".cleanup-" + secrets.token_hex(16)
+    os.mkdir(quarantine_name, mode=0o700, dir_fd=quarantine_parent_fd)
+    quarantine_fd = os.open(quarantine_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=quarantine_parent_fd)
+    try:
+        quarantine_identity = entry_identity(os.fstat(quarantine_fd))
+        require(os.fstat(quarantine_fd).st_uid == owner
+                and stat.S_IMODE(os.fstat(quarantine_fd).st_mode) == 0o700
+                and entry_identity(os.stat(quarantine_name, dir_fd=quarantine_parent_fd,
+                                           follow_symlinks=False)) == quarantine_identity, "entry_changed")
+    except BaseException:
+        os.close(quarantine_fd)
+        raise
+    children = {}
+    for relative in expected:
+        if relative:
+            parent, _, name = relative.rpartition("/")
+            children.setdefault(parent, []).append((name, relative))
+
+    def require_attached(ancestors):
+        for directory_fd, name, identity in ancestors:
+            require(entry_identity(os.stat(name, dir_fd=directory_fd, follow_symlinks=False))
+                    == identity, "entry_changed")
+
+    def remove(directory_fd, name, relative, ancestors):
+        require_attached(ancestors)
+        entry = expected[relative]
+        identity = identities[relative]
+        require(check_entry_at(directory_fd, name, entry, owner) == identity, "entry_changed")
+        if entry[0] == "dir":
+            fd = open_checked_dir(directory_fd, name, entry, owner, identity)
+            try:
+                for child_name, child_relative in children.get(relative, ()):
+                    remove(fd, child_name, child_relative,
+                           ancestors + ((directory_fd, name, identity),))
+            finally:
+                os.close(fd)
+            require(check_entry_at(directory_fd, name, entry, owner) == identity, "entry_changed")
+        # Move without replacement, then verify the moved object before removing it.
+        # A same-user process can still race the final check and unlink.
+        require_attached(ancestors)
+        token = secrets.token_hex(16)
+        require(entry_identity(os.stat(quarantine_name, dir_fd=quarantine_parent_fd,
+                                       follow_symlinks=False)) == quarantine_identity, "entry_changed")
+        rename_at(directory_fd, name, quarantine_fd, token, 1)  # RENAME_NOREPLACE
+        try:
+            moved = check_entry_at(quarantine_fd, token, entry, owner)
+            require((moved if entry[0] == "dir" else moved[:-1])
+                    == (identity if entry[0] == "dir" else identity[:-1]), "entry_changed")
+            require(check_entry_at(quarantine_fd, token, entry, owner) == moved, "entry_changed")
+            if entry[0] == "dir":
+                os.rmdir(token, dir_fd=quarantine_fd)  # Never removes nonempty directories.
+            else:
+                os.unlink(token, dir_fd=quarantine_fd)
+        except (OSError, UpgradeError):
+            try:
+                rename_at(quarantine_fd, token, directory_fd, name, 1)
+            except (OSError, UpgradeError):
+                raise UpgradeError("cleanup_preserved") from None
+            raise UpgradeError("cleanup_preserved") from None
+
+    try:
+        remove(parent_fd, root_name, "", ())
+        require(entry_identity(os.stat(quarantine_name, dir_fd=quarantine_parent_fd, follow_symlinks=False))
+                == entry_identity(os.fstat(quarantine_fd)), "entry_changed")
+        os.rmdir(quarantine_name, dir_fd=quarantine_parent_fd)
+    finally:
+        os.close(quarantine_fd)
+
+
+def read_tar_manifest(path, sha):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "archive_identity")
+        require(digest(stream, MAX_BYTES)[1] == sha, "archive_identity")
+        stream.seek(0)
+        with tarfile.open(fileobj=stream, mode="r:gz") as archive:
+            entries = subtree(archive_manifest(archive, "tar"), "ShadowPlayer")
+        require(entry_identity(os.fstat(stream.fileno())) == entry_identity(info), "file_changed")
+        return entries
+
+
+def extract_tar(path, stage_fd, expected, sha):
+    """Extract only manifest entries under a newly created, descriptor-bound root."""
+    owner = os.getuid()
+    require(expected.get("", (None,))[0] == "dir", "tree_root")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "candidate_identity")
         require(digest(stream, MAX_BYTES)[1] == sha, "candidate_identity")
         stream.seek(0)
         with tarfile.open(fileobj=stream, mode="r:gz") as archive:
-            members = archive.getmembers()
-            for member in members:
-                name = member.name.rstrip("/")
-                require(name == "ShadowPlayer" or name.startswith("ShadowPlayer/"), "archive_path")
-                relative = "" if name == "ShadowPlayer" else name[len("ShadowPlayer/"):]
-                require(relative in expected, "archive_path")
-                kind = "dir" if member.isdir() else "link" if member.issym() else "file"
-                require(expected[relative][0] == kind, "archive_type")
-                if member.issym():
-                    require(member.linkname == expected[relative][1], "archive_link")
-                    continue
-                destination = staged / relative
-                if member.isdir():
-                    destination.mkdir(mode=0o755, parents=True, exist_ok=True)
-                else:
-                    require(member.isfile(), "archive_type")
-                    destination.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-                    source = archive.extractfile(member)
-                    require(source is not None, "archive_file")
-                    with source, destination.open("xb") as output:
-                        shutil.copyfileobj(source, output, 1024 * 1024)
-                    destination.chmod(expected[relative][1])
-            for member in members:
-                if member.issym():
-                    relative = member.name[len("ShadowPlayer/"):]
-                    destination = staged / relative
-                    destination.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-                    destination.symlink_to(expected[relative][1])
-    for name, entry in sorted(expected.items(), key=lambda pair: pair[0].count("/"), reverse=True):
-        if entry[0] == "dir":
-            (staged / name).chmod(entry[1])
+            os.mkdir("ShadowPlayer", mode=0o700, dir_fd=stage_fd)
+            root_fd = os.open("ShadowPlayer", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                              dir_fd=stage_fd)
+            try:
+                created = {}
+
+                def directory_key(info):
+                    require(stat.S_ISDIR(info.st_mode) and info.st_uid == owner, "entry_directory")
+                    return info.st_dev, info.st_ino, info.st_uid
+
+                created[""] = directory_key(os.fstat(root_fd))
+
+                def open_created(relative):
+                    current = os.dup(root_fd)
+                    prefix = ""
+                    try:
+                        require(directory_key(os.fstat(current)) == created[""], "entry_changed")
+                        for part in relative.split("/") if relative else ():
+                            require(part not in ("", ".", ".."), "archive_path")
+                            prefix = prefix + "/" + part if prefix else part
+                            require(prefix in created, "archive_parent")
+                            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                            dir_fd=current)
+                            os.close(current)
+                            current = child
+                            require(directory_key(os.fstat(current)) == created[prefix], "entry_changed")
+                        return current
+                    except BaseException:
+                        os.close(current)
+                        raise
+
+                directories = sorted((name for name, entry in expected.items()
+                                      if name and entry[0] == "dir"),
+                                     key=lambda name: (name.count("/"), name))
+                for relative in directories:
+                    parent, _, name = relative.rpartition("/")
+                    parent_fd = open_created(parent)
+                    try:
+                        os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+                        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                        dir_fd=parent_fd)
+                        try:
+                            created[relative] = directory_key(os.fstat(child))
+                        finally:
+                            os.close(child)
+                    finally:
+                        os.close(parent_fd)
+
+                seen = set()
+                for member in archive:
+                    name = member.name.removeprefix("./").rstrip("/") or "."
+                    require(name == "ShadowPlayer" or name.startswith("ShadowPlayer/"), "archive_path")
+                    relative = "" if name == "ShadowPlayer" else name[len("ShadowPlayer/"):]
+                    require(relative in expected and relative not in seen, "archive_path")
+                    seen.add(relative)
+                    entry = expected[relative]
+                    kind = "dir" if member.isdir() else "link" if member.issym() else "file"
+                    require(entry[0] == kind, "archive_type")
+                    if kind == "dir":
+                        require(member.mode & 0o777 == entry[1], "archive_type")
+                        continue
+                    parent, _, leaf = relative.rpartition("/")
+                    require(leaf not in ("", ".", ".."), "archive_path")
+                    parent_fd = open_created(parent)
+                    try:
+                        if kind == "link":
+                            require(member.linkname == entry[1], "archive_link")
+                            os.symlink(entry[1], leaf, dir_fd=parent_fd)
+                        else:
+                            require(member.isfile() and member.size == entry[2]
+                                    and member.mode & 0o777 == entry[1], "archive_type")
+                            source = archive.extractfile(member)
+                            require(source is not None, "archive_file")
+                            output_fd = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                                0o600, dir_fd=parent_fd)
+                            with source, os.fdopen(output_fd, "wb") as output:
+                                size, checksum = 0, hashlib.sha256()
+                                while chunk := source.read(1024 * 1024):
+                                    size += len(chunk)
+                                    require(size <= entry[2], "archive_size")
+                                    checksum.update(chunk)
+                                    output.write(chunk)
+                                output.flush()
+                                require((size, checksum.hexdigest()) == (entry[2], entry[3]),
+                                        "archive_size")
+                                os.fchmod(output.fileno(), entry[1])
+                    finally:
+                        os.close(parent_fd)
+                require(seen == expected.keys(), "archive_required")
+                for relative in sorted(created, key=lambda name: (name.count("/"), bool(name)), reverse=True):
+                    current = open_created(relative)
+                    try:
+                        os.fchmod(current, expected[relative][1])
+                    finally:
+                        os.close(current)
+            finally:
+                os.close(root_fd)
 
 
 def main_tar(argv=None):
     import argparse
-    import ctypes
-    import fcntl
-    import shutil
+    import secrets
     import sys
-    import tempfile
+    import fcntl
 
     parser = argparse.ArgumentParser(description="Replace one verified ShadowPlayer directory.")
     parser.add_argument("--target", required=True, type=Path)
@@ -302,68 +541,79 @@ def main_tar(argv=None):
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--sha256", required=True)
     args = parser.parse_args(argv)
-    stage = None
-    parent_fd = None
-    exchanged = False
+    parent_fd = stage_fd = None
+    stage_name = None
+    exchanged = installed = False
     try:
         require(os.geteuid() != 0, "user_required")
         target = real_path(args.target)
+        target_info = target.lstat()
         require(target.name == "ShadowPlayer" and target.parent != target
-                and target.lstat().st_uid == os.getuid(), "target_identity")
+                and target_info.st_uid == os.getuid(), "target_identity")
         require(re.fullmatch(r"[0-9a-f]{64}", args.sha256) is not None, "candidate_identity")
         previous = pinned_file(args.previous, "tar")
-        with tarfile.open(previous, "r:gz") as archive:
-            old = subtree(archive_manifest(archive, "tar"), "ShadowPlayer")
+        old = read_tar_manifest(previous, PINS["tar"][2])
         candidate = real_path(args.candidate)
         require(candidate.name == "ShadowPlayer_1.1.1_linux-x86_64.tar.gz"
                 and candidate.lstat().st_nlink == 1, "candidate_identity")
-        with candidate.open("rb") as stream:
-            require(digest(stream, MAX_BYTES)[1] == args.sha256, "candidate_identity")
-            stream.seek(0)
-            with tarfile.open(fileobj=stream, mode="r:gz") as archive:
-                new = subtree(archive_manifest(archive, "tar"), "ShadowPlayer")
+        new = read_tar_manifest(candidate, args.sha256)
         require(new.get("upgrade.py", (None,))[0] == "file", "candidate_identity")
+        owner = os.getuid()
         parent_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         fcntl.flock(parent_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        verify_tree(target, old, os.getuid())
+        old_ids = snapshot_tree_at(parent_fd, target.name, old, owner)
+        require(old_ids[""] == entry_identity(target_info), "target_identity")
         require(confirm_upgrade(), "cancelled")
-        stage = Path(tempfile.mkdtemp(prefix=".shadowplayer-upgrade-", dir=target.parent))
-        staged = stage / "ShadowPlayer"
-        extract_tar(candidate, staged, new, args.sha256)
-        verify_tree(staged, new, os.getuid())
-        verify_tree(target, old, os.getuid())
-        libc = ctypes.CDLL(None, use_errno=True)
-        exchange = libc.renameat2
-        exchange.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-        exchange.restype = ctypes.c_int
-
-        def swap():
-            require(exchange(-100, os.fsencode(target), -100, os.fsencode(staged), 2) == 0,
-                    "atomic_exchange")
-
-        swap()
+        name = ".shadowplayer-upgrade-" + secrets.token_hex(16)
+        os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+        stage_name = name
+        stage_fd = os.open(stage_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        stage_identity = entry_identity(os.fstat(stage_fd))
+        require(os.fstat(stage_fd).st_uid == owner and stat.S_IMODE(os.fstat(stage_fd).st_mode) == 0o700
+                and entry_identity(os.stat(stage_name, dir_fd=parent_fd, follow_symlinks=False))
+                == stage_identity, "stage_identity")
+        extract_tar(candidate, stage_fd, new, args.sha256)
+        new_ids = snapshot_tree_at(stage_fd, "ShadowPlayer", new, owner)
+        require(snapshot_tree_at(parent_fd, target.name, old, owner) == old_ids, "tree_changed")
+        require(entry_identity(os.stat(stage_name, dir_fd=parent_fd, follow_symlinks=False))
+                == stage_identity, "stage_identity")
+        rename_at(parent_fd, target.name, stage_fd, "ShadowPlayer", 2)  # RENAME_EXCHANGE
         exchanged = True
         try:
-            verify_tree(target, new, os.getuid())
-            verify_tree(staged, old, os.getuid())
-        except (OSError, UpgradeError):
-            swap()
+            require(snapshot_tree_at(parent_fd, target.name, new, owner) == new_ids, "tree_changed")
+            require(snapshot_tree_at(stage_fd, "ShadowPlayer", old, owner) == old_ids, "tree_changed")
+        except (OSError, ValueError):
+            # Roll back only while both complete trees still match their original identities.
+            require(snapshot_tree_at(parent_fd, target.name, new, owner) == new_ids, "tree_changed")
+            require(snapshot_tree_at(stage_fd, "ShadowPlayer", old, owner) == old_ids, "tree_changed")
+            rename_at(parent_fd, target.name, stage_fd, "ShadowPlayer", 2)
             exchanged = False
+            require(snapshot_tree_at(parent_fd, target.name, old, owner) == old_ids, "tree_changed")
+            require(snapshot_tree_at(stage_fd, "ShadowPlayer", new, owner) == new_ids, "tree_changed")
             raise
-        # Only remove the verified old application tree, never a user-selected data directory.
-        shutil.rmtree(staged)
-        exchanged = False
-        stage.rmdir()
-        stage = None
+        installed = True
+        # From this point the old tree may be partly removed. Never exchange it back.
+        remove_verified_tree_at(stage_fd, "ShadowPlayer", old, owner, old_ids, stage_fd)
+        require(entry_identity(os.stat(stage_name, dir_fd=parent_fd, follow_symlinks=False))
+                == stage_identity, "stage_identity")
+        os.rmdir(stage_name, dir_fd=parent_fd)
+        stage_name = None
         print("ShadowPlayer upgrade completed.")
         return 0
     except (OSError, ValueError, KeyError, AttributeError, tarfile.TarError):
-        print("ShadowPlayer upgrade stopped. Check the installation before retrying.", file=sys.stderr)
+        if installed:
+            message = "ShadowPlayer was upgraded. Remaining staging files were retained for inspection."
+        elif exchanged:
+            message = "Upgrade state needs inspection. Files were retained; no further changes were made."
+        elif stage_name is not None:
+            message = "ShadowPlayer upgrade stopped. The staging directory was retained for inspection."
+        else:
+            message = "ShadowPlayer upgrade stopped. Check the installation before retrying."
+        print(message, file=sys.stderr)
         return 1
     finally:
-        if stage is not None and not exchanged:
-            # A private staging directory may contain only the validated candidate.
-            shutil.rmtree(stage, ignore_errors=True)
+        if stage_fd is not None:
+            os.close(stage_fd)
         if parent_fd is not None:
             os.close(parent_fd)
 

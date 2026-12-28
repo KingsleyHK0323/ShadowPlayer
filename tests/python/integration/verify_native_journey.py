@@ -1,7 +1,7 @@
 """Verify the synthetic native first journey on the approved hosted runner.
 
 Run only with --executable <absolute installed ShadowPlayer binary>.
-OpenAI-Codex_JourneyHost
+OpenAI-Codex_JourneyHost, OpenAI-Codex_JourneyStat
 """
 
 from __future__ import annotations
@@ -145,18 +145,24 @@ def child_environment(env, home, system):
     return child
 
 
-def file_copy_or_hash(source, deadline, destination=None):
+def file_copy_or_hash(source, deadline, destination=None, *, expected=None):
     """Hash a bounded regular file, optionally copying into a new sandbox file."""
     qa.regular_path(source)
-    before = source.stat()
-    qa.require(0 <= before.st_size <= TREE_LIMIT, "invalid_file")
+    before = source.lstat()
+    identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_nlink,
+                          stat.S_IFMT(s.st_mode), getattr(s, "st_file_attributes", 0) & 0x400)
+    qa.require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+               and not getattr(before, "st_file_attributes", 0) & 0x400
+               and 0 <= before.st_size <= TREE_LIMIT, "invalid_file")
+    # Open only the file observed during enumeration, not a replacement.
+    if expected is not None:
+        qa.require(identity(before) == identity(expected), "file_changed")
     digest = hashlib.sha256()
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(source, flags)
     try:
         opened = os.fstat(descriptor)
-        qa.require((opened.st_dev, opened.st_ino, opened.st_size) ==
-                   (before.st_dev, before.st_ino, before.st_size), "file_changed")
+        qa.require(identity(opened) == identity(before), "file_changed")
         with os.fdopen(descriptor, "rb", closefd=False) as stream:
             output = destination.open("xb") if destination is not None else None
             try:
@@ -178,8 +184,7 @@ def file_copy_or_hash(source, deadline, destination=None):
     finally:
         os.close(descriptor)
     qa.regular_path(source)
-    latest = source.stat()
-    identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
+    latest = source.lstat()
     qa.require(count == before.st_size and identity(before) == identity(after) == identity(latest),
                "file_changed")
     if destination is not None and os.name != "nt":
@@ -232,7 +237,8 @@ def tree_manifest(root, deadline, destination=None):
                 rel = relative / item.name
                 key = rel.as_posix()
                 qa.require(len(entries) < ENTRY_LIMIT and key not in entries, "tree_limit")
-                info = item.stat(follow_symlinks=False)
+                # Windows DirEntry.stat may omit link counts; use the path stat.
+                info = os.stat(item.path, follow_symlinks=False)
                 reparse = getattr(info, "st_file_attributes", 0) & 0x400
                 if stat.S_ISLNK(info.st_mode):
                     qa.require(os.name != "nt" and not reparse, "linked_path")
@@ -253,7 +259,8 @@ def tree_manifest(root, deadline, destination=None):
                         total += info.st_size
                         qa.require(total <= TREE_LIMIT, "tree_limit")
                         size, digest = file_copy_or_hash(root / rel, deadline,
-                                                         destination / rel if destination is not None else None)
+                                                         destination / rel if destination is not None else None,
+                                                         expected=info)
                         entries[key] = ("file", size, digest)
     validate_links(entries)
     if destination is not None:

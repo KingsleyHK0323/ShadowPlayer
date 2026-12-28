@@ -5,6 +5,7 @@
 //! OpenAI-Codex_native111_shell_guard
 //! OpenAI-Codex_native111_shell_ledger
 //! OpenAI-Codex_native111_shell_update_intent
+//! OpenAI-Codex_TeachSource
 
 use crate::cadence::Rates;
 use crate::messages::tr;
@@ -80,6 +81,22 @@ fn analog_expired(at: Option<Instant>, now: Instant) -> bool {
 // A release is evidence only when this source was previously held.
 fn accepts_direction_input(dir: i32, previous: i32, allowed: bool, active: bool) -> bool {
     allowed && active && (-1..=1).contains(&dir) && (dir != 0 || previous != 0)
+}
+
+// OpenAI-Codex_TeachSource: simultaneous sources cannot be attributed to one device.
+fn manual_choice(keyboard: i32, pointer: i32, last: Option<bool>, changed_keyboard: bool)
+    -> Option<(i32, bool)>
+{
+    if keyboard != 0 && pointer != 0 {
+        return None;
+    }
+    Some(match last {
+        Some(true) if keyboard != 0 => (keyboard, true),
+        Some(false) if pointer != 0 => (pointer, false),
+        _ if keyboard != 0 => (keyboard, true),
+        _ if pointer != 0 => (pointer, false),
+        _ => (0, changed_keyboard),
+    })
 }
 
 fn teaching_controls_ready(selected: i32, bindings_ready: bool) -> bool {
@@ -183,14 +200,23 @@ impl Shell {
     fn apply_input(&mut self, changed_keyboard: bool) {
         self.analog_at = None;
         // Keep the source of the effective input, including a verified release.
-        let (value, keyboard) = match self.last_input {
-            Some(true) if self.keyboard != 0 => (self.keyboard, true),
-            Some(false) if self.pointer != 0 => (self.pointer, false),
-            _ if self.keyboard != 0 => (self.keyboard, true),
-            _ if self.pointer != 0 => (self.pointer, false),
-            _ => (0, changed_keyboard),
-        };
-        self.practice.set_manual_input(value, keyboard);
+        match manual_choice(self.keyboard, self.pointer, self.last_input, changed_keyboard) {
+            Some((value, keyboard)) => self.practice.set_manual_input(value, keyboard),
+            None => self.practice.set_input(0),
+        }
+    }
+
+    fn manual_direction(&mut self, dir: i32, keyboard: bool, selected: i32, active: bool) -> bool {
+        let allowed = selected & (if keyboard { 1 } else { 0b1110 }) != 0;
+        let previous = if keyboard { self.keyboard } else { self.pointer };
+        if !accepts_direction_input(dir, previous, allowed, active) {
+            return false;
+        }
+        if keyboard { self.keyboard = dir; } else { self.pointer = dir; }
+        if dir != 0 { self.last_input = Some(keyboard); }
+        self.observe_input();
+        self.apply_input(keyboard);
+        true
     }
 
     fn retire_training(&mut self) {
@@ -497,19 +523,9 @@ impl Shell {
             "move" | "pointer" => {
                 let Some(dir) = direction(value) else { return };
                 let keyboard = op == "move";
-                let allowed = if keyboard {
-                    desk.get_selected_devices() & 1 != 0
-                } else {
-                    desk.get_selected_devices() & 0b1110 != 0
-                };
                 let view = self.practice.snapshot();
-                let previous = if keyboard { self.keyboard } else { self.pointer };
-                if accepts_direction_input(dir, previous, allowed, desk.get_page() == 2 && view.running && !view.paused) {
-                    if keyboard { self.keyboard = dir; } else { self.pointer = dir; }
-                    if dir != 0 { self.last_input = Some(keyboard); }
-                    self.observe_input();
-                    self.apply_input(keyboard);
-                }
+                self.manual_direction(dir, keyboard, desk.get_selected_devices(),
+                    desk.get_page() == 2 && view.running && !view.paused);
             }
             "train" if desk.get_page() == 2 && !self.smoke => {
                 if desk.get_busy() || self.training_id.is_some() || self.training.busy()
@@ -1041,6 +1057,41 @@ mod tests {
         assert!(!accepts_direction_input(1, 0, false, true));
         assert!(!accepts_direction_input(1, 0, true, false));
         assert!(!accepts_direction_input(2, 0, true, true));
+    }
+
+    #[test]
+    fn manual_sources_preserve_other_holds_and_record_only_allowed_input() {
+        let mut shell = super::Shell::new(true);
+        assert!(shell.practice.start(false));
+        assert!(!shell.manual_direction(1, true, 2, true));
+        assert!(!shell.manual_direction(1, false, 1, true));
+        assert!(!shell.manual_direction(1, true, 1, false));
+        assert!(!shell.manual_direction(2, true, 1, true));
+        assert!(!shell.manual_direction(0, true, 1, true));
+        assert!(!shell.input_observed);
+        assert!(shell.practice.rows().as_array().unwrap().is_empty());
+        let events = [
+            (-1, false), (-1, true), (0, true), (0, false),
+            (1, true), (-1, false), (0, true), (0, false),
+            (-1, true), (0, true), (1, false), (0, false),
+        ];
+        let expected = [
+            "manual_pointer", "unknown", "manual_pointer", "manual_pointer",
+            "manual_keyboard", "unknown", "manual_pointer", "manual_pointer",
+            "manual_keyboard", "manual_keyboard", "manual_pointer", "manual_pointer",
+        ];
+        for (direction, keyboard) in events {
+            assert!(shell.manual_direction(direction, keyboard, 3, true));
+            shell.practice.tick(16);
+        }
+        let rows = shell.practice.rows();
+        let sources = shell.practice.training_sources(&rows).unwrap();
+        assert_eq!(sources, serde_json::json!(expected));
+        let actions: Vec<_> = rows.as_array().unwrap().iter().map(|row| row[3].as_i64().unwrap()).collect();
+        assert_eq!(actions, [-1, 0, -1, 0, 1, 0, -1, 0, -1, 0, 1, 0]);
+        shell.clear_input();
+        assert!(!shell.input_observed);
+        assert!(!shell.manual_direction(1, true, 3, false));
     }
 
     #[test]

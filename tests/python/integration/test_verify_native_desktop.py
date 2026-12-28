@@ -1,6 +1,7 @@
 """Synthetic verifier checks without launching applications. OpenAI-Codex_native111_packcheck, OpenAI-Codex_native111_packed_sync."""
 
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -135,17 +136,46 @@ class NativeDesktopVerifierTests(unittest.TestCase):
 
     def test_workspace_snapshot_preserves_confirmation_and_noop_contract(self):
         root = Path("synthetic").absolute()
-        state = qa.workspace_state(root, file_index=0, file_name="data.json",
-                                   document='{"count":', steps=["1: edit_draft | data.json | draft"],
-                                   dirty=True, warning="invalid_document")
+        with patch.object(qa, "expected_root_token", return_value="a" * 64):
+            state = qa.workspace_state(root, file_index=0, file_name="data.json",
+                                       document='{"count":', steps=["1: edit_draft | data.json | draft"],
+                                       dirty=True, warning="invalid_document")
         self.assertEqual(state, {
             "roots": [str(root)], "root_index": 0,
             "files": ["data.json", "lines.jsonl", "records.sqlite3"],
             "file_index": 0, "file_name": "data.json", "document": '{"count":',
             "steps": ["1: edit_draft | data.json | draft"], "records": [], "record_index": -1,
             "record_page": 0, "more_records": False, "can_save": True, "dirty": True,
-            "workspace_path": str(root), "changed": False, "warning": "invalid_document",
+            "workspace_path": str(root), "root_token": "a" * 64,
+            "changed": False, "warning": "invalid_document",
         })
+
+    def test_root_token_uses_directory_identity_and_rejects_unidentified_roots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            info = root.stat(follow_symlinks=False)
+            expected = hashlib.sha256(
+                f"shadowplayer-native-root/1|{info.st_dev}|{info.st_ino}".encode("ascii")
+            ).hexdigest()
+            self.assertEqual(qa.expected_root_token(root), expected)
+            with patch.object(qa, "regular_path", return_value=root), \
+                    patch.object(Path, "stat", return_value=SimpleNamespace(st_dev=1, st_ino=0)), \
+                    self.assertRaises(qa.Failure):
+                qa.expected_root_token(root)
+
+    def test_workspace_record_document_is_separate_from_summary(self):
+        root = Path("synthetic").absolute()
+        document = '{"label":"sample","kind":"event","payload":{"count":2}}'
+        with patch.object(qa, "expected_root_token", return_value="b" * 64):
+            state = qa.workspace_state(root, file_index=2, file_name="records.sqlite3",
+                                       document=document, records=["1: sample (event)"], record_index=0)
+        self.assertEqual(state["document"], document)
+        self.assertEqual(state["records"], ["1: sample (event)"])
+        self.assertNotEqual(state["document"], state["records"][0])
+        qa.require_same(state, dict(state), "workspace_record")
+        with self.assertRaises(qa.Failure):
+            qa.require_same(state, dict(state, document=state["records"][0]), "workspace_record")
+
     def test_completed_review_fixture_has_exact_v8_metadata(self):
         from hashlib import sha256
         from zipfile import ZipFile
@@ -172,3 +202,4 @@ class NativeDesktopVerifierTests(unittest.TestCase):
 
 
 # OpenAI-Codex_native111_packcheck, OpenAI-Codex_native111_packed_sync
+# OpenAI-Codex_RootSession

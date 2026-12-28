@@ -3,7 +3,7 @@ import { ScrollView, CheckBox } from "std-widgets.slint";
 import { SettingsAction, SettingsText, SettingsHeading, LanguageChoices } from "settings.slint";
 
 // Consent and local reset are separate decisions. Opening the notice grants no permission.
-// OpenAI-Codex_native111_controlsync
+// OpenAI-Codex_ControlStates
 export component ConsentPage inherits Rectangle {
     background: #0c1014;
     property <bool> language-open: false;
@@ -72,7 +72,7 @@ export component ConsentPage inherits Rectangle {
                 CheckBox {
                     text: Desk.tx("I understand what will be removed", "I understand what will be removed", "我了解將移除的內容", "我了解將移除的內容", "我了解将移除的内容");
                     checked <=> root.reset-checked;
-                    enabled: !Desk.busy;
+                    enabled: !Desk.busy && !Desk.confirming;
                 }
                 SettingsAction {
                     caption: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消");
@@ -81,9 +81,9 @@ export component ConsentPage inherits Rectangle {
                 }
                 SettingsAction {
                     caption: Desk.tx("Confirm reset", "Confirm reset", "確認重設", "確認重設", "确认重置");
-                    available: root.reset-checked && !Desk.busy;
+                    available: root.reset-checked && !Desk.busy && !Desk.confirming;
                     activated => {
-                        if (root.reset-checked && Desk.profile-ready && !Desk.busy) { Desk.action("reset", ""); }
+                        if (root.reset-checked && Desk.profile-ready && !Desk.busy && !Desk.confirming) { Desk.action("reset", ""); }
                     }
                 }
             }
@@ -136,6 +136,7 @@ export component ConsentPage inherits Rectangle {
                             single-line: false;
                             read-only: true;
                             vertical-alignment: top;
+                            accessible-role: text-input;
                             accessible-label: Desk.tx("Full notice", "Full notice", "完整告示", "完整告知", "完整告知");
                         }
                     }
@@ -143,19 +144,19 @@ export component ConsentPage inherits Rectangle {
                 CheckBox {
                     text: Desk.tx("I have read and agree to the terms and privacy notice", "I have read and agree to the terms and privacy notice", "我已閱讀並同意條款及私隱告示", "我已閱讀並同意條款及隱私告知", "我已阅读并同意条款及隐私告知");
                     checked <=> root.terms-checked;
-                    enabled: !Desk.busy;
+                    enabled: !Desk.busy && !Desk.confirming;
                 }
                 CheckBox {
                     text: Desk.tx("Remember this acceptance on this device", "Remember this acceptance on this device", "在此裝置記住這次同意", "在此裝置記住這次同意", "在此设备记住这次同意");
                     checked <=> root.remember-checked;
-                    enabled: !Desk.busy;
+                    enabled: !Desk.busy && !Desk.confirming;
                 }
                 SettingsAction {
                     caption: Desk.tx("Continue", "Continue", "繼續", "繼續", "继续");
                     primary: true;
-                    available: root.terms-checked && Desk.profile-ready && !Desk.busy;
+                    available: root.terms-checked && Desk.profile-ready && !Desk.busy && !Desk.confirming;
                     activated => {
-                        if (root.terms-checked && Desk.profile-ready && !Desk.busy) {
+                        if (root.terms-checked && Desk.profile-ready && !Desk.busy && !Desk.confirming) {
                             Desk.action("accept", Desk.preference-payload(root.remember-checked));
                         }
                     }

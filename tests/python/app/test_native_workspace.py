@@ -1,12 +1,15 @@
-"""Synthetic workspace session tests. OpenAI-Codex_WorkspaceData."""
+"""Synthetic workspace session tests. OpenAI-Codex_WorkspaceData, OpenAI-Codex_RootSession."""
 
+import hashlib
 import json
+import stat
+from types import SimpleNamespace
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from shadowplayer_worker.app.native_workspace import NativeWorkspace
+from shadowplayer_worker.app.native_workspace import NativeWorkspace, _root_token
 from shadowplayer_worker.workspace import learning_workspace_store as store
 
 
@@ -245,5 +248,177 @@ class NativeWorkspaceTests(unittest.TestCase):
             self.session.handle("workspace_files", {"value": "", "confirmed": 1})
 
 
+    def test_root_token_binds_each_selected_directory_and_rejects_replacement(self):
+        empty = self.action("root_create", str(self.parent / "not-created"))
+        self.assertEqual(empty["root_token"], "")
+        first = self.action("root_open", str(self.first))
+        second = self.action("root_open", str(self.second))
+        info = self.first.lstat()
+        expected = hashlib.sha256(
+            f"shadowplayer-native-root/1|{info.st_dev}|{info.st_ino}".encode("ascii")
+        ).hexdigest()
+        self.assertEqual(first["root_token"], expected)
+        self.assertNotEqual(first["root_token"], second["root_token"])
+        moved = self.parent / "original"
+        self.first.rename(moved)
+        try:
+            self.first.mkdir()
+            for op, value, confirmed in (
+                ("root_open", str(self.first), False), ("root_switch", "0", False),
+            ):
+                with self.subTest(op=op), self.assertRaises(ValueError):
+                    self.action(op, value, confirmed)
+            self.assertEqual(self.action("root_switch", "1")["root_token"], second["root_token"])
+        finally:
+            if self.first.exists():
+                self.first.rename(self.parent / "replacement")
+            moved.rename(self.first)
+        self.assertEqual(self.action("root_switch", "0")["root_token"], expected)
+
+    def test_root_identity_requires_a_real_directory_and_nonzero_inode(self):
+        for mode, device, inode, attributes in (
+            (stat.S_IFDIR, 1, 0, 0), (stat.S_IFDIR, None, 1, 0),
+            (stat.S_IFLNK, 1, 1, 0), (stat.S_IFDIR, 1, 1, 0x400),
+        ):
+            info = SimpleNamespace(st_mode=mode, st_dev=device, st_ino=inode,
+                                   st_file_attributes=attributes)
+            with self.subTest(info=info), patch.object(store, "register_game_root", return_value=self.first), \
+                    patch.object(Path, "lstat", return_value=info), self.assertRaises(ValueError):
+                _root_token(self.first)
+
+    def test_replaced_root_rejects_mutation_and_preserves_draft(self):
+        file = self.first / "data.json"
+        file.write_bytes(b'{"n":1}')
+        self.open_file(self.first, file.name)
+        draft = self.action("edit", '{"n":2}')
+        moved = self.parent / "original"
+        self.first.rename(moved)
+        try:
+            self.first.mkdir()
+            replacement = self.first / file.name
+            replacement.write_bytes(b'{"n":3}')
+            for op, value in (("save", '{"n":2}'), ("new_db", "new.sqlite3")):
+                with self.subTest(op=op), self.assertRaises(ValueError):
+                    self.action(op, value, confirmed=True)
+            self.assertEqual(replacement.read_bytes(), b'{"n":3}')
+            self.assertFalse((self.first / "new.sqlite3").exists())
+        finally:
+            if self.first.exists():
+                self.first.rename(self.parent / "replacement")
+            moved.rename(self.first)
+        self.assertEqual(self.action("files")["document"], draft["document"])
+        self.assertEqual(file.read_bytes(), b'{"n":1}')
+
+    def test_create_database_is_confirmed_exclusive_and_reopens_exact_document(self):
+        initial = self.action("root_open", str(self.first))
+        denied = self.action("new_db", "data.sqlite3")
+        self.assertEqual(denied["warning"], "confirmation_required")
+        self.assertEqual(denied["steps"], initial["steps"])
+        target = self.first / "data.sqlite3"
+        self.assertFalse(target.exists())
+        created = self.action("new_db", target.name, confirmed=True)
+        self.assertTrue(created["changed"])
+        self.assertEqual(created["file_name"], target.name)
+        self.assertEqual(created["records"], [])
+        self.assertEqual(created["root_token"], initial["root_token"])
+        self.assertEqual(created["steps"], ["1: create_file | data.sqlite3 | saved"])
+        original = target.read_bytes()
+        with self.assertRaises((ValueError, OSError)):
+            self.action("new_db", target.name, confirmed=True)
+        for name in ("../outside.sqlite3", "bad.json", ".ssh/hidden.sqlite3"):
+            with self.subTest(name=name), self.assertRaises((ValueError, OSError)):
+                self.action("new_db", name, confirmed=True)
+        self.assertEqual(target.read_bytes(), original)
+        self.assertFalse((self.parent / "outside.sqlite3").exists())
+        fields = {"label": "row", "kind": "event", "payload": {"漢": [1, 2]}}
+        self.action("record_create", json.dumps(fields, ensure_ascii=False), confirmed=True)
+        listing = self.action("files")
+        self.action("file_open", str(listing["files"].index(target.name)))
+        selected = self.action("record", "0")
+        self.assertEqual(json.loads(selected["document"]), fields)
+        self.assertNotEqual(selected["records"][0], selected["document"])
+
+
+    def test_recheck_file_reads_exact_current_text_without_writing_or_recording(self):
+        file = self.first / "data.json"
+        file.write_bytes(b'{"n":1}\n')
+        initial = self.open_file(self.first, file.name)
+        index = str(initial["file_index"])
+        first = b'{\r\n  "n": 2\r\n}'
+        file.write_bytes(first)
+        unchanged = self.action("file_open", index)
+        self.assertFalse(unchanged["changed"])
+        self.assertEqual(unchanged["document"], initial["document"])
+        checked = self.action("recheck_file", index)
+        self.assertTrue(checked["changed"])
+        self.assertNotIn("warning", checked)
+        self.assertEqual(checked["document"], first.decode("utf-8"))
+        self.assertEqual(checked["steps"], initial["steps"])
+        self.assertEqual(file.read_bytes(), first)
+        second = b'{"n":3}\n'
+        file.write_bytes(second)
+        again = self.action("recheck_file", index)
+        self.assertTrue(again["changed"])
+        self.assertNotIn("warning", again)
+        self.assertNotEqual(again["document"], checked["document"])
+        self.assertEqual(again["document"], second.decode("utf-8"))
+        self.assertEqual(again["steps"], initial["steps"])
+        self.assertEqual(file.read_bytes(), second)
+
+    def test_recheck_failure_preserves_document_and_rejects_other_targets(self):
+        file = self.first / "data.jsonl"
+        file.write_bytes(b'{"n":1}\n')
+        (self.first / "other.json").write_bytes(b'{}')
+        initial = self.open_file(self.first, file.name)
+        index = str(initial["file_index"])
+        other = str(initial["files"].index("other.json"))
+        original_document = self.session._document
+        for value, confirmed in ((other, False), ("99", False), (index, True)):
+            with self.subTest(value=value, confirmed=confirmed), self.assertRaises(ValueError):
+                self.action("recheck_file", value, confirmed)
+        file.write_bytes(b'\xff')
+        with self.assertRaises(ValueError):
+            self.action("recheck_file", index)
+        self.assertIs(self.session._document, original_document)
+        self.assertEqual(self.session._draft, initial["document"])
+        self.assertEqual(file.read_bytes(), b'\xff')
+        file.write_bytes(b'{"n":2}\r\n')
+        with patch.object(self.session, "_snapshot", side_effect=ValueError("snapshot_failed")):
+            with self.assertRaises(ValueError):
+                self.action("recheck_file", index)
+        self.assertIs(self.session._document, original_document)
+        self.assertEqual(self.session._draft, initial["document"])
+        file.write_bytes(b'{"n":2}\r\n')
+        draft = self.action("edit", '{"n":9}\n')
+        with self.assertRaises(ValueError):
+            self.action("recheck_file", index)
+        self.assertEqual(self.session._draft, draft["document"])
+        self.assertEqual(file.read_bytes(), b'{"n":2}\r\n')
+        self.assertEqual(self.action("files")["steps"], draft["steps"])
+
+    def test_recheck_rejects_database_and_replaced_root(self):
+        self.action("root_open", str(self.first))
+        created = self.action("new_db", "data.sqlite3", confirmed=True)
+        with self.assertRaises(ValueError):
+            self.action("recheck_file", str(created["file_index"]))
+        file = self.first / "data.json"
+        file.write_bytes(b'{}')
+        listing = self.action("files")
+        initial = self.action("file_open", str(listing["files"].index(file.name)))
+        moved = self.parent / "original"
+        self.first.rename(moved)
+        try:
+            self.first.mkdir()
+            (self.first / file.name).write_bytes(b'{"replacement":true}')
+            with self.assertRaises(ValueError):
+                self.action("recheck_file", str(initial["file_index"]))
+            self.assertEqual(self.session._draft, initial["document"])
+            self.assertEqual((self.first / file.name).read_bytes(), b'{"replacement":true}')
+        finally:
+            if self.first.exists():
+                self.first.rename(self.parent / "replacement")
+            moved.rename(self.first)
+
 # OpenAI-Codex_WorkspaceData
 # OpenAI-Codex_WorkspaceFix
+# OpenAI-Codex_RootSession

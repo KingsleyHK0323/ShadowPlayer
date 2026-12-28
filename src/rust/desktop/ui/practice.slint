@@ -45,35 +45,60 @@ component DeskButton inherits FocusScope {
     }
 }
 
+// OpenAI-Codex_TeachSource: keep keyboard and pointer holds independent.
 component HoldPointer inherits FocusScope {
     in property <string> label;
     in property <string> direction;
     in property <bool> available: false;
+    in property <bool> pointer-available: false;
+    in property <bool> keyboard-available: false;
     in property <bool> active: false;
     callback start(string);
     callback stop(string);
+    callback key-start(string);
+    callback key-stop(string);
     min-height: 48px;
     min-width: 90px;
     accessible-role: button;
     accessible-label: root.label;
     property <bool> touch-held: false;
-    property <bool> key-held: false;
-    property <bool> held: root.touch-held || root.key-held;
-    changed held => {
-        if (root.held) { root.start(root.direction); }
+    property <bool> space-held: false;
+    property <bool> enter-held: false;
+    property <bool> key-held: root.space-held || root.enter-held;
+    changed touch-held => {
+        if (root.touch-held) { root.start(root.direction); }
         else { root.stop(root.direction); }
     }
-    changed has-focus => { if (!root.has-focus) { root.key-held = false; } }
+    changed key-held => {
+        if (root.key-held) { root.key-start(root.direction); }
+        else { root.key-stop(root.direction); }
+    }
+    changed has-focus => {
+        if (!root.has-focus) {
+            root.space-held = false;
+            root.enter-held = false;
+        }
+    }
     changed available => {
         if (!root.available) {
             root.touch-held = false;
-            root.key-held = false;
+            root.space-held = false;
+            root.enter-held = false;
+        }
+    }
+    changed pointer-available => {
+        if (!root.pointer-available) { root.touch-held = false; }
+    }
+    changed keyboard-available => {
+        if (!root.keyboard-available) {
+            root.space-held = false;
+            root.enter-held = false;
         }
     }
     Rectangle {
         background: root.active ? #31515a : #182229;
         border-width: root.has-focus ? 2px : 1px;
-        border-color: root.has-focus || root.active ? #8eeaf1 : #354650;
+        border-color: root.has-focus ? #eef5fa : #354650;
         border-radius: 5px;
     }
     Text {
@@ -85,9 +110,9 @@ component HoldPointer inherits FocusScope {
         vertical-alignment: center;
     }
     touch := TouchArea {
-        enabled: root.available;
+        enabled: root.available && root.pointer-available;
         changed pressed => {
-            if (touch.pressed && root.available) {
+            if (touch.pressed && root.available && root.pointer-available) {
                 root.focus();
                 root.touch-held = true;
             } else {
@@ -96,17 +121,15 @@ component HoldPointer inherits FocusScope {
         }
     }
     key-pressed(event) => {
-        if (root.available && (event.text == " " || event.text == Key.Return)) {
-            root.key-held = true;
-            return accept;
+        if (root.available && root.keyboard-available) {
+            if (event.text == " ") { root.space-held = true; return accept; }
+            if (event.text == Key.Return) { root.enter-held = true; return accept; }
         }
         return reject;
     }
     key-released(event) => {
-        if (event.text == " " || event.text == Key.Return) {
-            root.key-held = false;
-            return accept;
-        }
+        if (event.text == " " && root.space-held) { root.space-held = false; return accept; }
+        if (event.text == Key.Return && root.enter-held) { root.enter-held = false; return accept; }
         return reject;
     }
 }
@@ -199,7 +222,8 @@ export component PracticePage inherits Rectangle {
     property <string> right-number: "";
     property <bool> binding-sent: false;
     pure function valid-button(value: string) -> bool {
-        let n = value.to-int();
+        if (!value.is-float()) { return false; }
+        let n = round(value.to-float());
         return n >= 1 && n <= 32 && value == "\{n}";
     }
     property <bool> binding-ready: root.active-device >= 4 && root.active-device <= 13
@@ -236,7 +260,7 @@ export component PracticePage inherits Rectangle {
         } else if (root.binding-kind == 1) {
             Desk.action("device-bind", "\{root.active-device},\{root.slot},pov");
         } else {
-            Desk.action("device-bind", "\{root.active-device},\{root.slot},buttons,\{root.left-number.to-int() - 1},\{root.right-number.to-int() - 1}");
+            Desk.action("device-bind", "\{root.active-device},\{root.slot},buttons,\{round(root.left-number.to-float()) - 1},\{round(root.right-number.to-float()) - 1}");
         }
         root.binding-sent = true;
     }
@@ -248,6 +272,8 @@ export component PracticePage inherits Rectangle {
     property <bool> key-right: false;
     property <bool> button-left: false;
     property <bool> button-right: false;
+    property <bool> button-key-left: false;
+    property <bool> button-key-right: false;
     property <string> canvas-direction: "0";
     property <bool> settings-locked: Desk.running || Desk.paused || Desk.busy || Desk.confirming;
     property <bool> input-enabled: root.teaching && Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming && !root.inputs-open;
@@ -256,9 +282,11 @@ export component PracticePage inherits Rectangle {
         let weight = root.device-bits[index];
         return floor(Desk.selected-devices / weight) - 2 * floor(Desk.selected-devices / (weight * 2)) == 1;
     }
-    property <bool> conflicting: (root.key-left || root.button-left || root.canvas-direction == "-1") && (root.key-right || root.button-right || root.canvas-direction == "1");
+    // Keep sources separate until the shell resolves simultaneous input.
     function publish-keys() {
-        let direction = root.conflicting || root.key-left == root.key-right ? "0" : root.key-left ? "-1" : "1";
+        let left = root.key-left || root.button-key-left;
+        let right = root.key-right || root.button-key-right;
+        let direction = left == right ? "0" : left ? "-1" : "1";
         if (root.key-direction != direction) {
             root.key-direction = direction;
             Desk.action("move", direction);
@@ -267,7 +295,7 @@ export component PracticePage inherits Rectangle {
     function publish-pointer() {
         let left = root.button-left || root.canvas-direction == "-1";
         let right = root.button-right || root.canvas-direction == "1";
-        let direction = root.conflicting || left == right ? "0" : left ? "-1" : "1";
+        let direction = left == right ? "0" : left ? "-1" : "1";
         if (root.pointer-direction != direction) {
             root.pointer-direction = direction;
             Desk.action("pointer", direction);
@@ -289,6 +317,13 @@ export component PracticePage inherits Rectangle {
         if (direction == "1") { root.button-right = held; }
         root.publish-input();
     }
+    function button-key-held(direction: string, held: bool) {
+        if (held && !(root.input-enabled && root.selected(0))) { return; }
+        if (direction == "-1") { root.button-key-left = held; }
+        if (direction == "1") { root.button-key-right = held; }
+        root.publish-input();
+    }
+    property <bool> keyboard-enabled: root.input-enabled && root.selected(0);
     property <bool> pointer-enabled: root.input-enabled && (root.selected(1) || root.selected(2) || root.selected(3));
     function set-canvas(direction: string) {
         if (direction == "0" || root.pointer-enabled) {
@@ -307,6 +342,8 @@ export component PracticePage inherits Rectangle {
         root.key-right = false;
         root.button-left = false;
         root.button-right = false;
+        root.button-key-left = false;
+        root.button-key-right = false;
         root.canvas-direction = "0";
         root.publish-input();
     }
@@ -442,23 +479,31 @@ export component PracticePage inherits Rectangle {
                         }
                     }
                 }
-                if root.teaching && (root.selected(1) || root.selected(2) || root.selected(3)) : HorizontalLayout {
+                if root.teaching && (root.selected(0) || root.selected(1) || root.selected(2) || root.selected(3)) : HorizontalLayout {
                     spacing: 8px;
                     HoldPointer {
                         label: Desk.tx("Hold left", "Hold left", "按住向左", "按住向左", "按住向左");
                         direction: "-1";
                         available: root.input-enabled;
-                        active: root.button-left;
+                        pointer-available: root.pointer-enabled;
+                        keyboard-available: root.keyboard-enabled;
+                        active: root.button-left || root.button-key-left;
                         start(direction) => { root.button-held(direction, true); }
                         stop(direction) => { root.button-held(direction, false); }
+                        key-start(direction) => { root.button-key-held(direction, true); }
+                        key-stop(direction) => { root.button-key-held(direction, false); }
                     }
                     HoldPointer {
                         label: Desk.tx("Hold right", "Hold right", "按住向右", "按住向右", "按住向右");
                         direction: "1";
                         available: root.input-enabled;
-                        active: root.button-right;
+                        pointer-available: root.pointer-enabled;
+                        keyboard-available: root.keyboard-enabled;
+                        active: root.button-right || root.button-key-right;
                         start(direction) => { root.button-held(direction, true); }
                         stop(direction) => { root.button-held(direction, false); }
+                        key-start(direction) => { root.button-key-held(direction, true); }
+                        key-stop(direction) => { root.button-key-held(direction, false); }
                     }
                 }
                 if root.teaching : VerticalLayout {
@@ -475,6 +520,12 @@ export component PracticePage inherits Rectangle {
                             text: root.settings-locked
                                 ? Desk.tx("Device settings are locked during operation.", "Device settings are locked during operation.", "操作期間已鎖定裝置設定。", "操作期間已鎖定裝置設定。", "操作期间已锁定设备设置。")
                                 : Desk.tx("Select the inputs you want to use.", "Select the inputs you want to use.", "選擇要使用的輸入裝置。", "選擇要使用的輸入裝置。", "选择要使用的输入设备。");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: Desk.tx("Use arrow keys or hold Space or Enter on a focused left/right button when Keyboard is selected. Pointer input uses the canvas or hold buttons.", "Use arrow keys or hold Space or Enter on a focused left/right button when Keyboard is selected. Pointer input uses the canvas or hold buttons.", "選取鍵盤後，可用方向鍵，或聚焦左右按鈕並按住空白鍵或 Enter。指標可使用畫布或按住按鈕。", "選取鍵盤後，可用方向鍵，或聚焦左右按鈕並按住空白鍵或 Enter。指標可使用畫布或按住按鈕。", "选择键盘后，可用方向键，或聚焦左右按钮并按住空格键或 Enter。指针可使用画布或按住按钮。");
                             color: #a8bbc5;
                             font-size: 14px;
                             wrap: word-wrap;

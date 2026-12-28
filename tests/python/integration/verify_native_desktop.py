@@ -491,16 +491,27 @@ def require_same(actual, expected, code):
     require(encoded(actual) == encoded(expected), code)
 
 
+def expected_root_token(root):
+    """Independently derive the session token from a trusted synthetic directory."""
+    regular_path(root, directory=True)
+    info = root.stat(follow_symlinks=False)
+    require(type(info.st_dev) is int and info.st_dev >= 0
+            and type(info.st_ino) is int and info.st_ino > 0, "invalid_root")
+    return hashlib.sha256(
+        f"shadowplayer-native-root/1|{info.st_dev}|{info.st_ino}".encode("ascii")
+    ).hexdigest()
+
+
 def workspace_state(root, *, file_index=-1, file_name="", document="", steps=(),
-                    records=(), record_index=-1, dirty=False, changed=False, warning=None):
-    """Expected snapshot for the fixed three-file synthetic workspace."""
+                    records=(), record_index=-1, dirty=False, changed=False, warning=None, files=None):
+    """Expected snapshot for the fixed synthetic workspace."""
     state = {
         "roots": [str(root)], "root_index": 0,
-        "files": ["data.json", "lines.jsonl", "records.sqlite3"],
+        "files": list(files) if files is not None else ["data.json", "lines.jsonl", "records.sqlite3"],
         "file_index": file_index, "file_name": file_name, "document": document,
         "steps": list(steps), "records": list(records), "record_index": record_index,
         "record_page": 0, "more_records": False, "can_save": dirty, "dirty": dirty,
-        "workspace_path": str(root), "changed": changed,
+        "workspace_path": str(root), "root_token": expected_root_token(root), "changed": changed,
     }
     if warning is not None:
         state["warning"] = warning
@@ -690,6 +701,7 @@ def verify_engine(engine, home):
     disk_before_denials = {path: path.read_bytes() for path in (doc, lines, database)}
     for op, value in (
         ("root_create", str(home / "not-created")), ("new_json", "not-created.json"),
+        ("new_db", "not-created.sqlite3"),
         ("save", draft), ("discard", ""), ("trash", ""), ("restore", ""),
         ("record_create", raw), ("record_save", json.dumps(fields)), ("record_delete", ""),
     ):
@@ -707,6 +719,44 @@ def verify_engine(engine, home):
     engine.call("workspace_db_page", {"value": "2", "confirmed": False}, error="delegate_error")
     engine.call("workspace_unknown", {"value": "", "confirmed": False}, error="delegate_error")
     check("files", state(**current))
+
+    # Create only after confirmation, then reopen the actual SQLite document.
+    new_name = "z-new.sqlite3"
+    new_db = root / new_name
+    check("new_db", state(**current, warning="confirmation_required"), new_name)
+    require(not new_db.exists(), "workspace_confirmation")
+    new_steps = updated_steps + [f"7: create_file | {new_name} | saved"]
+    new_state = dict(files=["data.json", "lines.jsonl", "records.sqlite3", new_name],
+                     file_index=3, file_name=new_name, steps=new_steps)
+    check("new_db", state(**new_state, changed=True), new_name, True)
+    new_bytes = read_small(new_db, 4 * 1024 * 1024)
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.deserialize(new_bytes)
+        require(connection.execute("SELECT COUNT(*) FROM records").fetchone() == (0,),
+                "workspace_new_database")
+    finally:
+        connection.close()
+    engine.call("workspace_new_db", {"value": new_name, "confirmed": True}, error="delegate_error")
+    require(read_small(new_db, 4 * 1024 * 1024) == new_bytes, "workspace_no_clobber")
+    check("file_open", state(**new_state), "3")
+
+    # Replace the synthetic directory at the same path without touching the original.
+    original_root = home / "original-workspace"
+    replacement_root = home / "replacement-workspace"
+    root.rename(original_root)
+    try:
+        root.mkdir()
+        for op, value, confirmed in (("files", "", False), ("root_open", str(root), False),
+                                     ("new_db", "forbidden.sqlite3", True)):
+            engine.call("workspace_" + op, {"value": value, "confirmed": confirmed},
+                        error="delegate_error")
+        require(not (root / "forbidden.sqlite3").exists(), "workspace_boundary")
+    finally:
+        if root.exists():
+            root.rename(replacement_root)
+        original_root.rename(root)
+    check("files", state(**new_state))
     engine.close()
 
 def verify(executable):
@@ -752,3 +802,4 @@ if __name__ == "__main__":
 
 
 # OpenAI-Codex_native111_packcheck, OpenAI-Codex_native111_packed_sync
+# OpenAI-Codex_RootSession

@@ -67,6 +67,65 @@ component WorkField inherits Rectangle {
     }
 }
 
+component RecoveryReference inherits VerticalLayout {
+    spacing: 6px;
+    Text {
+        text: Desk.tx("Disk version · read only", "Disk version · read only", "磁碟版本 · 唯讀", "磁碟版本 · 唯讀", "磁盘版本 · 只读");
+        color: #ffce8d;
+        font-size: 15px;
+        font-weight: 600;
+        wrap: word-wrap;
+    }
+    Rectangle {
+        height: 180px;
+        background: #101a21;
+        border-color: #354650;
+        border-width: 1px;
+        border-radius: 5px;
+        TextInput {
+            x: 10px;
+            y: 10px;
+            width: parent.width - 20px;
+            height: parent.height - 20px;
+            text: Desk.recovery-document;
+            read-only: true;
+            single-line: false;
+            wrap: char-wrap;
+            vertical-alignment: top;
+            color: #a8bbc5;
+            font-size: 15px;
+            accessible-label: Desk.tx("Disk version, read only", "Disk version, read only", "磁碟版本，唯讀", "磁碟版本，唯讀", "磁盘版本，只读");
+        }
+    }
+    Text {
+        text: Desk.tx("Your draft · edit below", "Your draft · edit below", "你的草稿 · 在下方編輯", "你的草稿 · 在下方編輯", "你的草稿 · 在下方编辑");
+        color: #eef5fa;
+        font-size: 15px;
+        font-weight: 600;
+        wrap: word-wrap;
+    }
+}
+
+component RecoveryActions inherits VerticalLayout {
+    spacing: 6px;
+    Text {
+        text: Desk.tx("Compare the disk version with your draft. Reviewing does not save it.", "Compare the disk version with your draft. Reviewing does not save it.", "請比較磁碟版本與草稿。核對這一步不會儲存。", "請比較磁碟版本與草稿。核對這一步不會儲存。", "请比较磁盘版本与草稿。核对这一步不会保存。");
+        color: #ffce8d;
+        font-size: 14px;
+        wrap: word-wrap;
+    }
+    WorkButton {
+        label: Desk.tx("I reviewed it, keep my draft", "I reviewed it, keep my draft", "我已核對，保留草稿", "我已核對，保留草稿", "我已核对，保留草稿");
+        available: Desk.recovery-active && !Desk.busy && !Desk.confirming;
+        invoke => { Desk.action("review-recovery", ""); }
+    }
+    WorkButton {
+        label: Desk.tx("Discard draft and use disk version", "Discard draft and use disk version", "捨棄草稿並使用磁碟版本", "捨棄草稿並使用磁碟版本", "放弃草稿并使用磁盘版本");
+        available: Desk.recovery-active && !Desk.busy && !Desk.confirming;
+        invoke => { Desk.action("discard", ""); }
+    }
+}
+
 export component WorkspacePage inherits Rectangle {
     background: #0c1014;
     // Local navigation and input drafts never update Desk directly.
@@ -74,29 +133,29 @@ export component WorkspacePage inherits Rectangle {
     property <int> zip-mode: 0;
     property <bool> folder-form: false;
     property <bool> new-file-form: false;
+    property <bool> new-db-form: false;
+    property <string> db-name: "";
     property <string> folder-path: "";
     property <string> new-name: "";
     property <string> load-path: "";
     property <string> export-path: "";
     property <string> zip-path: root.zip-mode == 1 ? root.load-path : root.export-path;
-    property <bool> pending-game-form: root.new-name != "" || root.export-path != "";
-    property <string> buffer: Desk.document;
-    property <string> incoming: Desk.document;
-    property <int> file-selection: Desk.file-index;
-    property <int> root-selection: Desk.root-index;
-    changed incoming => { root.buffer = root.incoming; }
-    changed file-selection => { root.buffer = Desk.document; }
-    changed root-selection => { root.buffer = Desk.document; }
+    property <bool> pending-game-form: root.new-name != "" || root.db-name != "" || root.export-path != "";
 
     property <bool> has-file: Desk.file-index >= 0;
     property <bool> database: root.has-file && (Desk.file-name.ends-with(".db") || Desk.file-name.ends-with(".sqlite") || Desk.file-name.ends-with(".sqlite3") || Desk.file-name.ends-with(".DB") || Desk.file-name.ends-with(".SQLITE") || Desk.file-name.ends-with(".SQLITE3"));
     property <bool> json-file: root.has-file && (Desk.file-name.ends-with(".json") || Desk.file-name.ends-with(".jsonl") || Desk.file-name.ends-with(".JSON") || Desk.file-name.ends-with(".JSONL"));
     property <bool> new-record: false;
-    property <string> record-source: !root.new-record && Desk.record-index >= 0 && Desk.record-index < Desk.records.length ? Desk.records[Desk.record-index] : "";
+    property <bool> record-editing: false;
+    property <string> record-source: root.database ? Desk.document : "";
     property <string> record-original: root.record-source;
     property <string> record-buffer: root.record-source;
     property <bool> record-draft: Desk.record-dirty;
     property <int> record-generation: Desk.record-reset;
+    property <int> record-selection: Desk.record-index;
+    property <int> record-file: Desk.file-index;
+    property <int> record-root: Desk.root-index;
+    property <int> record-page: Desk.record-page;
     property <int> owner-root: -1;
     property <int> owner-file: -1;
     property <int> owner-record: -1;
@@ -115,16 +174,30 @@ export component WorkspacePage inherits Rectangle {
         root.owner-path = Desk.workspace-path;
         root.owner-name = Desk.file-name;
     }
-    changed record-source => {
-        if (!Desk.record-dirty && !root.new-record) {
-            root.record-original = root.record-source;
-            root.record-buffer = root.record-source;
-        }
-    }
-    changed record-generation => {
-        root.new-record = false;
+    function sync-record-buffer() {
         root.record-original = root.record-source;
         root.record-buffer = root.record-source;
+    }
+    // Keep the original stable while Rust echoes the in-memory draft.
+    function sync-selected-record() {
+        if (!Desk.record-dirty && !root.new-record) {
+            root.record-editing = false;
+            root.sync-record-buffer();
+        }
+    }
+    changed record-source => {
+        if (!Desk.record-dirty && !root.new-record && !root.record-editing) {
+            root.sync-record-buffer();
+        }
+    }
+    changed record-selection => { root.sync-selected-record(); }
+    changed record-file => { root.sync-selected-record(); }
+    changed record-root => { root.sync-selected-record(); }
+    changed record-page => { root.sync-selected-record(); }
+    changed record-generation => {
+        root.new-record = false;
+        root.record-editing = false;
+        root.sync-record-buffer();
         Desk.record-dirty = false;
     }
 
@@ -243,14 +316,14 @@ export component WorkspacePage inherits Rectangle {
                     if root.pending-game-form : VerticalLayout {
                         spacing: 6px;
                         Text {
-                            text: Desk.tx("Clear the pending file name and export path before switching games.", "Clear the pending file name and export path before switching games.", "切換遊戲前，請清除待建立的檔名及匯出路徑。", "切換遊戲前，請清除待建立的檔名及匯出路徑。", "切换游戏前，请清除待创建的文件名和导出路径。");
+                            text: Desk.tx("Clear pending file names and the export path before switching games.", "Clear pending file names and the export path before switching games.", "切換遊戲前，請清除待建立的檔名及匯出路徑。", "切換遊戲前，請清除待建立的檔名及匯出路徑。", "切换游戏前，请清除待创建的文件名和导出路径。");
                             color: #ffce8d;
                             font-size: 14px;
                             wrap: word-wrap;
                         }
                         WorkButton {
                             label: Desk.tx("Clear pending fields", "Clear pending fields", "清除待辦欄位", "清除待辦欄位", "清除待办字段");
-                            invoke => { root.new-name = ""; root.export-path = ""; }
+                            invoke => { root.new-name = ""; root.db-name = ""; root.export-path = ""; }
                         }
                     }
                     if Desk.roots.length == 0 : Text {
@@ -264,11 +337,37 @@ export component WorkspacePage inherits Rectangle {
                         VerticalLayout {
                             width: root.width - 40px;
                             spacing: 4px;
-                            for folder[index] in Desk.roots : WorkButton {
-                                label: folder;
-                                selected: index == Desk.root-index;
-                                available: !Desk.busy && !Desk.record-dirty && !root.pending-game-form;
-                                invoke => { Desk.action("root-switch", "\{index}"); }
+                            for folder[index] in Desk.roots : ContextMenuArea {
+                                min-height: max(44px, row_button.min-height);
+                                preferred-height: max(44px, row_button.min-height);
+                                Menu {
+                                    MenuItem {
+                                        title: Desk.tx("Open workspace", "Open workspace", "開啟工作區", "開啟工作區", "打开工作区");
+                                        enabled: !Desk.busy && !Desk.confirming && !Desk.record-dirty && !root.pending-game-form;
+                                        activated => {
+                                            if (!Desk.busy && !Desk.confirming && !Desk.record-dirty && !root.pending-game-form) {
+                                                Desk.action("root-switch", "\{index}");
+                                            }
+                                        }
+                                    }
+                                    MenuItem {
+                                        title: Desk.tx("Refresh files", "Refresh files", "重新整理檔案", "重新整理檔案", "刷新文件");
+                                        enabled: index == Desk.root-index && !Desk.busy && !Desk.confirming && !Desk.record-dirty;
+                                        activated => {
+                                            if (index == Desk.root-index && !Desk.busy && !Desk.confirming && !Desk.record-dirty) {
+                                                Desk.action("files", "");
+                                            }
+                                        }
+                                    }
+                                }
+                                row_button := WorkButton {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    label: folder;
+                                    selected: index == Desk.root-index;
+                                    available: !Desk.busy && !Desk.record-dirty && !root.pending-game-form;
+                                    invoke => { Desk.action("root-switch", "\{index}"); }
+                                }
                             }
                         }
                     }
@@ -323,6 +422,11 @@ export component WorkspacePage inherits Rectangle {
                             invoke => { root.new-file-form = !root.new-file-form; }
                         }
                     }
+                        WorkButton {
+                            label: Desk.tx("New SQLite database", "New SQLite database", "新增 SQLite 資料庫", "新增 SQLite 資料庫", "新增 SQLite 数据库");
+                            available: !Desk.busy && !Desk.record-dirty;
+                            invoke => { root.new-db-form = !root.new-db-form; }
+                        }
                     if root.new-file-form && Desk.root-index >= 0 : VerticalLayout {
                         spacing: 6px;
                         Text {
@@ -341,6 +445,25 @@ export component WorkspacePage inherits Rectangle {
                             invoke => { Desk.action("new-json", root.new-name); }
                         }
                     }
+                    if root.new-db-form && Desk.root-index >= 0 : VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: Desk.tx("Relative .sqlite3 name", "Relative .sqlite3 name", "相對 .sqlite3 檔名", "相對 .sqlite3 檔名", "相对 .sqlite3 文件名");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        WorkField {
+                            label: Desk.tx("Relative .sqlite3 name", "Relative .sqlite3 name", "相對 .sqlite3 檔名", "相對 .sqlite3 檔名", "相对 .sqlite3 文件名");
+                            value: root.db-name;
+                            edit(value) => { root.db-name = value; }
+                        }
+                        WorkButton {
+                            label: Desk.tx("Create SQLite database", "Create SQLite database", "建立 SQLite 資料庫", "建立 SQLite 資料庫", "创建 SQLite 数据库");
+                            available: root.db-name != ".sqlite3" && root.db-name.ends-with(".sqlite3") && !Desk.busy && !Desk.record-dirty;
+                            invoke => { Desk.action("new-db", root.db-name); }
+                        }
+                    }
                     if Desk.root-index >= 0 && Desk.files.length == 0 : Text {
                         text: Desk.tx("No files in this workspace.", "No files in this workspace.", "此工作區沒有檔案。", "此工作區沒有檔案。", "此工作区没有文件。");
                         color: #a8bbc5;
@@ -351,11 +474,38 @@ export component WorkspacePage inherits Rectangle {
                         VerticalLayout {
                             width: root.width - 40px;
                             spacing: 4px;
-                            for file[index] in Desk.files : WorkButton {
-                                label: file;
-                                selected: index == Desk.file-index;
-                                available: !Desk.busy && !Desk.record-dirty;
-                                invoke => { Desk.action("file-open", "\{index}"); }
+                            for file[index] in Desk.files : ContextMenuArea {
+                                min-height: max(44px, row_button.min-height);
+                                preferred-height: max(44px, row_button.min-height);
+                                Menu {
+                                    MenuItem {
+                                        title: Desk.tx("Open file", "Open file", "開啟檔案", "開啟檔案", "打开文件");
+                                        enabled: !Desk.busy && !Desk.confirming && !Desk.record-dirty;
+                                        activated => {
+                                            if (!Desk.busy && !Desk.confirming && !Desk.record-dirty) {
+                                                Desk.action("file-open", "\{index}");
+                                            }
+                                        }
+                                    }
+                                    MenuItem {
+                                        title: Desk.tx("Open database records", "Open database records", "開啟資料庫記錄", "開啟資料庫記錄", "打开数据库记录");
+                                        enabled: index == Desk.file-index && root.database && !Desk.busy && !Desk.confirming && !Desk.record-dirty;
+                                        activated => {
+                                            if (index == Desk.file-index && root.database && !Desk.busy && !Desk.confirming && !Desk.record-dirty) {
+                                                root.section = 1;
+                                                Desk.action("db", "");
+                                            }
+                                        }
+                                    }
+                                }
+                                row_button := WorkButton {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    label: file;
+                                    selected: index == Desk.file-index;
+                                    available: !Desk.busy && !Desk.record-dirty;
+                                    invoke => { Desk.action("file-open", "\{index}"); }
+                                }
                             }
                         }
                     }
@@ -374,6 +524,7 @@ export component WorkspacePage inherits Rectangle {
                             color: #ffce8d;
                             font-size: 14px;
                         }
+                        if Desk.recovery-active: RecoveryReference { }
                         Rectangle {
                             height: 240px;
                             background: #101a21;
@@ -384,7 +535,7 @@ export component WorkspacePage inherits Rectangle {
                                 x: 10px; y: 10px;
                                 width: parent.width - 20px;
                                 height: parent.height - 20px;
-                                text: root.buffer;
+                                text: Desk.document;
                                 color: #eef5fa;
                                 font-size: 15px;
                                 single-line: false;
@@ -394,23 +545,24 @@ export component WorkspacePage inherits Rectangle {
                                 accessible-label: Desk.tx("JSON document", "JSON document", "JSON 原文", "JSON 原文", "JSON 原文");
                                 edited => {
                                     if (!Desk.busy && !Desk.confirming) {
-                                        root.buffer = self.text;
-                                        Desk.action("edit", root.buffer);
+                                        Desk.document = self.text;
+                                        Desk.action("edit", self.text);
                                     }
                                 }
                             }
                         }
+                        if Desk.recovery-active: RecoveryActions { }
                         HorizontalLayout {
                             spacing: 8px;
                             WorkButton {
                                 label: Desk.tx("Save", "Save", "儲存", "儲存", "保存");
                                 selected: true;
-                                available: Desk.can-save && Desk.dirty && !Desk.busy;
-                                invoke => { Desk.action("save", root.buffer); }
+                                available: Desk.can-save && Desk.dirty && !Desk.busy && !Desk.recovery-active;
+                                invoke => { Desk.action("save", Desk.document); }
                             }
                             WorkButton {
                                 label: Desk.tx("Discard", "Discard", "捨棄變更", "捨棄變更", "放弃更改");
-                                available: Desk.dirty && !Desk.busy;
+                                available: Desk.dirty && !Desk.busy && !Desk.recovery-active;
                                 invoke => { Desk.action("discard", ""); }
                             }
                         }
@@ -492,7 +644,15 @@ export component WorkspacePage inherits Rectangle {
                     WorkButton {
                         label: Desk.tx("New record", "New record", "新增記錄", "新增記錄", "新增记录");
                         available: !root.record-draft && !Desk.busy;
-                        invoke => { root.remember-record-owner(); root.new-record = true; root.record-buffer = "{}"; Desk.record-dirty = true; }
+                        invoke => {
+                            root.remember-record-owner();
+                            root.new-record = true;
+                            root.record-editing = true;
+                            root.record-buffer = "{}";
+                            Desk.record-dirty = true;
+                            Desk.action("edit", root.record-buffer);
+                            Desk.record-dirty = true;
+                        }
                     }
                     if root.new-record || Desk.record-index >= 0 || Desk.record-dirty : VerticalLayout {
                         spacing: 8px;
@@ -509,7 +669,7 @@ export component WorkspacePage inherits Rectangle {
                             color: #ffce8d;
                             wrap: word-wrap;
                         }
-                        if root.record-owner-matches : Rectangle {
+                        Rectangle {
                             height: 180px;
                             background: #101a21;
                             border-width: record-editor.has-focus ? 2px : 1px;
@@ -523,10 +683,20 @@ export component WorkspacePage inherits Rectangle {
                                 color: #eef5fa;
                                 font-size: 15px;
                                 single-line: false;
+                                read-only: Desk.busy || Desk.confirming || !root.record-owner-matches;
                                 wrap: char-wrap;
                                 vertical-alignment: top;
                                 accessible-label: Desk.tx("Record JSON", "Record JSON", "記錄 JSON", "記錄 JSON", "记录 JSON");
-                                edited => { if (!Desk.busy && !Desk.confirming && root.record-owner-matches) { if (!Desk.record-dirty) { root.remember-record-owner(); } root.record-buffer = self.text; Desk.record-dirty = root.new-record || self.text != root.record-original; } }
+                                edited => {
+                                    if (!Desk.busy && !Desk.confirming && root.record-owner-matches) {
+                                        if (!Desk.record-dirty) { root.remember-record-owner(); }
+                                        root.record-editing = true;
+                                        root.record-buffer = self.text;
+                                        Desk.record-dirty = root.new-record || self.text != root.record-original;
+                                        Desk.action("edit", root.record-buffer);
+                                        Desk.record-dirty = root.new-record || root.record-buffer != root.record-original;
+                                    }
+                                }
                             }
                         }
                         if root.record-draft : Text {
@@ -546,8 +716,10 @@ export component WorkspacePage inherits Rectangle {
                             WorkButton {
                                 allow-while-blocked: false;
                                 label: Desk.tx("Discard draft", "Discard draft", "捨棄草稿", "捨棄草稿", "放弃草稿");
-                                available: root.record-draft;
-                                invoke => { Desk.action("record-discard", ""); }
+                                available: root.record-draft && !Desk.busy;
+                                invoke => {
+                                    Desk.action("record-discard", "");
+                                }
                             }
                         }
                         WorkButton {

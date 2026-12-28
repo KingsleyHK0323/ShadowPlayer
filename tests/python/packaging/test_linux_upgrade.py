@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import gzip
+import hashlib
 import io
 import os
 import importlib.util
 from pathlib import Path
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -99,6 +103,203 @@ class LinuxUpgradeGuardTests(unittest.TestCase):
                 with self.subTest(arguments=arguments), self.assertRaises(guard.UpgradeError):
                     guard.deb_preinst(arguments, {})
 
+
+
+# OpenAI-Codex_LinuxTreeGuard: synthetic descriptor and exchange boundaries.
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux descriptor operations")
+class LinuxTreeGuardTests(unittest.TestCase):
+    def manifest(self, extra=()):
+        with tarfile.open(fileobj=sample_archive(extra), mode="r:") as archive:
+            return guard.subtree(guard.archive_manifest(archive, "tar"), "ShadowPlayer")
+
+    def archive(self, path, extra=()):
+        data = gzip.compress(sample_archive(extra).getvalue(), mtime=0)
+        path.write_bytes(data)
+        return hashlib.sha256(data).hexdigest()
+
+    def tree(self, directory):
+        archive = directory / "fixture.tar.gz"
+        sha = self.archive(archive)
+        expected = self.manifest()
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            guard.extract_tar(archive, fd, expected, sha)
+            identities = guard.snapshot_tree_at(fd, "ShadowPlayer", expected, os.getuid())
+        finally:
+            os.close(fd)
+        return expected, identities
+
+    def test_verified_cleanup_removes_only_the_manifest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            expected, identities = self.tree(directory)
+            sentinel = directory / "unrelated"
+            sentinel.write_bytes(b"keep")
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                guard.remove_verified_tree_at(fd, "ShadowPlayer", expected, os.getuid(), identities, fd)
+            finally:
+                os.close(fd)
+            self.assertFalse((directory / "ShadowPlayer").exists())
+            self.assertEqual(sentinel.read_bytes(), b"keep")
+            self.assertEqual({path.name for path in directory.iterdir()}, {"fixture.tar.gz", "unrelated"})
+
+    def test_extra_replacement_symlink_and_hardlink_are_preserved(self):
+        for change in ("extra", "replacement", "symlink", "hardlink"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                expected, identities = self.tree(directory)
+                root = directory / "ShadowPlayer"
+                sentinel = directory / "unrelated"
+                sentinel.write_bytes(b"gui")
+                if change == "extra":
+                    (root / "user-data").write_bytes(b"keep")
+                else:
+                    (root / "ShadowPlayer").unlink()
+                    if change == "replacement":
+                        (root / "ShadowPlayer").write_bytes(b"gui")
+                        (root / "ShadowPlayer").chmod(0o644)
+                    elif change == "symlink":
+                        (root / "ShadowPlayer").symlink_to(sentinel)
+                    else:
+                        os.link(sentinel, root / "ShadowPlayer")
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    with self.assertRaises((guard.UpgradeError, OSError)):
+                        guard.remove_verified_tree_at(fd, "ShadowPlayer", expected, os.getuid(), identities, fd)
+                finally:
+                    os.close(fd)
+                self.assertEqual(sentinel.read_bytes(), b"gui")
+                self.assertTrue((root / "ShadowPlayer").exists())
+                if change == "extra":
+                    self.assertEqual((root / "user-data").read_bytes(), b"keep")
+
+    def test_replacement_at_rename_is_restored_without_overwrite(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            expected, identities = self.tree(directory)
+            original = guard.rename_at
+            injected = False
+
+            def replace_before_rename(source_fd, source, destination_fd, destination, flags):
+                nonlocal injected
+                if source == "ShadowPlayerPractice" and flags == 1 and not injected:
+                    injected = True
+                    os.rename(source, "saved", src_dir_fd=source_fd, dst_dir_fd=source_fd)
+                    fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=source_fd)
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(b"practice")
+                        os.fchmod(stream.fileno(), 0o644)
+                return original(source_fd, source, destination_fd, destination, flags)
+
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                with patch.object(guard, "rename_at", side_effect=replace_before_rename):
+                    with self.assertRaises(guard.UpgradeError):
+                        guard.remove_verified_tree_at(fd, "ShadowPlayer", expected, os.getuid(), identities, fd)
+            finally:
+                os.close(fd)
+            self.assertTrue(injected)
+            self.assertEqual((directory / "ShadowPlayer" / "saved").read_bytes(), b"practice")
+            self.assertEqual((directory / "ShadowPlayer" / "ShadowPlayerPractice").read_bytes(), b"practice")
+
+    def fixture_upgrade(self, directory):
+        previous = directory / "ShadowPlayer_1.1.0_linux-x86_64.tar.gz"
+        candidate = directory / "ShadowPlayer_1.1.1_linux-x86_64.tar.gz"
+        previous_sha = self.archive(previous)
+        extra = (("ShadowPlayer/upgrade.py", "file", b"new"),)
+        candidate_sha = self.archive(candidate, extra)
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            guard.extract_tar(previous, fd, self.manifest(), previous_sha)
+        finally:
+            os.close(fd)
+        return previous, candidate, previous_sha, candidate_sha
+
+    def invoke_upgrade(self, directory, previous, candidate, previous_sha, candidate_sha):
+        pin = (previous.name, previous.stat().st_size, previous_sha)
+        with patch.dict(guard.PINS, {"tar": pin}), patch.object(guard.os, "geteuid", return_value=1000), \
+                patch.object(guard, "confirm_upgrade", return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return guard.main_tar(["--target", str(directory / "ShadowPlayer"), "--previous", str(previous),
+                                   "--candidate", str(candidate), "--sha256", candidate_sha])
+
+    def test_exchange_success_and_partial_cleanup_never_rolls_back(self):
+        for fail_cleanup in (False, True):
+            with self.subTest(fail_cleanup=fail_cleanup), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                fixture = self.fixture_upgrade(directory)
+                original = guard.remove_verified_tree_at
+
+                def partial_cleanup(parent_fd, root_name, expected, owner, identities, quarantine_parent_fd):
+                    if not fail_cleanup:
+                        return original(parent_fd, root_name, expected, owner, identities, quarantine_parent_fd)
+                    fd = os.open(root_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+                    try:
+                        os.unlink("ShadowPlayerPractice", dir_fd=fd)
+                    finally:
+                        os.close(fd)
+                    raise guard.UpgradeError("cleanup_preserved")
+
+                with patch.object(guard, "remove_verified_tree_at", side_effect=partial_cleanup):
+                    result = self.invoke_upgrade(directory, *fixture)
+                self.assertEqual(result, 1 if fail_cleanup else 0)
+                self.assertEqual((directory / "ShadowPlayer" / "upgrade.py").read_bytes(), b"new")
+                stages = list(directory.glob(".shadowplayer-upgrade-*"))
+                self.assertEqual(len(stages), 1 if fail_cleanup else 0)
+                if fail_cleanup:
+                    self.assertFalse((stages[0] / "ShadowPlayer" / "ShadowPlayerPractice").exists())
+
+    def test_post_exchange_failure_rolls_back_only_complete_trees(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            fixture = self.fixture_upgrade(directory)
+            original_rename = guard.rename_at
+            original_snapshot = guard.snapshot_tree_at
+            swaps = 0
+            injected = False
+
+            def observe_rename(source_fd, source, destination_fd, destination, flags):
+                nonlocal swaps
+                result = original_rename(source_fd, source, destination_fd, destination, flags)
+                if flags == 2:
+                    swaps += 1
+                return result
+
+            def fail_once(parent_fd, root_name, expected, owner):
+                nonlocal injected
+                if swaps == 1 and not injected:
+                    injected = True
+                    raise guard.UpgradeError("tree_changed")
+                return original_snapshot(parent_fd, root_name, expected, owner)
+
+            with patch.object(guard, "rename_at", side_effect=observe_rename), \
+                    patch.object(guard, "snapshot_tree_at", side_effect=fail_once):
+                result = self.invoke_upgrade(directory, *fixture)
+            self.assertEqual(result, 1)
+            self.assertEqual(swaps, 2)
+            self.assertFalse((directory / "ShadowPlayer" / "upgrade.py").exists())
+            self.assertEqual((directory / "ShadowPlayer" / "ShadowPlayer").read_bytes(), b"gui")
+
+    def test_partial_extraction_preserves_stage_without_deleting_unknown_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            fixture = self.fixture_upgrade(directory)
+            original = guard.extract_tar
+
+            def fail_extract(path, stage_fd, expected, sha):
+                original(path, stage_fd, expected, sha)
+                fd = os.open("unrelated", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=stage_fd)
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(b"keep")
+                raise guard.UpgradeError("archive_file")
+
+            with patch.object(guard, "extract_tar", side_effect=fail_extract):
+                self.assertEqual(self.invoke_upgrade(directory, *fixture), 1)
+            stages = list(directory.glob(".shadowplayer-upgrade-*"))
+            self.assertEqual(len(stages), 1)
+            self.assertEqual((stages[0] / "unrelated").read_bytes(), b"keep")
+            self.assertFalse((directory / "ShadowPlayer" / "upgrade.py").exists())
 
 if __name__ == "__main__":
     unittest.main()

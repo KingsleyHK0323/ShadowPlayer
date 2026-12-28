@@ -1,49 +1,11 @@
-// OpenAI-Codex_PracticeAccess
+// OpenAI-Codex_ControlStates
 // OpenAI-Codex_Design02
 // OpenAI-Codex_ReadbackUI
 // OpenAI-Codex_DesignFix02
 import { Desk } from "state.slint";
 import { ScrollView } from "std-widgets.slint";
 
-component DeskButton inherits FocusScope {
-    in property <string> label;
-    in property <bool> available: true;
-    in property <bool> primary: false;
-    callback invoke();
-    min-height: 52px;
-    min-width: 80px;
-    accessible-role: button;
-    accessible-label: root.label;
-    Rectangle {
-        background: !root.available ? #182128 : hit.pressed ? #31515a : hit.has-hover ? #223b43 : root.primary ? #8eeaf1 : #182229;
-        border-width: root.has-focus ? 2px : 1px;
-        border-color: root.has-focus ? #eef5fa : root.primary && root.available ? #8eeaf1 : #354650;
-        border-radius: 5px;
-    }
-    caption := Text {
-        height: parent.height;
-        x: 6px;
-        width: parent.width - 12px;
-        text: root.label;
-        color: !root.available ? #81949e : root.primary && !hit.has-hover && !hit.pressed ? #0c1014 : #eef5fa;
-        font-size: 14px;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        wrap: word-wrap;
-    }
-    hit := TouchArea {
-        enabled: root.available;
-        clicked => { root.focus(); root.invoke(); }
-    }
-    key-pressed(event) => {
-        if (root.available && (event.text == " " || event.text == Key.Return)) {
-            root.invoke();
-            return accept;
-        }
-        return reject;
-    }
-}
+import { DeskButton } from "home.slint";
 
 export component MonitorPage inherits Rectangle {
     background: #0c1014;
@@ -316,35 +278,49 @@ export component MonitorPage inherits Rectangle {
                                 wrap: word-wrap;
                             }
                             DeskButton {
-                                label: Desk.tx("List sources", "List sources", "列出來源", "列出來源", "列出来源");
-                                invoke => { root.sources-open = !root.sources-open; if (root.sources-open) { Desk.action("sources", ""); } }
+                                caption: Desk.tx("List sources", "List sources", "列出來源", "列出來源", "列出来源");
+                                activated => { root.sources-open = !root.sources-open; if (root.sources-open) { Desk.action("sources", ""); } }
                             }
                             if root.sources-open : VerticalLayout {
                                 VerticalLayout {
                                     spacing: 4px;
-                                    for source[index] in Desk.sources : DeskButton {
-                                        label: source;
-                                        primary: index == Desk.source-index;
-                                        invoke => { root.reset-reader-draft(); Desk.action("source", "\{index}"); root.sources-open = false; root.reset-selection(); }
+                                    for source[index] in Desk.sources : VerticalLayout {
+                                        source-measure := Text {
+                                            width: source-button.width - 20px;
+                                            text: source-button.caption;
+                                            font-size: 14px;
+                                            font-weight: 600;
+                                            wrap: word-wrap;
+                                            visible: false;
+                                        }
+                                        source-button := DeskButton {
+                                            caption: source + (index == Desk.source-index
+                                                ? Desk.tx(" · Selected", " · Selected", " · 已選", " · 已選", " · 已选") : "");
+                                            selected: index == Desk.source-index;
+                                            min-height: max(52px, source-measure.preferred-height + 16px);
+                                            preferred-height: self.min-height;
+                                            enabled: !Desk.busy && !Desk.confirming && !Desk.authorized;
+                                            activated => { root.reset-reader-draft(); Desk.action("source", "\{index}"); root.sources-open = false; root.reset-selection(); }
+                                        }
                                     }
                                 }
                             }
                             DeskButton {
-                                label: Desk.tx("Review permission", "Review permission", "檢閱授權", "檢閱授權", "查看授权");
+                                caption: Desk.tx("Review permission", "Review permission", "檢閱授權", "檢閱授權", "查看授权");
                                 primary: true;
-                                available: Desk.source-index >= 0 && !Desk.authorized;
-                                invoke => { Desk.action("authorize", ""); }
+                                enabled: Desk.source-index >= 0 && !Desk.authorized && !Desk.busy && !Desk.confirming;
+                                activated => { Desk.action("authorize", ""); }
                             }
                             DeskButton {
-                                label: Desk.tx("Revoke access", "Revoke access", "撤銷授權", "撤銷授權", "撤销授权");
-                                available: Desk.authorized;
-                                invoke => { root.reset-reader-draft(); root.reset-selection(); Desk.action("revoke", ""); }
+                                caption: Desk.tx("Revoke access", "Revoke access", "撤銷授權", "撤銷授權", "撤销授权");
+                                enabled: Desk.authorized;
+                                activated => { root.reset-reader-draft(); root.reset-selection(); Desk.action("revoke", ""); }
                             }
                             DeskButton {
-                                label: root.readers-open
+                                caption: root.readers-open
                                     ? Desk.tx("Hide readback", "Hide readback", "收起讀值工具", "收起讀值工具", "收起读值工具")
                                     : Desk.tx("Readback tools", "Readback tools", "讀值工具", "讀值工具", "读值工具");
-                                invoke => {
+                                activated => {
                                     root.reset-reader-draft();
                                     root.reset-selection();
                                     root.readers-open = !root.readers-open;
@@ -371,14 +347,14 @@ export component MonitorPage inherits Rectangle {
                                     wrap: word-wrap;
                                 }
                                 DeskButton {
-                                    label: Desk.tx("Calibrate bar", "Calibrate bar", "校準長條", "校準長條", "校准条形");
-                                    available: root.reader-usable;
-                                    invoke => { root.reset-reader-draft(); root.reset-selection(); root.selection-kind = 3; }
+                                    caption: Desk.tx("Calibrate bar", "Calibrate bar", "校準長條", "校準長條", "校准条形");
+                                    enabled: root.reader-usable;
+                                    activated => { root.reset-reader-draft(); root.reset-selection(); root.selection-kind = 3; }
                                 }
                                 DeskButton {
-                                    label: Desk.tx("Teach fixed digits", "Teach fixed digits", "示範定寬數字", "示範定寬數字", "示范等宽数字");
-                                    available: root.reader-usable;
-                                    invoke => { root.reset-reader-draft(); root.reset-selection(); root.selection-kind = 4; }
+                                    caption: Desk.tx("Teach fixed digits", "Teach fixed digits", "示範定寬數字", "示範定寬數字", "示范等宽数字");
+                                    enabled: root.reader-usable;
+                                    activated => { root.reset-reader-draft(); root.reset-selection(); root.selection-kind = 4; }
                                 }
                                 if root.selection-kind == 3 || root.selection-kind == 4 : VerticalLayout {
                                     spacing: 6px;
@@ -396,28 +372,28 @@ export component MonitorPage inherits Rectangle {
                                             font-size: 14px;
                                         }
                                         DeskButton {
-                                            label: Desk.tx("Left to right", "Left to right", "由左至右", "由左至右", "从左到右");
-                                            primary: root.bar-direction == 0;
-                                            available: root.reader-usable;
-                                            invoke => { root.bar-direction = 0; }
+                                            caption: Desk.tx("Left to right", "Left to right", "由左至右", "由左至右", "从左到右") + (root.bar-direction == 0 ? Desk.tx(" · Selected", " · Selected", " · 已選", " · 已選", " · 已选") : "");
+                                            selected: root.bar-direction == 0;
+                                            enabled: root.reader-usable;
+                                            activated => { root.bar-direction = 0; }
                                         }
                                         DeskButton {
-                                            label: Desk.tx("Right to left", "Right to left", "由右至左", "由右至左", "从右到左");
-                                            primary: root.bar-direction == 1;
-                                            available: root.reader-usable;
-                                            invoke => { root.bar-direction = 1; }
+                                            caption: Desk.tx("Right to left", "Right to left", "由右至左", "由右至左", "从右到左") + (root.bar-direction == 1 ? Desk.tx(" · Selected", " · Selected", " · 已選", " · 已選", " · 已选") : "");
+                                            selected: root.bar-direction == 1;
+                                            enabled: root.reader-usable;
+                                            activated => { root.bar-direction = 1; }
                                         }
                                         DeskButton {
-                                            label: Desk.tx("Top to bottom", "Top to bottom", "由上至下", "由上至下", "从上到下");
-                                            primary: root.bar-direction == 2;
-                                            available: root.reader-usable;
-                                            invoke => { root.bar-direction = 2; }
+                                            caption: Desk.tx("Top to bottom", "Top to bottom", "由上至下", "由上至下", "从上到下") + (root.bar-direction == 2 ? Desk.tx(" · Selected", " · Selected", " · 已選", " · 已選", " · 已选") : "");
+                                            selected: root.bar-direction == 2;
+                                            enabled: root.reader-usable;
+                                            activated => { root.bar-direction = 2; }
                                         }
                                         DeskButton {
-                                            label: Desk.tx("Bottom to top", "Bottom to top", "由下至上", "由下至上", "从下到上");
-                                            primary: root.bar-direction == 3;
-                                            available: root.reader-usable;
-                                            invoke => { root.bar-direction = 3; }
+                                            caption: Desk.tx("Bottom to top", "Bottom to top", "由下至上", "由下至上", "从下到上") + (root.bar-direction == 3 ? Desk.tx(" · Selected", " · Selected", " · 已選", " · 已選", " · 已选") : "");
+                                            selected: root.bar-direction == 3;
+                                            enabled: root.reader-usable;
+                                            activated => { root.bar-direction = 3; }
                                         }
                                     }
                                     if root.selection-kind == 4 : VerticalLayout {
@@ -433,17 +409,17 @@ export component MonitorPage inherits Rectangle {
                                         HorizontalLayout {
                                             spacing: 4px;
                                             DeskButton {
-                                                label: "0";
-                                                available: root.reader-usable && root.digit-count < 8;
-                                                invoke => {
+                                                caption: "0";
+                                                enabled: root.reader-usable && root.digit-count < 8;
+                                                activated => {
                                                     root.digit-label = root.digit-label + "0";
                                                     root.digit-count = root.digit-count + 1;
                                                 }
                                             }
                                             DeskButton {
-                                                label: "5";
-                                                available: root.reader-usable && root.digit-count < 8;
-                                                invoke => {
+                                                caption: "5";
+                                                enabled: root.reader-usable && root.digit-count < 8;
+                                                activated => {
                                                     root.digit-label = root.digit-label + "5";
                                                     root.digit-count = root.digit-count + 1;
                                                 }
@@ -452,17 +428,17 @@ export component MonitorPage inherits Rectangle {
                                         HorizontalLayout {
                                             spacing: 4px;
                                             DeskButton {
-                                                label: "1";
-                                                available: root.reader-usable && root.digit-count < 8;
-                                                invoke => {
+                                                caption: "1";
+                                                enabled: root.reader-usable && root.digit-count < 8;
+                                                activated => {
                                                     root.digit-label = root.digit-label + "1";
                                                     root.digit-count = root.digit-count + 1;
                                                 }
                                             }
                                             DeskButton {
-                                                label: "6";
-                                                available: root.reader-usable && root.digit-count < 8;
-                                                invoke => {
+                                                caption: "6";
+                                                enabled: root.reader-usable && root.digit-count < 8;
+                                                activated => {
                                                     root.digit-label = root.digit-label + "6";
                                                     root.digit-count = root.digit-count + 1;
                                                 }
@@ -471,17 +447,17 @@ export component MonitorPage inherits Rectangle {
                                         HorizontalLayout {
                                             spacing: 4px;
                                             DeskButton {
-                                                label: "2";
-                                                available: root.reader-usable && root.digit-count < 8;
-                                                invoke => {
+                                                caption: "2";
+                                                enabled: root.reader-usable && root.digit-count < 8;
+                                                activated => {
                                                     root.digit-label = root.digit-label + "2";
                                                     root.digit-count = root.digit-count + 1;
                                                 }
                                             }
                                             DeskButton {
-                                                label: "7";
-                                                available: root.reader-usable && root.digit-count < 8;
-                                                invoke => {
+                                                caption: "7";
+                                                enabled: root.reader-usable && root.digit-count < 8;
+                                                activated => {
                                                     root.digit-label = root.digit-label + "7";
                                                     root.digit-count = root.digit-count + 1;
                                                 }
@@ -490,17 +466,17 @@ export component MonitorPage inherits Rectangle {
                                         HorizontalLayout {
                                             spacing: 4px;
                                             DeskButton {
-                                                label: "3";
-                                                available: root.reader-usable && root.digit-count < 8;
-                                                invoke => {
+                                                caption: "3";
+                                                enabled: root.reader-usable && root.digit-count < 8;
+                                                activated => {
                                                     root.digit-label = root.digit-label + "3";
                                                     root.digit-count = root.digit-count + 1;
                                                 }
                                             }
                                             DeskButton {
-                                                label: "8";
-                                                available: root.reader-usable && root.digit-count < 8;
-                                                invoke => {
+                                                caption: "8";
+                                                enabled: root.reader-usable && root.digit-count < 8;
+                                                activated => {
                                                     root.digit-label = root.digit-label + "8";
                                                     root.digit-count = root.digit-count + 1;
                                                 }
@@ -509,55 +485,55 @@ export component MonitorPage inherits Rectangle {
                                         HorizontalLayout {
                                             spacing: 4px;
                                             DeskButton {
-                                                label: "4";
-                                                available: root.reader-usable && root.digit-count < 8;
-                                                invoke => {
+                                                caption: "4";
+                                                enabled: root.reader-usable && root.digit-count < 8;
+                                                activated => {
                                                     root.digit-label = root.digit-label + "4";
                                                     root.digit-count = root.digit-count + 1;
                                                 }
                                             }
                                             DeskButton {
-                                                label: "9";
-                                                available: root.reader-usable && root.digit-count < 8;
-                                                invoke => {
+                                                caption: "9";
+                                                enabled: root.reader-usable && root.digit-count < 8;
+                                                activated => {
                                                     root.digit-label = root.digit-label + "9";
                                                     root.digit-count = root.digit-count + 1;
                                                 }
                                             }
                                         }
                                         DeskButton {
-                                            label: Desk.tx("Clear digits", "Clear digits", "清除數字", "清除數字", "清除数字");
-                                            available: root.digit-count > 0;
-                                            invoke => { root.digit-label = ""; root.digit-count = 0; }
+                                            caption: Desk.tx("Clear digits", "Clear digits", "清除數字", "清除數字", "清除数字");
+                                            enabled: root.digit-count > 0;
+                                            activated => { root.digit-label = ""; root.digit-count = 0; }
                                         }
                                     }
                                     DeskButton {
-                                        label: Desk.tx("Start with center box", "Start with centre box", "使用中央方框", "使用中央方框", "使用中央方框");
-                                        available: root.reader-usable;
-                                        invoke => { root.center-selection(); }
+                                        caption: Desk.tx("Start with center box", "Start with centre box", "使用中央方框", "使用中央方框", "使用中央方框");
+                                        enabled: root.reader-usable;
+                                        activated => { root.center-selection(); }
                                     }
                                     DeskButton {
-                                        label: Desk.tx("Review calibration", "Review calibration", "檢閱校準", "檢閱校準", "查看校准");
+                                        caption: Desk.tx("Review calibration", "Review calibration", "檢閱校準", "檢閱校準", "查看校准");
                                         primary: true;
-                                        available: root.reader-usable && root.draft && root.valid-box
+                                        enabled: root.reader-usable && root.draft && root.valid-box
                                             && ((root.selection-kind == 3 && root.bar-direction >= 0)
                                                 || (root.selection-kind == 4 && root.digit-count >= 1 && root.digit-count <= 8));
-                                        invoke => { root.teach-reader(); }
+                                        activated => { root.teach-reader(); }
                                     }
                                     DeskButton {
-                                        label: Desk.tx("Cancel calibration", "Cancel calibration", "取消校準", "取消校準", "取消校准");
-                                        invoke => { root.reset-reader-draft(); }
+                                        caption: Desk.tx("Cancel calibration", "Cancel calibration", "取消校準", "取消校準", "取消校准");
+                                        activated => { root.reset-reader-draft(); }
                                     }
                                 }
                                 DeskButton {
-                                    label: Desk.tx("Read bar", "Read bar", "讀取長條", "讀取長條", "读取条形");
-                                    available: root.reader-usable;
-                                    invoke => { Desk.action("bar-read", ""); }
+                                    caption: Desk.tx("Read bar", "Read bar", "讀取長條", "讀取長條", "读取条形");
+                                    enabled: root.reader-usable;
+                                    activated => { Desk.action("bar-read", ""); }
                                 }
                                 DeskButton {
-                                    label: Desk.tx("Read digits", "Read digits", "讀取數字", "讀取數字", "读取数字");
-                                    available: root.reader-usable;
-                                    invoke => { Desk.action("digits-read", ""); }
+                                    caption: Desk.tx("Read digits", "Read digits", "讀取數字", "讀取數字", "读取数字");
+                                    enabled: root.reader-usable;
+                                    activated => { Desk.action("digits-read", ""); }
                                 }
                                 Text {
                                     text: Desk.reading-result == ""
@@ -574,25 +550,25 @@ export component MonitorPage inherits Rectangle {
                                     wrap: word-wrap;
                                 }
                                 DeskButton {
-                                    label: Desk.tx("Clear readback calibration", "Clear readback calibration", "清除讀值校準", "清除讀值校準", "清除读值校准");
-                                    invoke => { root.reset-reader-draft(); Desk.action("readers-clear", ""); }
+                                    caption: Desk.tx("Clear readback calibration", "Clear readback calibration", "清除讀值校準", "清除讀值校準", "清除读值校准");
+                                    activated => { root.reset-reader-draft(); Desk.action("readers-clear", ""); }
                                 }
                             }
                             DeskButton {
-                                label: Desk.details ? Desk.tx("Hide details", "Hide details", "收起詳細資料", "收起詳細資料", "收起详情") : Desk.tx("Show details", "Show details", "顯示詳細資料", "顯示詳細資料", "显示详情");
-                                invoke => { Desk.action("details", ""); }
+                                caption: Desk.details ? Desk.tx("Hide details", "Hide details", "收起詳細資料", "收起詳細資料", "收起详情") : Desk.tx("Show details", "Show details", "顯示詳細資料", "顯示詳細資料", "显示详情");
+                                activated => { Desk.action("details", ""); }
                             }
                             VerticalLayout {
                                 spacing: 8px;
                                 DeskButton {
-                                    label: Desk.tx("Select region", "Select region", "選取範圍", "選取範圍", "选择范围");
-                                    available: root.selection-usable;
-                                    invoke => { root.reset-reader-draft(); root.reset-selection(); root.selection-kind = 1; }
+                                    caption: Desk.tx("Select region", "Select region", "選取範圍", "選取範圍", "选择范围");
+                                    enabled: root.selection-usable;
+                                    activated => { root.reset-reader-draft(); root.reset-selection(); root.selection-kind = 1; }
                                 }
                                 DeskButton {
-                                    label: Desk.tx("Draw mask", "Draw mask", "繪製遮罩", "繪製遮罩", "绘制遮罩");
-                                    available: root.selection-usable;
-                                    invoke => { root.reset-reader-draft(); root.reset-selection(); root.selection-kind = 2; }
+                                    caption: Desk.tx("Draw mask", "Draw mask", "繪製遮罩", "繪製遮罩", "绘制遮罩");
+                                    enabled: root.selection-usable;
+                                    activated => { root.reset-reader-draft(); root.reset-selection(); root.selection-kind = 2; }
                                 }
                                 if root.selection-kind != 0 : Text {
                                     text: Desk.tx("Drag on the preview to mark a rectangle, then apply it.", "Drag on the preview to mark a rectangle, then apply it.", "在預覽上拖曳框選矩形，再套用。", "在預覽上拖曳框選矩形，再套用。", "在预览上拖动框选矩形，再应用。");
@@ -601,70 +577,70 @@ export component MonitorPage inherits Rectangle {
                                     wrap: word-wrap;
                                 }
                                 if root.selection-kind == 1 || root.selection-kind == 2 : DeskButton {
-                                    label: Desk.tx("Start with center box", "Start with centre box", "使用中央方框", "使用中央方框", "使用中央方框");
-                                    available: root.selection-usable;
-                                    invoke => { root.center-selection(); }
+                                    caption: Desk.tx("Start with center box", "Start with centre box", "使用中央方框", "使用中央方框", "使用中央方框");
+                                    enabled: root.selection-usable;
+                                    activated => { root.center-selection(); }
                                 }
                                 if root.draft : VerticalLayout {
                                     spacing: 4px;
                                     HorizontalLayout {
                                         spacing: 4px;
                                         DeskButton {
-                                            label: Desk.tx("Left", "Left", "向左", "向左", "向左");
-                                            available: root.selection-usable;
-                                            invoke => { root.nudge(-1, 0, false); }
+                                            caption: Desk.tx("Left", "Left", "向左", "向左", "向左");
+                                            enabled: root.selection-usable;
+                                            activated => { root.nudge(-1, 0, false); }
                                         }
                                         DeskButton {
-                                            label: Desk.tx("Right", "Right", "向右", "向右", "向右");
-                                            available: root.selection-usable;
-                                            invoke => { root.nudge(1, 0, false); }
+                                            caption: Desk.tx("Right", "Right", "向右", "向右", "向右");
+                                            enabled: root.selection-usable;
+                                            activated => { root.nudge(1, 0, false); }
                                         }
                                     }
                                     HorizontalLayout {
                                         spacing: 4px;
                                         DeskButton {
-                                            label: Desk.tx("Up", "Up", "向上", "向上", "向上");
-                                            available: root.selection-usable;
-                                            invoke => { root.nudge(0, -1, false); }
+                                            caption: Desk.tx("Up", "Up", "向上", "向上", "向上");
+                                            enabled: root.selection-usable;
+                                            activated => { root.nudge(0, -1, false); }
                                         }
                                         DeskButton {
-                                            label: Desk.tx("Down", "Down", "向下", "向下", "向下");
-                                            available: root.selection-usable;
-                                            invoke => { root.nudge(0, 1, false); }
+                                            caption: Desk.tx("Down", "Down", "向下", "向下", "向下");
+                                            enabled: root.selection-usable;
+                                            activated => { root.nudge(0, 1, false); }
                                         }
                                     }
                                     HorizontalLayout {
                                         spacing: 4px;
                                         DeskButton {
-                                            label: Desk.tx("Shrink", "Shrink", "縮小", "縮小", "缩小");
-                                            available: root.selection-usable;
-                                            invoke => { root.nudge(-1, -1, true); }
+                                            caption: Desk.tx("Shrink", "Shrink", "縮小", "縮小", "缩小");
+                                            enabled: root.selection-usable;
+                                            activated => { root.nudge(-1, -1, true); }
                                         }
                                         DeskButton {
-                                            label: Desk.tx("Grow", "Grow", "放大", "放大", "放大");
-                                            available: root.selection-usable;
-                                            invoke => { root.nudge(1, 1, true); }
+                                            caption: Desk.tx("Grow", "Grow", "放大", "放大", "放大");
+                                            enabled: root.selection-usable;
+                                            activated => { root.nudge(1, 1, true); }
                                         }
                                     }
                                 }
                                 if root.selection-kind == 1 || root.selection-kind == 2 : DeskButton {
-                                    label: Desk.tx("Apply selection", "Apply selection", "套用選區", "套用選區", "应用选区");
-                                    available: root.selection-usable && root.draft && root.valid-box;
-                                    invoke => { root.apply-selection(); }
+                                    caption: Desk.tx("Apply selection", "Apply selection", "套用選區", "套用選區", "应用选区");
+                                    enabled: root.selection-usable && root.draft && root.valid-box;
+                                    activated => { root.apply-selection(); }
                                 }
                                 if root.selection-kind == 1 || root.selection-kind == 2 : DeskButton {
-                                    label: Desk.tx("Cancel selection", "Cancel selection", "取消選區", "取消選區", "取消选区");
-                                    invoke => { root.reset-selection(); }
+                                    caption: Desk.tx("Cancel selection", "Cancel selection", "取消選區", "取消選區", "取消选区");
+                                    activated => { root.reset-selection(); }
                                 }
                                 DeskButton {
-                                    label: Desk.tx("Capture one frame", "Capture one frame", "擷取單張", "擷取單張", "捕获单帧");
-                                    available: Desk.authorized && !Desk.busy;
-                                    invoke => { root.reset-reader-draft(); Desk.action("capture", "once"); }
+                                    caption: Desk.tx("Capture one frame", "Capture one frame", "擷取單張", "擷取單張", "捕获单帧");
+                                    enabled: Desk.authorized && !Desk.busy && !Desk.confirming;
+                                    activated => { root.reset-reader-draft(); Desk.action("capture", "once"); }
                                 }
                                 DeskButton {
-                                    label: Desk.tx("Live preview", "Live preview", "連續預覽", "連續預覽", "连续预览");
-                                    available: Desk.authorized && !Desk.busy;
-                                    invoke => { root.reset-reader-draft(); Desk.action("capture", "live"); }
+                                    caption: Desk.tx("Live preview", "Live preview", "連續預覽", "連續預覽", "连续预览");
+                                    enabled: Desk.authorized && !Desk.busy && !Desk.confirming;
+                                    activated => { root.reset-reader-draft(); Desk.action("capture", "live"); }
                                 }
                                 if Desk.details : Text {
                                     text: Desk.tx("Target key / full: \{Desk.key-rate} / \{Desk.full-rate} Hz", "Target key / full: \{Desk.key-rate} / \{Desk.full-rate} Hz", "目標關鍵／完整：\{Desk.key-rate} / \{Desk.full-rate} Hz", "目標關鍵／完整：\{Desk.key-rate} / \{Desk.full-rate} Hz", "目标关键／完整：\{Desk.key-rate} / \{Desk.full-rate} Hz");
@@ -677,8 +653,8 @@ export component MonitorPage inherits Rectangle {
                                     wrap: word-wrap;
                                 }
                                 if Desk.details : DeskButton {
-                                    label: Desk.tx("Speed settings", "Speed settings", "速度設定", "速度設定", "速度设置");
-                                    invoke => { Desk.action("page", "6"); }
+                                    caption: Desk.tx("Speed settings", "Speed settings", "速度設定", "速度設定", "速度设置");
+                                    activated => { Desk.action("page", "6"); }
                                 }
                             }
                             }
@@ -688,8 +664,8 @@ export component MonitorPage inherits Rectangle {
             }
         }
         DeskButton {
-            label: Desk.tx("Stop", "Stop", "停止", "停止", "停止");
-            invoke => { Desk.action("stop", ""); }
+            caption: Desk.tx("Stop", "Stop", "停止", "停止", "停止");
+            activated => { Desk.action("stop", ""); }
         }
     }
 }

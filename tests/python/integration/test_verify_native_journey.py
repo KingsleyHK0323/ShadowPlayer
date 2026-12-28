@@ -1,6 +1,8 @@
-"""Synthetic checks for the hosted journey verifier. OpenAI-Codex_JourneyHost."""
+"""Synthetic checks for the hosted journey verifier. OpenAI-Codex_JourneyHost, OpenAI-Codex_JourneyStat."""
 
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 import hashlib
 import os
 import sys
@@ -241,6 +243,56 @@ class NativeJourneyVerifierTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 journey.tree_manifest(source, deadline, copy)
 
+
+    def test_tree_uses_path_stat_when_direntry_omits_link_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            file = root / "data"
+            file.write_bytes(b"synthetic")
+            calls = []
+
+            class WindowsEntry:
+                name = file.name
+                path = str(file)
+
+                def stat(self, *, follow_symlinks):
+                    calls.append(follow_symlinks)
+                    return SimpleNamespace(st_nlink=0)
+
+            listing = nullcontext(iter([WindowsEntry()]))
+            with patch.object(journey.os, "scandir", return_value=listing):
+                result = journey.tree_manifest(root, time.monotonic() + 30)
+            self.assertEqual(calls, [])
+            self.assertEqual(result["data"], ("file", 9, hashlib.sha256(b"synthetic").hexdigest()))
+
+    def test_tree_rejects_hard_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source, link = root / "source", root / "link"
+            source.write_bytes(b"synthetic")
+            os.link(source, link)
+            self.assertGreater(source.stat().st_nlink, 1)
+            with self.assertRaises(journey.qa.Failure):
+                journey.tree_manifest(root, time.monotonic() + 30)
+
+    def test_tree_rejects_replacement_before_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source, destination = root / "source", root / "copy"
+            source.mkdir()
+            file, replacement = source / "data", root / "replacement"
+            file.write_bytes(b"original")
+            replacement.write_bytes(b"replaced")
+            copy_or_hash = journey.file_copy_or_hash
+
+            def replace_before_copy(path, deadline, target=None, *, expected=None):
+                replacement.replace(path)
+                return copy_or_hash(path, deadline, target, expected=expected)
+
+            with patch.object(journey, "file_copy_or_hash", side_effect=replace_before_copy), \
+                    self.assertRaises(journey.qa.Failure):
+                journey.tree_manifest(source, time.monotonic() + 30, destination)
+            self.assertFalse((destination / "data").exists())
 
 if __name__ == "__main__":
     unittest.main()

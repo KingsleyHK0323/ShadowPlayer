@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import struct
 import sys
 import zipfile
@@ -124,19 +125,21 @@ def _walk_payload(root: Path):
             if name in (".", "..") or "/" in name or "\\" in name or ":" in name:
                 raise BundleValidationError("The payload contains an invalid path.")
             try:
-                info = entry.stat(follow_symlinks=False)
+                # OpenAI-Codex_WinTreeStat: DirEntry.stat may omit Windows link counts.
+                info = os.stat(entry.path, follow_symlinks=False)
             except OSError:
                 raise BundleValidationError("The payload changed during validation.") from None
             path = Path(entry.path)
             relative = prefix / name
             if _is_reparse(path, info=info):
                 raise BundleValidationError("The payload contains a link or reparse point.")
-            if entry.is_dir(follow_symlinks=False):
+            if entry.is_dir(follow_symlinks=False) and stat.S_ISDIR(info.st_mode):
                 visit(path, relative)
-            elif entry.is_file(follow_symlinks=False):
+            elif entry.is_file(follow_symlinks=False) and stat.S_ISREG(info.st_mode):
                 if type(info.st_size) is not int or info.st_size <= 0:
                     raise BundleValidationError("The payload contains a zero-length or invalid-sized file.")
-                if getattr(info, "st_nlink", 1) > 1:
+                links = getattr(info, "st_nlink", None)
+                if type(links) is not int or links != 1:
                     raise BundleValidationError("The payload contains a linked file.")
                 total += info.st_size
                 if total > MAX_TOTAL_BYTES or len(results) >= MAX_FILES:

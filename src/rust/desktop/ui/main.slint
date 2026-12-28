@@ -205,6 +205,84 @@ component DeskContent inherits Rectangle {
     if Desk.page == 7: AboutPage { }
 }
 
+// Read-only status occupies the content area only after an explicit request.
+// OpenAI-Codex_StatusDetail
+component StatusDetailPage inherits Rectangle {
+    in property <string> status-text;
+    callback close();
+    background: #0c1014;
+    init => { detail_input.focus(); }
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: Desk.tx("Status details", "Status details", "狀態詳情", "狀態詳情", "状态详情");
+                color: #eef5fa;
+                font-size: 20px;
+                font-weight: 700;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+            DeskButton {
+                min-width: 120px;
+                preferred-width: 144px;
+                caption: Desk.tx("Back to page", "Back to page", "返回頁面", "返回頁面", "返回页面");
+                activated => { root.close(); }
+            }
+        }
+        Text {
+            text: Desk.tx("This view is read-only. Activity may continue. Use Stop to end it.", "This view is read-only. Activity may continue. Use Stop to end it.", "此處僅供閱讀。活動可能繼續，可按停止結束。", "此處僅供閱讀。活動可能繼續，可按停止結束。", "此处仅供阅读。活动可能继续，可按停止结束。");
+            color: #a8bbc5;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        if root.status-text == "": Text {
+            text: Desk.tx("No status details yet.", "No status details yet.", "尚無狀態詳情。", "尚無狀態詳情。", "暂无状态详情。");
+            color: #a8bbc5;
+            wrap: word-wrap;
+        }
+        detail_scroll := ScrollView {
+            vertical-stretch: 1;
+            content-width: self.width;
+            content-height: max(self.height, detail_measure.preferred-height + 24px);
+            detail_measure := Text {
+                width: detail_scroll.width - 24px;
+                text: root.status-text;
+                font-size: 16px;
+                wrap: word-wrap;
+                visible: false;
+            }
+            Rectangle {
+                x: 4px;
+                y: 4px;
+                width: detail_scroll.width - 8px;
+                height: max(detail_scroll.height - 8px, detail_measure.preferred-height + 16px);
+                background: #101a20;
+                border-radius: 5px;
+                border-width: detail_input.has-focus ? 2px : 1px;
+                border-color: detail_input.has-focus ? #8eeaf1 : #354650;
+                detail_input := TextInput {
+                    x: 8px;
+                    y: 8px;
+                    width: parent.width - 16px;
+                    height: parent.height - 16px;
+                    text: root.status-text;
+                    color: #eef5fa;
+                    font-size: 16px;
+                    wrap: word-wrap;
+                    single-line: false;
+                    read-only: true;
+                    vertical-alignment: top;
+                    accessible-role: text-input;
+                    accessible-label: Desk.tx("Full status details", "Full status details", "完整狀態詳情", "完整狀態詳情", "完整状态详情");
+                }
+            }
+        }
+    }
+}
 export component DeskWindow inherits Window {
     title: root.workspace-allowed ? "ShadowPlayer" :
            Desk.reset-required ? Desk.tx("ShadowPlayer Snapshot v1.1.1 — Reset terms, privacy and data use",
@@ -226,9 +304,41 @@ export component DeskWindow inherits Window {
     // The platform window keeps its native decorations.
     // Window focus changes are handled by the native host.
     property <bool> confirming: Desk.confirming;
+    property <bool> status-open: false;
+    property <int> status-page: Desk.page;
+    property <bool> status-profile-ready: Desk.profile-ready;
+    property <bool> status-reset-required: Desk.reset-required;
+    function dismiss-status-on-context-change() {
+        if (root.status-open) {
+            root.status-open = false;
+            if (!Desk.confirming) { shell_focus.focus(); }
+        }
+    }
+    changed status-profile-ready => { root.dismiss-status-on-context-change(); }
+    changed status-reset-required => { root.dismiss-status-on-context-change(); }
+    changed workspace-allowed => { root.dismiss-status-on-context-change(); }
+    property <string> status-line: Desk.busy ? Desk.tx("Please wait", "Please wait", "請稍候", "請稍候", "请稍候") + " · " + Desk.status : Desk.status;
+    changed status-page => {
+        if (root.status-open) {
+            root.status-open = false;
+            if (!Desk.confirming) { shell_focus.focus(); }
+        }
+    }
+    function close-status() {
+        root.status-open = false;
+        if (!Desk.confirming) { status_toggle.focus(); }
+    }
+    function toggle-status() {
+        if (Desk.confirming) { return; }
+        if (root.status-open) { root.close-status(); }
+        else {
+            language_open = false;
+            root.status-open = true;
+        }
+    }
     property <bool> workspace-allowed: Desk.consented && !Desk.reset-required;
     changed confirming => {
-        if (root.confirming) { language_open = false; }
+        if (root.confirming) { language_open = false; root.status-open = false; }
         else { shell_focus.focus(); }
     }
     shell_focus := FocusScope {
@@ -308,7 +418,7 @@ export component DeskWindow inherits Window {
                 font-size: 14px;
                 wrap: word-wrap;
             }
-            if !Desk.confirming && root.workspace-allowed && root.width < 900px: PageNavigation {
+            if !Desk.confirming && !root.status-open && root.workspace-allowed && root.width < 900px: PageNavigation {
                 compact: true;
                 height: 100px;
             }
@@ -319,7 +429,7 @@ export component DeskWindow inherits Window {
                 if root.workspace-allowed: Rectangle {
                     width: parent.width;
                     height: parent.height;
-                    visible: !Desk.confirming;
+                    visible: !Desk.confirming && !root.status-open;
                     HorizontalLayout {
                         spacing: 0px;
                         if root.width >= 900px: PageNavigation {
@@ -332,6 +442,13 @@ export component DeskWindow inherits Window {
                 if !Desk.confirming && !root.workspace-allowed: ConsentPage {
                     width: parent.width;
                     height: parent.height;
+                    visible: !root.status-open;
+                }
+                if root.status-open && !Desk.confirming: StatusDetailPage {
+                    width: parent.width;
+                    height: parent.height;
+                    status-text: root.status-line;
+                    close => { root.close-status(); }
                 }
                 if Desk.confirming: ConfirmationPage {
                     width: parent.width;
@@ -341,17 +458,71 @@ export component DeskWindow inherits Window {
             Rectangle {
                 height: 36px;
                 background: #141c22;
-                Text {
-                    x: 8px;
-                    width: parent.width - 16px;
-                    height: parent.height;
-                    text: Desk.busy ? Desk.tx("Please wait", "Please wait", "請稍候", "請稍候", "请稍候") + " · " + Desk.status : Desk.status;
-                    accessible-label: Desk.status;
-                    color: #a8bbc5;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                    vertical-alignment: center;
-                    overflow: elide;
+                HorizontalLayout {
+                    padding: 2px;
+                    spacing: 6px;
+                    Text {
+                        text: root.status-line;
+                        accessible-role: text;
+                        accessible-label: root.status-line;
+                        color: #a8bbc5;
+                        font-size: 12px;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    status_toggle := FocusScope {
+                        width: Desk.confirming ? 0px : 112px;
+                        height: 32px;
+                        visible: !Desk.confirming;
+                        enabled: !Desk.confirming;
+                        accessible-role: button;
+                        accessible-label: root.status-open
+                            ? Desk.tx("Hide status details", "Hide status details", "收合狀態詳情", "收合狀態詳情", "收起状态详情")
+                            : Desk.tx("Status details", "Status details", "狀態詳情", "狀態詳情", "状态详情");
+                        property <string> down-key: "";
+                        changed has-focus => { if (!self.has-focus) { self.down-key = ""; } }
+                        Rectangle {
+                            width: parent.width;
+                            height: parent.height;
+                            background: status_hit.pressed || status_toggle.down-key != "" ? #31515a : status_hit.has-hover ? #24343d : #141c22;
+                            border-width: status_toggle.has-focus ? 2px : 1px;
+                            border-color: status_toggle.has-focus ? #eef5fa : #354650;
+                            border-radius: 5px;
+                        }
+                        Text {
+                            width: parent.width - 8px;
+                            x: 4px;
+                            height: parent.height;
+                            text: root.status-open
+                                ? Desk.tx("Hide details", "Hide details", "收合詳情", "收合詳情", "收起详情")
+                                : Desk.tx("Details", "Details", "詳情", "詳情", "详情");
+                            color: #eef5fa;
+                            font-size: 14px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        status_hit := TouchArea {
+                            enabled: !Desk.confirming;
+                            clicked => { status_toggle.down-key = ""; status_toggle.focus(); root.toggle-status(); }
+                        }
+                        key-pressed(event) => {
+                            if (event.text == Key.Return || event.text == " ") {
+                                if (status_toggle.down-key == "") { status_toggle.down-key = event.text; }
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        key-released(event) => {
+                            if (status_toggle.down-key != "" && event.text == status_toggle.down-key) {
+                                status_toggle.down-key = "";
+                                root.toggle-status();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
                 }
             }
         }
@@ -371,5 +542,5 @@ export component DeskWindow inherits Window {
         }
     }
 }
-// OpenAI-Codex_HomeGuidance
+// OpenAI-Codex_StatusDetail
 // OpenAI-Codex_VS_Designer01

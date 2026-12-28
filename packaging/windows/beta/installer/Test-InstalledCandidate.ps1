@@ -3462,6 +3462,60 @@ try {
         }
     }
 
+    if ($isUpgradeScenario) {
+        # OpenAI-Codex_SourceCode01: prove that silence alone cannot replace a verified baseline.
+        $currentStep = 'unconfirmed upgrade refusal'
+        [void](Test-PreviousProductManagedCachePresent -ProductCode $baseline.ProductCode)
+        $consentCache = Get-CurrentUserMsiProductValue -ProductCode $baseline.ProductCode -Property 'LocalPackage'
+        $consentCacheHash = Get-Sha256Hex -Path $consentCache
+        $consentSource = Get-CurrentUserMsiProductValue -ProductCode $baseline.ProductCode -Property 'InstallSource'
+        Assert-NoReparseAncestors -Path $guiPath
+        $consentExecutableHash = Get-Sha256Hex -Path $guiPath
+        foreach ($consentKind in @('msi','exe')) {
+            if ($consentKind -ceq 'msi') {
+                $consentLog = Join-Path $runnerTemp ('ShadowPlayer-ConsentRefusal-' + [Guid]::NewGuid().ToString('N') + '.msi.log')
+                $consentCode = Get-InstallerReturnCode -Executable $msiexecPath `
+                    -Arguments @('/i',$msiPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$consentLog) -WorkingDirectory $runnerTemp
+                if ((Get-ProductState -ProductCode $productCode) -ne -1) { $installedByThisTest = $true }
+                if ($consentCode -ne 1603 -or -not (Test-Path -LiteralPath $consentLog -PathType Leaf)) {
+                    throw 'Unconfirmed MSI upgrade did not fail at LaunchConditions.'
+                }
+                Assert-NoReparseAncestors -Path $consentLog
+                $consentLogItem = Get-Item -LiteralPath $consentLog -Force
+                if ($consentLogItem.Length -le 0 -or $consentLogItem.Length -gt 16777216) { throw 'Consent refusal log is outside the test bound.' }
+                $consentLogText = [IO.File]::ReadAllText($consentLog)
+                if (-not $consentLogText.Contains('Back up your ShadowPlayer data before upgrading.') -or
+                    $consentLogText -notmatch 'Action ended[^\r\n]*:\s*LaunchConditions\.\s*Return value 3\.') {
+                    throw 'The MSI did not report the explicit backup acknowledgement condition.'
+                }
+            }
+            else {
+                $consentCode = Get-InstallerReturnCode -Executable $setupPath -Arguments @('--ci-silent') -WorkingDirectory $runnerTemp
+                if ((Get-ProductState -ProductCode $productCode) -ne -1) { $installedByThisTest = $true }
+                if ($consentCode -ne 1602) { throw 'Unconfirmed Setup upgrade did not return cancellation.' }
+            }
+            Assert-Registration -ProductCode $baseline.ProductCode -ExpectedName $baseline.ProductName -ExpectedVersion $baselineVersion
+            Assert-GuardedProductAbsent -ProductCode $productCode
+            $consentInstaller = New-WindowsInstallerCom
+            try {
+                if ([string]$consentInstaller.ProductInfo($baseline.ProductCode,'PackageCode') -cne $previousPackageCode) {
+                    throw 'The baseline package registration changed after consent refusal.'
+                }
+            }
+            finally { Release-ComReference $consentInstaller }
+            if ((Get-CurrentUserMsiProductValue -ProductCode $baseline.ProductCode -Property 'InstallSource') -cne $consentSource -or
+                (Get-CurrentUserMsiProductValue -ProductCode $baseline.ProductCode -Property 'LocalPackage') -cne $consentCache -or
+                (Get-Sha256Hex -Path $consentCache) -cne $consentCacheHash -or (Get-Sha256Hex -Path $guiPath) -cne $consentExecutableHash) {
+                throw 'The baseline source, managed cache or executable changed after consent refusal.'
+            }
+            Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+            if ((Get-Sha256Hex -Path $msiPath) -cne $MsiSha256.ToLowerInvariant() -or
+                (Get-Sha256Hex -Path $setupPath) -cne $SetupSha256.ToLowerInvariant()) {
+                throw 'The candidate artifacts changed after consent refusal.'
+            }
+        }
+    }
+
     if ($isRollbackScenario) {
         # OpenAI-Codex_SourceCode03: a read lease on the test-owned executable can force an
         # installer failure without changing either MSI or adding a product test hook.
@@ -3483,7 +3537,7 @@ try {
         $lease = [IO.File]::Open($guiPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
         try {
             $currentStep = 'candidate Setup rollback attempt'
-            $installReturnCode = Get-InstallerReturnCode -Executable $setupPath -Arguments @('--ci-silent') -WorkingDirectory $runnerTemp
+            $installReturnCode = Get-InstallerReturnCode -Executable $setupPath -Arguments @('--ci-silent','--backup-confirmed') -WorkingDirectory $runnerTemp
             if ((Get-ProductState -ProductCode $productCode) -ne -1) { $installedByThisTest = $true }
         }
         finally { $lease.Dispose() }
@@ -3562,6 +3616,8 @@ try {
         $startInfo.RedirectStandardError = $true
         Set-MinimalWindowsChildEnvironment -StartInfo $startInfo -TemporaryDirectory $runnerTemp
         $startInfo.ArgumentList.Add('--ci-silent')
+        # OpenAI-Codex_SourceCode01: Only the hosted upgrade test explicitly acknowledges its synthetic backup.
+        if ($isUpgradeScenario) { $startInfo.ArgumentList.Add('--backup-confirmed') }
         $process = [Diagnostics.Process]::new()
         $process.StartInfo = $startInfo
         $setupLeases = $null
@@ -3636,7 +3692,9 @@ try {
         if ($Scenario -ceq 'fresh') {
             try { $installWatch = [Diagnostics.Stopwatch]::StartNew() } catch { }
         }
-        $installReturnCode = Get-InstallerReturnCode -Executable $msiexecPath -Arguments @('/i',$msiPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$logPath) -WorkingDirectory $runnerTemp
+        $candidateMsiArguments = @('/i',$msiPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$logPath)
+        if ($isUpgradeScenario) { $candidateMsiArguments += 'SPBACKUPACK=1' }
+        $installReturnCode = Get-InstallerReturnCode -Executable $msiexecPath -Arguments $candidateMsiArguments -WorkingDirectory $runnerTemp
         if ($null -ne $installWatch) {
             try {
                 $installWatch.Stop()

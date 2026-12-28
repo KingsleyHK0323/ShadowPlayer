@@ -269,7 +269,8 @@ try {
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $preflightPath -PathType Leaf)) { throw 'The MSI preflight compiler failed.' }
     $preflightSha = Get-Sha256Hex -Path $preflightPath
 
-    $secureProperties = if ($isFreshOnly) { 'SPOLDER;SPNEWER' } else { 'SPPREVIOUS;SPPREVIOUS101;SPPREVIOUS110;SPOLDER;SPNEWER' }
+    # OpenAI-Codex_SourceCode01: Only an explicit acknowledgement crosses into the execute sequence.
+    $secureProperties = if ($isFreshOnly) { 'SPOLDER;SPNEWER' } else { 'SPPREVIOUS;SPPREVIOUS101;SPPREVIOUS110;SPOLDER;SPNEWER;SPBACKUPACK' }
     $properties = @(
         @('ShadowPlayerPreflightSha256',$preflightSha),
         @('ProductCode',$productCode),
@@ -337,7 +338,7 @@ try {
         }
         Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @($allPreviousCondition,'An unknown or additional older ShadowPlayer installation is present.')
         Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('Installed OR NOT SPNEWER','A ShadowPlayer installation of this version or newer is already present.')
-
+        Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('Installed OR NOT SPOLDER OR ((UILevel=5 OR UILevel=2) AND SPBACKUPACK="1")','Back up your ShadowPlayer data before upgrading. Run interactive Setup to confirm, or explicitly acknowledge the backup for an unattended upgrade.')
     }
     Add-MsiRow -Installer $installer -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description') -Values @('Installed OR (NOT DISABLEROLLBACK AND NOT RollbackDisabled)','Windows Installer rollback must be enabled before installing or upgrading ShadowPlayer.')
     $executeRows = @(
@@ -357,6 +358,10 @@ try {
         @('ExecuteAction','NOT Installed OR REINSTALL OR REMOVE~="ALL"',1300),
         @('FatalErrorDlg',$null,-3),@('UserExitDlg',$null,-2),@('ExitDialog',$null,-1)
     )
+    if (-not $isFreshOnly) {
+        # Full UI asks before LaunchConditions; reduced/basic/quiet installs cannot infer consent.
+        $uiRows += ,@('BackupConsentDlg','UILevel=5 AND NOT Installed AND SPOLDER',80)
+    }
     foreach ($row in $uiRows) { Add-MsiRow -Installer $installer -Database $database -Table 'InstallUISequence' -Columns @('Action','Condition','Sequence') -Values $row }
 
     $dialogs = @(
@@ -368,6 +373,9 @@ try {
         @('FatalErrorDlg',50,50,370,150,3,'Setup failed','ErrorOk','ErrorOk','ErrorOk'),
         @('ErrorDialog',50,50,450,150,65539,'ShadowPlayer Setup Error','ErrorText','ErrorOk','ErrorCancel')
     )
+    if (-not $isFreshOnly) {
+        $dialogs += ,@('BackupConsentDlg',50,50,370,190,3,'ShadowPlayer Upgrade','CancelButton','CancelButton','CancelButton')
+    }
     foreach ($row in $dialogs) { Add-MsiRow -Installer $installer -Database $database -Table 'Dialog' -Columns @('Dialog','HCentering','VCentering','Width','Height','Attributes','Title','Control_First','Control_Default','Control_Cancel') -Values $row }
     $controls = @(
         @('WelcomeDlg','WelcomeText','Text',20,20,330,100,3,$null,'This installs ShadowPlayer Snapshot v1.1.1 for this Windows user. Back up any data you want to keep before continuing. An eligible previous version will be replaced. Choose Cancel to leave it unchanged.',$null,$null),
@@ -395,6 +403,11 @@ try {
         @('ErrorDialog','ErrorRetry','PushButton',310,105,55,24,3,$null,'&Retry',$null,$null),
         @('ErrorDialog','ErrorYes','PushButton',368,105,55,24,3,$null,'&Yes',$null,$null)
     )
+    if (-not $isFreshOnly) {
+        $controls += ,@('BackupConsentDlg','BackupText','Text',20,20,330,100,3,$null,'An eligible previous version will be replaced. Back up any ShadowPlayer data you want to keep first. Choose Cancel to leave the previous version unchanged.',$null,$null)
+        $controls += ,@('BackupConsentDlg','ContinueButton','PushButton',150,150,145,20,3,$null,'I backed up - &Continue','CancelButton',$null)
+        $controls += ,@('BackupConsentDlg','CancelButton','PushButton',300,150,55,20,3,$null,'Cancel','ContinueButton',$null)
+    }
     foreach ($row in $controls) { Add-MsiRow -Installer $installer -Database $database -Table 'Control' -Columns @('Dialog_','Control','Type','X','Y','Width','Height','Attributes','Property','Text','Control_Next','Help') -Values $row }
     $events = @(
         @('WelcomeDlg','InstallButton','EndDialog','Return','1',1),@('WelcomeDlg','CancelButton','EndDialog','Exit','1',1),
@@ -407,6 +420,12 @@ try {
         @('ErrorDialog','ErrorOk','EndDialog','ErrorOk','1',1),@('ErrorDialog','ErrorRetry','EndDialog','ErrorRetry','1',1),
         @('ErrorDialog','ErrorYes','EndDialog','ErrorYes','1',1)
     )
+    if (-not $isFreshOnly) {
+        # OpenAI-Codex_SourceCode01: Cancel is the default; only Continue records the acknowledgement.
+        $events += ,@('BackupConsentDlg','ContinueButton','[SPBACKUPACK]','1','1',1)
+        $events += ,@('BackupConsentDlg','ContinueButton','EndDialog','Return','1',2)
+        $events += ,@('BackupConsentDlg','CancelButton','EndDialog','Exit','1',1)
+    }
     foreach ($row in $events) { Add-MsiRow -Installer $installer -Database $database -Table 'ControlEvent' -Columns @('Dialog_','Control_','Event','Argument','Condition','Ordering') -Values $row }
     Add-MsiRow -Installer $installer -Database $database -Table 'EventMapping' -Columns @('Dialog_','Control_','Event','Attribute') -Values @('ProgressDlg','ProgressBar','SetProgress','Progress')
 

@@ -7,11 +7,15 @@ export component DeskButton inherits Rectangle {
     in property <bool> selected: false;
     in property <bool> enabled: true;
     callback activated();
+    property <string> down-key: "";
+    changed enabled => { if (!root.enabled) { root.down-key = ""; } }
     min-height: 44px;
     preferred-height: 44px;
     border-radius: 5px;
-    background: !root.enabled ? #182027 : root.primary ? #8eeaf1 :
-                touch.has-hover ? #24343d : root.selected ? #1a3038 : #141c22;
+    background: !root.enabled ? #182027 :
+                (touch.pressed || root.down-key != "") ? (root.primary ? #65c8d1 : #31515a) :
+                touch.has-hover ? (root.primary ? #aff5f8 : #24343d) :
+                root.primary ? #8eeaf1 : root.selected ? #1a3038 : #141c22;
     border-width: focus_scope.has-focus ? 2px : 1px;
     border-color: focus_scope.has-focus ? #eef5fa : root.selected ? #8eeaf1 : #26323b;
     focus_scope := FocusScope {
@@ -20,12 +24,32 @@ export component DeskButton inherits Rectangle {
         enabled: root.enabled;
         accessible-role: button;
         accessible-label: root.caption;
+        changed has-focus => { if (!focus_scope.has-focus) { root.down-key = ""; } }
         key-pressed(event) => {
-            if (event.text == Key.Return || event.text == " ") {
-                root.activated();
+            if (root.enabled && focus_scope.has-focus && (event.text == Key.Return || event.text == " ")) {
+                if (root.down-key == "") { root.down-key = event.text; }
                 return accept;
             }
             return reject;
+        }
+        key-released(event) => {
+            if (root.down-key != "" && event.text == root.down-key) {
+                root.down-key = "";
+                if (root.enabled && focus_scope.has-focus) { root.activated(); }
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            x: 3px;
+            y: 3px;
+            width: parent.width - 6px;
+            height: parent.height - 6px;
+            visible: focus_scope.has-focus;
+            background: transparent;
+            border-width: 2px;
+            border-color: root.primary && root.enabled ? #0c1014 : #eef5fa;
+            border-radius: 3px;
         }
         Text {
             x: 10px;
@@ -42,7 +66,9 @@ export component DeskButton inherits Rectangle {
             width: parent.width;
             height: parent.height;
             enabled: root.enabled;
+            changed pressed => { if (touch.pressed) { root.down-key = ""; } }
             clicked => {
+                root.down-key = "";
                 focus_scope.focus();
                 root.activated();
             }
@@ -107,40 +133,51 @@ export component HomePage inherits Rectangle {
         height: self.preferred-height;
         spacing: 8px;
         Text {
-            text: Desk.tx("Try Signal Catch", "Try Signal Catch", "試玩 Signal Catch", "試玩 Signal Catch", "试玩 Signal Catch");
+            text: Desk.tx("Quick start · about 5 minutes", "Quick start · about 5 minutes", "快速體驗 · 約五分鐘", "快速體驗 · 約五分鐘", "快速体验 · 约五分钟");
             color: #eef5fa;
             font-size: 23px;
             font-weight: 700;
             wrap: word-wrap;
         }
         Text {
-            text: Desk.tx("ShadowPlayer learns from your local Signal Catch demonstrations without controlling other windows.", "ShadowPlayer learns from your local Signal Catch demonstrations without controlling other windows.", "ShadowPlayer 在本機從 Signal Catch 示範中學習，不會控制其他視窗。", "ShadowPlayer 在本機從 Signal Catch 示範中學習，不會控制其他視窗。", "ShadowPlayer 在本地从 Signal Catch 示范中学习，不会控制其他窗口。");
+            text: Desk.tx("In Signal Catch, ShadowPlayer learns locally from your inputs without controlling other windows.", "In Signal Catch, ShadowPlayer learns locally from your inputs without controlling other windows.", "在 Signal Catch 中，ShadowPlayer 在本機學習你的操作，不會控制其他視窗。", "在 Signal Catch 中，ShadowPlayer 在本機學習你的操作，不會控制其他視窗。", "在 Signal Catch 中，ShadowPlayer 在本地学习你的操作，不会控制其他窗口。");
             color: #a8bbc5;
             font-size: 16px;
             wrap: word-wrap;
         }
         HomeStep {
             heading: Desk.tx("1 · Teach", "1 · Teach", "1 · 示範教學", "1 · 示範教學", "1 · 示范教学");
-            description: Desk.tx("Record at least 12 samples, then stop and train.", "Record at least 12 samples, then stop and train.", "記錄至少 12 筆樣本，然後停止並訓練。", "記錄至少 12 筆樣本，然後停止並訓練。", "记录至少 12 个样本，然后停止并训练。");
+            description: Desk.tx("Choose Teach, Tab to the play area, then hold Left and Right in turn.", "Choose Teach, Tab to the play area, then hold Left and Right in turn.", "選擇示範，按 Tab 聚焦遊戲區，再輪流按住左右方向鍵。", "選擇示範，按 Tab 聚焦遊戲區，再輪流按住左右方向鍵。", "选择示范，按 Tab 聚焦游戏区，再轮流按住左右方向键。");
             button-caption: Desk.tx("Open Teach", "Open Teach", "開啟示範教學", "開啟示範教學", "打开示范教学");
             destination: "2";
             primary: !Desk.trained;
         }
         HomeStep {
-            heading: Desk.tx("2 · Imitate", "2 · Imitate", "2 · 模仿", "2 · 模仿", "2 · 模仿");
+            heading: Desk.tx("2 · Train and imitate", "2 · Train and imitate", "2 · 訓練與模仿", "2 · 訓練與模仿", "2 · 训练与模仿");
             description: Desk.trained
-                ? Desk.tx("Review the trained model on the practice canvas.", "Review the trained model on the practice canvas.", "在練習畫布檢視已訓練的模型。", "在練習畫布檢視已訓練的模型。", "在练习画布查看已训练的模型。")
-                : Desk.tx("Waiting for training. Complete Teach first.", "Waiting for training. Complete Teach first.", "等待學習。請先完成示範教學。", "等待學習。請先完成示範教學。", "等待学习。请先完成示范教学。");
+                ? Desk.tx("Training is ready. Open Imitate to compare the model.", "Training is ready. Open Imitate to compare the model.", "訓練已就緒。開啟模仿以比較模型。", "訓練已就緒。開啟模仿以比較模型。", "训练已就绪。打开模仿以比较模型。")
+                : Desk.tx("Collect at least 12 samples, then Stop and Train. Samples: \{Desk.samples}.", "Collect at least 12 samples, then Stop and Train. Samples: \{Desk.samples}.", "收集至少 12 筆樣本，再停止並訓練。目前：\{Desk.samples} 筆。", "收集至少 12 筆樣本，再停止並訓練。目前：\{Desk.samples} 筆。", "收集至少 12 个样本，再停止并训练。当前：\{Desk.samples} 个。");
             button-caption: Desk.tx("Open Imitate", "Open Imitate", "開啟模仿", "開啟模仿", "打开模仿");
             destination: "3";
             available: Desk.trained;
             primary: Desk.trained;
         }
         HomeStep {
-            heading: Desk.tx("3 · Export ZIP", "3 · Export ZIP", "3 · 匯出 ZIP", "3 · 匯出 ZIP", "3 · 导出 ZIP");
-            description: Desk.tx("Review learning data and choose what to export.", "Review learning data and choose what to export.", "檢視學習資料並選擇匯出內容。", "檢視學習資料並選擇匯出內容。", "查看学习数据并选择导出内容。");
+            heading: Desk.tx("3 · Learning data", "3 · Learning data", "3 · 學習資料", "3 · 學習資料", "3 · 学习数据");
+            description: Desk.tx("Review learning data and export to a new ZIP.", "Review learning data and export to a new ZIP.", "檢視學習資料並匯出至新的 ZIP。", "檢視學習資料並匯出至新的 ZIP。", "查看学习数据并导出到新的 ZIP。");
             button-caption: Desk.tx("Open Learning data", "Open Learning data", "開啟學習資料", "開啟學習資料", "打开学习数据");
             destination: "5";
+        }
+        Rectangle { height: 1px; background: #26323b; }
+        Text {
+            text: Desk.tx("For other windows, review capture permissions in Game Monitor. Opening it grants no access.", "For other windows, review capture permissions in Game Monitor. Opening it grants no access.", "如需其他視窗，請在遊戲監控檢視擷取權限。開啟頁面不會授權。", "如需其他視窗，請在遊戲監控檢視擷取權限。開啟頁面不會授權。", "如需其他窗口，请在游戏监控查看采集权限。打开页面不会授权。");
+            color: #a8bbc5;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        DeskButton {
+            caption: Desk.tx("Open Game Monitor", "Open Game Monitor", "開啟遊戲監察", "開啟遊戲監控", "打开游戏监控");
+            activated => { Desk.action("page", "1"); }
         }
         DeskButton {
             caption: Desk.details ? Desk.tx("Hide details", "Hide details", "收起詳情", "收合詳情", "收起详情") :
@@ -154,4 +191,4 @@ export component HomePage inherits Rectangle {
         }
     }
 }
-// OpenAI-Codex_HomeGuidance
+// OpenAI-Codex_VS_Designer01

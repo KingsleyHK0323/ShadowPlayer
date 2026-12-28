@@ -2,22 +2,29 @@ import { Desk } from "state.slint";
 import { ScrollView, LineEdit } from "std-widgets.slint";
 
 // Shared keyboard-accessible controls for settings and consent.
-// OpenAI-Codex_native111_controlsync
+// OpenAI-Codex_ControlStates
 export component SettingsAction inherits FocusScope {
     in property <string> caption;
     in property <bool> available: true;
     in property <bool> selected: false;
     in property <bool> primary: false;
     callback activated();
+    property <string> down-key: "";
+    enabled: root.available;
     min-height: max(44px, caption-text.preferred-height + 16px);
     preferred-height: self.min-height;
     accessible-role: button;
     accessible-label: root.caption;
-    accessible-description: !root.available ? Desk.tx("Unavailable", "Unavailable", "無法使用", "無法使用", "不可用") : root.selected ? Desk.tx("Selected", "Selected", "已選取", "已選取", "已选择") : "";
+    accessible-description: root.selected && !root.available
+        ? Desk.tx("Selected · Unavailable", "Selected · Unavailable", "已選取 · 無法使用", "已選取 · 無法使用", "已选择 · 不可用")
+        : !root.available ? Desk.tx("Unavailable", "Unavailable", "無法使用", "無法使用", "不可用")
+        : root.selected ? Desk.tx("Selected", "Selected", "已選取", "已選取", "已选择") : "";
+    changed has-focus => { if (!root.has-focus) { root.down-key = ""; } }
+    changed available => { if (!root.available) { root.down-key = ""; } }
     Rectangle {
         width: parent.width;
         height: parent.height;
-        background: !root.available ? #182128 : hit.pressed ? #31515a : hit.has-hover ? #223b43 : root.primary && !root.selected ? #8eeaf1 : #182229;
+        background: !root.available ? #182128 : hit.pressed || root.down-key != "" ? #31515a : hit.has-hover ? #223b43 : root.primary && !root.selected ? #8eeaf1 : #182229;
         border-width: root.has-focus || root.selected ? 2px : 1px;
         border-color: root.has-focus ? #eef5fa : root.selected ? #8eeaf1 : #354650;
         border-radius: 5px;
@@ -27,7 +34,7 @@ export component SettingsAction inherits FocusScope {
         width: parent.width - 16px;
         height: parent.height;
         text: root.caption;
-        color: !root.available ? #81949e : root.primary && !root.selected && !hit.has-hover && !hit.pressed ? #0c1014 : #eef5fa;
+        color: !root.available ? #a8bbc5 : root.primary && !root.selected && !hit.has-hover && !hit.pressed && root.down-key == "" ? #0c1014 : #eef5fa;
         font-size: 14px;
         font-weight: 600;
         horizontal-alignment: center;
@@ -36,17 +43,24 @@ export component SettingsAction inherits FocusScope {
     }
     hit := TouchArea {
         enabled: root.available;
-        clicked => { root.focus(); root.activated(); }
+        clicked => { root.down-key = ""; root.focus(); root.activated(); }
     }
     key-pressed(event) => {
         if (root.available && (event.text == " " || event.text == Key.Return)) {
-            root.activated();
+            if (root.down-key == "") { root.down-key = event.text; }
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (root.down-key != "" && event.text == root.down-key) {
+            root.down-key = "";
+            if (root.available && root.has-focus) { root.activated(); }
             return accept;
         }
         return reject;
     }
 }
-
 export component SettingsText inherits Text {
     color: #a8bbc5;
     font-size: 14px;
@@ -72,31 +86,31 @@ export component LanguageChoices inherits VerticalLayout {
     SettingsAction {
         caption: Desk.tx("English (US)", "English (US)", "英文（美國）", "英文（美國）", "英语（美国）");
         selected: Desk.lang == 0;
-        available: !Desk.busy;
+        available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(0); }
     }
     SettingsAction {
         caption: Desk.tx("English (UK)", "English (UK)", "英文（英國）", "英文（英國）", "英语（英国）");
         selected: Desk.lang == 1;
-        available: !Desk.busy;
+        available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(1); }
     }
     SettingsAction {
         caption: Desk.tx("Chinese (Hong Kong)", "Chinese (Hong Kong)", "繁體中文（香港）", "繁體中文（香港）", "繁体中文（香港）");
         selected: Desk.lang == 2;
-        available: !Desk.busy;
+        available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(2); }
     }
     SettingsAction {
         caption: Desk.tx("Chinese (Taiwan)", "Chinese (Taiwan)", "繁體中文（台灣）", "繁體中文（台灣）", "繁体中文（台湾）");
         selected: Desk.lang == 3;
-        available: !Desk.busy;
+        available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(3); }
     }
     SettingsAction {
         caption: Desk.tx("Chinese (Simplified)", "Chinese (Simplified)", "簡體中文", "簡體中文", "简体中文");
         selected: Desk.lang == 4;
-        available: !Desk.busy;
+        available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(4); }
     }
 }
@@ -104,6 +118,7 @@ export component LanguageChoices inherits VerticalLayout {
 component RatePreset inherits SettingsAction {
     in property <int> value;
     selected: Desk.mode == root.value;
+    available: !Desk.busy && !Desk.confirming;
     activated => { Desk.action("mode", "\{root.value}"); }
 }
 
@@ -208,7 +223,7 @@ export component SettingsPage inherits Rectangle {
                 }
                 SettingsAction {
                     caption: Desk.tx("Apply custom rates", "Apply custom rates", "套用自訂速率", "套用自訂速率", "应用自定义速率");
-                    available: root.valid-rates;
+                    available: root.valid-rates && !Desk.busy && !Desk.confirming;
                     activated => { Desk.action("rates", "\{root.key-draft},\{root.full-draft}"); }
                 }
             }
@@ -223,6 +238,7 @@ export component SettingsPage inherits Rectangle {
             SettingsAction {
                 caption: Desk.tx("Allow automatic checks", "Allow automatic checks", "允許自動檢查", "允許自動檢查", "允许自动检查");
                 selected: Desk.check-updates;
+                available: !Desk.busy && !Desk.confirming;
                 activated => { Desk.action("updates", "true"); }
             }
             SettingsAction {
@@ -232,7 +248,7 @@ export component SettingsPage inherits Rectangle {
             }
             SettingsAction {
                 caption: Desk.tx("Check for updates now", "Check for updates now", "立即檢查更新", "立即檢查更新", "立即检查更新");
-                available: !Desk.busy;
+                available: !Desk.busy && !Desk.confirming;
                 activated => { Desk.action("check", ""); }
             }
             if Desk.has-update || Desk.downloaded: VerticalLayout {
@@ -244,12 +260,12 @@ export component SettingsPage inherits Rectangle {
                 }
                 SettingsAction {
                     caption: Desk.tx("Review download", "Review download", "確認下載資訊", "確認下載資訊", "查看下载信息");
-                    available: Desk.has-update && !Desk.downloaded && !Desk.busy;
+                    available: Desk.has-update && !Desk.downloaded && !Desk.busy && !Desk.confirming;
                     activated => { Desk.action("download", ""); }
                 }
                 SettingsAction {
                     caption: Desk.tx("Review installation", "Review installation", "確認安裝資訊", "確認安裝資訊", "查看安装信息");
-                    available: Desk.downloaded && !Desk.busy;
+                    available: Desk.downloaded && !Desk.busy && !Desk.confirming;
                     activated => { Desk.action("install", ""); }
                 }
             }

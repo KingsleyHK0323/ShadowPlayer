@@ -2,6 +2,10 @@
 
 ## Snapshot 1.1.1 — Unpublished source-development candidate
 
+- Require explicit backup acknowledgement for eligible Windows upgrades, including silent setup. Check the expected Linux installation tree before replacement. Limit first-use reset to recognized current-account app state, with a cancel option and a reminder to back up separately.
+- Recheck local update permissions and profile identity around pending actions. Keep update checking, download and installer handoff separately confirmed.
+- Bind workspace operations to the selected root identity. Show the disk version for conflict review, protect file and record drafts, and retain explicit database creation controls.
+- Clarify Teach input sources and independent keyboard and pointer holds. Add first-run guidance, control states and status details. Measure synthetic frame-analysis cost separately from capture, I/O and display. No real-game frame rate or acceptance result is established. <!-- OpenAI-Codex_native111_docs_f -->
 - Require fresh input to start recording or resume Teach. A verified release can record neutral. Bind controller axes, direction hats or button pairs before teaching.
 - Group recorded sources and retain exact per-row provenance in the opt-in v5 learning ZIP export. Keep older ZIPs readable without restoring permissions.
 - Protect unsaved workspace drafts when switching or closing. Reject stale monitor frames and require separate update check, download and launch consent.

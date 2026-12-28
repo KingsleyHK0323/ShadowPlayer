@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 import math
 import sys
@@ -14,6 +15,7 @@ from shadowplayer_worker.privacy import privacy_notice as notice
 _LANGUAGES = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
 _REQUEST_LIMIT = 1024 * 1024
 _RESPONSE_LIMIT = 8 * 1024 * 1024
+_active_profile = None
 
 
 class ProfileError(Exception):
@@ -68,6 +70,21 @@ def _read_profile_files(store):
 
 def _notice_marker(preferences, decision):
     return decision, getattr(preferences, "notice_item", None)
+
+
+# OpenAI-Codex_UpdateRecheck: bind consent to the exact local files, including replacement.
+def _state_stamp(plan, preferences, decision):
+    identity = (str(plan.directory), plan.directory_identity, plan.read_only, plan.completed,
+                plan.items, plan.journal, getattr(preferences, "preference_item", None),
+                getattr(preferences, "notice_item", None), decision)
+    return hashlib.sha256(repr(identity).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def require_update_authority(*, automatic=False):
+    """Recheck the active engine's notice and, for automatic checks, its network choice."""
+    if _active_profile is None:
+        raise ProfileError("consent_required")
+    return _active_profile.authorize_update(automatic=automatic)
 
 
 def _snapshot():
@@ -170,9 +187,37 @@ class NativeProfile:
         self._session_notice = None
         self._language = None
         self._closed = False
+        self._authority = None
+        self._observed = None
+
+    def _publish_view(self, plan, preferences, decision):
+        global _active_profile
+        view = self._view(plan, preferences, decision)
+        stamp = _state_stamp(plan, preferences, decision)
+        view["stamp"] = stamp
+        self._observed = stamp
+        self._authority = stamp if view["accepted"] and not plan.read_only else None
+        _active_profile = self
+        return view
+
+    def authorize_update(self, *, automatic=False):
+        if self._closed or self._authority is None:
+            raise ProfileError("consent_required")
+        plan, preferences, decision = _snapshot()
+        view = self._view(plan, preferences, decision)
+        if (plan.read_only or plan.items or not view["accepted"]
+                or (automatic and not view["updates"])
+                or _state_stamp(plan, preferences, decision) != self._authority):
+            raise ProfileError("consent_changed")
+        return self._authority
 
     def close(self):
         """Revoke session-only consent and any unconfirmed reset plan."""
+        global _active_profile
+        if _active_profile is self:
+            _active_profile = None
+        self._authority = None
+        self._observed = None
         self._plan = None
         self._accepted = False
         self._session_notice = None
@@ -207,12 +252,14 @@ class NativeProfile:
         try:
             return self._handle(op, params)
         except ProfileError as error:
-            if error.code in ("storage_unavailable", "consent_changed"):
+            if error.code in ("storage_unavailable", "consent_changed", "preferences_changed"):
+                self._authority = self._observed = None
                 self._plan = None
                 self._accepted = False
                 self._language = None
             raise
         except (OSError, ValueError, TypeError, OverflowError, reset.ResetError) as error:
+            self._authority = self._observed = None
             self._plan = None
             self._accepted = False
             self._language = None
@@ -230,7 +277,7 @@ class NativeProfile:
             if plan.items:
                 self._accepted = False
                 self._language = None
-            return self._view(plan, preferences, decision)
+            return self._publish_view(plan, preferences, decision)
         if op == "profile_reset":
             _params(params, ("confirmed",))
             _confirmed(params["confirmed"])
@@ -241,7 +288,7 @@ class NativeProfile:
                 raise ProfileError("storage_unavailable")
             self._accepted = False
             self._language = None
-            return self._view(*_snapshot())
+            return self._publish_view(*_snapshot())
         if op == "profile_accept":
             _params(params, ("remember", "lang"))
             remember = _boolean(params["remember"])
@@ -249,6 +296,8 @@ class NativeProfile:
             plan, preferences, decision = _snapshot()
             if plan.items:
                 raise ProfileError("reset_required")
+            if self._observed is None or self._observed != _state_stamp(plan, preferences, decision):
+                raise ProfileError("consent_changed")
             if not remember and decision is not None and decision["version"] == notice.NOTICE_VERSION:
                 # A remembered decision can only be revoked through the confirmed forget operation.
                 raise ProfileError("forget_required")
@@ -265,7 +314,7 @@ class NativeProfile:
             self._session_notice = _notice_marker(preferences, decision) if not remember else None
             self._language = lang
             self._plan = None
-            return self._view(*_snapshot())
+            return self._publish_view(*_snapshot())
         if op not in ("profile_forget", "profile_updates", "profile_preferences"):
             raise ProfileError("invalid_operation")
         if op == "profile_forget":
@@ -297,9 +346,13 @@ class NativeProfile:
             self._accepted = False
             self._session_notice = None
             self._language = None
-            return self._view(*_snapshot())
+            return self._publish_view(*_snapshot())
         if plan.read_only:
             raise ProfileError("read_only")
+        if op == "profile_updates" and params["enabled"]:
+            # A grant must still refer to the state shown before confirmation.
+            if self._authority != _state_stamp(plan, preferences, decision):
+                raise ProfileError("consent_changed")
         if op == "profile_updates":
             enabled = params["enabled"]
             # Persist withdrawals even when already disabled, so a pending grant cannot win.
@@ -324,7 +377,7 @@ class NativeProfile:
                         updates=latest.get("update_check_permission"),
                     )
             self._language = language
-        return self._view(*_snapshot())
+        return self._publish_view(*_snapshot())
 
 
 def _unique(pairs):

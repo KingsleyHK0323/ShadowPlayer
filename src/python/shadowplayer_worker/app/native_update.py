@@ -5,6 +5,7 @@ OpenAI-Codex_Update
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import platform as system_platform
@@ -12,6 +13,8 @@ import stat
 import sys
 import tempfile
 from threading import Lock
+from time import monotonic
+import uuid
 
 from .update_service import (
     Offer, UpdateCancellation, UpdateCheckResult, UpdateService, Verified, _regular_path,
@@ -217,29 +220,198 @@ def _linux_directory():
 
 
 def _private_directory(platform):
-    return _windows_directory() if platform == "windows" else _linux_directory()
+    if platform == "windows":
+        return _windows_directory()
+    base = _linux_directory()
+    before = _stage_identity(base, directory=True)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(base, flags)
+    try:
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino, 0) != before:
+            _fail("storage_unavailable")
+        name = ".shadowplayer-native-update-" + uuid.uuid4().hex
+        os.mkdir(name, mode=0o700, dir_fd=fd)
+        child = os.open(name, flags, dir_fd=fd)
+        try:
+            info = os.fstat(child)
+            identity = (info.st_dev, info.st_ino, 0)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                _fail("storage_unavailable")
+        finally:
+            os.close(child)
+    finally:
+        os.close(fd)
+    stage = base / name
+    if _stage_identity(base, directory=True) != before or _stage_identity(stage, directory=True) != identity:
+        _fail("storage_unavailable")
+    return stage
+
+
+# OpenAI-Codex_UpdateRecheck: only exact, owned, unhanded files may be removed.
+def _stage_identity(path, *, directory=False):
+    _regular_path(path)
+    info = path.lstat()
+    if (not info.st_ino or getattr(info, "st_file_attributes", 0) & 0x400
+            or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))
+            or (not directory and info.st_nlink != 1)):
+        _fail("storage_unavailable")
+    return info.st_dev, info.st_ino, info.st_size if not directory else 0
+
+
+def _delete_windows_file(path, identity, digest):
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes as w
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True, winmode=0x00000800)
+    create = kernel.CreateFileW
+    create.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, ctypes.c_void_p,
+                       w.DWORD, w.DWORD, w.HANDLE)
+    create.restype = w.HANDLE
+    dispose = kernel.SetFileInformationByHandle
+    dispose.argtypes = (w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD)
+    dispose.restype = w.BOOL
+    close = kernel.CloseHandle
+    close.argtypes, close.restype = (w.HANDLE,), w.BOOL
+    handle = create(str(path), 0x80010000, 1, None, 3, 0x00200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        return False
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        close(handle)
+        return False
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or (info.st_dev, info.st_ino, info.st_size) != identity
+                or getattr(info, "st_file_attributes", 0) & 0x400
+                or hashlib.file_digest(stream, "sha256").hexdigest() != digest):
+            return False
+        delete = ctypes.c_ubyte(1)  # FILE_DISPOSITION_INFO
+        return bool(dispose(msvcrt.get_osfhandle(stream.fileno()), 4,
+                            ctypes.byref(delete), ctypes.sizeof(delete)))
+
+
+def _cleanup_stage(stage, record):
+    """Never enumerate, replace, or remove an unverified path."""
+    if stage is None:
+        return
+    root, root_identity = stage
+    try:
+        if _stage_identity(root, directory=True) != root_identity:
+            return
+        if record is not None:
+            path, parent_identity, identity, digest = record
+            parent = path.parent
+            if (parent != root and (parent.parent != root or
+                                    not parent.name.startswith(".shadowplayer-update-"))):
+                return
+            if (_stage_identity(parent, directory=True) != parent_identity
+                    or _stage_identity(path) != identity):
+                return
+            if os.name == "nt":
+                if not _delete_windows_file(path, identity, digest):
+                    return
+            else:
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                parent_fd = os.open(parent, flags)
+                try:
+                    info = os.fstat(parent_fd)
+                    if (info.st_dev, info.st_ino, 0) != parent_identity:
+                        return
+                    fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+                    with os.fdopen(fd, "rb") as stream:
+                        info = os.fstat(stream.fileno())
+                        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                                or (info.st_dev, info.st_ino, info.st_size) != identity
+                                or hashlib.file_digest(stream, "sha256").hexdigest() != digest):
+                            return
+                        current = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                        if (current.st_dev, current.st_ino, current.st_size) != identity:
+                            return
+                        os.unlink(path.name, dir_fd=parent_fd)
+                finally:
+                    os.close(parent_fd)
+            if parent != root and _stage_identity(parent, directory=True) == parent_identity:
+                parent.rmdir()
+        if _stage_identity(root, directory=True) == root_identity:
+            root.rmdir()
+    except (OSError, ValueError, NativeUpdateError):
+        # Uncertain identity or an installer-held file is retained.
+        return
+
+
+class _AuthorizedCancellation(UpdateCancellation):
+    def __init__(self, authorize):
+        super().__init__()
+        self.authorize = authorize
+        self.next_check = 0.0
+
+    def verify(self, *, force=False):
+        if super().__call__():
+            return False
+        now = monotonic()
+        if force or now >= self.next_check:
+            if not self.authorize():
+                self.set()
+                return False
+            self.next_check = now + 1.0
+        return True
+
+    def __call__(self):
+        return not self.verify()
+
+    def perform(self, action):
+        if not self.verify(force=True):
+            _fail("consent_required")
+        return super().perform(action)
+
+
+def _profile_authorized(automatic):
+    from .native_profile import require_update_authority
+
+    try:
+        return require_update_authority(automatic=automatic)
+    except Exception:
+        return False
 
 
 class NativeUpdate:
     """One local engine session. Paths and offers never come from IPC."""
 
-    def __init__(self, *, service=None, platform=None, directory_factory=None):
+    def __init__(self, *, service=None, platform=None, directory_factory=None, authorize=None):
         self._platform = _platform() if platform is None else platform
         if self._platform not in ("windows", "linux"):
             _fail("unsupported_platform")
         self._service = UpdateService() if service is None else service
         self._directory_factory = _private_directory if directory_factory is None else directory_factory
-        self._cancel = UpdateCancellation()
+        self._authorize = _profile_authorized if authorize is None else authorize
+        self._automatic = False
+        self._grant = None
+        self._cancel = _AuthorizedCancellation(
+            lambda: bool(self._grant) and self._authorize(self._automatic) == self._grant
+        )
         self._operation = Lock()
         self._state = Lock()
         self._closed = False
         self._offer = None
         self._verified = None
         self._directory = None
+        self._stage = self._record = None
+        self._handed = False
+
+    def _discard_stage(self):
+        if not self._handed:
+            _cleanup_stage(self._stage, self._record)
+        self._stage = self._record = None
 
     def _active(self):
         if self._closed or self._cancel.is_set():
             _fail("closed")
+        if not self._cancel.verify(force=True):
+            _fail("consent_required")
 
     def _validate(self, service, offer):
         if (type(offer) is not Offer or offer.platform != self._platform
@@ -257,7 +429,7 @@ class NativeUpdate:
 
     def handle(self, op: str, params: dict) -> dict:
         """Handle one strictly validated operation. All consent is per operation."""
-        if type(op) is not str or op not in ("update_check", "update_download", "update_install"):
+        if type(op) is not str or op not in ("update_check", "update_check_auto", "update_download", "update_install"):
             _fail("invalid_request")
         if type(params) is not dict or set(params) != {"consent"}:
             _fail("invalid_request")
@@ -267,14 +439,20 @@ class NativeUpdate:
             _fail("busy")
         try:
             with self._state:
+                self._automatic = op == "update_check_auto"
+                if op in ("update_check", "update_check_auto") and not self._closed and not self._cancel.is_set():
+                    self._grant = self._authorize(self._automatic)
                 self._active()
                 service, offer, verified, directory = self._service, self._offer, self._verified, self._directory
-                if op == "update_check":
+                if op in ("update_check", "update_check_auto"):
+                    self._discard_stage()
+                    self._directory = None
+                    self._handed = False
                     self._offer = self._verified = None
                 elif op == "update_install":
                     # A failed or uncertain launch cannot be replayed.
                     self._offer = self._verified = None
-            if op == "update_check":
+            if op in ("update_check", "update_check_auto"):
                 try:
                     result = service.check_result(
                         INSTALLED_TAG, platform=self._platform, channel="snapshot", consent=True,
@@ -308,6 +486,8 @@ class NativeUpdate:
                         except Exception:
                             _fail("storage_unavailable")
                     with self._state:
+                        if self._directory_factory is _private_directory:
+                            self._stage = (directory, _stage_identity(directory, directory=True))
                         self._active()
                         self._directory = directory
                     downloaded = service.download(offer, directory, consent=True, cancel=self._cancel)
@@ -319,11 +499,24 @@ class NativeUpdate:
                             parent.parent == directory and parent.name.startswith(".shadowplayer-update-"))):
                         _fail("download_failed")
                 except NativeUpdateError:
+                    with self._state:
+                        self._discard_stage()
+                        self._directory = None
                     raise
                 except Exception:
+                    with self._state:
+                        self._discard_stage()
+                        self._directory = None
                     _fail("download_failed")
                 with self._state:
-                    self._active()
+                    if self._stage is not None:
+                        self._record = (path, _stage_identity(parent, directory=True),
+                                        _stage_identity(path), offer.sha256)
+                    try:
+                        self._active()
+                    except NativeUpdateError:
+                        self._discard_stage()
+                        raise
                     self._verified = downloaded
                 return {"downloaded": True, "sha256": offer.sha256}
             if verified is None or offer is None or verified.offer is not offer:
@@ -332,6 +525,9 @@ class NativeUpdate:
                 _fail("unsupported")
             try:
                 self._validate(service, offer)
+                with self._state:
+                    self._active()
+                    self._handed = True  # Never remove a file after a possible OS handoff.
                 process = service.install(verified, consent=True, cancel=self._cancel)
                 if not callable(getattr(process, "wait", None)):
                     _fail("install_failed")
@@ -341,6 +537,9 @@ class NativeUpdate:
                 _fail("install_failed")
             return {"started": True}
         finally:
+            with self._state:
+                if self._closed:
+                    self._discard_stage()
             self._operation.release()
 
     def close(self) -> None:
@@ -348,4 +547,6 @@ class NativeUpdate:
         self._cancel.set()
         with self._state:
             self._closed = True
+            if not self._operation.locked():
+                self._discard_stage()
             self._offer = self._verified = self._directory = self._service = None

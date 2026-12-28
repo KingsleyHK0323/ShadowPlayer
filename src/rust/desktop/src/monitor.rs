@@ -28,6 +28,11 @@ fn frame_fresh(started_ns: u64, now_ns: u64, once: bool) -> bool {
 mod bar_reader;
 #[path = "digit_reader.rs"]
 mod digit_reader;
+
+// OpenAI-Codex_FrameProbeHook: expose synthetic analysis measurements to tests only.
+#[cfg(test)]
+#[path = "frame_metrics.rs"]
+mod frame_metrics;
 use bar_reader::BarReader;
 use digit_reader::DigitReader;
 

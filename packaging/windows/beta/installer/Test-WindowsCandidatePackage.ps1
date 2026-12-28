@@ -71,6 +71,39 @@ function Get-MsiProperties {
     return ,$result
 }
 
+# OpenAI-Codex_SourceCode01: Compare the exact authored control and event contracts.
+function Assert-MsiDialogControls {
+    param([object[]]$Rows, [string]$Dialog, [object[]]$Expected)
+    $dialogControls = @($Rows | Where-Object { [string]$_.Dialog_ -ceq $Dialog })
+    if ($dialogControls.Count -ne $Expected.Count) { throw "MSI $Dialog contains unexpected controls." }
+    $columns = @('Type','X','Y','Width','Height','Attributes','Property','Text','Control_Next','Help')
+    foreach ($expectedControl in $Expected) {
+        $matchingControls = @($dialogControls | Where-Object { [string]$_.Control -ceq [string]$expectedControl[0] })
+        if ($matchingControls.Count -ne 1) { throw "MSI $Dialog control identity is missing or duplicated." }
+        $control = $matchingControls[0]
+        for ($columnIndex = 0; $columnIndex -lt $columns.Count; $columnIndex++) {
+            $column = $columns[$columnIndex]
+            if ([string]$control.$column -cne [string]$expectedControl[$columnIndex + 1]) {
+                throw "MSI $Dialog control $($expectedControl[0]) has an invalid $column."
+            }
+        }
+    }
+}
+
+function Assert-MsiDialogEvents {
+    param([object[]]$Rows, [string]$Dialog, [object[]]$Expected)
+    $dialogEvents = @($Rows | Where-Object { [string]$_.Dialog_ -ceq $Dialog })
+    if ($dialogEvents.Count -ne $Expected.Count) { throw "MSI $Dialog contains unexpected events." }
+    foreach ($expectedEvent in $Expected) {
+        $matchingEvents = @($dialogEvents | Where-Object {
+            [string]$_.Control_ -ceq [string]$expectedEvent[0] -and [string]$_.Event -ceq [string]$expectedEvent[1] -and
+            [string]$_.Argument -ceq [string]$expectedEvent[2] -and [string]$_.Condition -ceq [string]$expectedEvent[3] -and
+            [string]$_.Ordering -ceq [string]$expectedEvent[4]
+        })
+        if ($matchingEvents.Count -ne 1) { throw "MSI $Dialog has a missing or invalid control event." }
+    }
+}
+
 function Assert-SetupEmbeddedMsi {
     param([Parameter(Mandatory = $true)][string]$SetupPath, [Parameter(Mandatory = $true)][string]$MsiPath, [Parameter(Mandatory = $true)][string]$ExpectedMsiSha256, [Parameter(Mandatory = $true)][string]$TemporaryPath)
     $setup = [IO.File]::OpenRead($SetupPath)
@@ -192,7 +225,11 @@ try {
     )) {
         if (-not $properties.ContainsKey($pair[0]) -or $properties[$pair[0]] -cne $pair[1]) { throw "MSI property mismatch: $($pair[0])" }
     }
-    $expectedSecureProperties = if ($FreshOnly) { 'SPOLDER;SPNEWER' } else { 'SPPREVIOUS;SPPREVIOUS101;SPPREVIOUS110;SPOLDER;SPNEWER' }
+    # OpenAI-Codex_SourceCode01: An acknowledgement must never be authored as a default.
+    if ($properties.ContainsKey('SPBACKUPACK') -or $properties.ContainsKey('UILevel')) {
+        throw 'MSI must not prepopulate backup consent or the installer UI level.'
+    }
+    $expectedSecureProperties = if ($FreshOnly) { 'SPOLDER;SPNEWER' } else { 'SPPREVIOUS;SPPREVIOUS101;SPPREVIOUS110;SPOLDER;SPNEWER;SPBACKUPACK' }
     if (-not $properties.ContainsKey('SecureCustomProperties') -or
         $properties['SecureCustomProperties'] -cne $expectedSecureProperties) {
         throw 'MSI must secure exactly the expected related-product detection properties.'
@@ -234,13 +271,46 @@ try {
         [string]$errorDialogRows[0].Control_Default -cne 'ErrorOk' -or [string]$errorDialogRows[0].Control_Cancel -cne 'ErrorCancel') {
         throw 'MSI ErrorDialog must be a visible modal error-style dialog that starts with ErrorText.'
     }
-    $controlRows = @(Read-MsiRows -Database $database -Table 'Control' -Columns @('Dialog_','Control','Type','Attributes','Text','Control_Next','X','Y','Width','Height'))
+    $controlRows = @(Read-MsiRows -Database $database -Table 'Control' -Columns @('Dialog_','Control','Type','Attributes','Text','Control_Next','X','Y','Width','Height','Property','Help'))
+    $dialogRows = @(Read-MsiRows -Database $database -Table 'Dialog' -Columns @('Dialog','HCentering','VCentering','Width','Height','Attributes','Title','Control_First','Control_Default','Control_Cancel'))
     $welcome = @($controlRows | Where-Object { [string]$_.Dialog_ -ceq 'WelcomeDlg' -and [string]$_.Control -ceq 'WelcomeText' })
-    $welcomeDialog = @(Read-MsiRows -Database $database -Table 'Dialog' -Columns @('Dialog','Control_First','Control_Default','Control_Cancel') | Where-Object { [string]$_.Dialog -ceq 'WelcomeDlg' })
+    $welcomeDialog = @($dialogRows | Where-Object { [string]$_.Dialog -ceq 'WelcomeDlg' })
     if ($welcome.Count -ne 1 -or [string]$welcome[0].Text -cne 'This installs ShadowPlayer Snapshot v1.1.1 for this Windows user. Back up any data you want to keep before continuing. An eligible previous version will be replaced. Choose Cancel to leave it unchanged.' -or
         $welcomeDialog.Count -ne 1 -or [string]$welcomeDialog[0].Control_First -cne 'CancelButton' -or
         [string]$welcomeDialog[0].Control_Default -cne 'CancelButton' -or [string]$welcomeDialog[0].Control_Cancel -cne 'CancelButton') {
         throw 'The backup warning and default cancellation must be present before installation.'
+    }
+    if ([int]$welcomeDialog[0].HCentering -ne 50 -or [int]$welcomeDialog[0].VCentering -ne 50 -or
+        [int]$welcomeDialog[0].Width -ne 370 -or [int]$welcomeDialog[0].Height -ne 190 -or
+        [int]$welcomeDialog[0].Attributes -ne 3 -or [string]$welcomeDialog[0].Title -cne 'ShadowPlayer Setup') {
+        throw 'MSI WelcomeDlg must be the visible, enabled setup dialog.'
+    }
+    Assert-MsiDialogControls -Rows $controlRows -Dialog 'WelcomeDlg' -Expected @(
+        @('WelcomeText','Text',20,20,330,100,3,'','This installs ShadowPlayer Snapshot v1.1.1 for this Windows user. Back up any data you want to keep before continuing. An eligible previous version will be replaced. Choose Cancel to leave it unchanged.','',''),
+        @('InstallButton','PushButton',220,150,70,20,3,'','&Install','CancelButton',''),
+        @('CancelButton','PushButton',300,150,55,20,3,'','Cancel','InstallButton','')
+    )
+    $backupDialogs = @($dialogRows | Where-Object { [string]$_.Dialog -ceq 'BackupConsentDlg' })
+    $backupControls = @($controlRows | Where-Object { [string]$_.Dialog_ -ceq 'BackupConsentDlg' })
+    if ($FreshOnly) {
+        if ($backupDialogs.Count -ne 0 -or $backupControls.Count -ne 0) { throw 'Fresh-only MSI must not contain upgrade consent UI.' }
+    } else {
+        if ($backupDialogs.Count -ne 1) { throw 'MSI must contain exactly one upgrade consent dialog.' }
+        $backupDialog = $backupDialogs[0]
+        if ([int]$backupDialog.HCentering -ne 50 -or [int]$backupDialog.VCentering -ne 50 -or
+            [int]$backupDialog.Width -ne 370 -or [int]$backupDialog.Height -ne 190 -or [int]$backupDialog.Attributes -ne 3 -or
+            [string]$backupDialog.Title -cne 'ShadowPlayer Upgrade' -or [string]$backupDialog.Control_First -cne 'CancelButton' -or
+            [string]$backupDialog.Control_Default -cne 'CancelButton' -or [string]$backupDialog.Control_Cancel -cne 'CancelButton') {
+            throw 'MSI upgrade consent must default to cancellation.'
+        }
+        Assert-MsiDialogControls -Rows $controlRows -Dialog 'BackupConsentDlg' -Expected @(
+            @('BackupText','Text',20,20,330,100,3,'','An eligible previous version will be replaced. Back up any ShadowPlayer data you want to keep first. Choose Cancel to leave the previous version unchanged.','',''),
+            @('ContinueButton','PushButton',150,150,145,20,3,'','I backed up - &Continue','CancelButton',''),
+            @('CancelButton','PushButton',300,150,55,20,3,'','Cancel','ContinueButton','')
+        )
+    }
+    if (@($controlRows | Where-Object { [string]$_.Property -ceq 'SPBACKUPACK' }).Count -ne 0) {
+        throw 'MSI controls must not bind or preset the backup acknowledgement.'
     }
     $errorControlRows = @($controlRows | Where-Object { [string]$_.Dialog_ -ceq 'ErrorDialog' })
     $expectedErrorControls = @('ErrorText','ErrorAbort','ErrorCancel','ErrorIgnore','ErrorNo','ErrorOk','ErrorRetry','ErrorYes')
@@ -433,8 +503,15 @@ try {
             'NOT (SPPREVIOUS AND SPPREVIOUS101) AND NOT (SPPREVIOUS AND SPPREVIOUS110) AND NOT (SPPREVIOUS101 AND SPPREVIOUS110)',
             '(NOT SPOLDER AND NOT SPPREVIOUS AND NOT SPPREVIOUS101 AND NOT SPPREVIOUS110) OR (SPPREVIOUS AND SPOLDER=SPPREVIOUS) OR (SPPREVIOUS101 AND SPOLDER=SPPREVIOUS101) OR (SPPREVIOUS110 AND SPOLDER=SPPREVIOUS110)',
             'Installed OR NOT SPNEWER',
+            'Installed OR NOT SPOLDER OR ((UILevel=5 OR UILevel=2) AND SPBACKUPACK="1")',
             'Installed OR (NOT DISABLEROLLBACK AND NOT RollbackDisabled)'
         )
+    }
+    if (-not $FreshOnly) {
+        $backupConditions = @($launchConditions | Where-Object { [string]$_.Condition -ceq 'Installed OR NOT SPOLDER OR ((UILevel=5 OR UILevel=2) AND SPBACKUPACK="1")' })
+        if ($backupConditions.Count -ne 1 -or [string]$backupConditions[0].Description -cne 'Back up your ShadowPlayer data before upgrading. Run interactive Setup to confirm, or explicitly acknowledge the backup for an unattended upgrade.') {
+            throw 'MSI must explain the explicit backup requirement when the launch condition fails.'
+        }
     }
     $launchConditionSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($row in $launchConditions) {
@@ -477,6 +554,13 @@ try {
             throw 'MSI execute sequence must find related products before launch conditions and remove only the one known previous product during a fresh install.'
         }
     }
+    # LaunchConditions must run unconditionally before any installation transaction.
+    foreach ($action in @('AppSearch','FindRelatedProducts','LaunchConditions','InstallValidate','InstallInitialize','ProcessComponents')) {
+        $actionRows = @($executeRows | Where-Object { [string]$_.Action -ceq $action })
+        if ($actionRows.Count -ne 1 -or [string]$actionRows[0].Condition -cne '') {
+            throw "MSI execute action $action must be unconditional."
+        }
+    }
     $preflightRows = @($executeRows | Where-Object { [string]$_.Action -ceq 'ShadowPlayerPreflight' })
     if ($preflightRows.Count -ne 1 -or [string]$preflightRows[0].Condition -cne 'NOT Installed' -or
         $executeMap['ShadowPlayerPreflight'] -ne 110) { throw 'MSI preflight must run once before the installation transaction.' }
@@ -501,11 +585,55 @@ try {
         $uiMap['LaunchConditions'] -ne 100 -or $uiMap['FindRelatedProducts'] -ne 60) {
         throw 'MSI UI sequence must find related products after AppSearch 50 and before LaunchConditions 100.'
     }
+    foreach ($action in @('AppSearch','FindRelatedProducts','LaunchConditions')) {
+        $actionRows = @($uiRows | Where-Object { [string]$_.Action -ceq $action })
+        if ($actionRows.Count -ne 1 -or [string]$actionRows[0].Condition -cne '') {
+            throw "MSI UI action $action must be unconditional."
+        }
+    }
+    if ($uiMap['WelcomeDlg'] -ne 1230 -or $uiMap['MaintenanceDlg'] -ne 1231 -or
+        $uiMap['ProgressDlg'] -ne 1280 -or $uiMap['ExecuteAction'] -ne 1300 -or
+        -not ($uiRows | Where-Object { $_.Action -ceq 'ProgressDlg' -and $_.Condition -ceq 'NOT Installed OR REINSTALL OR REMOVE~="ALL"' }) -or
+        -not ($uiRows | Where-Object { $_.Action -ceq 'ExecuteAction' -and $_.Condition -ceq 'NOT Installed OR REINSTALL OR REMOVE~="ALL"' })) {
+        throw 'MSI welcome, maintenance, progress or execution UI order is invalid.'
+    }
+    if ($executeMap.ContainsKey('BackupConsentDlg')) { throw 'MSI backup consent must be a UI-only action.' }
+    if ($FreshOnly) {
+        if ($uiMap.ContainsKey('BackupConsentDlg')) { throw 'Fresh-only MSI must not request upgrade consent.' }
+    } else {
+        $backupUiRows = @($uiRows | Where-Object { [string]$_.Action -ceq 'BackupConsentDlg' })
+        if ($backupUiRows.Count -ne 1 -or [string]$backupUiRows[0].Condition -cne 'UILevel=5 AND NOT Installed AND SPOLDER' -or
+            $uiMap['BackupConsentDlg'] -ne 80 -or $uiMap['BackupConsentDlg'] -le $uiMap['FindRelatedProducts'] -or
+            $uiMap['BackupConsentDlg'] -ge $uiMap['LaunchConditions']) {
+            throw 'Full MSI must ask for backup consent after detection and before LaunchConditions.'
+        }
+    }
     $fatalDialogSequence = @($uiRows | Where-Object { [string]$_.Action -ceq 'FatalErrorDlg' })
     if ($fatalDialogSequence.Count -ne 1 -or [int]$fatalDialogSequence[0].Sequence -ne -3) {
         throw 'MSI FatalErrorDlg must remain in its existing fatal-error UI sequence position.'
     }
     $controlEvents = @(Read-MsiRows -Database $database -Table 'ControlEvent' -Columns @('Dialog_','Control_','Event','Argument','Condition','Ordering'))
+    # Only the explicit Continue button may set SPBACKUPACK; Cancel must exit without setting it.
+    Assert-MsiDialogEvents -Rows $controlEvents -Dialog 'WelcomeDlg' -Expected @(
+        @('InstallButton','EndDialog','Return','1',1),
+        @('CancelButton','EndDialog','Exit','1',1)
+    )
+    $acknowledgementEvents = @($controlEvents | Where-Object { [string]$_.Event -ceq '[SPBACKUPACK]' })
+    if ($FreshOnly) {
+        if ($acknowledgementEvents.Count -ne 0 -or @($controlEvents | Where-Object { [string]$_.Dialog_ -ceq 'BackupConsentDlg' }).Count -ne 0) {
+            throw 'Fresh-only MSI must not set upgrade consent.'
+        }
+    } else {
+        if ($acknowledgementEvents.Count -ne 1 -or [string]$acknowledgementEvents[0].Dialog_ -cne 'BackupConsentDlg' -or
+            [string]$acknowledgementEvents[0].Control_ -cne 'ContinueButton') {
+            throw 'Only the explicit upgrade confirmation may set SPBACKUPACK.'
+        }
+        Assert-MsiDialogEvents -Rows $controlEvents -Dialog 'BackupConsentDlg' -Expected @(
+            @('ContinueButton','[SPBACKUPACK]','1','1',1),
+            @('ContinueButton','EndDialog','Return','1',2),
+            @('CancelButton','EndDialog','Exit','1',1)
+        )
+    }
     $errorDialogEvents = @($controlEvents | Where-Object { [string]$_.Dialog_ -ceq 'ErrorDialog' })
     $expectedErrorButtons = @('ErrorAbort','ErrorCancel','ErrorIgnore','ErrorNo','ErrorOk','ErrorRetry','ErrorYes')
     if ($errorDialogEvents.Count -ne $expectedErrorButtons.Count) { throw 'MSI ErrorDialog must contain exactly seven button EndDialog events.' }

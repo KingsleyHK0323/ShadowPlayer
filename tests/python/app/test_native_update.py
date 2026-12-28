@@ -3,6 +3,8 @@
 OpenAI-Codex_Update
 """
 
+import hashlib
+import os
 from pathlib import Path
 import sys
 from dataclasses import replace
@@ -68,9 +70,9 @@ class NativeUpdateTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name).resolve()
 
-    def session(self, platform="windows", selected=None):
+    def session(self, platform="windows", selected=None, authorize=lambda automatic: True):
         service = FakeService(selected)
-        session = native.NativeUpdate(service=service, platform=platform,
+        session = native.NativeUpdate(service=service, platform=platform, authorize=authorize,
                                       directory_factory=lambda _: self.directory)
         self.addCleanup(session.close)
         return session, service
@@ -164,6 +166,65 @@ class NativeUpdateTests(unittest.TestCase):
                         session.handle("update_check", {"consent": True})
                     self.assert_error("no_offer", lambda: session.handle("update_download", {"consent": True}))
                     self.assertEqual([entry[0] for entry in service.calls], ["check"])
+
+    def test_revocation_during_check_never_publishes_an_offer(self):
+        # OpenAI-Codex_UpdateRecheck: revoke before publishing any result.
+        allowed = [True]
+        session, service = self.session(selected=offer("windows"), authorize=lambda _: allowed[0])
+        service.hook = lambda: allowed.__setitem__(0, False)
+        self.assert_error("consent_required", lambda: session.handle("update_check", {"consent": True}))
+        self.assert_error("closed", lambda: session.handle("update_download", {"consent": True}))
+        self.assertEqual([entry[0] for entry in service.calls], ["check"])
+
+    def test_automatic_check_requires_its_own_permission(self):
+        checks = []
+        def authorize(automatic):
+            checks.append(automatic)
+            return not automatic
+        session, service = self.session(selected=offer("linux"), platform="linux", authorize=authorize)
+        self.assert_error("consent_required", lambda: session.handle("update_check_auto", {"consent": True}))
+        self.assertEqual(service.calls, [])
+        self.assertIn(True, checks)
+        other, service = self.session(selected=offer("linux"), platform="linux", authorize=authorize)
+        self.assertTrue(other.handle("update_check", {"consent": True})["available"])
+        self.assertIn(False, checks)
+
+    def test_changed_profile_cannot_use_an_earlier_offer(self):
+        stamp = ["first"]
+        session, service = self.session(selected=offer("windows"), authorize=lambda _: stamp[0])
+        session.handle("update_check", {"consent": True})
+        stamp[0] = "replacement"
+        self.assert_error("consent_required", lambda: session.handle("update_download", {"consent": True}))
+        self.assertEqual([entry[0] for entry in service.calls], ["check"])
+
+    def test_cleanup_only_removes_exact_unhanded_staged_bytes(self):
+        stage = self.directory / "private-stage"
+        stage.mkdir(mode=0o700)
+        payload = stage / "package.deb"
+        payload.write_bytes(b"synthetic package")
+        digest = hashlib.sha256(b"synthetic package").hexdigest()
+        root = (stage, native._stage_identity(stage, directory=True))
+        record = (payload, root[1], native._stage_identity(payload), digest)
+        payload.write_bytes(b"modified package")
+        native._cleanup_stage(root, record)
+        self.assertEqual(payload.read_bytes(), b"modified package")
+        payload.write_bytes(b"synthetic package")
+        native._cleanup_stage(root, record)
+        self.assertFalse(stage.exists())
+
+    def test_cleanup_preserves_linked_payload(self):
+        stage = self.directory / "linked-stage"
+        stage.mkdir(mode=0o700)
+        payload = stage / "package.deb"
+        payload.write_bytes(b"synthetic package")
+        root = (stage, native._stage_identity(stage, directory=True))
+        record = (payload, root[1], native._stage_identity(payload),
+                  hashlib.sha256(b"synthetic package").hexdigest())
+        other = self.directory / "other"
+        os.link(payload, other)
+        native._cleanup_stage(root, record)
+        self.assertEqual(other.read_bytes(), b"synthetic package")
+        self.assertTrue(payload.exists())
 
     def test_failed_recheck_revokes_previous_offer_and_sanitizes_errors(self):
         session, service = self.session(selected=offer("windows"))

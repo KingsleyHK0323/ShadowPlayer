@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 
 from shadowplayer_worker.workspace import learning_workspace as workspace
 from shadowplayer_worker.workspace import learning_workspace_steps as steps
@@ -18,7 +20,7 @@ _FILE_LIST_JSON_LIMIT = 1024 * 1024
 _ROOT_LIST_JSON_LIMIT = 256 * 1024
 _INDEX = re.compile(r"0|[1-9][0-9]{0,8}", re.ASCII)
 _OPS = frozenset({
-    "root_open", "root_create", "root_switch", "files", "file_open", "new_json",
+    "root_open", "root_create", "root_switch", "files", "file_open", "recheck_file", "new_json", "new_db",
     "save", "discard", "edit", "trash", "restore", "db", "db_page", "record",
     "record_create", "record_save", "record_delete",
 })
@@ -48,6 +50,18 @@ def _absolute(value):
     return path
 
 
+# OpenAI-Codex_RootSession: Bind a session root to its physical directory identity.
+def _root_token(root):
+    _require(store.register_game_root(root) == root)
+    info = root.lstat()
+    device, inode = getattr(info, "st_dev", None), getattr(info, "st_ino", None)
+    _require(stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400
+             and type(device) is int and device >= 0 and type(inode) is int and inode > 0
+             and root.resolve(strict=True) == root)
+    identity = f"shadowplayer-native-root/1|{device}|{inode}".encode("ascii")
+    return hashlib.sha256(identity).hexdigest()
+
+
 def _row_document(row):
     document = json.dumps({"label": row.label, "kind": row.kind,
                            "payload": json.loads(row.payload)},
@@ -68,6 +82,7 @@ class NativeWorkspace:
 
     def __init__(self):
         self._roots = []
+        self._root_tokens = {}
         self._root_index = -1
         self._files = []
         self._document = None
@@ -84,6 +99,7 @@ class NativeWorkspace:
         """Drop session state without writing drafts or touching user files."""
         self._closed = True
         self._roots.clear()
+        self._root_tokens.clear()
         self._files.clear()
         self._document = self._database = None
         self._draft = ""
@@ -94,12 +110,14 @@ class NativeWorkspace:
         self._page = 0
         self._warning = ""
 
-    def _root(self):
-        _require(0 <= self._root_index < len(self._roots))
-        root = self._roots[self._root_index]
-        # Revalidate the selected identity before using any child path.
-        _require(store.register_game_root(root) == root)
+    def _checked_root(self, index):
+        _require(0 <= index < len(self._roots))
+        root = self._roots[index]
+        _require(_root_token(root) == self._root_tokens.get(root))
         return root
+
+    def _root(self):
+        return self._checked_root(self._root_index)
 
     def _dirty(self):
         return (self._document is not None
@@ -239,6 +257,7 @@ class NativeWorkspace:
             "can_save": self._dirty(),
             "dirty": self._dirty(),
             "workspace_path": str(self._roots[self._root_index]) if self._root_index >= 0 else "",
+            "root_token": self._root_tokens[self._roots[self._root_index]] if self._root_index >= 0 else "",
             "changed": changed,
         }
         if self._warning:
@@ -251,12 +270,15 @@ class NativeWorkspace:
         self._clean_required()
         if root in self._roots:
             index = self._roots.index(root)
+            self._checked_root(index)
             if index == self._root_index:
                 return False
         else:
             _require(_json_size([str(item) for item in (*self._roots, root)]) <= _ROOT_LIST_JSON_LIMIT)
             root = store.register_game_root(root, self._roots)
+            token = _root_token(root)
             self._roots.append(root)
+            self._root_tokens[root] = token
             index = len(self._roots) - 1
         self._root_index = index
         self._clear_editor()
@@ -330,7 +352,10 @@ class NativeWorkspace:
         limit = _DOCUMENT_LIMIT if action in {"edit", "save"} else _REQUEST_LIMIT
         _require(len(value.encode("utf-8")) <= limit)
         self._warning = ""
-        if action in {"root_create", "new_json", "save", "discard", "trash", "restore",
+        # Opening or switching checks the destination separately. Discard never writes.
+        if self._root_index >= 0 and action not in {"root_open", "root_switch", "discard"}:
+            self._root()
+        if action in {"root_create", "new_json", "new_db", "save", "discard", "trash", "restore",
                       "record_create", "record_save", "record_delete"} and not confirmed:
             self._warning = "confirmation_required"
             return self._snapshot()
@@ -351,6 +376,7 @@ class NativeWorkspace:
             self._step("create_game_folder", root, ".", pair)
         elif action == "root_switch":
             index = _index(value, len(self._roots))
+            self._checked_root(index)
             if index != self._root_index:
                 self._clean_required()
                 store.register_game_root(self._roots[index])
@@ -366,19 +392,43 @@ class NativeWorkspace:
                 self._clean_required()
                 self._open(relative)
                 changed = True
-        elif action == "new_json":
+        elif action == "recheck_file":
+            _require(not confirmed and self._document is not None
+                     and self._draft == self._document.text)
+            index = _index(value, len(self._files))
+            root = self._root()
+            relative = self._files[index]
+            _require(self._document.root == root and self._document.path.suffix.casefold() in {".json", ".jsonl"}
+                     and self._relative(self._document.path) == relative)
+            path = workspace.resolve_in_root(root, relative)
+            _require(path == self._document.path)
+            # Restore the old editor if reading or publishing the snapshot fails.
+            previous = (self._document, self._database, self._draft, self._record_id, self._page)
+            try:
+                self._open(relative)
+                return self._snapshot(changed=True)
+            except BaseException:
+                self._document, self._database, self._draft, self._record_id, self._page = previous
+                raise
+        elif action in {"new_json", "new_db"}:
             self._clean_required()
             root = self._root()
             path = Path(value)
+            suffixes = {".sqlite3"} if action == "new_db" else {".json", ".jsonl"}
             _require(not path.is_absolute() and not path.drive and ".." not in path.parts
-                     and "\\" not in value and path.suffix.casefold() in {".json", ".jsonl"})
+                     and "\\" not in value and path.suffix.casefold() in suffixes)
             workspace._reject_sensitive_relative(path)
             folder = workspace.resolve_in_root(root, path.parent)
-            content = "{}\n" if path.suffix.casefold() == ".json" else ""
-            created = workspace.create_file(root, folder, path.name, content)
+            if action == "new_db":
+                database = store.create_database(root, folder / path.name)
+                created, size = database.path, database.snapshot.size
+            else:
+                content = "{}\n" if path.suffix.casefold() == ".json" else ""
+                created = workspace.create_file(root, folder, path.name, content)
+                size = len(content.encode("utf-8"))
             self._step("create_file", root, created.relative_to(root).as_posix(),
                        (steps.file_snapshot(path.as_posix(), present=False, size_bytes=None),
-                        steps.file_snapshot(path.as_posix(), present=True, size_bytes=len(content.encode("utf-8")))))
+                        steps.file_snapshot(path.as_posix(), present=True, size_bytes=size)))
             self._clear_editor()
             try:
                 self._open(created.relative_to(root).as_posix())
@@ -449,3 +499,4 @@ class NativeWorkspace:
 
 
 # OpenAI-Codex_WorkspaceData
+# OpenAI-Codex_RootSession

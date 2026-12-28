@@ -225,6 +225,35 @@ jobs:
         run: |
           & cargo test --release --locked --offline
           if ($LASTEXITCODE -ne 0) { throw 'Release tests failed.' }
+          # OpenAI-Codex_MeasureCI
+          $PSNativeCommandUseErrorActionPreference = $false
+          $measurement = @(& cargo test --release --locked --offline --bin shadowplayer-desktop monitor::frame_metrics::synthetic_analysis_cost -- --exact --nocapture 2>&1 | ForEach-Object { $_.ToString() })
+          $measureExit = $LASTEXITCODE
+          $measurement | ForEach-Object { Write-Host $_ }
+          if ($measureExit -ne 0) { throw 'Synthetic analysis measurement failed.' }
+          $testNames = @($measurement | Where-Object { $_ -cmatch '^test monitor::frame_metrics::synthetic_analysis_cost \.\.\.' })
+          $results = @($measurement | Where-Object { $_ -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in .+$' })
+          if ($testNames.Count -ne 1 -or $results.Count -ne 1) { throw 'Exactly one synthetic analysis test must pass.' }
+          $caseLines = @($measurement | Where-Object { $_ -cmatch '^synthetic ' -and $_ -cne 'synthetic JSON decode + analysis only; excludes capture, I/O and display; no measured FPS' })
+          if ($caseLines.Count -ne 8) { throw 'Exactly eight synthetic analysis cases are required.' }
+          $expected = @{}
+          foreach ($size in @('320x180', '960x540')) {
+            foreach ($mask in @('0', '64')) {
+              foreach ($mode in @('key-only', 'key+full')) { $expected["$size|$mask|$mode"] = $true }
+            }
+          }
+          foreach ($line in $caseLines) {
+            $row = [regex]::Match($line, '^synthetic (320x180|960x540) masks=(0|64) mode=(key-only|key\+full) warmup=3 samples=41 p50_ns=([0-9]+) p95_ns=([0-9]+) max_ns=([0-9]+)$')
+            if (-not $row.Success) { throw 'Invalid synthetic analysis case format.' }
+            $key = '{0}|{1}|{2}' -f $row.Groups[1].Value, $row.Groups[2].Value, $row.Groups[3].Value
+            if (-not $expected.ContainsKey($key)) { throw 'Unexpected or duplicate synthetic analysis case.' }
+            $expected.Remove($key)
+            $p50 = [System.Numerics.BigInteger]::Parse($row.Groups[4].Value)
+            $p95 = [System.Numerics.BigInteger]::Parse($row.Groups[5].Value)
+            $maximum = [System.Numerics.BigInteger]::Parse($row.Groups[6].Value)
+            if ($p50 -gt $p95 -or $p95 -gt $maximum) { throw 'Invalid synthetic analysis percentile ordering.' }
+          }
+          if ($expected.Count -ne 0) { throw 'Synthetic analysis cases are incomplete.' }
           & cargo build --release --locked --offline
           if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
           # OpenAI-Codex_LayoutCI

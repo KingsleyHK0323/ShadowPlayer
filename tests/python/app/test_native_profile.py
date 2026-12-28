@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -15,7 +16,8 @@ from shadowplayer_worker.app import upgrade_reset as reset
 
 
 def plan(*, items=(), completed=True, read_only=False):
-    return SimpleNamespace(items=items, completed=completed, read_only=read_only)
+    return SimpleNamespace(directory=Path("synthetic"), directory_identity=(1, 2),
+                           items=items, completed=completed, read_only=read_only, journal=None)
 
 
 class NativeProfileTests(unittest.TestCase):
@@ -40,11 +42,14 @@ class NativeProfileTests(unittest.TestCase):
             yield preferences, decision
 
         self.enterContext(mock.patch.object(native, "_profile_transaction", transaction))
+        self.profile.handle("profile_check", {})
 
     def test_check_does_not_write_or_accept(self):
         with mock.patch.object(native, "_save_preferences") as save, \
                 mock.patch.object(native.notice, "complete_notice_decision") as accept:
             result = self.profile.handle("profile_check", {})
+        stamp = result.pop("stamp")
+        self.assertRegex(stamp, r"^[0-9a-f]{64}$")
         self.assertEqual(result, {
             "reset": False, "accepted": False, "updates": False, "lang": 0, "remember": False,
         })
@@ -99,6 +104,7 @@ class NativeProfileTests(unittest.TestCase):
 
     def test_receipt_is_required_before_first_persistent_notice(self):
         self.state = (plan(completed=False), {}, None)
+        self.profile.handle("profile_check", {})
         with mock.patch.object(native, "_writable_snapshot", side_effect=native.ProfileError(
                 "storage_unavailable")) as writable, \
                 mock.patch.object(native.notice, "complete_notice_decision") as accept:
@@ -164,6 +170,8 @@ class NativeProfileTests(unittest.TestCase):
                  "update_check_permission": True}
         self.state = (plan(), prefs, {"version": native.notice.NOTICE_VERSION})
         result = self.profile.handle("profile_check", {})
+        stamp = result.pop("stamp")
+        self.assertRegex(stamp, r"^[0-9a-f]{64}$")
         self.assertEqual(result, {
             "reset": False, "accepted": True, "updates": True, "lang": 3, "remember": True,
         })
@@ -262,6 +270,78 @@ class PersistenceAdapterTests(unittest.TestCase):
             self.assertFalse((directory / "notice-acceptance.json").exists())
 
 
+# OpenAI-Codex_UpdateRecheck: assign only newly created synthetic objects to the
+# token user. Elevated Windows runners may otherwise default to Administrators.
+def _windows_owned_fixture(directory):
+    import ctypes
+    from ctypes import wintypes as w
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    pointer = ctypes.c_void_p
+
+    def bind(library, name, args, result):
+        function = getattr(library, name)
+        function.argtypes, function.restype = args, result
+        return function
+
+    process = bind(kernel, "GetCurrentProcess", (), w.HANDLE)
+    close = bind(kernel, "CloseHandle", (w.HANDLE,), w.BOOL)
+    free = bind(kernel, "LocalFree", (pointer,), pointer)
+    token_open = bind(advapi, "OpenProcessToken", (w.HANDLE, w.DWORD, pointer), w.BOOL)
+    token_info = bind(advapi, "GetTokenInformation",
+                      (w.HANDLE, ctypes.c_int, pointer, w.DWORD, pointer), w.BOOL)
+    equal = bind(advapi, "EqualSid", (pointer, pointer), w.BOOL)
+    get = bind(advapi, "GetNamedSecurityInfoW",
+               (w.LPCWSTR, ctypes.c_int, w.DWORD, pointer, pointer, pointer, pointer, pointer),
+               w.DWORD)
+    set_owner = bind(advapi, "SetNamedSecurityInfoW",
+                     (w.LPWSTR, ctypes.c_int, w.DWORD, pointer, pointer, pointer, pointer),
+                     w.DWORD)
+    token, size = w.HANDLE(), w.DWORD()
+    if not token_open(process(), 8, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        token_info(token, 1, None, 0, ctypes.byref(size))
+        if not 0 < size.value <= 65536:
+            raise OSError("Invalid synthetic fixture token size")
+        buffer = ctypes.create_string_buffer(size.value)
+        if not token_info(token, 1, buffer, size, ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        sid = ctypes.cast(buffer, ctypes.POINTER(pointer))[0]
+    finally:
+        close(token)
+
+    def owned(path):
+        path = Path(path)
+        if path != directory and path.parent != directory:
+            raise AssertionError("Ownership changes are limited to the synthetic profile")
+        info = path.lstat()
+        if (getattr(info, "st_file_attributes", 0) & 0x400
+                or (path != directory and (not path.is_file() or info.st_nlink != 1))):
+            raise AssertionError("Unexpected synthetic fixture object")
+
+        def matches():
+            owner, descriptor = pointer(), pointer()
+            error = get(str(path), 1, 1, ctypes.byref(owner), None, None, None,
+                        ctypes.byref(descriptor))
+            if error:
+                raise OSError(error, "Cannot read synthetic fixture owner")
+            try:
+                return bool(owner.value and equal(owner, sid))
+            finally:
+                free(descriptor)
+
+        if not matches():
+            error = set_owner(str(path), 1, 1, sid, None, None, None)
+            if error or not matches():
+                raise OSError(error, "Cannot set synthetic fixture owner")
+
+    # Keep the token buffer alive with the SID throughout the fixture.
+    owned._token_buffer = buffer
+    return owned
+
+
 class ProfileTransactionTests(unittest.TestCase):
     """Exercise separate native sessions against one synthetic, private profile."""
 
@@ -273,10 +353,63 @@ class ProfileTransactionTests(unittest.TestCase):
             reset, "_startup_profile_directory", return_value=(self.directory, False)
         ))
         self.enterContext(mock.patch.object(reset, "_require_standard_user"))
+        if os.name == "nt":
+            # Keep the real store's ownership, link and lock checks. Only objects
+            # created inside this temporary fixture are assigned the token user.
+            own = _windows_owned_fixture(self.directory)
+            real_store = reset._Store
+
+            class OwnedFixtureStore(real_store):
+                def __enter__(store):
+                    created = False
+                    if store.create and not store.directory.exists():
+                        store.directory.mkdir()
+                        own(store.directory)
+                        created = True
+                    result = super().__enter__()
+                    store.created = created
+                    return result
+
+                def create_file(store, name, data):
+                    store._check_directory()
+                    path = store._path(name)
+                    with path.open("xb") as stream:
+                        stream.write(data)
+                    own(path)
+                    file = store.read(name)
+                    if file is None or file.data != data:
+                        raise reset.ResetError("Synthetic fixture write failed.")
+
+            self.enterContext(mock.patch.object(reset, "_Store", OwnedFixtureStore))
+            save = native._save_preferences
+            accept = native.notice.complete_notice_decision
+            forget = native.notice.invalidate_notice_decision
+
+            def save_owned(*args, **kwargs):
+                result = save(*args, **kwargs)
+                own(self.directory / "app-preferences.json")
+                return result
+
+            def accept_owned(path, *args, **kwargs):
+                result = accept(path, *args, **kwargs)
+                if result.persistence_succeeded:
+                    own(path)
+                return result
+
+            def forget_owned(path):
+                result = forget(path)
+                if result and path.exists():
+                    own(path)
+                return result
+
+            self.enterContext(mock.patch.object(native, "_save_preferences", save_owned))
+            self.enterContext(mock.patch.object(native.notice, "complete_notice_decision", accept_owned))
+            self.enterContext(mock.patch.object(native.notice, "invalidate_notice_decision", forget_owned))
         self.first, self.second = native.NativeProfile(), native.NativeProfile()
         self.addCleanup(self.first.close)
         self.addCleanup(self.second.close)
         for profile in (self.first, self.second):
+            profile.handle("profile_check", {})
             profile.handle("profile_accept", {"remember": False, "lang": 0})
 
     def interleave(self, operation, other):
@@ -344,6 +477,46 @@ class ProfileTransactionTests(unittest.TestCase):
         self.assertFalse(self.first.handle("profile_check", {})["accepted"])
         self.assertFalse((self.directory / "app-preferences.json").exists())
 
+    def test_update_authority_rejects_replaced_files_and_repeated_withdrawal(self):
+        # OpenAI-Codex_UpdateRecheck: an old confirmation cannot revive a withdrawn grant.
+        self.first.handle("profile_updates", {"enabled": True})
+        self.first.authorize_update(automatic=True)
+        self.second.handle("profile_updates", {"enabled": False})
+        with self.assertRaises(native.ProfileError) as error:
+            self.first.authorize_update(automatic=True)
+        self.assertEqual(error.exception.code, "consent_changed")
+        with self.assertRaises(native.ProfileError):
+            self.first.handle("profile_updates", {"enabled": True})
+        self.assertIs(self.saved()["update_check_permission"], False)
+        self.first.handle("profile_check", {})
+        self.first.handle("profile_accept", {"remember": False, "lang": 0})
+        self.second.handle("profile_updates", {"enabled": False})
+        with self.assertRaises(native.ProfileError):
+            self.first.handle("profile_updates", {"enabled": True})
+
+    def test_session_only_authority_and_notice_withdrawal(self):
+        result = self.first.handle("profile_check", {})
+        self.assertTrue(result["accepted"])
+        self.assertTrue(self.first.authorize_update())
+        with self.assertRaises(native.ProfileError):
+            self.first.authorize_update(automatic=True)
+        self.first.handle("profile_accept", {"remember": True, "lang": 0})
+        self.second.handle("profile_forget", {"confirmed": True})
+        with self.assertRaises(native.ProfileError):
+            self.first.authorize_update()
+
+    def test_replaced_preferences_invalidate_pending_notice_confirmation(self):
+        self.first.handle("profile_preferences", {"remember": True, "lang": 0})
+        self.first.handle("profile_check", {})
+        self.second.handle("profile_check", {})
+        before = self.saved()
+        self.second.handle("profile_preferences", {"remember": True, "lang": 0})
+        self.assertEqual(self.saved(), before)
+        with self.assertRaises(native.ProfileError) as error:
+            self.first.handle("profile_accept", {"remember": True, "lang": 0})
+        self.assertEqual(error.exception.code, "consent_changed")
+        self.assertFalse((self.directory / "notice-acceptance.json").exists())
+
     def test_session_only_choices_do_not_create_storage(self):
         self.first.handle("profile_preferences", {"remember": False, "lang": 4})
         self.first.handle("profile_forget", {"confirmed": True})
@@ -371,6 +544,7 @@ class ProfileTransactionTests(unittest.TestCase):
             save.assert_not_called()
         self.assertEqual(path.read_bytes(), original)
         # A storage failure revokes the local session; explicitly accept again.
+        self.first.handle("profile_check", {})
         self.first.handle("profile_accept", {"remember": False, "lang": 0})
 
         snapshot = native._snapshot

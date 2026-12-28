@@ -103,6 +103,20 @@ Workspace edits remain drafts until saved. Save or discard them before switching
 
 The hosted native journey uses synthetic actions. It cannot establish human usability, physical-device or external-game compatibility, or 360 Hz performance. Package and acceptance results remain unverified. <!-- OpenAI-Codex_native111_learning_docs -->
 
+### Candidate safeguards and review
+
+The 1.1.1 candidate asks for an explicit backup acknowledgement before replacing an eligible Windows installation. Silent setup alone does not acknowledge a backup. The Linux upgrade guard checks the installed tree against the expected package contents before replacement. If verification fails, leave the installation in place and review the reported problem.
+
+The first-use reset is limited to recognized ShadowPlayer-owned private state for the current account. Review the listed items and back up anything needed before confirming. Cancel leaves the reset unapproved. The prompt does not create a backup. User-selected workspaces, exported files, other accounts and installer caches are outside this reset.
+
+In the native workspace, check the selected game folder and file before editing. A disk conflict can show the disk version read-only beside the draft. Review it before keeping the draft, or discard the draft to use the disk version. Save or discard record drafts before changing the selection. Database creation and workspace operations remain bound to the selected root identity.
+
+In Teach, select and bind the intended input sources. Keyboard and pointer holds are tracked separately, and the shared pointer input cannot distinguish a mouse from a touchpad. Use the Home steps for first-run guidance and open status details for additional information. Review controls and permissions before starting an action.
+
+Update actions recheck the current local permission and profile identity before proceeding. Network checking, downloading and installer handoff still require their respective consent. A change in context can cancel a pending action. The synthetic frame-analysis measurements cover JSON decoding and analysis cost only. They exclude capture, I/O and display and do not establish game frame rate.
+
+These are candidate source changes. The 1.1.1 release, installation and upgrade acceptance, human usability, physical-device behavior and real-game performance remain unverified. AI assist remains Coming soon. <!-- OpenAI-Codex_native111_docs_f -->
+
 ## Quick start
 
 These controls describe the published Snapshot 1.1.0 interface and use English (US) labels. The whole exercise uses the built-in game, with no AI account or external game required.

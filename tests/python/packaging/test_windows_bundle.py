@@ -1004,6 +1004,42 @@ class NoticeStagingTests(unittest.TestCase):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_payload_requires_a_verified_single_link(self):
+        # OpenAI-Codex_WinTreeStat: emulate Windows DirEntry metadata without hard links.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = root / "payload.bin"
+            target.write_bytes(b"data")
+            actual = target.lstat()
+            cached = types.SimpleNamespace(st_mode=actual.st_mode, st_size=actual.st_size, st_nlink=0)
+            entry = types.SimpleNamespace(
+                name=target.name, path=str(target), stat=lambda **_kwargs: cached,
+                is_dir=lambda **_kwargs: False, is_file=lambda **_kwargs: True,
+            )
+            for links, attributes, accepted in ((0, 0, False), (2, 0, False),
+                                                (None, 0, False), (1, 0x400, False),
+                                                (1, 0, True)):
+                with self.subTest(links=links, attributes=attributes):
+                    info = types.SimpleNamespace(st_mode=actual.st_mode, st_size=actual.st_size,
+                                                 st_file_attributes=attributes)
+                    if links is not None:
+                        info.st_nlink = links
+                    calls = []
+
+                    def stat_entry(path, *, follow_symlinks):
+                        calls.append((Path(path), follow_symlinks))
+                        return info
+
+                    filesystem = types.SimpleNamespace(scandir=lambda _root: [entry], stat=stat_entry)
+                    with patch.object(validate_bundle, "os", filesystem):
+                        if accepted:
+                            self.assertEqual(validate_bundle._walk_payload(root),
+                                             [("payload.bin", target, 4)])
+                        else:
+                            with self.assertRaises(validate_bundle.BundleValidationError):
+                                validate_bundle._walk_payload(root)
+                    self.assertEqual(calls, [(target, False)])
+
     def test_manifest_rejects_unverified_native_shape(self):
         for relative, data in (
             ("ShadowPlayer.exe", b"not a PE"),

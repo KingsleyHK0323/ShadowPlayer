@@ -1,7 +1,8 @@
-"""Bounded, consented reset of current-account application state. OpenAI-Codex_SourceCode05."""
+"""Bounded, consented reset of current-account application state. OpenAI-Codex_SourceCode05, OpenAI-Codex_ResetPOSIX."""
 
 from __future__ import annotations
 
+import base64
 import ctypes
 from dataclasses import dataclass
 import hashlib
@@ -22,6 +23,8 @@ _RECEIPT_BYTES = b'{"schema":"shadowplayer-upgrade-reset/1","version":"1.1.1"}'
 _LIMIT = 16 * 1024
 # OpenAI-Codex_KnownState: allow ten maximally escaped paths, names and timestamps.
 _PREFERENCES_LIMIT = 320 * 1024
+# POSIX journals retain bounded recovery bytes until the transaction finishes.
+_JOURNAL_LIMIT = 512 * 1024
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _NOTICE_VERSIONS = frozenset(("2026-12-13", "2026-12-13-r1", "2026-12-16-r1"))
 _LANGUAGES = {"en-GB", "en-US", "zh-HK", "zh-TW", "zh-CN"}
@@ -57,6 +60,7 @@ class ResetPlan:
     completed: bool
     journal: _Item | None = None
     read_only: bool = False
+    journal_isolated: bool = False
 
     @property
     def categories(self):
@@ -89,6 +93,19 @@ def _file_limit(name):
             or re.fullmatch(r"reset-[0-9a-f]{32}\.tmp", name)):
         return _PREFERENCES_LIMIT
     return _LIMIT
+
+
+def _temp_name(name):
+    if name not in (*_NAMES, _RECEIPT, _JOURNAL):
+        raise ResetError("Invalid temporary state target.")
+    return "reset-" + hashlib.sha256(name.encode("ascii")).hexdigest()[:32] + ".tmp"
+
+
+def _retired(name):
+    if (name not in (*_NAMES, _RECEIPT, _JOURNAL)
+            and not re.fullmatch(r"stage-[0-9a-f]{32}-[01]|reset-[0-9a-f]{32}\.tmp", name)):
+        raise ResetError("Invalid isolated state target.")
+    return "retired-" + name
 
 
 def _valid_state(name, data):
@@ -457,6 +474,12 @@ class _Store:
             raise ResetError("Invalid state filename.")
         return self.directory / name
 
+    def _limit(self, name):
+        base = name.removeprefix("retired-")
+        if not self.win and base in (_JOURNAL, _temp_name(_JOURNAL)):
+            return _JOURNAL_LIMIT
+        return _file_limit(base)
+
     def read(self, name):
         path = self._path(name)
         if self.identity is None:
@@ -479,7 +502,7 @@ class _Store:
             before = os.fstat(fd)
             if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
                     or before.st_uid != os.geteuid() or stat.S_IMODE(before.st_mode) & 0o022
-                    or not 0 <= before.st_size <= _file_limit(name)):
+                    or not 0 <= before.st_size <= self._limit(name)):
                 raise ResetError("A state file is linked, unsupported, or not privately controlled.")
             chunks = []
             remaining = before.st_size
@@ -549,17 +572,52 @@ class _Store:
             finally:
                 self.win.close(handle)
         else:
+            # A name can be replaced after verification. Isolate without
+            # replacement, verify again, and unlink only the isolated entry.
+            isolated = _retired(name)
             self._verify(name, item)
+            self._posix_rename(name, isolated)
+            try:
+                self._unlink_isolated(isolated, item)
+            except (OSError, ResetError):
+                # Restore without overwriting a replacement. If that cannot
+                # be done, leave the isolated entry for journal recovery.
+                try:
+                    self._posix_rename(isolated, name)
+                except (OSError, ResetError):
+                    pass
+                raise
+
+    def _unlink_isolated(self, name, item):
+        self._check_directory()
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+        try:
+            before = os.fstat(fd)
+            if ((before.st_dev, before.st_ino) != item.identity or before.st_nlink != 1
+                    or not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid()
+                    or stat.S_IMODE(before.st_mode) & 0o022):
+                raise ResetError("The isolated state changed.")
+            self._verify(name, item)
+            after = os.fstat(fd)
+            named = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+            identity = lambda info: (info.st_dev, info.st_ino, info.st_nlink, info.st_size,
+                                     info.st_mtime_ns, info.st_ctime_ns)
+            if identity(before) != identity(after) or identity(after) != identity(named):
+                raise ResetError("The isolated state changed.")
+            # POSIX has no unlink-by-fd. A malicious same-account process can
+            # still race the final name operation; never claim otherwise.
             os.unlink(name, dir_fd=self.fd)
             os.fsync(self.fd)
             self._check_directory()
+        finally:
+            os.close(fd)
 
     def create_file(self, name, data):
         self._check_directory()
         self._path(name)
-        if len(data) > _file_limit(name):
+        if len(data) > self._limit(name):
             raise ResetError("State metadata is too large.")
-        temporary = "reset-" + uuid.uuid4().hex + ".tmp"
+        temporary = ("reset-" + uuid.uuid4().hex + ".tmp" if self.win else _temp_name(name))
         path = self._path(temporary)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
         if self.win:
@@ -567,11 +625,13 @@ class _Store:
         else:
             fd = os.open(temporary, flags | os.O_NOFOLLOW, 0o600, dir_fd=self.fd)
         with os.fdopen(fd, "wb") as stream:
+            created = os.fstat(stream.fileno()) if not self.win else None
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         file = self.read(temporary)
-        if file is None or file.data != data:
+        if (file is None or file.data != data or (not self.win
+                and file.identity != (created.st_dev, created.st_ino))):
             raise ResetError("New state metadata could not be verified.")
         item = file.item(temporary)
         try:
@@ -608,6 +668,103 @@ def _journal_items(data):
     return document["transaction"], tuple(items)
 
 
+def _posix_journal_details(data):
+    document = _json(data)
+    if type(document) is not dict or document.get("schema") != "shadowplayer-upgrade-reset-journal/2":
+        transaction, items = _journal_items(data)
+        return transaction, items, None
+    if (set(document) != {"schema", "transaction", "items"}
+            or type(document["items"]) is not list):
+        raise ResetError("An unrecognized reset journal requires review.")
+    rows, originals = [], {}
+    for row in document["items"]:
+        if type(row) is not dict or set(row) != {"name", "identity", "sha256", "data"}:
+            raise ResetError("An unrecognized reset journal requires review.")
+        rows.append({key: row[key] for key in ("name", "identity", "sha256")})
+    legacy = _encode({"schema": "shadowplayer-upgrade-reset-journal/1",
+                      "transaction": document["transaction"], "items": rows})
+    transaction, items = _journal_items(legacy)
+    for row, item in zip(document["items"], items, strict=True):
+        try:
+            if type(row["data"]) is not str:
+                raise ValueError
+            data = base64.b64decode(row["data"], validate=True)
+        except (ValueError, TypeError) as error:
+            raise ResetError("Invalid reset recovery data.") from error
+        if (base64.b64encode(data).decode("ascii") != row["data"]
+                or hashlib.sha256(data).hexdigest() != item.digest
+                or not _valid_state(item.name, data)):
+            raise ResetError("Invalid reset recovery data.")
+        originals[item.name] = data
+    return transaction, items, originals
+
+
+def _stage_file(store, transaction, index, item, *, restore=False):
+    name = _stage(transaction, index)
+    staged = store.read(name)
+    isolated = None if store.win else store.read(_retired(name))
+    if staged is not None and isolated is not None:
+        raise ResetError("Conflicting staged state requires review.")
+    file = staged if staged is not None else isolated
+    if file is not None and (file.item(item.name) != item or not _valid_state(item.name, file.data)):
+        raise ResetError("A staged state file changed. Preserve it for review.")
+    if isolated is not None and restore:
+        store.move(_retired(name), name, item)
+    return file
+
+
+def _posix_aux(store):
+    # An interrupted exclusive write has no recorded inode. Do not delete
+    # or adopt its temporary file merely because the name looks familiar.
+    for name in (*_NAMES, _RECEIPT, _JOURNAL):
+        temporary = _temp_name(name)
+        if store.read(temporary) is not None or store.read(_retired(temporary)) is not None:
+            raise ResetError("Unverified reset temporary state requires review.")
+
+
+def _posix_receipt_isolated(store):
+    file = store.read(_retired(_RECEIPT))
+    if file is not None and file.data != _RECEIPT_BYTES:
+        raise ResetError("An unrecognized isolated receipt requires review.")
+    return file
+
+
+def _recover_posix(store):
+    journal = store.read(_JOURNAL)
+    if journal is None:
+        return
+    transaction, items, originals = _posix_journal_details(journal.data)
+    _posix_aux(store)
+    receipt = _receipt(store)
+    isolated_receipt = _posix_receipt_isolated(store)
+    if receipt is not None and isolated_receipt is not None:
+        raise ResetError("Conflicting reset receipts require review.")
+    for index, item in enumerate(items):
+        name = _stage(transaction, index)
+        staged = _stage_file(store, transaction, index, item, restore=True)
+        if receipt is not None:
+            if staged is not None:
+                store.remove(name, item)
+            continue
+        original = store.read(item.name)
+        if staged is not None:
+            if original is not None:
+                raise ResetError("A replacement state file prevents safe restoration.")
+            store.move(name, item.name, item)
+        elif original is not None:
+            if original.item(item.name).digest != item.digest or not _valid_state(item.name, original.data):
+                raise ResetError("The original state could not be verified.")
+        elif originals is not None:
+            store.create_file(item.name, originals[item.name])
+        else:
+            raise ResetError("The original state could not be restored safely.")
+    if isolated_receipt is not None:
+        # Keep the receipt isolated until rollback finishes. Restoring its
+        # public name would falsely mark an interrupted rollback committed.
+        store._unlink_isolated(_retired(_RECEIPT), isolated_receipt.item(_RECEIPT))
+    store.remove(_JOURNAL, journal.item(_JOURNAL))
+
+
 def _receipt(store):
     file = store.read(_RECEIPT)
     if file is not None and file.data != _RECEIPT_BYTES:
@@ -616,6 +773,8 @@ def _receipt(store):
 
 
 def _recover(store):
+    if not store.win:
+        return _recover_posix(store)
     journal = store.read(_JOURNAL)
     if journal is None:
         return
@@ -642,6 +801,28 @@ def _recover(store):
 
 
 def _rollback_committed(store, transaction, items, originals, journal_data):
+    if not store.win:
+        journal = store.read(_JOURNAL)
+        isolated = store.read(_retired(_JOURNAL))
+        if journal is not None and isolated is not None:
+            raise ResetError("Conflicting reset journals require review.")
+        if journal is None and isolated is not None:
+            if isolated.data != journal_data:
+                raise ResetError("The reset journal changed during recovery.")
+            store.move(_retired(_JOURNAL), _JOURNAL, isolated.item(_JOURNAL))
+            journal = isolated
+        if journal is None:
+            # The final journal unlink may have succeeded before its sync
+            # failed. Recreate it exclusively from the verified transaction.
+            store.create_file(_JOURNAL, journal_data)
+            journal = store.read(_JOURNAL)
+        if journal is None or journal.data != journal_data:
+            raise ResetError("The reset journal changed during recovery.")
+        receipt = _receipt(store)
+        if receipt is not None:
+            # This no-replace move is the durable rollback decision.
+            store.move(_RECEIPT, _retired(_RECEIPT), receipt.item(_RECEIPT))
+        return _recover_posix(store)
     # Keep the journal until every original is back. Never replace a new file.
     journal = store.read(_JOURNAL)
     if journal is None:
@@ -669,20 +850,25 @@ def _rollback_committed(store, transaction, items, originals, journal_data):
     store.remove(_JOURNAL, journal.item(_JOURNAL))
 
 
-def _pending_plan(store, journal):
+def _pending_plan(store, journal, *, isolated=False):
     """Inspect an interrupted transaction without changing any file."""
-    transaction, items = _journal_items(journal.data)
+    if store.win:
+        transaction, items = _journal_items(journal.data)
+        originals = None
+    else:
+        transaction, items, originals = _posix_journal_details(journal.data)
+        _posix_aux(store)
+        if _posix_receipt_isolated(store) is not None and _receipt(store) is not None:
+            raise ResetError("Conflicting reset receipts require review.")
     committed = _receipt(store) is not None
     for index, item in enumerate(items):
-        staged = store.read(_stage(transaction, index))
-        if staged is not None and (
-            staged.item(item.name) != item or not _valid_state(item.name, staged.data)
-        ):
-            raise ResetError("A staged state file changed. Preserve it for review.")
+        staged = _stage_file(store, transaction, index, item)
         if not committed:
             original = store.read(item.name)
             if staged is not None and original is not None:
                 raise ResetError("A replacement state file prevents safe recovery.")
+            if staged is None and original is None and originals is not None:
+                continue
             if staged is None and (
                 original is None or original.item(item.name).digest != item.digest
                 or not _valid_state(item.name, original.data)
@@ -691,15 +877,24 @@ def _pending_plan(store, journal):
     for name in _NAMES:
         if all(item.name != name for item in items) and store.read(name) is not None:
             raise ResetError("Additional state prevents safe recovery.")
-    return ResetPlan(store.directory, store.identity, items, False, journal.item(_JOURNAL))
+    return ResetPlan(store.directory, store.identity, items, False, journal.item(_JOURNAL),
+                     journal_isolated=isolated)
 
 
 def _inspect(store):
     if store.identity is None:
         return ResetPlan(store.directory, None, (), False)
     journal = store.read(_JOURNAL)
-    if journal is not None:
-        return _pending_plan(store, journal)
+    isolated = None if store.win else store.read(_retired(_JOURNAL))
+    if journal is not None and isolated is not None:
+        raise ResetError("Conflicting reset journals require review.")
+    if journal is not None or isolated is not None:
+        return _pending_plan(store, journal if journal is not None else isolated,
+                             isolated=isolated is not None)
+    if not store.win:
+        _posix_aux(store)
+        if _posix_receipt_isolated(store) is not None:
+            raise ResetError("An isolated receipt requires its reset journal.")
     if _receipt(store) is not None:
         return ResetPlan(store.directory, store.identity, (), True)
     items = []
@@ -737,6 +932,9 @@ def _complete_directory(plan, confirmed):
         if plan.journal is not None:
             if not confirmed:
                 return False
+            if plan.journal_isolated:
+                store._verify(_retired(_JOURNAL), plan.journal)
+                store.move(_retired(_JOURNAL), _JOURNAL, plan.journal)
             store._verify(_JOURNAL, plan.journal)
             _recover(store)
             actual = _inspect(store)
@@ -757,13 +955,19 @@ def _complete_directory(plan, confirmed):
             return False
 
         transaction = uuid.uuid4().hex
+        originals = tuple(store._verify(item.name, item) for item in actual.items)
         journal = {
             "schema": "shadowplayer-upgrade-reset-journal/1", "transaction": transaction,
             "items": [{"name": item.name, "identity": list(item.identity), "sha256": item.digest}
                       for item in actual.items],
         }
+        if not store.win:
+            # The journal is private and bounded. Keep recovery bytes until
+            # cleanup succeeds, including across a crash during rollback.
+            journal["schema"] = "shadowplayer-upgrade-reset-journal/2"
+            for row, original in zip(journal["items"], originals, strict=True):
+                row["data"] = base64.b64encode(original.data).decode("ascii")
         journal_data = _encode(journal)
-        originals = tuple(store._verify(item.name, item) for item in actual.items)
         store.create_file(_JOURNAL, journal_data)
         try:
             for index, item in enumerate(actual.items):
@@ -776,8 +980,13 @@ def _complete_directory(plan, confirmed):
             if _receipt(store) is None:
                 raise ResetError("The completion receipt could not be verified.")
         except BaseException:
-            # The journal is retained if recovery cannot prove every identity.
-            _recover(store)
+            # Receipt publication may have succeeded before its final sync failed.
+            # Roll back rather than treating that failure as a completed reset.
+            if not store.win and _receipt(store) is not None:
+                _rollback_committed(store, transaction, actual.items, originals, journal_data)
+            else:
+                # The journal remains if recovery cannot prove every identity.
+                _recover(store)
             raise
         try:
             _recover(store)

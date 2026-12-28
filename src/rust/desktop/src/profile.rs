@@ -15,9 +15,10 @@ const RELEASE_ROOT: &str = "https://github.com/KingsleyHK0323/ShadowPlayer/relea
 
 #[derive(Clone, Copy, PartialEq)]
 enum Pending {
-    Profile, Restore, Reset, Accept, Forget, Updates, Preferences, Check, Download, Install,
+    Profile, Restore, Reset, Accept, Forget, Updates, Preferences, Check, AutoCheck, Download, Install,
 }
 
+// OpenAI-Codex_UpdateRecheck: bind confirmation to the verified profile identity.
 // OpenAI-Codex_UpdateIntent: local revalidation never authorizes a network operation.
 #[derive(Clone, Copy, PartialEq)]
 enum LocalIntent { Prompt, RevokeUpdates, Preferences(bool, i32) }
@@ -30,6 +31,7 @@ struct ProfileStamp {
     remember: bool,
     session: bool,
     persisted: bool,
+    state: String,
 }
 
 struct Recheck {
@@ -60,6 +62,7 @@ pub struct Profile {
     last: Option<Instant>,
     active: bool,
     notice_persisted: bool,
+    profile_state: String,
     pending_remember: bool,
     checking_fresh: bool,
     auto_checked: bool,
@@ -488,7 +491,11 @@ impl Profile {
     }
 
     fn apply_profile(&mut self, value: &Value) -> bool {
-        if !fields(value, 5) {
+        if !fields(value, 6) {
+            return false;
+        }
+        let Some(state) = value.get("stamp").and_then(Value::as_str) else { return false; };
+        if state.len() != 64 || !state.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
             return false;
         }
         let (Some(reset), Some(accepted), Some(updates), Some(lang), Some(remember)) = (
@@ -499,6 +506,7 @@ impl Profile {
         if (reset && (accepted || updates || remember)) || (updates && !accepted) {
             return false;
         }
+        self.profile_state = state.to_owned();
         self.reset = reset;
         self.accepted = accepted;
         self.updates = updates;
@@ -521,7 +529,8 @@ impl Profile {
         let directory = profile_directory().ok()?;
         let identity = directory_identity(&directory).ok()?;
         Some(ProfileStamp { directory, identity, updates: self.updates, remember: self.remember,
-            session: self.session_accepted, persisted: self.notice_persisted })
+            session: self.session_accepted, persisted: self.notice_persisted,
+            state: self.profile_state.clone() })
     }
 
     fn window_current(check: &Recheck, ui: &DeskWindow) -> bool {
@@ -825,6 +834,7 @@ impl Profile {
                 self.offer = None;
                 self.available = false;
                 self.downloaded = false;
+                self.status = SharedString::default();
                 self.submit(Pending::Check, "update_check", json!({"consent": true}));
             }
             return true;
@@ -887,6 +897,11 @@ impl Profile {
                 self.invalidate(ui); self.fail(); return;
             }
             let Ok(value) = reply.result else {
+                if matches!(kind, Pending::Check | Pending::AutoCheck | Pending::Download | Pending::Install) {
+                    self.retire_worker();
+                    if kind != Pending::AutoCheck { self.fail(); }
+                    return;
+                }
                 if matches!(kind, Pending::Profile | Pending::Restore | Pending::Reset
                     | Pending::Accept | Pending::Forget | Pending::Updates | Pending::Preferences) {
                     self.invalidate(ui);
@@ -933,7 +948,7 @@ impl Profile {
                             if initial && self.accepted && self.updates && !self.read_only
                                 && !self.auto_checked && self.pending.is_none() {
                                 self.auto_checked = true;
-                                self.submit(Pending::Check, "update_check", json!({"consent": true}));
+                                self.submit(Pending::AutoCheck, "update_check_auto", json!({"consent": true}));
                             }
                         }
                         Pending::Accept => {
@@ -960,7 +975,7 @@ impl Profile {
                     }
                     self.refresh(ui);
                 }
-                Pending::Check => {
+                Pending::Check | Pending::AutoCheck => {
                     self.clear_offer();
                     match exact_bool(&value, "available") {
                         Some(true) => {
@@ -968,7 +983,12 @@ impl Profile {
                             self.available = self.offer.is_some();
                             if !self.available { self.fail(); }
                         }
+                        Some(false) if kind == Pending::Check => {
+                            self.status = tr(self.lang, "No updates are available.", "No updates are available.",
+                                "目前沒有可用更新。", "目前沒有可用更新。", "目前没有可用更新。");
+                        }
                         Some(false) => {}
+                        None if kind == Pending::AutoCheck => {}
                         None => self.fail(),
                     }
                 }
@@ -1052,7 +1072,7 @@ impl Profile {
     pub fn page_changed(&mut self, ui: &DeskWindow) {
         if self.recheck.is_some() || self.prompt_guard.is_some() || self.prompted.is_some()
             || self.offer.is_some()
-            || matches!(self.pending, Some((_, Pending::Check | Pending::Download | Pending::Install))) {
+            || matches!(self.pending, Some((_, Pending::Check | Pending::AutoCheck | Pending::Download | Pending::Install))) {
             self.clear_own_prompt(ui);
             self.retire_worker();
             self.status = tr(self.lang, "The pending action was canceled after leaving the page.",
@@ -1120,7 +1140,7 @@ mod tests {
     #[test]
     fn rechecked_consent_stamp_rejects_changed_identity_or_permissions() {
         let stamp = || ProfileStamp { directory: PathBuf::from("profile"), identity: Some((1, 2)),
-            updates: true, remember: true, session: false, persisted: true };
+            updates: true, remember: true, session: false, persisted: true, state: "original".into() };
         assert!(stamp() == stamp());
         let mut changed = stamp();
         changed.identity = Some((1, 3));
@@ -1133,6 +1153,9 @@ mod tests {
         assert!(changed != stamp());
         changed = stamp();
         changed.persisted = false;
+        assert!(changed != stamp());
+        changed = stamp();
+        changed.state = "replaced".into();
         assert!(changed != stamp());
     }
 

@@ -1,11 +1,13 @@
 //! Local workspace coordination for the desktop.
 //!
 //! OpenAI-Codex_native111_workspace
+//! OpenAI-Codex_SourceCode01
 
 use crate::{messages::tr, worker::Worker, Desk, DeskWindow};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use slint::ComponentHandle;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -30,6 +32,7 @@ struct Snapshot {
     can_save: bool,
     dirty: bool,
     workspace_path: String,
+    root_token: String,
     changed: bool,
     #[serde(default)]
     warning: Option<String>,
@@ -41,6 +44,7 @@ struct Pending {
     op: String,
     value: String,
     draft: String,
+    draft_revision: u64,
     recover_file: Option<String>,
 }
 
@@ -52,6 +56,16 @@ struct ZipOrigin {
     rows: Value,
 }
 
+// This proof stays in memory and never enters a UI model or an IPC request.
+#[derive(Clone, PartialEq, Eq)]
+struct ReviewProof {
+    root: String,
+    token: String,
+    file: String,
+    disk: String,
+    draft: String,
+}
+
 /// Owns a separate lazy bridge. The editor draft remains local until save succeeds.
 #[derive(Default)]
 pub struct Workspace {
@@ -61,7 +75,13 @@ pub struct Workspace {
     prompt: Option<(String, String)>,
     snapshot: Option<Snapshot>,
     draft: String,
+    // An explicitly new record can have the same text as the previous record.
+    record_draft_active: bool,
+    draft_revision: u64,
     session_valid: bool,
+    known_roots: BTreeMap<String, String>,
+    recovery_active: bool,
+    review_proof: Option<ReviewProof>,
     trained: Option<Value>,
     trained_sources: Option<Value>,
     loaded: Option<Value>,
@@ -145,19 +165,27 @@ fn valid_snapshot(s: &Snapshot) -> bool {
         && s.workspace_path.len() <= MAX_PATH
         && s.file_name.len() <= MAX_PATH
         && (s.root_index >= 0 || (s.file_index == -1 && s.files.is_empty()))
-        && (s.root_index < 0 || s.roots[s.root_index as usize] == s.workspace_path)
+        && (if s.root_index < 0 { s.workspace_path.is_empty() && s.root_token.is_empty() }
+            else { !s.workspace_path.is_empty() && valid_digest(&s.root_token)
+                && s.roots[s.root_index as usize] == s.workspace_path })
         && (s.file_index < 0 || s.files[s.file_index as usize] == s.file_name)
 }
 
+fn same_root(previous: &Snapshot, next: &Snapshot) -> bool {
+    previous.root_index >= 0 && next.root_index >= 0
+        && !previous.workspace_path.is_empty() && previous.workspace_path == next.workspace_path
+        && valid_digest(&previous.root_token) && previous.root_token == next.root_token
+}
+
 fn recovery_file_index(previous: &Snapshot, reopened: &Snapshot, file: &str) -> Option<usize> {
-    if previous.workspace_path != reopened.workspace_path || previous.file_name != file {
+    if !same_root(previous, reopened) || previous.file_name != file {
         return None;
     }
     reopened.files.iter().position(|name| name == file)
 }
 
 fn same_document(previous: &Snapshot, reopened: &Snapshot, file: &str) -> bool {
-    previous.workspace_path == reopened.workspace_path && previous.file_name == file
+    same_root(previous, reopened) && previous.file_name == file
         && reopened.file_name == file && reopened.file_index >= 0
 }
 
@@ -219,7 +247,7 @@ fn record_result(op: &str, previous: Option<&Snapshot>, next: &Snapshot) -> Opti
     let old = previous?;
     if old.root_index < 0 || old.file_index < 0 || next.root_index < 0 || next.file_index < 0
         || old.workspace_path.is_empty() || old.file_name.is_empty()
-        || old.workspace_path != next.workspace_path || old.file_name != next.file_name
+        || !same_root(old, next) || old.file_name != next.file_name
         || next.warning.as_deref().is_some_and(|warning| warning != "step_unavailable")
         || (next.changed && op != "record-delete" && next.record_index < 0)
         || (next.changed && op == "record-delete" && next.record_index != -1)
@@ -300,9 +328,26 @@ fn relative_json(value: &str) -> bool {
         })
 }
 
+fn relative_database(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_PATH || value.contains(['\0', ':', '\\'])
+        || value.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let parts: Vec<&str> = value.split('/').collect();
+    parts.iter().all(|part| !part.is_empty() && *part != "." && *part != "..")
+        && parts.last().and_then(|name| name.rsplit_once('.'))
+            .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("sqlite3"))
+}
+
+fn database_file(s: &Snapshot) -> bool {
+    s.file_index >= 0 && Path::new(&s.file_name).extension().and_then(|e| e.to_str())
+        .is_some_and(|e| ["db", "sqlite", "sqlite3"].iter().any(|suffix| e.eq_ignore_ascii_case(suffix)))
+}
+
 fn operation(op: &str) -> bool {
     matches!(op, "root-open" | "root-create" | "root-switch" | "files" | "file-open"
-        | "new-json" | "save" | "trash" | "restore" | "db" | "db-page" | "record"
+        | "new-json" | "new-db" | "review-recovery" | "save" | "trash" | "restore" | "db" | "db-page" | "record"
         | "record-create" | "record-save" | "record-delete" | "record-discard" | "load" | "export")
 }
 
@@ -311,6 +356,7 @@ fn valid_value(op: &str, value: &str) -> bool {
         "root-open" | "root-create" => absolute_path(value, false),
         "load" | "export" => absolute_path(value, true),
         "new-json" => relative_json(value),
+        "new-db" => relative_database(value),
         "root-switch" | "file-open" | "record" =>
             !value.is_empty() && value.len() <= 9 && (value == "0" || !value.starts_with('0'))
                 && value.bytes().all(|b| b.is_ascii_digit()),
@@ -334,7 +380,7 @@ fn prompt_matches(prompt: Option<&(String, String)>, op: &str, value: &str) -> b
 }
 
 fn needs_confirmation(op: &str, dirty: bool) -> bool {
-    matches!(op, "root-create" | "new-json" | "save" | "trash" | "restore" | "load" | "export"
+    matches!(op, "root-create" | "new-json" | "new-db" | "review-recovery" | "save" | "trash" | "restore" | "load" | "export"
         | "record-create" | "record-save" | "record-delete") || dirty
 }
 
@@ -368,7 +414,7 @@ fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
     let desk = ui.global::<Desk>();
     let lang = desk.get_lang();
     let title = match op {
-        "root-create" | "new-json" | "record-create" => tr(lang, "Confirm creation", "Confirm creation", "確認建立", "確認建立", "确认创建"),
+        "root-create" | "new-json" | "new-db" | "record-create" => tr(lang, "Confirm creation", "Confirm creation", "確認建立", "確認建立", "确认创建"),
         "save" | "record-save" => tr(lang, "Confirm overwrite", "Confirm overwrite", "確認覆寫", "確認覆寫", "确认覆盖"),
         "trash" | "record-delete" => tr(lang, "Confirm removal", "Confirm removal", "確認移除", "確認移除", "确认移除"),
         "restore" => tr(lang, "Confirm restoration", "Confirm restoration", "確認還原", "確認還原", "确认还原"),
@@ -378,7 +424,7 @@ fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
         _ => tr(lang, "Discard unsaved changes?", "Discard unsaved changes?", "要捨棄未儲存的變更嗎？", "要捨棄未儲存的變更嗎？", "要放弃未保存的更改吗？"),
     };
     let detail = match op {
-        "root-create" | "new-json" | "record-create" => tr(lang,
+        "root-create" | "new-json" | "new-db" | "record-create" => tr(lang,
             "Create a new item in the selected location. Existing items will be preserved.",
             "Create a new item in the selected location. Existing items will be preserved.",
             "在所選位置建立新項目，現有項目會保留。", "在所選位置建立新項目，現有項目會保留。",
@@ -386,10 +432,10 @@ fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
         "save" => tr(lang, "The selected document will be written. A recovery copy is retained by the workspace service.", "The selected document will be written. A recovery copy is retained by the workspace service.", "將寫入所選文件。工作區服務會保留復原副本。", "將寫入所選文件。工作區服務會保留復原副本。", "将写入所选文档。工作区服务会保留恢复副本。"),
         "record-save" => tr(lang, "The selected database record will be updated.", "The selected database record will be updated.", "將更新所選資料庫記錄。", "將更新所選資料庫記錄。", "将更新所选数据库记录。"),
         "record-discard" => tr(lang,
-            "Only the record draft will be discarded. The document draft is kept.",
-            "Only the record draft will be discarded. The document draft is kept.",
-            "只會捨棄記錄草稿，文件草稿會保留。", "只會捨棄記錄草稿，文件草稿會保留。",
-            "只会放弃记录草稿，文档草稿会保留。"),
+            "The current record draft will be replaced with the last read record.",
+            "The current record draft will be replaced with the last read record.",
+            "目前記錄草稿將還原為上次讀取的記錄。", "目前記錄草稿將還原為上次讀取的記錄。",
+            "当前记录草稿将恢复为上次读取的记录。"),
         "trash" => tr(lang, "Move the selected file to workspace trash.", "Move the selected file to workspace bin.", "將所選檔案移至工作區回收筒。", "將所選檔案移至工作區垃圾桶。", "将所选文件移至工作区回收站。"),
         "record-delete" => tr(lang, "Remove the selected database record; a recovery copy is retained.", "Remove the selected database record; a recovery copy is retained.", "將移除所選資料庫記錄，並保留復原副本。", "將移除所選資料庫記錄，並保留復原副本。", "将移除所选数据库记录，并保留恢复副本。"),
         "restore" => tr(lang, "Restore the most recent eligible item from workspace trash.", "Restore the most recent eligible item from the workspace bin.", "從工作區回收筒還原最近可還原的項目。", "從工作區垃圾桶還原最近可還原的項目。", "从工作区回收站恢复最近可恢复的项目。"),
@@ -404,6 +450,14 @@ fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
             "The editor also contains unsaved changes.",
             "編輯器亦有未儲存的變更。", "編輯器亦有未儲存的變更。", "编辑器也有未保存的更改。"))
     } else { detail.to_string() };
+    let detail = if dirty && op == "new-db" {
+        format!("{detail} {}", tr(lang,
+            "The current editor draft will be discarded if the database is created.",
+            "The current editor draft will be discarded if the database is created.",
+            "建立資料庫後，目前的編輯草稿將被捨棄。",
+            "建立資料庫後，目前的編輯草稿將被捨棄。",
+            "创建数据库后，当前编辑草稿将被放弃。"))
+    } else { detail };
     let detail = if matches!(op, "load" | "export") {
         format!("{detail}\n{value}")
     } else { detail };
@@ -426,21 +480,81 @@ impl Workspace {
             "root-switch" => index.is_some_and(|i| i < s.roots.len()),
             "file-open" => index.is_some_and(|i| i < s.files.len()),
             "record" => database && index.is_some_and(|i| i < s.records.len()),
-            "files" | "new-json" => s.root_index >= 0,
-            "save" => self.editable(),
+            "files" | "new-json" | "new-db" => s.root_index >= 0,
+            "save" => self.text_editable() && self.can_save(),
             "trash" => s.file_index >= 0,
             "restore" => s.restore_target.is_some(),
-            "db" | "record-create" => database,
+            "db" => database,
+            "record-create" => database && self.record_draft_active && !self.recovery_active
+                && value == self.draft && !value.is_empty(),
             "db-page" => database && if value == "-1" { s.record_page > 0 } else { s.more_records },
-            "record-save" | "record-delete" => database && s.record_index >= 0,
+            "record-save" => database && s.record_index >= 0 && self.can_save() && value == self.draft,
+            "record-delete" => database && s.record_index >= 0 && !self.recovery_active,
             _ => true,
         }
     }
 
-    fn editable(&self) -> bool {
+    fn text_editable(&self) -> bool {
         self.snapshot.as_ref().is_some_and(|s| {
             s.file_index >= 0 && Path::new(&s.file_name).extension().and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("json") || e.eq_ignore_ascii_case("jsonl"))
+        })
+    }
+
+    fn editable(&self) -> bool {
+        self.text_editable() || self.snapshot.as_ref().is_some_and(database_file)
+    }
+
+    fn record_editing(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(database_file)
+    }
+
+    // A path can be reused after a directory is replaced. Remember only the
+    // identities actually observed in this session, never in a UI model.
+    fn root_accepted(&self, next: &Snapshot) -> bool {
+        next.root_index < 0 || self.known_roots.get(&next.workspace_path)
+            .map_or(self.known_roots.len() < 256, |token| token == &next.root_token)
+    }
+
+    fn remember_root(&mut self, next: &Snapshot) {
+        if next.root_index >= 0 {
+            self.known_roots.insert(next.workspace_path.clone(), next.root_token.clone());
+        }
+    }
+
+    // The UI owns the new-record distinction. Do not infer it from text equality.
+    fn update_draft(&mut self, value: &str, explicit_record_dirty: bool) -> bool {
+        if self.record_editing() {
+            let Some(revision) = self.draft_revision.checked_add(1) else { return false };
+            self.draft_revision = revision;
+            self.draft = value.to_owned();
+            self.record_draft_active = self.record_draft_active || explicit_record_dirty || self.dirty();
+        } else {
+            self.draft = value.to_owned();
+        }
+        true
+    }
+
+    fn pending_draft_matches(&self, pending: &Pending, ui_record_dirty: bool) -> bool {
+        self.draft == pending.draft && self.draft_revision == pending.draft_revision
+            && !(self.record_editing() && ui_record_dirty && !self.record_draft_active)
+    }
+
+    fn can_save(&self) -> bool {
+        self.session_valid && !self.recovery_active && self.dirty()
+            && if self.record_editing() {
+                self.snapshot.as_ref().is_some_and(|s| s.record_index >= 0)
+                    && self.draft.len() <= 1024 * 1024
+            } else {
+                self.text_editable() && self.draft.len() <= MAX_DOCUMENT
+            }
+    }
+
+    fn proof(&self) -> Option<ReviewProof> {
+        let s = self.snapshot.as_ref()?;
+        (self.session_valid && self.recovery_active && s.file_index >= 0).then(|| ReviewProof {
+            root: s.workspace_path.clone(), token: s.root_token.clone(),
+            file: s.file_name.clone(), disk: s.document.clone(), draft: self.draft.clone(),
         })
     }
 
@@ -473,15 +587,41 @@ impl Workspace {
         desk.set_record_page(s.record_page);
         desk.set_more_records(s.more_records);
         desk.set_workspace_path(s.workspace_path.as_str().into());
-        desk.set_dirty(self.dirty());
-        desk.set_can_save(self.session_valid && self.editable() && self.dirty() && self.draft.len() <= MAX_DOCUMENT);
+        desk.set_dirty(self.dirty() || self.recovery_active);
+        desk.set_record_dirty(self.record_editing() && (self.record_draft_active || desk.get_record_dirty()));
+        desk.set_recovery_active(self.recovery_active);
+        desk.set_recovery_document(if self.recovery_active { s.document.as_str().into() } else { "".into() });
+        desk.set_can_save(self.can_save());
+    }
+
+    fn failed(&self, ui: &DeskWindow) {
+        if self.record_editing() && (self.record_draft_active || self.dirty()) {
+            let lang = ui.global::<Desk>().get_lang();
+            set_status(ui, true, tr(lang,
+                "The database draft is retained. Copy it elsewhere before discarding it, then reopen the database manually.",
+                "The database draft is retained. Copy it elsewhere before discarding it, then reopen the database manually.",
+                "資料庫草稿已保留。請先複製到其他位置，再捨棄草稿並手動重新開啟資料庫。",
+                "資料庫草稿已保留。請先複製到其他位置，再捨棄草稿並手動重新開啟資料庫。",
+                "数据库草稿已保留。请先复制到其他位置，再放弃草稿并手动重新打开数据库。"));
+        } else {
+            failed(ui);
+        }
     }
 
     fn invalidate(&mut self, ui: &DeskWindow) {
         self.session_valid = false;
         self.prompt = None;
+        self.review_proof = None;
+        self.recovery_active = false;
         let desk = ui.global::<Desk>();
+        if self.record_editing() && desk.get_record_dirty() {
+            self.record_draft_active = true;
+        }
         desk.set_can_save(false);
+        desk.set_dirty(self.dirty());
+        desk.set_record_dirty(self.record_editing() && self.record_draft_active);
+        desk.set_recovery_active(false);
+        desk.set_recovery_document("".into());
         desk.set_confirming(false);
     }
 
@@ -494,13 +634,19 @@ impl Workspace {
             if self.prompt.take().is_some() {
                 ui.global::<Desk>().set_confirming(false);
             }
+            self.review_proof = None;
             if self.editable() {
                 let previously_oversized = self.draft.len() > MAX_DOCUMENT;
-                self.draft = value.to_owned();
                 let desk = ui.global::<Desk>();
+                if !self.update_draft(value, desk.get_record_dirty()) {
+                    self.invalidate(ui);
+                    refused(ui);
+                    return true;
+                }
                 desk.set_document(self.draft.as_str().into());
-                desk.set_dirty(self.dirty());
-                desk.set_can_save(self.session_valid && self.dirty() && self.draft.len() <= MAX_DOCUMENT);
+                desk.set_dirty(self.dirty() || self.recovery_active);
+                desk.set_record_dirty(self.record_editing() && self.record_draft_active);
+                desk.set_can_save(self.can_save());
                 if self.draft.len() > MAX_DOCUMENT {
                     let lang = desk.get_lang();
                     set_status(ui, true, tr(lang,
@@ -519,8 +665,57 @@ impl Workspace {
             }
             return true;
         }
+        if op == "review-recovery" {
+            if self.busy() || !value.is_empty() || self.proof().is_none() {
+                refused(ui);
+                return true;
+            }
+            if !confirmed {
+                self.review_proof = self.proof();
+                self.prompt = Some((op.to_owned(), value.to_owned()));
+                let desk = ui.global::<Desk>();
+                let lang = desk.get_lang();
+                desk.set_prompt(tr(lang, "Keep the reviewed draft?", "Keep the reviewed draft?",
+                    "要保留已核對的草稿嗎？", "要保留已核對的草稿嗎？", "要保留已核对的草稿吗？"));
+                desk.set_prompt_detail(tr(lang,
+                    "Check the current disk text again. This does not save the draft.",
+                    "Check the current disk text again. This does not save the draft.",
+                    "將再次核對目前磁碟原文。此操作不會儲存草稿。",
+                    "將再次核對目前磁碟原文。此操作不會儲存草稿。",
+                    "将再次核对当前磁盘原文。此操作不会保存草稿。"));
+                desk.set_confirm_label(tr(lang, "Confirm", "Confirm", "確認", "確認", "确认"));
+                desk.set_confirming(true);
+                return true;
+            }
+            let proof = self.review_proof.take();
+            if !prompt_matches(self.prompt.take().as_ref(), op, value) || proof != self.proof() {
+                ui.global::<Desk>().set_confirming(false);
+                refused(ui);
+                return true;
+            }
+            ui.global::<Desk>().set_confirming(false);
+            let Some(index) = self.snapshot.as_ref().map(|s| s.file_index) else {
+                refused(ui);
+                return true;
+            };
+            // This internal operation rereads the same JSON file without writing.
+            match self.worker.submit("workspace_recheck_file", json!({"value": index.to_string(), "confirmed": false})) {
+                Ok(_) => {
+                    self.review_proof = proof;
+                    self.pending = Some(Pending {
+                        op: op.to_owned(), value: value.to_owned(), draft: self.draft.clone(),
+                        draft_revision: self.draft_revision, recover_file: None,
+                    });
+                }
+                Err(_) => {
+                    self.invalidate(ui);
+                    self.failed(ui);
+                }
+            }
+            return true;
+        }
         if op == "record-discard" {
-            let record_dirty = ui.global::<Desk>().get_record_dirty();
+            let record_dirty = self.record_draft_active || ui.global::<Desk>().get_record_dirty();
             if !record_discard_ready(self.busy(), record_dirty, value) {
                 self.prompt = None;
                 refused(ui);
@@ -530,7 +725,14 @@ impl Workspace {
                     return true;
                 }
                 ui.global::<Desk>().set_confirming(false);
+                if let Some(s) = self.snapshot.as_ref() {
+                    self.draft = s.document.clone();
+                }
+                self.recovery_active = false;
+                self.review_proof = None;
+                self.record_draft_active = false;
                 reset_record_draft(ui);
+                self.publish(ui);
             } else {
                 self.prompt = Some((op.to_owned(), value.to_owned()));
                 prompt_for(ui, op, value, false);
@@ -538,7 +740,7 @@ impl Workspace {
             return true;
         }
         if op == "discard" {
-            let record_dirty = ui.global::<Desk>().get_record_dirty();
+            let record_dirty = self.record_draft_active || ui.global::<Desk>().get_record_dirty();
             if !value.is_empty() || self.busy() {
                 refused(ui);
             } else if !confirmed && (self.dirty() || record_dirty) {
@@ -546,25 +748,38 @@ impl Workspace {
                 prompt_for(ui, op, value, true);
             } else if confirmed {
                 self.prompt = None;
+                self.review_proof = None;
+                self.recovery_active = false;
                 ui.global::<Desk>().set_confirming(false);
                 if let Some(s) = self.snapshot.as_ref() {
                     self.draft = s.document.clone();
                 }
-                self.publish(ui);
+                self.record_draft_active = false;
                 if record_dirty {
                     reset_record_draft(ui);
                 }
+                self.publish(ui);
             }
             return true;
         }
         // A record buffer belongs to the current database and selection. Do not
         // publish a different workspace snapshot over an unconfirmed draft.
-        if ui.global::<Desk>().get_record_dirty() && !record_action_with_draft(op) {
+        if !self.session_valid && self.record_editing() && (self.record_draft_active || self.dirty()) {
+            self.failed(ui);
+            return true;
+        }
+        if self.recovery_active {
+            // Only an explicit review or discard may release a recovered draft.
+            refused(ui);
+            return true;
+        }
+        if (self.record_draft_active || ui.global::<Desk>().get_record_dirty()) && !record_action_with_draft(op) {
             record_draft_blocked(ui);
             return true;
         }
         if self.busy() || !valid_value(op, value) || !self.selected(op, value)
             || (op == "save" && value != self.draft)
+            || (record_action_with_draft(op) && value.len() > 1024 * 1024)
             || (op == "export" && (self.trained.is_none() || self.trained_origin.as_ref()
                 .is_some_and(|origin| self.trained.as_ref() != Some(&origin.rows)
                     || !absolute_path(&origin.path, true) || !valid_digest(&origin.sha256))))
@@ -586,7 +801,7 @@ impl Workspace {
             prompt_for(ui, op, value, self.dirty());
             let target = if op == "restore" {
                 self.snapshot.as_ref().and_then(|s| s.restore_target.as_deref())
-            } else if matches!(op, "root-create" | "new-json") {
+            } else if matches!(op, "root-create" | "new-json" | "new-db") {
                 Some(value)
             } else { None };
             if op == "root-open" && !self.session_valid && self.editable()
@@ -638,13 +853,14 @@ impl Workspace {
                     self.loaded_origin = None;
                     self.handoff_origin = None;
                 }
-                let recover_file = if op == "root-open" && !self.session_valid && self.editable()
-                    && self.snapshot.as_ref().is_some_and(|s| s.workspace_path == value)
+                let recover_file = if op == "root-open" && !self.session_valid && self.text_editable()
+                    && self.dirty() && self.snapshot.as_ref().is_some_and(|s| s.workspace_path == value)
                 {
                     self.snapshot.as_ref().map(|s| s.file_name.clone())
                 } else { None };
                 self.pending = Some(Pending {
-                    op: op.to_owned(), value: value.to_owned(), draft: self.draft.clone(), recover_file,
+                    op: op.to_owned(), value: value.to_owned(), draft: self.draft.clone(),
+                    draft_revision: self.draft_revision, recover_file,
                 });
             }
             Err("request_too_large") => {
@@ -669,7 +885,7 @@ impl Workspace {
             self.worker.cancel();
             self.zip_worker.cancel();
             self.invalidate(ui);
-            failed(ui);
+            self.failed(ui);
             return;
         };
         let result = match reply.result {
@@ -681,7 +897,7 @@ impl Workspace {
                     // A missing reply cannot prove whether a write completed.
                     self.worker.cancel();
                     self.invalidate(ui);
-                    failed(ui);
+                    self.failed(ui);
                 }
                 return;
             }
@@ -734,24 +950,39 @@ impl Workspace {
         let Some(snapshot) = snapshot else {
             self.worker.cancel();
             self.invalidate(ui);
-            failed(ui);
+            self.failed(ui);
             return;
         };
-        // A late editor change must survive a successful remote operation.
-        if self.draft != pending.draft {
+        // A known path must retain its physical identity across selections.
+        // Only explicit root selection can change the selected root.
+        let expected_root = match pending.op.as_str() {
+            "root-open" | "root-create" => snapshot.root_index >= 0,
+            "root-switch" => self.snapshot.as_ref().is_some_and(|old|
+                pending.value.parse::<usize>().ok().and_then(|i| old.roots.get(i))
+                    == Some(&snapshot.workspace_path)),
+            _ => self.snapshot.as_ref().is_some_and(|old| same_root(old, &snapshot)),
+        };
+        if !self.root_accepted(&snapshot) || !expected_root {
             self.worker.cancel();
             self.invalidate(ui);
-            failed(ui);
+            self.failed(ui);
+            return;
+        }
+        // A late editor change must survive a successful remote operation.
+        if !self.pending_draft_matches(&pending, ui.global::<Desk>().get_record_dirty()) {
+            self.worker.cancel();
+            self.invalidate(ui);
+            self.failed(ui);
             return;
         }
         if pending.op == "save" && snapshot.warning.as_deref() == Some("invalid_document") {
             // The service guarantees this warning precedes any write.
             let same_file = self.snapshot.as_ref().is_some_and(|old|
-                old.workspace_path == snapshot.workspace_path && old.file_name == snapshot.file_name);
+                same_document(old, &snapshot, &old.file_name));
             if snapshot.changed || !same_file || self.draft != pending.draft {
                 self.worker.cancel();
                 self.invalidate(ui);
-                failed(ui);
+                self.failed(ui);
             } else {
                 let lang = ui.global::<Desk>().get_lang();
                 set_status(ui, true, tr(lang,
@@ -770,19 +1001,19 @@ impl Workspace {
             if pending.op != "root-open" || index.is_none() {
                 self.worker.cancel();
                 self.invalidate(ui);
-                failed(ui);
+                self.failed(ui);
                 return;
             }
             let index = index.unwrap().to_string();
             match self.worker.submit("workspace_file_open", json!({"value": index, "confirmed": false})) {
                 Ok(_) => self.pending = Some(Pending {
                     op: "recover-file".into(), value: file.clone(), draft: pending.draft,
-                    recover_file: None,
+                    draft_revision: pending.draft_revision, recover_file: None,
                 }),
                 Err(_) => {
                     self.worker.cancel();
                     self.invalidate(ui);
-                    failed(ui);
+                    self.failed(ui);
                 }
             }
             return;
@@ -790,23 +1021,84 @@ impl Workspace {
         if pending.op == "recover-file" {
             let same_file = self.snapshot.as_ref()
                 .is_some_and(|old| same_document(old, &snapshot, &pending.value));
-            if !same_file {
+            if !same_file || !snapshot.changed || snapshot.warning.is_some() {
                 self.worker.cancel();
                 self.invalidate(ui);
-                failed(ui);
+                self.failed(ui);
                 return;
             }
+            let disk_changed = self.snapshot.as_ref().is_some_and(|old| old.document != snapshot.document);
+            self.remember_root(&snapshot);
             self.snapshot = Some(snapshot);
             self.draft = pending.draft;
             self.session_valid = true;
+            self.recovery_active = disk_changed;
             self.publish(ui);
             let lang = ui.global::<Desk>().get_lang();
-            set_status(ui, false, tr(lang,
-                "Document reopened. Your draft is retained. Review it against the current file before saving.",
-                "Document reopened. Your draft is retained. Review it against the current file before saving.",
-                "文件已重新開啟，草稿已保留。儲存前請與目前檔案核對。",
-                "文件已重新開啟，草稿已保留。儲存前請與目前檔案核對。",
-                "文档已重新打开，草稿已保留。保存前请与当前文件核对。"));
+            let message = if disk_changed {
+                tr(lang, "The disk text changed. Review it beside your retained draft before saving.",
+                    "The disk text changed. Review it beside your retained draft before saving.",
+                    "磁碟原文已變更。儲存前請與保留的草稿並列核對。",
+                    "磁碟原文已變更。儲存前請與保留的草稿並列核對。",
+                    "磁盘原文已更改。保存前请与保留的草稿并列核对。")
+            } else {
+                tr(lang, "Document reopened. Your draft is retained.",
+                    "Document reopened. Your draft is retained.",
+                    "文件已重新開啟，草稿已保留。", "文件已重新開啟，草稿已保留。",
+                    "文档已重新打开，草稿已保留。")
+            };
+            set_status(ui, false, message);
+            return;
+        }
+        if pending.op == "review-recovery" {
+            let proof = self.review_proof.take();
+            let same_file = self.snapshot.as_ref().is_some_and(|old|
+                same_document(old, &snapshot, &old.file_name));
+            // A cached same-file response is not evidence of a fresh disk read.
+            if !same_file || !snapshot.changed || snapshot.warning.is_some()
+                || proof.is_none() || proof != self.proof()
+            {
+                self.worker.cancel();
+                self.invalidate(ui);
+                self.failed(ui);
+                return;
+            }
+            let reviewed = proof.as_ref().is_some_and(|p| p.disk == snapshot.document);
+            self.remember_root(&snapshot);
+            self.snapshot = Some(snapshot);
+            self.recovery_active = !reviewed;
+            self.publish(ui);
+            let lang = ui.global::<Desk>().get_lang();
+            set_status(ui, !reviewed, if reviewed {
+                tr(lang, "Draft retained. Review is complete; saving still requires confirmation.",
+                    "Draft retained. Review is complete; saving still requires confirmation.",
+                    "草稿已保留。核對已完成，儲存仍須確認。", "草稿已保留。核對已完成，儲存仍須確認。",
+                    "草稿已保留。核对已完成，保存仍须确认。")
+            } else {
+                tr(lang, "The disk text changed again. Review it before saving.",
+                    "The disk text changed again. Review it before saving.",
+                    "磁碟原文再次變更。儲存前請重新核對。", "磁碟原文再次變更。儲存前請重新核對。",
+                    "磁盘原文再次更改。保存前请重新核对。")
+            });
+            return;
+        }
+        if pending.op == "new-db" {
+            let valid = snapshot.changed && snapshot.file_index >= 0
+                && snapshot.file_name == pending.value && database_file(&snapshot)
+                && snapshot.warning.is_none()
+                && self.snapshot.as_ref().is_some_and(|old| same_root(old, &snapshot));
+            if !valid {
+                self.worker.cancel();
+                self.invalidate(ui);
+                self.failed(ui);
+                return;
+            }
+        }
+        // An unchanged reply cannot replace a different local draft.
+        if pending.op == "save" && !snapshot.changed && snapshot.document != pending.draft {
+            self.worker.cancel();
+            self.invalidate(ui);
+            self.failed(ui);
             return;
         }
         let record_change = if matches!(pending.op.as_str(), "record-create" | "record-save" | "record-delete") {
@@ -824,19 +1116,23 @@ impl Workspace {
                 None => {
                     self.worker.cancel();
                     self.invalidate(ui);
-                    failed(ui);
+                    self.failed(ui);
                     return;
                 }
             }
         } else { false };
         let changed = snapshot.changed;
+        self.remember_root(&snapshot);
         self.draft = snapshot.document.clone();
         self.snapshot = Some(snapshot);
         self.session_valid = true;
-        self.publish(ui);
+        self.recovery_active = false;
+        self.review_proof = None;
         if record_change {
+            self.record_draft_active = false;
             reset_record_draft(ui);
         }
+        self.publish(ui);
         let lang = ui.global::<Desk>().get_lang();
         let message = if changed {
             tr(lang, "Workspace updated.", "Workspace updated.", "工作區已更新。", "工作區已更新。", "工作区已更新。")
@@ -861,7 +1157,15 @@ impl Workspace {
     /// Cancel only in-flight work. An interrupted workspace cannot reuse its old indices.
     pub fn stop(&mut self, ui: &DeskWindow) {
         let pending = self.pending.take();
+        let had_pending = pending.is_some();
         self.prompt = None;
+        self.review_proof = None;
+        let retained_draft = self.dirty() || self.record_draft_active
+            || (self.record_editing() && ui.global::<Desk>().get_record_dirty());
+        if self.recovery_active || retained_draft {
+            self.worker.cancel();
+            self.invalidate(ui);
+        }
         self.loaded = None;
         self.loaded_origin = None;
         self.handoff_origin = None;
@@ -887,6 +1191,17 @@ impl Workspace {
                     "工作区操作已停止。草稿已保留。如有需要请先复制草稿，再重新打开文件夹核对操作。")
             };
             set_status(ui, true, message);
+        }
+        if retained_draft && self.record_editing() {
+            self.failed(ui);
+        } else if retained_draft && !had_pending {
+            let lang = ui.global::<Desk>().get_lang();
+            set_status(ui, true, tr(lang,
+                "Workspace stopped. Your draft is retained. Reopen the same folder to check the file.",
+                "Workspace stopped. Your draft is retained. Reopen the same folder to check the file.",
+                "工作區已停止，草稿已保留。請重新開啟同一資料夾以核對檔案。",
+                "工作區已停止，草稿已保留。請重新開啟同一資料夾以核對檔案。",
+                "工作区已停止，草稿已保留。请重新打开同一文件夹以核对文件。"));
         }
     }
 
@@ -962,7 +1277,7 @@ pub fn self_check() -> bool {
         "file_index": 0, "file_name": "data.json", "document": "{}",
         "steps": [], "records": [], "record_index": -1, "record_page": 0,
         "more_records": false, "can_save": false, "dirty": false,
-        "workspace_path": "/game", "changed": false
+        "workspace_path": "/game", "root_token": "a".repeat(64), "changed": false
     });
     let Ok(snapshot) = serde_json::from_value::<Snapshot>(example) else { return false };
     let mut workspace = Workspace::default();
@@ -1051,7 +1366,7 @@ mod tests {
             "file_index": 0, "file_name": "data.sqlite3", "document": "{}",
             "steps": [], "records": ["1"], "record_index": 0, "record_page": 0,
             "more_records": false, "can_save": false, "dirty": false,
-            "workspace_path": "/game", "changed": false
+            "workspace_path": "/game", "root_token": "a".repeat(64), "changed": false
         });
         let old: Snapshot = serde_json::from_value(data).unwrap();
         let mut next = old.clone();
@@ -1161,7 +1476,7 @@ mod tests {
             "file_index": 0, "file_name": "data.json", "document": "{}",
             "steps": [], "records": [], "record_index": -1, "record_page": 0,
             "more_records": false, "can_save": false, "dirty": false,
-            "workspace_path": "C:\\game", "changed": false
+            "workspace_path": "C:\\game", "root_token": "a".repeat(64), "changed": false
         });
         let old: Snapshot = serde_json::from_value(example).unwrap();
         let mut reopened = old.clone();
@@ -1175,6 +1490,119 @@ mod tests {
         reopened.workspace_path = "C:\\other".into();
         assert!(recovery_file_index(&old, &reopened, "data.json").is_none());
         assert!(!same_document(&old, &reopened, "data.json"));
+    }
+
+    #[test]
+    fn root_identity_and_recovery_proof_are_bound_to_the_current_document() {
+        let example = json!({
+            "roots": ["/game"], "root_index": 0, "files": ["data.json"],
+            "file_index": 0, "file_name": "data.json", "document": "{\"disk\":1}",
+            "steps": [], "records": [], "record_index": -1, "record_page": 0,
+            "more_records": false, "can_save": false, "dirty": false,
+            "workspace_path": "/game", "root_token": "a".repeat(64), "changed": true
+        });
+        let original: Snapshot = serde_json::from_value(example).unwrap();
+        assert!(valid_snapshot(&original));
+        let mut workspace = Workspace::default();
+        workspace.remember_root(&original);
+        workspace.snapshot = Some(original.clone());
+        workspace.draft = "{\"draft\":2}".into();
+        workspace.session_valid = true;
+        workspace.recovery_active = true;
+        let proof = workspace.proof().unwrap();
+        assert!(!workspace.can_save());
+
+        let mut other = original.clone();
+        other.root_token = "b".repeat(64);
+        assert!(!valid_digest("A".repeat(64).as_str()));
+        assert!(!same_root(&original, &other));
+        assert!(!workspace.root_accepted(&other));
+        assert!(recovery_file_index(&original, &other, "data.json").is_none());
+        other.workspace_path = "/other".into();
+        other.roots[0] = "/other".into();
+        assert!(workspace.root_accepted(&other));
+        assert!(!same_document(&original, &other, "data.json"));
+
+        workspace.draft.push(' ');
+        assert!(workspace.proof().as_ref() != Some(&proof));
+        workspace.draft = proof.draft.clone();
+        workspace.snapshot.as_mut().unwrap().document.push(' ');
+        assert!(workspace.proof().as_ref() != Some(&proof));
+        workspace.snapshot.as_mut().unwrap().document = proof.disk.clone();
+        workspace.recovery_active = false;
+        assert!(workspace.proof().is_none());
+        assert!(workspace.can_save());
+        workspace.session_valid = false;
+        assert!(!workspace.can_save());
+    }
+
+    #[test]
+    fn identical_new_records_and_late_replies_keep_the_explicit_draft() {
+        let data = json!({
+            "roots": ["/game"], "root_index": 0, "files": ["data.sqlite3"],
+            "file_index": 0, "file_name": "data.sqlite3", "document": "{}",
+            "steps": [], "records": ["summary only"], "record_index": 0, "record_page": 0,
+            "more_records": false, "can_save": false, "dirty": false,
+            "workspace_path": "/game", "root_token": "a".repeat(64), "changed": false
+        });
+        let mut workspace = Workspace::default();
+        workspace.snapshot = Some(serde_json::from_value(data).unwrap());
+        workspace.draft = "{}".into();
+        workspace.session_valid = true;
+        assert!(workspace.update_draft("{}", true));
+        assert!(!workspace.dirty());
+        assert!(workspace.record_draft_active);
+        assert!(workspace.selected("record-create", "{}"));
+
+        let pending = Pending {
+            op: "record-create".into(), value: "{}".into(), draft: "{}".into(),
+            draft_revision: workspace.draft_revision, recover_file: None,
+        };
+        assert!(workspace.pending_draft_matches(&pending, true));
+        // Even a same-text edit invalidates a reply from the previous draft.
+        assert!(workspace.update_draft("{}", true));
+        assert!(!workspace.pending_draft_matches(&pending, true));
+        assert!(workspace.record_draft_active);
+        assert_eq!(workspace.draft, "{}");
+
+        // A UI-owned new draft may arrive before its edit action is drained.
+        workspace.record_draft_active = false;
+        let current = Pending { draft_revision: workspace.draft_revision, ..pending };
+        assert!(!workspace.pending_draft_matches(&current, true));
+        assert!(workspace.pending_draft_matches(&current, false));
+    }
+
+    #[test]
+    fn database_creation_and_drafts_require_explicit_valid_targets() {
+        assert!(operation("new-db"));
+        assert!(needs_confirmation("new-db", false));
+        assert!(valid_value("new-db", "data/new.sqlite3"));
+        for value in ["", "../x.sqlite3", "/x.sqlite3", "C:x.sqlite3",
+            "x\\y.sqlite3", "a//b.sqlite3", ".sqlite3", "x.json"]
+        {
+            assert!(!valid_value("new-db", value));
+        }
+        let data = json!({
+            "roots": ["/game"], "root_index": 0, "files": ["data.sqlite3"],
+            "file_index": 0, "file_name": "data.sqlite3", "document": "{}",
+            "steps": [], "records": ["summary only"], "record_index": 0, "record_page": 0,
+            "more_records": false, "can_save": false, "dirty": false,
+            "workspace_path": "/game", "root_token": "a".repeat(64), "changed": false
+        });
+        let mut workspace = Workspace::default();
+        workspace.snapshot = Some(serde_json::from_value(data).unwrap());
+        workspace.draft = "{\"label\":\"edited\"}".into();
+        workspace.record_draft_active = true;
+        workspace.session_valid = true;
+        assert!(workspace.record_editing());
+        assert!(workspace.can_save());
+        assert!(workspace.selected("record-save", &workspace.draft));
+        assert!(!workspace.selected("record-save", "summary only"));
+        assert!(!workspace.selected("save", &workspace.draft));
+        workspace.session_valid = false;
+        assert!(!workspace.can_save());
+        assert!(!workspace.selected("record-save", &workspace.draft));
+        assert_eq!(workspace.draft, "{\"label\":\"edited\"}");
     }
 
     #[test]
