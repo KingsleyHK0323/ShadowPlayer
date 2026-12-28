@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep the release information page available for historical releases with only a verified SHA256SUMS.txt, without installer links. Validate complete three-file installer sets separately from releases with no installers. Hosted validation is pending. <!-- OpenAI-Codex_Website02 -->
+
 - Read the homepage screen-capture explanation and the guide image-consent explanation in the interface language. Film subtitles remain independently selectable. <!-- OpenAI-Codex_Website01_Dev52 -->
 
 - Preserve focus when retrying a film after the visitor moves elsewhere, return focus to its card on close, and retain explicit English in film shares. Prefer verified Snapshot v1.0.1 Setup in installation records and clarify the mobile download entry. Distinguish the Windows workflow conclusion and tested source SHA from Python test counts. <!-- OpenAI-Codex_Website03 -->

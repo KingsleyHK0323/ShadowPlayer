@@ -27,12 +27,13 @@ function isDate(value) { return typeof value === "string" && Number.isFinite(Dat
 function verifyRelease(value, top) {
   check(value && typeof value === "object" && !Array.isArray(value), "Release record must be an object.");
   check(top ? value.schemaVersion === 1 : value.schemaVersion === undefined, "Release row schema is invalid.");
-  check(value.available === true && value.verified === true, "Release is unavailable or not verified.");
+  check(value.available === true && typeof value.verified === "boolean", "Release availability or verification is invalid.");
   check(value.channel === "snapshot" || value.channel === "release", "Release channel is not versioned.");
   check(typeof value.version === "string" && /^\d+\.\d+\.\d+$/.test(value.version), "Release version is invalid.");
   check(value.tag === (value.channel === "snapshot" ? "Snapshot-v" : "v") + value.version, "Release tag, channel, and version disagree.");
   check(value.url === REPO + "/releases/tag/" + encodeURIComponent(value.tag) && isDate(value.publishedAt), "Release link or date is invalid.");
-  check(Array.isArray(value.assets) && value.assets.length === 3, "Verified three-file download set is missing.");
+  check(Array.isArray(value.assets) && value.assets.length === (value.verified ? 3 : 1),
+    "Expected a verified three-file set or a checksum-only record.");
   const kinds = new Map();
   for (const asset of value.assets) {
     check(asset && ["setup", "msi", "checksums"].includes(asset.kind) && !kinds.has(asset.kind), "Asset kind is invalid or duplicated.");
@@ -44,7 +45,8 @@ function verifyRelease(value, top) {
     "Asset name, URL, size, or SHA-256 is invalid.");
     kinds.set(asset.kind, asset);
   }
-  check(kinds.size === 3, "A required asset is missing.");
+  check(value.verified ? kinds.size === 3 : kinds.size === 1 && kinds.has("checksums"),
+    "A required asset is missing or a partial installer was retained.");
   return kinds;
 }
 
@@ -58,8 +60,11 @@ function verifySeed(seed) {
     check(other && asset.name === other.name && asset.url === other.url && asset.sha256 === other.sha256 && asset.size === other.size,
       "Version and latest data disagree at " + kind + ".");
   }
-  check(seed.version.downloadUrl === latestAssets.get("setup").url && seed.version.sha256 === latestAssets.get("setup").sha256,
-    "Version download URL or digest does not match the verified setup.");
+  const setup = latestAssets.get("setup");
+  check(seed.latest.verified
+    ? setup && seed.version.downloadUrl === setup.url && seed.version.sha256 === setup.sha256
+    : seed.version.downloadUrl === null && seed.version.sha256 === null,
+    "Version download URL or digest does not match the verified setup state.");
 
   check(seed.releases?.schemaVersion === 1 && Array.isArray(seed.releases.releases) && seed.releases.releases.length > 0,
     "Release history is missing.");
@@ -67,10 +72,16 @@ function verifySeed(seed) {
     "Change history is missing.");
   const row = seed.releases.releases.find((item) => item.tag === seed.latest.tag);
   check(row, "Latest release is not present in release history.");
-  verifyRelease(row, false);
+  const historyAssets = verifyRelease(row, false);
   for (const key of ["available", "tag", "version", "channel", "url", "publishedAt", "verified"]) {
     check(row[key] === seed.latest[key], "History row disagrees at " + key + ".");
   }
+  for (const [kind, asset] of latestAssets) {
+    const other = historyAssets.get(kind);
+    check(other && asset.name === other.name && asset.url === other.url && asset.sha256 === other.sha256 && asset.size === other.size,
+      "History assets disagree at " + kind + ".");
+  }
+  check(historyAssets.size === latestAssets.size, "History asset count disagrees.");
   const change = seed.changes.releases.find((item) => item.tag === seed.latest.tag);
   check(change && change.publishedAt === seed.latest.publishedAt && isDate(change.publishedAt)
     && typeof change.summary === "string" && change.summary.trim() && Array.isArray(change.commits),
@@ -227,6 +238,9 @@ async function assertView(page, seed, dictionary, base, label) {
       tag: current.querySelector("[data-release-tag]").textContent.trim(),
       version: current.querySelector("[data-release-version]").textContent.trim(),
       versionHidden: current.querySelector("[data-release-version]").hidden,
+      assetNoticeVisible: Boolean(document.querySelector("[data-release-assets-unavailable]")?.getClientRects().length),
+      assetNoticeText: document.querySelector("[data-release-assets-unavailable]")?.textContent.trim() || "",
+      assetAreaVisible: Boolean(document.querySelector("[data-release-assets]")?.getClientRects().length),
       finalStatusVisible: Boolean(finalStatus && !finalStatus.hidden && finalStatus.getClientRects().length),
       finalStatusText: finalStatus?.textContent.trim() || "",
       channel: current.querySelector("[data-release-channel]").textContent.trim(),
@@ -271,7 +285,10 @@ async function assertView(page, seed, dictionary, base, label) {
     label + ": visible release status/tag/version is missing or mismatched.");
   const channel = "channel" + seed.latest.channel[0].toUpperCase() + seed.latest.channel.slice(1);
   check(view.channel === copy(dictionary, locale, channel) && view.releaseUrl === seed.latest.url, label + ": channel or release URL differs.");
-  check(view.assets.length === 3, label + ": all verified assets are not visible.");
+  check(view.assets.length === (seed.latest.verified ? 3 : 0)
+    && view.assetAreaVisible === seed.latest.verified && view.assetNoticeVisible === !seed.latest.verified
+    && (seed.latest.verified || view.assetNoticeText === copy(dictionary, locale, "assetsUnavailable")),
+    label + ": download visibility or checksum-only notice differs.");
   check(view.finalStatusVisible === expectsFinalStatus && (!expectsFinalStatus || view.finalStatusText.trim()),
     label + ": prototype status does not match the snapshot or known v1.0.0 release.");
   for (const item of view.assets) {
@@ -362,9 +379,9 @@ async function layoutLocaleAndKeys(page, seed, dictionary, base, label) {
   })));
   check((await page.locator("#release-heading").textContent())?.trim() === copy(dictionary, "ar", "sectionHeading")
     && (await page.locator("[data-release-tag]").textContent())?.trim() === seed.latest.tag
-    && await page.locator("[data-release-asset]").count() === 3
+    && await page.locator("[data-release-asset]").count() === (seed.latest.verified ? 3 : 0)
     && (await page.locator("[data-release-final-status]").isVisible()) === expectsFinalStatus
-    && rtlFiles.length === 3 && rtlFiles.every((file) => file.dir === "ltr" && file.visible
+    && rtlFiles.length === (seed.latest.verified ? 3 : 0) && rtlFiles.every((file) => file.dir === "ltr" && file.visible
       && seed.latest.assets.some((asset) => asset.name === file.text)), label + ": Arabic UI, filenames, or release values are wrong.");
   await page.setViewportSize({ width: 320, height: 568 });
   const rtlHero = page.locator(".release-hero-link");
@@ -385,16 +402,19 @@ async function layoutLocaleAndKeys(page, seed, dictionary, base, label) {
   check(focus.within && focus.visible && focus.ring, label + ": keyboard focus is not visibly usable in releases.");
 }
 
-async function failureCase(browser, base, name, overrides, expectCurrent) {
+async function failureCase(browser, base, name, overrides, expectCurrent, baseline = {}) {
   const context = await browser.newContext({ acceptDownloads: false });
   try {
     await guard(context, base);
     const page = await context.newPage();
+    const responses = { ...baseline, ...overrides };
     await page.route("**/*", async (route) => {
       const url = new URL(route.request().url());
-      const key = url.pathname.slice(new URL(base).pathname.length);
-      if (!Object.prototype.hasOwnProperty.call(overrides, key)) { await route.fallback(); return; }
-      const value = overrides[key];
+      const root = new URL(base);
+      const key = url.pathname.slice(root.pathname.length);
+      if (url.origin !== root.origin || !url.pathname.startsWith(root.pathname) || route.request().method() !== "GET"
+        || !Object.prototype.hasOwnProperty.call(responses, key)) { await route.fallback(); return; }
+      const value = responses[key];
       await route.fulfill(value === null ? { status: 404, contentType: "application/json", body: "{}" }
         : { status: 200, contentType: "application/json; charset=utf-8", body: JSON.stringify(value) });
     });
@@ -438,22 +458,81 @@ async function conclusionCases(browser, base, seed, dictionary) {
   }
 }
 
+function previewReleaseState(seed, complete) {
+  const result = structuredClone(seed);
+  const latest = result.latest;
+  const sums = latest.assets.find((asset) => asset.kind === "checksums");
+  check(sums, "Preview requires a verified checksum record.");
+  const installer = (kind, name, hash) => ({
+    kind, name, size: 1234, sha256: hash.repeat(64),
+    url: REPO + "/releases/download/" + encodeURIComponent(latest.tag) + "/" + encodeURIComponent(name)
+  });
+  // Synthetic installer metadata is confined to the loopback preview. No files are downloaded.
+  const assets = complete ? [
+    installer("setup", "ShadowPlayer_" + latest.version + "_x64-setup.exe", "a"),
+    installer("msi", "ShadowPlayer_" + latest.version + "_x64_en-US.msi", "b"), sums
+  ] : [sums];
+  latest.verified = complete;
+  latest.assets = assets;
+  Object.assign(result.version, { verified: complete, assets, downloadUrl: complete ? assets[0].url : null,
+    sha256: complete ? assets[0].sha256 : null });
+  const row = result.releases.releases.find((item) => item.tag === latest.tag);
+  check(row, "Preview history row is missing.");
+  Object.assign(row, { verified: complete, assets });
+  verifySeed(result);
+  return result;
+}
+
+function metadataOverrides(seed) {
+  return { "data/latest-release.json": seed.latest, "version.json": seed.version, "data/releases.json": seed.releases };
+}
+
+async function previewStateCase(browser, base, seed, dictionary, name) {
+  const context = await browser.newContext({ acceptDownloads: false });
+  try {
+    await guard(context, base);
+    const page = await context.newPage();
+    const responses = metadataOverrides(seed);
+    const root = new URL(base);
+    await page.route("**/*", async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      const key = url.pathname.slice(root.pathname.length);
+      if (url.origin !== root.origin || !url.pathname.startsWith(root.pathname) || request.method() !== "GET"
+        || !Object.prototype.hasOwnProperty.call(responses, key)) { await route.fallback(); return; }
+      await route.fulfill({ status: 200, contentType: "application/json; charset=utf-8", body: JSON.stringify(responses[key]) });
+    });
+    await page.goto(base, { waitUntil: "domcontentloaded", timeout: 20000 });
+    await assertView(page, seed, dictionary, base, name);
+    await layoutLocaleAndKeys(page, seed, dictionary, base, name);
+    passed += 1;
+    console.log("PASS " + name);
+  } finally { await context.close(); }
+}
+
 async function failureCases(browser, base, seed) {
-  await failureCase(browser, base, "preview missing latest", { "data/latest-release.json": null }, false);
-  await failureCase(browser, base, "preview missing version", { "version.json": null }, true);
-  const mismatch = structuredClone(seed.version);
+  const full = previewReleaseState(seed, true);
+  const baseline = metadataOverrides(full);
+  const run = (name, overrides, current) => failureCase(browser, base, name, overrides, current, baseline);
+  await run("preview missing latest", { "data/latest-release.json": null }, false);
+  await run("preview missing version", { "version.json": null }, true);
+  const mismatch = structuredClone(full.version);
   mismatch.sha256 = mismatch.sha256 === "f".repeat(64) ? "e".repeat(64) : "f".repeat(64);
-  await failureCase(browser, base, "preview contradictory hash", { "version.json": mismatch }, true);
-  const wrong = structuredClone(seed.latest);
+  await run("preview contradictory hash", { "version.json": mismatch }, true);
+  const wrong = structuredClone(full.latest);
   wrong.assets[0].url = "https://example.invalid/untrusted-installer.exe";
-  await failureCase(browser, base, "preview wrong URL", { "data/latest-release.json": wrong }, false);
-  const unknown = { ...structuredClone(seed.latest), tag: "latest", version: null, channel: "unknown",
+  await run("preview wrong URL", { "data/latest-release.json": wrong }, false);
+  const partial = structuredClone(full.latest);
+  partial.assets = partial.assets.filter((asset) => asset.kind !== "msi");
+  await run("preview incomplete verified set", { "data/latest-release.json": partial }, true);
+  const unknown = { ...structuredClone(full.latest), tag: "latest", version: null, channel: "unknown",
     url: REPO + "/releases", assets: [], verified: false };
-  await failureCase(browser, base, "preview untrusted version",
+  await run("preview untrusted version",
     { "data/latest-release.json": unknown, "version.json": { ...unknown, downloadUrl: null, sha256: null } }, true);
 }
 async function runEngine(name, type, base, root, seed) {
   let browser;
+  let dict;
   try {
     browser = await type.launch(root ? { channel: "chrome", headless: true } : { headless: true });
     const context = await browser.newContext({ acceptDownloads: false });
@@ -462,7 +541,7 @@ async function runEngine(name, type, base, root, seed) {
       const page = await context.newPage();
       await page.goto(base, { waitUntil: "domcontentloaded", timeout: 20000 });
       const data = root ? seed : await liveSeed(page);
-      const dict = root ? (await readJson(root, "assets/release-strings.json")).messages
+      dict = root ? (await readJson(root, "assets/release-strings.json")).messages
         : (await pageJson(page, "assets/release-strings.json?v=dev52-release-1")).messages;
       check(dict && dict.en, name + ": release translations are missing.");
       await assertView(page, data, dict, base, name);
@@ -472,7 +551,11 @@ async function runEngine(name, type, base, root, seed) {
       passed += 1;
       console.log("PASS " + name + " release, downloads, tests, history, docs, Atom, responsive layout, locale, keyboard");
     } finally { await context.close(); }
-    if (root) await failureCases(browser, base, seed);
+    if (root) {
+      await previewStateCase(browser, base, previewReleaseState(seed, true), dict, "preview complete set");
+      await previewStateCase(browser, base, previewReleaseState(seed, false), dict, "preview checksum only");
+      await failureCases(browser, base, seed);
+    }
   } catch (error) {
     failures.push(name + ": " + (error instanceof Error ? error.message : String(error)));
   } finally { if (browser) await browser.close(); }
@@ -516,3 +599,5 @@ try {
 
 // Modified by: OpenAI-Codex_Dev52
 // Modified by: OpenAI-Codex_Website02
+// Modified by: OpenAI-Codex_Snap110Browser01
+// Modified by: OpenAI-Codex_Snap110Browser02
