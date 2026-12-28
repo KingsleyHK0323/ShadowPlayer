@@ -432,6 +432,265 @@ def verify_workspace_tree_refresh(root, panel, game_root, matching, excluded):
 
 
 # OpenAI-Codex_SourceCode04: exercise pointer-driven root changes and the panel's Escape bindings.
+# OpenAI-Codex_SourceCode05: keep the controlled reader free of Tk objects and closures.
+_workspace_analysis_probe = None
+
+
+def _read_synthetic_workspace(root_path):
+    from threading import get_ident
+
+    state = _workspace_analysis_probe
+    require(state is not None and get_ident() != state.ui_thread
+            and root_path == state.root_path, "workspace_analysis_reader_invalid")
+    state.calls.append(root_path)
+    first = len(state.calls) == 1
+    try:
+        if first:
+            state.entered.set()
+            require(state.release.wait(2.0), "workspace_analysis_reader_release_timeout")
+        else:
+            require(state.release.is_set(), "workspace_analysis_reader_reentered")
+        result = state.real_reader(root_path)
+        state.results.append(result)
+        return result
+    finally:
+        if first:
+            state.finished.set()
+
+
+def verify_workspace_responsive_analysis(root, panel, root_path, other_root, file_path, state, history, game_id):
+    """Exercise the real workspace button with a parked read and a later successful read."""
+    from threading import Event, get_ident
+    from types import SimpleNamespace
+    import tkinter as tk
+
+    from shadowplayer_worker.app import display_language, learning_read_ui, learning_workspace_ui
+
+    global _workspace_analysis_probe
+    workspace = learning_workspace_ui.workspace
+    require(_workspace_analysis_probe is None and not learning_read_ui.read_in_progress()
+            and panel.active_root == root_path and panel._is_dirty(state),
+            "workspace_analysis_fixture_not_ready")
+    draft = panel._editor_text(state)
+    saved = file_path.read_bytes()
+    entries = tuple(sorted(root_path.iterdir()))
+    steps = tuple(history.for_game(game_id))
+    probe = SimpleNamespace(
+        ui_thread=get_ident(), root_path=root_path, real_reader=workspace.summarize_workspace,
+        entered=Event(), release=Event(), finished=Event(), calls=[], results=[],
+    )
+
+    def unchanged():
+        require(panel.documents.get(panel._key(file_path)) is state and panel._is_dirty(state)
+                and panel._editor_text(state) == draft and file_path.read_bytes() == saved
+                and tuple(sorted(root_path.iterdir())) == entries and tuple(history.for_game(game_id)) == steps,
+                "workspace_analysis_changed_draft_or_files")
+
+    def require_visible(widget, marker):
+        require(widget.winfo_exists() and widget.winfo_viewable(), marker)
+        top = widget.winfo_toplevel()
+        x, y = widget.winfo_rootx(), widget.winfo_rooty()
+        right, bottom = x + widget.winfo_width(), y + widget.winfo_height()
+        require(right > x and bottom > y and top is root, marker)
+        ancestor = widget.master
+        while ancestor is not None:
+            left, upper = ancestor.winfo_rootx(), ancestor.winfo_rooty()
+            require(ancestor.winfo_viewable() and x >= left and y >= upper
+                    and right <= left + ancestor.winfo_width()
+                    and bottom <= upper + ancestor.winfo_height(), marker)
+            if ancestor is top:
+                return
+            ancestor = ancestor.master
+        raise VerificationFailure(marker)
+
+    def await_tk(predicate, marker):
+        # Poll through Tk so the test never blocks the UI thread or sleeps.
+        done = tk.BooleanVar(master=root, value=False)
+        deadline = time.monotonic() + 3.0
+        pending = None
+        failure = None
+
+        def poll():
+            nonlocal pending, failure
+            pending = None
+            try:
+                if predicate():
+                    done.set(True)
+                elif time.monotonic() >= deadline:
+                    failure = VerificationFailure(marker)
+                    done.set(True)
+                else:
+                    pending = root.after(25, poll)
+            except Exception as error:
+                failure = error
+                done.set(True)
+
+        pending = root.after(0, poll)
+        try:
+            root.wait_variable(done)
+        finally:
+            if pending is not None:
+                root.after_cancel(pending)
+        if failure is not None:
+            raise failure
+
+    def select_synthetic_root(path):
+        iid = panel.root_iid_by_path.get(panel._key(path))
+        require(iid is not None, "workspace_analysis_root_missing")
+        panel.tree.selection_set(iid)
+        panel.tree.event_generate("<<TreeviewSelect>>", when="tail")
+        await_tk(lambda: panel.active_root == path and not panel.tree_refresh_in_progress,
+                 "workspace_analysis_root_switch_timeout")
+        require(panel.active_root == path, "workspace_analysis_root_switch_failed")
+
+    was_open = panel._more_actions_open
+    pending = None
+    failure = None
+    phase = "progress"
+    progress_strip = progress_cancel = None
+    heartbeat = Event()
+    try:
+        if not was_open:
+            click(panel._more_actions_button, root, "workspace_analysis_more_unreachable", settle=False)
+        button = panel.action_buttons["Analyze data"]
+        learning_workspace_ui._reveal_workspace_control(button)
+        root.update_idletasks()
+        root.update()
+        require_visible(button, "workspace_analysis_button_unreachable")
+        require(button.instate(("!disabled",)), "workspace_analysis_button_disabled")
+        button.focus_force()
+        await_tk(lambda: root.focus_get() is button, "workspace_analysis_button_focus_missing")
+
+        deadline = time.monotonic() + 3.0
+
+        def drive():
+            nonlocal pending, failure, phase, progress_strip, progress_cancel
+            pending = None
+            try:
+                require(time.monotonic() < deadline, "workspace_analysis_progress_timeout")
+                require(not probe.finished.is_set() and not probe.release.is_set(),
+                        "workspace_analysis_reader_released_early")
+                if probe.entered.is_set() and phase == "progress":
+                    phase = "heartbeat"
+                    root.after(0, heartbeat.set)
+                elif phase == "heartbeat" and heartbeat.is_set():
+                    caption = display_language.text("Analyzing workspace…")
+                    # The status label may share this text. Progress is a direct root strip.
+                    strips = [
+                        child for child in root.winfo_children()
+                        if child.winfo_class() == "TFrame" and child.winfo_viewable()
+                        and any(label.winfo_class() == "TLabel" and label.winfo_viewable()
+                                and label.cget("text") == caption for label in child.winfo_children())
+                    ]
+                    require(len(strips) <= 1, "workspace_analysis_ambiguous_progress")
+                    if strips:
+                        progress_strip = strips[0]
+                        labels = [
+                            label for label in progress_strip.winfo_children()
+                            if label.winfo_class() == "TLabel" and label.winfo_viewable()
+                            and label.cget("text") == caption
+                        ]
+                        require(len(labels) == 1 and progress_strip.master is root,
+                                "workspace_analysis_ambiguous_progress")
+                        progress_cancel = find_button(
+                            progress_strip, display_language.text("Cancel"), stage="workspace_analysis_cancel",
+                        )
+                        require(progress_cancel.master is progress_strip, "workspace_analysis_cancel_owner")
+                        require_visible(labels[0], "workspace_analysis_caption_clipped")
+                        require_visible(progress_cancel, "workspace_analysis_cancel_clipped")
+                        require(progress_cancel.instate(("!disabled",)) and button.winfo_viewable()
+                                and learning_read_ui.read_in_progress(),
+                                "workspace_analysis_progress_controls_invalid")
+                        progress_cancel.focus_set()
+                        phase = "focus"
+                        pending = root.after(25, drive)
+                        return
+                elif phase == "focus":
+                    require(progress_strip is not None and progress_cancel is not None
+                            and progress_strip.winfo_exists() and progress_strip.winfo_viewable()
+                            and progress_strip.master is root and progress_cancel.master is progress_strip,
+                            "workspace_analysis_cancel_owner")
+                    cancel = find_button(progress_strip, display_language.text("Cancel"),
+                                         stage="workspace_analysis_cancel")
+                    require(cancel is progress_cancel, "workspace_analysis_cancel_owner")
+                    require_visible(cancel, "workspace_analysis_cancel_clipped")
+                    if root.focus_get() is cancel:
+                        require(heartbeat.is_set() and probe.calls == [root_path]
+                                and learning_read_ui.read_in_progress(), "workspace_analysis_heartbeat_missing")
+                        phase = "escaped"
+                        cancel.event_generate("<KeyPress-Escape>", when="tail")
+                        return
+                pending = root.after(25, drive)
+            except Exception as error:
+                failure = error
+                probe.release.set()
+
+        _workspace_analysis_probe = probe
+        with patch.object(workspace, "summarize_workspace", new=_read_synthetic_workspace):
+            try:
+                pending = root.after(0, drive)
+                button.invoke()
+                if failure is not None:
+                    raise failure
+                require(phase == "escaped" and heartbeat.is_set() and probe.entered.is_set()
+                        and not probe.finished.is_set() and learning_read_ui.read_in_progress(),
+                        "workspace_analysis_cancel_did_not_hold_slot")
+                require(panel.status_var.get() == display_language.text("Workspace analysis cancelled."),
+                        "workspace_analysis_cancel_status_missing")
+                # A second request must not start another reader while the first still owns the slot.
+                panel.analyze_workspace()
+                require(probe.calls == [root_path] and learning_read_ui.read_in_progress()
+                        and panel.status_var.get() == display_language.text(
+                            "A workspace read is already in progress. Try again when it finishes."),
+                        "workspace_analysis_busy_reentry")
+                unchanged()
+                select_synthetic_root(other_root)
+                unchanged()
+                current_details, current_status = panel.details_var.get(), panel.status_var.get()
+                probe.release.set()
+                await_tk(lambda: probe.finished.is_set() and not learning_read_ui.read_in_progress(),
+                         "workspace_analysis_slot_not_released")
+                # Allow the existing 25 ms poll cadence to pass without blocking Tk.
+                settled = Event()
+                settle_timer = root.after(50, settled.set)
+                try:
+                    await_tk(settled.is_set, "workspace_analysis_late_poll_timeout")
+                finally:
+                    root.after_cancel(settle_timer)
+                require(panel.active_root == other_root and panel.details_var.get() == current_details
+                        and panel.status_var.get() == current_status and len(probe.results) == 1,
+                        "workspace_analysis_late_result_published")
+                unchanged()
+                select_synthetic_root(root_path)
+                learning_workspace_ui._reveal_workspace_control(button)
+                root.update_idletasks()
+                require_visible(button, "workspace_analysis_retry_button_unreachable")
+                require(button.instate(("!disabled",)), "workspace_analysis_retry_button_disabled")
+                button.focus_set()
+                await_tk(lambda: root.focus_get() is button, "workspace_analysis_retry_focus_missing")
+                button.invoke()
+                require(probe.calls == [root_path, root_path] and len(probe.results) == 2
+                        and not learning_read_ui.read_in_progress(), "workspace_analysis_retry_incomplete")
+                result = probe.results[1]
+                expected = learning_workspace_ui._workspace_message((
+                    "Learning data: {0} files · {1} bytes scanned",
+                    result["files_scanned"], f"{result['bytes_scanned']:,}",
+                ))
+                require(expected in panel.details_var.get() and panel.status_var.get()
+                        == "Read-only workspace statistics calculated; files and model state were not changed.",
+                        "workspace_analysis_result_not_visible")
+                unchanged()
+            finally:
+                probe.release.set()
+                if pending is not None:
+                    root.after_cancel(pending)
+                await_tk(lambda: not learning_read_ui.read_in_progress(), "workspace_analysis_cleanup_timeout")
+    finally:
+        _workspace_analysis_probe = None
+        if not was_open and panel._more_actions_open:
+            click(panel._more_actions_button, root, "workspace_analysis_more_restore_failed", settle=False)
+
+
 def verify_workspace_root_switch(root, panel, old_root, new_root, file_path, state, history, game_id):
     from threading import Event, get_ident
 
@@ -2174,6 +2433,7 @@ def run_hosted_ui_acceptance(runner_temp: str) -> None:
             "jsonl_draft_step_not_recorded",
         )
         require(file_a.read_bytes() == b"", "draft_edit_reached_disk_before_save")
+        verify_workspace_responsive_analysis(root, panel, root_a, root_b, file_a, state_a, history, game_a)
         verify_workspace_root_switch(root, panel, root_a, root_b, file_a, state_a, history, game_a)
         original_geometry = root.geometry()
         try:

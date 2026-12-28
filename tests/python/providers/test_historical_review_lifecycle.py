@@ -1,4 +1,4 @@
-"""Synthetic historical review timeout and reentry. OpenAI-Codex_SourceCode04."""
+"""Synthetic historical review timeout and reentry. OpenAI-Codex_SourceCode04, OpenAI-Codex_SourceCode02."""
 
 import ast
 import json
@@ -35,11 +35,19 @@ def _historical_callbacks(state):
     if {node.name for node in functions} != names:
         raise AssertionError("A production historical review callback is missing")
     for function in functions:
-        function.body = [
-            ast.copy_location(ast.Global(names=node.names), node)
-            if isinstance(node, ast.Nonlocal) else node
-            for node in function.body
-        ]
+        shared_names = {
+            name for node in function.body if isinstance(node, ast.Nonlocal)
+            for name in node.names
+        }
+        # Nested callbacks must use the same globals as their extracted parent.
+        # Keep nonlocals that still bind to a local variable in that parent.
+        for callback in (node for node in ast.walk(function) if isinstance(node, ast.FunctionDef)):
+            for index, node in enumerate(callback.body):
+                if not isinstance(node, ast.Nonlocal) or not shared_names.intersection(node.names):
+                    continue
+                if not shared_names.issuperset(node.names):
+                    raise AssertionError("A callback mixes local and shared nonlocal bindings")
+                callback.body[index] = ast.copy_location(ast.Global(names=node.names), node)
     namespace = {**vars(scope), **state}
     program = ast.Module(body=functions, type_ignores=[])
     exec(compile(ast.fix_missing_locations(program), str(path), "exec"), namespace)

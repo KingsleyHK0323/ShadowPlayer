@@ -59,23 +59,33 @@ class EmbeddedControllerTests(unittest.TestCase):
             "If PlayStyle is untrained and space remains, choose Start supplementary Teach… for varied actions.",
             teach,
         )
-        self.assertIn("Pending examples enter the model only after you review and confirm the whole round.", teach)
+        self.assertIn("Pending samples enter the model only after you review and confirm the whole round.", teach)
         self.assertIn("Pending samples do not change the model until confirmed.", imitate)
         self.assertLess(teach.index(ready_to_export), teach.index("Export selected…"))
         traditional_export = "PlayStyle 就緒後，才可匯出 Signal Catch 模型 ZIP。"
         traditional_imitate = "模仿只會在 App 內畫布使用已選且就緒的策略。"
-        for code, export_gate, imitation_opening in (
-            ("en-US", ready_to_export, imitate_ready),
-            ("en-GB", ready_to_export, imitate_ready),
-            ("zh-HK", traditional_export, traditional_imitate),
-            ("zh-TW", traditional_export, traditional_imitate),
+        # OpenAI-Codex_SourceCode04: verify the displayed confirmation wording in each language.
+        for code, export_gate, imitation_opening, teach_confirmation, imitate_confirmation in (
+            ("en-US", ready_to_export, imitate_ready,
+             "Pending samples enter the model only after you review and confirm the whole round.",
+             "Pending samples do not change the model until confirmed."),
+            ("en-GB", ready_to_export, imitate_ready,
+             "Pending samples enter the model only after you review and confirm the whole round.",
+             "Pending samples do not change the model until confirmed."),
+            ("zh-HK", traditional_export, traditional_imitate,
+             "覆核並確認整個回合後，待處理樣本才會加入模型。", "待確認樣本不會改變模型。"),
+            ("zh-TW", traditional_export, traditional_imitate,
+             "覆核並確認整個回合後，待處理樣本才會加入模型。", "待確認樣本不會改變模型。"),
             ("zh-CN", "PlayStyle 就绪后，才可导出 Signal Catch 模型 ZIP。",
-             "模仿只会在 App 内画布使用已选且就绪的策略。"),
+             "模仿只会在 App 内画布使用已选且就绪的策略。",
+             "复核并确认整个回合后，待处理样本才会加入模型。", "待确认样本不会改变模型。"),
         ):
             with self.subTest(language=code):
                 localized_teach = training_text(teach, code)
                 localized_imitate = training_text(imitate, code)
                 self.assertEqual(training_text(ready_to_export, code), export_gate)
+                self.assertIn(teach_confirmation, localized_teach)
+                self.assertIn(imitate_confirmation, localized_imitate)
                 self.assertLess(localized_teach.index(export_gate),
                                 localized_teach.index(training_text("Export selected…", code)))
                 self.assertTrue(localized_imitate.startswith(imitation_opening))

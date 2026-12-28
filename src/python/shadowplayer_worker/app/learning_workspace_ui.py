@@ -880,6 +880,7 @@ class LearningWorkspacePanel:
         self.scope_var = tk.StringVar(value="Current root")
         self.selection_mode_var = tk.BooleanVar(value=False)
         self.action_hint_var = tk.StringVar(value="Add a root or select a file or folder to enable workspace actions.")
+        self._workspace_analysis = None
         self._zip_inspection = None
         self._zip_inspection_active = False
         self._zip_inspection_after = None
@@ -1236,11 +1237,13 @@ class LearningWorkspacePanel:
 
     def _set_details(self, text):
         """Update the bounded read-only details view without changing workspace data."""
+        self._invalidate_workspace_analysis()
         self._invalidate_zip_inspection()
         self._localized_details = ()
         self._write_details(text)
 
     def _set_localized_details(self, *messages):
+        self._invalidate_workspace_analysis()
         self._invalidate_zip_inspection()
         self._localized_details = messages
         self._write_details("\n".join(_workspace_message(message) for message in messages))
@@ -1347,8 +1350,14 @@ class LearningWorkspacePanel:
         if self.selection_mode_var.get():
             self._set_status("Select items mode is on. Use row checkboxes or Toggle selected row; batch actions stay within one root.")
         else:
+            # OpenAI-Codex_SourceCode02: clear the published checks without scanning.
+            self.cancel_tree_refresh()
+            previous_checks = self.checked_paths.copy()
             self.checked_paths.clear()
-            self.refresh_tree()
+            for iid, view in self.path_by_iid.items():
+                key = (os.path.normcase(str(view[0])), os.path.normcase(str(view[1])))
+                if key in previous_checks:
+                    self._render_checkbox(iid, view)
             self._set_status("Select items mode is off; checked items were cleared from selection only.")
         self._update_controls()
 
@@ -1447,6 +1456,8 @@ class LearningWorkspacePanel:
         self._update_controls()
 
     def _publish_active_root(self, root):
+        if root != self.active_root:
+            self._invalidate_workspace_analysis()
         self.active_root = root
         self.path_var.set(str(root) if root else "No workspace selected")
 
@@ -1981,8 +1992,15 @@ class LearningWorkspacePanel:
 
     def _update_controls(self):
         if self._root_switch_in_progress or getattr(self, "_import_context", None) is not None:
+            job = getattr(self, "_tree_refresh", None)
+            state = self._current_state() if (
+                self._root_switch_in_progress and job.invalid
+                and getattr(self, "_import_context", None) is None
+            ) else None
+            can_save = self._can_save_cancelled_root_switch(state)
+            save_button = getattr(self, "action_buttons", {}).get("Save")
             for button in getattr(self, "buttons", {}):
-                button.configure(state="disabled")
+                button.configure(state="normal" if can_save and button is save_button else "disabled")
             for name in ("batch_button", "toggle_row_button"):
                 button = getattr(self, name, None)
                 if button is not None:
@@ -2269,6 +2287,10 @@ class LearningWorkspacePanel:
         if job.publication is not None:
             job.publication.close()
             job.publication = None
+        if job.root_switch is not None:
+            # Restore once now; a late reader must not restore an obsolete selection.
+            self._restore_manual_tree_selection(job.root_switch.previous)
+            self._update_controls()
         self._refresh_status_if_owned(job)
 
     def _escape_tree_refresh(self, event):
@@ -2290,7 +2312,8 @@ class LearningWorkspacePanel:
             job.publication.close()
         if not destroying:
             if job.root_switch is not None:
-                self._restore_manual_tree_selection(job.root_switch.previous)
+                if not job.invalid:
+                    self._restore_manual_tree_selection(job.root_switch.previous)
                 self._update_controls()
             self._refresh_status_if_owned(job, message)
 
@@ -3040,8 +3063,22 @@ class LearningWorkspacePanel:
             )
         return True
 
+    # OpenAI-Codex_SourceCode02: a cancelled reader cannot change the original save target.
+    def _can_save_cancelled_root_switch(self, state):
+        job = getattr(self, "_tree_refresh", None)
+        if (state is None or job is None or not job.invalid or job.root_switch is None
+                or getattr(self, "_import_context", None) is not None
+                or self.shell is not job.shell or self.tree is not job.tree
+                or self.active_root != job.root or tuple(self.roots) != job.roots):
+            return False
+        document = state["document"]
+        return (document.root == job.root
+                and self.documents.get(self._key(document.path)) is state)
+
     def save_current(self):
         state = self._current_state()
+        if self._root_switch_in_progress and not self._can_save_cancelled_root_switch(state):
+            return
         if state:
             self._save_state(state)
 
@@ -3430,9 +3467,11 @@ class LearningWorkspacePanel:
             context = getattr(self, "_import_context", None)
             while widget is not None and (
                 self._zip_inspection is not None or context is not None or self.tree_refresh_in_progress
+                or getattr(self, "_workspace_analysis", None) is not None
             ):
                 if event.widget is widget:
                     self.cancel_tree_refresh()
+                    self._invalidate_workspace_analysis()
                     self._invalidate_zip_inspection()
                     if context is not None:
                         context.invalid = True
@@ -3455,6 +3494,7 @@ class LearningWorkspacePanel:
                 self._release_manual_tree_selection(manual)
             if self.tree_refresh_in_progress:
                 self._finish_tree_refresh(self._tree_refresh, destroying=True)
+            self._invalidate_workspace_analysis()
             self._invalidate_zip_inspection()
             pending = getattr(self, "_zip_inspection_after", None)
             self._zip_inspection_after = None
@@ -3669,15 +3709,56 @@ class LearningWorkspacePanel:
         subject = language.text("Learning ZIP") if is_zip else path.name
         self._set_status(language.text("Inspected {0} without changing it.").format(subject))
 
+    def _invalidate_workspace_analysis(self):
+        self._workspace_analysis = None
+
     def analyze_workspace(self):
+        # OpenAI-Codex_SourceCode04: keep Tk and drafts outside the read-only worker.
         if self.active_root is None:
             self._set_status("Select a workspace root first.")
             return
-        try:
-            summary = workspace.summarize_workspace(self.active_root)
-        except (OSError, ValueError) as error:
-            self._set_status(f"Workspace analysis stopped without writing files. {error}")
+        if getattr(self, "_workspace_analysis", None) is not None or self.import_in_progress:
             return
+        from shadowplayer_worker.app.learning_read_ui import (
+            WorkspaceReadTimeout, ZipReadBusy, ZipReadCancelled, ZipReadFailed, read_workspace_responsively,
+        )
+
+        root, shell = self.active_root, self.shell
+        self._set_status(language.text("Analyzing workspace…"))
+        ticket = self._workspace_analysis = object()
+
+        def current():
+            try:
+                return (self._workspace_analysis is ticket and self.shell is shell
+                        and self.active_root == root and not self.import_in_progress
+                        and bool(shell.winfo_exists()) and bool(shell.winfo_viewable()))
+            except Exception:
+                return False
+
+        try:
+            summary = read_workspace_responsively(shell, workspace.summarize_workspace, root, current=current)
+            if not current():
+                return
+        except ZipReadCancelled:
+            if current():
+                self._workspace_analysis = None
+                self._set_status(language.text("Workspace analysis cancelled."))
+            return
+        except (ZipReadBusy, WorkspaceReadTimeout, ZipReadFailed) as error:
+            if current():
+                self._workspace_analysis = None
+                message = (
+                    "A workspace read is already in progress. Try again when it finishes."
+                    if isinstance(error, ZipReadBusy) else
+                    "Workspace analysis timed out. No files were changed."
+                    if isinstance(error, WorkspaceReadTimeout) else
+                    "Workspace analysis could not be completed. No files were changed."
+                )
+                self._set_status(language.text(message))
+            return
+        finally:
+            if self._workspace_analysis is ticket:
+                self._workspace_analysis = None
         counts = summary["model_action_counts"]
         lines = [
             ("Learning data: {0} files · {1} bytes scanned",
@@ -4750,6 +4831,7 @@ class LearningWorkspacePanel:
                     report_saved(committed_targets)
 
     def _set_status(self, message):
+        self._invalidate_workspace_analysis()
         self._validation_status_state = None
         warning = getattr(self, "_pending_step_warning", None)
         if warning:

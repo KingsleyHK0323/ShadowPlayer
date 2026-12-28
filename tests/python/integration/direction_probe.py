@@ -74,6 +74,32 @@ def _require_events(read_events, expected: tuple[str, ...]) -> None:
     )
 
 
+# OpenAI-Codex_SourceCode05: keep the observation separate from the teaching rows.
+def _visual_probe_fixture():
+    """Return numeric demonstrations and an independent, unlabelled observation."""
+    from shadowplayer_worker.teaching.visual_teaching import (
+        CHROMA_VALUE_COUNT, LUMA_VALUE_COUNT, VisualExample, VisualFeature,
+    )
+
+    def feature(first, second):
+        return VisualFeature(
+            luma_grid=(first, second) * (LUMA_VALUE_COUNT // 2),
+            chroma_grid=(0,) * CHROMA_VALUE_COUNT,
+            aspect_ratio_milli=1000,
+            mean_luminance_q255=(first + second) // 2,
+            contrast_q255=abs(second - first) // 2,
+        )
+
+    region = (0.2, 0.2, 0.8, 0.8)
+    examples = (
+        VisualExample(1, feature(44, 76), 1, "Pattern A", 0, 1, -1.0, region, "keyboard"),
+        VisualExample(2, feature(48, 72), 1, "Pattern A", 100, 1, -1.0, region, "keyboard"),
+        VisualExample(3, feature(80, 40), 2, "Pattern B", 200, 1, 1.0, region, "keyboard"),
+        VisualExample(4, feature(86, 34), 2, "Pattern B", 300, 1, 1.0, region, "keyboard"),
+    )
+    return examples, feature(46, 74)
+
+
 def _exercise_direction_probe(*, adapter, target, child_pid, application_pid,
                               assert_owned, read_events, clock) -> None:
     _require(
@@ -129,25 +155,30 @@ def _exercise_direction_probe(*, adapter, target, child_pid, application_pid,
         context = None
         return True
 
-    def make_panel(gate_clock):
+    def make_panel(gate_clock, *, suggestion_provider=lambda: None):
         return OneDirectionActionPanel(
             WindowActionGate(clock=gate_clock), adapter,
             context_provider=provide_context,
-            keyboard_suggestion_provider=lambda: None,
+            keyboard_suggestion_provider=suggestion_provider,
             revoke_capabilities=authorize_once,
             clear_observation=clear_observation,
         )
 
-    def prepare(panel, generation: int, stamp: float):
+    def bind_context(generation: int, stamp: float) -> None:
         nonlocal context
         context = WindowActionContext(
             target=target, application_pid=application_pid, source_rect=source_rect, masks=(),
             scope_generation=generation, frame_id=1, direction=Direction.LEFT, captured_at=stamp,
         )
-        prompt = panel.prepare_manual(Direction.LEFT)
+
+    def require_left_prompt(prompt):
         _require(prompt is not None and prompt.direction is Direction.LEFT
                  and prompt.default_button == "Cancel", "DIRECTION_PROBE_GATE")
         return prompt
+
+    def prepare(panel, generation: int, stamp: float):
+        bind_context(generation, stamp)
+        return require_left_prompt(panel.prepare_manual(Direction.LEFT))
 
     def reject(outcome, code: OutcomeCode, failure="DIRECTION_PROBE_GATE") -> None:
         _require(outcome == DispatchOutcome(OutcomeStatus.REJECTED, code), failure)
@@ -173,8 +204,24 @@ def _exercise_direction_probe(*, adapter, target, child_pid, application_pid,
     reject(panel.confirm(changed, True), OutcomeCode.CONTEXT_CHANGED)
     require_quiet()
 
-    prompt = prepare(panel, 5, clock())
+    from shadowplayer_worker.app.scope_preview import keyboard_direction_suggestion_from_prediction
+    from shadowplayer_worker.teaching.visual_teaching import VisualTeachingModel
+
+    examples, observation = _visual_probe_fixture()
+    prediction = VisualTeachingModel.fit(examples).observe(0, observation, action_source="keyboard")
+    bind_context(5, clock())
+    visual_context = context
+    visual_token = object()
+
+    def current_suggestion():
+        return keyboard_direction_suggestion_from_prediction(
+            prediction, visual_token, visual_token if context is visual_context else None, "keyboard",
+        )
+
+    panel = make_panel(clock, suggestion_provider=current_suggestion)
+    prompt = require_left_prompt(panel.prepare_keyboard_suggestion())
     require_owned()
+    # This affirmative value applies only to this synthetic prompt in the hosted fixture.
     armed = True
     try:
         outcome = panel.confirm(prompt, True)

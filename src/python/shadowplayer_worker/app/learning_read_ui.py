@@ -1,4 +1,4 @@
-"""Read one local ZIP snapshot away from Tk. OpenAI-Codex_SourceCode02."""
+"""Read local snapshots away from Tk. OpenAI-Codex_SourceCode02."""
 
 from pathlib import PosixPath, PurePosixPath, PureWindowsPath, WindowsPath
 from threading import Lock, Thread, current_thread, main_thread
@@ -19,7 +19,11 @@ class ZipReadBusy(Exception):
 
 
 class ZipReadFailed(ValueError):
-    """The ZIP could not be read within the allowed wait."""
+    """A local read could not be completed within the allowed wait."""
+
+
+class WorkspaceReadTimeout(ZipReadFailed):
+    """The workspace read exceeded the shared wait limit."""
 
 
 _POLL_MS = 25
@@ -130,7 +134,7 @@ def _prepend_binding(window, sequence, callback, substitutions=""):
     return remove
 
 
-def _show_progress(window, cancel):
+def _show_progress(window, cancel, *, workspace=False):
     grid_children = window.grid_slaves()
     packed = window.pack_slaves()
     if not grid_children and not packed and window.place_slaves():
@@ -141,7 +145,8 @@ def _show_progress(window, cancel):
         language = display_language.current()
         ttk.Button(strip, text=display_language.text("Cancel", language),
                    command=cancel).pack(side="right")
-        ttk.Label(strip, text=_READING_TEXT[language], style="Muted.TLabel").pack(side="left")
+        caption = display_language.text("Analyzing workspace…", language) if workspace else _READING_TEXT[language]
+        ttk.Label(strip, text=caption, style="Muted.TLabel").pack(side="left")
         if grid_children:
             columns, rows = window.grid_size()
             strip.grid(row=rows, column=0, columnspan=max(1, columns), sticky="ew")
@@ -155,7 +160,7 @@ def _show_progress(window, cancel):
     return strip
 
 
-def _wait_for_read(parent, window, slot, reader, args, current):
+def _wait_for_read(parent, window, slot, reader, args, current, *, workspace=False):
     started_at = monotonic()
     deadline = started_at + _TIMEOUT_SECONDS
     show_after = started_at + _SHOW_AFTER_SECONDS
@@ -205,7 +210,9 @@ def _wait_for_read(parent, window, slot, reader, args, current):
             else:
                 if not progress_attempted and monotonic() >= show_after:
                     progress_attempted = True
-                    strip = _show_progress(window, cancel)
+                    # OpenAI-Codex_SourceCode04: preserve the ZIP progress callback contract.
+                    strip = (_show_progress(window, cancel, workspace=True) if workspace
+                             else _show_progress(window, cancel))
                 timer = window.after(_POLL_MS, poll)
         except Exception:
             finish("failed")
@@ -243,42 +250,55 @@ def _wait_for_read(parent, window, slot, reader, args, current):
             done = None
 
     if status == "cancelled" or not _is_current(parent, current):
-        raise ZipReadCancelled("ZIP read cancelled.")
+        raise ZipReadCancelled("Workspace analysis cancelled." if workspace else "ZIP read cancelled.")
     if status == "timeout" or (status == "complete" and monotonic() >= deadline):
+        if workspace:
+            raise WorkspaceReadTimeout("Workspace analysis timed out.")
         raise ZipReadFailed("ZIP verification timed out.")
     outcome = slot.result()
     if status != "complete" or outcome is None or outcome[0] is not True:
-        raise ZipReadFailed("ZIP verification failed.")
+        raise ZipReadFailed("Workspace analysis failed." if workspace else "ZIP verification failed.")
     return outcome[1]
 
 
+# OpenAI-Codex_SourceCode04: share the bounded slot without changing ZIP behaviour.
 def read_zip_responsively(parent, reader, *args, current):
-    """Return the result of a module-level, read-only reader on immutable arguments.
+    """Read a local ZIP snapshot with a cancellable UI wait."""
+    return _read_responsively(parent, reader, args, current=current, workspace=False)
 
-    Call on the main thread with a Tk widget and a pure UI validity predicate.
-    The reader owns its file handles and returns only the data for review. A
-    cancelled or timed-out wait does not interrupt the underlying file read.
-    """
+
+def read_workspace_responsively(parent, reader, *args, current):
+    """Read workspace statistics using the same cancellable, single-reader slot."""
+    return _read_responsively(parent, reader, args, current=current, workspace=True)
+
+
+def _read_responsively(parent, reader, args, *, current, workspace):
+    """Wait on the UI thread; the worker receives only the reader and immutable arguments."""
     global _active_read
     if current_thread() is not main_thread():
-        raise ZipReadFailed("ZIP reads must be requested on the main thread.")
+        raise ZipReadFailed("Reads must be requested on the main thread." if workspace else
+                            "ZIP reads must be requested on the main thread.")
     if (type(reader) is not FunctionType or reader.__qualname__ != reader.__name__
             or reader.__closure__ is not None or any(type(value) not in _DATA_TYPES for value in args)):
-        raise ZipReadFailed("Invalid ZIP reader or arguments.")
+        raise ZipReadFailed("Invalid workspace reader or arguments." if workspace else
+                            "Invalid ZIP reader or arguments.")
     with _SLOT_LOCK:
         if _active_read is not None:
-            raise ZipReadBusy("A ZIP read is already in progress.")
+            raise ZipReadBusy("A workspace read is already in progress." if workspace else
+                              "A ZIP read is already in progress.")
         _active_read = slot = _ReadSlot()
 
     try:
         if not _is_current(parent, current):
-            raise ZipReadCancelled("ZIP read cancelled.")
+            raise ZipReadCancelled("Workspace analysis cancelled." if workspace else "ZIP read cancelled.")
         try:
             window = parent.winfo_toplevel()
+            if workspace:
+                return _wait_for_read(parent, window, slot, reader, args, current, workspace=True)
             return _wait_for_read(parent, window, slot, reader, args, current)
         except (tk.TclError, KeyError):
             if not _is_current(parent, current):
-                raise ZipReadCancelled("ZIP read cancelled.") from None
-            raise ZipReadFailed("ZIP verification failed.") from None
+                raise ZipReadCancelled("Workspace analysis cancelled." if workspace else "ZIP read cancelled.") from None
+            raise ZipReadFailed("Workspace analysis failed." if workspace else "ZIP verification failed.") from None
     finally:
         slot.discard(leave=True)

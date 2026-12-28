@@ -7856,6 +7856,8 @@ def main(argv=None, *, _dpi_context_active=False):
     fixed_crop_snapshot = None
     crop_mode = False
     mask_mode = False
+    # OpenAI-Codex_SourceCode01: distinguish successive mask selections on the same frame.
+    mask_selection_generation = 0
     vision_masks = []
     def cancel_digit_strip_selection():
         nonlocal start, digit_strip_selection_mode, digit_strip_selection_snapshot
@@ -18620,6 +18622,10 @@ def main(argv=None, *, _dpi_context_active=False):
         consent_revision = frame_search_page_revision + 1
         if monitor_vision_return_ready() and owned_focus_without_dialog() is not None:
             consent_return = (retained_scope_snapshot(), ai_config, ai_local_model_proof)
+        mask_return = (
+            (retained_scope_snapshot(), mask_selection_generation, frame_search_page_revision + 1)
+            if mask_mode is True else None
+        )
         show_page("monitor")
         if active_page != "monitor":
             return
@@ -18648,16 +18654,39 @@ def main(argv=None, *, _dpi_context_active=False):
             elif consent_return is not None and frame_search_page_revision == consent_revision:
                 schedule_monitor_vision_return(consent_return, consent_revision, owned_focus_without_dialog)
             return
+        if (mask_return is None or frame_search_page_revision != mask_return[2]
+                or mask_selection_generation != mask_return[1]
+                or not retained_scope_snapshot_is_current(mask_return[0])):
+            return
+        focused = owned_focus_without_dialog()
+        if focused not in (desktop_shell.nav_buttons["monitor"], desktop_shell._nav_toggle):
+            return
         if not monitor_tools.open:
             monitor_tools.toggle.invoke()
 
+        delivered = False
+
+        def current_mask_return():
+            return (
+                active_page == "monitor" and frame_search_page_revision == mask_return[2]
+                and mask_mode is True and mask_selection_generation == mask_return[1]
+                and start is None and not close_confirmation_active[0]
+                and owned_focus_without_dialog() is focused and monitor_tools.open
+                and retained_scope_snapshot_is_current(mask_return[0])
+            )
+
         def focus_mask_cancel():
-            if active_page != "monitor" or mask_mode is not True:
+            nonlocal delivered
+            if delivered:
                 return
+            delivered = True
             try:
+                if (not current_mask_return() or not retained_scope_source_is_current()
+                        or not current_mask_return()):
+                    return
                 if mask_cancel_button.winfo_viewable() and mask_cancel_button.instate(("!disabled",)):
                     mask_cancel_button.focus_set()
-            except tk.TclError:
+            except (tk.TclError, KeyError):
                 pass
 
         root.after_idle(focus_mask_cancel)
@@ -21706,7 +21735,7 @@ def main(argv=None, *, _dpi_context_active=False):
             return False
 
     def begin_mask_selection():
-        nonlocal mask_mode, crop_mode, start, visual_region_mode
+        nonlocal mask_mode, crop_mode, start, visual_region_mode, mask_selection_generation
         nonlocal narrow_gesture_snapshot, fixed_crop_snapshot
         if active_page != "monitor" or mask_mode is not False:
             return
@@ -21714,6 +21743,7 @@ def main(argv=None, *, _dpi_context_active=False):
             status.set("Retain and select a local image region before adding an exclusion mask.")
             return
         mask_mode = True
+        mask_selection_generation += 1
         ai_review_epoch.invalidate()
         vision_scope_reviewed.set(False)
         invalidate_analysis()

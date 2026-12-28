@@ -583,7 +583,24 @@ class DirectionProbeTests(unittest.TestCase):
 
     def test_cancel_expiry_scope_change_and_replay_leave_only_one_left_pair(self):
         fixture = _Fixture()
-        self.assertIsNone(fixture.run())
+        prepare_suggestion = probe.OneDirectionActionPanel.prepare_keyboard_suggestion
+
+        def inspect_suggestion(panel):
+            self.assertEqual(fixture.posts, [])
+            self.assertEqual(fixture.focus_requests, [])
+            prompt = prepare_suggestion(panel)
+            self.assertIsNotNone(prompt)
+            self.assertIs(prompt.direction, Direction.LEFT)
+            self.assertEqual(prompt.default_button, "Cancel")
+            self.assertEqual(prompt._suggestion.action_support_count, 2)
+            self.assertEqual(fixture.posts, [])
+            return prompt
+
+        # OpenAI-Codex_SourceCode05: retain the real preparation and confirmation path.
+        with patch.object(probe.OneDirectionActionPanel, "prepare_keyboard_suggestion",
+                          autospec=True, side_effect=inspect_suggestion) as prepared:
+            self.assertIsNone(fixture.run())
+        prepared.assert_called_once()
         self.assertEqual(fixture.focus_requests, [fixture.target])
         self.assertEqual(fixture.posts, [
             (fixture.target, Direction.LEFT, True), (fixture.target, Direction.LEFT, False),
@@ -593,6 +610,51 @@ class DirectionProbeTests(unittest.TestCase):
         self.assertEqual(fixture.observations, [
             ((), 0), ((), 0), ((), 0), ((), 0), (("down", "up"), 1), (("down", "up"), 1),
         ])
+
+    def test_insufficient_keyboard_support_never_falls_back_to_manual_left(self):
+        from shadowplayer_worker.app import scope_preview
+
+        examples, observation = probe._visual_probe_fixture()
+        self.assertNotIn(observation, tuple(row.feature for row in examples))
+        # Label support remains intact, but one matching action belongs to another source.
+        examples = (replace(examples[0], input_source="mouse"), *examples[1:])
+        fixture = _Fixture()
+        convert = scope_preview.keyboard_direction_suggestion_from_prediction
+        with patch.object(probe, "_visual_probe_fixture", return_value=(examples, observation)), \
+             patch.object(scope_preview, "keyboard_direction_suggestion_from_prediction",
+                          wraps=convert) as converted:
+            self.assert_probe_error(fixture, "DIRECTION_PROBE_GATE")
+        converted.assert_called_once()
+        prediction = converted.call_args.args[0]
+        self.assertEqual(prediction.status, "supported")
+        self.assertEqual(prediction.action_support_count, 1)
+        self.assertEqual(prediction.action_reason, "insufficient_source_support")
+        self.assertIsNone(prediction.action)
+        self.assertEqual(fixture.focus_requests, [])
+        self.assertEqual(fixture.posts, [])
+
+    def test_stale_visual_suggestion_at_confirmation_never_sends(self):
+        from shadowplayer_worker.app import scope_preview
+
+        fixture = _Fixture()
+        convert = scope_preview.keyboard_direction_suggestion_from_prediction
+        tokens = []
+
+        def revoke_on_confirmation(prediction, token, current_token, source):
+            if tokens:
+                current_token = object()
+            tokens.append(token)
+            return convert(prediction, token, current_token, source)
+
+        with patch.object(scope_preview, "keyboard_direction_suggestion_from_prediction",
+                          side_effect=revoke_on_confirmation) as converted:
+            with self.assertRaisesRegex(probe.DirectionProbeError, "^DIRECTION_PROBE_GATE$") as caught:
+                fixture.run()
+        self.assertEqual(converted.call_count, 2)
+        self.assertIs(tokens[0], tokens[1])
+        self.assertIs(caught.exception.outcome_code, OutcomeCode.CONTEXT_CHANGED)
+        self.assertEqual(fixture.focus_requests, [])
+        self.assertEqual(fixture.posts, [])
 
     def test_missing_extra_or_wrong_receipts_fail_without_resending(self):
         for receipt in ((), ("down",), ("up", "down"), ("down", "up", "down"), ("down", "other"), ["down", "up"]):

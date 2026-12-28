@@ -19,9 +19,11 @@ from shadowplayer_worker.app import display_language, learning_read_ui, located_
 from shadowplayer_worker.app.located_action_review import LocatedActionResult, LocatedActionReview
 from shadowplayer_worker.app.visual_close import VisualSaveHistory
 from shadowplayer_worker.learning.learning_package import prepare_learning_bundle_preview, save_package_preview
+from shadowplayer_worker.learning.play_style import PlayStyle
 from shadowplayer_worker.teaching.visual_teaching import (
     ACTION_SOURCES, MIN_PREDICTION_SUPPORT, VisualExample, extract_masked_region_feature,
 )
+from shadowplayer_worker.teaching.visual_teaching_runtime import VisualTeachingProject
 from shadowplayer_worker.teaching.visual_teaching_session import group_visual_examples
 
 
@@ -87,7 +89,7 @@ class VisualProjectRoundTripTests(unittest.TestCase):
             record_recent_project=Mock(),
             learning_zip_load_active=[False], learning_change_busy=[False], teach_round_busy=False,
             teach_round_revision=0, pending_teach_stale=False, teach_round_temporal_selected=False,
-            model_source_category="unknown",
+            model=PlayStyle(), model_source_category="unknown",
             group_visual_examples=group_visual_examples, read_zip_responsively=self._read_zip,
             ZipReadBusy=learning_read_ui.ZipReadBusy, ZipReadCancelled=learning_read_ui.ZipReadCancelled,
             ZipReadFailed=learning_read_ui.ZipReadFailed,
@@ -207,6 +209,11 @@ class VisualProjectRoundTripTests(unittest.TestCase):
             )
 
             app, source_window = self._app()
+            signal_model = app["model"]
+            signal_rows = _fixture.scope_preview.learning_model_row_snapshot(signal_model)
+            self.assertIs(type(signal_model), PlayStyle)
+            self.assertEqual(signal_rows, (False, (), ()))
+            self.assertEqual(signal_model.sample_count, 0)
             original = app["visual_project"]
             original.replace_examples(rows)
             path = Path(temporary).resolve() / "reviewed-visual.zip"
@@ -225,7 +232,7 @@ class VisualProjectRoundTripTests(unittest.TestCase):
             app["api"].render.assert_not_called()
 
             # Start with an empty project so the search cannot accidentally use the original model.
-            app["visual_project"] = app["VisualTeachingProject"]()
+            app["visual_project"] = VisualTeachingProject()
             app["visual_projects"] = {"Fixture": app["visual_project"]}
             def approve_import(_tk, _ttk, _root, title, _summary, *, hash_details, current):
                 self.assertEqual(title, "Review visual learning bundle")
@@ -242,7 +249,12 @@ class VisualProjectRoundTripTests(unittest.TestCase):
             self.assertIsNot(imported, original)
             self.assertIsNot(imported.model, original.model)
             self.assertEqual(imported.examples, rows)
-            self.assertIsNone(app["model"])
+            self.assertIs(app["model"], signal_model)
+            self.assertEqual(_fixture.scope_preview.learning_model_row_snapshot(app["model"]), signal_rows)
+            self.assertIs(app["model"].ready, False)
+            self.assertEqual(app["model"].sample_count, 0)
+            self.assertIsNone(app["model_source"])
+            self.assertEqual(app["model_source_category"], "unknown")
             self.assertIsNone(app["temporal_policy"])
             self.assertIsNone(app["frame"])
             self.assertIsNone(app["target"])
@@ -277,4 +289,6 @@ class VisualProjectRoundTripTests(unittest.TestCase):
                          "Controller\nNo matching demonstration for this source.\nSupporting examples: 0")
             app["api"].render.assert_called_once()
             self.assertEqual(imported.examples, rows)
+            self.assertIs(app["model"], signal_model)
+            self.assertEqual(_fixture.scope_preview.learning_model_row_snapshot(app["model"]), signal_rows)
             self.assertEqual(path.read_bytes(), saved_bytes)

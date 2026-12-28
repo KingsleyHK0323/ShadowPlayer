@@ -75,6 +75,8 @@ _CALLBACKS = (
     "show_page",
     "open_learning_workspace_from",
     "navigate_from_training_guide",
+    # OpenAI-Codex_SourceCode04: exercise the effective guide callback.
+    "follow_training_guide",
 )
 
 
@@ -1079,10 +1081,27 @@ class SourceImitationIntegrationTests(unittest.TestCase):
                     if isinstance(key, ast.Constant) and key.value == "navigate_to_page"
                 ]
                 self.assertEqual(len(navigation), 1)
-                expected = ast.parse(
-                    f"lambda page: navigate_from_training_guide({origin!r}, page)", mode="eval",
+                # Imitation replaces its initial callback after the options are built.
+                overrides = [
+                    node for node in main.body if isinstance(node, ast.Assign)
+                    and any(isinstance(target, ast.Subscript)
+                            and isinstance(target.value, ast.Name) and target.value.id == options_name
+                            and isinstance(target.slice, ast.Constant) and target.slice.value == "navigate_to_page"
+                            for target in node.targets)
+                ]
+                self.assertEqual(len(overrides), int(origin == "imitate"))
+                initial_callback = "navigate_from_training_guide" if overrides else "follow_training_guide"
+                expected_initial = ast.parse(
+                    f"lambda page: {initial_callback}({origin!r}, page)", mode="eval",
                 ).body
-                self.assertEqual(ast.dump(navigation[0]), ast.dump(expected))
+                self.assertEqual(ast.dump(navigation[0]), ast.dump(expected_initial))
+                if overrides:
+                    self.assertGreater(overrides[0].lineno, options[0].lineno)
+                effective_navigation = overrides[0].value if overrides else navigation[0]
+                expected = ast.parse(
+                    f"lambda page: follow_training_guide({origin!r}, page)", mode="eval",
+                ).body
+                self.assertEqual(ast.dump(effective_navigation), ast.dump(expected))
                 hosts = [
                     node for node in ast.walk(main) if isinstance(node, ast.Call)
                     and isinstance(node.func, ast.Name) and node.func.id == "create_embedded_play"
@@ -1113,7 +1132,10 @@ class SourceImitationIntegrationTests(unittest.TestCase):
 
                 select = Mock(side_effect=select_tab)
                 confirm = Mock(return_value=False)
+                # No owned focus is available in this headless routing check.
+                context.root.winfo_viewable = Mock(return_value=False)
                 context.namespace.update(
+                    frame_search_shutdown=False,
                     learning_tabs=SimpleNamespace(select=select),
                     workspace_panel=SimpleNamespace(confirm_pending_changes=confirm),
                     close_teach_round_dialog=Mock(),
@@ -1121,8 +1143,8 @@ class SourceImitationIntegrationTests(unittest.TestCase):
                     update_imitation_strategy_controls=Mock(),
                     clear_visual_evaluation=Mock(),
                 )
-                navigate = eval(compile(ast.Expression(navigation[0]), str(source), "eval"), {
-                    "navigate_from_training_guide": context.callbacks["navigate_from_training_guide"],
+                navigate = eval(compile(ast.Expression(effective_navigation), str(source), "eval"), {
+                    "follow_training_guide": context.callbacks["follow_training_guide"],
                 })
                 cancel_pointer = context.namespace["cancel_visual_mouse_click"]
                 navigate(other_page)
@@ -1172,6 +1194,8 @@ class SourceImitationIntegrationTests(unittest.TestCase):
                 select.assert_called_once_with()
                 self.assertEqual(context.snapshot()["active_page"], "learning_data")
                 self.assertEqual(selected[0], workspace_tab)
+                self.assertEqual(context.controller.start_calls, 0)
+                self.assertIs(context.namespace["model"], context.model)
 
     def test_imitate_layout_keeps_fixed_game_and_scrollable_policy_controls(self):
         source = PYTHON_ROOT / "shadowplayer_worker" / "app" / "scope_preview.py"

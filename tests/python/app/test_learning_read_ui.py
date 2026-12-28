@@ -216,6 +216,47 @@ class TestLearningReadUi(unittest.TestCase):
         self.assertEqual(set(self.window.commands), {"app_escape", "app_destroy"})
         self.assertTrue(all(strip.destroyed for strip in self.window.strips))
 
+    # OpenAI-Codex_SourceCode04: workspace reads use the same bounded, cancellable slot.
+    def test_workspace_wait_yields_in_all_languages(self):
+        for code, caption in (
+            ("en-US", "Analyzing workspace…"), ("en-GB", "Analysing workspace…"),
+            ("zh-HK", "正在分析工作區…"), ("zh-TW", "正在分析工作區…"),
+            ("zh-CN", "正在分析工作区…"),
+        ):
+            with self.subTest(language=code):
+                self.window = _FakeWindow()
+                heartbeat = []
+                self.window.after(50, lambda: heartbeat.append(self.window.waits))
+                self.window.after(300, lambda: self.threads[-1].run())
+                with patch.object(ui.display_language, "current", return_value=code):
+                    result = ui.read_workspace_responsively(self.window, _record_read, Path("Folder"),
+                                                            current=lambda: self.valid)
+                self.assertIs(result, _RESULT)
+                self.assertEqual(heartbeat, [1])
+                strip, = self.window.strips
+                self.assertEqual(strip.items[1].options["text"], caption)
+                self.assertIs(ui.read_in_progress(), False)
+                self.assert_clean()
+
+    def test_workspace_timeout_and_invalidation_keep_slot_until_late_worker_exits(self):
+        for reason in ("timeout", "invalid"):
+            with self.subTest(reason=reason):
+                self.window = _FakeWindow()
+                self.valid = True
+                if reason == "invalid":
+                    self.window.after(50, lambda: setattr(self, "valid", False))
+                expected = ui.WorkspaceReadTimeout if reason == "timeout" else ui.ZipReadCancelled
+                with patch.object(ui, "_TIMEOUT_SECONDS", 0.4), self.assertRaises(expected):
+                    ui.read_workspace_responsively(self.window, _record_read, Path("Folder"),
+                                                   current=lambda: self.valid)
+                self.assertIs(ui.read_in_progress(), True)
+                self.assert_clean()
+                with self.assertRaises(ui.ZipReadBusy):
+                    self.read()
+                self.threads[-1].run()
+                self.assertIs(ui.read_in_progress(), False)
+        self.valid = True
+
     # OpenAI-Codex_SourceCode04: query the real slot without acquiring or cancelling a read.
     def test_busy_query_does_not_wait_for_the_slot_lock(self):
         self.assertIs(ui.read_in_progress(), False)

@@ -801,6 +801,27 @@ MESSAGES: dict[str, tuple[str, str, str, str]] = {
         "磁碟上的 SHA-256 與開啟中的編輯器快照不同；儲存前請先重新載入或比較。",
         "磁盘上的 SHA-256 与打开的编辑器快照不同；保存前请先重新加载或比较。",
     ),
+    # OpenAI-Codex_SourceCode04: fixed text for the read-only workspace wait.
+    "Analyzing workspace…": (
+        "Analysing workspace…", "正在分析工作區…", "正在分析工作區…", "正在分析工作区…",
+    ),
+    "Workspace analysis cancelled.": (
+        "Workspace analysis cancelled.", "已取消工作區分析。", "已取消工作區分析。", "已取消工作区分析。",
+    ),
+    "Workspace analysis timed out. No files were changed.": (
+        "Workspace analysis timed out. No files were changed.",
+        "工作區分析逾時。沒有變更檔案。", "工作區分析逾時。未變更檔案。", "工作区分析超时。文件未更改。",
+    ),
+    "Workspace analysis could not be completed. No files were changed.": (
+        "Workspace analysis could not be completed. No files were changed.",
+        "無法完成工作區分析。沒有變更檔案。", "無法完成工作區分析。未變更檔案。", "无法完成工作区分析。文件未更改。",
+    ),
+    "A workspace read is already in progress. Try again when it finishes.": (
+        "A workspace read is already in progress. Try again when it finishes.",
+        "已有工作區讀取作業正在進行，請在完成後再試。",
+        "已有工作區讀取作業正在進行，請在完成後再試。",
+        "已有工作区读取操作正在进行，请在完成后重试。",
+    ),
     "Workspace analysis stopped without writing files. {0}": (
         "Workspace analysis stopped without writing files. {0}", "工作區分析已停止，沒有寫入檔案。{0}",
         "工作區分析已停止，沒有寫入檔案。{0}", "工作区分析已停止，未写入文件。{0}",

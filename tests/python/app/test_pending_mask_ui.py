@@ -131,7 +131,8 @@ class PendingMaskTests(unittest.TestCase):
             visual_scope_display_geometry=object(), primary_display_dpi_window=[1],
             visual_scope_generation=2, visual_frame_id=1, visual_frame_captured_at_ms=10,
             visual_scope_mode="one_shot_region", vision_masks=[(20, 20, 24, 24)],
-            preview_running=False, crop_mode=False, mask_mode=False, visual_region_mode=False,
+            preview_running=False, crop_mode=False, mask_mode=False, mask_selection_generation=0,
+            visual_region_mode=False,
             visual_mouse_click_press=None, visual_mouse_click_binding=None,
             digit_strip_selection_mode=False, bar_measurement_mode=False, start=None,
             fixed_crop_snapshot=None, narrow_gesture_snapshot=None,
@@ -2000,24 +2001,39 @@ class EmptyStateActionTests(unittest.TestCase):
                 root.after.assert_not_called()
 
 
-    def test_ai_mask_action_reveals_cancel_without_canceling_or_reauthorizing(self):
+    def mask_cancel_return_app(self):
+        # OpenAI-Codex_SourceCode01: model the owned navigation focus and a single mask action.
+        root = training_guide_root()
+        navigation = Mock(winfo_toplevel=Mock(return_value=root), winfo_viewable=Mock(return_value=True))
+        root.focus_displayof.return_value = navigation
+        tools = SimpleNamespace(open=False, toggle=Mock())
+        tools.toggle.invoke.side_effect = lambda: setattr(tools, "open", True)
         app = dict(
             vars(scope_preview), active_page="ai_assist", ai_content=object(),
             ai_page_toolbar=object(), ai_scope_summary=Mock(),
             ai_scope_crop_hint=Mock(), ai_scope_crop_hint_text=Mock(),
             ai_scope_mask_hint=Mock(), ai_mask_tools_button=Mock(),
-            frame=object(), photo=None, source_rect=(0, 0, 480, 300), source_size=(480, 300),
-            source_label="Synthetic local source", mask_mode=True, vision_masks=((1, 1, 2, 2),),
-            vision_scope_reviewed=Value(False), root=Mock(), mask_cancel_button=Mock(),
-            cancel_mask_selection=Mock(), picker=Mock(),
+            frame=object(), photo=object(), target=object(), source_rect=(0, 0, 480, 300),
+            source_size=(480, 300), source_label="Synthetic local source",
+            mask_mode=True, mask_selection_generation=7, start=None, vision_masks=((1, 1, 2, 2),),
+            vision_scope_reviewed=Value(False), root=root, mask_cancel_button=Mock(),
+            cancel_mask_selection=Mock(), picker=Mock(), monitor_tools=tools,
+            frame_search_page_revision=5, frame_search_shutdown=False, close_confirmation_active=[False],
+            visual_scope_generation=3, visual_frame_id=4, visual_frame_captured_at_ms=100,
+            visual_scope_mode="selected_window", visual_scope_display_geometry=None, frame_timestamp=100,
+            _current_visual_source_is_current=Mock(return_value=True),
+            desktop_shell=SimpleNamespace(nav_buttons={"monitor": navigation}, _nav_toggle=object()),
         )
-        app["show_page"] = Mock(side_effect=lambda page: app.update(active_page=page))
-        app["mask_cancel_button"].winfo_viewable.return_value = 1
+        def show_page(page):
+            app.update(active_page=page, frame_search_page_revision=app["frame_search_page_revision"] + 1)
+        app["show_page"] = Mock(side_effect=show_page)
+        app["mask_cancel_button"].winfo_viewable.return_value = True
         app["mask_cancel_button"].instate.return_value = True
-        tools = SimpleNamespace(open=False, toggle=Mock())
-        tools.toggle.invoke.side_effect = lambda: setattr(tools, "open", True)
-        app["monitor_tools"] = tools
         install_monitor_return_callbacks(app, "update_ai_scope_summary", "optional_mask_scope_ready")
+        return app
+
+    def test_ai_mask_action_reveals_cancel_without_canceling_or_reauthorizing(self):
+        app = self.mask_cancel_return_app()
         button = self.add_button(app, "ai_scope_monitor_button", "ai_open_game_monitor", "Open Game Monitor")
         app["update_ai_scope_summary"]()
         self.assertIsNotNone(button.pack_options)
@@ -2025,7 +2041,7 @@ class EmptyStateActionTests(unittest.TestCase):
         app["show_page"].assert_called_once_with("monitor")
         app["picker"].focus_set.assert_not_called()
         app["root"].update_idletasks.assert_not_called()
-        tools.toggle.invoke.assert_called_once_with()
+        app["monitor_tools"].toggle.invoke.assert_called_once_with()
         idle = app["root"].after_idle.call_args.args[0]
         app["mask_cancel_button"].focus_set.assert_not_called()
         idle()
@@ -2035,13 +2051,65 @@ class EmptyStateActionTests(unittest.TestCase):
         self.assertFalse(app["vision_scope_reviewed"].get())
         app["mask_cancel_button"].invoke.assert_not_called()
         app["cancel_mask_selection"].assert_not_called()
-
         app["mask_mode"] = False
         idle()
         app["mask_cancel_button"].focus_set.assert_called_once_with()
         app.update(mask_mode=True, active_page="ai_assist")
         button.invoke()
-        tools.toggle.invoke.assert_called_once_with()  # Leave an already expanded section open.
+        app["monitor_tools"].toggle.invoke.assert_called_once_with()
+
+    def test_ai_mask_cancel_focus_rechecks_the_same_action_and_owned_navigation(self):
+        # OpenAI-Codex_SourceCode01: a late idle callback cannot take focus from newer work.
+        for reason in ("page", "reentry", "new action", "frame", "scope", "mask", "revoked",
+                       "focus", "foreground", "grab", "stack", "drag", "closing", "shutdown",
+                       "tools", "hidden", "disabled"):
+            with self.subTest(reason=reason):
+                app = self.mask_cancel_return_app()
+                app["open_monitor_from_ai_scope"]()
+                idle = app["root"].after_idle.call_args.args[0]
+                if reason == "page":
+                    app["active_page"] = "home"
+                elif reason == "reentry":
+                    app["frame_search_page_revision"] += 2
+                elif reason == "new action":
+                    app["mask_selection_generation"] += 1
+                elif reason == "frame":
+                    app["frame"] = object()
+                elif reason == "scope":
+                    app["visual_scope_generation"] += 1
+                elif reason == "mask":
+                    app["vision_masks"] = ()
+                elif reason == "revoked":
+                    app["_current_visual_source_is_current"].return_value = False
+                elif reason == "focus":
+                    other = Mock(winfo_toplevel=Mock(return_value=app["root"]),
+                                 winfo_viewable=Mock(return_value=True))
+                    app["root"].focus_displayof.return_value = other
+                elif reason == "foreground":
+                    app["root"].focus_displayof.return_value = None
+                elif reason == "grab":
+                    app["root"].grab_current.return_value = object()
+                elif reason == "stack":
+                    app["root"].tk.call.return_value = (".", ".dialog")
+                elif reason == "drag":
+                    app["start"] = (1, 2)
+                elif reason == "closing":
+                    app["close_confirmation_active"][0] = True
+                elif reason == "shutdown":
+                    app["frame_search_shutdown"] = True
+                elif reason == "tools":
+                    app["monitor_tools"].open = False
+                elif reason == "hidden":
+                    app["mask_cancel_button"].winfo_viewable.return_value = False
+                elif reason == "disabled":
+                    app["mask_cancel_button"].instate.return_value = False
+                idle()
+                idle()
+                app["mask_cancel_button"].focus_set.assert_not_called()
+                app["mask_cancel_button"].invoke.assert_not_called()
+                app["cancel_mask_selection"].assert_not_called()
+                if reason == "revoked":
+                    app["_current_visual_source_is_current"].assert_called_once_with(app["target"], app["source_label"])
 
     def test_ai_crop_action_asks_for_fresh_authorization_if_navigation_clears_the_frame(self):
         app = dict(

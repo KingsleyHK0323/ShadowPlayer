@@ -95,12 +95,13 @@ def _return_fixture():
         ai_worker_busy=False, ai_review_busy=False, historical_review_busy=False,
         frame=frame, photo=photo, target=object(), source_label="synthetic",
         source_rect=(0, 0, 480, 300), source_size=(480, 300), vision_masks=[(0, 0, 8, 8)],
-        preview_running=False, crop_mode=False, mask_mode=False,
+        preview_running=False, crop_mode=False, mask_mode=False, mask_selection_generation=0, start=None,
         visual_scope_generation=3, visual_frame_id=4, visual_frame_captured_at_ms=100,
         visual_scope_mode="selected_window", visual_scope_display_geometry=None, frame_timestamp="synthetic",
         vision_review_rendered_frame=(id(frame), 4), _current_visual_source_is_current=Mock(return_value=True),
         monitor_tools=SimpleNamespace(open=False, toggle=Mock()), mask_cancel_button=mask_cancel,
     )
+    env["monitor_tools"].toggle.invoke.side_effect = lambda: setattr(env["monitor_tools"], "open", True)
     exec(_callbacks(
         "open_monitor_from_ai_scope", "monitor_vision_return_ready", "schedule_monitor_vision_return",
         "cancel_monitor_vision_return", "vision_review_image_problem", "retained_scope_snapshot",
@@ -241,6 +242,7 @@ class MonitorConsentGuidanceTests(unittest.TestCase):
             bbox=lambda _tag: (0, 0, region_width, region_height),
             canvasx=lambda x: x + origin[0], canvasy=lambda y: y + origin[1],
             cget=options.__getitem__, configure=options.update,
+            winfo_pixels=lambda value: int(value),
             xview_moveto=lambda fraction: origin.__setitem__(0, round(fraction * region_width)),
             yview_moveto=lambda fraction: origin.__setitem__(1, round(fraction * region_height)),
         )

@@ -161,7 +161,7 @@ class MonitorReviewSequenceTests(unittest.TestCase):
         """.split(), False))
         app.update(dict.fromkeys("""
             visual_scope_revision location_revision frame_search_generation frame_search_page_revision
-            local_change_generation
+            local_change_generation mask_selection_generation
             reading_baseline_revision historical_review_generation bar_measurement_generation
         """.split(), 0))
         for name in """
@@ -708,12 +708,16 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             (app["mask_mode"], id(app["frame"]), options["state"]),
         )
 
+        # OpenAI-Codex_SourceCode01: each new mask action has a distinct generation.
+        self.assertEqual(app["mask_selection_generation"], 0)
         app["begin_mask_selection"]()
+        self.assertEqual(app["mask_selection_generation"], 1)
         app["begin"](start)
         self.assertIn((True, id(paused_frame), "disabled"), bar_refreshes)
         self.assertEqual(bar_refreshes[-1], (True, id(paused_frame), "disabled"))
         bar_refreshes.clear()
         app["cancel_mask_selection"]()
+        self.assertEqual(app["mask_selection_generation"], 1)
         app["finish"](end)  # A queued release from the cancelled drag must do nothing.
         self.assertTrue(bar_refreshes, "Cancelling a mask must refresh the paused bar controls")
         self.assertEqual(bar_refreshes[-1], (False, id(paused_frame), "normal"))
@@ -727,6 +731,7 @@ class MonitorReviewSequenceTests(unittest.TestCase):
         self.assertIsNone(app["historical_review_suggestion"])
 
         app["begin_mask_selection"]()
+        self.assertEqual(app["mask_selection_generation"], 2)
         app["begin"](start)
         bar_refreshes.clear()
         app["finish"](end)

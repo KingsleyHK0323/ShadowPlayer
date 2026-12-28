@@ -2760,6 +2760,125 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
             self.assertEqual(editor.get(), '{"draft": true}')
             self.assertEqual(source.read_text(encoding="utf-8"), "{}")
 
+    # OpenAI-Codex_SourceCode02: clearing checks must not scan or publish old checks.
+    def test_select_items_off_keeps_view_and_discards_pending_checkmarks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "saved.json"
+            source.write_text("{}", encoding="utf-8")
+            panel, _host = self._manual_refresh_panel(root)
+            tree = panel.tree
+            iid = next(i for i, view in panel.path_by_iid.items() if view[1] == source)
+            tree.selection_set(iid)
+            tree.focus(iid)
+            panel.selection_mode_var.set(True)
+            panel.checked_paths.add((panel._key(root), panel._key(source)))
+            panel._render_checkbox(iid, panel.path_by_iid[iid])
+            original = panel.path_by_iid
+            pending = []
+
+            def defer(*, target, args, daemon):
+                return SimpleNamespace(start=lambda: pending.append(lambda: target(*args)))
+
+            entries = tuple(
+                ("", workspace.WorkspaceEntry(f"{index}.json", root / f"{index}.json", False, 2, 0))
+                for index in range(65)
+            )
+            with (patch.object(workspace_ui, "Thread", side_effect=defer),
+                  patch.object(workspace_ui, "_scan_workspace_tree", return_value=(
+                      (root, workspace.WorkspaceListing((), 0, False), entries),
+                  )) as scan,
+                  patch.object(panel, "refresh_tree", side_effect=AssertionError("Synchronous scan"))):
+                self.assertTrue(panel.start_tree_refresh())
+                pending.pop()()
+                panel.shell.run_next_timer()  # Publish only the first detached batch.
+                self.assertIsNotNone(panel._tree_refresh.publication)
+                panel.selection_mode_var.set(False)
+                panel._toggle_selection_mode()
+                self.assertFalse(panel.checked_paths)
+                self.assertIs(panel.path_by_iid, original)
+                self.assertEqual(tree.selection(), (iid,))
+                self.assertEqual(tree.focus(), iid)
+                self.assertEqual(tree.rows[iid][0], "[ ]")
+                panel.shell.run_next_timer()
+                tree.run_idle_callbacks()
+                scan.assert_called_once()
+            self.assertFalse(panel.tree_refresh_in_progress)
+            self.assertIs(panel.path_by_iid, original)
+            self.assertEqual(tree.rows[iid][0], "[ ]")
+
+    # OpenAI-Codex_SourceCode02: saving the original draft must remain possible after Escape.
+    def test_cancelled_root_switch_allows_only_the_original_draft_to_save(self):
+        with tempfile.TemporaryDirectory() as directory:
+            panel, first, second, old_iid, target_iid, source, editor, document = (
+                self._two_root_switch_panel(directory)
+            )
+            state = panel.documents[panel._key(source)]
+            state.update(tab="original", dirty=True, validation=FakeVariable(),
+                         draft_step_before=editor.get("1.0", "end-1c"))
+            panel.states_by_tab = {"original": state}
+            panel.editor_tabs.select("original")
+            panel.database_panels = {}
+            panel.editor_path_var = FakeVariable()
+            panel.action_hint_var = FakeVariable()
+            panel._root_display_label = lambda root: root.name
+            panel._record_step = Mock()
+            save_button, other_button = FakeButton(), FakeButton()
+            panel.buttons = {save_button: lambda *_: True, other_button: lambda *_: True}
+            panel.action_buttons = {"Save": save_button}
+            del panel._update_controls  # Exercise the real button state logic.
+            entered, release = Event(), Event()
+            workers = []
+
+            def make_thread(**options):
+                worker = Thread(**options)
+                workers.append(worker)
+                return worker
+
+            def scan(*_args):
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError("The synthetic root scan was not released")
+                return ((second, workspace.WorkspaceListing((), 0, False), ()),)
+
+            with (patch.object(workspace_ui, "Thread", side_effect=make_thread),
+                  patch.object(workspace_ui, "_scan_workspace_tree", side_effect=scan) as scanner,
+                  patch.object(panel, "refresh_tree", side_effect=AssertionError("Unexpected rescan"))):
+                self._move_selection_with_key(panel, target_iid)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    panel.save_current()
+                    self.assertEqual(source.read_text(encoding="utf-8"), "{}")
+                    panel.cancel_tree_refresh()
+                    panel.shell.run_next_timer()
+                    self.assertTrue(panel.tree_refresh_in_progress)
+                    self.assertFalse(panel.start_tree_refresh())
+                    self.assertEqual(save_button.options["state"], "normal")
+                    self.assertEqual(other_button.options["state"], "disabled")
+                    panel.active_root = second
+                    panel.save_current()
+                    self.assertEqual(source.read_text(encoding="utf-8"), "{}")
+                    panel.active_root = first
+                    panel.save_current()
+                    self.assertEqual(source.read_text(encoding="utf-8"), '{"draft": true}')
+                    self.assertFalse(state["dirty"])
+                    self.assertEqual(state["document"].root, first)
+                    panel._record_step.assert_called_once()
+                    scanner.assert_called_once()
+                    saved = state["document"]
+                finally:
+                    release.set()
+                    for worker in workers:
+                        worker.join(5)
+                        self.assertFalse(worker.is_alive())
+                panel.shell.run_next_timer()
+                scanner.assert_called_once()
+            self.assertFalse(panel.tree_refresh_in_progress)
+            self.assertEqual(panel.active_root, first)
+            self.assertIs(state["document"], saved)
+            self.assertEqual(panel.tree.selection(), (old_iid,))
+            self.assertEqual(panel.tree.focus(), old_iid)
+
     def test_root_switch_escape_keeps_old_workspace_until_running_reader_releases(self):
         with tempfile.TemporaryDirectory() as directory:
             panel, first, second, old_iid, target_iid, source, editor, document = (
@@ -4018,6 +4137,7 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         panel.status_var = FakeVariable()
         panel.get_model = None
         panel.get_active_strategy = None
+        panel.shell = SimpleNamespace(winfo_exists=lambda: True, winfo_viewable=lambda: True)
         summary = {
             "files_scanned": 6, "bytes_scanned": 512, "valid_json_files": 1, "invalid_json_files": 0,
             "jsonl_records": 3, "jsonl_invalid_lines": 1, "valid_models": 0, "invalid_models": 1,
@@ -4038,8 +4158,12 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
         with (
             patch.object(workspace_ui.language, "_CURRENT_LANGUAGE", "zh-HK"),
             patch.object(workspace, "summarize_workspace", return_value=summary) as summarize,
+            patch.object(learning_read_ui, "read_workspace_responsively",
+                         side_effect=lambda _shell, reader, root, *, current: reader(root) if current() else None) as read,
         ):
             panel.analyze_workspace()
+            read.assert_called_once()
+            self.assertEqual(read.call_args.args, (panel.shell, summarize, panel.active_root))
             self.assertIn(cases[2][1], panel.details_var.get())
             for code, jsonl, sqlite in cases:
                 with self.subTest(code=code):
@@ -4050,6 +4174,50 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
                     self.assertIn("-0.250", panel.details_var.get())
                     self.assertIn("+0.500", panel.details_var.get())
             summarize.assert_called_once_with(panel.active_root)
+
+    # OpenAI-Codex_SourceCode04: a later action must retain its status and draft.
+    def test_workspace_analysis_discards_late_results_and_keeps_drafts(self):
+        panel = self._root_tree_panel(Path("Folder"))
+        panel.shell = SimpleNamespace(winfo_exists=lambda: True, winfo_viewable=lambda: True)
+        panel.status_var = FakeVariable()
+        draft = object()
+        panel.documents = {"draft": draft}
+        original_details = panel.details_var.get()
+
+        def finish_late(_shell, _reader, root, *, current):
+            self.assertEqual(root, Path("Folder"))
+            self.assertTrue(current())
+            panel._set_status("Saved by another action")
+            self.assertFalse(current())
+            return {"stale": True}
+
+        with patch.object(learning_read_ui, "read_workspace_responsively", side_effect=finish_late) as read:
+            panel.analyze_workspace()
+        read.assert_called_once()
+        self.assertEqual(panel.status_var.get(), "Saved by another action")
+        self.assertEqual(panel.details_var.get(), original_details)
+        self.assertIs(panel.documents["draft"], draft)
+        self.assertIsNone(panel._workspace_analysis)
+
+    def test_workspace_analysis_cancel_timeout_busy_and_failure_are_fixed_and_preserve_details(self):
+        panel = self._root_tree_panel(Path("Folder"))
+        panel.shell = SimpleNamespace(winfo_exists=lambda: True, winfo_viewable=lambda: True)
+        panel.status_var = FakeVariable()
+        original_details = panel.details_var.get()
+        cases = (
+            (learning_read_ui.ZipReadCancelled("private"), "Workspace analysis cancelled."),
+            (learning_read_ui.WorkspaceReadTimeout("private"), "Workspace analysis timed out. No files were changed."),
+            (learning_read_ui.ZipReadBusy("private"), "A workspace read is already in progress. Try again when it finishes."),
+            (learning_read_ui.ZipReadFailed("private"), "Workspace analysis could not be completed. No files were changed."),
+        )
+        for error, message in cases:
+            with self.subTest(error=type(error).__name__), patch.object(
+                learning_read_ui, "read_workspace_responsively", side_effect=error,
+            ):
+                panel.analyze_workspace()
+                self.assertEqual(panel.status_var.get(), workspace_ui.language.text(message))
+                self.assertEqual(panel.details_var.get(), original_details)
+                self.assertIsNone(panel._workspace_analysis)
 
     def test_unreadable_root_is_distinct_from_empty_and_clears_after_refresh(self):
         with tempfile.TemporaryDirectory() as directory:
