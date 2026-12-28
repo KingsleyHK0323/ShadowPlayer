@@ -141,8 +141,9 @@ def _grid_counts(
         raise NativeGridError("Native grid inputs must be bytes.")
     if len(delta) != size or len(visible) != size:
         raise NativeGridError("Invalid native grid input length.")
+    # OpenAI-Codex_SourceCode04: A fully visible mask needs no second scan.
     visible_count = visible.count(255)
-    if visible_count + visible.count(0) != size:
+    if visible_count != size and visible_count + visible.count(0) != size:
         raise NativeGridError("Invalid native grid visibility mask.")
 
     binding = _native_library()

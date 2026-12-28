@@ -474,66 +474,119 @@ jobs:
           )
           # OpenAI-Codex_GitHubREPOManager02
           $transientStatusCodes = @(408, 429, 500, 502, 503, 504)
+          function Get-PinnedLicense($source, [scriptblock]$request, [scriptblock]$pause) {
+            # OpenAI-Codex_GitHubREPOManager01
+            $match = [regex]::Match($source.Uri, '\Ahttps://raw\.githubusercontent\.com/tcltk/(?<repo>tcl|tk)/(?<commit>[0-9a-f]{40})/license\.terms\z')
+            if (-not $match.Success) { throw 'The pinned license URL is invalid.' }
+            $repo = $match.Groups['repo'].Value
+            $commit = $match.Groups['commit'].Value
+            $apiUri = 'https://api.github.com/repos/tcltk/{0}/contents/license.terms?ref={1}' -f $repo, $commit
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              # Only two consecutive transient raw failures can reach the API.
+              $useApi = $attempt -eq 3
+              $uri = if ($useApi) { $apiUri } else { $source.Uri }
+              $result = & $request $source $uri $useApi
+              if ($result.TimedOut -or $transientStatusCodes -contains $result.StatusCode) {
+                if ($useApi) { throw "The pinned license request failed for $($source.Name) after three attempts." }
+                & $pause $attempt
+                continue
+              }
+              if ($result.StatusCode -ne 200) { throw "The pinned license source returned HTTP $($result.StatusCode)." }
+              $licenseBytes = [byte[]]$result.Bytes
+              if ($licenseBytes.Length -ne $source.Bytes) { throw "Pinned license size verification failed for $($source.Name)." }
+              $actualHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($licenseBytes)).ToLowerInvariant()
+              if ($actualHash -cne $source.Sha256) { throw "Pinned license SHA-256 verification failed for $($source.Name)." }
+              return ,$licenseBytes
+            }
+            throw 'The pinned license request did not complete.'
+          }
+
+          # Exercise the same selection and validation code without network access.
+          $fixtureBytes = [Text.Encoding]::ASCII.GetBytes('license-fixture')
+          $fixtureHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($fixtureBytes)).ToLowerInvariant()
+          $fixtureSource = @{ Name = 'Tcl-license.terms'; Uri = $sources[0].Uri; Bytes = $fixtureBytes.Length; Sha256 = $fixtureHash }
+          $ok = @{ StatusCode = 200; TimedOut = $false; Bytes = $fixtureBytes }
+          $busy = @{ StatusCode = 503; TimedOut = $false; Bytes = [byte[]]@() }
+          $timeoutFixture = @{ StatusCode = 0; TimedOut = $true; Bytes = [byte[]]@() }
+          $missing = @{ StatusCode = 404; TimedOut = $false; Bytes = [byte[]]@() }
+          $badBytes = [byte[]]$fixtureBytes.Clone()
+          $badBytes[0] = $badBytes[0] -bxor 1
+          $bad = @{ StatusCode = 200; TimedOut = $false; Bytes = $badBytes }
+          function Assert-LicenseSelection($responses, [string]$expectedRoutes, [bool]$expectFailure) {
+            $fixture = @{ Responses = [Collections.Generic.Queue[object]]::new(); Routes = [Collections.Generic.List[string]]::new() }
+            foreach ($response in $responses) { $fixture.Responses.Enqueue($response) }
+            $fakeRequest = {
+              param($source, $uri, $useApi)
+              $expectedUri = if ($useApi) {
+                'https://api.github.com/repos/tcltk/tcl/contents/license.terms?ref=a7588d4ee47426fd2720fd76f3da38f91114b75f'
+              } else { $source.Uri }
+              if ($uri -cne $expectedUri) { throw 'Invalid license fixture route.' }
+              $fixture.Routes.Add($(if ($useApi) { 'api' } else { 'raw' }))
+              return $fixture.Responses.Dequeue()
+            }
+            $failed = $false
+            try { $null = Get-PinnedLicense $fixtureSource $fakeRequest { param($seconds) } }
+            catch { $failed = $true }
+            if ($failed -ne $expectFailure -or ($fixture.Routes -join ',') -cne $expectedRoutes -or $fixture.Responses.Count -ne 0) {
+              throw 'The pinned license selection fixture failed.'
+            }
+          }
+          Assert-LicenseSelection @($ok) 'raw' $false
+          Assert-LicenseSelection @($busy, $timeoutFixture, $ok) 'raw,raw,api' $false
+          Assert-LicenseSelection @($missing) 'raw' $true
+          Assert-LicenseSelection @($bad) 'raw' $true
+          Assert-LicenseSelection @($busy, $busy, $busy) 'raw,raw,api' $true
+
           $handler = [Net.Http.HttpClientHandler]::new()
           $handler.AllowAutoRedirect = $false
           $client = [Net.Http.HttpClient]::new($handler)
           try {
-            foreach ($source in $sources) {
-              for ($attempt = 1; $attempt -le 3; $attempt++) {
-                $response = $null
-                $timeout = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(20))
-                $retryReason = $null
-                $statusCode = 0
-                # One extra byte detects oversized content without buffering the full response.
-                $buffer = [byte[]]::new($source.Bytes + 1)
-                $actualBytes = 0
-                try {
-                  $response = $client.GetAsync($source.Uri, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $timeout.Token).GetAwaiter().GetResult()
-                  $statusCode = [int]$response.StatusCode
-                  if ($statusCode -eq 200) {
-                    $body = $response.Content.ReadAsStream($timeout.Token)
-                    while ($actualBytes -lt $buffer.Length) {
-                      $read = $body.ReadAsync($buffer, $actualBytes, ($buffer.Length - $actualBytes), $timeout.Token).GetAwaiter().GetResult()
-                      if ($read -eq 0) { break }
-                      $actualBytes += $read
-                    }
-                  }
-                } catch {
-                  $failure = $_.Exception
-                  while ($null -ne $failure -and $failure -isnot [OperationCanceledException]) {
-                    $failure = $failure.InnerException
-                  }
-                  if (-not $timeout.IsCancellationRequested -or $null -eq $failure) {
-                    throw "The pinned license request failed for $($source.Name)."
-                  }
-                  $retryReason = 'request timeout'
-                } finally {
-                  if ($null -ne $response) { $response.Dispose() }
-                  $timeout.Dispose()
+            $liveRequest = {
+              param($source, $uri, $useApi)
+              $timeout = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(20))
+              $message = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, $uri)
+              $response = $null
+              $statusCode = 0
+              $timedOut = $false
+              $buffer = [byte[]]::new($source.Bytes + 1)
+              $actualBytes = 0
+              try {
+                if ($useApi) {
+                  $message.Headers.UserAgent.ParseAdd('ShadowPlayer-CI')
+                  $message.Headers.Accept.ParseAdd('application/vnd.github.raw+json')
                 }
-
-                if ($transientStatusCodes -contains $statusCode) { $retryReason = "HTTP $statusCode" }
-                if ($null -ne $retryReason) {
-                  if ($attempt -eq 3) { throw "The pinned license request failed for $($source.Name) after three attempts ($retryReason)." }
-                  Write-Warning "Retrying $($source.Name) after $retryReason (attempt $attempt of 3)."
-                  Start-Sleep -Seconds $attempt
-                  continue
+                $response = $client.SendAsync($message, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $timeout.Token).GetAwaiter().GetResult()
+                $statusCode = [int]$response.StatusCode
+                if ($statusCode -eq 200) {
+                  $body = $response.Content.ReadAsStream($timeout.Token)
+                  while ($actualBytes -lt $buffer.Length) {
+                    $read = $body.ReadAsync($buffer, $actualBytes, ($buffer.Length - $actualBytes), $timeout.Token).GetAwaiter().GetResult()
+                    if ($read -eq 0) { break }
+                    $actualBytes += $read
+                  }
                 }
-                if ($statusCode -ne 200) { throw "The pinned license source returned HTTP $statusCode." }
-                if ($actualBytes -ne $source.Bytes) { throw "Pinned license size verification failed for $($source.Name)." }
-
-                $licenseBytes = [byte[]]$buffer[0..($actualBytes - 1)]
-                $actualHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($licenseBytes)).ToLowerInvariant()
-                if ($actualHash -cne $source.Sha256) { throw "Pinned license SHA-256 verification failed for $($source.Name)." }
-                $destination = Join-Path $env:TCLTK_LICENSE_DIRECTORY $source.Name
-                $output = [IO.File]::Open($destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-                try {
-                  $output.Write($licenseBytes, 0, $licenseBytes.Length)
-                } finally {
-                  $output.Dispose()
+              } catch {
+                $failure = $_.Exception
+                while ($null -ne $failure -and $failure -isnot [OperationCanceledException]) { $failure = $failure.InnerException }
+                if (-not $timeout.IsCancellationRequested -or $null -eq $failure) {
+                  throw "The pinned license request failed for $($source.Name)."
                 }
-                break
+                $timedOut = $true
+              } finally {
+                if ($null -ne $response) { $response.Dispose() }
+                $message.Dispose()
+                $timeout.Dispose()
               }
+              $bytes = [byte[]]@()
+              if ($actualBytes -gt 0) { $bytes = [byte[]]$buffer[0..($actualBytes - 1)] }
+              return @{ StatusCode = $statusCode; TimedOut = $timedOut; Bytes = $bytes }
+            }
+            foreach ($source in $sources) {
+              $licenseBytes = Get-PinnedLicense $source $liveRequest { param($seconds) Start-Sleep -Seconds $seconds }
+              $destination = Join-Path $env:TCLTK_LICENSE_DIRECTORY $source.Name
+              $output = [IO.File]::Open($destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+              try { $output.Write($licenseBytes, 0, $licenseBytes.Length) }
+              finally { $output.Dispose() }
             }
           } finally {
             $client.Dispose()

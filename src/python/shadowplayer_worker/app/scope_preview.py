@@ -5168,7 +5168,61 @@ def confirmed_package_replacement(current, candidate, confirmed, clear_scope):
     return replacement
 
 
-def publish_preview_entry(results, lock, entry, stop_event, generation_getter):
+# OpenAI-Codex_SourceCode01: preview thumbnails remain outside the capture queue.
+def _make_preview_thumbnail(image, display_size):
+    """Build a display-only copy without modifying the retained capture."""
+    from PIL import Image
+
+    thumbnail = image.copy()
+    try:
+        thumbnail.thumbnail(display_size, Image.Resampling.LANCZOS)
+        return thumbnail
+    except BaseException:
+        thumbnail.close()
+        raise
+
+
+def _close_preview_thumbnail(thumbnail):
+    if thumbnail is not None:
+        thumbnail[0].close()
+
+
+def _close_preview_entry(entry, thumbnails=None):
+    try:
+        if entry[1] is not None:
+            entry[1].close()
+    finally:
+        if thumbnails is not None and entry[1] is not None:
+            _close_preview_thumbnail(thumbnails.pop(id(entry[1]), None))
+
+
+# OpenAI-Codex_SourceCode01: Space captures from their completion, without catch-up bursts.
+def _wait_preview_cadence(stop_event, captured_at, clock):
+    """Wait interruptibly until 250 ms after this capture completed."""
+    if type(captured_at) not in (int, float) or not isfinite(captured_at) or captured_at < 0:
+        raise ValueError("Capture completion time could not be verified")
+    last = captured_at
+    waited = False
+    while not stop_event.is_set():
+        now = clock()
+        if (type(now) not in (int, float) or not isfinite(now)
+                or now < last or (waited and now == last)):
+            raise ValueError("Preview monotonic clock could not be verified")
+        elapsed = now - captured_at
+        if not isfinite(elapsed):
+            raise ValueError("Preview elapsed time could not be verified")
+        remaining = 0.25 - elapsed
+        if remaining <= 0:
+            return not stop_event.is_set()
+        if stop_event.wait(remaining):
+            return False
+        last = now
+        waited = True
+    return False
+
+
+def publish_preview_entry(results, lock, entry, stop_event, generation_getter, *,
+                          thumbnails=None, thumbnail=None):
     """Publish one preview only if its worker still owns the active generation."""
     with lock:
         try:
@@ -5176,26 +5230,31 @@ def publish_preview_entry(results, lock, entry, stop_event, generation_getter):
         except Exception:
             current_generation = None
         if stop_event.is_set() or entry[0] != current_generation:
-            if entry[1] is not None:
-                entry[1].close()
+            _close_preview_entry(entry)
+            _close_preview_thumbnail(thumbnail)
             return False
         while True:
             try:
-                _old_token, image, _timestamp, _error = results.get_nowait()
+                old_entry = results.get_nowait()
             except Empty:
                 break
-            if image is not None:
-                image.close()
+            _close_preview_entry(old_entry, thumbnails)
+        if thumbnail is not None:
+            if thumbnails is None:
+                _close_preview_entry(entry)
+                _close_preview_thumbnail(thumbnail)
+                raise ValueError("A thumbnail owner is required")
+            thumbnails[id(entry[1])] = thumbnail
         try:
             results.put_nowait(entry)
         except Exception:
-            if entry[1] is not None:
-                entry[1].close()
+            _close_preview_entry(entry, thumbnails)
             return False
         return True
 
 
-def publish_preview_failure(results, lock, token, stop_event, reason, generation_getter):
+def publish_preview_failure(results, lock, token, stop_event, reason, generation_getter, *,
+                            thumbnails=None):
     """Publish only the current worker's failure; stale workers cannot revoke newer state."""
     with lock:
         try:
@@ -5207,11 +5266,10 @@ def publish_preview_failure(results, lock, token, stop_event, reason, generation
         stop_event.set()
         while True:
             try:
-                _old_token, image, _timestamp, _error = results.get_nowait()
+                old_entry = results.get_nowait()
             except Empty:
                 break
-            if image is not None:
-                image.close()
+            _close_preview_entry(old_entry, thumbnails)
         try:
             results.put_nowait((token, None, None, reason))
         except Exception:
@@ -6652,6 +6710,8 @@ def main(argv=None, *, _dpi_context_active=False):
     home_subnav = ttk.Frame(home_center, style="Raised.TFrame", padding=8)
     home_subnav.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
     ttk.Label(home_subnav, text="Home", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
+    home_current_section = ["overview"]
+    home_action_route = [None]
     home_section_heading = tk.StringVar(value="Welcome to ShadowPlayer")
     home_section_copy = tk.StringVar(value="")
     home_section_buttons = {}
@@ -6721,6 +6781,40 @@ def main(argv=None, *, _dpi_context_active=False):
         language.current(),
     )
 
+    def home_learning_route():
+        # OpenAI-Codex_SourceCode05: choose navigation only; never start a round or change strategy.
+        if pending_teach_outcome is not None:
+            return "Open Teach", "teach", None
+        if imitation_strategy.get() == "Temporal" and temporal_runtime_policy is None:
+            return "Open Learning data", "learning_data", "load_model"
+        if imitation_strategy.get() == "Temporal" or getattr(model, "ready", False) is True:
+            return "Open Imitate", "imitate", "imitate_strategy"
+        if _untrained_playstyle_at_capacity(model):
+            return "Open Learning data", "learning_data", "review_examples"
+        if getattr(model, "sample_count", 0):
+            return "Open Teach", "teach", None
+        return "Try Signal Catch", "teach", None
+
+    def follow_home_learning_guide():
+        if active_page != "home" or home_current_section[0] != "overview":
+            return
+        route = home_learning_route()
+        if route != home_action_route[0]:
+            refresh_home_primary_action()
+            return
+        _label, page, intent = route
+        if intent is None:
+            follow_training_guide("home", page)
+        else:
+            follow_training_guide("home", page, guide_intent=intent)
+
+    def refresh_home_primary_action():
+        if home_current_section[0] == "overview":
+            home_action_route[0] = home_learning_route()
+            label, _page, _intent = home_action_route[0]
+            home_primary_action_text.set(label)
+            home_monitor_button.configure(command=follow_home_learning_guide)
+
     def supplementary_teach_guidance():
         # OpenAI-Codex_SourceCode05: point to the applicable action without starting a round.
         if pending_teach_outcome is not None:
@@ -6775,10 +6869,11 @@ def main(argv=None, *, _dpi_context_active=False):
         imitation_strategy_status.set(language.lines(guidance) if "\n" in guidance else guidance)
 
     def refresh_home_onboarding():
+        refresh_home_primary_action()
         temporal_selected = imitation_strategy.get() == "Temporal"
         ready = (temporal_runtime_policy is not None if temporal_selected
                  else getattr(model, "ready", False) is True)
-        pending = pending_teach_guidance()
+        pending = supplementary_teach_guidance() if pending_teach_outcome is not None else ""
         unavailable = unavailable_temporal_guidance()
         if pending or unavailable or (not ready and getattr(model, "sample_count", 0)):
             home_learning_intro.pack_forget()
@@ -8974,12 +9069,13 @@ def main(argv=None, *, _dpi_context_active=False):
                 source_policy_status_label):
             label.configure(wraplength=wraplength)
 
-    def reveal_source_policy_focus(event):
+    def reveal_source_policy_focus(event, *, focused=None):
         try:
+            focused = event.widget if focused is None else focused
             canvas_top = source_policy_scroll_canvas.winfo_rooty() + scroll_focus_inset
             canvas_bottom = canvas_top + scroll_viewport_extent(source_policy_scroll_canvas.winfo_height())
-            focused_top = event.widget.winfo_rooty()
-            focused_bottom = focused_top + max(1, event.widget.winfo_height())
+            focused_top = focused.winfo_rooty()
+            focused_bottom = focused_top + max(1, focused.winfo_height())
             bounds = source_policy_scroll_canvas.bbox("all")
             total_height = max(1, bounds[3] - bounds[1]) if bounds is not None else 1
             current_top = source_policy_scroll_canvas.yview()[0]
@@ -9436,9 +9532,18 @@ def main(argv=None, *, _dpi_context_active=False):
     ollama_local_discovery_slots = BoundedSemaphore(1)
     preview_results = Queue(maxsize=1)
     preview_lock = Lock()
+    preview_display_size = [None]
+    preview_thumbnails = {}
+
+    def update_preview_display_size():
+        # Only the Tk thread reads widget geometry.
+        size = (max(320, canvas.winfo_width() - 8), max(180, canvas.winfo_height() - 8))
+        with preview_lock:
+            preview_display_size[0] = size
     preview_stop_event = None
     preview_generation = 0
     preview_running = False
+    preview_poll_active = False
 
     def cancel_preview_poll(handle):
         try:
@@ -13691,11 +13796,10 @@ def main(argv=None, *, _dpi_context_active=False):
         with preview_lock:
             while True:
                 try:
-                    _token, image, _timestamp, _error = preview_results.get_nowait()
+                    entry = preview_results.get_nowait()
                 except Empty:
                     return
-                if image is not None:
-                    image.close()
+                _close_preview_entry(entry, preview_thumbnails)
 
     def stop_monitoring(paused=False):
         cancel_visual_mouse_click()
@@ -13714,15 +13818,16 @@ def main(argv=None, *, _dpi_context_active=False):
             clear_frame_search("Monitoring stopped. Search results were cleared.")
         update_monitor_buttons()
 
-    def publish_preview(entry, stop_event):
+    def publish_preview(entry, stop_event, thumbnail=None):
         return publish_preview_entry(
             preview_results, preview_lock, entry, stop_event, lambda: preview_generation,
+            thumbnails=preview_thumbnails, thumbnail=thumbnail,
         )
 
     def stop_worker_for_scope_error(token, stop_event, reason):
         return publish_preview_failure(
             preview_results, preview_lock, token, stop_event, reason,
-            lambda: preview_generation,
+            lambda: preview_generation, thumbnails=preview_thumbnails,
         )
 
     def _visual_enabled_sources():
@@ -17406,7 +17511,19 @@ def main(argv=None, *, _dpi_context_active=False):
                     image.close()
                     raise RuntimeError("Capture time could not be verified")
                 captured_at = capture_stamps[0]
-                publish_preview((token, image, captured_at, None), stop_event)
+                thumbnail = None
+                try:
+                    with preview_lock:
+                        display_size = preview_display_size[0]
+                    if display_size is not None and not stop_event.is_set():
+                        thumbnail = (_make_preview_thumbnail(image, display_size), display_size)
+                    publish_preview((token, image, captured_at, None), stop_event, thumbnail)
+                except BaseException:
+                    image.close()
+                    _close_preview_thumbnail(thumbnail)
+                    raise
+                if not _wait_preview_cadence(stop_event, captured_at.captured_at_monotonic, monotonic):
+                    return
             except PermissionError:
                 stop_worker_for_scope_error(
                     token, stop_event,
@@ -17417,91 +17534,110 @@ def main(argv=None, *, _dpi_context_active=False):
                 detail = str(error) if isinstance(error, (OSError, ValueError, MemoryError)) else type(error).__name__
                 stop_worker_for_scope_error(token, stop_event, detail)
                 return
-            if stop_event.wait(0.25):
-                return
 
     def poll_preview(expected_generation):
         nonlocal frame, photo, frame_timestamp
         nonlocal visual_frame_id, visual_frame_captured_at_ms, screen_review_plan
         nonlocal visual_frame_captured_at_monotonic
-        if expected_generation != preview_generation:
+        nonlocal preview_poll_active
+        if preview_poll_active:
+            if preview_running and expected_generation == preview_generation:
+                preview_poll_loop.schedule(lambda: poll_preview(expected_generation))
             return
-        if preview_running and not foreground_scope_is_current(api, target):
-            clear("Foreground or selected-window authorization changed; preview and scope were cleared.")
-            return
-        while True:
-            try:
-                token, image, captured_at, error = preview_results.get_nowait()
-            except Empty:
-                break
-            if token != preview_generation or not preview_running:
-                if image is not None:
-                    image.close()
-                continue
-            if not preview_delivery_is_current(api, target, token, preview_generation, preview_running):
-                if image is not None:
-                    image.close()
+        preview_poll_active = True
+        try:
+            if expected_generation != preview_generation:
+                return
+            update_preview_display_size()
+            if preview_running and not foreground_scope_is_current(api, target):
                 clear("Foreground or selected-window authorization changed; preview and scope were cleared.")
                 return
-            if error:
-                clear("Monitoring stopped; selected window is no longer available: " + error)
-                break
-            if not isinstance(captured_at, PreviewCaptureStamp):
-                if image is not None:
-                    image.close()
-                clear("Capture time could not be verified; the old scope was cleared.")
-                return
-            previous = frame
-            if discard_dimension_mismatch(
-                    previous, image,
-                    lambda: clear(
-                    "Preview dimensions changed. The previous scope and masks were cleared; "
-                    "select and authorize the source again."
-                    ),
-            ):
-                return
-            clear_frame_search(
-                "A newer authorized frame arrived. The previous search result was cleared."
-            )
-            preserve_scene_history = (
-                scene_category_history_opt_in.get() is True
-                and scene_history_session[0] is not None
-                and scene_history_ticket[0] is None
-            )
-            invalidate_analysis(preserve_scene_history=preserve_scene_history)
-            frame = image
-            frame_timestamp = captured_at.wall_time
-            visual_frame_id += 1
-            visual_frame_captured_at_ms = captured_at.elapsed_ms
-            visual_frame_captured_at_monotonic = captured_at.captured_at_monotonic
-            if digit_strip_panel is not None:
-                digit_strip_panel.frame_changed()
-            screen_review_plan = None
-            screen_review_confirmed.set(False)
-            screen_review_bounds_text.set(
-                "A newer authorized frame arrived. Preview its exact pixel bounds before review."
-            )
-            for item_id in screen_review_result_tree.get_children(""):
-                screen_review_result_tree.delete(item_id)
-            if screen_review_snapshots:
-                screen_review_status.set(
-                    "A newer authorized frame is available. The prior visible result was cleared; "
-                    "its metadata is retained only as a comparison baseline."
-                )
-            else:
-                screen_review_status.set(
-                    "A newer authorized frame is available. Preview its exact pixel bounds before review."
-                )
-            clear_visual_prediction("New authorized frame available. Preview a label or record one example.")
-            if previous is not None:
-                previous.close()
-            show()
-            if visual_alignment_context is not None and visual_project.recorder.state == "recording":
-                bind_visual_alignment_frame()
-            note_local_change_frame_arrived()
-        update_monitor_buttons()
-        if preview_running and expected_generation == preview_generation:
-            preview_poll_loop.schedule(lambda: poll_preview(expected_generation))
+            while True:
+                try:
+                    entry = preview_results.get_nowait()
+                    token, image, captured_at, error = entry
+                    with preview_lock:
+                        preview_render = preview_thumbnails.pop(id(image), None) if image is not None else None
+                except Empty:
+                    break
+                try:
+                    if token != preview_generation or not preview_running:
+                        if image is not None:
+                            image.close()
+                        continue
+                    if not preview_delivery_is_current(api, target, token, preview_generation, preview_running):
+                        if image is not None:
+                            image.close()
+                        clear("Foreground or selected-window authorization changed; preview and scope were cleared.")
+                        return
+                    if error:
+                        clear("Monitoring stopped; selected window is no longer available: " + error)
+                        break
+                    if not isinstance(captured_at, PreviewCaptureStamp):
+                        if image is not None:
+                            image.close()
+                        clear("Capture time could not be verified; the old scope was cleared.")
+                        return
+                    previous = frame
+                    if discard_dimension_mismatch(
+                            previous, image,
+                            lambda: clear(
+                            "Preview dimensions changed. The previous scope and masks were cleared; "
+                            "select and authorize the source again."
+                            ),
+                    ):
+                        return
+                    clear_frame_search(
+                        "A newer authorized frame arrived. The previous search result was cleared."
+                    )
+                    preserve_scene_history = (
+                        scene_category_history_opt_in.get() is True
+                        and scene_history_session[0] is not None
+                        and scene_history_ticket[0] is None
+                    )
+                    invalidate_analysis(preserve_scene_history=preserve_scene_history)
+                    frame = image
+                    frame_timestamp = captured_at.wall_time
+                    visual_frame_id += 1
+                    visual_frame_captured_at_ms = captured_at.elapsed_ms
+                    visual_frame_captured_at_monotonic = captured_at.captured_at_monotonic
+                    if digit_strip_panel is not None:
+                        digit_strip_panel.frame_changed()
+                    screen_review_plan = None
+                    screen_review_confirmed.set(False)
+                    screen_review_bounds_text.set(
+                        "A newer authorized frame arrived. Preview its exact pixel bounds before review."
+                    )
+                    for item_id in screen_review_result_tree.get_children(""):
+                        screen_review_result_tree.delete(item_id)
+                    if screen_review_snapshots:
+                        screen_review_status.set(
+                            "A newer authorized frame is available. The prior visible result was cleared; "
+                            "its metadata is retained only as a comparison baseline."
+                        )
+                    else:
+                        screen_review_status.set(
+                            "A newer authorized frame is available. Preview its exact pixel bounds before review."
+                        )
+                    clear_visual_prediction("New authorized frame available. Preview a label or record one example.")
+                    if previous is not None:
+                        previous.close()
+                    show(preview_render=preview_render, preview_frame=image,
+                         preview_token=expected_generation)
+                    if (not preview_running or expected_generation != preview_generation
+                            or frame is not image):
+                        return
+                    if visual_alignment_context is not None and visual_project.recorder.state == "recording":
+                        bind_visual_alignment_frame()
+                    note_local_change_frame_arrived()
+                finally:
+                    _close_preview_thumbnail(preview_render)
+            update_monitor_buttons()
+            if preview_running and expected_generation == preview_generation:
+                preview_poll_loop.schedule(lambda: poll_preview(expected_generation))
+
+        finally:
+            preview_poll_active = False
 
     def start_monitoring():
         numeric_selection_epoch[0] += 1
@@ -17553,6 +17689,7 @@ def main(argv=None, *, _dpi_context_active=False):
             if screen_review_snapshots else
             "Preview is starting. Review will use a later explicitly captured frame."
         )
+        update_preview_display_size()
         with preview_lock:
             preview_generation += 1
             token = preview_generation
@@ -18567,9 +18704,9 @@ def main(argv=None, *, _dpi_context_active=False):
         if content is None:
             return
         heading, copy, show_capability, show_learning = content
+        home_current_section[0] = section
         if section == "overview":
-            home_monitor_button.configure(command=lambda: follow_training_guide("home", "teach"))
-            home_primary_action_text.set("Try Signal Catch")
+            refresh_home_primary_action()
         else:
             home_monitor_button.configure(command=lambda: show_page("monitor"))
             home_primary_action_text.set("Open Game Monitor")
@@ -18990,11 +19127,15 @@ def main(argv=None, *, _dpi_context_active=False):
             home_export_note.pack(before=learning_summary_label, fill="x", pady=(4, 4))
 
     def training_guide_focus_target(page, *, source_page, intent=None):
+        if page == "imitate" and intent == "imitate_strategy":
+            return temporal_strategy_button if imitation_strategy.get() == "Temporal" else playstyle_strategy_button
         if page == "learning_data":
             if learning_tabs.select() != str(learning_content):
                 return None
             if intent == "review_examples":
                 return review_tree if review_tree.get_children("") else None
+            if intent == "load_model":
+                return learning_load_button
             if source_page == "home":
                 return learning_export_button if not home_export_guide_problem() else None
             if source_page == "imitate" and unavailable_temporal_guidance():
@@ -19032,7 +19173,7 @@ def main(argv=None, *, _dpi_context_active=False):
             pending.extend(widget.winfo_children())
         return start_button
 
-    def follow_training_guide(source_page, page, *, navigate=None):
+    def follow_training_guide(source_page, page, *, navigate=None, guide_intent=None):
         """Navigate first and reveal only the current, enabled next action."""
         # OpenAI-Codex_SourceCode03: one in-memory outcome for hosted focus checks.
         root._shadowplayer_guide_outcome = "NOT_CURRENT"
@@ -19056,7 +19197,10 @@ def main(argv=None, *, _dpi_context_active=False):
                 pass
             return None
 
-        eligible_page = page in ("teach", "learning_data")
+        explicit_home = source_page == "home" and guide_intent in ("review_examples", "load_model", "imitate_strategy")
+        if guide_intent is not None and (not explicit_home or home_learning_route()[1:] != (page, guide_intent)):
+            return
+        eligible_page = page in ("teach", "learning_data") or (explicit_home and page == "imitate")
         if eligible_page:
             root._shadowplayer_guide_outcome = "INITIAL_FOCUS_BLOCKED"
 
@@ -19067,12 +19211,14 @@ def main(argv=None, *, _dpi_context_active=False):
                 and not (teach_round_active or teach_round_busy or comparison_busy
                          or export_operation_active[0] or learning_zip_load_active[0])
                 and not (imitation_strategy.get() == "Temporal" and temporal_runtime_policy is not None)
-                and (source_page != "home" or home_export_guide_problem() == _UNTRAINED_PLAYSTYLE_CAPACITY_GUIDANCE)
+                and (source_page != "home" or guide_intent == "review_examples"
+                     or home_export_guide_problem() == _UNTRAINED_PLAYSTYLE_CAPACITY_GUIDANCE)
             )
 
         had_owned_focus = eligible_page and owned_focus(initial=True) is not None
         # OpenAI-Codex_SourceCode01: bind the review intent before navigation can change the model.
-        intent = "review_examples" if had_owned_focus and review_guide_available() else None
+        intent = (guide_intent if explicit_home else
+                  "review_examples" if had_owned_focus and review_guide_available() else None)
         if intent == "review_examples":
             review_model, review_rows = model, review_examples
         revision = frame_search_page_revision
@@ -19084,7 +19230,7 @@ def main(argv=None, *, _dpi_context_active=False):
             root._shadowplayer_guide_outcome = "NOT_CURRENT"
         if active_page != page or frame_search_page_revision != revision + 1:
             return
-        home_export_guide = source_page == "home" and page == "learning_data"
+        home_export_guide = source_page == "home" and page == "learning_data" and not explicit_home
         if home_export_guide:
             home_export_guide_revision[0] = frame_search_page_revision
             refresh_home_export_guide()
@@ -19126,13 +19272,13 @@ def main(argv=None, *, _dpi_context_active=False):
                 return False
             if intent == "review_examples":
                 return target is review_tree and target.instate(("!disabled",)) and bool(target.get_children(""))
-            if target.winfo_class() == "TButton":
+            if target.winfo_class() in ("TButton", "TRadiobutton"):
                 return target.instate(("!disabled",))
             return str(target.cget("state")) == "normal"
 
         try:
             expected_state = focus_state()
-            if intent == "review_examples":
+            if intent in ("review_examples", "load_model", "imitate_strategy"):
                 target = training_guide_focus_target(page, source_page=source_page, intent=intent)
             else:
                 target = training_guide_focus_target(page, source_page=source_page)
@@ -19141,6 +19287,8 @@ def main(argv=None, *, _dpi_context_active=False):
                 return
 
             def guide_intent_is_current():
+                if explicit_home and home_learning_route()[1:] != (page, intent):
+                    return False
                 if intent == "review_examples":
                     return model is review_model and review_examples is review_rows and review_guide_available()
                 return not home_export_guide or not home_export_guide_problem()
@@ -19159,6 +19307,8 @@ def main(argv=None, *, _dpi_context_active=False):
                     reveal_teach_scroll_widget(control, current=current)
                 else:
                     desktop_shell._scroll_pages[page].reveal(control)
+                    if intent == "imitate_strategy" and current():
+                        reveal_source_policy_focus(None, focused=control)
 
             root._shadowplayer_guide_outcome = "NOT_SCHEDULED"
             _schedule_training_guide_focus(
@@ -21149,18 +21299,28 @@ def main(argv=None, *, _dpi_context_active=False):
             )
             return False
 
-    def show():
+    def show(*, preview_render=None, preview_frame=None, preview_token=None):
         nonlocal photo, vision_review_rendered_frame
         try:
             # Idle layout may dispatch callbacks while the previous preview is still intact.
             canvas.update_idletasks()
+            # Idle callbacks may stop, replace, or clear the preview.
+            if (frame is None or (preview_frame is not None and (
+                    frame is not preview_frame or not preview_running
+                    or preview_token != preview_generation))):
+                return
             previous_render = vision_review_rendered_frame
             vision_review_rendered_frame = None
             display_size = (max(320, canvas.winfo_width() - 8), max(180, canvas.winfo_height() - 8))
             canvas.delete("all")
-            with frame.copy() as small:
-                small.thumbnail(display_size, Image.Resampling.LANCZOS)
-                photo = ImageTk.PhotoImage(small)
+            if (preview_render is not None and frame is preview_frame
+                    and preview_render[1] == display_size):
+                photo = ImageTk.PhotoImage(preview_render[0])
+            else:
+                # Manual redraws and viewport changes retain the existing path.
+                with frame.copy() as small:
+                    small.thumbnail(display_size, Image.Resampling.LANCZOS)
+                    photo = ImageTk.PhotoImage(small)
             canvas.create_image(0, 0, anchor="nw", image=photo)
             scale_x = photo.width() / frame.width
             scale_y = photo.height() / frame.height

@@ -17,7 +17,9 @@ from shadowplayer_worker.privacy import privacy_notice
 # Signature: OpenAI-Codex_SourceCode03
 # Signature: OpenAI-Codex_SourceCode02
 
-_NAVIGATION_FOCUS_KEYS = ("Up", "Down", "Home", "End")
+# OpenAI-Codex_SourceCode05: Num Lock off can report keypad navigation separately.
+_NAVIGATION_KEY_ALIASES = {"KP_Up": "Up", "KP_Down": "Down", "KP_Home": "Home", "KP_End": "End"}
+_NAVIGATION_FOCUS_KEYS = ("Up", "Down", "Home", "End", *_NAVIGATION_KEY_ALIASES)
 _TK_LOCK_MASK = 0x0002
 _TK_ADDITIONAL_LOCK_MASKS = {
     "win32": 0x0008 | 0x0020,  # Tk uses Mod1 for Num Lock and Mod3 for Scroll Lock.
@@ -778,12 +780,13 @@ class DesktopShell:
                 or y + widget.winfo_height() <= top or y >= top + canvas.winfo_height()
             ):
                 return None
-            if event.keysym == "Home":
+            key = _NAVIGATION_KEY_ALIASES.get(event.keysym, event.keysym)
+            if key == "Home":
                 index = 0
-            elif event.keysym == "End":
+            elif key == "End":
                 index = len(buttons) - 1
             else:
-                index = buttons.index(widget) + (-1 if event.keysym == "Up" else 1)
+                index = buttons.index(widget) + (-1 if key == "Up" else 1)
             if 0 <= index < len(buttons) and buttons[index] is not widget:
                 buttons[index].focus_set()
         except (KeyError, tk.TclError):

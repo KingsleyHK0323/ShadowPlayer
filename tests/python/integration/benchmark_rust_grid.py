@@ -497,6 +497,112 @@ def child_peak(backend, deadline):
     return peak
 
 
+def preview_diagnostics(deadline):
+    """Measure only synthetic Pillow copy/thumbnail work and queue ownership."""
+    from contextlib import ExitStack, closing
+    from queue import Queue
+    from threading import Event, Lock
+    from shadowplayer_worker.app.scope_preview import (
+        _make_preview_thumbnail, publish_preview_entry, publish_preview_failure,
+    )
+
+    check_deadline(deadline)
+    before, after = make_rgb_frames(1920, 1080)
+    after.close()
+    try:
+        display_size = (960, 540)
+        with closing(before.copy()) as expected:
+            expected.thumbnail(display_size, Image.Resampling.LANCZOS)
+            with closing(_make_preview_thumbnail(before, display_size)) as actual:
+                require(actual.size == expected.size == display_size
+                        and actual.mode == expected.mode
+                        and actual.tobytes() == expected.tobytes(),
+                        "Preview thumbnail pixels differ from the display path")
+        samples = []
+        for _ in range(8):
+            check_deadline(deadline)
+            start = time.perf_counter_ns()
+            thumbnail = _make_preview_thumbnail(before, display_size)
+            elapsed = time.perf_counter_ns() - start
+            try:
+                require(thumbnail.size == display_size and elapsed > 0,
+                        "Invalid preview thumbnail measurement")
+            finally:
+                thumbnail.close()
+            samples.append(elapsed / 1_000_000)
+            check_deadline(deadline)
+        ordered = sorted(samples)
+        timing = (
+            f"SYNTHETIC_PREVIEW_THUMBNAIL stage=copy_thumbnail width=1920 height=1080 "
+            f"display_width=960 display_height=540 n={len(ordered)} "
+            f"p50_ms={statistics.median(ordered):.3f} "
+            f"p95_ms={ordered[math.ceil(0.95 * len(ordered)) - 1]:.3f}"
+        )
+    finally:
+        before.close()
+
+    def require_closed(image):
+        try:
+            image.getpixel((0, 0))
+        except ValueError:
+            return
+        raise AssertionError("Preview image was not closed")
+
+    # Open only tiny synthetic images; no capture, Tk or platform API is used.
+    with ExitStack() as owned:
+        results, lock, stop, thumbnails = Queue(maxsize=1), Lock(), Event(), {}
+
+        def entry_for(generation, color):
+            image = owned.enter_context(closing(Image.new("RGB", (4, 3), color)))
+            thumbnail = owned.enter_context(closing(_make_preview_thumbnail(image, (2, 2))))
+            return (generation, image, None, None), (thumbnail, (2, 2))
+
+        first, first_thumb = entry_for(1, "black")
+        latest, latest_thumb = entry_for(1, "white")
+        stale, stale_thumb = entry_for(0, "red")
+        current = lambda: 1
+        require(publish_preview_entry(results, lock, first, stop, current,
+                                      thumbnails=thumbnails, thumbnail=first_thumb),
+                "Initial preview was not published")
+        require(publish_preview_entry(results, lock, latest, stop, current,
+                                      thumbnails=thumbnails, thumbnail=latest_thumb),
+                "Latest preview was not published")
+        require_closed(first[1])
+        require_closed(first_thumb[0])
+        require(not publish_preview_entry(results, lock, stale, stop, current,
+                                          thumbnails=thumbnails, thumbnail=stale_thumb),
+                "Stale preview was accepted")
+        require_closed(stale[1])
+        require_closed(stale_thumb[0])
+        delivered = results.get_nowait()
+        require(delivered is latest and set(thumbnails) == {id(latest[1])},
+                "Latest preview or thumbnail ownership changed")
+        results.put_nowait(delivered)
+        require(not publish_preview_failure(results, lock, 0, stop, "stale", current,
+                                            thumbnails=thumbnails) and not stop.is_set(),
+                "Stale failure changed the current preview")
+        require(publish_preview_failure(results, lock, 1, stop, "synthetic", current,
+                                         thumbnails=thumbnails),
+                "Current preview failure was not published")
+        require(stop.is_set() and not thumbnails and results.get_nowait()
+                == (1, None, None, "synthetic"), "Preview failure cleanup mismatch")
+        require_closed(latest[1])
+        require_closed(latest_thumb[0])
+        stopped, stopped_thumb = entry_for(1, "blue")
+        require(not publish_preview_entry(results, lock, stopped, stop, current,
+                                          thumbnails=thumbnails, thumbnail=stopped_thumb),
+                "Stopped preview was accepted")
+        require_closed(stopped[1])
+        require_closed(stopped_thumb[0])
+        require(results.empty() and not thumbnails, "Stopped preview retained data")
+    check_deadline(deadline)
+    print(timing)
+    print("SYNTHETIC_PREVIEW_QUEUE_OK overwrites=1 stale_rejected=1 "
+          "stale_failure_rejected=1 stopped_rejected=1")
+
+
+# Signature: OpenAI-Codex_SourceCode04
+
 def run_benchmark():
     deadline = time.monotonic() + BUDGET_SECONDS
     require(frame_grid_native.native_available() is True, "Native library unavailable")
@@ -527,6 +633,7 @@ def run_benchmark():
     stage_diagnostics(deadline)
     preprocess_diagnostics(deadline)
     rgb_diagnostics(deadline)
+    preview_diagnostics(deadline)
 
 
 if __name__ == "__main__":

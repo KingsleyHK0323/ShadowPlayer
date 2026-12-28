@@ -166,10 +166,12 @@ The next candidate is **Snapshot Version 1.0.2**, with planned tag `Snapshot-v1.
 The unreleased candidate adds a dependency-free Rust core and Python bridge for masked difference-grid statistics.
 After authorized preprocessing, the native core receives difference and visibility bytes, never original images.
 It keeps no persistent records.
+Unmasked native grid summaries reduce intermediate mask allocations. <!-- OpenAI-Codex_SourceCode03 -->
 The core writes each output statistic directly after validating all inputs; callers may provide uninitialized output storage. <!-- OpenAI-Codex_grid_refinement -->
 Python/Tk, AI and permission handling retain their existing roles.
 Windows window and region capture and Linux X11 often return opaque RGB. For exact Pillow Images in RGB mode with no metadata, summaries apply the same black masks to an independent copy. Images with metadata or color keys, transparent images and palettes retain the existing path.
 Partially transparent RGBA frames are composited onto black without serializing and reopening the full image. The AI PNG path and the two single-channel inputs to Rust remain unchanged. <!-- OpenAI-Codex_SourceCode03 -->
+The candidate releases temporary RGB images when pixel analysis no longer needs them. Permissions, masks and source images remain unchanged. This does not establish overall memory savings or game FPS. <!-- OpenAI-Codex_SourceCode03 -->
 
 The synthetic RGB comparison measures composited and direct RGB preparation with Rust fixed, then Python/Pillow and Rust with direct preparation fixed. Each method or backend has 20 alternating samples. It differs from `RUST_GRID_PREPROCESS`, which uses synthetic RGBA. Timings cover frame summaries only. <!-- OpenAI-Codex_SourceCode03 -->
 
@@ -181,6 +183,7 @@ cargo build --manifest-path src/rust/frame_grid/Cargo.toml --frozen --offline --
 ```
 
 Hosted packaging uses the runner's preinstalled Rust tools. Direct source imports and frozen bundles use the same masked difference-grid statistics. The fixed-path native loader verifies the ABI on first load. Unbuilt source retains the Pillow fallback; Windows and Linux bundles require the native self-check. End users do not need Rust. <!-- OpenAI-Codex_SourceCode02 -->
+Packaging uses a fixed Tcl/Tk license fallback. <!-- OpenAI-Codex_SourceCode03 -->
 
 GitHub `RUST_GRID_TIMING` measures complete synthetic frame-summary calls, including Pillow processing and, on the Rust path, byte conversion and the bridge.
 Each backend has 20 interleaved samples for p50/p95.
@@ -190,7 +193,14 @@ Staged timings separate shared preparation, data conversion, validation and the 
 The uninstrumented timings remain the end-to-end comparison.
 The numbers describe one summary call. Game frame rates require separate measurement. <!-- OpenAI-Codex_SourceCode02 -->
 
+The synthetic SYNTHETIC_PREVIEW_THUMBNAIL output reports p50/p95 for copying and resizing a 1920 × 1080 image to 960 × 540. SYNTHETIC_PREVIEW_QUEUE_OK checks overwrite and stale or stopped results. These checks do not measure game update rate. <!-- OpenAI-Codex_SourceCode03 -->
+
 **Desktop and language**
+
+From Home, the next action opens Teach, Imitate or Learning data according to the current state without starting a round, granting permission or changing the strategy. <!-- OpenAI-Codex_SourceCode03 -->
+
+Preview thumbnails are prepared in the background. Update checks and downloads are mutually exclusive and show a busy notice. Switching database or Steps tabs keeps Current root in sync. Keyboard navigation also covers numeric-keypad keys. <!-- OpenAI-Codex_SourceCode03 -->
+During continuous preview, at least 250 ms separate capture completion from the next capture start, including background thumbnail work. Under load, captures do not queue up to catch up. <!-- OpenAI-Codex_SourceCode03 -->
 
 - Windows and Linux share **Home**, **Game Monitor**, **Teach**, **Imitate**, **AI assist** and **Learning data**. In **Settings → Display language**, choose English (US), English (UK), Traditional Chinese (Hong Kong or Taiwan), or Simplified Chinese. Teach controls, guidance and scores use those languages. The six vector navigation icons keep their text labels in narrow windows. The desktop uses the system title bar and standard window controls. On Linux, Tk can use the bundled PNG if the ICO fails to load. Field borders and keyboard focus have clearer contrast, and primary buttons distinguish hover, press and disabled states. <!-- OpenAI-Codex_SourceCode04 -->
 - **Traditional Chinese (Hong Kong)** prefers installed Noto Sans CJK HK or Noto Sans HK. If neither is available, the app follows its existing Traditional Chinese font fallback order. <!-- OpenAI-Codex_SourceCode01 -->

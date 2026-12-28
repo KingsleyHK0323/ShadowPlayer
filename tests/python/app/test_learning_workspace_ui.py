@@ -2966,6 +2966,70 @@ class WorkspaceDraftStatusTests(unittest.TestCase):
             self.assertIs(panel.documents[panel._key(source)]["document"], document)
             self.assertEqual(editor.get(), '{"draft": true}')
 
+    # OpenAI-Codex_SourceCode03: switching non-text tabs must not leave another game's tree active.
+    def test_database_and_steps_tabs_follow_the_current_root_during_refresh(self):
+        first, second = Path("game-a"), Path("game-b")
+        for kind in ("database", "steps"):
+            for scope, target in (("Current root", second), ("All roots", second),
+                                  ("Current root", first)):
+                with self.subTest(kind=kind, scope=scope, target=target):
+                    panel = workspace_ui.LearningWorkspacePanel.__new__(workspace_ui.LearningWorkspacePanel)
+                    panel.tk = FakeToolkit
+                    panel.editor_tabs = FakeNotebook()
+                    tab = FakeWidget()
+                    panel.editor_tabs.add(tab)
+                    tab_id = panel.editor_tabs.select()
+                    panel._last_editor_tab = tab_id
+                    panel._tab_switching = False
+                    panel._import_context = None
+                    panel._current_state = lambda: None
+                    panel.states_by_tab = {}
+                    panel.roots = [first, second]
+                    panel.active_root = first
+                    panel.scope_var = FakeVariable(scope)
+                    panel.path_var = FakeVariable()
+                    panel.editor_path_var = FakeVariable()
+                    panel._root_display_label = lambda root: root.name
+                    path = target / "data.sqlite3"
+                    panel.database_panels = ({"db": SimpleNamespace(tab=tab_id, root=target, path=path)}
+                                             if kind == "database" else {})
+                    panel.step_views = ({"steps": SimpleNamespace(tab=tab_id, root=target)}
+                                        if kind == "steps" else {})
+                    job = SimpleNamespace(root_switch=None, invalid=False, result=Mock(), publication=None)
+                    panel._tree_refresh = job
+                    panel._refresh_status_if_owned = Mock()
+                    panel._invalidate_zip_inspection = Mock()
+                    panel._invalidate_workspace_analysis = Mock()
+                    panel._update_controls = Mock()
+                    panel.tree = Mock()
+                    panel.path_by_iid = {"old": (first, first / "old.sqlite3", False)}
+
+                    def publish_tree(*, select_root):
+                        self.assertEqual(select_root, target)
+                        self.assertEqual(panel.active_root, target)
+                        self.assertTrue(job.invalid)
+                        panel.path_by_iid = {"new": (target, path, False)}
+
+                    panel.refresh_tree = Mock(side_effect=publish_tree)
+                    panel._editor_tab_changed()
+                    self.assertEqual(panel.active_root, target)
+                    if target != first:
+                        self.assertTrue(job.invalid)
+                        job.result.cancel.assert_called_once_with()
+                    else:
+                        self.assertFalse(job.invalid)
+                        job.result.cancel.assert_not_called()
+                    if scope == "Current root" and target != first:
+                        panel.refresh_tree.assert_called_once_with(select_root=target)
+                        if kind == "database":
+                            panel.tree.selection_set.assert_called_once_with("new")
+                            panel.tree.see.assert_called_once_with("new")
+                        else:
+                            panel.tree.selection_set.assert_not_called()
+                    else:
+                        panel.refresh_tree.assert_not_called()
+                        panel.tree.selection_set.assert_not_called()
+
     def test_programmatic_cross_root_selection_still_publishes_synchronously(self):
         with tempfile.TemporaryDirectory() as directory:
             panel, _first, second, _old_iid, target_iid, *_ = self._two_root_switch_panel(directory)

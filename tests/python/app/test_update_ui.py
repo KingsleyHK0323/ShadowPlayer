@@ -419,6 +419,250 @@ class UpdateUITests(unittest.TestCase):
             for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
                 self.assertEqual(fields(ui.translate(key, code)), fields(key))
 
+    def test_update_network_failure_releases_the_lock(self):
+        # OpenAI-Codex_SourceCode02
+        cancelled = ui.UpdateCancellation()
+        failure = Mock(side_effect=UpdateConnectionError())
+        with self.assertRaises(UpdateConnectionError):
+            ui._run_update_network(cancelled, failure)
+        failure.assert_called_once()
+        self.assertFalse(ui._UPDATE_NETWORK_LOCK.locked())
+        success = Mock(return_value="complete")
+        self.assertEqual(ui._run_update_network(cancelled, success), "complete")
+        success.assert_called_once()
+        cancelled.set()
+        with self.assertRaises(RuntimeError):
+            ui._run_update_network(cancelled, success)
+        success.assert_called_once()
+        self.assertFalse(ui._UPDATE_NETWORK_LOCK.locked())
+
+    def test_update_busy_message_is_localized(self):
+        # OpenAI-Codex_SourceCode02
+        expected = (
+            "Another update operation is running. Wait for it to finish, then select Check selected package.",
+            "Another update operation is running. Wait for it to finish, then select Check selected package.",
+            "另一項更新作業正在進行。請等候完成後選擇「檢查所選套件」。",
+            "另一項更新作業正在執行。請等待完成後選擇「檢查所選套件」。",
+            "另一项更新操作正在进行。请等待完成后选择“检查所选软件包”。",
+        )
+        languages = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
+        self.assertEqual(tuple(ui.translate(ui._UPDATE_NETWORK_BUSY, code)
+                               for code in languages), expected)
+
+
+    def test_startup_check_and_manual_download_are_mutually_exclusive(self):
+        # OpenAI-Codex_SourceCode02: run queued workers in both overlap orders.
+        for first in ("startup", "download"):
+            with self.subTest(first=first):
+                self.root.widgets.clear()
+                self.service.reset_mock(side_effect=True)
+                self.ask.reset_mock(side_effect=True)
+                self.folder.reset_mock(side_effect=True)
+                pending = []
+                observed = {}
+                thread = lambda target, daemon: types.SimpleNamespace(start=lambda: pending.append(target))
+                with patch.object(ui, "Thread", thread):
+                    window = ui.open_update_dialog(
+                        self.root, current_version="1.0.1", platform="windows",
+                        channel="release", language="en-US", service=self.service,
+                        kind="setup", _offer=self.offer)
+                    window.run_idle()
+                    cancel = self.startup(True, Mock(), lambda: True)
+                    self.root.run_idle()
+                    self.assertEqual(len(pending), 1)
+                    if first == "startup":
+                        def check(*_args, **_kwargs):
+                            try:
+                                self.button("Download").invoke()
+                                observed["download_queued"] = len(pending)
+                                if len(pending) != 1:
+                                    return None
+                                pending.pop()()
+                                window.tick()
+                                status, _details = [w.options["textvariable"] for w in self.root.widgets
+                                                    if "textvariable" in w.options]
+                                observed["download_status"] = status.get()
+                                observed["download_calls"] = self.service.download.call_count
+                                self.button("Check selected package").invoke()
+                                observed["check_queued"] = len(pending)
+                                if len(pending) != 1:
+                                    return None
+                                pending.pop()()
+                                window.tick()
+                                observed["check_status"] = status.get()
+                                observed["check_calls"] = self.service.check.call_count
+                                observed["prompts"] = self.ask.call_count
+                            except Exception as error:
+                                observed["callback_error"] = type(error).__name__
+                                raise
+                            finally:
+                                observed["finished"] = True
+                            return None
+
+                        self.service.check.side_effect = check
+                        pending.pop()()
+                        busy = ui.translate(ui._UPDATE_NETWORK_BUSY, "en-US")
+                        self.assertEqual(observed, {
+                            "download_queued": 1, "download_status": busy, "download_calls": 0,
+                            "check_queued": 1, "check_status": busy, "check_calls": 1,
+                            "prompts": 2, "finished": True,
+                        })
+                        window.tick()
+                        self.service.check.assert_called_once()
+                        self.service.download.assert_not_called()
+                        self.assertEqual(self.button("Download").options["state"], "disabled")
+                        self.assertEqual(self.button("Check selected package").options["state"], "normal")
+                    else:
+                        def download(*_args, **_kwargs):
+                            try:
+                                observed["startup_queued"] = len(pending)
+                                if len(pending) == 1:
+                                    pending.pop()()
+                                observed["startup_checks"] = self.service.check.call_count
+                                observed["download_calls"] = self.service.download.call_count
+                            except Exception as error:
+                                observed["callback_error"] = type(error).__name__
+                                raise
+                            finally:
+                                observed["finished"] = True
+                            return self.verified
+
+                        self.service.download.side_effect = download
+                        self.button("Download").invoke()
+                        self.assertEqual(len(pending), 2)
+                        pending.pop()()
+                        self.assertEqual(observed, {
+                            "startup_queued": 1, "startup_checks": 0,
+                            "download_calls": 1, "finished": True,
+                        })
+                        window.tick()
+                        self.service.download.assert_called_once()
+                        self.service.check.assert_not_called()
+                        self.assertEqual(self.button("Open installer").options["state"], "normal")
+                    self.root.tick()
+                    self.assertFalse(self.root.timers)
+                    self.assertFalse(pending)
+                    self.assertFalse(ui._UPDATE_NETWORK_LOCK.locked())
+                    self.service.install.assert_not_called()
+                    cancel()
+                    self.button("Cancel").invoke()
+
+
+    def test_manual_late_results_are_discarded_after_revocation(self):
+        # OpenAI-Codex_SourceCode02
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+                self.root.widgets.clear()
+                self.service.reset_mock(side_effect=True)
+                pending = []
+                allowed = [True]
+                thread = lambda target, daemon: types.SimpleNamespace(start=lambda: pending.append(target))
+                if failure:
+                    self.service.check.side_effect = UpdateConnectionError()
+                with patch.object(ui, "Thread", thread):
+                    window = ui.open_update_dialog(
+                        self.root, current_version="1.0.1", platform="windows",
+                        channel="release", language="en-US", service=self.service,
+                        permission_current=lambda: allowed[0])
+                    self.check_manual(window)
+                    self.assertEqual(len(pending), 1)
+                    pending.pop()()
+                    status, details = [w.options["textvariable"] for w in self.root.widgets
+                                       if "textvariable" in w.options]
+                    previous = status.get(), details.get()
+                    allowed[0] = False
+                    window.tick()
+                    self.assertTrue(window.closed)
+                    self.assertEqual((status.get(), details.get()), previous)
+                    self.assertTrue(self.service.check.call_args.kwargs["cancel"]())
+                    self.service.check.assert_called_once()
+                    self.service.download.assert_not_called()
+                    self.service.install.assert_not_called()
+                    self.assertFalse(ui._UPDATE_NETWORK_LOCK.locked())
+
+    def test_cancelled_startup_keeps_network_busy_until_worker_exits(self):
+        # OpenAI-Codex_SourceCode02: model an in-flight check without threads or I/O.
+        for revoke in (False, True):
+            with self.subTest(revoke=revoke):
+                self.root.widgets.clear()
+                self.service.reset_mock(side_effect=True)
+                self.ask.reset_mock()
+                self.folder.reset_mock()
+                pending, observed = [], {}
+                allowed = [True]
+                thread = lambda target, daemon: types.SimpleNamespace(start=lambda: pending.append(target))
+                open_dialog = ui.open_update_dialog
+
+                def run_next():
+                    if len(pending) != 1:
+                        raise RuntimeError("Unexpected synthetic worker count")
+                    pending.pop()()
+
+                def check(*_args, **kwargs):
+                    # Capture observations here; assert outside the production exception handler.
+                    try:
+                        if revoke:
+                            allowed[0] = False
+                            self.root.tick()
+                        else:
+                            cancel_startup()
+                        observed["cancelled"] = kwargs["cancel"].is_set()
+                        observed["locked"] = ui._UPDATE_NETWORK_LOCK.locked()
+                        window = open_dialog(
+                            self.root, current_version="1.0.1", platform="windows",
+                            channel="release", language="en-US", service=self.service,
+                            kind="setup", _offer=self.offer)
+                        window.run_idle()
+                        status = next(w.options["textvariable"] for w in self.root.widgets
+                                      if "textvariable" in w.options)
+                        self.button("Download").invoke()
+                        run_next()
+                        window.tick()
+                        observed["download"] = (status.get(), self.service.download.call_count,
+                                                ui._UPDATE_NETWORK_LOCK.locked())
+                        self.button("Check selected package").invoke()
+                        run_next()
+                        window.tick()
+                        observed["check"] = (status.get(), self.service.check.call_count,
+                                             ui._UPDATE_NETWORK_LOCK.locked())
+                    except Exception as error:
+                        observed["callback_error"] = type(error).__name__
+                    return self.offer
+
+                self.service.check.side_effect = check
+                with patch.object(ui, "Thread", thread), patch.object(ui, "open_update_dialog") as show:
+                    cancel_startup = self.startup(True, Mock(), lambda: allowed[0])
+                    self.root.run_idle()
+                    self.assertEqual(len(pending), 1)
+                    run_next()
+                    busy = ui.translate(ui._UPDATE_NETWORK_BUSY, "en-US")
+                    self.assertEqual(observed, {
+                        "cancelled": True, "locked": True,
+                        "download": (busy, 0, True), "check": (busy, 1, True),
+                    })
+                    show.assert_not_called()
+                    self.assertFalse(ui._UPDATE_NETWORK_LOCK.locked())
+                    self.assertFalse(self.root.timers)
+                    self.assertFalse(pending)
+                    self.service.download.assert_not_called()
+                    self.service.install.assert_not_called()
+
+                    # A new explicit check is required after the cancelled worker exits.
+                    self.service.check.side_effect = None
+                    window = self.windows[-1]
+                    self.button("Check selected package").invoke()
+                    run_next()
+                    window.tick()
+                    self.assertEqual(self.service.check.call_count, 2)
+                    self.assertEqual(self.button("Download").options["state"], "normal")
+                    self.service.download.assert_not_called()
+                    self.service.install.assert_not_called()
+                    show.assert_not_called()
+                    self.assertFalse(ui._UPDATE_NETWORK_LOCK.locked())
+                    self.assertFalse(pending)
+                    self.button("Cancel").invoke()
+                    cancel_startup()
+
     def test_startup_denied_and_cancelled_never_check(self):
         permission = Mock()
         self.startup(False, permission)

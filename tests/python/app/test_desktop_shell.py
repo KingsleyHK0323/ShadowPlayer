@@ -1153,6 +1153,48 @@ class DesktopShellGeometryTests(unittest.TestCase):
         for button in buttons.values():
             button.focus_set.assert_not_called()
 
+    def test_sidebar_keypad_navigation_respects_focus_and_modifiers(self):
+        # OpenAI-Codex_SourceCode05: keypad navigation must not invoke pages.
+        for system, lock in (("x11", 0x0010), ("win32", 0x0008)):
+            with self.subTest(system=system):
+                shell = self._sidebar_keyboard_fixture(system)
+                buttons = shell.nav_buttons
+                buttons["monitor"].instate.return_value = True
+                buttons["imitate"].winfo_viewable.return_value = False
+                for source, key, expected in (
+                    ("home", "KP_Down", "teach"),
+                    ("teach", "KP_Up", "home"),
+                    ("teach", "KP_Home", "home"),
+                    ("home", "KP_End", "learning_data"),
+                    ("home", "KP_Up", None),
+                ):
+                    for button in buttons.values():
+                        button.focus_set.reset_mock()
+                    shell.root.focus_get.return_value = buttons[source]
+                    event = SimpleNamespace(widget=buttons[source], keysym=key, state=lock)
+                    self.assertEqual(shell._move_navigation_focus(event), "break")
+                    for page, button in buttons.items():
+                        if page == expected:
+                            button.focus_set.assert_called_once_with()
+                        else:
+                            button.focus_set.assert_not_called()
+                        button.invoke.assert_not_called()
+                    self.assertEqual(shell._active, "home")
+
+                source = buttons["home"]
+                shell.root.focus_get.return_value = source
+                for key, state in (("KP_Down", 0x0001), ("KP_End", 0x0004),
+                                   ("KP_8", 0), ("Tab", 0), ("Escape", 0)):
+                    self.assertIsNone(shell._move_navigation_focus(
+                        SimpleNamespace(widget=source, keysym=key, state=state),
+                    ))
+                shell.root.focus_get.return_value = None
+                self.assertIsNone(shell._move_navigation_focus(
+                    SimpleNamespace(widget=source, keysym="KP_Down", state=0),
+                ))
+                for button in buttons.values():
+                    button.invoke.assert_not_called()
+
     def test_sidebar_keys_distinguish_platform_lock_bits_from_modifiers(self):
         for windowing_system, lock_states, rejected_states in (
             ("win32", (0x0008, 0x000A, 0x0020, 0x002A), (0x0010, 0x000B, 0x20008)),

@@ -2368,6 +2368,21 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                     elif state["phase_steps"] > 15_000:
                         raise _CheckFailure("TEACH", "ROUND_DID_NOT_TRAIN", sys._getframe().f_lineno)
                 elif phase == "first_imitate_start":
+                    # OpenAI-Codex_SourceCode05: Home should offer the ready model without starting it.
+                    from verify_shell_common import visible_home_primary_action
+                    home_nav = _button(root, "Home", "TEACH", "HOME_NAV")
+                    home_nav.invoke()
+                    root.update_idletasks()
+                    _require_active_navigation(root, "Home", "TEACH", "HOME_PAGE")
+                    try:
+                        home_action = visible_home_primary_action(root, "Open Imitate")
+                    except AssertionError:
+                        raise _CheckFailure("TEACH", "HOME_READY_ACTION_NOT_UNIQUE", sys._getframe().f_lineno) from None
+                    _check(home_action.winfo_toplevel() is root and home_action.instate(("!disabled",)),
+                           "TEACH", "HOME_READY_ACTION_UNAVAILABLE")
+                    teach_nav = _button(root, "Teach", "TEACH", "TEACH_NAV")
+                    teach_nav.invoke()
+                    root.update_idletasks()
                     _begin_imitation(root, "IMITATE")
                     state["phase"] = "first_imitate_wait"
                 elif phase == "first_imitate_wait":

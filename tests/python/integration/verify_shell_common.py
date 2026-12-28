@@ -230,6 +230,20 @@ def _caption_matches(visible, expected):
     return offset == len(expected)
 
 
+# OpenAI-Codex_SourceCode05: inspect only the mapped Home primary action.
+def visible_home_primary_action(root, label):
+    from shadowplayer_worker.app import display_language
+
+    expected = display_language.text(label, display_language.current())
+    matches = [widget for widget in widgets(root)
+               if widget.winfo_class() == "TButton" and widget.winfo_toplevel() is root
+               and widget.winfo_viewable() == 1 and str(widget.cget("style")) == "Accent.TButton"
+               and _caption_matches(displayed_text(widget), expected)]
+    if len(matches) != 1 or not matches[0].instate(("!disabled",)):
+        raise AssertionError("Home primary action is missing, ambiguous or disabled")
+    return matches[0]
+
+
 def button(parent, label, *, direct=False, allow_wrap=False):
     children = parent.winfo_children() if direct else widgets(parent)
     matches = [
@@ -1010,6 +1024,14 @@ def _check_empty_state_actions(root, labels, *, check_skip=None):
         require_page(page, "NAVIGATION")
 
     root.focus_force()  # Only the hosted test's own Tk window.
+    # OpenAI-Codex_SourceCode05: the empty Home action must remain the Teach entry.
+    activate("home")
+    try:
+        home_action = visible_home_primary_action(root, "Try Signal Catch")
+    except AssertionError:
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "HOME_INITIAL_ACTION_NOT_UNIQUE", root) from None
+    if home_action.winfo_toplevel() is not root or not home_action.instate(("!disabled",)):
+        raise ShellCheckFailure("SHELL_EMPTY_STATE", "HOME_INITIAL_ACTION_UNAVAILABLE", root)
     activate("ai_assist")
     if check_skip is not None:
         check_skip("ai_assist")

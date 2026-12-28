@@ -50,7 +50,7 @@ _CALLBACKS = (
     "set_bar_measurement_form", "update_bar_measurement_controls", "clear_bar_measurement",
     "cancel_bar_measurement_gesture", "apply_bar_measurement_rectangle",
     "sample_current_bar", "confirm_bar_colors_and_calibrate", "measure_current_bar",
-    "poll_preview", "pause_monitoring", "stop_monitoring", "discard_preview_results",
+    "update_preview_display_size", "poll_preview", "pause_monitoring", "stop_monitoring", "discard_preview_results",
     "confirm_monitor_window", "allow", "handle_focus_loss", "clear",
     "optional_mask_scope_ready", "update_ai_scope_summary", "update_ai_buttons", "update_export_button",
     "vision_review_image_problem", "update_vision_review_guidance", "monitor_vision_consent_is_visible",
@@ -112,6 +112,7 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             frame_timestamp="synthetic", frame=self.image(16, (OLD_MASK,)), vision_masks=[OLD_MASK],
             preview_running=True, preview_generation=1, preview_stop_event=Event(),
             preview_lock=Lock(), preview_results=Queue(), preview_poll_loop=Mock(), Empty=Empty,
+            preview_display_size=[None], preview_thumbnails={}, preview_poll_active=False,
             ui_test_screen2=False, monotonic=lambda: 10.0, datetime=datetime,
             Image=Image, ImageTk=SimpleNamespace(PhotoImage=preview_photo), tk=tk,
             ProviderConfig=ProviderConfig, discard_dimension_mismatch=discard_dimension_mismatch,
@@ -255,6 +256,20 @@ class MonitorReviewSequenceTests(unittest.TestCase):
             retained = scope_preview.apply_exclusion_masks(frame, masks)
         self.addCleanup(retained.close)
         return retained
+
+    def test_preview_render_rechecks_generation_after_idle(self):
+        # OpenAI-Codex_SourceCode01: an idle callback may stop the preview.
+        app = self.app
+        app["preview_running"] = True
+        generation = app["preview_generation"]
+        app["canvas"].reset_mock()
+        app["canvas"].update_idletasks.side_effect = lambda: app.update(
+            preview_generation=generation + 1,
+        )
+        app["ImageTk"] = SimpleNamespace(PhotoImage=Mock())
+        app["show"](preview_frame=app["frame"], preview_token=generation)
+        app["canvas"].delete.assert_not_called()
+        app["ImageTk"].PhotoImage.assert_not_called()
 
     def deliver_preview(self, filled):
         app = self.app
@@ -849,3 +864,61 @@ class MonitorReviewSequenceTests(unittest.TestCase):
         self.assertIsNone(app["bar_measurement_state"].measurement)
         self.assert_button("bar_measure_button", "disabled")
         app["api"].render.assert_called_once()
+
+
+class PreviewCadenceTests(unittest.TestCase):
+    """Exercise capture pacing with a synthetic clock and interruptible event."""
+
+    class Event:
+        def __init__(self, now, advances=(), *, cancel_on_wait=False):
+            self.now = now
+            self.advances = iter(advances)
+            self.cancel_on_wait = cancel_on_wait
+            self.stopped = False
+            self.waits = []
+
+        def is_set(self):
+            return self.stopped
+
+        def wait(self, seconds):
+            self.waits.append(seconds)
+            if self.cancel_on_wait:
+                self.stopped = True
+                return True
+            self.now += next(self.advances)
+            return False
+
+    def test_early_wakeups_wait_for_the_remaining_interval(self):
+        event = self.Event(10.125, (0.03125, 0.0625, 0.03125))
+        self.assertTrue(scope_preview._wait_preview_cadence(event, 10.0, lambda: event.now))
+        self.assertEqual(event.waits, [0.125, 0.09375, 0.03125])
+        self.assertEqual(event.now, 10.25)
+
+    def test_processing_over_budget_never_catches_up(self):
+        event = self.Event(11.0)
+        self.assertTrue(scope_preview._wait_preview_cadence(event, 10.0, lambda: event.now))
+        self.assertEqual(event.waits, [])
+        event.advances = iter((0.25,))
+        self.assertTrue(scope_preview._wait_preview_cadence(event, 11.0, lambda: event.now))
+        self.assertEqual(event.waits, [0.25])
+
+    def test_cancel_before_or_during_wait_never_allows_another_capture(self):
+        for already_stopped in (False, True):
+            with self.subTest(already_stopped=already_stopped):
+                event = self.Event(10.0, cancel_on_wait=True)
+                event.stopped = already_stopped
+                self.assertFalse(scope_preview._wait_preview_cadence(
+                    event, 10.0, lambda: event.now,
+                ))
+                self.assertEqual(event.waits, [] if already_stopped else [0.25])
+
+    def test_invalid_or_nonadvancing_clock_fails_closed(self):
+        for captured, now, advances in (
+            (float("nan"), 10.0, ()), (10.0, float("inf"), ()),
+            (10.0, 9.0, ()), (10.0, 10.0, (0.0,)),
+            (10.0, 10.125, (-0.25,)),
+        ):
+            with self.subTest(captured=captured, now=now, advances=advances):
+                event = self.Event(now, advances)
+                with self.assertRaises(ValueError):
+                    scope_preview._wait_preview_cadence(event, captured, lambda: event.now)

@@ -76,6 +76,26 @@ class FrameGridNativeTests(unittest.TestCase):
         self.assertEqual(delta, bytes((0, 255, 10, 128)))
         self.assertEqual(visible, bytes((255, 0, 255, 255)))
 
+    # OpenAI-Codex_SourceCode04: Uniform and mixed visibility retain strict validation.
+    def test_visibility_accepts_only_binary_bytes(self):
+        library = fake_library()
+        delta = bytes((0, 10, 11, 255))
+        with patch.object(native, "_native_library", return_value=(library, library.sp_grid_count_v1)):
+            for visible, expected in (
+                (b"\xff" * 4, ((4, 2, 276),)),
+                (bytes((255, 0, 255, 0)), ((2, 1, 11),)),
+                (b"\x00" * 4, ((0, 0, 0),)),
+            ):
+                with self.subTest(visible=visible):
+                    self.assertEqual(native.grid_counts(delta, visible, 4, 1, 1, 1, 10), expected)
+
+        with patch.object(native, "_native_library") as load:
+            for visible in (bytes((255, 255, 1, 255)), bytes((0, 0, 254, 0)),
+                            bytes((0, 255, 0, 128))):
+                with self.subTest(visible=visible), self.assertRaises(native.NativeGridError):
+                    native.grid_counts(delta, visible, 4, 1, 1, 1, 10)
+            load.assert_not_called()
+
     def test_grid_values_include_all_visible_intensities(self):
         library = fake_library()
         with patch.object(native, "_native_library", return_value=(library, library.sp_grid_count_v1)):

@@ -1379,6 +1379,7 @@ class EmptyStateActionTests(unittest.TestCase):
             PlayStyle=PlayStyle, MAX_TEACH_ROUND_REVISION=MAX_REVISION,
             teach_round_active=False, teach_round_busy=False, teach_round_serial=0, teach_round_revision=0,
             root=root, tk=tk, frame_search_shutdown=False, frame_search_page_revision=0,
+            refresh_home_primary_action=Mock(),
             close_confirmation_active=[False], numeric_selection_epoch=[0],
             _schedule_training_guide_focus=scope_preview._schedule_training_guide_focus,
             teach_controller=SimpleNamespace(start_supplement=Mock()),

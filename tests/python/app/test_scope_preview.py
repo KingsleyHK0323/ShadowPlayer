@@ -4071,6 +4071,7 @@ class ScopeTests(unittest.TestCase):
             imitation_strategy=strategy, temporal_policy=None, temporal_runtime_policy=None, practice_window=None,
             language=display_language, shell_text=shell_text, home_step_hint=home_hint,
             home_learning_intro=home_intro, home_step_guidance=home_steps, home_step_hint_label=object(),
+            refresh_home_primary_action=Mock(),
             learning_summary=learning_summary, learning_open_teach_button=Mock(),
             learning_quality_label=object(), learning_quality_summary=Mock(),
             model_source=None, format_quality_summary=Mock(return_value=""), workspace_panel=None,
@@ -5966,6 +5967,171 @@ class ScopeTests(unittest.TestCase):
         root.focus_displayof.side_effect = RuntimeError("closed window")
         self.assertIs(can_present(), False)
 
+    def test_home_learning_routes_are_navigation_only_and_revalidated(self):
+        # OpenAI-Codex_SourceCode05: exercise the actual route and click callback without Tk.
+        from shadowplayer_worker.app import display_language
+        from types import SimpleNamespace
+
+        source = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(source.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = {"home_learning_route", "follow_home_learning_guide", "refresh_home_primary_action",
+                 "training_guide_focus_target", "follow_training_guide"}
+        callbacks = [node for node in main.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        self.assertEqual({node.name for node in callbacks}, names)
+        guide, button, text = Mock(), Mock(), Mock()
+        strategy = SimpleNamespace(get=lambda: "PlayStyle")
+        env = dict(vars(scope_module), active_page="home", home_current_section=["overview"],
+                   home_action_route=[None], imitation_strategy=strategy, temporal_runtime_policy=None, pending_teach_outcome=None,
+                   model=SimpleNamespace(sample_count=0, ready=False), home_monitor_button=button,
+                   home_primary_action_text=text, follow_training_guide=guide, root=SimpleNamespace(),
+                   _untrained_playstyle_at_capacity=scope_module._untrained_playstyle_at_capacity,
+                   temporal_strategy_button=object(), playstyle_strategy_button=object(),
+                   learning_content="workspace", learning_tabs=SimpleNamespace(select=lambda: "workspace"),
+                   learning_load_button=object(), review_tree=Mock())
+        exec(compile(ast.Module(body=callbacks, type_ignores=[]), str(source), "exec"), env)
+        # Keep the real guide for stale-request checks and the spy for button navigation.
+        real_guide = env["follow_training_guide"]
+        env["follow_training_guide"] = guide
+        translations = {
+            "Try Signal Catch": ("Try Signal Catch", "Try Signal Catch", "試玩 Signal Catch", "試玩 Signal Catch", "试用 Signal Catch"),
+            "Open Teach": ("Open Teach", "Open Teach", "開啟示範教學", "開啟示範教學", "打开示范教学"),
+            "Open Imitate": ("Open Imitate", "Open Imitate", "開啟模仿", "開啟模仿", "打开模仿"),
+            "Open Learning data": ("Open Learning data", "Open Learning data", "開啟學習資料", "開啟學習資料", "打开学习数据"),
+        }
+        cases = (
+            (0, False, False, "PlayStyle", False, "Try Signal Catch", "teach", None),
+            (11, False, False, "PlayStyle", False, "Open Teach", "teach", None),
+            (11, False, True, "PlayStyle", False, "Open Teach", "teach", None),
+            (scope_module.PlayStyle.CAPACITY, False, False, "PlayStyle", False,
+             "Open Learning data", "learning_data", "review_examples"),
+            (12, True, False, "PlayStyle", False, "Open Imitate", "imitate", "imitate_strategy"),
+            (12, True, False, "Temporal", False, "Open Learning data", "learning_data", "load_model"),
+            (12, True, False, "Temporal", True, "Open Imitate", "imitate", "imitate_strategy"),
+            (0, False, False, "PlayStyle", False, "Try Signal Catch", "teach", None),
+        )
+        for count, ready, pending, selected, temporal_ready, label, page, intent in cases:
+            with self.subTest(count=count, pending=pending, selected=selected, temporal_ready=temporal_ready):
+                env.update(model=SimpleNamespace(sample_count=count, ready=ready),
+                           pending_teach_outcome=object() if pending else None,
+                           temporal_runtime_policy=object() if temporal_ready else None)
+                strategy.get = lambda: selected
+                guide.reset_mock()
+                env["refresh_home_primary_action"]()
+                text.set.assert_called_with(label)
+                for code, expected in zip(("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"), translations[label], strict=True):
+                    self.assertEqual(display_language.text(label, code), expected)
+                guide.assert_not_called()
+                button.configure.call_args.kwargs["command"]()
+                if intent is None:
+                    guide.assert_called_once_with("home", page)
+                else:
+                    guide.assert_called_once_with("home", page, guide_intent=intent)
+                self.assertEqual(strategy.get(), selected)
+        guide.reset_mock()
+        env["model"] = SimpleNamespace(sample_count=12, ready=True)
+        env["follow_home_learning_guide"]()
+        guide.assert_not_called()
+        text.set.assert_called_with("Open Imitate")
+        env.update(model=SimpleNamespace(sample_count=0, ready=False))
+        env["refresh_home_primary_action"]()
+        env["home_current_section"][0] = "learning"
+        guide.reset_mock()
+        env["follow_home_learning_guide"]()
+        guide.assert_not_called()
+        env["home_current_section"][0] = "overview"
+        real_guide("home", "learning_data", guide_intent="review_examples")
+        self.assertEqual(env["root"]._shadowplayer_guide_outcome, "NOT_CURRENT")
+        self.assertIs(env["training_guide_focus_target"]("imitate", source_page="home", intent="imitate_strategy"),
+                      env["playstyle_strategy_button"])
+        self.assertIs(env["training_guide_focus_target"]("learning_data", source_page="home", intent="load_model"),
+                      env["learning_load_button"])
+
+    def test_home_explicit_guide_revalidates_focus_without_invoking_controls(self):
+        # OpenAI-Codex_SourceCode05: exercise the real handoff with synthetic Tk ownership.
+        import tkinter as tk
+        from types import SimpleNamespace
+
+        source = Path(scope_module.__file__)
+        main = next(node for node in ast.parse(source.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        names = {"home_learning_route", "training_guide_focus_target", "follow_training_guide"}
+        callbacks = [node for node in main.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        self.assertEqual({node.name for node in callbacks}, names)
+        root = Mock(name="root")
+        root.winfo_viewable.return_value = 1
+        root.grab_current.return_value = None
+        root.tk.splitlist.return_value = (str(root),)
+        nav, toggle, source_focus = Mock(), Mock(), Mock()
+        for control in (nav, toggle, source_focus):
+            control.winfo_toplevel.return_value = root
+            control.winfo_viewable.return_value = 1
+        controls = {}
+        for name, kind in (("review", "Treeview"), ("load", "TButton"), ("strategy", "TRadiobutton")):
+            control = Mock()
+            control.winfo_toplevel.return_value = root
+            control.winfo_exists.return_value = 1
+            control.winfo_class.return_value = kind
+            control.instate.return_value = True
+            control.get_children.return_value = ("row",)
+            controls[name] = control
+        viewport, schedule, policy_reveal = Mock(), Mock(), Mock()
+        shell = SimpleNamespace(nav_buttons={}, _nav_toggle=toggle, _nav_visible=True,
+                                _scroll_pages={}, page_frames={}, _reveal_content_target=Mock(return_value=True))
+        env = dict(vars(scope_module), root=root, tk=tk, desktop_shell=shell,
+                   frame_search_shutdown=False, close_confirmation_active=[False], numeric_selection_epoch=[0],
+                   _schedule_training_guide_focus=schedule, reveal_source_policy_focus=policy_reveal,
+                   _untrained_playstyle_at_capacity=scope_module._untrained_playstyle_at_capacity,
+                   teach_round_active=False, teach_round_busy=False, teach_round_revision=1, teach_round_serial=1,
+                   comparison_busy=False, export_operation_active=[False], learning_zip_load_active=[False],
+                   learning_tabs=Mock(), learning_content="workspace", review_examples=object(),
+                   review_tree=controls["review"], learning_load_button=controls["load"],
+                   playstyle_strategy_button=controls["strategy"], temporal_strategy_button=Mock(),
+                   language=SimpleNamespace(current=lambda: "en-US"), temporal_runtime_policy=None)
+        env["learning_tabs"].select.return_value = "workspace"
+        exec(compile(ast.Module(body=callbacks, type_ignores=[]), str(source), "exec"), env)
+        for count, ready, selected, page, intent, target in (
+            (scope_module.PlayStyle.CAPACITY, False, "PlayStyle", "learning_data", "review_examples", "review"),
+            (12, True, "Temporal", "learning_data", "load_model", "load"),
+            (12, True, "PlayStyle", "imitate", "imitate_strategy", "strategy"),
+        ):
+            with self.subTest(intent=intent):
+                schedule.reset_mock()
+                viewport.reset_mock()
+                policy_reveal.reset_mock()
+                shell.nav_buttons = {page: nav}
+                shell._scroll_pages = {page: viewport}
+                shell.page_frames = {page: object()}
+                env.update(active_page="home", frame_search_page_revision=4,
+                           model=SimpleNamespace(sample_count=count, ready=ready),
+                           pending_teach_outcome=None, imitation_strategy=SimpleNamespace(get=lambda: selected))
+                root.focus_displayof.return_value = source_focus
+                root.grab_current.return_value = None
+
+                def navigate():
+                    env.update(active_page=page, frame_search_page_revision=5)
+                    root.focus_displayof.return_value = nav
+
+                env["follow_training_guide"]("home", page, navigate=navigate, guide_intent=intent)
+                schedule.assert_called_once()
+                args, kwargs = schedule.call_args
+                self.assertIs(args[1], controls[target])
+                self.assertTrue(kwargs["is_current"]())
+                kwargs["reveal"](controls[target], current=lambda: True)
+                if intent == "review_examples":
+                    shell._reveal_content_target.assert_called()
+                else:
+                    viewport.reveal.assert_called_once_with(controls[target])
+                if intent == "imitate_strategy":
+                    policy_reveal.assert_called_once_with(None, focused=controls[target])
+                env["pending_teach_outcome"] = object()
+                self.assertFalse(kwargs["is_current"]())
+                env["pending_teach_outcome"] = None
+                root.grab_current.return_value = object()
+                self.assertFalse(kwargs["is_current"]())
+                controls[target].invoke.assert_not_called()
+                controls[target].focus_set.assert_not_called()
+
     def test_home_primary_action_relocalizes_between_sections_while_mapped(self):
         # OpenAI-Codex_SourceCode05
         from shadowplayer_worker.app import display_language
@@ -5984,7 +6150,9 @@ class ScopeTests(unittest.TestCase):
         button, action_text, navigate, follow_guide = Mock(), Mock(), Mock(), Mock()
         env = dict(
             home_monitor_button=button, home_primary_action_text=action_text, show_page=navigate,
-            follow_training_guide=follow_guide,
+            follow_training_guide=follow_guide, home_current_section=["overview"],
+            refresh_home_primary_action=lambda: (action_text.set("Try Signal Catch"),
+                                                 button.configure(command=lambda: follow_guide("home", "teach"))),
             home_section_heading=Mock(), home_section_copy=Mock(), home_section_buttons={},
             home_capability_card=Mock(), home_learning_card=Mock(),
         )
@@ -9535,7 +9703,7 @@ class ScopeTests(unittest.TestCase):
         self.assertIn("screen_review_result_tree.delete", poll_text)
         self.assertNotIn("_render_screen_review_snapshot", poll_text)
         self.assertNotIn("review_screen_frame_once", poll_text)
-        self.assertLess(poll_text.index("screen_review_result_tree.delete"), poll_text.index("show()"))
+        self.assertLess(poll_text.index("screen_review_result_tree.delete"), poll_text.index("show(preview_render=preview_render, preview_frame=image, preview_token=expected_generation)"))
         self.assertNotIn("screen_review_snapshots.clear", poll_text)
         self.assertNotIn("selection_set", poll_text)
 
@@ -13060,6 +13228,7 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
         clearing = start_text.index("No current measurement. Preview is starting")
         worker_start = start_text.index("Thread(target=monitor_frames")
         self.assertLess(clearing, worker_start)
+        self.assertLess(start_text.index("update_preview_display_size()"), worker_start)
         self.assertIn("Preview did not start. The previous measurement was cleared", start_text)
 
         node = nodes["start_monitoring"]
@@ -13089,6 +13258,8 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
     one_direction_action_panel = None
     digit_strip_panel = FakeDigitPanel(events)
     preview_lock = Lock()
+    preview_display_size = TrackedDisplaySize([None])
+    canvas = SimpleNamespace(winfo_width=lambda: 328, winfo_height=lambda: 188)
     bar_measurement_generation = 0
     bar_measurement_state = SimpleNamespace(clear_current_values=lambda: None)
     bar_roles_confirmed = FakeVar(True)
@@ -13102,12 +13273,14 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
     update_monitor_buttons = lambda: None
 
     def inspect_values():
-        return bar_sample_text, bar_measurement_status, status, preview_running, events
+        return (bar_sample_text, bar_measurement_status, status, preview_running,
+                events, preview_display_size[0])
 
 """
         source = (
             "def _factory():\n" + declarations + "\n"
-            + setup + textwrap.indent(ast.unparse(node), "    ") + "\n"
+            + setup + textwrap.indent(ast.unparse(nodes["update_preview_display_size"]), "    ") + "\n"
+            + textwrap.indent(ast.unparse(node), "    ") + "\n"
             + "    return start_monitoring, inspect_values\n"
         )
 
@@ -13119,6 +13292,12 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
             def set(self, value):
                 self.value = value
                 self.values.append(value)
+
+        class TrackedDisplaySize(list):
+            # OpenAI-Codex_SourceCode01: Record the real size update before thread creation.
+            def __setitem__(self, index, value):
+                events.append("display-size-updated")
+                super().__setitem__(index, value)
 
         class FailingThread:
             def __init__(self, **_kwargs):
@@ -13139,6 +13318,7 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
             events.append("frame-search-cleared")
 
         namespace = {
+            "TrackedDisplaySize": TrackedDisplaySize,
             "FakeVar": FakeVar,
             "FakeDigitPanel": FakeDigitPanel,
             "event_log": events,
@@ -13152,15 +13332,18 @@ class BarMeasurementCallbackSafetyTests(unittest.TestCase):
         exec(source, namespace)
         run, inspect_values = namespace["_factory"]()
         run()
-        sample_text, measurement_status, status, preview_running, events = inspect_values()
+        (sample_text, measurement_status, status, preview_running,
+         events, display_size) = inspect_values()
         self.assertFalse(preview_running)
+        self.assertEqual(display_size, (320, 180))
         self.assertIn("Starting preview", sample_text.values[0])
         self.assertIn("No current measurement", measurement_status.values[0])
         self.assertIn("previous measurement was cleared", measurement_status.values[-1])
         self.assertNotIn("Old reading", " ".join(measurement_status.values))
         self.assertIn("could not start", status.values[-1])
         self.assertEqual(events, [
-            "digit-frame-changed", "frame-search-cleared", "thread-created", "thread-start",
+            "digit-frame-changed", "frame-search-cleared", "display-size-updated",
+            "thread-created", "thread-start",
         ])
 
         clear_text = ast.unparse(nodes["clear_bar_measurement"])
@@ -16109,6 +16292,64 @@ class RetainedSignalWorkerTests(unittest.TestCase):
         for locale in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
             for key in ("loading", "failed"):
                 self.assertTrue(scope_module._signal_analysis_text(key, locale))
+
+
+class PreviewThumbnailOwnershipTests(unittest.TestCase):
+    # OpenAI-Codex_SourceCode01: exercise display copies without a Tk window.
+    def test_thumbnail_preserves_capture_and_fits_viewport(self):
+        from PIL import Image
+
+        with Image.new("RGB", (800, 400), "red") as frame:
+            thumbnail = scope_module._make_preview_thumbnail(frame, (320, 180))
+            try:
+                self.assertEqual(thumbnail.size, (320, 160))
+                self.assertEqual(frame.size, (800, 400))
+                self.assertEqual(frame.getpixel((0, 0)), (255, 0, 0))
+            finally:
+                thumbnail.close()
+
+    def test_replaced_stale_and_failed_entries_close_both_images(self):
+        results, lock, stop, thumbnails = Queue(maxsize=1), Lock(), Event(), {}
+
+        def publish(token, current):
+            image, thumbnail = Mock(), Mock()
+            accepted = publish_preview_entry(
+                results, lock, (token, image, object(), None), stop, lambda: current,
+                thumbnails=thumbnails, thumbnail=(thumbnail, (320, 180)),
+            )
+            return accepted, image, thumbnail
+
+        _, old, old_thumbnail = publish(1, 1)
+        _, current, current_thumbnail = publish(2, 2)
+        accepted, stale, stale_thumbnail = publish(1, 2)
+        self.assertFalse(accepted)
+        for image in (old, old_thumbnail, stale, stale_thumbnail):
+            image.close.assert_called_once_with()
+        self.assertTrue(publish_preview_failure(
+            results, lock, 2, stop, "failure", lambda: 2, thumbnails=thumbnails,
+        ))
+        current.close.assert_called_once_with()
+        current_thumbnail.close.assert_called_once_with()
+        self.assertEqual(thumbnails, {})
+        self.assertEqual(results.get_nowait(), (2, None, None, "failure"))
+
+    def test_preview_worker_prepares_thumbnail_and_ui_closes_it(self):
+        tree = ast.parse(inspect.getsource(scope_module.main))
+        functions = {node.name: node for node in ast.walk(tree)
+                     if isinstance(node, ast.FunctionDef)}
+        worker = ast.unparse(functions["monitor_frames"])
+        poll = ast.unparse(functions["poll_preview"])
+        show = ast.unparse(functions["show"])
+        self.assertIn("_make_preview_thumbnail(image, display_size)", worker)
+        self.assertNotIn("ImageTk.", worker)
+        self.assertIn("_close_preview_thumbnail(preview_render)", poll)
+        self.assertIn("show(preview_render=preview_render, preview_frame=image, preview_token=expected_generation)", poll)
+        self.assertIn("if preview_poll_active", poll)
+        self.assertIn("preview_poll_active = False", poll)
+        self.assertLess(show.index("canvas.update_idletasks()"), show.index("preview_token != preview_generation"))
+        self.assertLess(show.index("preview_token != preview_generation"), show.index("canvas.delete"))
+        self.assertIn("frame is preview_frame", show)
+        self.assertIn("preview_render[1] == display_size", show)
 
 
 if __name__ == "__main__":

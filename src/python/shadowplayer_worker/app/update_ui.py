@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from queue import Empty, Queue
 from subprocess import TimeoutExpired
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 from . import display_language
 from .update_service import UpdateCancellation, UpdateCheckResult, UpdateConnectionError, UpdateService
@@ -12,7 +12,29 @@ from .update_service import UpdateCancellation, UpdateCheckResult, UpdateConnect
 _NATIVE_CHECK = UpdateService.check
 _NATIVE_CHECK_RESULT = UpdateService.check_result
 
+# Serialize startup checks and manual transfers across update dialogs. OpenAI-Codex_SourceCode02
+class _UpdateNetworkBusy(RuntimeError):
+    """Another update check or download is still running."""
+
+
+_UPDATE_NETWORK_LOCK = Lock()
+
+
+def _run_update_network(cancelled, operation):
+    if not _UPDATE_NETWORK_LOCK.acquire(blocking=False):
+        raise _UpdateNetworkBusy()
+    try:
+        if cancelled.is_set():
+            raise RuntimeError("The update operation was canceled.")
+        return operation()
+    finally:
+        _UPDATE_NETWORK_LOCK.release()
+
+
 # Only the service's transport classification selects these messages. OpenAI-Codex_SourceCode02
+_UPDATE_NETWORK_BUSY = (
+    "Another update operation is running. Wait for it to finish, then select Check selected package."
+)
 _CHECK_CONNECTION_FAILED = (
     "A connection problem prevented the update check. Check your connection, then select Check selected package again."
 )
@@ -42,6 +64,12 @@ _OFFER_DETAILS = (
 
 # Each row is en-US, en-GB, zh-HK, zh-TW, zh-CN.
 MESSAGES = {
+    _UPDATE_NETWORK_BUSY: (
+        _UPDATE_NETWORK_BUSY,
+        _UPDATE_NETWORK_BUSY,
+        "另一項更新作業正在進行。請等候完成後選擇「檢查所選套件」。",
+        "另一項更新作業正在執行。請等待完成後選擇「檢查所選套件」。",
+        "另一项更新操作正在进行。请等待完成后选择“检查所选软件包”。"),
     "Software updates": ("Software updates", "Software updates", "軟件更新", "軟體更新", "软件更新"),
     "Update available. Choose the package format you use.": (
         "Update available. Choose the package format you use.",
@@ -618,7 +646,10 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
             if cancelled.is_set() or start_failed.is_set():
                 return
             try:
-                value = function()
+                value = (_run_update_network(cancelled, function)
+                         if operation in ("check", "download") else function())
+            except _UpdateNetworkBusy:
+                result = (operation, generation, False, "busy")
             except UpdateConnectionError:
                 category = "connection" if operation in ("check", "download") else None
                 result = (operation, generation, False, category)
@@ -737,7 +768,9 @@ def open_update_dialog(parent, *, current_version, platform, channel, language=N
                 schedule(poll, delay=100)
                 return
             if not ok:
-                if operation == "check":
+                if value == "busy" and operation in ("check", "download"):
+                    reset_for_recheck(_UPDATE_NETWORK_BUSY)
+                elif operation == "check":
                     check_failed(connection=value == "connection")
                 elif operation == "download":
                     download_failed(connection=value == "connection")
@@ -1127,8 +1160,11 @@ def check_on_startup(parent, *, current_version, platform, channel, permission,
         if cancelled.is_set():
             return
         try:
-            offer = service.check(current_version, platform=platform, channel=channel,
-                                  kind=kind, consent=True, cancel=cancelled)
+            offer = _run_update_network(
+                cancelled, lambda: service.check(
+                    current_version, platform=platform, channel=channel,
+                    kind=kind, consent=True, cancel=cancelled),
+            )
         except Exception:
             offer = None  # Startup failures remain quiet.
         if not cancelled.is_set():

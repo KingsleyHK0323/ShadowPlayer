@@ -1169,9 +1169,16 @@ def summarize_frame_changes(
     try:
         after = _summary_visible_rgb(current, masks)
         difference = ImageChops.difference(before, after)
+        # OpenAI-Codex_SourceCode04: Release owned images once their output exists.
+        before.close()
+        before = None
+        after.close()
+        after = None
         red, green, blue = difference.split()
         red_green = None
         try:
+            difference.close()
+            difference = None
             red_green = ImageChops.lighter(red, green)
             max_channel_difference = ImageChops.lighter(red_green, blue)
         finally:
@@ -1180,8 +1187,9 @@ def summarize_frame_changes(
             blue.close()
             if red_green is not None:
                 red_green.close()
-        visible_mask = _pillow_image_module().new("L", (width, height), 255)
+        # OpenAI-Codex_SourceCode04: Allocate a Pillow mask only when needed.
         if masks:
+            visible_mask = _pillow_image_module().new("L", (width, height), 255)
             from PIL import ImageDraw
 
             draw = ImageDraw.Draw(visible_mask)
@@ -1191,11 +1199,14 @@ def summarize_frame_changes(
         native_counts = None
         if frame_grid_native.native_available():
             native_counts = frame_grid_native.grid_counts(
-                max_channel_difference.tobytes(), visible_mask.tobytes(),
+                max_channel_difference.tobytes(),
+                visible_mask.tobytes() if visible_mask is not None else b"\xff" * (width * height),
                 width, height, rows, columns, threshold,
             )
         elif getattr(sys, "frozen", False):
             raise frame_grid_native.NativeGridError("The native frame grid is unavailable")
+        if native_counts is None and visible_mask is None:
+            visible_mask = _pillow_image_module().new("L", (width, height), 255)
         if native_counts is not None:
             areas = _grid_visible_areas(width, height, rows, columns, masks)
             if sum(areas) != visible_pixels:

@@ -4,6 +4,7 @@ from copy import deepcopy
 import ast
 from pathlib import Path
 from queue import Empty
+from threading import Lock
 from types import SimpleNamespace
 import sys
 import tkinter as tk
@@ -328,6 +329,7 @@ class _UIHarness:
         # OpenAI-Codex_SourceCode05: capture the real signal cancellation closure.
         "cancel_signal_analysis",
         "invalidate_analysis",
+        "update_preview_display_size",
         "poll_preview",
         "pause_monitoring",
         "finish_ai_request",
@@ -388,6 +390,7 @@ class _UIHarness:
 
         self.base_globals = {
             "Empty": Empty,
+            "_close_preview_thumbnail": scope_preview_module._close_preview_thumbnail,
             "PreviewCaptureStamp": scope_preview_module.PreviewCaptureStamp,
             "ScopeMaskIntersectionError": scope_reading.ScopeMaskIntersectionError,
             "review_scope_reading_scene": scope_reading.review_scope_reading_scene,
@@ -423,7 +426,11 @@ class _UIHarness:
             "clear_location_preview": lambda: None,
             "bind_visual_alignment_frame": lambda: None,
             "note_local_change_frame_arrived": lambda: None,
-            "show": lambda: None,
+            "show": lambda **_kwargs: None,
+            "preview_lock": Lock(),
+            "preview_display_size": [None],
+            "preview_thumbnails": {},
+            "preview_poll_active": False,
             "preview_poll_loop": self.poll_loop,
             "preview_results": self.preview_results,
             "preview_generation": 12,
@@ -434,7 +441,8 @@ class _UIHarness:
             "visual_scope_revision": 0,
             "visual_scope_mode": "selected_window",
             "mask_mode": False,
-            "canvas": SimpleNamespace(winfo_viewable=lambda: 1),
+            "canvas": SimpleNamespace(winfo_viewable=lambda: 1,
+                                      winfo_width=lambda: 328, winfo_height=lambda: 188),
             "ai_config": self.config,
             "api": object(),
             "target": target,
@@ -605,6 +613,56 @@ class _UIHarness:
 
 class SceneHistoryCallbackTests(unittest.TestCase):
     """Targets real callbacks, opt-in isolation, stale work, and zero extra sends."""
+
+    def test_poll_preview_reentry_does_not_consume_a_second_frame(self):
+        # OpenAI-Codex_SourceCode01: idle rendering cannot reenter the poll.
+        harness = _UIHarness()
+        first, second = _Image("first"), _Image("second")
+        for image in (first, second):
+            harness.preview_results.put((
+                12, image, scope_preview_module.PreviewCaptureStamp("synthetic", 2000, 2.0), None,
+            ))
+        shown = []
+
+        thumbnails = [_Image("thumbnail-1"), _Image("thumbnail-2")]
+        for image, thumbnail in zip((first, second), thumbnails):
+            harness.state["preview_thumbnails"][id(image)] = (thumbnail, (320, 180))
+
+        def show(**kwargs):
+            self.assertIs(kwargs["preview_render"][0], thumbnails[len(shown)])
+            self.assertEqual(thumbnails[len(shown)].close_calls, 0)
+            shown.append(kwargs["preview_frame"])
+            self.assertTrue(harness.state["preview_poll_active"])
+            if len(shown) == 1:
+                harness.callbacks["poll_preview"](12)
+                self.assertEqual(len(harness.preview_results.items), 1)
+
+        harness.set_state(show=show)
+        harness.callbacks["poll_preview"](12)
+        self.assertEqual(shown, [first, second])
+        self.assertFalse(harness.state["preview_poll_active"])
+        self.assertIs(harness.state["frame"], second)
+        self.assertEqual([thumbnail.close_calls for thumbnail in thumbnails], [1, 1])
+        self.assertEqual(harness.state["preview_thumbnails"], {})
+
+    def test_poll_preview_releases_thumbnail_and_guard_on_render_error(self):
+        # OpenAI-Codex_SourceCode01: a failed render must not retain its thumbnail.
+        harness = _UIHarness()
+        image, thumbnail = _Image("frame"), _Image("thumbnail")
+        harness.state["preview_thumbnails"][id(image)] = (thumbnail, (320, 180))
+        harness.preview_results.put((
+            12, image, scope_preview_module.PreviewCaptureStamp("synthetic", 2000, 2.0), None,
+        ))
+
+        def fail_render(**_kwargs):
+            raise RuntimeError("synthetic render failure")
+
+        harness.set_state(show=fail_render)
+        with self.assertRaisesRegex(RuntimeError, "synthetic render failure"):
+            harness.callbacks["poll_preview"](12)
+        self.assertEqual(thumbnail.close_calls, 1)
+        self.assertFalse(harness.state["preview_poll_active"])
+        self.assertEqual(harness.state["preview_thumbnails"], {})
 
     def test_poll_preview_keeps_opted_in_baseline_for_the_next_confirmed_read(self):
         harness = _UIHarness()
@@ -967,6 +1025,76 @@ class SceneHistoryCallbackTests(unittest.TestCase):
         )
         self.assertLess(review_line, cancel_guard_line)
         self.assertLess(cancel_guard_line, worker_start_line)
+
+
+class PreviewCadenceWorkerTests(unittest.TestCase):
+    def test_worker_spaces_captures_after_render_and_publish_work(self):
+        # OpenAI-Codex_SourceCode01: Run the extracted worker with synthetic resources only.
+        source = Path(scope_preview_module.__file__).resolve().read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        worker = next(node for node in main.body
+                      if isinstance(node, ast.FunctionDef) and node.name == "monitor_frames")
+        now = [10.0]
+        starts, completions, waits, failures, images, thumbnails = [], [], [], [], [], []
+
+        class Stop:
+            stopped = False
+
+            def is_set(self):
+                return self.stopped
+
+            def wait(self, seconds):
+                waits.append(seconds)
+                now[0] += seconds
+                return self.stopped
+
+        stop = Stop()
+
+        def capture(_api, _target, _rect, _masks, *, on_captured):
+            starts.append(now[0])
+            now[0] += 0.0625
+            completions.append(now[0])
+            on_captured()
+            image = _Image("synthetic capture")
+            images.append(image)
+            return image
+
+        def thumbnail(_image, _size):
+            now[0] += 0.125
+            image = _Image("synthetic thumbnail")
+            thumbnails.append(image)
+            return image
+
+        def publish(entry, event, rendered):
+            now[0] += 0.0625
+            entry[1].close()
+            rendered[0].close()
+            if len(starts) == 2:
+                event.stopped = True
+
+        namespace = {
+            "api": object(), "preview_lock": Lock(), "preview_display_size": [(320, 180)],
+            "foreground_scope_is_current": lambda *_args: True,
+            "authorized_monitor_snapshot": capture, "monotonic": lambda: now[0],
+            "make_preview_capture_stamp": scope_preview_module.make_preview_capture_stamp,
+            "datetime": SimpleNamespace(now=lambda: SimpleNamespace(
+                astimezone=lambda: SimpleNamespace(isoformat=lambda **_kwargs: "synthetic"),
+            )),
+            "_make_preview_thumbnail": thumbnail, "publish_preview": publish,
+            "_close_preview_thumbnail": scope_preview_module._close_preview_thumbnail,
+            "_wait_preview_cadence": scope_preview_module._wait_preview_cadence,
+            "stop_worker_for_scope_error": lambda *args: failures.append(args),
+        }
+        module = ast.fix_missing_locations(ast.Module(body=[worker], type_ignores=[]))
+        exec(compile(module, "<synthetic preview worker>", "exec"), namespace)
+        namespace["monitor_frames"](object(), (0, 0, 100, 100), (), 0.0, 1, stop)
+        self.assertEqual(failures, [])
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(starts[1] - completions[0], 0.25)
+        self.assertEqual(waits, [0.0625])
+        self.assertEqual([image.close_calls for image in images + thumbnails], [1, 1, 1, 1])
 
 
 if __name__ == "__main__":

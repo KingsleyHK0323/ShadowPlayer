@@ -1968,10 +1968,22 @@ class LearningWorkspacePanel:
                 f"{self._root_display_label(database_panel.root)} · "
                 f"{database_panel.path.relative_to(database_panel.root).as_posix()}"
             )
+            root_changed = database_panel.root != self.active_root
             self._set_active_root(database_panel.root)
+            # OpenAI-Codex_SourceCode03: keep Current root aligned with the active editor.
+            if root_changed and self.scope_var.get() == "Current root":
+                self.refresh_tree(select_root=database_panel.root)
+                for iid, entry in self.path_by_iid.items():
+                    if entry[0] == database_panel.root and entry[1] == database_panel.path:
+                        self.tree.selection_set(iid)
+                        self.tree.see(iid)
+                        break
         elif steps_view is not None:
             self.editor_path_var.set(f"Steps · {self._root_display_label(steps_view.root)}")
+            root_changed = steps_view.root != self.active_root
             self._set_active_root(steps_view.root)
+            if root_changed and self.scope_var.get() == "Current root":
+                self.refresh_tree(select_root=steps_view.root)
         elif not self.documents:
             self.editor_path_var.set("Open JSON, JSONL, or SQLite data from a selected game folder.")
         self._update_controls()

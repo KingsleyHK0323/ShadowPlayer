@@ -844,6 +844,92 @@ class ScopeReadingTests(unittest.TestCase):
                         snapshot,
                     )
 
+    # OpenAI-Codex_SourceCode04: Observe real Pillow temporaries at each boundary.
+    def test_summary_releases_temporaries_before_the_next_stage(self):
+        from PIL import ImageChops
+        from unittest.mock import patch
+        from shadowplayer_worker.perception import scope_reading
+
+        def assert_closed(image):
+            with self.assertRaises(ValueError):
+                image.getpixel((0, 0))
+
+        with ExitStack() as owned:
+            before, after = self._summary_pair(owned, "RGB")
+            original_pixels = before.tobytes(), after.tobytes()
+            masks = ((0, 0, 2, 2), (1, 1, 4, 3))
+            expected, _, _ = _legacy_summary_from_rgb(before, after, masks, 3, 4, 12)
+            convert = scope_reading._summary_visible_rgb
+            difference = ImageChops.difference
+            split = Image.Image.split
+            lighter = ImageChops.lighter
+            for phase in ("fallback", "native_none", "difference", "split",
+                          "lighter1", "lighter2", "grid"):
+                with self.subTest(phase=phase):
+                    temporaries, differences, channels, lighter_images = [], [], [], []
+
+                    def track_conversion(image, boxes):
+                        result = convert(image, boxes)
+                        self.assertIsNot(result, image)
+                        temporaries.append(result)
+                        return result
+
+                    def track_difference(left, right):
+                        self.assertEqual((left.mode, right.mode), ("RGB", "RGB"))
+                        if phase == "difference":
+                            raise RuntimeError("synthetic difference failure")
+                        result = difference(left, right)
+                        differences.append(result)
+                        return result
+
+                    def track_split(image):
+                        if not differences or image is not differences[0]:
+                            return split(image)
+                        for temporary in temporaries:
+                            assert_closed(temporary)
+                        if phase == "split":
+                            raise RuntimeError("synthetic split failure")
+                        result = split(image)
+                        channels.extend(result)
+                        return result
+
+                    def track_lighter(left, right):
+                        assert_closed(differences[0])
+                        if phase == "lighter1" or (phase == "lighter2" and lighter_images):
+                            raise RuntimeError("synthetic lighter failure")
+                        result = lighter(left, right)
+                        lighter_images.append(result)
+                        return result
+
+                    def grid(*args, **kwargs):
+                        for image in temporaries + differences + channels:
+                            assert_closed(image)
+                        if phase == "grid":
+                            raise RuntimeError("synthetic grid failure")
+                        return None
+
+                    with (patch.object(scope_reading, "_summary_visible_rgb", new=track_conversion),
+                          patch.object(ImageChops, "difference", new=track_difference),
+                          patch.object(Image.Image, "split", new=track_split),
+                          patch.object(ImageChops, "lighter", new=track_lighter),
+                          patch.object(scope_reading.frame_grid_native, "native_available",
+                                       return_value=phase != "fallback"),
+                          patch.object(scope_reading.frame_grid_native, "grid_counts", new=grid)):
+                        if phase in ("fallback", "native_none"):
+                            self.assertEqual(summarize_frame_changes(
+                                before, after, grid_rows=3, grid_columns=4, threshold=12, masks=masks,
+                            ), expected)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "synthetic"):
+                                summarize_frame_changes(
+                                    before, after, grid_rows=3, grid_columns=4,
+                                    threshold=12, masks=masks,
+                                )
+                    self.assertEqual(len(temporaries), 2)
+                    for image in temporaries + differences + channels + lighter_images:
+                        assert_closed(image)
+                    self.assertEqual((before.tobytes(), after.tobytes()), original_pixels)
+
     def test_summary_closes_first_temporary_when_second_is_rejected(self):
         from unittest.mock import patch
         from shadowplayer_worker.perception import scope_reading
@@ -891,6 +977,41 @@ class ScopeReadingTests(unittest.TestCase):
                         summarize_frame_changes(previous, after, masks=((0, 0, 9, 7),))
                 available.assert_not_called()
                 bridge.assert_not_called()
+
+    # OpenAI-Codex_SourceCode04: Check mask allocation and both fallback paths.
+    def test_unmasked_native_grid_defers_pillow_mask_until_fallback(self):
+        from unittest.mock import patch
+        from shadowplayer_worker.perception import frame_grid_native, scope_reading
+
+        with ExitStack() as owned:
+            before = owned.enter_context(closing(Image.new("RGB", (5, 3), "black")))
+            after = owned.enter_context(closing(Image.new("RGB", (5, 3), "white")))
+            options = dict(grid_rows=2, grid_columns=2, threshold=12)
+            with patch.object(frame_grid_native, "native_available", return_value=False):
+                expected = summarize_frame_changes(before, after, **options)
+
+            counts = ((2, 2, 510), (3, 3, 765), (4, 4, 1020), (6, 6, 1530))
+            for available, result, expected_allocations in (
+                (False, None, 1), (True, None, 1), (True, counts, 0),
+            ):
+                with self.subTest(available=available, native_result=result):
+                    allocations = []
+
+                    def allocate_mask(*args, **kwargs):
+                        allocations.append((args, kwargs))
+                        return Image.new(*args, **kwargs)
+
+                    image_module = SimpleNamespace(Image=Image.Image, new=allocate_mask)
+                    with (patch.object(scope_reading, "_pillow_image_module", return_value=image_module),
+                          patch.object(frame_grid_native, "native_available", return_value=available),
+                          patch.object(frame_grid_native, "grid_counts", return_value=result) as bridge):
+                        actual = summarize_frame_changes(before, after, **options)
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(allocations, [(("L", (5, 3), 255), {})] * expected_allocations)
+                    if available:
+                        bridge.assert_called_once_with(b"\xff" * 15, b"\xff" * 15, 5, 3, 2, 2, 12)
+                    else:
+                        bridge.assert_not_called()
 
     def test_native_grid_uses_only_masked_composited_differences(self):
         from unittest.mock import patch
