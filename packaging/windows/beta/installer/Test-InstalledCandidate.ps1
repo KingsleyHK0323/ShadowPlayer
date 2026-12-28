@@ -843,6 +843,7 @@ function Test-InstalledReturningHome {
     $process.StartInfo = New-InstalledGuiStartInfo -ExecutablePath $ExecutablePath -IsolatedProfile $isolatedProfile
     $started = $false
     try {
+        $startupWatch = [Diagnostics.Stopwatch]::StartNew()
         if (-not $process.Start()) { throw 'The installed returning-visitor GUI did not start.' }
         $started = $true
         [void]$process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
@@ -865,6 +866,7 @@ function Test-InstalledReturningHome {
                 $observedHandle = $matchingWindows[0].Handle
                 if ($observedHandle -eq $previousHandle) {
                     $homeHandle = $observedHandle
+                    $startupWatch.Stop()
                     break
                 }
                 $previousHandle = $observedHandle
@@ -876,14 +878,34 @@ function Test-InstalledReturningHome {
             throw 'No responsive installed main window with mapped Tk content was verified.'
         }
         Assert-InstalledGuiImage -Process $process -ExecutablePath $ExecutablePath
+        # OpenAI-Codex_SourceCode03: sample only the verified process at stable home.
+        $rssBytes = 'unavailable'
+        $cpuMs = 'unavailable'
+        $sampleRefreshed = $false
+        try { $process.Refresh(); $sampleRefreshed = $true } catch { }
+        if ($sampleRefreshed) {
+            try {
+                $rss = $process.WorkingSet64
+                if ($rss -gt 0) { $rssBytes = $rss.ToString([Globalization.CultureInfo]::InvariantCulture) }
+            } catch { }
+            try {
+                $cpu = [long][Math]::Floor($process.TotalProcessorTime.TotalMilliseconds)
+                if ($cpu -ge 0) { $cpuMs = $cpu.ToString([Globalization.CultureInfo]::InvariantCulture) }
+            } catch { }
+        }
         $confirmedWindows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($processId))
         if ($confirmedWindows.Count -ne 1 -or $confirmedWindows[0].Handle -ne $homeHandle -or
             $confirmedWindows[0].Title -cne 'ShadowPlayer' -or $confirmedWindows[0].Minimized -or
-            -not [ShadowPlayerFirstRunUi.NativeWindow]::HasMappedTkContent($homeHandle, $processId) -or
-            -not [ShadowPlayerFirstRunUi.NativeWindow]::CloseWithWmClose($homeHandle, $processId, 'ShadowPlayer', 5000)) {
+            -not [ShadowPlayerFirstRunUi.NativeWindow]::HasMappedTkContent($homeHandle, $processId)) {
             throw 'The verified installed main window did not accept its close request.'
         }
-        if (-not $process.WaitForExit(15000) -or $process.ExitCode -ne 0 -or
+        $closeWatch = [Diagnostics.Stopwatch]::StartNew()
+        if (-not [ShadowPlayerFirstRunUi.NativeWindow]::CloseWithWmClose($homeHandle, $processId, 'ShadowPlayer', 5000)) {
+            throw 'The verified installed main window did not accept its close request.'
+        }
+        $exited = $process.WaitForExit(15000)
+        $closeWatch.Stop()
+        if (-not $exited -or $process.ExitCode -ne 0 -or
             [ShadowPlayerFirstRunUi.NativeWindow]::IsOwnedWindow($homeHandle, $processId)) {
             throw 'The installed main window did not close with normal process exit.'
         }
@@ -906,6 +928,9 @@ function Test-InstalledReturningHome {
             throw 'The installed GUI changed a synthetic returning-visitor record.'
         }
     }
+    # OpenAI-Codex_SourceCode03: emit only after the full installation check succeeds.
+    $script:installedHomeSample = 'INSTALLED_HOME_SAMPLE startup_ms={0} rss_bytes={1} cpu_ms={2} close_ms={3}' -f `
+        $startupWatch.ElapsedMilliseconds,$rssBytes,$cpuMs,$closeWatch.ElapsedMilliseconds
 }
 
 function Test-HostedSetupSourceEvidence {
@@ -2428,3 +2453,4 @@ if ($Kind -eq 'exe') {
 if ($isSetupUpgradeScenario -and $legacyCachePresent) { Write-Output 'SHADOWPLAYER_LEGACY_MANAGED_CACHE_PRESENT=true' }
 Write-Host ("SHADOWPLAYER_HOSTED_IDENTITY_OK kind={0} scenario={1}" -f $Kind.ToLowerInvariant(),$Scenario.ToLowerInvariant())
 Write-Output ("Hosted {0} {1} install, self-check, first-run UI Cancel-close, and identity-scoped uninstall passed (installer return code {2})." -f $Kind,$Scenario,$installReturnCode)
+if ($Scenario -ceq 'fresh') { Write-Output $script:installedHomeSample }

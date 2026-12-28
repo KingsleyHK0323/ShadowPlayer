@@ -491,9 +491,12 @@ class DesktopShellGeometryTests(unittest.TestCase):
             shell = desktop_shell.DesktopShell(root, labels, on_page=Mock(),
                                                on_settings=Mock(), on_profile=Mock())
 
+        # OpenAI-Codex_SourceCode02: independently require every navigation binding in order.
+        self.assertEqual(tuple(shell.nav_buttons),
+                         ("home", "monitor", "teach", "imitate", "ai_assist", "learning_data"))
         key_bindings = [
             call(f"<KeyPress-{key}>", shell._move_navigation_focus, add="+")
-            for key in ("Up", "Down", "Home", "End")
+            for key in ("Up", "Down", "Home", "End", "KP_Up", "KP_Down", "KP_Home", "KP_End")
         ]
         self.assertEqual([binding.args[0] for binding in root.bind.call_args_list],
                          ["<FocusIn>", "<Configure>"])

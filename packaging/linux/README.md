@@ -137,6 +137,14 @@ responds to resizing, and requests a normal close. It then verifies that the
 synthetic settings and learning fixture are unchanged. Each successful installed
 launch check prints `LINUX_INSTALLED_HOME_OK`. <!-- OpenAI-Codex_SourceCode04 -->
 
+After all checks succeed, `INSTALLED_HOME_SAMPLE` reports startup and normal
+close durations in milliseconds, plus the verified direct child's resident
+bytes and cumulative user and kernel CPU milliseconds at the first stable home
+layout. Startup begins immediately before launch; close runs from the close
+request until the direct child exits. An unverified measurement is reported as
+`unavailable`. This hosted synthetic sample does not measure game frame rates,
+whole-system CPU load, or real user experience. <!-- OpenAI-Codex_SourceCode04 -->
+
 The Linux package job records only package-owned paths for the Debian
 package and portable archive. It compares installed and launched files with
 the archive contents and checks removal. The inventory contains relative

@@ -1706,14 +1706,18 @@ class EmptyStateActionTests(unittest.TestCase):
             "Fields: elapsed_seconds, dx, dy, action. The package contains numeric demonstrations "
             "and local model data; it contains no screenshots, API keys, device identifiers, or operation log."
         )
+        # OpenAI-Codex_SourceCode05: Home also reports a pending round for a ready model.
+        # Imitate reports pending rounds only when the PlayStyle model is not ready.
         cases = (
-            ("PlayStyle", empty, pending, (pending_text,)),
-            ("Temporal", empty, None, (unavailable_text,)),
-            ("Temporal", empty, pending, (pending_text, unavailable_text)),
-            ("Temporal", partial, None, (unavailable_text,)),
-            ("Temporal", partial, pending, (pending_text, unavailable_text)),
-            ("Temporal", ready, None, (unavailable_text, manual_playstyle_text)),
-            ("Temporal", ready, pending, (unavailable_text, manual_playstyle_text)),
+            ("PlayStyle", empty, pending, (pending_text,), (pending_text,)),
+            ("Temporal", empty, None, (unavailable_text,), (unavailable_text,)),
+            ("Temporal", empty, pending, (pending_text, unavailable_text), (pending_text, unavailable_text)),
+            ("Temporal", partial, None, (unavailable_text,), (unavailable_text,)),
+            ("Temporal", partial, pending, (pending_text, unavailable_text), (pending_text, unavailable_text)),
+            ("Temporal", ready, None, (unavailable_text, manual_playstyle_text),
+             (unavailable_text, manual_playstyle_text)),
+            ("Temporal", ready, pending, (pending_text, unavailable_text, manual_playstyle_text),
+             (unavailable_text, manual_playstyle_text)),
         )
         for code in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
             self.assertEqual(display_language.text(manual_playstyle_text, code), manual_playstyle_by_locale[code])
@@ -1721,7 +1725,7 @@ class EmptyStateActionTests(unittest.TestCase):
                 current=lambda: code, text=lambda text: display_language.text(text, code),
                 lines=lambda text: display_language.lines(text, code),
             )
-            for strategy, model, outcome, messages in cases:
+            for strategy, model, outcome, home_messages, imitation_messages in cases:
                 with self.subTest(language=code, strategy=strategy, samples=model.sample_count,
                                   pending=outcome is not None):
                     app.update(model=model, pending_teach_outcome=outcome)
@@ -1731,13 +1735,18 @@ class EmptyStateActionTests(unittest.TestCase):
                     app["export_strategy_changed"]()
                     app["refresh_home_onboarding"]()
                     app["refresh_imitation_guidance"]()
-                    localized = "\n".join(display_language.text(text, code) for text in messages)
+                    localized = "\n".join(display_language.text(text, code) for text in home_messages)
+                    imitation_localized = "\n".join(
+                        display_language.text(text, code) for text in imitation_messages
+                    )
                     self.assertEqual(app["home_step_hint"].get(), localized)
+                    self.assertEqual(app["home_step_hint"].get().count(display_language.text(pending_text, code)),
+                                     int(outcome is not None))
                     # Single messages are translated by the widget mirror; combined messages
                     # are localized line by line by the production callback.
                     imitation = app["imitation_strategy_status"].get()
-                    self.assertEqual(imitation, messages[0] if len(messages) == 1 else localized)
-                    self.assertEqual(display_language.lines(imitation, code), localized)
+                    self.assertEqual(imitation, imitation_messages[0] if len(imitation_messages) == 1 else imitation_localized)
+                    self.assertEqual(display_language.lines(imitation, code), imitation_localized)
                     self.assertIsNone(app["home_learning_intro"].pack_options)
                     self.assertIsNone(app["home_step_guidance"].pack_options)
                     self.assertIs(app["model"], model)

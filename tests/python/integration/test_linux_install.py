@@ -51,6 +51,9 @@ class HomeClock:
     def monotonic(self):
         return self.now
 
+    def monotonic_ns(self):
+        return int(self.now * 1_000_000_000)
+
     def sleep(self, duration):
         self.now += duration
 
@@ -303,6 +306,7 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         ))
         with (
             patch.object(verifier, "time", HomeClock()),
+            patch.object(verifier, "_installed_home_resources", return_value=(4096, 20)) as resources,
             patch.object(verifier, "_start_installed_app", return_value=process),
             patch.object(verifier, "_wait_installed_client", return_value=(901, window)) as wait,
             patch.object(verifier, "_read_home", side_effect=layouts) as read_home,
@@ -311,10 +315,14 @@ class InstalledLinuxWindowTests(unittest.TestCase):
             patch.object(verifier, "_wait_window_removed") as removed,
             patch.object(verifier, "_installed_clients", return_value=[]),
         ):
-            verifier._check_installed_home(
+            sample = verifier._check_installed_home(
                 Path("ShadowPlayer"), environment={}, image=(1,), connection=self.connection,
                 root=self.root, X=X, Xatom=Xatom, xevent=None, client_list_atom=CLIENT_LIST,
             )
+        resources.assert_called_once_with(process, (1,))
+        self.assertEqual(sample[1:3], (4096, 20))
+        self.assertIsNotNone(sample[0])
+        self.assertIsNotNone(sample[3])
         self.assertEqual(wait.call_args.kwargs["title"], "ShadowPlayer")
         self.assertEqual(window.configure.call_args_list, [
             call(width=1240, onerror=ANY), call(width=1400, onerror=ANY),
@@ -352,6 +360,85 @@ class InstalledLinuxWindowTests(unittest.TestCase):
                 self.assertEqual(stderr.getvalue(), "")
 
     # OpenAI-Codex_SourceCode04
+    def test_home_resources_are_bounded_and_use_kernel_units(self):
+        process = Mock(pid=777)
+        image = (1,)
+        fields = [b"S"] + [b"0"] * 21
+        fields[11], fields[12], fields[21] = b"13", b"7", b"3"
+        raw = b"777 (name with ) spaces) " + b" ".join(fields)
+        stream = MagicMock()
+        stream.__enter__.return_value = stream
+        stream.read.return_value = raw
+        with (
+            patch.object(verifier, "_require_running_image") as identity,
+            patch("builtins.open", return_value=stream) as opened,
+            patch.object(verifier.os, "sysconf", create=True, side_effect=lambda name: {
+                "SC_CLK_TCK": 100, "SC_PAGE_SIZE": 4096,
+            }[name]),
+        ):
+            self.assertEqual(verifier._installed_home_resources(process, image), (12288, 200))
+        opened.assert_called_once_with(Path("/proc/777/stat"), "rb")
+        stream.read.assert_called_once_with(verifier.MAX_HOME_STAT_BYTES + 1)
+        self.assertEqual(identity.call_args_list, [call(process, image), call(process, image)])
+
+    # OpenAI-Codex_SourceCode04
+    def test_home_resources_reject_unverified_or_oversized_data(self):
+        process = Mock(pid=777)
+        image = (1,)
+        fields = [b"S"] + [b"0"] * 21
+        valid = b"777 (app) " + b" ".join(fields)
+        for raw in (
+            b"778 (app) " + b" ".join(fields),
+            b"777 (app) Z " + b" ".join(fields[1:]),
+            b"777 (app) S",
+            valid + b" " * verifier.MAX_HOME_STAT_BYTES,
+        ):
+            with self.subTest(raw_size=len(raw)):
+                with (
+                    patch.object(verifier, "_require_running_image"),
+                    patch("builtins.open", return_value=io.BytesIO(raw)),
+                    patch.object(verifier.os, "sysconf", create=True) as units,
+                ):
+                    self.assertEqual(verifier._installed_home_resources(process, image), (None, None))
+                    units.assert_not_called()
+        with (
+            patch.object(verifier, "_require_running_image",
+                         side_effect=[None, verifier.AcceptanceFailure("gui_image_identity")]),
+            patch("builtins.open", return_value=io.BytesIO(valid)),
+        ):
+            self.assertEqual(verifier._installed_home_resources(process, image), (None, None))
+        with (
+            patch.object(verifier, "_require_running_image", side_effect=verifier.AcceptanceFailure("gone")),
+            patch("builtins.open") as opened,
+        ):
+            self.assertEqual(verifier._installed_home_resources(process, image), (None, None))
+            opened.assert_not_called()
+
+    # OpenAI-Codex_SourceCode04
+    def test_home_resources_allow_individually_unavailable_metrics(self):
+        fields = [b"S"] + [b"0"] * 21
+        fields[11], fields[12], fields[21] = b"5", b"2", b"4"
+        raw = b"777 (app) " + b" ".join(fields)
+
+        def units(name):
+            if name == "SC_CLK_TCK":
+                raise OSError("unavailable")
+            return 4096
+
+        with (
+            patch.object(verifier, "_require_running_image"),
+            patch("builtins.open", return_value=io.BytesIO(raw)),
+            patch.object(verifier.os, "sysconf", create=True, side_effect=units),
+        ):
+            self.assertEqual(verifier._installed_home_resources(Mock(pid=777), (1,)), (16384, None))
+        self.assertEqual(
+            verifier._installed_home_sample_line((12, 16384, None, None)),
+            "INSTALLED_HOME_SAMPLE startup_ms=12 rss_bytes=16384 cpu_ms=unavailable close_ms=unavailable",
+        )
+        self.assertIsNone(verifier._sample_elapsed_ms(10, 9))
+        self.assertIsNone(verifier._sample_elapsed_ms(None, 10))
+
+    # OpenAI-Codex_SourceCode04
     def test_home_outer_resize_alone_does_not_prove_control_response(self):
         process, window = Mock(pid=777), Mock()
         process.poll.return_value = None
@@ -372,6 +459,7 @@ class InstalledLinuxWindowTests(unittest.TestCase):
 
         with (
             patch.object(verifier, "time", clock),
+            patch.object(verifier, "_installed_home_resources", return_value=(None, None)),
             patch.object(verifier, "_start_installed_app", return_value=process),
             patch.object(verifier, "_wait_installed_client", return_value=(901, window)),
             patch.object(verifier, "_read_home", autospec=True, side_effect=layout) as read_home,
@@ -491,6 +579,47 @@ class InstalledLinuxProfileTests(unittest.TestCase):
                 with self.assertRaisesRegex(verifier.AcceptanceFailure, "^first_run_settings_written$"):
                     verifier._require_no_first_run_settings({})
 
+    # OpenAI-Codex_SourceCode04
+    def test_home_sample_is_printed_only_after_all_checks_succeed(self):
+        executable = Path(__file__)
+        connection = Mock()
+        profile = {"HOME": "synthetic-profile"}
+        settings = Path("profile") / "config" / "ShadowPlayer"
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (
+                    patch.dict(verifier.os.environ, {"RUNNER_TEMP": "hosted-temp"}),
+                    patch.object(verifier, "_preflight",
+                                 return_value=(executable, executable, None, "commit", ":42", profile)),
+                    patch.object(verifier, "_fixture_document", return_value="fixture"),
+                    patch.object(verifier, "_image_identity", return_value=(1,)),
+                    patch.object(verifier, "_require_no_first_run_settings"),
+                    patch.object(verifier, "_expect_self_check"),
+                    patch.object(verifier, "_x11_connection",
+                                 return_value=(connection, object(), X, Xatom, None, CLIENT_LIST)),
+                    patch.object(verifier, "_check_gui_window"),
+                    patch.object(verifier, "_check_practice_child"),
+                    patch.object(verifier, "_new_returning_profile",
+                                 return_value=(profile, settings, verifier.PROFILE_FILENAMES, ("original",))),
+                    patch.object(verifier, "_check_installed_home", return_value=(12, 4096, None, 7)),
+                    patch.object(verifier, "_returning_settings_snapshot",
+                                 return_value=("changed",) if failure else ("original",)),
+                    redirect_stdout(stdout),
+                    redirect_stderr(stderr),
+                ):
+                    self.assertEqual(verifier.main(["--executable", str(executable)]), int(failure))
+                if failure:
+                    self.assertEqual(stdout.getvalue(), "")
+                    self.assertNotIn("INSTALLED_HOME_SAMPLE", stderr.getvalue())
+                else:
+                    self.assertEqual(stdout.getvalue().splitlines(), [
+                        "LINUX_INSTALLED_HOME_OK",
+                        "INSTALLED_HOME_SAMPLE startup_ms=12 rss_bytes=4096 cpu_ms=unavailable close_ms=7",
+                        "LINUX_INSTALL_QA_OK",
+                    ])
+                    self.assertEqual(stderr.getvalue(), "")
+
     def test_changed_returning_settings_prevent_the_success_marker(self):
         executable = Path(__file__).resolve()
         connection = Mock()
@@ -517,6 +646,7 @@ class InstalledLinuxProfileTests(unittest.TestCase):
         ):
             self.assertEqual(verifier.main(["--executable", str(executable)]), 1)
         self.assertEqual(stdout.getvalue(), "")
+        self.assertNotIn("INSTALLED_HOME_SAMPLE", stderr.getvalue())
         self.assertEqual(stderr.getvalue(), "LINUX_INSTALL_QA_FAIL:returning_settings_changed\n")
         self.assertIs(notice.call_args.kwargs["environment"], first)
         self.assertIs(home.call_args.kwargs["environment"], returning)

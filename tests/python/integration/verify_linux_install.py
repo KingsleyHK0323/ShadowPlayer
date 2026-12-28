@@ -53,6 +53,7 @@ PROTOCOL_VERSION = 1
 SESSION_ID = "0123456789abcdef0123456789abcdef"
 MAX_CAPTURE_BYTES = 4096
 MAX_PROTOCOL_LINE_BYTES = 512
+MAX_HOME_STAT_BYTES = 8192  # Open only the verified direct child's stat file.
 # Must match practice_target.MIN_STEP_INTERVAL_SECONDS for the standalone verifier.
 PRACTICE_MIN_STEP_INTERVAL_SECONDS = 0.250
 _SHA_PATTERN = re.compile(r"[0-9a-f]{40}\Z")
@@ -724,6 +725,71 @@ def _require_running_image(process: subprocess.Popen, expected_image: tuple) -> 
     _require(identity == expected_image, "gui_image_identity")
 
 
+# OpenAI-Codex_SourceCode04
+def _sample_timestamp_ns() -> int | None:
+    """Optional diagnostic clock; never change acceptance on a clock failure."""
+    try:
+        value = time.monotonic_ns()
+        return value if type(value) is int and value >= 0 else None
+    except Exception:
+        return None
+
+
+def _sample_elapsed_ms(start: int | None, end: int | None) -> int | None:
+    if start is None or end is None or end < start:
+        return None
+    return (end - start) // 1_000_000
+
+
+def _installed_home_resources(process: subprocess.Popen, image: tuple) -> tuple[int | None, int | None]:
+    """Sample only the verified direct child; a missing metric stays unavailable."""
+    try:
+        _require_running_image(process, image)
+        pid = process.pid
+        with open(Path("/proc") / str(pid) / "stat", "rb") as stream:
+            raw = stream.read(MAX_HOME_STAT_BYTES + 1)
+        _require_running_image(process, image)
+        if len(raw) > MAX_HOME_STAT_BYTES or not raw.startswith(str(pid).encode("ascii") + b" ("):
+            return None, None
+        _head, separator, tail = raw.rpartition(b") ")
+        fields = tail.split()
+        if not separator or len(fields) < 22 or fields[0] not in (
+            b"R", b"S", b"D", b"T", b"t", b"W", b"K", b"P", b"I",
+        ):
+            return None, None
+
+        def number(value: bytes) -> int | None:
+            return int(value) if len(value) <= 20 and value.isdigit() else None
+
+        def unit(name: str) -> int | None:
+            try:
+                value = os.sysconf(name)
+                return value if type(value) is int and value > 0 else None
+            except Exception:
+                return None
+
+        user_ticks, kernel_ticks, resident_pages = (
+            number(fields[11]), number(fields[12]), number(fields[21]),
+        )
+        ticks_per_second, bytes_per_page = unit("SC_CLK_TCK"), unit("SC_PAGE_SIZE")
+        rss = resident_pages * bytes_per_page if resident_pages is not None and bytes_per_page else None
+        cpu = ((user_ticks + kernel_ticks) * 1000 // ticks_per_second
+               if user_ticks is not None and kernel_ticks is not None and ticks_per_second else None)
+        return rss, cpu
+    except Exception:
+        # Diagnostics must not turn an otherwise valid installation into a failure.
+        return None, None
+
+
+def _installed_home_sample_line(sample: tuple[int | None, ...]) -> str:
+    def metric(value: int | None) -> str:
+        return str(value) if type(value) is int and value >= 0 else "unavailable"
+
+    startup, rss, cpu, close = sample
+    return (f"INSTALLED_HOME_SAMPLE startup_ms={metric(startup)} rss_bytes={metric(rss)} "
+            f"cpu_ms={metric(cpu)} close_ms={metric(close)}")
+
+
 def _installed_clients(connection, root, pid: int, *, X, Xatom, client_list_atom: int):
     clients = _client_window_ids(root, client_list_atom, Xatom)
     _require(len(clients) <= MAX_APP_CLIENTS, "gui_client_limit")
@@ -935,7 +1001,8 @@ def _resize_home(connection, read_home, window_id, window, size, controls, *, X)
 
 
 def _check_installed_home(executable: Path, *, environment: dict[str, str], image: tuple,
-                          connection, root, X, Xatom, xevent, client_list_atom: int) -> None:
+                          connection, root, X, Xatom, xevent, client_list_atom: int) -> tuple[int | None, ...]:
+    startup_started = _sample_timestamp_ns()
     process = _start_installed_app(executable, environment)
     try:
         window_id, _window = _wait_installed_client(
@@ -949,7 +1016,9 @@ def _check_installed_home(executable: Path, *, environment: dict[str, str], imag
         initial = _wait_stable_home_layout(
             read_home, timeout=5.0, accepts=lambda layout: layout is not None and len(layout[1]) >= 2,
         )
+        startup_finished = _sample_timestamp_ns()
         _require(initial is not None, "home_empty_content")
+        rss_bytes, cpu_ms = _installed_home_resources(process, image)
         window, (original_size, controls) = initial
         width, height = original_size
         resized_size = (width - 160 if width >= 960 else width + 160, height)
@@ -964,13 +1033,17 @@ def _check_installed_home(executable: Path, *, environment: dict[str, str], imag
         window, layout = read_home()
         _require(layout is not None and layout[0] == original_size and len(layout[1]) >= 2,
                  "home_resize_restore_unstable")
+        close_started = _sample_timestamp_ns()
         _request_close(connection, window, X=X, Xatom=Xatom, xevent=xevent)
         _wait_for_exit(process, code="home_stop", timeout=5.0)
+        close_finished = _sample_timestamp_ns()
         _wait_window_removed(root, window_id, Xatom, client_list_atom=client_list_atom,
                              code="home_window_persisted")
         _require(not _installed_clients(
             connection, root, process.pid, X=X, Xatom=Xatom, client_list_atom=client_list_atom,
         ), "home_window_persisted")
+        return (_sample_elapsed_ms(startup_started, startup_finished), rss_bytes, cpu_ms,
+                _sample_elapsed_ms(close_started, close_finished))
     finally:
         if process.poll() is None:
             _stop_direct_process(process)
@@ -1150,7 +1223,7 @@ def main(argv=None) -> int:
             returning_environment, settings, names, original_settings = _new_returning_profile(
                 Path(os.environ["RUNNER_TEMP"]), child_environment,
             )
-            _check_installed_home(
+            home_sample = _check_installed_home(
                 executable, environment=returning_environment, image=image,
                 connection=connection, root=root, X=X, Xatom=Xatom, xevent=xevent,
                 client_list_atom=client_list_atom,
@@ -1169,6 +1242,7 @@ def main(argv=None) -> int:
         print("LINUX_INSTALL_QA_FAIL:unexpected", file=sys.stderr)
         return 1
     print("LINUX_INSTALLED_HOME_OK")
+    print(_installed_home_sample_line(home_sample))
     print("LINUX_INSTALL_QA_OK")
     return 0
 
@@ -1180,3 +1254,4 @@ if __name__ == "__main__":
 # OpenAI-Codex_linux_launch_qa
 # Signature: OpenAI-Codex_SourceCode03
 # Signature: OpenAI-Codex_Snapshot102_SC04
+# Signature: OpenAI-Codex_SourceCode04

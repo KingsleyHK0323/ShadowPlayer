@@ -2374,15 +2374,60 @@ def _run_ui(runner_temp: Path, source_root: Path, *, linux=False, review_fixture
                     home_nav.invoke()
                     root.update_idletasks()
                     _require_active_navigation(root, "Home", "TEACH", "HOME_PAGE")
+                    from tkinter import filedialog
+                    from unittest.mock import patch
+                    from shadowplayer_worker.practice.visual_play import EmbeddedPlayController
+
                     try:
                         home_action = visible_home_primary_action(root, "Open Imitate")
                     except AssertionError:
                         raise _CheckFailure("TEACH", "HOME_READY_ACTION_NOT_UNIQUE", sys._getframe().f_lineno) from None
-                    _check(home_action.winfo_toplevel() is root and home_action.instate(("!disabled",)),
+                    _scroll_widget_into_view(root, home_action)
+                    _check(home_action.winfo_toplevel() is root and home_action.instate(("!disabled",))
+                           and _reachable_in_root(root, home_action),
                            "TEACH", "HOME_READY_ACTION_UNAVAILABLE")
-                    teach_nav = _button(root, "Teach", "TEACH", "TEACH_NAV")
-                    teach_nav.invoke()
-                    root.update_idletasks()
+                    policy = state["model_before_restart"]
+                    trained_rows = state["rows_before_restart"]
+                    recorded_rows = tuple(policy.recorded_samples())
+                    dialogs = {item for item in root.winfo_children() if item.winfo_toplevel() is item}
+                    confirmations = tuple(state["confirmation_titles"])
+                    _check(root.grab_current() is None, "TEACH", "HOME_DIALOG_ALREADY_OPEN")
+                    # OpenAI-Codex_SourceCode05: Home navigation must not start either round.
+                    with (
+                        patch.object(filedialog.Open, "show", return_value="") as open_file,
+                        patch.object(EmbeddedPlayController, "start", autospec=True, return_value=False) as start_round,
+                    ):
+                        home_action.invoke()
+                        root.update_idletasks()
+                        _require_active_navigation(root, "Imitate", "TEACH", "HOME_IMITATE_PAGE")
+                        _page(root, "Imitate · Signal Catch", "TEACH")
+                        _check(not start_round.called and not open_file.called,
+                               "TEACH", "HOME_IMITATE_STARTED_ACTIVITY")
+                        _check(root.grab_current() is None
+                               and {item for item in root.winfo_children() if item.winfo_toplevel() is item} == dialogs
+                               and tuple(state["confirmation_titles"]) == confirmations,
+                               "TEACH", "HOME_IMITATE_OPENED_DIALOG")
+                        teach_controller = state["controllers"].get("Teach")
+                        imitate_controller = state["controllers"].get("Imitation")
+                        _check(teach_controller is not None and teach_controller.policy is policy
+                               and imitate_controller is not None and imitate_controller.policy is policy
+                               and policy.ready is True and tuple(policy.recorded_samples()) == recorded_rows
+                               and tuple(policy.trained_samples()) == trained_rows,
+                               "TEACH", "HOME_IMITATE_CHANGED_MODEL")
+                        open_teach = _page_button(
+                            root, "Imitate · Signal Catch", "Open Teach", "TEACH", "HOME_RETURN_TEACH",
+                        )
+                        open_teach.invoke()
+                        root.update_idletasks()
+                        _require_active_navigation(root, "Teach", "TEACH", "HOME_RETURN_TEACH_PAGE")
+                        _check(not start_round.called and not open_file.called and root.grab_current() is None
+                               and {item for item in root.winfo_children() if item.winfo_toplevel() is item} == dialogs
+                               and tuple(state["confirmation_titles"]) == confirmations,
+                               "TEACH", "HOME_RETURN_TEACH_STARTED_ACTIVITY")
+                    _check(teach_controller.policy is policy and policy.ready is True
+                           and tuple(policy.recorded_samples()) == recorded_rows
+                           and tuple(policy.trained_samples()) == trained_rows,
+                           "TEACH", "HOME_RETURN_TEACH_CHANGED_MODEL")
                     _begin_imitation(root, "IMITATE")
                     state["phase"] = "first_imitate_wait"
                 elif phase == "first_imitate_wait":
