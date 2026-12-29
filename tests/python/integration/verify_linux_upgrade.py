@@ -344,19 +344,51 @@ def check_deb(previous, candidate, scenario, work, environment, fixture):
                                   for name in (guard.DEB_ROOT, *guard.DEB_EXTRA)), "remove_failed")
 
 
-def check_tar(previous, candidate, sha, scenario, work, environment, fixture):
+# OpenAI-Codex_UpgradeTarAR: bind extraction to this invocation's private directory.
+def directory_identity(info):
+    return (info.st_dev, info.st_ino, info.st_uid, stat.S_IFMT(info.st_mode),
+            stat.S_IMODE(info.st_mode))
+
+
+def verify_work(work, runner, identity):
+    guard.require(guard.real_path(work).parent == guard.real_path(runner)
+                  and work.name.startswith("shadowplayer-upgrade-qa-")
+                  and identity[2:] == (os.getuid(), stat.S_IFDIR, 0o700)
+                  and directory_identity(work.lstat()) == identity, "work_identity")
+
+
+def extract_previous(previous, work, runner, identity, expected, sha):
+    verify_work(work, runner, identity)
+    fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        guard.require(directory_identity(os.fstat(fd)) == identity, "work_identity")
+        verify_work(work, runner, identity)
+        guard.extract_tar(previous, fd, expected, sha)
+        guard.require(directory_identity(os.fstat(fd)) == identity, "work_identity")
+        verify_work(work, runner, identity)
+    finally:
+        os.close(fd)
+
+
+def check_tar(previous, candidate, sha, scenario, work, environment, fixture, runner, identity):
+    verify_work(work, runner, identity)
     with tarfile.open(previous, "r:gz") as archive:
         old = guard.subtree(guard.archive_manifest(archive, "tar"), "ShadowPlayer")
+    new = guard.read_tar_manifest(candidate, sha)
+    guard.require(new.get("upgrade.py", (None,))[0] == "file", "helper_identity")
     with tarfile.open(candidate, "r:gz") as archive:
-        new = guard.subtree(guard.archive_manifest(archive, "tar"), "ShadowPlayer")
         member = archive.getmember("ShadowPlayer/upgrade.py")
+        guard.require(member.isfile() and member.size == new["upgrade.py"][2]
+                      and member.size <= 128 * 1024, "helper_identity")
         source = archive.extractfile(member)
-        guard.require(source is not None and member.size <= 128 * 1024, "helper_identity")
+        guard.require(source is not None, "helper_identity")
         helper = work / "upgrade.py"
         with source, helper.open("xb") as output:
             shutil.copyfileobj(source, output)
+    with helper.open("rb") as stream:
+        guard.require(guard.digest(stream, 128 * 1024) == new["upgrade.py"][2:], "helper_identity")
     target = work / "ShadowPlayer"
-    guard.extract_tar(previous, target, old, guard.PINS["tar"][2])
+    extract_previous(previous, work, runner, identity, old, guard.PINS["tar"][2])
     guard.verify_tree(target, old, os.getuid())
     supplied_sha = "0" * 64 if scenario == "failure" else sha
     result = subprocess.run(
@@ -391,6 +423,7 @@ def main(argv=None):
         sha = candidate_sha(candidate, args.kind)
         with tempfile.TemporaryDirectory(prefix="shadowplayer-upgrade-qa-", dir=runner) as raw:
             work = Path(raw)
+            identity = directory_identity(work.lstat())
             fixture = ProfileFixture(work)
             environment = profile_environment(fixture.home)
             environment.update({key: os.environ[key] for key in
@@ -399,7 +432,7 @@ def main(argv=None):
             if args.kind == "deb":
                 check_deb(previous, candidate, args.scenario, work, environment, fixture)
             else:
-                check_tar(previous, candidate, sha, args.scenario, work, environment, fixture)
+                check_tar(previous, candidate, sha, args.scenario, work, environment, fixture, runner, identity)
             fixture.unchanged()
     except Exception:
         print("LINUX_UPGRADE_QA_FAIL", file=sys.stderr)
@@ -412,3 +445,4 @@ if __name__ == "__main__":
     raise SystemExit(main())
 
 # OpenAI-Codex_UpgradeLinuxAQ
+# OpenAI-Codex_UpgradeTarAR

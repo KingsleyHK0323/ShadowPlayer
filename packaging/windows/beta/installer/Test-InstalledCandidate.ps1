@@ -111,6 +111,23 @@ namespace ShadowPlayerBeta {
                 info.Volume, info.IndexHigh, info.IndexLow);
         }
 
+        // OpenAI-Codex_BeforeWindowsAR: hold ordinary synthetic directories without delete sharing.
+        public static Microsoft.Win32.SafeHandles.SafeFileHandle OpenDirectoryLease(string path) {
+            IntPtr handle = CreateFileW(path, 0x00020080U, 3, IntPtr.Zero, 3, 0x02200000U, IntPtr.Zero);
+            if (handle == new IntPtr(-1)) throw new InvalidOperationException("Fixture directory could not be locked.");
+            var result = new Microsoft.Win32.SafeHandles.SafeFileHandle(handle, true);
+            try { DirectoryIdentity(result); return result; }
+            catch { result.Dispose(); throw; }
+        }
+        public static string DirectoryIdentity(Microsoft.Win32.SafeHandles.SafeFileHandle handle) {
+            FileInformation info;
+            if (handle.IsInvalid || !GetFileInformationByHandle(handle.DangerousGetHandle(), out info)
+                || (info.Attributes & 0x400U) != 0 || (info.Attributes & 0x10U) == 0
+                || (info.IndexHigh == 0 && info.IndexLow == 0))
+                throw new InvalidOperationException("Fixture directory identity is unavailable.");
+            return string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:X8}:{1:X8}:{2:X8}",
+                info.Volume, info.IndexHigh, info.IndexLow);
+        }
         public static void SetAndVerify(string path, bool directory) {
             using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent()) {
                 var sid = identity.User;
@@ -1270,17 +1287,149 @@ function Test-InstalledNativeDesktop {
 
 # OpenAI-Codex_SourceCode03: keep unknown synthetic state separate from the returning-profile check.
 # OpenAI-Codex_UpgradeWindowsAQ: verify isolated profile refusal after installation.
+# OpenAI-Codex_BeforeWindowsAR: only the newly created hosted legacy fixture is leased.
+function Assert-PreparedLegacyProfile {
+    param([Parameter(Mandatory = $true)]$Prepared)
+    Assert-HostedCandidateTestEnvironment
+    if ($Scenario -cnotin @('v110-upgrade','v110-setup-upgrade')) {
+        throw 'The prepared legacy profile is restricted to successful hosted 1.1.0 upgrades.'
+    }
+    $root = Get-CanonicalPath $Prepared.Profile.Root
+    $runnerRoot = Get-CanonicalPath $env:RUNNER_TEMP
+    if (-not [StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetDirectoryName($root), $runnerRoot) -or
+        [IO.Path]::GetFileName($root) -cnotmatch '\AShadowPlayer-UI-[0-9a-f]{32}\z') {
+        throw 'The prepared legacy profile is outside its hosted boundary.'
+    }
+    $local = Join-Path $root 'LocalAppData'
+    $state = Join-Path $local 'ShadowPlayer'
+    $expectedDirectories = @($root, $local, (Join-Path $root 'RoamingAppData'), (Join-Path $root 'Temp'), $state)
+    $expectedFiles = @((Join-Path $state 'notice-acceptance.json'), (Join-Path $state 'app-preferences.json'))
+    [ShadowPlayerFirstRunUi.NativeClientProof]::VerifyIsolatedToken($local)
+    if ($Prepared.Records.Count -ne 7) { throw 'The prepared legacy inventory is invalid.' }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $sid = $identity.User.Value }
+    finally { $identity.Dispose() }
+    foreach ($record in $Prepared.Records) {
+        $allowed = if ($record.Directory) { $expectedDirectories } else { $expectedFiles }
+        if ($allowed -cnotcontains $record.Path) { throw 'The prepared legacy inventory is invalid.' }
+        Assert-NoReparseAncestors -Path $record.Path
+        $acl = Get-Acl -LiteralPath $record.Path -ErrorAction Stop
+        if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $sid -or $acl.Sddl -cne $record.Sddl) {
+            throw 'The prepared legacy permissions changed.'
+        }
+        if ($record.Path -ceq $root) {
+            $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+            if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or
+                $rules[0].IdentityReference.Value -cne $sid -or
+                $rules[0].AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+                $rules[0].FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl) {
+                throw 'The prepared legacy root permissions are not isolated.'
+            }
+        }
+        if ($record.Directory) {
+            $check = [ShadowPlayerBeta.SyntheticFixtureOwner]::OpenDirectoryLease($record.Path)
+            try {
+                if ([ShadowPlayerBeta.SyntheticFixtureOwner]::DirectoryIdentity($check) -cne $record.Identity -or
+                    [ShadowPlayerBeta.SyntheticFixtureOwner]::DirectoryIdentity($record.Lease) -cne $record.Identity) {
+                    throw 'The prepared legacy directory identity changed.'
+                }
+            }
+            finally { $check.Dispose() }
+            $expectedChildren = if ($record.Path -ceq $root) { @('LocalAppData','RoamingAppData','Temp') }
+                elseif ($record.Path -ceq $local) { @('ShadowPlayer') }
+                elseif ($record.Path -ceq $state) { @('notice-acceptance.json','app-preferences.json') }
+                else { @() }
+            $expectedChildren = @($expectedChildren | Where-Object { $null -ne $_ })
+            $children = @(Get-ChildItem -LiteralPath $record.Path -Force -ErrorAction Stop)
+            if ($children.Count -ne $expectedChildren.Count) { throw 'The prepared legacy collection changed.' }
+            foreach ($child in $children) {
+                if ($expectedChildren -cnotcontains $child.Name -or
+                    (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                    throw 'The prepared legacy collection changed.'
+                }
+            }
+        }
+        else {
+            $proof = Get-HostedBaselineFileProof -Path $record.Path -MaximumLength 4096
+            if ($proof.Identity -cne $record.Identity -or $proof.Sha256 -cne $record.Sha256 -or
+                $proof.Length -ne $record.Length -or [ShadowPlayerBeta.SyntheticFixtureOwner]::Identity($record.Lease) -cne $record.Identity) {
+                throw 'The prepared legacy file changed.'
+            }
+        }
+    }
+}
+
+function New-PreparedLegacyProfile {
+    param([Parameter(Mandatory = $true)][string]$WorkingDirectory)
+    Assert-HostedCandidateTestEnvironment
+    if ($Scenario -cnotin @('v110-upgrade','v110-setup-upgrade')) { throw 'Unexpected legacy profile scenario.' }
+    $profile = New-InstalledGuiProfile -WorkingDirectory $WorkingDirectory
+    $leases = [Collections.Generic.List[IDisposable]]::new()
+    $records = [Collections.Generic.List[object]]::new()
+    try {
+        [void](New-Item -ItemType Directory -Path $profile.AppState -ErrorAction Stop)
+        Set-InstalledFixtureOwner -ProfileRoot $profile.Root -CreatedPath $profile.AppState -Directory $true
+        $fixtures = @(
+            @{ Path = $profile.Notice; Text = '{"version":"2026-12-13-r1"}' },
+            @{ Path = $profile.Preferences; Text = '{"schema":"shadowplayer-app-preferences/1","storage_consent":false,"update_check_permission":false}' }
+        )
+        $encoding = [Text.UTF8Encoding]::new($false, $true)
+        foreach ($fixture in $fixtures) {
+            Assert-NoReparseAncestors -Path $fixture.Path
+            $bytes = $encoding.GetBytes($fixture.Text)
+            $stream = [IO.File]::Open($fixture.Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) }
+            finally { $stream.Dispose() }
+            Set-InstalledFixtureOwner -ProfileRoot $profile.Root -CreatedPath $fixture.Path -Directory $false
+            $fixture['Sha256'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+        }
+        foreach ($path in @($profile.Root,$profile.LocalAppData,$profile.RoamingAppData,$profile.TemporaryDirectory,$profile.AppState)) {
+            Assert-NoReparseAncestors -Path $path
+            $lease = [ShadowPlayerBeta.SyntheticFixtureOwner]::OpenDirectoryLease($path)
+            $leases.Add($lease)
+            $records.Add(@{ Path = $path; Directory = $true; Lease = $lease
+                Identity = [ShadowPlayerBeta.SyntheticFixtureOwner]::DirectoryIdentity($lease)
+                Sddl = (Get-Acl -LiteralPath $path -ErrorAction Stop).Sddl })
+        }
+        foreach ($fixture in $fixtures) {
+            Assert-NoReparseAncestors -Path $fixture.Path
+            $lease = [IO.File]::Open($fixture.Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            $leases.Add($lease)
+            $proof = Get-HostedBaselineFileProof -Path $fixture.Path -MaximumLength 4096
+            if ($proof.Sha256 -cne $fixture.Sha256 -or $proof.Identity -cne [ShadowPlayerBeta.SyntheticFixtureOwner]::Identity($lease)) {
+                throw 'The prepared legacy file could not be verified.'
+            }
+            $records.Add(@{ Path = $fixture.Path; Directory = $false; Lease = $lease; Identity = $proof.Identity
+                Sha256 = $proof.Sha256; Length = $proof.Length; Sddl = (Get-Acl -LiteralPath $fixture.Path -ErrorAction Stop).Sddl })
+        }
+        $prepared = [pscustomobject]@{ Profile = $profile; Fixtures = $fixtures; Records = $records; Leases = $leases }
+        Assert-PreparedLegacyProfile -Prepared $prepared
+        return $prepared
+    }
+    catch {
+        foreach ($lease in $leases) { $lease.Dispose() }
+        throw
+    }
+}
 function Test-InstalledUnknownProfileRefusal {
     param([Parameter(Mandatory = $true)][string]$EnginePath,
           [Parameter(Mandatory = $true)][string]$WorkingDirectory,
           [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-f]{64}$')][string]$ExpectedSha256,
-          [switch]$KnownReceipt, [switch]$WithoutReceipt, [switch]$UnknownSchema)
+          [switch]$KnownReceipt, [switch]$WithoutReceipt, [switch]$UnknownSchema, $PreparedLegacy)
     if (($KnownReceipt -and $WithoutReceipt) -or ($KnownReceipt -and $UnknownSchema) -or
         ($WithoutReceipt -and $UnknownSchema)) { throw 'Conflicting synthetic profile cases.' }
     Assert-NoReparseAncestors -Path $EnginePath
     if ((Get-Sha256Hex -Path $EnginePath) -cne $ExpectedSha256) {
         throw 'The installed profile verifier no longer matches the verified payload.'
     }
+    if ($WithoutReceipt) {
+        if ($null -eq $PreparedLegacy) { throw 'The legacy profile must be prepared before upgrade.' }
+        Assert-PreparedLegacyProfile -Prepared $PreparedLegacy
+        $isolatedProfile = $PreparedLegacy.Profile
+        $fixtures = $PreparedLegacy.Fixtures
+    }
+    else {
+        if ($null -ne $PreparedLegacy) { throw 'Unexpected prepared legacy profile.' }
     $isolatedProfile = New-InstalledGuiProfile -WorkingDirectory $WorkingDirectory
     [void](New-Item -ItemType Directory -Path $isolatedProfile.AppState -ErrorAction Stop)
     Set-InstalledFixtureOwner -ProfileRoot $isolatedProfile.Root -CreatedPath $isolatedProfile.AppState -Directory $true
@@ -1308,6 +1457,7 @@ function Test-InstalledUnknownProfileRefusal {
         if ((Get-Sha256Hex -Path $fixture.Path) -cne $fixture.Sha256) { throw 'Unknown-profile fixture verification failed.' }
     }
 
+    }
     $startInfo = New-InstalledGuiStartInfo -ExecutablePath $EnginePath -IsolatedProfile $isolatedProfile
     $startInfo.ArgumentList.Add('--native-engine')
     $startInfo.RedirectStandardInput = $true
@@ -3593,6 +3743,7 @@ $selfCheckExitCode = $null
 $uiExitCode = $null
 $uninstallCode = $null
 $profileCheckCompleted = $false
+$preparedLegacyProfile = $null
 $installedByThisTest = $false
 $previousInstalledByThisTest = $false
 $legacyCachePresent = $false
@@ -3689,6 +3840,19 @@ try {
             }
             Assert-LegacyInstallerSourceAbsent -Baseline $publishedBaseline
         }
+    }
+
+    # OpenAI-Codex_BeforeWindowsAR: create the legacy state only after the pinned baseline is registered.
+    if ($Scenario -cin @('v110-upgrade','v110-setup-upgrade')) {
+        Assert-HostedCandidateTestEnvironment
+        if (-not $previousInstalledByThisTest -or (Get-ProductState -ProductCode $baseline.ProductCode) -ne 5 -or
+            (Get-ProductState -ProductCode $productCode) -ne -1) {
+            throw 'The legacy profile requires the verified installed 1.1.0 baseline.'
+        }
+        Assert-Registration -ProductCode $baseline.ProductCode -ExpectedName $baseline.ProductName -ExpectedVersion '1.1.0'
+        $currentStep = 'prepare isolated legacy profile before upgrade'
+        $preparedLegacyProfile = New-PreparedLegacyProfile -WorkingDirectory $runnerTemp
+        Assert-PreparedLegacyProfile -Prepared $preparedLegacyProfile
     }
 
     if ($isUpgradeScenario) {
@@ -3979,6 +4143,7 @@ try {
             -ExpectedSha256 $baseline.MsiSha256 -ExpectedLength $baseline.MsiLength
         $legacyCachePresent = Test-PreviousProductManagedCachePresent -ProductCode $baseline.ProductCode
     }
+    if ($null -ne $preparedLegacyProfile) { Assert-PreparedLegacyProfile -Prepared $preparedLegacyProfile }
     $currentStep = 'artifact install'
     $installWatch = $null
     $installMs = 'unavailable'
@@ -4167,6 +4332,7 @@ try {
         $currentStep = 'candidate managed cache check'
         [void](Test-PreviousProductManagedCachePresent -ProductCode $productCode)
     }
+    if ($null -ne $preparedLegacyProfile) { Assert-PreparedLegacyProfile -Prepared $preparedLegacyProfile }
     $currentStep = 'installed directory and dependency check'
     if (-not (Test-Path -LiteralPath $guiPath -PathType Leaf) -or -not (Test-Path -LiteralPath $enginePath -PathType Leaf) -or
         -not (Test-Path -LiteralPath $practicePath -PathType Leaf) -or
@@ -4287,11 +4453,13 @@ try {
         Test-InstalledUnknownProfileRefusal @profileArgs
         Test-InstalledUnknownProfileRefusal @profileArgs -KnownReceipt
         if ($Scenario -cne 'fresh') {
-            Test-InstalledUnknownProfileRefusal @profileArgs -WithoutReceipt
+            Test-InstalledUnknownProfileRefusal @profileArgs -WithoutReceipt -PreparedLegacy $preparedLegacyProfile
+            Assert-PreparedLegacyProfile -Prepared $preparedLegacyProfile
             Test-InstalledUnknownProfileRefusal @profileArgs -UnknownSchema
         }
         Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
         $profileCheckCompleted = $true
+    }
     }
 }
 catch {
@@ -4355,6 +4523,18 @@ finally {
             $cleanupFailureStage = $currentStep
             $cleanupFailureScriptLine = Get-PositiveInvocationScriptLine -ErrorRecord $_
             $cleanupFailure = 'Candidate cleanup or synthetic learning snapshot preservation failed; no manual file deletion was attempted.'
+        }
+    }
+    # OpenAI-Codex_BeforeWindowsAR: verify after uninstall and release only our read leases.
+    if ($null -ne $preparedLegacyProfile) {
+        try { Assert-PreparedLegacyProfile -Prepared $preparedLegacyProfile }
+        catch {
+            $cleanupFailureStage = 'prepared legacy profile preservation'
+            $cleanupFailureScriptLine = Get-PositiveInvocationScriptLine -ErrorRecord $_
+            $cleanupFailure = 'The prepared legacy profile changed; no manual file deletion was attempted.'
+        }
+        finally {
+            foreach ($lease in $preparedLegacyProfile.Leases) { $lease.Dispose() }
         }
     }
 }

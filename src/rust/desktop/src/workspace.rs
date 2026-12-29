@@ -14,6 +14,7 @@
 //! OpenAI-Codex_RecordConfirmAP
 //! OpenAI-Codex_EditorConfirmAO
 //! OpenAI-Codex_StepWireAQ
+//! OpenAI-Codex_WorkspacePathAR
 
 use crate::{messages::tr, worker::Worker, workspace_pages::{PageToken, WorkspacePages}, Desk, DeskWindow};
 use serde::Deserialize;
@@ -491,6 +492,51 @@ fn absolute_path(value: &str, zip: bool) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case("zip")))
 }
 
+// OpenAI-Codex_WorkspacePathAR: Unwrap only one exact pair at the four path entry points.
+// Keep the borrowed spelling for prompts, cancellation, and the actual request.
+fn workspace_path_op(op: &str) -> bool {
+    matches!(op, "root-open" | "root-create" | "load" | "export")
+}
+
+fn workspace_input_path<'a>(op: &str, value: &'a str) -> Option<&'a str> {
+    if !workspace_path_op(op) || value.len() > MAX_PATH || value.chars().any(char::is_control) {
+        return None;
+    }
+    let path = if value.starts_with('"') || value.ends_with('"') {
+        value.strip_prefix('"')?.strip_suffix('"')?
+    } else {
+        value
+    };
+    if path.contains('"') || path.starts_with("/\\") || path.split(['/', '\\']).any(|part| part == "..")
+        || !absolute_path(path, matches!(op, "load" | "export"))
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        // Only drive-rooted paths are accepted. Device names and alternate streams are not files.
+        let mut components = Path::new(path).components();
+        if !matches!(components.next(), Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
+            || path.get(2..)?.chars().any(|c| matches!(c, ':' | '<' | '>' | '|' | '?' | '*'))
+        {
+            return None;
+        }
+        for component in components {
+            if let std::path::Component::Normal(name) = component {
+                let stem = name.to_str()?.split('.').next()?.trim_end_matches(' ').to_ascii_uppercase();
+                let numbered = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+                if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+                    || numbered.is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(path)
+}
+
 fn relative_json(value: &str) -> bool {
     if value.is_empty() || value.len() > MAX_PATH || value.contains('\0') || value.contains(':') {
         return false;
@@ -865,10 +911,27 @@ fn refused(ui: &DeskWindow) {
         "此操作不可用。请核对所选项目与工作区状态。"));
 }
 
+fn workspace_path_refused(ui: &DeskWindow, zip: bool) {
+    set_status(ui, true, |lang| if zip {
+        tr(lang, "Enter a local absolute ZIP path. One pair of surrounding double quotes is allowed. Remove control characters and parent-directory segments.",
+            "Enter a local absolute ZIP path. One pair of surrounding double quotes is allowed. Remove control characters and parent-directory segments.",
+            "請輸入本機 ZIP 絕對路徑，可使用一對首尾雙引號。不可含控制字元或上層目錄片段。",
+            "請輸入本機 ZIP 絕對路徑，可使用一對首尾雙引號。不可含控制字元或上層目錄片段。",
+            "请输入本地 ZIP 绝对路径，可使用一对首尾双引号。不可含控制字符或上级目录片段。")
+    } else {
+        tr(lang, "Enter a local absolute folder path. One pair of surrounding double quotes is allowed. Remove control characters and parent-directory segments.",
+            "Enter a local absolute folder path. One pair of surrounding double quotes is allowed. Remove control characters and parent-directory segments.",
+            "請輸入本機資料夾絕對路徑，可使用一對首尾雙引號。不可含控制字元或上層目錄片段。",
+            "請輸入本機資料夾絕對路徑，可使用一對首尾雙引號。不可含控制字元或上層目錄片段。",
+            "请输入本地文件夹绝对路径，可使用一对首尾双引号。不可含控制字符或上级目录片段。")
+    });
+}
+
 fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
     let desk = ui.global::<Desk>();
     let lang = desk.get_lang();
     let title = match op {
+        "root-open" => tr(lang, "Open workspace folder?", "Open workspace folder?", "要開啟工作區資料夾嗎？", "要開啟工作區資料夾嗎？", "要打开工作区文件夹吗？"),
         "new-folder" => tr(lang, "Confirm folder creation", "Confirm folder creation", "確認建立資料夾", "確認建立資料夾", "确认创建文件夹"),
         "rename-file" => tr(lang, "Confirm rename", "Confirm rename", "確認重新命名", "確認重新命名", "确认重命名"),
         "move-file" => tr(lang, "Confirm move", "Confirm move", "確認移動", "確認移動", "确认移动"),
@@ -883,6 +946,8 @@ fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
         _ => tr(lang, "Discard unsaved changes?", "Discard unsaved changes?", "要捨棄未儲存的變更嗎？", "要捨棄未儲存的變更嗎？", "要放弃未保存的更改吗？"),
     };
     let detail = match op {
+        "root-open" => tr(lang, "Open the specified local workspace folder.", "Open the specified local workspace folder.",
+            "開啟指定的本機工作區資料夾。", "開啟指定的本機工作區資料夾。", "打开指定的本地工作区文件夹。"),
         "new-folder" => tr(lang, "Create a folder in this workspace.", "Create a folder in this workspace.", "在此工作區建立資料夾。", "在此工作區建立資料夾。", "在此工作区创建文件夹。"),
         "rename-file" => tr(lang, "Rename the selected file in this workspace.", "Rename the selected file in this workspace.", "重新命名此工作區所選檔案。", "重新命名此工作區所選檔案。", "重命名此工作区所选文件。"),
         "move-file" => tr(lang, "Move the selected file within this workspace.", "Move the selected file within this workspace.", "在此工作區內移動所選檔案。", "在此工作區內移動所選檔案。", "在此工作区内移动所选文件。"),
@@ -907,7 +972,7 @@ fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
         "export" => tr(lang, "Write the current trained examples to a new local ZIP. Existing files will not be overwritten.", "Write the current trained examples to a new local ZIP. Existing files will not be overwritten.", "將目前訓練樣本寫入新的本機 ZIP，不會覆寫現有檔案。", "將目前訓練樣本寫入新的本機 ZIP，不會覆寫現有檔案。", "将当前训练样本写入新的本地 ZIP，不会覆盖现有文件。"),
         _ => tr(lang, "The current editor draft will be discarded if this action succeeds.", "The current editor draft will be discarded if this action succeeds.", "操作成功後將捨棄目前的編輯草稿。", "操作成功後將捨棄目前的編輯草稿。", "操作成功后将放弃当前的编辑草稿。"),
     };
-    let detail = if dirty && matches!(op, "save" | "trash" | "restore" | "load" | "export"
+    let detail = if dirty && matches!(op, "root-open" | "save" | "trash" | "restore" | "load" | "export"
         | "record-save" | "record-delete") {
         format!("{} {}", detail, tr(lang,
             "The editor also contains unsaved changes.",
@@ -922,7 +987,7 @@ fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
             "建立資料庫後，目前的編輯草稿將被捨棄。",
             "创建数据库后，当前编辑草稿将被放弃。"))
     } else { detail };
-    let detail = if matches!(op, "load" | "export") {
+    let detail = if matches!(op, "root-open" | "load" | "export") {
         format!("{detail}\n{value}")
     } else { detail };
     desk.set_prompt(title);
@@ -1336,6 +1401,14 @@ impl Workspace {
 
     /// Cancel an unsubmitted ZIP prompt without touching other confirmations.
     pub fn cancel_zip_prompt(&mut self, path: &str) {
+        // The shell may retain the quoted input while the workspace owns the unquoted path.
+        let path = if self.zip_path.as_deref() == Some(path)
+            || prompt_matches(self.prompt.as_ref(), "load", path)
+        {
+            path
+        } else {
+            workspace_input_path("load", path).unwrap_or(path)
+        };
         if prompt_matches(self.prompt.as_ref(), "load", path) {
             self.prompt = None;
         }
@@ -1531,15 +1604,19 @@ impl Workspace {
 
     /// Handle a workspace action. The caller repeats the exact action after confirmation.
     pub fn handle(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) -> bool {
+        // OpenAI-Codex_WorkspacePathAR: Invalidate old proofs even for invalid path input.
+        let path = workspace_path_op(op).then(|| workspace_input_path(op, value)).flatten();
+        let invalid_path = workspace_path_op(op) && path.is_none();
+        let value = path.unwrap_or(value);
         // A different action cannot reuse a record confirmation.
         if self.record_prompt_proof.is_some()
-            && !(confirmed && prompt_matches(self.prompt.as_ref(), op, value))
+            && !(!invalid_path && confirmed && prompt_matches(self.prompt.as_ref(), op, value))
         {
             self.record_prompt_proof = None;
             self.prompt = None;
             ui.global::<Desk>().set_confirming(false);
         }
-        if op != "load" && self.zip_path.is_some() { self.clear_zip_review(ui); }
+        if (op != "load" || invalid_path) && self.zip_path.is_some() { self.clear_zip_review(ui); }
         if op == "load" && !confirmed && self.zip_path.is_some() {
             refused(ui);
             return true;
@@ -1758,7 +1835,7 @@ impl Workspace {
         }
         let full_save = (op == "save").then(|| self.current_draft().to_owned());
         let value = full_save.as_deref().unwrap_or(value);
-        if self.busy() || !valid_value(op, value) || !self.selected(op, value)
+        if self.busy() || invalid_path || !valid_value(op, value) || !self.selected(op, value)
             || (record_action_with_draft(op) && value.len() > 1024 * 1024)
             || (op == "export" && (self.trained.is_none() || self.trained_origin.as_ref()
                 .is_some_and(|origin| self.trained.as_ref() != Some(&origin.rows)
@@ -1766,7 +1843,12 @@ impl Workspace {
             || (!self.session_valid && !matches!(op, "root-open" | "root-create" | "load" | "export"))
         {
             self.prompt = None;
-            refused(ui);
+            if invalid_path {
+                ui.global::<Desk>().set_confirming(false);
+                if !self.busy() && (self.session_valid || matches!(op, "root-open" | "root-create" | "load" | "export")) {
+                    workspace_path_refused(ui, matches!(op, "load" | "export"));
+                } else { refused(ui); }
+            } else { refused(ui); }
             return true;
         }
         let must_confirm = needs_confirmation(op, self.dirty() && !matches!(op, "load" | "export"));
@@ -1845,6 +1927,7 @@ impl Workspace {
                     "重新開啟同一資料夾與文件以核對狀態。將保留本機草稿，不會重試寫入。",
                     "重新開啟同一資料夾與文件以核對狀態。將保留本機草稿，不會重試寫入。",
                     "重新打开同一文件夹和文档以核对状态。将保留本地草稿，不会重试写入。"));
+                desk.set_prompt_detail(format!("{}\n{value}", desk.get_prompt_detail()).into());
             }
             if op == "export" {
                 if let Some(origin) = self.trained_origin.as_ref() {
@@ -3408,6 +3491,60 @@ mod tests {
         assert!(organization_target(snapshot, "new-folder", "group").is_none());
         assert!(organization_target(snapshot, "rename-file", "../case.json").is_none());
     }
+    #[test]
+    fn workspace_paths_unquote_only_at_explicit_entry_points() {
+        // OpenAI-Codex_WorkspacePathAR: Exercise native absolute paths without filesystem access.
+        #[cfg(windows)]
+        let (folder, zip) = (r"C:\My Game\遊戲", r"C:\My Game\學習.ZIP");
+        #[cfg(not(windows))]
+        let (folder, zip) = ("/My Game/遊戲", "/My Game/學習.ZIP");
+        for op in ["root-open", "root-create", "load", "export"] {
+            let path = if matches!(op, "load" | "export") { zip } else { folder };
+            let quoted = format!("\"{path}\"");
+            assert_eq!(workspace_input_path(op, path), Some(path));
+            assert_eq!(workspace_input_path(op, &quoted), Some(path));
+            for bad in [format!("{path}\""), format!("\"{path}"), format!(" \"{path}\""),
+                format!("\"{path}\" "), format!("\"{path}\"\""), format!("\"{path}\"more\""),
+                format!("\"{path}\n\""), format!("{path}\r"), format!("{path}/../other"),
+                "relative".into(), "\"relative\"".into(), "\"\"".into(), "".into(),
+                r"\\server\share\file.zip".into(), r"\\?\C:\file.zip".into(),
+                "file:///tmp/file.zip".into()] {
+                assert!(workspace_input_path(op, &bad).is_none(), "{op}");
+            }
+            let too_long = format!("\"{path}{}\"", "x".repeat(MAX_PATH));
+            assert!(workspace_input_path(op, &too_long).is_none());
+        }
+        assert!(workspace_input_path("new-json", folder).is_none());
+        assert!(workspace_input_path("load", folder).is_none());
+        assert!(workspace_input_path("export", folder).is_none());
+        #[cfg(windows)]
+        for bad in [r"C:\NUL.zip", r"C:\Game\COM1.zip", r"C:\Game\file.zip:stream",
+            r"\\.\C:\file.zip"] {
+            assert!(workspace_input_path("load", bad).is_none());
+        }
+    }
+
+    #[test]
+    fn quoted_zip_cancel_and_reentry_bind_the_same_path() {
+        #[cfg(windows)]
+        let path = r"C:\My Game\學習.zip";
+        #[cfg(not(windows))]
+        let path = "/My Game/學習.zip";
+        let quoted = format!("\"{path}\"");
+        let canonical = workspace_input_path("load", &quoted).unwrap();
+        let mut workspace = Workspace::default();
+        workspace.prompt = Some(("load".into(), canonical.into()));
+        workspace.zip_path = Some(canonical.into());
+        assert!(prompt_matches(workspace.prompt.as_ref(), "load", workspace_input_path("load", path).unwrap()));
+        assert!(!prompt_matches(workspace.prompt.as_ref(), "export", canonical));
+        workspace.cancel_zip_prompt(&quoted);
+        assert!(workspace.prompt.is_none() && workspace.zip_path.is_none());
+        workspace.prompt = Some(("export".into(), canonical.into()));
+        workspace.cancel_zip_prompt(&quoted);
+        assert!(prompt_matches(workspace.prompt.as_ref(), "export", canonical));
+        assert_eq!(workspace_input_path("load", &quoted), Some(path));
+    }
+
     #[test]
     fn action_contract_and_confirmation_are_explicit() {
         assert!(operation("root-open"));

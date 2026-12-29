@@ -376,7 +376,98 @@ class ProfileProbeContractTests(unittest.TestCase):
                 fixture.unchanged()
 
 
+# OpenAI-Codex_UpgradeTarAR: real extraction is limited to the hosted synthetic runner.
+@unittest.skipUnless(sys.platform == "linux"
+                     and os.environ.get("GITHUB_ACTIONS") == "true"
+                     and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+                     and os.environ.get("RUNNER_OS") == "Linux"
+                     and os.environ.get("GITHUB_REPOSITORY") == probe.REPOSITORY,
+                     "GitHub-hosted synthetic extraction only")
+class HostedTarDescriptorTests(unittest.TestCase):
+    def test_extract_uses_and_closes_private_directory_descriptor(self):
+        runner = probe.require_hosted()
+        for valid in (True, False):
+            with self.subTest(valid=valid), tempfile.TemporaryDirectory(
+                    prefix="shadowplayer-upgrade-qa-", dir=runner) as temporary:
+                work = Path(temporary)
+                identity = probe.directory_identity(work.lstat())
+                archive = work / "fixture.tar.gz"
+                sha = LinuxTreeGuardTests().archive(archive)
+                expected = LinuxTreeGuardTests().manifest()
+                original = probe.guard.extract_tar
+                descriptors = []
+
+                def capture(path, fd, entries, checksum):
+                    self.assertIs(type(fd), int)
+                    self.assertEqual(probe.directory_identity(os.fstat(fd)), identity)
+                    descriptors.append(fd)
+                    return original(path, fd, entries, checksum)
+
+                with patch.object(probe.guard, "extract_tar", side_effect=capture):
+                    if valid:
+                        probe.extract_previous(archive, work, runner, identity, expected, sha)
+                    else:
+                        with self.assertRaises(probe.guard.UpgradeError):
+                            probe.extract_previous(archive, work, runner, identity, expected, "0" * 64)
+                self.assertEqual(len(descriptors), 1)
+                with self.assertRaises(OSError):
+                    os.fstat(descriptors[0])
+                if valid:
+                    probe.guard.verify_tree(work / "ShadowPlayer", expected, os.getuid())
+                else:
+                    self.assertFalse((work / "ShadowPlayer").exists())
+                self.assertEqual({p.name for p in work.iterdir()},
+                                 {"fixture.tar.gz", "ShadowPlayer"} if valid else {"fixture.tar.gz"})
+
+    def test_real_helper_upgrade_cancel_and_failure_with_synthetic_archives(self):
+        runner = probe.require_hosted()
+        with tempfile.TemporaryDirectory(prefix="shadowplayer-upgrade-input-", dir=runner) as inputs:
+            inputs = Path(inputs)
+            previous = inputs / "ShadowPlayer_1.1.0_linux-x86_64.tar.gz"
+            candidate = inputs / "ShadowPlayer_1.1.1_linux-x86_64.tar.gz"
+            previous_sha = LinuxTreeGuardTests().archive(previous)
+            pin = (previous.name, previous.stat().st_size, previous_sha)
+            # Embed the real guard with a pin for this synthetic previous archive only.
+            helper = (Path(guard.__file__).read_bytes()
+                      + ("\nPINS['tar'] = " + repr(pin)
+                         + "\nraise SystemExit(main_tar())\n").encode("ascii"))
+            extra = (("ShadowPlayer/upgrade.py", "file", helper),
+                     ("ShadowPlayer/ShadowPlayerEngine", "file", b"synthetic engine"))
+            sha = LinuxTreeGuardTests().archive(candidate, extra)
+            for scenario in ("upgrade", "cancel", "failure"):
+                with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(
+                        prefix="shadowplayer-upgrade-qa-", dir=runner) as temporary:
+                    work = Path(temporary)
+                    identity = probe.directory_identity(work.lstat())
+                    fixture = probe.ProfileFixture(work)
+                    environment = probe.profile_environment(fixture.home)
+                    environment.update({key: os.environ[key] for key in
+                                        ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "GITHUB_REPOSITORY")})
+                    environment["SHADOWPLAYER_UPGRADE_CONSENT"] = "no" if scenario == "cancel" else "yes"
+                    with patch.dict(probe.guard.PINS, {"tar": pin}), \
+                            patch.object(fixture, "exercise") as exercise:
+                        probe.check_tar(previous, candidate, sha, scenario, work, environment,
+                                        fixture, runner, identity)
+                    self.assertEqual(exercise.call_count, int(scenario == "upgrade"))
+                    fixture.unchanged()
+
+
+    def test_replaced_identity_is_rejected_before_extraction(self):
+        runner = probe.require_hosted()
+        with tempfile.TemporaryDirectory(prefix="shadowplayer-upgrade-qa-", dir=runner) as temporary:
+            work = Path(temporary)
+            identity = probe.directory_identity(work.lstat())
+            wrong = (identity[0], identity[1] + 1, *identity[2:])
+            with patch.object(probe.guard, "extract_tar") as extract:
+                with self.assertRaises(probe.guard.UpgradeError):
+                    probe.extract_previous(work / "missing", work, runner, wrong, {}, "0" * 64)
+            extract.assert_not_called()
+            self.assertEqual(list(work.iterdir()), [])
+
+
+
 if __name__ == "__main__":
     unittest.main()
 
 # OpenAI-Codex_UpgradeLinuxAQ
+# OpenAI-Codex_UpgradeTarAR

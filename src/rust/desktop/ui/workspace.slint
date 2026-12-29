@@ -3,6 +3,7 @@
 // OpenAI-Codex_WorkspaceUI
 // OpenAI-Codex_WorkspaceFormsN
 // OpenAI-Codex_WorkspaceControlsO
+// OpenAI-Codex_PathCopyAR: Localized path examples show format only.
 import { Desk } from "state.slint";
 import { ScrollView } from "std-widgets.slint";
 
@@ -777,19 +778,19 @@ export component WorkspacePage inherits Rectangle {
                             wrap: word-wrap;
                         }
                         Text {
-                            text: Desk.tx("Examples only. Replace the placeholders with your own folder and file names.", "Examples only. Replace the placeholders with your own folder and file names.", "以下僅為範例，請將佔位文字換成自己的資料夾及檔名。", "以下僅為範例，請將佔位文字換成自己的資料夾及檔名。", "以下仅为示例，请将占位文字换成自己的文件夹和文件名。");
+                            text: Desk.tx("Format examples only. Enter your full local ZIP path. Paired double quotes may remain.", "Format examples only. Enter your full local ZIP path. Paired double quotes may remain.", "以下僅為格式範例。請輸入自己的本機 ZIP 完整路徑，可保留成對雙引號。", "以下僅為格式範例。請輸入自己的本機 ZIP 完整路徑，可保留成對雙引號。", "以下仅为格式示例。请输入自己的本地 ZIP 完整路径，可保留成对双引号。");
                             color: #a8bbc5;
                             font-size: 14px;
                             wrap: word-wrap;
                         }
                         Text {
-                            text: "Windows: C:\\<folder>\\<name>.zip";
+                            text: Desk.tx("Windows: C:\\Users\\Alex\\Documents\\Example.zip", "Windows: C:\\Users\\Alex\\Documents\\Example.zip", "Windows: C:\\Users\\Alex\\Documents\\範例.zip", "Windows: C:\\Users\\Alex\\Documents\\範例.zip", "Windows: C:\\Users\\Alex\\Documents\\示例.zip");
                             color: #eef5fa;
                             font-size: 14px;
                             wrap: char-wrap;
                         }
                         Text {
-                            text: "Linux: /home/<user>/<name>.zip";
+                            text: Desk.tx("Linux: /home/alex/Example.zip", "Linux: /home/alex/Example.zip", "Linux: /home/alex/範例.zip", "Linux: /home/alex/範例.zip", "Linux: /home/alex/示例.zip");
                             color: #eef5fa;
                             font-size: 14px;
                             wrap: char-wrap;
@@ -900,23 +901,19 @@ export component WorkspacePage inherits Rectangle {
                             wrap: word-wrap;
                         }
                         Text {
-                            text: Desk.tx("Path examples only. Replace the placeholders with your own names.",
-                                "Path examples only. Replace the placeholders with your own names.",
-                                "以下僅為路徑範例，請將佔位文字換成自己的名稱。",
-                                "以下僅為路徑範例，請將佔位文字換成自己的名稱。",
-                                "以下仅为路径示例，请将占位文字替换为自己的名称。");
+                            text: Desk.tx("Format examples only. Enter your full local folder path. Paired double quotes may remain.", "Format examples only. Enter your full local folder path. Paired double quotes may remain.", "以下僅為格式範例。請輸入自己的本機資料夾完整路徑，可保留成對雙引號。", "以下僅為格式範例。請輸入自己的本機資料夾完整路徑，可保留成對雙引號。", "以下仅为格式示例。请输入自己的本地文件夹完整路径，可保留成对双引号。");
                             color: #a8bbc5;
                             font-size: 14px;
                             wrap: word-wrap;
                         }
                         Text {
-                            text: "Windows: C:\\<folder>\\<workspace>";
+                            text: Desk.tx("Windows: C:\\Users\\Alex\\Documents\\ExampleWorkspace", "Windows: C:\\Users\\Alex\\Documents\\ExampleWorkspace", "Windows: C:\\Users\\Alex\\Documents\\範例工作區", "Windows: C:\\Users\\Alex\\Documents\\範例工作區", "Windows: C:\\Users\\Alex\\Documents\\示例工作区");
                             color: #eef5fa;
                             font-size: 14px;
                             wrap: char-wrap;
                         }
                         Text {
-                            text: "Linux: /home/<user>/<workspace>";
+                            text: Desk.tx("Linux: /home/alex/ExampleWorkspace", "Linux: /home/alex/ExampleWorkspace", "Linux: /home/alex/範例工作區", "Linux: /home/alex/範例工作區", "Linux: /home/alex/示例工作区");
                             color: #eef5fa;
                             font-size: 14px;
                             wrap: char-wrap;

@@ -10,7 +10,10 @@ export component ContrastCheck inherits Rectangle {
     in-out property <bool> checked: false;
     min-height: max(44px, label_text.preferred-height + 12px);
     preferred-height: self.min-height;
-    background: #141c22;
+    // OpenAI-Codex_ConsentLanguageAR: Show pointer states on the caption without replacing the native indicator.
+    background: !root.available ? #182128 : caption-hit.pressed ? #31515a : caption-hit.has-hover ? #243b44 : #141c22;
+    border-width: !root.available || caption-hit.has-hover || caption-hit.pressed ? 1px : 0px;
+    border-color: !root.available ? #354650 : #8eeaf1;
     border-radius: 5px;
     Rectangle {
         x: 0px;
@@ -40,7 +43,7 @@ export component ContrastCheck inherits Rectangle {
         wrap: word-wrap;
         vertical-alignment: center;
     }
-    TouchArea {
+    caption-hit := TouchArea {
         x: 48px;
         width: max(0px, parent.width - 48px);
         height: parent.height;
@@ -62,6 +65,7 @@ export component ConsentPage inherits Rectangle {
     changed display-language => {
         root.terms-checked = false;
         root.remember-checked = false;
+        root.reset-checked = false;
     }
     property <bool> ready: Desk.profile-ready;
     changed resetting => { root.reset-checked = false; }
@@ -132,9 +136,9 @@ export component ConsentPage inherits Rectangle {
                 }
                 SettingsAction {
                     caption: Desk.tx("Confirm reset", "Confirm reset", "確認重設", "確認重設", "确认重置");
-                    available: root.reset-checked && !Desk.busy && !Desk.confirming;
+                    available: root.reset-checked && Desk.profile-ready && Desk.reset-required && !Desk.busy && !Desk.confirming;
                     activated => {
-                        if (root.reset-checked && Desk.profile-ready && !Desk.busy && !Desk.confirming) { Desk.action("reset", ""); }
+                        if (root.reset-checked && Desk.profile-ready && Desk.reset-required && !Desk.busy && !Desk.confirming) { Desk.action("reset", ""); }
                     }
                 }
             }

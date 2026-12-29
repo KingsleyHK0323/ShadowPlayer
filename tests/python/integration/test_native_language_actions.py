@@ -188,6 +188,40 @@ class NativeLanguageActionsTests(unittest.TestCase):
         self.assertRegex(branch, r"\bdesk\s*\.\s*set_lang\s*\(\s*lang\s*\)")
         self.assertRegex(branch, r'\bself\s*\.\s*profile\s*\.\s*handle\s*\(\s*ui\s*,\s*"language"')
 
+    def test_consent_language_clears_all_decisions_without_submitting(self):
+        # OpenAI-Codex_ConsentLanguageAR: Check wiring only; this is not a UI interaction test.
+        consent = one_block(read_ui("consent.slint"), r"\bcomponent\s+ConsentPage\b[^{]*\{")
+        changed = one_block(consent, r"\bchanged\s+display-language\s*=>\s*\{")
+        for name in ("terms-checked", "remember-checked", "reset-checked"):
+            self.assertEqual(len(re.findall(rf"\broot\s*\.\s*{name}\s*=\s*false\s*;", changed)), 1)
+            self.assertNotRegex(changed, rf"\broot\s*\.\s*{name}\s*=\s*true\s*;")
+        self.assertNotRegex(changed, r"\bDesk\s*\.\s*action\s*\(")
+
+        reset_action = r'\bDesk\s*\.\s*action\s*\(\s*"reset"\s*,'
+        self.assertEqual(len(re.findall(reset_action, consent)), 1)
+        actions = blocks(consent, r"\bSettingsAction\s*\{")
+        reset = [action for action in actions if re.search(reset_action, action)]
+        self.assertEqual(len(reset), 1)
+        gate = r"root\.reset-checked\s*&&\s*Desk\.profile-ready\s*&&\s*Desk\.reset-required\s*&&\s*!Desk\.busy\s*&&\s*!Desk\.confirming"
+        self.assertRegex(reset[0], rf"\bavailable\s*:\s*{gate}\s*;")
+        activated = one_block(reset[0], r"\bactivated\s*=>\s*\{")
+        guarded = one_block(activated, rf"\bif\s*\(\s*{gate}\s*\)\s*\{{")
+        self.assertRegex(guarded, reset_action)
+        self.assertEqual(len(re.findall(reset_action, activated)), 1)
+        self.assertRegex(consent, r"\bchecked\s*<=>\s*root\.reset-checked\s*;")
+
+    def test_consent_caption_feedback_keeps_native_checkbox(self):
+        consent = read_ui("consent.slint")
+        check = one_block(consent, r"\bcomponent\s+ContrastCheck\b[^{]*\{")
+        self.assertRegex(check, r"\bCheckBox\s*\{")
+        self.assertRegex(check, r"\bchecked\s*<=>\s*root\.checked\s*;")
+        self.assertRegex(check, r"\benabled\s*:\s*root\.available\s*;")
+        self.assertRegex(check, r"!root\.available\s*\?")
+        self.assertRegex(check, r"\bcaption-hit\.pressed\b")
+        self.assertRegex(check, r"\bcaption-hit\.has-hover\b")
+        hit = one_block(check, r"\bcaption-hit\s*:=\s*TouchArea\s*\{")
+        self.assertRegex(hit, r"\benabled\s*:\s*root\.available\s*;")
+        self.assertRegex(hit, r"\broot\.checked\s*=\s*!\s*root\.checked\s*;")
 
 if __name__ == "__main__":
     unittest.main()

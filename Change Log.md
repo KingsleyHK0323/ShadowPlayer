@@ -5,6 +5,10 @@
 - Describe renewed window selection and permission after identity or geometry changes, including same-name windows. Clarify separate in-memory cache clearing and permanent original deletion with two confirmations, scrollable warnings and Cancel priority in short windows.
 - Explain the five-language first screen, separate remembered acceptance, and workspace path confirmation with SQLite identity rechecks. Describe source-origin timing and pre-setpts frame duration checks for interval-end coverage. Hosted and physical acceptance remain unverified. <!-- OpenAI-Codex_docs_app_ap -->
 
+- Allow one surrounding pair of double quotes on copied local absolute paths in native game-folder and learning ZIP fields. Review the unquoted target before confirmation; relative and remote paths remain unavailable.
+- Require renewed review of the cleanup warning after an upgrade language change. Reset needs separate confirmation and preserves workspaces and exports.
+- Extend pending checks for cancelled knowledge exports, one-use records and stale rejection, Linux extraction using directory descriptors, and the same isolated Windows refusal case before and after a 1.1.0 upgrade. General-account cleanup remains unverified. <!-- OpenAI-Codex_docs_app_ar -->
+
 ## Unreleased — Compact Files, input sources and video corrections
 
 - Fix shared video result handling after unlinking a clip. Export and verify the remaining related clips again before confirming further actions. The original file and unrelated groups remain unchanged.
