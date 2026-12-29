@@ -5,6 +5,7 @@
 # OpenAI-Codex_SourceCode03
 # OpenAI-Codex_WindowProofX
 # OpenAI-Codex_InventoryRegistryY
+# OpenAI-Codex_PeerVideoAA
 
 from dataclasses import replace
 from hashlib import sha256
@@ -22,6 +23,7 @@ from shadowplayer_worker.app import native_video
 from shadowplayer_worker.app.native_video_moments import annotation_window
 from shadowplayer_worker.app.native_video_storage import NativeVideoStorage
 from shadowplayer_worker.learning.video_learning import FeatureEvidence, Frame
+from shadowplayer_worker.workspace.learning_workspace import WorkspaceConflict
 from shadowplayer_worker.workspace.studio_repository import StudioRepository
 from shadowplayer_worker.workspace.video_evidence import (
     AuthorizedScope, Evidence, EvidenceBook, InputLink, Proposal,
@@ -385,8 +387,9 @@ class VideoRegistryTests(unittest.TestCase):
         self.assertTrue(self.archive.exists())
 
     def test_shared_source_in_another_registered_root_is_not_deleted(self):
-        second_root = self.root / "other"
-        second_root.mkdir()
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        second_root = Path(temp.name).resolve(strict=True)
         roots = (self.root, second_root)
         first_repo = StudioRepository(self.root, registered_roots=roots)
         other_repo = StudioRepository(second_root, registered_roots=roots)
@@ -406,6 +409,7 @@ class VideoRegistryTests(unittest.TestCase):
                                                   str(self.source), self.digest)["status"], "ok")
         before = (first_repo.read(self.game, "video"), other_repo.read(other_game, "video"))
         files = {p.relative_to(self.root) for p in self.root.rglob("*") if p.is_file()}
+        peer_files = {p.relative_to(second_root): p.read_bytes() for p in second_root.rglob("*") if p.is_file()}
         source_bytes, archive_bytes = self.source.read_bytes(), self.archive.read_bytes()
         snapshots = {p: p.read_bytes() for p in
                      (self.root / ".shadowplayer-studio" / self.game).glob("video-result-*.spdb")}
@@ -420,10 +424,13 @@ class VideoRegistryTests(unittest.TestCase):
         self.assertEqual(self.archive.read_bytes(), archive_bytes)
         self.assertEqual({p: p.read_bytes() for p in snapshots}, snapshots)
         self.assertEqual({p.relative_to(self.root) for p in self.root.rglob("*") if p.is_file()}, files)
+        self.assertEqual({p.relative_to(second_root): p.read_bytes() for p in second_root.rglob("*")
+                          if p.is_file()}, peer_files)
 
     def test_existing_shared_source_cannot_bind_result_or_be_deleted(self):
-        second_root = self.root / "other"
-        second_root.mkdir()
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        second_root = Path(temp.name).resolve(strict=True)
         roots = (self.root, second_root)
         first_repo = StudioRepository(self.root, registered_roots=roots)
         other_repo = StudioRepository(second_root, registered_roots=roots)
@@ -439,6 +446,7 @@ class VideoRegistryTests(unittest.TestCase):
         self.attest(first_repo)
         before = (first_repo.read(self.game, "video"), other_repo.read(other_game, "video"))
         files = {p.relative_to(self.root) for p in self.root.rglob("*") if p.is_file()}
+        peer_files = {p.relative_to(second_root): p.read_bytes() for p in second_root.rglob("*") if p.is_file()}
         source_bytes, archive_bytes = self.source.read_bytes(), self.archive.read_bytes()
         result = self.storage.bind_result(first_repo, self.game, str(self.archive))
         self.assertEqual((result["status"], result["error"]), ("error", "shared_file"))
@@ -449,6 +457,21 @@ class VideoRegistryTests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), source_bytes)
         self.assertEqual(self.archive.read_bytes(), archive_bytes)
         self.assertEqual({p.relative_to(self.root) for p in self.root.rglob("*") if p.is_file()}, files)
+        self.assertEqual({p.relative_to(second_root): p.read_bytes() for p in second_root.rglob("*")
+                          if p.is_file()}, peer_files)
+
+    def test_nested_registered_root_is_rejected_without_changes(self):
+        nested = self.root / "nested"
+        nested.mkdir()
+        before = self.repo.read(self.game, "video")
+        files = {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        with self.assertRaises(WorkspaceConflict):
+            StudioRepository(self.root, registered_roots=(self.root, nested)).create_game("Rejected")
+        self.assertFalse((nested / ".shadowplayer-studio").exists())
+        self.assertEqual(self.repo.read(self.game, "video"), before)
+        self.assertEqual({p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*")
+                          if p.is_file()}, files)
+        self.assertTrue(self.source.exists() and self.archive.exists())
 
     def test_imported_reviews_and_revoked_generation_do_not_authorize(self):
         self.assertEqual(self.storage.bind_source(self.repo, self.game, self.clip, str(self.source),

@@ -1,4 +1,5 @@
 # Authored by: OpenAI-Codex_LayoutArtifacts
+# Modified by: OpenAI-Codex_StudioArtifactAA
 """Convert hosted synthetic Slint snapshots to lossless RGB PNG files."""
 
 import hashlib
@@ -116,6 +117,57 @@ def encode_png(rgb: bytes, width: int, height: int) -> bytes:
             png_chunk(b"IDAT", compressed) + png_chunk(b"IEND", b""))
 
 
+def inventory(directory: Path, names: dict[str, int]) -> None:
+    """Require exactly the named entries without traversing any entry."""
+    found = set()
+    for path in directory.iterdir():
+        require(path.name in names and path.name not in found, "Unexpected evidence inventory")
+        found.add(path.name)
+    require(found == set(names), "Incomplete evidence inventory")
+
+
+def collect_snapshots(raw: Path, names: dict[str, int]) -> tuple[tuple[int, int], dict]:
+    identity = directory_identity(raw)
+    if os.name == "posix":
+        require(raw.lstat().st_mode & 0o077 == 0, "Evidence directory is not private")
+    inventory(raw, names)
+    snapshots = {}
+    for name, wide in names.items():
+        _, _, _, file_id, digest = read_snapshot(raw / name, wide)
+        snapshots[name] = (file_id, digest)
+    check_snapshots(raw, names, identity, snapshots)
+    return identity, snapshots
+
+
+def check_snapshots(raw: Path, names: dict[str, int], identity: tuple[int, int],
+                    snapshots: dict) -> None:
+    require(directory_identity(raw) == identity, "Evidence directory changed")
+    inventory(raw, names)
+    for name in names:
+        require(file_identity((raw / name).lstat()) == snapshots[name][0], "Evidence file changed")
+
+
+def verify_png(path: Path, expected: tuple[int, ...], digest: str) -> None:
+    require(file_identity(path.lstat(), expected[2]) == expected, "PNG file changed")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    with os.fdopen(descriptor, "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        require(file_identity(opened) == expected, "PNG file changed")
+        hashed = hashlib.sha256()
+        remaining = expected[2]
+        while remaining:
+            chunk = stream.read(min(65536, remaining))
+            require(bool(chunk), "PNG file changed")
+            hashed.update(chunk)
+            remaining -= len(chunk)
+        require(not stream.read(1), "PNG file changed")
+        finished = os.fstat(stream.fileno())
+        require(file_identity(finished) == expected and finished.st_ctime_ns == opened.st_ctime_ns,
+                "PNG file changed")
+    require(file_identity(path.lstat()) == expected and hashed.hexdigest() == digest, "PNG file changed")
+
+
 def main() -> None:
     require(not sys.argv[1:] and sys.platform in ("win32", "linux"), "Invalid invocation")
     require(os.environ.get("GITHUB_ACTIONS") == "true" and
@@ -124,41 +176,54 @@ def main() -> None:
             os.environ.get("GITHUB_JOB") == "native" and
             os.environ.get("GITHUB_REPOSITORY") == "KingsleyHK0323/ShadowPlayer" and
             os.environ.get("GITHUB_REF") == "refs/heads/Source_Code" and
-            os.environ.get("SHADOWPLAYER_LAYOUT_EVIDENCE") == "1", "Untrusted evidence context")
+            os.environ.get("SHADOWPLAYER_LAYOUT_EVIDENCE") == "1" and
+            os.environ.get("SHADOWPLAYER_STUDIO_EVIDENCE") == "1", "Untrusted evidence context")
+    if os.name == "posix":
+        os.umask(0o077)
     temp = Path(os.environ.get("RUNNER_TEMP", ""))
     directory_identity(temp)
-    raw = temp / "shadowplayer-layout-raw"
-    raw_identity = directory_identity(raw)
-    if os.name == "posix":
-        require(raw.lstat().st_mode & 0o077 == 0, "Evidence directory is not private")
-    names = {f"{language}-{view}-{wide}.ppm": wide
-             for language in (0, 2) for view in range(10) for wide in (0, 1)}
-    require({path.name for path in raw.iterdir()} == set(names), "Unexpected PPM inventory")
-    snapshots = {name: read_snapshot(raw / name, wide) for name, wide in names.items()}
-    require(directory_identity(raw) == raw_identity and
-            {path.name for path in raw.iterdir()} == set(names), "Evidence directory changed")
-    for name, snapshot in snapshots.items():
-        require(file_identity((raw / name).lstat()) == snapshot[3], "Evidence file changed")
+    layout = {f"{language}-{view}-{wide}.ppm": wide
+              for language in (0, 2) for view in range(10) for wide in (0, 1)}
+    studio = {f"studio-{language}-{view}-{wide}.ppm": wide
+              for languages, views in (((0, 2), range(12)), ((1, 3, 4), (1, 4, 11)))
+              for language in languages for view in views for wide in (0, 1)}
+    require(len(layout) == 40 and len(studio) == 66 and not set(layout).intersection(studio),
+            "Invalid evidence inventory")
+    groups = ((temp / "shadowplayer-layout-raw", layout), (temp / "shadowplayer-studio-raw", studio))
+    collected = [(raw, names, *collect_snapshots(raw, names)) for raw, names in groups]
 
     output = temp / "shadowplayer-layout-png"
     output.mkdir(mode=0o700)
     output_identity = directory_identity(output)
-    for name, wide in names.items():
-        require(directory_identity(output) == output_identity, "Output directory changed")
-        rgb, width, height, identity, digest = snapshots[name]
-        current = read_snapshot(raw / name, wide)
-        require(current[3:] == (identity, digest), "Evidence file changed")
-        png = encode_png(rgb, width, height)
-        destination = output / (name[:-4] + ".png")
-        with destination.open("xb") as stream:
-            stream.write(png)
-        file_identity(destination.lstat(), len(png))
-        print(f"LAYOUT_EVIDENCE_FILE name={name} ppm_sha256={digest} "
-              f"png_sha256={hashlib.sha256(png).hexdigest()}")
-    require(directory_identity(output) == output_identity and
-            {path.name for path in output.iterdir()} == {name[:-4] + ".png" for name in names},
-            "Unexpected PNG inventory")
+    written = {}
+    for raw, names, _, snapshots in collected:
+        for name, wide in names.items():
+            require(directory_identity(output) == output_identity, "Output directory changed")
+            rgb, width, height, identity, digest = read_snapshot(raw / name, wide)
+            require((identity, digest) == snapshots[name], "Evidence file changed")
+            png = encode_png(rgb, width, height)
+            destination = output / (name[:-4] + ".png")
+            with destination.open("xb") as stream:
+                stream.write(png)
+            png_id = file_identity(destination.lstat(), len(png))
+            png_digest = hashlib.sha256(png).hexdigest()
+            written[destination.name] = (png_id, png_digest)
+            label = "LAYOUT_EVIDENCE_FILE" if names is layout else "STUDIO_EVIDENCE_FILE"
+            print(f"{label} name={name} ppm_sha256={digest} png_sha256={png_digest}")
+
+    for raw, names, identity, snapshots in collected:
+        check_snapshots(raw, names, identity, snapshots)
+    require(directory_identity(output) == output_identity, "Output directory changed")
+    png_names = {name[:-4] + ".png": 0 for _, names in groups for name in names}
+    require(len(png_names) == len(written) == 106, "Invalid PNG inventory")
+    inventory(output, png_names)
+    for name, (identity, digest) in written.items():
+        verify_png(output / name, identity, digest)
+    require(directory_identity(output) == output_identity, "Output directory changed")
+    inventory(output, png_names)
     print("LAYOUT_EVIDENCE_OK synthetic_png=40")
+    print("STUDIO_EVIDENCE_OK synthetic_png=66")
+    print("LAYOUT_STUDIO_EVIDENCE_OK synthetic_png=106")
 
 
 if __name__ == "__main__":

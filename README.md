@@ -108,6 +108,8 @@ For a retained video moment, select a locally verified frame from the currently 
 
 The hosted native journey uses synthetic actions. Synthetic frame preparation and analysis timings measure those stages only, excluding capture and display. They do not establish frame rate (FPS), human usability, physical-device or external-game compatibility, or 360 Hz performance. Package and acceptance results remain unverified. <!-- OpenAI-Codex_native111_learning_docs -->
 
+The proposed hosted Studio layout probe checks selected display scales and retains synthetic snapshots at 100% scale. These images do not establish human usability or release acceptance. <!-- OpenAI-Codex_studio_docs_aa -->
+
 ### Organizing workspace files
 
 In the candidate workspace, save or discard any open draft first. Choose **New folder** and enter a relative path under the selected game root. The parent folder must already exist. To rename or move a selected JSON or JSONL file, choose **Rename selected file** or **Move selected file**. Keep the extension when renaming. Use . as the destination for the workspace root. These controls do not rename or move SQLite databases or folders.
@@ -133,6 +135,8 @@ The public Snapshot remains 1.1.0. The new Studio controls described here await 
 To convert an older database, open **Files → Create v3 from v1/v2**. Enter the existing source and two unused .sqlite3 paths inside the authorized workspace for the backup and the new v3 database. Choose **Preview migration**, check the paths and record count, then confirm or cancel. The source remains in place. The separate v3 file is not automatically registered as a game or granted media or control access. If the result is unknown, inspect the files before starting a new preview.
 
 In **Files → Inspect records / Save JSONL**, enter an absolute v2 or v3 database path within the authorized workspace. Leave the destination empty for a read-only preview, or enter a new .jsonl path in the same workspace. Choose **Preview records**, review the source, count and destination, then choose **Save new JSONL** or cancel. The independent copy contains records only, without full history or training permissions. It is not registered automatically; open it in Files to edit it. Existing files are not overwritten. If saving has started, it cannot be cancelled. If the outcome is unknown, inspect the destination before starting another preview. <!-- OpenAI-Codex_studio_docs_qa -->
+
+**Steps** lists completed changes newest first. Draft edits do not save files or records. If changing the display language leaves older Knowledge labels visible, copy your draft entries before discarding and reopening Knowledge. A failed submission can retain the latest local edits. If a write may have occurred, inspect the saved data before submitting again. <!-- OpenAI-Codex_studio_docs_aa -->
 
 ### Paged editing and local video preview
 
@@ -162,6 +166,8 @@ In **Review**, inspect the proposed observations and explicitly confirm, correct
 In **Storage**, enter a new absolute local path and choose **Export video learning results for this game**. The independent export covers the selected game video learning results, including clip identifiers, features, annotations, mappings, synchronization and model checks. Review the contents before sharing. It excludes original videos, media paths, permissions and other games. To import one existing file, trust the human annotations only if appropriate, then choose **Review import and merge**. Cancel if the proposed merge is unsuitable. Import does not authorize access to the original video. Use **Reconnect original** to select a source whose SHA-256 matches the reference, then review area permission again before analysis. **Review unlink** removes the reference, and cache removal leaves the original intact.
 
 Original deletion is separate from unlinking and requires two confirmations, a verified independent result and checks for shared files. On Linux, removal also requires a supported local filesystem, a writable source owned by the current user in a private owner-controlled directory, and the required cooperative locks. Shared or unverified sources cannot be deleted through this flow. If recovery is requested or the result is uncertain, inspect the retained files before further changes. Successful store transactions retain bounded protocol-managed recovery copies; unrelated legacy backups are left untouched.
+
+After unlinking or removing an original, retained video results can be exported again as a separate portable file. A verified copy without a source binding grants no deletion permission. To review the original later, choose **Reconnect original**, select the matching file and review area permission again. If export or source binding is uncertain, keep the copy and inspect the source before retrying. <!-- OpenAI-Codex_studio_docs_aa -->
 
 <!-- OpenAI-Codex_studio_r_docs -->
 ### Change history and recovery in the unpublished candidate

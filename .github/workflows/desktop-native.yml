@@ -397,7 +397,7 @@ jobs:
             }
           } finally { $env:SLINT_SCALE_FACTOR = $previousScale }
 
-      # OpenAI-Codex_StudioGateU: require all 120 Studio cases per scale.
+      # OpenAI-Codex_StudioArtifactAA: allow the 600s Studio watchdog to report before the 610s outer timeout.
       - name: Verify Studio layout at each Linux scale
         if: ${{ runner.os == 'Linux' }}
         shell: bash
@@ -405,8 +405,11 @@ jobs:
           SLINT_BACKEND: winit-software
         run: |
           set -euo pipefail
+          # OpenAI-Codex_StudioArtifactAA: keep synthetic snapshots private.
+          umask 077
           [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_ARCH" == X64 ]]
           [[ "$GITHUB_JOB" == native && "$CARGO_TARGET_DIR" == "$RUNNER_TEMP/shadowplayer-desktop-target" ]]
+          [[ "$GITHUB_REPOSITORY" == KingsleyHK0323/ShadowPlayer && "$GITHUB_REF" == refs/heads/Source_Code ]]
           probe="$CARGO_TARGET_DIR/release/examples/studio_layout_probe"
           [[ -f "$probe" && -x "$probe" && ! -L "$probe" ]]
           results="$RUNNER_TEMP/shadowplayer-studio-layout-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -414,7 +417,8 @@ jobs:
           for scale in 1 1.25 1.5 2; do
             result="$results/scale-$scale.json"
             printf 'Studio layout scale=%s\n' "$scale"
-            SLINT_SCALE_FACTOR="$scale" timeout --signal=TERM --kill-after=5s 120s \
+            if [[ "$scale" == 1 ]]; then evidence=1; else evidence=0; fi
+            SLINT_SCALE_FACTOR="$scale" SHADOWPLAYER_STUDIO_EVIDENCE="$evidence" timeout --signal=TERM --kill-after=5s 610s \
               xvfb-run -a -s '-screen 0 2560x1600x24' "$probe" --scale "$scale" > "$result"
             python3 -B - "$result" "$scale" <<'PY'
           import json, pathlib, sys
@@ -455,6 +459,7 @@ jobs:
               [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) -ine [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'shadowplayer-desktop-target'))) {
             throw 'Unexpected Studio probe runner or target.'
           }
+          if ($env:GITHUB_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer' -or $env:GITHUB_REF -cne 'refs/heads/Source_Code') { throw 'Unexpected Studio evidence context.' }
           $probe = Join-Path $env:CARGO_TARGET_DIR 'release/examples/studio_layout_probe.exe'
           $item = Get-Item -LiteralPath $probe -Force
           if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid Studio probe.' }
@@ -486,15 +491,17 @@ jobs:
               raise SystemExit("Invalid Studio probe result")
           '@
           $previousScale = $env:SLINT_SCALE_FACTOR
+          $previousStudioEvidence = $env:SHADOWPLAYER_STUDIO_EVIDENCE
           try {
             foreach ($scale in @('1', '1.25', '1.5', '2')) {
               $env:SLINT_SCALE_FACTOR = $scale
+              $env:SHADOWPLAYER_STUDIO_EVIDENCE = if ($scale -ceq '1') { '1' } else { '0' }
               $result = Join-Path $results "scale-$scale.json"
               Write-Output "Studio layout scale=$scale"
               $process = Start-Process -FilePath $probe -ArgumentList @('--scale', $scale) -PassThru -NoNewWindow -RedirectStandardOutput $result
               try {
                 $null = $process.Handle
-                if (-not $process.WaitForExit(120000)) {
+                if (-not $process.WaitForExit(610000)) {
                   $process.Kill()
                   $null = $process.WaitForExit(5000)
                   throw "Studio probe timed out at scale $scale."
@@ -505,12 +512,16 @@ jobs:
               & python -B -c $validator $result $scale
               if ($LASTEXITCODE -ne 0) { throw 'Invalid Studio probe result.' }
             }
-          } finally { $env:SLINT_SCALE_FACTOR = $previousScale }
+          } finally {
+            $env:SLINT_SCALE_FACTOR = $previousScale
+            $env:SHADOWPLAYER_STUDIO_EVIDENCE = $previousStudioEvidence
+          }
 
       - name: Convert hosted synthetic layout snapshots
         shell: pwsh
         env:
           SHADOWPLAYER_LAYOUT_EVIDENCE: '1'
+          SHADOWPLAYER_STUDIO_EVIDENCE: '1'
         run: |
           $ErrorActionPreference = 'Stop'
           # OpenAI-Codex_LayoutArtifacts

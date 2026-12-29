@@ -455,6 +455,81 @@ class StudioServiceRoundtripTests(unittest.TestCase):
         self.assertEqual(source_db.read_bytes(), source_bytes)
         self.assert_originals_unchanged()
 
+    # OpenAI-Codex_LanguageJourneyAA: Exercise localized views without committing drafts.
+    def test_language_refresh_preserves_draft_and_pending_review(self):
+        def scenario():
+            yield from self.call("workspace_root_open", {"value": str(self.root), "confirmed": False})
+            self.game = yield from self.create_game("Language journey")
+            self.object_id = yield from self.create_record("Original name")
+            added = yield from self.video("add-clip", edits={
+                "video_path": str(self.clip), "clip_start": "0", "clip_end": "1000"},
+                payload={"clip_sha256": self.clip_hash})
+            self.assertFalse(added["region_authorized"])
+            history = yield from self.knowledge("section", "4")
+            original_steps = history["steps"]
+            entries = yield from self.knowledge("section", "0")
+            original = next(row for row in entries["rows"] if row["id"] == self.object_id)
+            self.assertEqual(original["title"], "Original name")
+            yield from self.knowledge("select", self.object_id)
+            draft = "Unsaved name"
+            edited = yield from self.knowledge("edit", edits={"name": draft})
+            self.assertTrue(edited["dirty"])
+
+            # These literals also distinguish the US and UK video spelling.
+            languages = (
+                ("en-US", "Name", "Save", "Not authorized"),
+                ("en-GB", "Name", "Save", "Not authorised"),
+                ("zh-HK", "名稱", "儲存", "尚未授權"),
+                ("zh-TW", "名稱", "儲存", "尚未授權"),
+                ("zh-CN", "名称", "保存", "尚未授权"),
+                ("en-US", "Name", "Save", "Not authorized"),
+            )
+            token = None
+            for reviewing in (False, True):
+                if reviewing:
+                    review = yield from self.knowledge("save")
+                    self.assertTrue(review["reviewing"] and review["can_confirm"], review)
+                    token = review["review_id"]
+                    self.assertTrue(token)
+                for language, name_label, save_label, video_status in languages:
+                    view = yield from self.knowledge("refresh", language=language)
+                    self.assertEqual(view["game_id"], self.game)
+                    self.assertTrue(view["dirty"])
+                    self.assertEqual(view["selected_id"], self.object_id)
+                    name = next(field for field in view["fields"] if field["id"] == "name")
+                    self.assertEqual((name["label"], name["kind"], name["value"]),
+                                     (name_label, "text", draft))
+                    self.assertEqual(view["reviewing"], reviewing)
+                    self.assertEqual(view["review_id"], token or "")
+                    if reviewing:
+                        self.assertTrue(view["can_confirm"])
+                        self.assertEqual(view["review_title"], save_label)
+                        self.assertEqual(view["review_lines"], [f"{save_label} · {self.object_id}"])
+                    video = yield from self.call("workspace_video", {
+                        "action": "refresh", "value": "", "edits": {}, "payload": {},
+                        "language": language, "game_id": self.game})
+                    self.assertEqual(video["clips"][0]["status"], video_status)
+                    self.assertEqual(video["clips"][0]["path"], str(self.clip))
+                    self.assertFalse(video["region_authorized"])
+                    self.assertNotIn("job", video)
+                    self.assertNotIn("confirmation", video)
+                    self.assert_originals_unchanged()
+
+            cancelled = yield from self.knowledge("cancel-review")
+            self.assertFalse(cancelled["reviewing"])
+            self.assertTrue(cancelled["dirty"])
+            discarded = yield from self.knowledge("discard")
+            self.assertFalse(discarded["dirty"])
+            restored = next(row for row in discarded["rows"] if row["id"] == self.object_id)
+            self.assertEqual((restored["title"], restored["version"]),
+                             (original["title"], original["version"]))
+            history = yield from self.knowledge("section", "4")
+            self.assertEqual(history["steps"], original_steps)
+            self.assert_originals_unchanged()
+
+        wire = _Wire(scenario())
+        self.assertEqual(run_engine(wire, wire), 0)
+
     def test_restore_game_from_manual_backup(self):
         wire = _Wire(self.restore_game_session())
         self.assertEqual(run_engine(wire, wire), 0)

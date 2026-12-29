@@ -2,11 +2,15 @@
 //! OpenAI-Codex_StudioLayoutQA
 //! OpenAI-Codex_studio_probe_u
 //! OpenAI-Codex_restore_entry_probe_y
+//! OpenAI-Codex_StudioScreensAA
+//! OpenAI-Codex_StudioScreensAA_Timing
+//! OpenAI-Codex_StudioScreensAA_PreAction
 
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalSize, Timer, TimerMode};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::io::{BufWriter, Write};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -131,6 +135,89 @@ fn configure(ui: &DeskWindow, case: Case) {
     ui.window().set_size(LogicalSize::new(w as f32, h as f32));
 }
 
+// Evidence is restricted to a fresh directory on the hosted native job.
+fn plain_directory(path: &std::path::Path) -> bool {
+    path.is_absolute() && !path.components().any(|part| matches!(part, std::path::Component::ParentDir))
+        && path.ancestors().all(|part| {
+            let Ok(metadata) = std::fs::symlink_metadata(part) else { return false };
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if metadata.file_attributes() & 0x400 != 0 { return false; }
+            }
+            metadata.is_dir() && !metadata.file_type().is_symlink()
+        })
+}
+
+fn evidence_directory(scale: f32) -> Result<Option<std::path::PathBuf>, &'static str> {
+    let enabled = scale == 1.0
+        && std::env::var("GITHUB_ACTIONS").ok().as_deref() == Some("true")
+        && std::env::var("RUNNER_ENVIRONMENT").ok().as_deref() == Some("github-hosted")
+        && std::env::var("RUNNER_ARCH").ok().as_deref() == Some("X64")
+        && std::env::var("GITHUB_JOB").ok().as_deref() == Some("native")
+        && std::env::var("GITHUB_REPOSITORY").ok().as_deref() == Some("KingsleyHK0323/ShadowPlayer")
+        && std::env::var("GITHUB_REF").ok().as_deref() == Some("refs/heads/Source_Code")
+        && std::env::var("SHADOWPLAYER_STUDIO_EVIDENCE").ok().as_deref() == Some("1");
+    if !enabled { return Ok(None); }
+    let base = std::env::var_os("RUNNER_TEMP").map(std::path::PathBuf::from).ok_or("evidence-directory")?;
+    if !plain_directory(&base) { return Err("evidence-directory"); }
+    let directory = base.join("shadowplayer-studio-raw");
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    // A pre-existing entry, including a dangling link, must never be reused.
+    builder.create(&directory).map_err(|_| "evidence-directory")?;
+    if !plain_directory(&directory) { return Err("evidence-directory"); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&directory).map_err(|_| "evidence-directory")?.permissions().mode();
+        if mode & 0o777 != 0o700 { return Err("evidence-directory"); }
+    }
+    Ok(Some(directory))
+}
+
+fn retained_case(case: Case) -> bool {
+    matches!(case.lang, 0 | 2) || matches!(case.view, 1 | 4 | 11)
+}
+
+// Take only the synthetic Slint window snapshot after the case's final checked phase.
+fn write_evidence(ui: &DeskWindow, case: Case, scale: f32, directory: &std::path::Path)
+    -> Result<(), &'static str>
+{
+    if !plain_directory(directory) { return Err("evidence-directory"); }
+    let window = ui.window();
+    let actual_scale = window.scale_factor();
+    if !actual_scale.is_finite() || (actual_scale - scale).abs() > 0.02 {
+        return Err("evidence-scale");
+    }
+    let size = window.size();
+    let image = window.take_snapshot().map_err(|_| "evidence-snapshot")?;
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    let (requested_width, requested_height) = case.size();
+    let pixels = image.as_slice();
+    if width < 700 || width > requested_width as usize + 32
+        || height < 440 || height > requested_height as usize + 32
+        || width.abs_diff(size.width as usize) > 2 || height.abs_diff(size.height as usize) > 2
+        || width.checked_mul(height) != Some(pixels.len())
+    {
+        return Err("evidence-size");
+    }
+    let path = directory.join(format!("studio-{}-{}-{}.ppm", case.lang, case.view, u8::from(case.wide)));
+    let file = std::fs::OpenOptions::new().write(true).create_new(true)
+        .open(path).map_err(|_| "evidence-file")?;
+    let mut output = BufWriter::new(file);
+    write!(output, "P6\n{width} {height}\n255\n").map_err(|_| "evidence-write")?;
+    for pixel in pixels {
+        output.write_all(&[pixel.r, pixel.g, pixel.b]).map_err(|_| "evidence-write")?;
+    }
+    output.flush().map_err(|_| "evidence-write")
+}
+
 fn key(ui: &DeskWindow, text: &str) {
     // Events go to the actual Slint window focus chain, never to the host OS.
     ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.into() });
@@ -200,6 +287,8 @@ struct Probe {
     english: HashMap<(bool, usize), u64>,
     previous: HashMap<(bool, usize), u64>,
     count: usize,
+    evidence_count: usize,
+    settle_until: Option<Instant>,
     result: Option<Result<usize, (&'static str, Case)>>,
     started: Instant,
 }
@@ -225,6 +314,13 @@ fn main() {
         println!(r#"{{"probe":"studio-layout","status":"failed","code":"hosted-required"}}"#);
         std::process::exit(1);
     }
+    let evidence = match evidence_directory(scale) {
+        Ok(directory) => directory,
+        Err(code) => {
+            println!(r#"{{"probe":"studio-layout","status":"failed","code":"{code}"}}"#);
+            std::process::exit(1);
+        }
+    };
     let ui = match DeskWindow::new() {
         Ok(ui) => ui,
         Err(_) => {
@@ -242,15 +338,20 @@ fn main() {
     }
     let state = Rc::new(RefCell::new(Probe {
         cases: cases(), phase: Phase::Configure, english: HashMap::new(),
-        previous: HashMap::new(), count: 0, result: None, started: Instant::now(),
+        previous: HashMap::new(), count: 0, evidence_count: 0, settle_until: None,
+        result: None, started: Instant::now(),
     }));
     // Recreate only views with private expansion state, so each case starts closed.
     let active = Rc::new(RefCell::new(ui));
     let shared = state.clone();
     let timer = Timer::default();
-    timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
+    timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
         let Some(ui) = active.borrow().as_weak().upgrade() else { return };
         let mut s = shared.borrow_mut();
+        if let Some(until) = s.settle_until {
+            if Instant::now() < until { return; }
+            s.settle_until = None;
+        }
         let phase = s.phase;
         let case = match phase {
             Phase::Configure => {
@@ -270,7 +371,9 @@ fn main() {
                     studio.set_m_reviewing(false);
                     s.phase = Phase::Prepare(case);
                 } else {
-                    s.result = Some(Ok(s.count));
+                    s.result = Some(if evidence.is_some() && s.evidence_count != 66 {
+                        Err(("evidence-count", Case { wide: false, lang: 0, view: 0 }))
+                    } else { Ok(s.count) });
                     let _ = slint::quit_event_loop();
                 }
                 return;
@@ -285,8 +388,30 @@ fn main() {
             | Phase::TabToAnnotation(c, _) | Phase::CheckAnnotation(c)
             | Phase::TabToTarget(c, _) | Phase::CheckTarget(c) | Phase::CheckAreaCancel(c) => c,
         };
+        // Capture the actionable state before Enter or Escape can dismiss or disable it.
+        // A failed later assertion prevents the hosted evidence from being accepted.
+        let evidence_point = matches!((phase, case.view),
+            (Phase::TabToEntry(_, 13), 0) | (Phase::Inspect(_), 1 | 2 | 4 | 6)
+            | (Phase::CheckConfirm(_), 3 | 7) | (Phase::CheckMigrationOpen(_, _), 5)
+            | (Phase::TabToTarget(_, 26), 8) | (Phase::TabToTarget(_, 21), 9)
+            | (Phase::CheckAreaCancel(_), 10) | (Phase::TabToAnnotation(_, 7), 11));
+        let capture_failure = if s.started.elapsed() <= Duration::from_secs(600)
+            && evidence_point && retained_case(case)
+        {
+            if let Some(directory) = evidence.as_deref() {
+                if !actions.borrow().is_empty() { Some("evidence-unexpected-action") }
+                else {
+                    match write_evidence(&ui, case, scale, directory) {
+                        Ok(()) => { s.evidence_count += 1; None }
+                        Err(code) => Some(code),
+                    }
+                }
+            } else { None }
+        } else { None };
         let failure = if s.started.elapsed() > Duration::from_secs(600) {
             Some("timeout")
+        } else if capture_failure.is_some() {
+            capture_failure
         } else {
             match phase {
                 Phase::Prepare(_) => {
@@ -614,6 +739,30 @@ fn main() {
                 Phase::Configure => unreachable!(),
             }
         };
+        // Preserve renderer settling after window changes and visible interactions.
+        // Plain Tab traversal still advances on every 100 ms tick.
+        let focus_settling = matches!(s.phase,
+            Phase::TabToEntry(c, 13) if c.view == 0)
+            || matches!(s.phase, Phase::TabToTarget(c, 26) if c.view == 8)
+            || matches!(s.phase, Phase::TabToTarget(c, 21) if c.view == 9)
+            || matches!(s.phase, Phase::TabToAnnotation(c, 7) if c.view == 11);
+        if failure.is_none() && (focus_settling || matches!((phase, s.phase),
+            (Phase::Prepare(_), Phase::Inspect(_) | Phase::PrimeArea(_))
+            | (Phase::PrimeArea(_), Phase::WaitArea(_))
+            | (Phase::TabToEntry(_, _), Phase::CheckMigrationOpen(_, _) | Phase::CheckEntryTarget(_))
+            | (Phase::TabToMigrationPreview(_, _), Phase::CheckEntryTarget(_))
+            | (Phase::CheckEntryTarget(_), Phase::FormInspect(_))
+            | (Phase::CheckRestoreFocus(_), Phase::CheckRestoreTarget(_))
+            | (Phase::TabToReview(_, _), Phase::CheckReview(_, _))
+            | (Phase::TabToAnnotation(_, _), Phase::CheckAnnotation(_))
+            | (Phase::TabToTarget(_, _), Phase::CheckTarget(_))
+            | (Phase::CheckTarget(_), Phase::CheckAreaCancel(_))
+            | (Phase::CheckAreaCancel(_), Phase::CheckCancel(_))
+            | (Phase::CheckConfirm(_), Phase::CheckConfirmed(_))
+            | (Phase::Inspect(_), Phase::CheckCancel(_) | Phase::CheckConfirm(_))))
+        {
+            s.settle_until = Some(Instant::now() + Duration::from_millis(150));
+        }
         if let Some(code) = failure {
             s.result = Some(Err((code, case)));
             let _ = slint::quit_event_loop();

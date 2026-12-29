@@ -1,6 +1,7 @@
 //! Masked, bounded video features. No source pixels are serialized.
 //! OpenAI-Codex_VideoCore52
 //! OpenAI-Codex_SceneCueZ
+//! OpenAI-Codex_SceneCueTestAA
 
 use serde::{Deserialize, Serialize};
 
@@ -343,8 +344,8 @@ mod tests {
         initial(e.push_scoped(20, rgb(255), (8, 8), rect, &[], false, scope).unwrap());
         assert_eq!(e.push_scoped(30, rgb(0), (8, 8), rect, &[], false, scope).unwrap().feature.change_milli, 1000);
         assert!(e.push_scoped(29, rgb(255), (8, 8), rect, &[], false, scope).is_err());
-        initial(e.push_scoped(10, rgb(255), (8, 8), rect, &mask, scope).unwrap());
-        initial(e.push_scoped(9, rgb(255), (9, 8), rect, &mask, scope).unwrap());
+        initial(e.push_scoped(10, rgb(255), (8, 8), rect, &mask, false, scope).unwrap());
+        initial(e.push_scoped(9, rgb(255), (9, 8), rect, &mask, false, scope).unwrap());
         let shifted = Rect { x: 1, w: 7, ..rect };
         initial(e.push_scoped(8, vec![255; 7 * 8 * 3], (9, 8), shifted, &mask, false, scope).unwrap());
         initial(e.push(7, rgb(255), (8, 8), rect, &[], false).unwrap());

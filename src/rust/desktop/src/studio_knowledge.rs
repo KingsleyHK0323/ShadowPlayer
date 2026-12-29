@@ -4,6 +4,7 @@
 //! OpenAI-Codex_RestoreHostY
 //! OpenAI-Codex_SourceCode01
 // OpenAI-Codex_DraftLanguageZ
+//! OpenAI-Codex_KnowledgeLanguageAA
 // OpenAI-Codex_GameStartGate
 
 use crate::{worker::Worker, Desk, DeskWindow, KnowledgeField, KnowledgeGame, KnowledgeRow, Studio};
@@ -340,6 +341,20 @@ fn needs_language_refresh(requested: bool, rendered: Option<&str>, current: &str
 {
     requested && rendered != Some(current) && !suspended && !has_edits && !draining
 }
+// A stale translation is never inferred from the contents of a field.
+fn stale_labels(rendered: Option<&str>, current: &str) -> bool {
+    rendered.is_some_and(|previous| previous != current)
+}
+
+fn draft_language_notice(lang: i32) -> slint::SharedString {
+    super::tr(lang,
+        "Some labels may use the previous language. Copy draft entries before discarding and reopening Knowledge.",
+        "Some labels may use the previous language. Copy draft entries before discarding and reopening Knowledge.",
+        "部分標籤可能仍是原有語言。捨棄並重新開啟知識頁前，請先複製草稿內容。",
+        "部分標籤可能仍是原有語言。捨棄並重新開啟知識頁前，請先複製草稿內容。",
+        "部分标签可能仍是原有语言。放弃并重新打开知识页前，请先复制草稿内容。")
+}
+
 fn language(ui: &DeskWindow) -> &'static str {
     match ui.global::<Desk>().get_lang() {
         1 => "en-GB", 2 => "zh-HK", 3 => "zh-TW", 4 => "zh-CN", _ => "en-US",
@@ -383,6 +398,7 @@ pub(super) struct KnowledgeHost {
     language_pending: bool,
     rendered_language: Option<&'static str>,
     failure: Option<bool>,
+    retire_requested: bool,
 }
 
 impl KnowledgeHost {
@@ -403,17 +419,52 @@ impl KnowledgeHost {
     // Some(true) means a submitted confirmation may have written data.
     pub(super) fn take_failure(&mut self) -> Option<bool> { self.failure.take() }
 
+    pub(super) fn take_retire(&mut self) -> bool { std::mem::take(&mut self.retire_requested) }
+
+    fn background_allowed(&self, draining: bool, worker_busy: bool) -> bool {
+        !draining && !worker_busy && self.pending.is_none() && !self.suspended
+    }
+
+    fn submission_failed(&mut self) {
+        self.language_pending = false;
+        if self.dirty() {
+            // Retire the uncertain session before any further requests. Keep
+            // the latest local edits available for copying or explicit discard.
+            self.suspended = true;
+            self.failure = Some(false);
+        }
+    }
+
+    fn reply_failed(&mut self, write: bool) {
+        self.failure = Some(write);
+        self.suspended = self.dirty() || write;
+        self.language_pending = false;
+    }
+
+    fn notice_text(&self, ui: &DeskWindow, snapshot: &Snapshot) -> slint::SharedString {
+        let lang = ui.global::<Desk>().get_lang();
+        let base: slint::SharedString = if self.suspended {
+            super::text(lang, "draft")
+        } else { snapshot.notice.as_str().into() };
+        if stale_labels(self.rendered_language, language(ui)) {
+            format!("{base} {}", draft_language_notice(lang)).into()
+        } else { base }
+    }
+
     pub(super) fn language_changed(&mut self) {
         if !self.suspended && (self.snapshot.is_some() || self.pending.is_some()) {
             self.language_pending = true;
         }
     }
 
-    // A visible suspended draft can be relabelled without republishing its fields.
-    pub(super) fn refresh_suspended_notice(&self, ui: &DeskWindow, game: &str) {
+    // Update only the notice for the same visible game; never republish
+    // user fields, review data or rows on a language change.
+    pub(super) fn refresh_language_notice(&self, ui: &DeskWindow, game: &str) {
         let st = ui.global::<Studio>();
-        if visible_suspended_game(self.suspended, self.snapshot.as_ref(), game, st.get_k_game_id().as_str()) {
-            st.set_k_notice(super::text(ui.global::<Desk>().get_lang(), "draft"));
+        if visible_suspended_game(true, self.snapshot.as_ref(), game, st.get_k_game_id().as_str()) {
+            if let Some(snapshot) = self.snapshot.as_ref() {
+                st.set_k_notice(self.notice_text(ui, snapshot));
+            }
         }
     }
 
@@ -479,9 +530,7 @@ impl KnowledgeHost {
         st.set_k_review_title(s.review_title.as_str().into());
         st.set_k_review_lines(strings(&s.review_lines));
         st.set_k_can_confirm(s.can_confirm && !locked);
-        st.set_k_notice(if self.suspended {
-            super::text(ui.global::<Desk>().get_lang(), "draft")
-        } else { s.notice.as_str().into() });
+        st.set_k_notice(self.notice_text(ui, s));
     }
 
     fn submit(&mut self, ui: &DeskWindow, worker: &mut Worker, action: &str, value: &str) -> bool {
@@ -501,7 +550,12 @@ impl KnowledgeHost {
                 self.publish(ui);
                 true
             }
-            Err(_) => { super::notice(ui, "failed"); false }
+            Err(_) => {
+                self.submission_failed();
+                self.publish(ui);
+                super::notice(ui, if self.suspended { "draft" } else { "failed" });
+                false
+            }
         }
     }
 
@@ -541,15 +595,13 @@ impl KnowledgeHost {
             super::notice(ui, "failed");
             return true;
         }
-        if self.suspended && action == "discard" && value.is_empty() && !worker.busy() {
-            // The backend may still hold a draft in this session. Discard it
-            // explicitly before accepting any new actions.
-            self.edits.clear();
-            self.suspended = false;
-            if !self.submit(ui, worker, "discard", "") {
-                self.suspended = true;
-                self.publish(ui);
-            }
+        if self.suspended && action == "discard" && value.is_empty() && !worker.busy()
+            && self.pending.is_none()
+        {
+            // Discard only after the user's explicit action. Retire the old
+            // session locally rather than sending anything to a revoked worker.
+            self.discard_local(ui);
+            self.retire_requested = true;
             return true;
         }
         if self.suspended || self.pending.is_some() || worker.busy() {
@@ -600,9 +652,7 @@ impl KnowledgeHost {
             });
             let Some(next) = decoded else {
                 let write = request.action == "confirm";
-                self.failure = Some(write);
-                self.suspended = self.dirty() || write;
-                self.language_pending = false;
+                self.reply_failed(write);
                 super::notice(ui, if write { "write-unknown" } else { "failed" });
                 self.publish(ui);
                 return;
@@ -626,7 +676,7 @@ impl KnowledgeHost {
             self.snapshot = Some(next);
             self.publish(ui);
         }
-        if !draining && self.pending.is_none() && !worker.busy() && !self.suspended {
+        if self.background_allowed(draining, worker.busy()) {
             if !self.edits.is_empty() {
                 let _ = self.submit(ui, worker, "edit", "");
             } else if self.language_pending {
@@ -707,6 +757,57 @@ mod tests {
         host.language_pending = false;
         host.language_changed();
         assert!(!host.language_pending);
+    }
+
+    #[test]
+    fn failed_submission_retains_latest_edits_and_never_retries() {
+        let mut host = KnowledgeHost::default();
+        host.edits.insert("name".into(), "first".into());
+        host.edits.insert("name".into(), "最新草稿".into());
+        host.language_pending = true;
+        host.submission_failed();
+        assert_eq!(host.edits.get("name").map(String::as_str), Some("最新草稿"));
+        assert!(host.suspended && !host.language_pending);
+        assert_eq!(host.take_failure(), Some(false));
+        for _ in 0..3 {
+            host.language_changed();
+            assert!(!host.background_allowed(false, false));
+            assert!(!host.language_pending);
+        }
+        assert_eq!(host.edits.get("name").map(String::as_str), Some("最新草稿"));
+    }
+
+    #[test]
+    fn failed_reply_keeps_newer_edits_and_stops_language_work() {
+        let mut host = KnowledgeHost::default();
+        host.edits.insert("name".into(), "newer draft".into());
+        host.language_pending = true;
+        host.reply_failed(false);
+        assert_eq!(host.take_failure(), Some(false));
+        assert!(host.suspended && !host.language_pending);
+        assert!(!host.background_allowed(false, false));
+        assert_eq!(host.edits.get("name").map(String::as_str), Some("newer draft"));
+        host.reply_failed(true);
+        assert_eq!(host.take_failure(), Some(true));
+        assert!(!host.background_allowed(false, false));
+    }
+
+    #[test]
+    fn stale_labels_are_marked_without_translating_user_content() {
+        assert!(stale_labels(Some("en-US"), "zh-HK"));
+        assert!(!stale_labels(Some("zh-HK"), "zh-HK"));
+        assert!(!stale_labels(None, "zh-HK"));
+        for lang in 0..5 {
+            assert!(!draft_language_notice(lang).as_str().is_empty());
+        }
+        let mut host = KnowledgeHost::default();
+        host.edits.insert("name".into(), "Original 用户输入".into());
+        host.suspended = true;
+        host.rendered_language = Some("en-US");
+        host.language_changed();
+        assert!(!host.background_allowed(false, false));
+        assert_eq!(host.edits.get("name").map(String::as_str), Some("Original 用户输入"));
+        assert!(visible_suspended_game(false, None, "", "") == false);
     }
 
     #[test]

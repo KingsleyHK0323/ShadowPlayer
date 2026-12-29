@@ -1,3 +1,4 @@
+// OpenAI-Codex_StepOrderAA
 // OpenAI-Codex_FirstLaunchZ
 // OpenAI-Codex_WorkspaceUI
 // OpenAI-Codex_WorkspaceFormsN
@@ -371,6 +372,12 @@ export component WorkspacePage inherits Rectangle {
                 available: !root.record-draft;
                 invoke => { root.section = 2; }
             }
+        }
+        if root.section == 0 && Desk.root-index >= 0 && !root.database && Desk.files.length > 0 : Text {
+            text: Desk.tx("For Database, open a .sqlite3 file in Files or select New SQLite database.", "For Database, open a .sqlite3 file in Files or select New SQLite database.", "如需使用「資料庫」，請在「檔案」開啟 .sqlite3 檔案，或選擇「新增 SQLite 資料庫」。", "如需使用「資料庫」，請在「檔案」開啟 .sqlite3 檔案，或選擇「新增 SQLite 資料庫」。", "使用“数据库”前，请在“文件”中打开 .sqlite3 文件，或选择“新增 SQLite 数据库”。");
+            color: #a8bbc5;
+            font-size: 14px;
+            wrap: word-wrap;
         }
         ScrollView {
             VerticalLayout {
@@ -891,9 +898,10 @@ export component WorkspacePage inherits Rectangle {
                         }
                     }
                     if Desk.root-index >= 0 && Desk.files.length == 0 : Text {
-                        text: Desk.tx("No files in this workspace.", "No files in this workspace.", "此工作區沒有檔案。", "此工作區沒有檔案。", "此工作区没有文件。");
+                        text: Desk.tx("No files yet. Select New JSON, enter a name and choose Create JSON file. For a table, select New SQLite database.", "No files yet. Select New JSON, enter a name and choose Create JSON file. For a table, select New SQLite database.", "尚無檔案。選擇「新增 JSON」，輸入檔名後按「建立 JSON 檔案」。如需表格，請選擇「新增 SQLite 資料庫」。", "尚無檔案。選擇「新增 JSON」，輸入檔名後按「建立 JSON 檔案」。如需表格，請選擇「新增 SQLite 資料庫」。", "暂无文件。选择“新增 JSON”，输入文件名后按“创建 JSON 文件”。需要表格时请选择“新增 SQLite 数据库”。");
                         color: #a8bbc5;
                         font-size: 14px;
+                        wrap: word-wrap;
                     }
                     if Desk.files.length > 0 : ScrollView {
                         height: min(220px, Desk.files.length * 52px);
@@ -1143,10 +1151,11 @@ export component WorkspacePage inherits Rectangle {
                         color: #a8bbc5;
                         font-size: 14px;
                     }
-                    if Desk.records.length == 0 : Text {
-                        text: Desk.tx("No records on this page.", "No records on this page.", "此頁沒有記錄。", "此頁沒有記錄。", "此页没有记录。");
+                    if Desk.records.length == 0 && !root.record-draft : Text {
+                        text: Desk.tx("No records on this page. Select New record to enter JSON, then Save record to write it to the table.", "No records on this page. Select New record to enter JSON, then Save record to write it to the table.", "此頁沒有記錄。選擇「新增記錄」輸入 JSON，再按「儲存記錄」寫入表格。", "此頁沒有記錄。選擇「新增記錄」輸入 JSON，再按「儲存記錄」寫入表格。", "此页没有记录。选择“新增记录”输入 JSON，再按“保存记录”写入表格。");
                         color: #a8bbc5;
                         font-size: 14px;
+                        wrap: word-wrap;
                     }
                     if Desk.records.length > 0 : ScrollView {
                         height: min(240px, Desk.records.length * 56px);
@@ -1276,32 +1285,32 @@ export component WorkspacePage inherits Rectangle {
                 if root.section == 2 : VerticalLayout {
                     spacing: 8px;
                     Text {
-                        text: Desk.tx("Completed steps", "Completed steps", "已完成步驟", "已完成步驟", "已完成步骤");
+                        text: Desk.tx("Step history", "Step history", "步驟紀錄", "步驟紀錄", "步骤记录");
                         color: #eef5fa;
                         font-size: 17px;
                         font-weight: 600;
                         wrap: word-wrap;
                     }
                     if Desk.dirty || Desk.record-dirty || Desk.recovery-active || root.pending-game-form : Text {
-                        text: Desk.tx("Unsubmitted changes do not appear in completed steps.", "Unsubmitted changes do not appear in completed steps.", "未提交的變更不會列入已完成步驟。", "未提交的變更不會列入已完成步驟。", "未提交的更改不会列入已完成步骤。");
+                        text: Desk.tx("Current changes are unsaved. Use Save or Save record to write them.", "Current changes are unsaved. Use Save or Save record to write them.", "目前變更尚未儲存。請按「儲存」或「儲存記錄」寫入。", "目前變更尚未儲存。請按「儲存」或「儲存記錄」寫入。", "当前更改尚未保存。请按“保存”或“保存记录”写入。");
                         color: #ffce8d;
                         font-size: 14px;
                         wrap: word-wrap;
                     }
                     if Desk.steps.length == 0 : Text {
-                        text: Desk.tx("No completed steps yet.", "No completed steps yet.", "尚未有已完成的步驟。", "尚未有已完成的步驟。", "尚无已完成的步骤。");
+                        text: Desk.tx("No steps yet. Create a JSON file or save a database record, then return to Steps.", "No steps yet. Create a JSON file or save a database record, then return to Steps.", "尚無步驟。建立 JSON 檔案或儲存資料庫記錄後，可返回「步驟」查看。", "尚無步驟。建立 JSON 檔案或儲存資料庫記錄後，可返回「步驟」查看。", "暂无步骤。创建 JSON 文件或保存数据库记录后，可返回“步骤”查看。");
                         color: #a8bbc5;
                         font-size: 14px;
                         wrap: word-wrap;
                     }
                     if Desk.steps.length > 0 : Text {
-                        text: Desk.tx("Newest first", "Newest first", "最新的在最前", "最新的在最前", "最新的在最前");
+                        text: Desk.tx("Newest first. Draft actions do not save files or records.", "Newest first. Draft actions do not save files or records.", "最新的在最前。草稿操作不會儲存檔案或記錄。", "最新的在最前。草稿操作不會儲存檔案或記錄。", "最新的在最前。草稿操作不会保存文件或记录。");
                         color: #a8bbc5;
                         font-size: 14px;
                         wrap: word-wrap;
                     }
                     // The host supplies each complete, numbered, multiline step.
-                    for step[index] in Desk.steps : Rectangle {
+                    for step in Desk.steps : Rectangle {
                         height: max(44px, step-text.preferred-height + 16px);
                         background: #111a20;
                         border-color: #26323b;
@@ -1311,7 +1320,7 @@ export component WorkspacePage inherits Rectangle {
                             x: 10px;
                             y: 8px;
                             width: parent.width - 20px;
-                            text: Desk.steps[Desk.steps.length - 1 - index];
+                            text: step;
                             color: #eef5fa;
                             font-size: 14px;
                             vertical-alignment: top;

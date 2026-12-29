@@ -39,6 +39,10 @@
 
 ## Snapshot 1.1.1 — Unpublished source-development candidate <!-- OpenAI-Codex_native111_docs_k -->
 
+- Show completed workspace steps newest first and distinguish unsaved drafts. Retain local Knowledge edits after failed submission when available, and advise copying drafts before reopening after a language change.
+- Clarify that video references do not copy originals. Distinguish a verified portable export from source binding, including after removal, and require reconnection and renewed area permission for original review.
+- Describe the proposed hosted synthetic Studio layout checks and their scale-limited image evidence. Human usability and release acceptance remain unverified. <!-- OpenAI-Codex_studio_docs_aa -->
+
 - Add a read-only Files preview for v2/v3 records and an explicitly confirmed, independent JSONL copy without full history or training permissions. The copy is not registered automatically. Cancel before saving; inspect the destination if a submitted save has an unknown outcome. <!-- OpenAI-Codex_studio_docs_qa -->
 - Describe verified video relinking and renewed area permission, per-game export and single-file import review, clip time limits, and the additional Linux requirements for original deletion. These remain unpublished candidate controls pending hosted acceptance. <!-- OpenAI-Codex_studio_docs_qa -->
 

@@ -9,6 +9,7 @@ OpenAI-Codex_MomentServiceX
 OpenAI-Codex_WindowProofX
 OpenAI-Codex_InventoryServiceY
 OpenAI-Codex_VideoServiceFixZ
+OpenAI-Codex_PostRemoveExportAA
 """
 import copy
 from contextlib import contextmanager
@@ -1562,6 +1563,65 @@ class NativeVideoTests(unittest.TestCase):
         self.assertNotIn(GAME, self.storage.results)
         self.assertEqual(len(self.repo.exports), 2)
         self.repo.read_import = read_import
+
+    def test_portable_export_and_binding_failure_are_distinct(self):
+        self.authorize()
+        languages = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
+        portable_messages = (
+            "Portable export saved and read back. No verifiable source binding is available. Reload this file to review it. This export grants no deletion permission.",
+            "Portable export saved and read back. No verifiable source binding is available. Reload this file to review it. This export grants no deletion permission.",
+            "可攜成果已匯出並讀回。沒有可核實的來源綁定。可重載此檔以審閱；本次匯出不授予刪除權限。",
+            "可攜成果已匯出並讀回。沒有可核實的來源綁定。可重新載入此檔案以檢視；本次匯出不授予刪除權限。",
+            "可携成果已导出并读回。没有可核实的来源绑定。可重新加载此文件以审阅；本次导出不授予删除权限。",
+        )
+        failed_messages = (
+            "Export saved and read back. Independent source binding could not be verified. Keep the export and inspect the source before managing it.",
+            "Export saved and read back. Independent source binding could not be verified. Keep the export and inspect the source before managing it.",
+            "成果已匯出並讀回，但無法核實獨立來源綁定。請保留匯出檔，管理來源前先檢查來源。",
+            "成果已匯出並讀回，但無法核實獨立來源綁定。請保留匯出檔案，管理來源前先檢查來源。",
+            "成果已导出并读回，但无法核实独立来源绑定。请保留导出文件，管理来源前先检查来源。",
+        )
+        for reason, code, messages in (("source_not_bound", "saved", portable_messages),
+                                       ("independent_result_unverified", "export_unbound", failed_messages)):
+            with patch.object(self.storage, "bind_result", return_value={"status": "error", "error": reason}):
+                for index, language in enumerate(languages):
+                    path = f"/export/{reason}-{index}.spvideo"
+                    view = self.call("export", edits={"transfer_path": path}, language=language)
+                    self.assertEqual(view["status_code"], code)
+                    self.assertEqual(view["status"], messages[index])
+                    self.assertIn(path, self.repo.exports)
+                    self.assertFalse(view["can_delete_original"])
+                    self.assertNotIn("confirmation", view)
+        self.assertNotIn(GAME, self.storage.results)
+
+    def test_unknown_binding_never_reports_portable_success(self):
+        self.authorize()
+        for index, reply in enumerate((None, {"status": "unknown", "error": "source_not_bound"},
+                                       {"status": "error", "error": "verification_failed"})):
+            with patch.object(self.storage, "bind_result", return_value=reply):
+                path = f"/export/unknown-{index}.spvideo"
+                view = self.call("export", edits={"transfer_path": path})
+                self.assertEqual(view["status_code"], "export_unbound")
+                self.assertIn(path, self.repo.exports)
+                self.assertFalse(view["can_delete_original"])
+        with patch.object(self.storage, "bind_result", side_effect=OSError("synthetic")):
+            view = self.call("export", edits={"transfer_path": "/export/exception.spvideo"})
+        self.assertEqual(view["status_code"], "export_unbound")
+        self.assertFalse(view["can_delete_original"])
+
+    def test_export_failure_never_attempts_binding_or_reports_portable_success(self):
+        self.authorize()
+        with patch.object(self.storage, "bind_result") as bind:
+            with patch.object(self.repo, "write_export", side_effect=OSError("synthetic")):
+                failed = self.call("export", edits={"transfer_path": "/export/failed.spvideo"})
+            self.assertEqual(failed["status_code"], "export_uncertain")
+            self.assertNotIn("/export/failed.spvideo", self.repo.exports)
+            with patch.object(self.repo, "read_import", return_value=b"unverified"):
+                unreadable = self.call("export", edits={"transfer_path": "/export/unverified.spvideo"})
+            self.assertEqual(unreadable["status_code"], "export_uncertain")
+            self.assertFalse(unreadable["can_delete_original"])
+            bind.assert_not_called()
+        self.assertNotIn(GAME, self.storage.results)
 
     def test_only_local_review_attests_and_import_does_not(self):
         self.authorize()

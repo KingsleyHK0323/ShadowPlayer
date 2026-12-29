@@ -5,6 +5,7 @@
 //! OpenAI-Codex_RecordsReasonV
 //! OpenAI-Codex_TimingWireX
 //! OpenAI-Codex_DraftLanguageZ
+//! OpenAI-Codex_KnowledgeLanguageAA
 
 use crate::{messages::tr, worker::Worker, Desk, DeskWindow, Studio as StudioState};
 use serde::Deserialize;
@@ -20,6 +21,7 @@ mod video;
 
 fn text(lang: i32, key: &str) -> slint::SharedString {
     let words = match key {
+        "draft-discarded" => ["Local draft discarded. Reopen Files to continue.", "Local draft discarded. Reopen Files to continue.", "本機草稿已捨棄。請重新開啟檔案頁以繼續。", "本機草稿已捨棄。請重新開啟檔案頁以繼續。", "本机草稿已放弃。请重新打开文件页以继续。"],
         "draft" => ["Draft retained. Copy it before discarding and reopening.", "Draft retained. Copy it before discarding and reopening.", "草稿已保留。捨棄並重新開啟前請先複製。", "草稿已保留。捨棄並重新開啟前請先複製。", "草稿已保留。放弃并重新打开前请先复制。"],
         "busy" => ["Wait for the current operation to finish.", "Wait for the current operation to finish.", "請等候目前操作完成。", "請等候目前操作完成。", "请等待当前操作完成。"],
         "failed" => ["The studio request could not be verified. Check the current state before continuing.", "The studio request could not be verified. Check the current state before continuing.", "無法核實工作室請求。繼續前請核對目前狀態。", "無法核實工作室請求。繼續前請核對目前狀態。", "无法核实工作室请求。继续前请核对当前状态。"],
@@ -500,7 +502,7 @@ impl Studio {
     pub(super) fn language_changed(&mut self, ui: &DeskWindow) {
         if self.tab == 1 && !self.closing && self.scope.is_some() {
             self.knowledge.language_changed();
-            self.knowledge.refresh_suspended_notice(ui, &self.game);
+            self.knowledge.refresh_language_notice(ui, &self.game);
         }
         if self.tab == 2 && self.video_draft.is_some() {
             ui.global::<StudioState>().set_v_status(text(ui.global::<Desk>().get_lang(), "draft"));
@@ -1106,6 +1108,14 @@ impl Studio {
             notice(ui, "busy"); return true;
         }
         let handled = self.knowledge.handle(ui, worker, op, value);
+        let retired = self.knowledge.take_retire();
+        let failed = self.knowledge.take_failure();
+        if retired || failed.is_some() {
+            self.failed_transition(ui, worker);
+            if retired { notice(ui, "draft-discarded"); }
+            else if failed == Some(true) { notice(ui, "write-unknown"); }
+            return handled;
+        }
         if self.knowledge.busy() && worker.busy() { self.owner = Some(Owner::Knowledge); }
         handled
     }

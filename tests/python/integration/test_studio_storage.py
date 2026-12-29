@@ -1,6 +1,7 @@
 """Hosted synthetic end-to-end acceptance for video storage ownership.
 
 OpenAI-Codex_storage_wire_qa
+OpenAI-Codex_PostRemoveExportAA
 """
 
 from hashlib import sha256
@@ -193,6 +194,44 @@ class StudioStorageWireTests(unittest.TestCase):
                 prediction = video("predict", payload={"evidence_id": evidence})["prediction"]
                 self.assertEqual(prediction["status"], "predicted")
                 self.assertEqual(prediction["label"], [binding_id, object_id, card_id])
+
+                # The verified portable export remains usable after the last source is removed.
+                original_export = archive.read_bytes()
+                review = video("reload", edits={"transfer_path": str(archive)})["confirmation"]
+                reloaded = video("confirm-review", review["token"],
+                                 edits={"transfer_path": str(archive)},
+                                 payload={"trusted_sha256": review["trusted_sha256"]})
+                self.assertEqual(reloaded["status_code"], "saved", reloaded)
+                self.assertFalse(reloaded["region_authorized"])
+                self.assertFalse(reloaded["can_delete_original"])
+                self.assertEqual(archive.read_bytes(), original_export)
+
+                portable = root / "after-removal.spvideo"
+                exported = video("export", edits={"transfer_path": str(portable)})
+                self.assertEqual(exported["status_code"], "saved", exported)
+                self.assertIn("No verifiable source binding", exported["status"])
+                self.assertFalse(exported["region_authorized"])
+                self.assertFalse(exported["can_delete_original"])
+                portable_bytes = portable.read_bytes()
+                self.assertTrue(portable_bytes)
+                self.assertFalse(source.exists())
+
+                review = video("reload", edits={"transfer_path": str(portable)})["confirmation"]
+                self.assertEqual(review["trusted_sha256"], sha256(portable_bytes).hexdigest())
+                reloaded = video("confirm-review", review["token"],
+                                 edits={"transfer_path": str(portable)},
+                                 payload={"trusted_sha256": review["trusted_sha256"]})
+                self.assertEqual(reloaded["status_code"], "saved", reloaded)
+                self.assertFalse(reloaded["region_authorized"])
+                video("select-clip", "0")
+                prediction_after = video("predict", payload={"evidence_id": evidence})["prediction"]
+                self.assertEqual(prediction_after, prediction)
+                video("select-storage", "0")
+                self.assertFalse(video("refresh")["can_delete_original"])
+                self.assertNotIn("confirmation", video("review-delete", "0"))
+                self.assertEqual(portable.read_bytes(), portable_bytes)
+                self.assertEqual(archive.read_bytes(), original_export)
+                self.assertFalse(source.exists())
 
                 # A changed synthetic source cannot be authorized using its old digest.
                 changed = root / "changed.mp4"

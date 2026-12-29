@@ -8,6 +8,7 @@ OpenAI-Codex_EvidenceServiceW
 OpenAI-Codex_MomentServiceX
 OpenAI-Codex_WindowProofX
 OpenAI-Codex_InventoryServiceY
+OpenAI-Codex_PostRemoveExportAA
 """
 from __future__ import annotations
 
@@ -160,12 +161,19 @@ _MESSAGES["inventory_export"] = (
 
 _MESSAGES["stopping"] = ("Waiting for the decoder to stop.", "Waiting for the decoder to stop.",
                          "正在等候解碼器停止。", "正在等候解碼器停止。", "正在等待解码器停止。")
+_MESSAGES["export_portable"] = (
+    "Portable export saved and read back. No verifiable source binding is available. Reload this file to review it. This export grants no deletion permission.",
+    "Portable export saved and read back. No verifiable source binding is available. Reload this file to review it. This export grants no deletion permission.",
+    "可攜成果已匯出並讀回。沒有可核實的來源綁定。可重載此檔以審閱；本次匯出不授予刪除權限。",
+    "可攜成果已匯出並讀回。沒有可核實的來源綁定。可重新載入此檔案以檢視；本次匯出不授予刪除權限。",
+    "可携成果已导出并读回。没有可核实的来源绑定。可重新加载此文件以审阅；本次导出不授予删除权限。",
+)
 _MESSAGES["export_unbound"] = (
-    "Export saved. Independent storage could not be verified; review the source and export a .spvideo file.",
-    "Export saved. Independent storage could not be verified; review the source and export a .spvideo file.",
-    "已匯出，但無法核實獨立儲存。請審閱來源並匯出 .spvideo 檔。",
-    "已匯出，但無法核實獨立儲存。請檢視來源並匯出 .spvideo 檔案。",
-    "已导出，但无法核实独立存储。请审阅来源并导出 .spvideo 文件。",
+    "Export saved and read back. Independent source binding could not be verified. Keep the export and inspect the source before managing it.",
+    "Export saved and read back. Independent source binding could not be verified. Keep the export and inspect the source before managing it.",
+    "成果已匯出並讀回，但無法核實獨立來源綁定。請保留匯出檔，管理來源前先檢查來源。",
+    "成果已匯出並讀回，但無法核實獨立來源綁定。請保留匯出檔案，管理來源前先檢查來源。",
+    "成果已导出并读回，但无法核实独立来源绑定。请保留导出文件，管理来源前先检查来源。",
 )
 _MESSAGES["unbound"] = (
     "Changes were saved, but storage could not be verified. Relink the source before managing it.",
@@ -960,7 +968,8 @@ class NativeVideo:
                 "review_token": pending[0] if pending else "",
                 "review_path": self._review_path if pending else "",
                 "review_detail": self._review_detail(pending[5], pending[1], language) if pending else "",
-                "status_code": self._status,
+                # The portable file was verified, but no source capability was granted.
+                "status_code": "saved" if self._status == "export_portable" else self._status,
                 "status": (_MESSAGES["analyzed"][_LANG.index(language)].format(**self._analysis_counts)
                            if self._status == "analyzed" and self._analysis_counts else
                            _MESSAGES[self._status][_LANG.index(language)]),
@@ -1620,8 +1629,19 @@ class NativeVideo:
                         except Exception:
                             self._status = "export_uncertain"
                         else:
-                            bound = self._storage.bind_result(repository, game, path)
-                            self._status = "saved" if bound["status"] == "ok" else "export_unbound"
+                            # A missing binding does not establish that an original was deleted.
+                            # Keep the verified portable file separate from a failed binding check.
+                            try:
+                                bound = self._storage.bind_result(repository, game, path)
+                            except Exception:
+                                bound = {}
+                            if type(bound) is dict and bound.get("status") == "ok":
+                                self._status = "saved"
+                            elif (type(bound) is dict and bound.get("status") == "error"
+                                  and bound.get("error") == "source_not_bound"):
+                                self._status = "export_portable"
+                            else:
+                                self._status = "export_unbound"
                     else:
                         data = repository.read_import(path)
                         outer = _fields(_json(data), "body sha256")

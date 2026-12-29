@@ -798,6 +798,9 @@ export component VideoLearning inherits Rectangle {
                     spacing: 8px;
                     VideoHeading { text: Desk.tx("Local clips", "Local clips", "本機片段", "本機片段", "本地片段"); }
                     VideoCopy {
+                        text: Desk.tx("This links to the original video without copying it. Keep it or reconnect the same file to review it later.", "This links to the original video without copying it. Keep it or reconnect the same file to review it later.", "只連結原始影片，不會複製影片。如需日後重看，請保留原片或重新連結同一檔案。", "僅連結原始影片，不會複製影片。若要日後回看，請保留原片或重新連結同一檔案。", "仅链接原始视频，不会复制视频。若要日后回看，请保留原片或重新链接同一文件。");
+                    }
+                    VideoCopy {
                         text: Desk.tx("New clip times: ASCII digits only. Enter integer milliseconds or H:MM:SS with optional .f, .ff or .fff. Minutes and seconds need two digits (00–59).", "New clip times: ASCII digits only. Enter integer milliseconds or H:MM:SS with optional .f, .ff or .fff. Minutes and seconds need two digits (00–59).", "新增片段時間只用 ASCII 數字。輸入整數毫秒或 H:MM:SS，可加 .f、.ff 或 .fff。分秒各用兩位數（00–59）。", "新增片段時間只用 ASCII 數字。輸入整數毫秒或 H:MM:SS，可加 .f、.ff 或 .fff。分秒各用兩位數（00–59）。", "新片段时间只用 ASCII 数字。输入整数毫秒或 H:MM:SS，可加 .f、.ff 或 .fff。分秒各用两位数（00–59）。");
                     }
                     VideoCopy {
@@ -1320,6 +1323,9 @@ export component VideoLearning inherits Rectangle {
                 if root.section == 3 : VerticalLayout {
                     spacing: 8px;
                     VideoHeading { text: Desk.tx("Storage references", "Storage references", "儲存引用", "儲存引用", "存储引用"); }
+                    VideoCopy {
+                        text: Desk.tx("This links to the original video without copying it. Keep it or reconnect the same file to review it later.", "This links to the original video without copying it. Keep it or reconnect the same file to review it later.", "只連結原始影片，不會複製影片。如需日後重看，請保留原片或重新連結同一檔案。", "僅連結原始影片，不會複製影片。若要日後回看，請保留原片或重新連結同一檔案。", "仅链接原始视频，不会复制视频。若要日后回看，请保留原片或重新链接同一文件。");
+                    }
                     for item[index] in root.storage-items : VideoRow {
                         title: item.title;
                         detail: (index == root.storage-index && !root.recovery-blocked) ? "\{item.path}\n\{item.size}\n\{item.references}" : "\{item.size}\n\{item.references}";
@@ -1460,7 +1466,7 @@ export component VideoLearning inherits Rectangle {
                         invoke => { root.begin-review("review-clear-cache", "\{root.storage-index}"); }
                     }
                     VideoCopy {
-                        text: Desk.tx("Unlinking or clearing cache does not delete the original video.", "Unlinking or clearing cache does not delete the original video.", "解除引用或清除快取不會刪除原始影片。", "解除引用或清除快取不會刪除原始影片。", "解除引用或清除缓存不会删除原始视频。");
+                        text: Desk.tx("Unlinking removes the reference. Clearing cache removes cached data. Neither deletes the original video. Deleting the original is permanent.", "Unlinking removes the reference. Clearing cache removes cached data. Neither deletes the original video. Deleting the original is permanent.", "解除引用只移除引用，清除快取只移除快取資料，兩者都不會刪除原片。刪除原片屬永久操作。", "解除參照只移除參照，清除快取只移除快取資料，兩者都不會刪除原片。刪除原片屬永久操作。", "解除引用只移除引用，清除缓存只移除缓存数据，两者都不会删除原片。删除原片是永久操作。");
                     }
                     VideoCopy {
                         text: Desk.tx("On Linux, deleting an original requires a private source directory owned by your account, with owner write and search access and no group or other access. Read-only originals and sources shared by games cannot be deleted here.", "On Linux, deleting an original requires a private source directory owned by your account, with owner write and search access and no group or other access. Read-only originals and sources shared by games cannot be deleted here.", "在 Linux，刪除原片需要由目前帳戶擁有的私有來源目錄，擁有者須可寫入及搜尋，群組與其他人不可存取。唯讀原片與遊戲共用的來源無法在此刪除。", "在 Linux，刪除原片需要由目前帳戶擁有的私有來源目錄，擁有者須可寫入及搜尋，群組與其他人不可存取。唯讀原片與遊戲共用的來源無法在此刪除。", "在 Linux，删除原片需要由当前账户拥有的私有来源目录，所有者须有写入和搜索权限，组和其他人不可访问。只读原片与游戏共享的来源无法在此删除。");
