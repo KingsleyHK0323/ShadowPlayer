@@ -1054,6 +1054,10 @@ class NativeVideoTests(unittest.TestCase):
         self.assertEqual(self.repo.read(GAME, "video"), before)
         self.assertEqual(self.repo.writes, writes)
 
+    def test_original_restored_code_without_identity_still_requires_inspection(self):
+        # OpenAI-Codex_RestoredProofAT: A code alone cannot verify the original or journal.
+        self._uncertain_delete("original_restored")
+
     def test_retained_code_without_durable_evidence_requires_inspection(self):
         self._uncertain_delete("committed_stage_retained")
 
@@ -3078,3 +3082,4 @@ class NativeVideoTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+# OpenAI-Codex_RestoredProofAT

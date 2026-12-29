@@ -1797,16 +1797,22 @@ class SessionCacheTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
 
     def test_cancel_expiry_and_bad_storage_reply_do_not_clear(self):
+        # OpenAI-Codex_CacheProofAT: Uncertain replies revoke session authority only.
         before, receipts, permit = self.snapshot(), dict(self.video._local_features), self.video._permit
+        history = tuple(self.repo.history(self.game, domain) for domain in ("video", "knowledge"))
+        self.assertIsNotNone(permit)
+        self.assertTrue(all(any(key[:2] == (self.game, clip) for key in receipts) for clip in self.clips))
         token = self.challenge(0)
         self.call("cancel-review", token)
         self.assertEqual(self.video._local_features, receipts)
         self.assertEqual(self.video._permit, permit)
+        self.assertEqual(self.snapshot(), before)
         token = self.challenge(0)
         self.now += 121
         self.assertNotEqual(self.call("confirm-review", token)["status_code"], "saved")
         self.assertEqual(self.video._local_features, receipts)
         self.assertEqual(self.video._permit, permit)
+        self.assertEqual(self.snapshot(), before)
         token = self.challenge(0)
         handle = self.storage.handle
 
@@ -1816,11 +1822,21 @@ class SessionCacheTests(unittest.TestCase):
                 return {**reply, "info": {"operation": "clear_cache", "persistent_cache": 0}}
             return reply
 
-        with patch.object(self.storage, "handle", side_effect=malformed):
+        with patch.object(self.storage, "handle", side_effect=malformed) as storage_handle:
+            self.assertEqual(self.call("confirm-review", token)["status_code"], "save_uncertain")
+            self.assertIsNone(self.video._permit)
+            self.assertIsNone(self.video._recheck)
+            self.assertIsNone(self.video._evidence_selection)
+            self.assertIsNone(self.video._storage_pending)
+            self.assertFalse(self.video._local_features)
+            self.assertEqual(self.video._storage_fault_for(self.repo, self.game), "save_uncertain")
+            self.assertEqual(self.snapshot(), before)
             self.assertNotEqual(self.call("confirm-review", token)["status_code"], "saved")
-        self.assertEqual(self.video._local_features, receipts)
-        self.assertEqual(self.video._permit, permit)
+            confirms = [call for call in storage_handle.call_args_list
+                        if call.args and call.args[0] == "confirm-review"]
+            self.assertEqual(len(confirms), 1)
         self.assertEqual(self.snapshot(), before)
+        self.assertEqual(tuple(self.repo.history(self.game, domain) for domain in ("video", "knowledge")), history)
 
     def test_busy_and_changed_selection_do_not_clear(self):
         before, receipts = self.snapshot(), dict(self.video._local_features)

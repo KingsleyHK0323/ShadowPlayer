@@ -2,6 +2,8 @@
 
 ## Snapshot 1.1.1 — Unpublished candidate guidance
 
+- Adjust synthetic path strings and Linux temporary-home fixtures. Distinguish cancelled or expired cache reviews from unverified replies after final confirmation, which block further video operations for the selected game in this session and revoke temporary analysis authority. A restoration status alone cannot authorize another removal. <!-- OpenAI-Codex_docs_as -->
+
 - Keep the complete About Slint widget at a readable width as the window grows, with the version and attribution labels retained. <!-- OpenAI-Codex_docs_as -->
 
 - Clarify half-open video endpoints and authorized preview warm-up. At 2 fps, [0, 500) ms publishes only 0 ms, while [0, 501) ms can also publish 500 ms. Do not trim the output a second time. <!-- OpenAI-Codex_docs_as -->

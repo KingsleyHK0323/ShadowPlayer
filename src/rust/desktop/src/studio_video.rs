@@ -4425,7 +4425,7 @@ mod tests {
         p.confirmation = Some("review-delete".into());
         p.value = token.clone();
         p.storage_review = Some(StorageReview {
-            kind:"review-delete".into(), clip:"a".repeat(32), path:fixture_clip_path(),
+            kind:"review-delete".into(), clip:"a".repeat(32), path:fixture_clip_path().into(), // OpenAI-Codex_StringAT
             digest:"e".repeat(64), index:0, stage:2, token:token.clone(),
             recovery:None, area_revision:None,
         });

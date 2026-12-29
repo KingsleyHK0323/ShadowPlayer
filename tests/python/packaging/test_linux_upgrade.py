@@ -355,7 +355,10 @@ class ProfileProbeContractTests(unittest.TestCase):
     def test_cancelled_plan_cannot_be_replayed_in_the_same_engine(self):
         fixture = object.__new__(probe.ProfileFixture)
         fixture.root = object()
+        # OpenAI-Codex_FixtureAT: This path is passed only to the mocked probe.
+        fixture.home = Path("synthetic-profile-home")
         fixture.unchanged = Mock()
+        engine, entry, owner = object(), {}, 0
         pending = False
         notice = {"reset": True, "accepted": False, "updates": False, "lang": 0,
                   "remember": False, "stamp": "a" * 64}
@@ -376,8 +379,8 @@ class ProfileProbeContractTests(unittest.TestCase):
             child = factory.return_value.__enter__.return_value
             child.request.side_effect = faulty_engine
             with self.assertRaisesRegex(ValueError, "^unplanned_reset$"):
-                fixture.exercise(object(), {}, 0)
-        factory.assert_called_once()
+                fixture.exercise(engine, entry, owner)
+        factory.assert_called_once_with(engine, entry, owner, fixture.home)
         self.assertEqual([call.args for call in child.request.call_args_list], [
             ("profile_reset", {"confirmed": True}),
             ("profile_check", {}),
