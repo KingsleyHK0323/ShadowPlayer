@@ -136,6 +136,15 @@ _STORAGE_WORDS = {
         "請保留原始影片、暫存檔案及工作區，進一步操作前請先手動核對。",
         "请保留原始视频、暂存文件和工作区，进一步操作前请先手动核对。"),
 }
+# OpenAI-Codex_AnnotationUniqueAX: Report an exact duplicate without writing a review.
+_MESSAGES["annotation_exists"] = (
+    "This annotation already exists. Select it to make a correction.",
+    "This annotation already exists. Select it to make a correction.",
+    "已有相同標註。請選取該筆標註再改正。",
+    "已有相同標註。請選取該筆標註再更正。",
+    "已有相同标注。请选择该条标注再更正。",
+)
+
 _MESSAGES["export_uncertain"] = (
     "The export could not be verified. Check the destination before trying again.",
     "The export could not be verified. Check the destination before trying again.",
@@ -207,6 +216,10 @@ _MESSAGES["unbound"] = (
     "變更已儲存，但無法核實儲存來源。管理前請重新連結來源。",
     "更改已保存，但无法核实存储来源。管理前请重新关联来源。",
 )
+
+
+class _AnnotationExists(ValueError):
+    """An independently verified, exact annotation already exists."""
 
 
 def _need(condition, code="invalid"):
@@ -1583,6 +1596,16 @@ class NativeVideo:
                 values = {k: config[k] for k in ("binding_id", "object_id", "card_id")}
             return self._link(values, at, knowledge)
 
+        def unique_annotation(book, evidence_id, link, clip_id, exclude=None):
+            # OpenAI-Codex_AnnotationUniqueAX: Compare the complete effective link.
+            if any(t.evidence_id == evidence_id and t.link == link and t.proposal_id != exclude
+                   for t in book.confirmed_truths()):
+                # Verify the current source and snapshot before reporting a duplicate.
+                with self._storage.use(repository, game, clip_id):
+                    latest, persisted = repository.read(game, "video")
+                    _need(latest == revision and _canonical(persisted) == _canonical(raw), "changed")
+                    raise _AnnotationExists()
+
         def verify_observation():
             selection = self._evidence_selection
             _fields(payload, "proposal_id receipt")
@@ -2012,6 +2035,7 @@ class NativeVideo:
                     _need(evidence is not None and evidence.scope_id == area["scope_id"], "changed")
                     at = align_input(frame_ms, evidence.start_ms, evidence.end_ms, edits.get("annotation_input_time", ""))
                     link = annotation_link(at)
+                    unique_annotation(book, matches[0].evidence_id, link, clip["id"])
                     proposal = Proposal(_new_id(), matches[0].evidence_id, "manual", link)
                     book.add_proposal(proposal)
                     review = book.review(proposal.id, "local_user", "confirm", at)
@@ -2048,6 +2072,8 @@ class NativeVideo:
                         decision = "correct" if link != proposal.link else "confirm"
                     else:
                         decision = "reject"
+                    if decision != "reject":
+                        unique_annotation(book, feature.evidence_id, link, feature.clip_id, exclude=proposal.id)
                     review = book.review(proposal.id, "local_user", decision, link.input_ms,
                                          link if decision == "correct" else None)
                     state["book"] = json.loads(book.to_json())
@@ -2225,6 +2251,8 @@ class NativeVideo:
                 self._local_features.clear()
                 self._permit = None
                 self._storage.revoke()
+            elif isinstance(exc, _AnnotationExists):
+                self._status = "annotation_exists"
             elif isinstance(exc, StorageError):
                 # A newly selected relink target failed verification before any write.
                 # It must not be reported as a missing previously bound source.

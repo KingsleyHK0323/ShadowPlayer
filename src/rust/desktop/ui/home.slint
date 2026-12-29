@@ -216,9 +216,12 @@ export component HomePage inherits Rectangle {
                         : Desk.tx("Prepare training", "Prepare training", "準備訓練", "準備訓練", "准备训练");
             destination: Desk.samples-need-variety && !Desk.training-ready ? "2" :
                 (Desk.trained && (Desk.training-ready || Desk.samples == 0) ? "3" : "2");
-            secondary-caption: Desk.trained && Desk.training-ready
-                ? Desk.tx("Review samples", "Review samples", "檢視樣本", "檢視樣本", "查看样本") : "";
-            secondary-destination: "2";
+            // OpenAI-Codex_HomeModelAX: Opening the existing model never starts imitation.
+            secondary-caption: Desk.trained && !Desk.training-ready && Desk.samples > 0 && (Desk.samples < 12 || Desk.samples-need-variety)
+                ? Desk.tx("Use existing model", "Use existing model", "使用現有模型", "使用現有模型", "使用现有模型")
+                : Desk.trained && Desk.training-ready
+                    ? Desk.tx("Review samples", "Review samples", "檢視樣本", "檢視樣本", "查看样本") : "";
+            secondary-destination: Desk.trained && !Desk.training-ready && Desk.samples > 0 && (Desk.samples < 12 || Desk.samples-need-variety) ? "3" : "2";
             available: !Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming;
             primary: Desk.training-ready || Desk.trained;
         }

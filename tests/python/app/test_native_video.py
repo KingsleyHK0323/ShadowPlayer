@@ -733,8 +733,11 @@ class NativeVideoTests(unittest.TestCase):
         self.assertTrue(self.call("confirm-review", token, edits=AREA)["region_authorized"])
         job = self.call("analyze", edits=AREA)["job"]
         self.assertEqual(self.call("ingest", payload=batch(job, [frame(100), frame(200)]))["ingested"], 2)
+        duplicate = self.call("save-annotation", edits={"annotation_time": "100",
+                              "annotation_value": json.dumps(LINK)})
+        self.assertEqual(duplicate["status_code"], "annotation_exists")
         result = self.call("save-annotation", edits={"annotation_time": "100",
-                           "annotation_value": json.dumps(LINK)})
+                           "annotation_value": json.dumps({"binding_id": None, "object_id": OBJECT, "card_id": CARD})})
         self.assertEqual(result["status_code"], "saved")
         self.assertTrue(self.select_evidence(1)["can_confirm"])
 
@@ -753,6 +756,79 @@ class NativeVideoTests(unittest.TestCase):
         altered_book, _, _ = native_video._model(altered)
         self.assertFalse(self.video._valid_window(altered_book, clip, feature))
         self.assertFalse(self.video._moment_verified(GAME, altered_book, clip, feature))
+
+    def test_exact_annotation_duplicates_do_not_write_and_round_trip(self):
+        # OpenAI-Codex_AnnotationUniqueAX: Compare effective links and preserve history.
+        from shadowplayer_worker.workspace.video_evidence import EvidenceBook
+
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+
+        def add(frame_ms, input_ms, link, language="en-US"):
+            return self.call("save-annotation", edits={
+                "annotation_time": str(frame_ms), "annotation_input_time": str(input_ms),
+                "annotation_value": json.dumps(link),
+            }, language=language)
+
+        self.assertEqual(add(100, 100, LINK)["status_code"], "saved")
+        messages = (
+            "This annotation already exists. Select it to make a correction.",
+            "This annotation already exists. Select it to make a correction.",
+            "已有相同標註。請選取該筆標註再改正。",
+            "已有相同標註。請選取該筆標註再更正。",
+            "已有相同标注。请选择该条标注再更正。",
+        )
+        snapshot, writes, attested = self.repo.read(GAME, "video"), self.repo.writes, list(self.storage.attested)
+        for language, message in zip(("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"), messages):
+            with self.subTest(language=language):
+                view = add(100, 100, LINK, language)
+                self.assertEqual((view["status_code"], view["status"]), ("annotation_exists", message))
+                self.assertEqual(self.repo.read(GAME, "video"), snapshot)
+                self.assertEqual(self.repo.writes, writes)
+                self.assertEqual(self.storage.attested, attested)
+
+        other = {"binding_id": None, "object_id": OBJECT, "card_id": CARD}
+        self.assertEqual(add(100, 101, LINK)["status_code"], "saved")
+        self.assertEqual(add(100, 100, other)["status_code"], "saved")
+        self.assertEqual(add(200, 100, LINK)["status_code"], "saved")
+        snapshot, writes, attested = self.repo.read(GAME, "video"), self.repo.writes, list(self.storage.attested)
+        result = self.review_evidence("correct-observation", index=2, edits={
+            "annotation_input_time": "100", "annotation_value": json.dumps(LINK)})
+        self.assertEqual(result["status_code"], "annotation_exists")
+        self.assertEqual((self.repo.read(GAME, "video"), self.repo.writes, self.storage.attested),
+                         (snapshot, writes, attested))
+
+        result = self.review_evidence("correct-observation", index=2, edits={
+            "annotation_input_time": "102", "annotation_value": json.dumps(LINK)})
+        self.assertEqual(result["status_code"], "saved")
+        self.assertEqual(add(100, 102, LINK)["status_code"], "annotation_exists")
+        self.assertEqual(add(100, 100, other)["status_code"], "saved")
+        self.assertEqual(self.review_evidence("reject-observation", index=0)["status_code"], "saved")
+        self.assertEqual(add(100, 100, LINK)["status_code"], "saved")
+        snapshot, writes, attested = self.repo.read(GAME, "video"), self.repo.writes, list(self.storage.attested)
+        self.assertEqual(self.review_evidence("confirm-observation", index=0)["status_code"], "annotation_exists")
+        self.assertEqual((self.repo.read(GAME, "video"), self.repo.writes, self.storage.attested),
+                         (snapshot, writes, attested))
+
+        def truths(state):
+            book = EvidenceBook.from_json(json.dumps(state["book"]))
+            return {(t.proposal_id, t.evidence_id, t.link) for t in book.confirmed_truths()}
+
+        expected = truths(snapshot[1])
+        old_id = snapshot[1]["book"]["proposals"][0]["id"]
+        self.assertNotIn(old_id, {t[0] for t in expected})
+        self.assertEqual(len(expected), 5)
+        self.call("export", edits={"transfer_path": "/export/annotation.json"})
+        data = self.repo.exports["/export/annotation.json"]
+        self.repo = Repository()
+        self.repo.exports["/export/annotation.json"] = data
+        self.video = NativeVideo(clock=lambda: self.now, storage=FakeStorage())
+        first = self.call("reload", edits={"transfer_path": "/export/annotation.json"})["confirmation"]
+        result = self.call("reload", edits={"transfer_path": "/export/annotation.json"}, payload={
+            "confirm": first["token"], "trusted_sha256": first["trusted_sha256"]})
+        self.assertEqual(result["status_code"], "saved")
+        self.assertEqual(truths(self.repo.read(GAME, "video")[1]), expected)
 
     def test_host_correction_uses_only_the_verified_frame_time_and_explicit_link(self):
         self.authorize()

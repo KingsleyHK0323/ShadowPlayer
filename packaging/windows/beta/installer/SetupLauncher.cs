@@ -2,6 +2,7 @@
 // OpenAI-Codex_SourceCode05
 // OpenAI-Codex_SourceCode02
 // OpenAI-Codex_SourceCode01
+// OpenAI-Codex_RegistrationAX
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -171,6 +172,13 @@ internal static class SetupLauncher
         string property,
         [Out] StringBuilder valueBuffer,
         ref uint valueLength);
+
+    [DllImport("msi.dll", EntryPoint = "MsiEnumProductsExW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern uint MsiEnumProductsExW(
+        string productCode, string userSid, uint context, uint index,
+        [Out] StringBuilder installedProductCode, out uint installedContext,
+        [Out] StringBuilder installedSid, ref uint sidLength);
 
     [DllImport("msi.dll", EntryPoint = "MsiSourceListGetInfoW", CharSet = CharSet.Unicode, ExactSpelling = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -654,6 +662,170 @@ internal static class SetupLauncher
         return currentUser ? UninstallClass.Allowed : UninstallClass.MachineScope;
     }
 
+    // OpenAI-Codex_RegistrationAX: An ARP entry is not proof of MSI installation scope.
+    private static bool TryGetPinnedArpIdentity(string code, out string name, out string version)
+    {
+        name = null;
+        version = null;
+        if (string.Equals(code, CurrentProductCode, StringComparison.OrdinalIgnoreCase))
+        {
+            name = "ShadowPlayer";
+            version = CurrentProductVersion;
+        }
+        else if (string.Equals(code, "{C6E1EF7A-153E-5C57-8A1D-EBB732EAC5A0}", StringComparison.OrdinalIgnoreCase))
+        {
+            name = "ShadowPlayer 1.0.0 Public Beta";
+            version = "1.0.0";
+        }
+        else if (string.Equals(code, "{88286D65-1B19-4DE5-9623-CD172180311A}", StringComparison.OrdinalIgnoreCase))
+        {
+            name = "ShadowPlayer";
+            version = "1.0.1";
+        }
+        else if (string.Equals(code, "{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}", StringComparison.OrdinalIgnoreCase))
+        {
+            name = "ShadowPlayer";
+            version = "1.1.0";
+        }
+        return name != null;
+    }
+
+    private static bool ClassifyPinnedArp(bool windowsInstaller, string keyName, string displayName,
+        string displayVersion, string publisher, string expectedCode, string expectedName, string expectedVersion)
+    {
+        Guid code;
+        return windowsInstaller && !string.IsNullOrEmpty(expectedName) && !string.IsNullOrEmpty(expectedVersion)
+            && Guid.TryParseExact(expectedCode, "B", out code) && code != Guid.Empty
+            && string.Equals(expectedCode, code.ToString("B").ToUpperInvariant(), StringComparison.Ordinal)
+            && string.Equals(keyName, expectedCode, StringComparison.Ordinal)
+            && string.Equals(displayName, expectedName, StringComparison.Ordinal)
+            && string.Equals(displayVersion, expectedVersion, StringComparison.Ordinal)
+            && string.Equals(publisher, ExpectedPublisher, StringComparison.Ordinal);
+    }
+
+    // OpenAI-Codex_RegistrationAX: Diagnose only fixed field categories after a failed comparison.
+    private static int PinnedArpFailurePhase(bool windowsInstaller, string keyName, string displayName,
+        string displayVersion, string publisher, string expectedCode, string expectedName, string expectedVersion)
+    {
+        if (string.IsNullOrEmpty(expectedName) || string.IsNullOrEmpty(expectedVersion)) { return 16; }
+        if (!windowsInstaller) { return 34; }
+        Guid code;
+        if (!Guid.TryParseExact(expectedCode, "B", out code) || code == Guid.Empty
+            || !string.Equals(expectedCode, code.ToString("B").ToUpperInvariant(), StringComparison.Ordinal)
+            || !string.Equals(keyName, expectedCode, StringComparison.Ordinal)) { return 35; }
+        if (!string.Equals(displayName, expectedName, StringComparison.Ordinal)) { return 36; }
+        if (!string.Equals(displayVersion, expectedVersion, StringComparison.Ordinal)) { return 37; }
+        if (!string.Equals(publisher, ExpectedPublisher, StringComparison.Ordinal)) { return 38; }
+        return 16;
+    }
+
+    private static string ReadArpString(Microsoft.Win32.RegistryKey entry, string name)
+    {
+        object value = entry.GetValue(name, null, Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames);
+        return value is string && entry.GetValueKind(name) == Microsoft.Win32.RegistryValueKind.String
+            ? (string)value : null;
+    }
+
+    private static bool IsArpWindowsInstaller(Microsoft.Win32.RegistryKey entry)
+    {
+        object value = entry.GetValue("WindowsInstaller", null, Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames);
+        return value is int && (int)value == 1
+            && entry.GetValueKind("WindowsInstaller") == Microsoft.Win32.RegistryValueKind.DWord;
+    }
+
+    private sealed class ProductContext
+    {
+        public readonly uint Result;
+        public readonly uint Context;
+        public readonly string Product;
+        public readonly string Sid;
+
+        public ProductContext(uint result, uint context, string product, string sid)
+        {
+            Result = result;
+            Context = context;
+            Product = product;
+            Sid = sid;
+        }
+    }
+
+    private static ProductContext QueryProductContext(string productCode, string userSid, uint context, uint index)
+    {
+        var product = new StringBuilder(ProductCodeBufferCapacity);
+        var sid = new StringBuilder(256);
+        uint sidLength = (uint)sid.Capacity;
+        uint foundContext;
+        uint result = MsiEnumProductsExW(productCode, userSid, context, index,
+            product, out foundContext, sid, ref sidLength);
+        CheckResult(result);
+        if (result == MsiErrorSuccess &&
+            (product.Length != 38 || sidLength >= (uint)sid.Capacity || sidLength != (uint)sid.Length))
+        {
+            throw new InvalidOperationException(RelatedProductFailureMessage);
+        }
+        return new ProductContext(result, foundContext, product.ToString(), sid.ToString());
+    }
+
+    private static bool IsCurrentUserUnmanaged(uint context, string product, string expectedProduct,
+        string sid, string currentSid)
+    {
+        return context == UserUnmanagedContext
+            && !string.IsNullOrEmpty(expectedProduct) && !string.IsNullOrEmpty(currentSid)
+            && string.Equals(product, expectedProduct, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(sid, currentSid, StringComparison.Ordinal);
+    }
+
+    private static bool IsExclusiveUserUnmanaged(uint machineResult, uint firstResult, uint secondResult,
+        uint context, string product, string expectedProduct, string sid, string currentSid)
+    {
+        return machineResult == MsiErrorNoMoreItems && firstResult == MsiErrorSuccess
+            && secondResult == MsiErrorNoMoreItems
+            && IsCurrentUserUnmanaged(context, product, expectedProduct, sid, currentSid);
+    }
+
+    private static void VerifyExclusiveUserUnmanaged(string productCode)
+    {
+        CheckPhase(17);
+        string currentSid;
+        using (System.Security.Principal.WindowsIdentity identity = System.Security.Principal.WindowsIdentity.GetCurrent())
+        {
+            if (identity == null || identity.User == null || string.IsNullOrEmpty(identity.User.Value))
+            {
+                throw new InvalidOperationException(RelatedProductFailureMessage);
+            }
+            currentSid = identity.User.Value;
+        }
+        // Machine context requires a null SID. Never infer absence from a per-user query.
+        CheckPhase(18);
+        ProductContext machine = QueryProductContext(productCode, null, 4, 0);
+        if (machine.Result != MsiErrorNoMoreItems)
+        {
+            if (machine.Result == MsiErrorSuccess) { CheckPhase(19); }
+            throw new InvalidOperationException(RelatedProductFailureMessage);
+        }
+        // All-user enumeration can require administrator access. Failure remains fatal.
+        CheckPhase(30);
+        ProductContext first = QueryProductContext(productCode, "S-1-1-0", 3, 0);
+        if (first.Result != MsiErrorSuccess)
+        {
+            throw new InvalidOperationException(RelatedProductFailureMessage);
+        }
+        CheckPhase(31);
+        if (!IsCurrentUserUnmanaged(first.Context, first.Product, productCode, first.Sid, currentSid))
+        {
+            throw new InvalidOperationException(RelatedProductFailureMessage);
+        }
+        CheckPhase(32);
+        ProductContext second = QueryProductContext(productCode, "S-1-1-0", 3, 1);
+        if (!IsExclusiveUserUnmanaged(machine.Result, first.Result, second.Result,
+            first.Context, first.Product, productCode, first.Sid, currentSid))
+        {
+            if (second.Result == MsiErrorSuccess) { CheckPhase(33); }
+            else if (second.Result == MsiErrorNoMoreItems) { CheckPhase(31); }
+            throw new InvalidOperationException(RelatedProductFailureMessage);
+        }
+    }
+
     // OpenAI-Codex_RegistrationAW: Unreadable registrations remain fatal.
     private static void VerifyUninstallRegistrations(string expectedProduct)
     {
@@ -687,6 +859,44 @@ internal static class SetupLauncher
                                 Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
                             UninstallClass classification = ClassifyUninstallRegistration(
                                 hive == Microsoft.Win32.RegistryHive.CurrentUser, name, displayName, expectedProduct);
+                            string pinnedName;
+                            string pinnedVersion;
+                            bool pinnedKey = TryGetPinnedArpIdentity(name, out pinnedName, out pinnedVersion);
+                            bool expectedKey = !string.IsNullOrEmpty(expectedProduct)
+                                && string.Equals(name, expectedProduct, StringComparison.OrdinalIgnoreCase);
+                            if (pinnedKey && !expectedKey)
+                            {
+                                CheckPhase(phase + (string.IsNullOrEmpty(expectedProduct) ? 2 : 3));
+                                throw new InvalidOperationException(RelatedProductFailureMessage);
+                            }
+                            if (hive == Microsoft.Win32.RegistryHive.LocalMachine && expectedKey)
+                            {
+                                CheckPhase(14);
+                                if (!TryGetPinnedArpIdentity(expectedProduct, out pinnedName, out pinnedVersion))
+                                {
+                                    CheckPhase(16);
+                                    throw new InvalidOperationException(RelatedProductFailureMessage);
+                                }
+                                CheckPhase(15);
+                                bool installer = IsArpWindowsInstaller(entry);
+                                string arpName = ReadArpString(entry, "DisplayName");
+                                string arpVersion = ReadArpString(entry, "DisplayVersion");
+                                string arpPublisher = ReadArpString(entry, "Publisher");
+                                if (!ClassifyPinnedArp(installer, name, arpName, arpVersion, arpPublisher,
+                                    expectedProduct, pinnedName, pinnedVersion))
+                                {
+                                    CheckPhase(PinnedArpFailurePhase(installer, name, arpName, arpVersion, arpPublisher,
+                                        expectedProduct, pinnedName, pinnedVersion));
+                                    throw new InvalidOperationException(RelatedProductFailureMessage);
+                                }
+                                VerifyExclusiveUserUnmanaged(expectedProduct);
+                                continue;
+                            }
+                            if (expectedKey && classification == UninstallClass.NonTarget)
+                            {
+                                CheckPhase(phase + 3);
+                                throw new InvalidOperationException(RelatedProductFailureMessage);
+                            }
                             if (classification == UninstallClass.NonTarget || classification == UninstallClass.Allowed)
                             {
                                 continue;

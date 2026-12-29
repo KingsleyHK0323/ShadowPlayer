@@ -2,6 +2,12 @@
 
 ## Snapshot 1.1.1 — Unpublished candidate guidance
 
+- Require verified Windows Installer identity, version, publisher and current-user scope when a machine-visible uninstall entry shares the product GUID. Stop on machine, managed, other-account, restricted or ambiguous results without scanning other accounts' files. Add isolated hosted fixtures separating redirected Windows folders from default directories. These fixtures do not verify deletion on a real machine. <!-- OpenAI-Codex_docs_as -->
+
+- Offer **Use existing model** on Home when the current round lacks samples or action variety. Imitation still starts only when requested.
+- Prevent duplicate video annotations for the same evidence and complete link. Keep different links or input times and existing history. Return focus to the correction button on cancellation when it remains available.
+- Clarify that video reference checks cover all games in currently registered roots, including unopened games. Do not scan the disk or infer references outside those roots. <!-- OpenAI-Codex_docs_as -->
+
 - Limit the Debian preinst transient half-installed state to the verified 1.1.0 to 1.1.1 upgrade context. Keep per-file checks before and after replacement. <!-- OpenAI-Codex_docs_as -->
 - Distinguish Windows profile handshake and existing installation identity failures and Linux upgrade stages in bounded hosted diagnostics. Preserve rejection and restoration checks. Full upgrades and human acceptance remain unverified. <!-- OpenAI-Codex_docs_as -->
 

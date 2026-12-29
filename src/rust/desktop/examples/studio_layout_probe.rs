@@ -14,6 +14,7 @@
 //! OpenAI-Codex_FocusReviewAP
 //! OpenAI-Codex_AnnotationProbeAQ
 //! OpenAI-Codex_AnnotationProofAS
+//! OpenAI-Codex_FocusProbeAX
 
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalSize, Model, Timer, TimerMode};
@@ -275,6 +276,17 @@ fn write_evidence(ui: &DeskWindow, case: Case, scale: f32, directory: &std::path
         output.write_all(&[pixel.r, pixel.g, pixel.b]).map_err(|_| "evidence-write")?;
     }
     output.flush().map_err(|_| "evidence-write")
+}
+
+// OpenAI-Codex_FocusProbeAX: Retain only the expected synthetic correction index.
+fn probe_event(op: &str, value: &str) -> String {
+    if op == "video-select-moment" {
+        format!("{op}:{value}")
+    } else if matches!(op, "video-select-observation" | "video-correct-observation") {
+        if value == "0" { format!("{op}:0") } else { "invalid-correction-index".to_owned() }
+    } else {
+        op.to_owned()
+    }
 }
 
 fn key(ui: &DeskWindow, text: &str) {
@@ -553,6 +565,13 @@ fn path_restored(a: &PathPixels, b: &PathPixels) -> bool {
             <= (a.width * a.height / 1000).max(12)
 }
 
+// OpenAI-Codex_FocusProbeAX: Observe only the public focus and draft-presence fields.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CorrectionStep {
+    SeekRow, RowReply, SeekTrigger, Opened, TypedEscape, EscapeClosed, Reopened,
+    SeekCancel, CancelClosed, FinalOpened, ToCancel, BackInput, ToCancelAgain, ToSave, Saved,
+}
+
 #[derive(Clone, Copy)]
 enum Phase {
     Configure, Prepare(Case), PrimeArea(Case), WaitArea(Case), Inspect(Case), CheckCancel(Case), CheckConfirm(Case),
@@ -562,6 +581,7 @@ enum Phase {
     TabToMigrationPreview(Case, u8), CheckEntryTarget(Case), CheckRestoreFocus(Case), CheckRestoreTarget(Case),
     SeekLanguage(Case, u8), TabToReview(Case, u8), CheckReview(Case, u64),
     TabToAnnotation(Case, u8), CheckMoment(Case), TabToSave(Case, u8), CheckAnnotation(Case),
+    Correction(Case, CorrectionStep, u8),
     TabToTarget(Case, u8), CheckTarget(Case), CheckAreaCancel(Case),
 }
 
@@ -1086,9 +1106,7 @@ fn main() {
     let actions = Rc::new(RefCell::new(Vec::<String>::new()));
     let received = actions.clone();
     ui.global::<Desk>().on_action(move |op, value| {
-        let event = if op.as_str() == "video-select-moment" {
-            format!("{op}:{value}")
-        } else { op.to_string() };
+        let event = probe_event(op.as_str(), value.as_str());
         received.borrow_mut().push(event);
     });
     if ui.show().is_err() {
@@ -1176,6 +1194,7 @@ fn main() {
             | Phase::CheckRestoreFocus(c) | Phase::CheckRestoreTarget(c)
             | Phase::SeekLanguage(c, _) | Phase::TabToReview(c, _) | Phase::CheckReview(c, _)
             | Phase::TabToAnnotation(c, _) | Phase::CheckMoment(c) | Phase::TabToSave(c, _) | Phase::CheckAnnotation(c)
+            | Phase::Correction(c, _, _)
             | Phase::TabToTarget(c, _) | Phase::CheckTarget(c) | Phase::CheckAreaCancel(c) => c,
         };
         // Capture the actionable state before Enter or Escape can dismiss or disable it.
@@ -1214,11 +1233,9 @@ fn main() {
                                 next.set_windows_typography(cfg!(target_os = "windows"));
                                 let received = actions.clone();
                                 next.global::<Desk>().on_action(move |op, value| {
-        let event = if op.as_str() == "video-select-moment" {
-            format!("{op}:{value}")
-        } else { op.to_string() };
-        received.borrow_mut().push(event);
-    });
+                                    let event = probe_event(op.as_str(), value.as_str());
+                                    received.borrow_mut().push(event);
+                                });
                                 configure(&next, case);
                                 if next.show().is_err() { Some("window-show") }
                                 else if ui.hide().is_err() { Some("window-hide") }
@@ -1634,9 +1651,150 @@ fn main() {
                         || !annotation_link_current(&ui) || ui.global::<Studio>().get_v_annotation_time().as_str() != "1200" {
                         Some("annotation-focus")
                     } else {
-                        s.count += 1;
-                        s.phase = Phase::Configure;
+                        // The existing add-annotation action is already checked. Supply one
+                        // synthetic observation only now, so its row cannot change the earlier traversal.
+                        let studio = ui.global::<Studio>();
+                        studio.set_v_observations(slint::ModelRc::new(slint::VecModel::from(vec![
+                            VideoEntry { title: "synthetic-proposal".into(), detail: "1200 ms · Synthetic control".into(),
+                                status: "Synthetic".into() }
+                        ])));
+                        studio.set_v_observation_index(-1);
+                        studio.set_v_evidence_description("".into());
+                        studio.set_v_can_confirm(false);
+                        studio.set_v_can_correct(false);
+                        studio.set_v_can_review(false);
+                        s.phase = Phase::Correction(case, CorrectionStep::SeekRow, 0);
                         None
+                    }
+                }
+                Phase::Correction(_, step, n) => {
+                    // OpenAI-Codex_FocusProbeAX: All actions are intercepted by the synthetic
+                    // callback. No host command, file write, or deletion is performed.
+                    let studio = ui.global::<Studio>();
+                    let focus = studio.get_v_correction_focus();
+                    let open = studio.get_v_correction_open();
+                    let draft = studio.get_v_correction_has_draft();
+                    let events = actions.borrow();
+                    let unexpected = !events.is_empty();
+                    drop(events);
+                    let current = annotation_link_current(&ui)
+                        && studio.get_v_observation_index() == 0
+                        && studio.get_v_can_correct()
+                        && studio.get_v_evidence_description().as_str() == "Synthetic evidence";
+                    let next = |step| Phase::Correction(case, step, 0);
+                    let seek = |step| Phase::Correction(case, step, n + 1);
+                    match step {
+                        CorrectionStep::SeekRow => {
+                            if unexpected || open || draft { Some("correction-row-state") }
+                            else if focus == 4 {
+                                key(&ui, "\n"); s.phase = next(CorrectionStep::RowReply); None
+                            } else if n >= 96 { Some("correction-row-focus") }
+                            else { key(&ui, "\t"); s.phase = seek(step); None }
+                        }
+                        CorrectionStep::RowReply => {
+                            let received = std::mem::take(&mut *actions.borrow_mut());
+                            if received.len() != 1 || received[0] != "video-select-observation:0"
+                                || !annotation_link_current(&ui) {
+                                Some("correction-row-action")
+                            } else {
+                                // Only acknowledge the exact selected row after the real UI callback.
+                                studio.set_v_observation_index(0);
+                                studio.set_v_evidence_description("Synthetic evidence".into());
+                                studio.set_v_can_confirm(true);
+                                studio.set_v_can_correct(true);
+                                studio.set_v_can_review(true);
+                                s.phase = next(CorrectionStep::SeekTrigger); None
+                            }
+                        }
+                        CorrectionStep::SeekTrigger => {
+                            if unexpected || !current || open || draft { Some("correction-trigger-state") }
+                            else if focus == 1 {
+                                key(&ui, "\n"); s.phase = next(CorrectionStep::Opened); None
+                            } else if n >= 96 { Some("correction-trigger-focus") }
+                            else { key(&ui, "\t"); s.phase = seek(step); None }
+                        }
+                        CorrectionStep::Opened | CorrectionStep::Reopened | CorrectionStep::FinalOpened => {
+                            if unexpected || !current || !open || draft || focus != 5
+                                || !studio.get_v_annotation_input_time().is_empty() {
+                                Some("correction-open")
+                            } else {
+                                let value = match step {
+                                    CorrectionStep::Opened => "1350",
+                                    CorrectionStep::Reopened => "1450",
+                                    _ => "1500",
+                                };
+                                short_type(&ui, value);
+                                s.phase = next(match step {
+                                    CorrectionStep::Opened => CorrectionStep::TypedEscape,
+                                    CorrectionStep::Reopened => CorrectionStep::SeekCancel,
+                                    _ => CorrectionStep::ToCancel,
+                                }); None
+                            }
+                        }
+                        CorrectionStep::TypedEscape => {
+                            if unexpected || !current || !open || !draft || focus != 5
+                                || !studio.get_v_annotation_input_time().is_empty() {
+                                Some("correction-draft")
+                            } else {
+                                key(&ui, "\u{1b}"); s.phase = next(CorrectionStep::EscapeClosed); None
+                            }
+                        }
+                        CorrectionStep::EscapeClosed | CorrectionStep::CancelClosed => {
+                            if unexpected || !current || open || draft || focus != 1
+                                || !studio.get_v_annotation_input_time().is_empty() {
+                                Some("correction-cancel")
+                            } else {
+                                key(&ui, "\n");
+                                s.phase = next(if step == CorrectionStep::EscapeClosed {
+                                    CorrectionStep::Reopened
+                                } else { CorrectionStep::FinalOpened }); None
+                            }
+                        }
+                        CorrectionStep::SeekCancel | CorrectionStep::ToCancel => {
+                            if unexpected || !current || !open || !draft
+                                || !studio.get_v_annotation_input_time().is_empty() {
+                                Some("correction-draft")
+                            } else if focus == 2 {
+                                if step == CorrectionStep::SeekCancel {
+                                    key(&ui, "\n"); s.phase = next(CorrectionStep::CancelClosed);
+                                } else {
+                                    short_back_tab(&ui); s.phase = next(CorrectionStep::BackInput);
+                                }
+                                None
+                            } else if n >= 12 { Some("correction-cancel-focus") }
+                            else { key(&ui, "\t"); s.phase = seek(step); None }
+                        }
+                        CorrectionStep::BackInput => {
+                            if unexpected || !current || !open || !draft || focus != 5 {
+                                Some("correction-backtab")
+                            } else {
+                                key(&ui, "\t"); s.phase = next(CorrectionStep::ToCancelAgain); None
+                            }
+                        }
+                        CorrectionStep::ToCancelAgain => {
+                            if unexpected || !current || !open || !draft || focus != 2 {
+                                Some("correction-tab")
+                            } else {
+                                key(&ui, "\t"); s.phase = next(CorrectionStep::ToSave); None
+                            }
+                        }
+                        CorrectionStep::ToSave => {
+                            if unexpected || !current || !open || !draft || focus != 3
+                                || !studio.get_v_annotation_input_time().is_empty() {
+                                Some("correction-save-focus")
+                            } else {
+                                key(&ui, "\n"); s.phase = next(CorrectionStep::Saved); None
+                            }
+                        }
+                        CorrectionStep::Saved => {
+                            let received = std::mem::take(&mut *actions.borrow_mut());
+                            if received.len() != 1 || received[0] != "video-correct-observation:0"
+                                || !current || studio.get_v_annotation_input_time().as_str() != "1500" {
+                                Some("correction-save-action")
+                            } else {
+                                s.count += 1; s.phase = Phase::Configure; None
+                            }
+                        }
                     }
                 }
                 Phase::FormInspect(_) => match inspect(&ui, case, scale) {
@@ -1661,7 +1819,10 @@ fn main() {
             || matches!(s.phase, Phase::TabToTarget(c, 26) if c.view == 8)
             || matches!(s.phase, Phase::TabToTarget(c, 21) if c.view == 9)
             || matches!(s.phase, Phase::TabToSave(c, 7) if c.view == 11);
-        if failure.is_none() && (focus_settling || matches!((phase, s.phase),
+        // Allow the focus and local editor state to settle between correction steps.
+        let correction_settling = matches!((phase, s.phase),
+            (Phase::Correction(_, a, _), Phase::Correction(_, b, _)) if a != b);
+        if failure.is_none() && (focus_settling || correction_settling || matches!((phase, s.phase),
             (Phase::Inspect(_), Phase::PathFirst(_)) | (Phase::PathFirst(_), Phase::PathSecond(_))
             | (Phase::PathSecond(_), Phase::PathRestored(_)) | (Phase::PathRestored(_), Phase::ReviewInspect(_))
             | (Phase::Prepare(_), Phase::Inspect(_) | Phase::PrimeArea(_))

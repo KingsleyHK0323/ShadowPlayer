@@ -3,6 +3,7 @@
 //! OpenAI-Codex_DraftJourneyY
 //! OpenAI-Codex_native111_view_probe, OpenAI-Codex_native111_layout_evidence
 //! OpenAI-Codex_FirstLaunchProbeZ
+//! OpenAI-Codex_HomeModelAX
 
 use slint::{ComponentHandle, LogicalSize, Timer, TimerMode};
 use slint::platform::WindowEvent;
@@ -758,6 +759,7 @@ struct Probe {
     keyboard_state: Option<(bool, bool)>,
     rate_state: Option<RateDraftState>,
     home_training_ready: Option<bool>,
+    home_model_state: Option<(i32, bool)>,
     compact_done: bool,
     compact_hashes: Vec<u64>,
 }
@@ -765,6 +767,10 @@ struct Probe {
 fn home_fail(ui: &DeskWindow, probe: &mut Probe, actions: &Rc<RefCell<Vec<(String, String)>>>,
              code: &'static str, case: Case) {
     let desk = ui.global::<Desk>();
+    if let Some((samples, variety)) = probe.home_model_state.take() {
+        desk.set_samples(samples);
+        desk.set_samples_need_variety(variety);
+    }
     if let Some(ready) = probe.home_training_ready.take() {
         desk.set_training_ready(ready);
         desk.set_paused(false);
@@ -775,11 +781,15 @@ fn home_fail(ui: &DeskWindow, probe: &mut Probe, actions: &Rc<RefCell<Vec<(Strin
 
 // The navigation items precede the home content in both shell layouts.
 // Check their actual callbacks before treating any following control as a home step.
-fn home_action(index: u8) -> Option<(&'static str, &'static str)> {
+fn home_action(index: u8, existing_model: bool) -> Option<(&'static str, &'static str)> {
     match index {
         0 => Some(("stop", "")),
         1..=8 => Some(("page", ["0", "1", "2", "3", "4", "5", "6", "7"][(index - 1) as usize])),
-        9..=13 => Some(("page", ["2", "3", "2", "5", "1"][(index - 9) as usize])),
+        9..=13 => {
+            let destinations = if existing_model { ["2", "2", "3", "5", "1"] }
+                else { ["2", "3", "2", "5", "1"] };
+            Some(("page", destinations[(index - 9) as usize]))
+        }
         _ => None,
     }
 }
@@ -861,6 +871,7 @@ fn main() {
         keyboard_state: None,
         rate_state: None,
         home_training_ready: None,
+        home_model_state: None,
         compact_done: false,
         compact_hashes: Vec::new(),
     }));
@@ -991,7 +1002,9 @@ fn main() {
             Phase::Home(case, step) => {
                 let desk = ui.global::<Desk>();
                 if state.home_training_ready.is_none() || desk.get_page() != 0
-                    || !desk.get_trained() || !desk.get_training_ready() || desk.get_running()
+                    || !desk.get_trained() || desk.get_training_ready() != state.home_model_state.is_none()
+                    || (state.home_model_state.is_some() && (desk.get_samples() != if case.wide { 12 } else { 5 }
+                        || desk.get_samples_need_variety() != case.wide)) || desk.get_running()
                     || desk.get_busy() || desk.get_confirming() || !desk.get_consented()
                 {
                     home_fail(&ui, &mut state, &actions, "home-context", case);
@@ -1033,7 +1046,7 @@ fn main() {
                     HomePhase::Check(index) => {
                         let matches_action = {
                             let events = actions.borrow();
-                            match (events.as_slice(), home_action(index)) {
+                            match (events.as_slice(), home_action(index, state.home_model_state.is_some())) {
                                 ([(op, value)], Some((expected_op, expected_value))) =>
                                     op == expected_op && value == expected_value,
                                 _ => false,
@@ -1070,6 +1083,19 @@ fn main() {
                         {
                             home_fail(&ui, &mut state, &actions, "home-return-focus", case);
                             return;
+                        }
+                        // OpenAI-Codex_HomeModelAX: Repeat the real focus traversal with unfinished samples.
+                        if state.home_model_state.is_none() {
+                            state.home_model_state = Some((desk.get_samples(), desk.get_samples_need_variety()));
+                            desk.set_training_ready(false);
+                            desk.set_samples(if case.wide { 12 } else { 5 });
+                            desk.set_samples_need_variety(case.wide);
+                            state.phase = Phase::Home(case, HomePhase::SeekLanguage(0));
+                            return;
+                        }
+                        if let Some((samples, variety)) = state.home_model_state.take() {
+                            desk.set_samples(samples);
+                            desk.set_samples_need_variety(variety);
                         }
                         if let Some(ready) = state.home_training_ready.take() { desk.set_training_ready(ready); }
                         if !case.wide {

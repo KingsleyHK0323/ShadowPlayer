@@ -1,5 +1,6 @@
 // OpenAI-Codex_VS_Designer01
 // OpenAI-Codex_BindingSurfaceAF
+// OpenAI-Codex_VideoFocusAX
 // The host owns tab selection and all review decisions. Editable values live in Studio.
 import { Desk } from "state.slint";
 import { DeskButton } from "home.slint";
@@ -89,6 +90,10 @@ export global Studio {
     in-out property <string> v-evidence-description: "";
     in-out property <bool> v-can-confirm: false;
     in-out property <bool> v-can-correct: false;
+    // OpenAI-Codex_VideoFocusAX: Observation only. These values grant no permission.
+    in-out property <bool> v-correction-open: false;
+    in-out property <bool> v-correction-has-draft: false;
+    in-out property <int> v-correction-focus: 0;
     in-out property <string> v-video-path : "";
     in-out property <string> v-clip-start : "";
     in-out property <string> v-clip-end : "";
@@ -691,7 +696,10 @@ export component StudioPanel inherits Rectangle {
                 request(name, value) => { Desk.action("knowledge-\{name}", value); }
                 field-edited(id, value) => { Desk.action("field-\{id}", value); }
             }
-            if root.video-opened: VideoLearning {
+            if root.video-opened: video-learning := VideoLearning {
+                changed correction-visible => { Studio.v-correction-open = self.correction-visible; }
+                changed correction-has-draft => { Studio.v-correction-has-draft = self.correction-has-draft; }
+                changed correction-focus => { Studio.v-correction-focus = self.correction-focus; }
                 width: parent.width;
                 height: parent.height;
                 visible: Studio.tab == 2 && root.has-root && Studio.v-game-selected && !Studio.m-reviewing && !root.records-review-active;

@@ -1,3 +1,4 @@
+// OpenAI-Codex_AnnotationMsgAX
 // OpenAI-Codex_RecheckHostAH
 // OpenAI-Codex_AreaHostAI
 // OpenAI-Codex_VideoLocaleAG
@@ -84,6 +85,7 @@ fn video_word(lang: i32, key: &str) -> Option<&'static str> {
         "s_staged" => ["Staged", "Staged", "已暫存", "已暫存", "已暂存"],
         "s_recovery_effect" => ["This may cancel a prepared operation or restore a staged original. No file will be deleted.", "This may cancel a prepared operation or restore a staged original. No file will be deleted.", "這可能會取消已準備的操作或還原已暫存的原片，不會刪除檔案。", "這可能會取消已準備的操作或還原已暫存的原始影片，不會刪除檔案。", "这可能会取消已准备的操作或恢复已暂存的原始视频，不会删除文件。"],
         "s_manual" => ["Keep the original, staging file and workspace. Inspect them manually before any further action.", "Keep the original, staging file and workspace. Inspect them manually before any further action.", "請保留原片、暫存檔及工作區，進一步操作前請先手動核對。", "請保留原始影片、暫存檔案及工作區，進一步操作前請先手動核對。", "请保留原始视频、暂存文件和工作区，进一步操作前请先手动核对。"],
+        "m_annotation_exists" => ["This annotation already exists. Select it to make a correction.", "This annotation already exists. Select it to make a correction.", "已有相同標註。請選取該筆標註再改正。", "已有相同標註。請選取該筆標註再更正。", "已有相同标注。请选择该条标注再更正。"],
         "m_ready" => ["Review local video evidence.", "Review local video evidence.", "檢視本機影片證據。", "檢視本機影片證據。", "查看本地视频证据。"],
         "m_mapping_read_only" => view::MAPPING_READ_ONLY_WORDS,
         "m_invalid" => ["The request or evidence could not be verified.", "The request or evidence could not be verified.", "無法核實要求或證據。", "無法核實要求或證據。", "无法核实请求或证据。"],
@@ -144,6 +146,37 @@ fn video_word(lang: i32, key: &str) -> Option<&'static str> {
     Some(words.get(usize::try_from(lang).unwrap_or(0)).copied().unwrap_or(words[0]))
 }
 
+// A duplicate reply may preserve the editor while the user explicitly selects a row.
+fn annotation_exists_reply(p: &Pending, old: &View, fresh: &View, current: &Edits) -> bool {
+    let selected = matches!(p.action.as_str(), "confirm-observation" | "correct-observation");
+    let target_matches = if selected {
+        p.observation.as_ref().is_some_and(|t| {
+            p.value == t.index.to_string() && observation_target(old, t.index, true).is_some_and(|now|
+                now.proposal == t.proposal && now.clip == t.clip && now.digest == t.digest
+                    && now.receipt == t.receipt)
+                && old.selected_evidence.as_ref().is_some_and(|e|
+                    if p.action == "confirm-observation" { e.can_confirm } else { e.can_correct })
+        })
+    } else {
+        p.action == "save-annotation" && p.value.is_empty() && p.observation.is_none()
+    };
+    target_matches && p.write && !p.release && (0..5).contains(&p.lang)
+        && p.job.is_none() && p.fingerprint.is_none() && p.reference.is_none()
+        && p.confirmation.is_none() && p.storage_review.is_none() && p.batch.is_none()
+        && p.recheck.is_none() && p.ingest_wire.is_none() && p.visual_focus.is_none()
+        && p.cue_scope.is_none() && p.sync_before.is_none() && p.ingest_first_ms.is_none()
+        && p.ingest_times.is_empty() && p.ingest_metrics.is_empty() && p.ingest_cues.is_empty()
+        && p.ingest_patches.is_empty() && p.ingest_traces.is_empty()
+        && p.edits == *current && old.annotation_exists_same(fresh, selected)
+        && StatusDisplay::from_view(fresh, p.lang, &p.action)
+            .is_some_and(|d| d.key == "m_annotation_exists")
+}
+
+fn annotation_draft_matches(saved: &Option<(Context, u64, Edits)>, context: &Context,
+                            epoch: u64, edits: &Edits) -> bool {
+    saved.as_ref().is_some_and(|(c, e, draft)| c == context && *e == epoch && draft == edits)
+}
+
 // Retain a typed presentation only when its original rendering matches the reply.
 struct StatusDisplay { key: &'static str, counts: Option<(u64, u64)>, shown: String }
 
@@ -170,6 +203,8 @@ impl StatusDisplay {
             Expired => "m_expired", Changed => "m_changed", Capacity => "m_capacity",
             SyncExpired if action == "correct-sync" => "m_sync_expired",
             SyncExpired => return None,
+            AnnotationExists if matches!(action, "save-annotation" | "confirm-observation" | "correct-observation") => "m_annotation_exists",
+            AnnotationExists => return None,
             Analyzed => "m_analyzed", Unbound => "m_unbound", SourceRequired => "m_source_required",
             ExportUncertain => "m_export_uncertain", ExportUnbound => "m_export_unbound",
             Busy => "m_busy", SaveUncertain => "m_save_uncertain",
@@ -1464,6 +1499,7 @@ pub(super) struct VideoHost {
     grant: Option<Grant>, bound: Vec<Grant>, review: Option<Review>, pending: Option<Pending>,
     invalid_review_id: Option<u64>, invalid_prediction_id: Option<u64>, review_evidence: Vec<ReviewEvidence>, decoded_evidence: Vec<DecodedEvidence>,
     observation_scope: Option<Edits>, observation_clear_needed: bool, observation_lang: Option<i32>,
+    annotation_exists_draft: Option<(Context, u64, Edits)>,
     locale_lang: Option<i32>, recheck_basis: Option<RecheckBasis>, recheck_serial: u64,
     sync_paint_key: Option<(i32, Option<u64>)>, published_sync_enabled: Option<bool>,
     shown_moment: Option<MomentProof>, moment_choice: Option<MomentChoice>, published_moments: Vec<(usize, view::Moment)>, moment_lang: Option<i32>,
@@ -2677,6 +2713,7 @@ impl VideoHost {
     }
 
     pub(super) fn focus_lost(&mut self, ui: &DeskWindow) {
+        self.annotation_exists_draft = None;
         Self::clear_sync_selection(ui);
         // OpenAI-Codex_RecheckHostAH: Invalidate every in-flight reread on blur.
         self.invalidate_recheck_serial();
@@ -2804,6 +2841,7 @@ impl VideoHost {
         let params = json!({"action":action, "value":value, "edits":wire,
             "language":view::language(ui), "game_id":context.game, "payload":payload});
         let Ok(id) = worker.submit("workspace_video", params) else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return false; };
+        if action != "select-observation" { self.annotation_exists_draft = None; }
         let cache_review = action == "confirm-review" && self.review.as_ref().is_some_and(|r| r.kind == "review-clear-cache");
         if !cache_review && ((write && action != "ingest") || matches!(action, "select-clip" | "review-area" | "leave" | "reload" | "merge")
             || (action == "analyze" && !is_recheck)) {
@@ -3358,12 +3396,15 @@ impl VideoHost {
                 let target = index.and_then(|i| self.view.as_ref().and_then(|v| observation_target(v, i, false)));
                 let Some(target) = target else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true; };
                 let current = Edits::read(ui);
-                if !self.baseline.as_ref().is_some_and(|base| annotation_time_replaceable(base, &current)) {
+                let preserve = self.context.as_ref().is_some_and(|c| annotation_draft_matches(&self.annotation_exists_draft, c, self.epoch, &current));
+                if !preserve && !self.baseline.as_ref().is_some_and(|base| annotation_time_replaceable(base, &current)) {
                     self.status_display = Some(StatusDisplay::local(ui, "local_annotation_draft")); return true;
                 }
                 let payload = json!({"proposal_id":target.proposal});
-                self.clear_moment(ui);
-                self.clear_annotation_projection(ui, &current.annotation_time);
+                if !preserve {
+                    self.clear_moment(ui);
+                    self.clear_annotation_projection(ui, &current.annotation_time);
+                }
                 if self.submit(ui, worker, action, value, payload, false, None, None) {
                     if let Some(p) = self.pending.as_mut() { p.observation = Some(target); }
                     self.observation_scope = None; self.observation_lang = None;
@@ -3663,7 +3704,8 @@ impl VideoHost {
                 s.set_v_evidence_description("".into()); s.set_v_can_review(false); s.set_v_can_confirm(false); s.set_v_can_correct(false);
             } else {
                 s.set_v_can_review(false); s.set_v_can_confirm(false); s.set_v_can_correct(false);
-                if p.action == "select-observation" {
+                if p.action == "select-observation" && !(p.edits == Edits::read(ui)
+                    && annotation_draft_matches(&self.annotation_exists_draft, &p.context, p.epoch, &p.edits)) {
                     let edits = Edits::read(ui);
                     let at = self.review_evidence.iter().find(|r| self.grant.as_ref()
                         .is_some_and(|g| r.matches(&e.proposal_id, g, &edits, v))).map(|r| r.at_ms);
@@ -3676,6 +3718,7 @@ impl VideoHost {
                 }
             }
         }
+        if p.action == "select-observation" { self.annotation_exists_draft = None; }
         if p.action == "clear-observation" { self.clear_annotation_projection(ui, &p.edits.annotation_time); }
         let binding_changed = matches!(p.action.as_str(), "add-clip" | "add-clips" | "relink" | "select-clip" |
             "reload" | "merge" | "add-mask" | "remove-mask")
@@ -3849,6 +3892,47 @@ impl VideoHost {
                                 }
                             }
                         }
+                    }
+                } else if v.as_ref().is_some_and(|v| v.status_code == view::StatusCode::AnnotationExists) {
+                    // Preserve the editor only for a verified refusal in the current scope.
+                    let refused = valid && !self.faulted && !self.revoke_needed && !invalid_review
+                        && !invalid_prediction && !availability_reply && !self.busy() && self.review.is_none()
+                        && match p.action.as_str() {
+                            "save-annotation" => self.annotation_allowed(ui, false),
+                            "confirm-observation" | "correct-observation" => self.view.as_ref()
+                                .zip(p.observation.as_ref()).is_some_and(|(old, t)|
+                                    self.review_current(ui, old, &t.proposal)
+                                        && (p.action == "confirm-observation"
+                                            || (self.links.iter().any(Option::is_some) && self.annotation_allowed(ui, true)))),
+                            _ => false,
+                        }
+                        && self.view.as_ref().zip(v.as_ref()).is_some_and(|(old, fresh)|
+                            annotation_exists_reply(&p, old, fresh, &Edits::read(ui)));
+                    if refused {
+                        if matches!(p.action.as_str(), "confirm-observation" | "correct-observation") {
+                            // The service clears the selection on refusal. Do not restore its receipt.
+                            if let Some(old) = self.view.as_mut() {
+                                old.observation_index = -1;
+                                old.selected_evidence = None;
+                                if let Some(fresh) = v.as_ref() {
+                                    old.sync_projection = fresh.sync_projection.clone();
+                                    old.sync_maps = fresh.sync_maps.clone();
+                                }
+                                old.paint_sync(ui, None);
+                            }
+                            self.observation_scope = None;
+                            self.observation_lang = None;
+                            self.observation_clear_needed = false;
+                            self.sync_paint_key = None;
+                            View::clear_evidence(ui);
+                        }
+                        self.annotation_exists_draft = Some((p.context.clone(), p.epoch, p.edits.clone()));
+                        self.status_display = Some(StatusDisplay::local(ui, "m_annotation_exists"));
+                    } else {
+                        self.annotation_exists_draft = None;
+                        if p.write { self.uncertain_write(ui, &p); }
+                        else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
+                        self.revoke_needed = true;
                     }
                 } else if v.as_ref().is_some_and(|v| v.status_code == view::StatusCode::SaveUncertain) {
                     // OpenAI-Codex_RecoveryViewAS: Verify the notice before revoking the old view.
@@ -4925,6 +5009,123 @@ mod tests {
         }
         assert!(import.wire(0).unwrap().contains("does not establish reviewer identity"));
         assert!(import.wire(4).unwrap().contains("无法证明审阅者身份"));
+    }
+
+    // OpenAI-Codex_AnnotationMsgAX: A duplicate is a verified refusal, not a commit.
+    #[test]
+    fn annotation_exists_preserves_draft_and_rejects_changed_replies() {
+        let mut raw = storage_value(1, &"c".repeat(32));
+        raw.as_object_mut().unwrap().remove("confirmation");
+        raw["status_code"] = json!("ready");
+        raw["status"] = json!(video_word(0, "m_ready").unwrap());
+        raw["region_authorized"] = json!(true);
+        raw["review_stage"] = json!(0);
+        for key in ["review_kind", "review_token", "review_path", "review_detail"] {
+            raw[key] = json!("");
+        }
+        raw["analysis_counts"] = Value::Null;
+        raw["can_recheck"] = json!(true);
+        let old = View::parse(raw.clone()).unwrap();
+        let words = [
+            "This annotation already exists. Select it to make a correction.",
+            "This annotation already exists. Select it to make a correction.",
+            "已有相同標註。請選取該筆標註再改正。",
+            "已有相同標註。請選取該筆標註再更正。",
+            "已有相同标注。请选择该条标注再更正。",
+        ];
+        let mut p = pending_review("save-annotation", true);
+        p.edits.annotation_time = "500".into();
+        p.edits.annotation_input_time = "512".into();
+        for lang in 0..5 {
+            p.lang = lang;
+            raw["status_code"] = json!("annotation_exists");
+            raw["status"] = json!(words[lang as usize]);
+            let fresh = View::parse(raw.clone()).unwrap();
+            assert!(annotation_exists_reply(&p, &old, &fresh, &p.edits));
+            let display = StatusDisplay::from_view(&fresh, lang, &p.action).unwrap();
+            assert!(StatusDisplay::from_view(&fresh, lang, "refresh").is_none());
+            for target in 0..5 {
+                assert_eq!(display.render(target).as_deref(), Some(words[target as usize]));
+            }
+            assert!(!VideoHost::write_ack(&p, &fresh));
+            let mut wrong = fresh.clone();
+            wrong.status.push('!');
+            assert!(!annotation_exists_reply(&p, &old, &wrong, &p.edits));
+            let mut wrong = fresh.clone();
+            wrong.region_authorized = false;
+            assert!(!annotation_exists_reply(&p, &old, &wrong, &p.edits));
+            let mut wrong = fresh.clone();
+            wrong.extra.insert("confirmation".into(), json!({}));
+            assert!(!annotation_exists_reply(&p, &old, &wrong, &p.edits));
+            let mut changed = p.edits.clone();
+            changed.annotation_input_time = "513".into();
+            assert!(!annotation_exists_reply(&p, &old, &fresh, &changed));
+            let mut read = pending_review("refresh", false);
+            read.lang = lang;
+            assert!(!annotation_exists_reply(&read, &old, &fresh, &read.edits));
+        }
+        let mut analyzed = old.clone();
+        analyzed.status_code = view::StatusCode::Analyzed;
+        analyzed.extra.insert("analysis_counts".into(), json!({"processed":4,"retained":2}));
+        analyzed.extra.insert("ingested".into(), json!(1));
+        let mut fresh = View::parse(raw).unwrap();
+        fresh.extra.insert("analysis_counts".into(), json!({"processed":4,"retained":2}));
+        assert!(annotation_exists_reply(&p, &analyzed, &fresh, &p.edits));
+        analyzed.extra.insert("ingested".into(), json!(3));
+        assert!(!annotation_exists_reply(&p, &analyzed, &fresh, &p.edits));
+        let saved = Some((p.context.clone(), p.epoch, p.edits.clone()));
+        assert!(annotation_draft_matches(&saved, &p.context, p.epoch, &p.edits));
+        assert!(!annotation_draft_matches(&saved, &p.context, p.epoch + 1, &p.edits));
+        let mut changed = p.edits.clone();
+        changed.annotation_input_time.clear();
+        assert!(!annotation_draft_matches(&saved, &p.context, p.epoch, &changed));
+    }
+
+    // OpenAI-Codex_AnnotationMsgAX: A rejected selection is cleared without losing the draft.
+    #[test]
+    fn annotation_exists_checks_selected_receipt_and_cleared_response() {
+        let mut raw = observation_fixture(0);
+        raw.as_object_mut().unwrap().remove("confirmation");
+        raw["region_authorized"] = json!(true);
+        raw["review_stage"] = json!(0);
+        for key in ["review_kind", "review_token", "review_path", "review_detail"] {
+            raw[key] = json!("");
+        }
+        raw["analysis_counts"] = Value::Null;
+        let old = View::parse(raw.clone()).unwrap();
+        raw["observation_index"] = json!(-1);
+        raw["selected_evidence"] = Value::Null;
+        raw["status_code"] = json!("annotation_exists");
+        raw["status"] = json!(video_word(2, "m_annotation_exists").unwrap());
+        let fresh = View::parse(raw).unwrap();
+        for action in ["confirm-observation", "correct-observation"] {
+            let mut p = pending_review(action, true);
+            p.lang = 2;
+            p.value = "0".into();
+            p.observation = observation_target(&old, 0, true);
+            assert!(annotation_exists_reply(&p, &old, &fresh, &p.edits));
+            assert!(!VideoHost::write_ack(&p, &fresh));
+            p.observation.as_mut().unwrap().receipt = Some("f".repeat(64));
+            assert!(!annotation_exists_reply(&p, &old, &fresh, &p.edits));
+            p.observation = observation_target(&old, 0, true);
+            p.lang = 5;
+            assert!(!annotation_exists_reply(&p, &old, &fresh, &p.edits));
+            p.lang = 2;
+            let mut wrong = fresh.clone();
+            wrong.observation_index = 0;
+            assert!(!annotation_exists_reply(&p, &old, &wrong, &p.edits));
+            let mut wrong = fresh.clone();
+            wrong.observations[0].detail.push('!');
+            assert!(!annotation_exists_reply(&p, &old, &wrong, &p.edits));
+            let mut wrong = old.clone();
+            wrong.selected_evidence = None;
+            assert!(!annotation_exists_reply(&p, &wrong, &fresh, &p.edits));
+        }
+        let mut rejected = pending_review("reject-observation", true);
+        rejected.lang = 2;
+        rejected.value = "0".into();
+        rejected.observation = observation_target(&old, 0, true);
+        assert!(!annotation_exists_reply(&rejected, &old, &fresh, &rejected.edits));
     }
 
     // OpenAI-Codex_VideoLanguageAE: match the service's source-required messages exactly.

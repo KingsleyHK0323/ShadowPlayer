@@ -1,3 +1,4 @@
+// OpenAI-Codex_AnnotationMsgAX
 // OpenAI-Codex_RecheckHostAH
 // OpenAI-Codex_VideoLocaleAG
 // OpenAI-Codex_MomentPreviewAF
@@ -346,7 +347,7 @@ pub(super) const MAPPING_READ_ONLY_WORDS: [&str; 5] = [
 pub(super) enum StatusCode {
     Ready, Invalid, Confirm, Saved, Cancelled, Running, Paused, Expired, Changed, Capacity,
     Analyzed, Unbound, SourceRequired, ExportUncertain, ExportUnbound, Busy, SaveUncertain,
-    CommittedStageRetained, RecoveryRequired, MappingReadOnly, SyncExpired,
+    CommittedStageRetained, RecoveryRequired, MappingReadOnly, SyncExpired, AnnotationExists,
 }
 
 impl StatusCode {
@@ -362,6 +363,15 @@ impl StatusCode {
 #[cfg(test)]
 mod batch_status_tests {
     use super::*;
+
+    #[test]
+    fn annotation_exists_is_a_refusal_not_a_write_ack() {
+        let code: StatusCode = serde_json::from_str("\"annotation_exists\"").unwrap();
+        assert_eq!(code, StatusCode::AnnotationExists);
+        assert!(!code.uncertain_save_for("save-annotation"));
+        assert_ne!(code, StatusCode::Saved);
+        assert!(serde_json::from_str::<StatusCode>("\"annotation_exists_extra\"").is_err());
+    }
 
     #[test]
     fn uncertain_save_is_not_a_success_or_a_general_status() {
@@ -668,6 +678,66 @@ impl View {
                 && a.anchors == b.anchors && a.interval == b.interval && b.frame.is_none())
     }
     // OpenAI-Codex_SyncReplyAM: Only the selection and outcome may change.
+    // An exact duplicate is a refusal, never a new grant or a write acknowledgement.
+    pub(super) fn annotation_exists_same(&self, fresh: &Self, cleared_selection: bool) -> bool {
+        if fresh.status_code != StatusCode::AnnotationExists
+            || !matches!(self.status_code, StatusCode::Ready | StatusCode::Saved | StatusCode::Analyzed)
+            || !self.verified || !fresh.verified || !self.region_authorized || !fresh.region_authorized
+            || !self.can_edit || !fresh.can_edit || self.busy || fresh.busy || self.paused || fresh.paused
+            || self.manual_recovery_required || fresh.manual_recovery_required
+            || !self.stop_jobs.is_empty() || !fresh.stop_jobs.is_empty()
+            || self.selected().is_none() || fresh.observation_index != -1 || fresh.selected_evidence.is_some()
+            || (cleared_selection && (self.observation_index < 0 || !self.evidence_consistent()))
+            || (!cleared_selection && (self.observation_index != -1 || self.selected_evidence.is_some()))
+            || fresh.extra.get("review_stage").and_then(Value::as_u64) != Some(0)
+            || ["review_kind", "review_token", "review_path", "review_detail"].iter()
+                .any(|key| fresh.extra.get(*key).and_then(Value::as_str) != Some(""))
+            || ["confirmation", "job", "job_control", "preview_job", "size_job", "storage_request",
+                "ingested", "prediction", "review_only", "verified_proposals"].iter()
+                .any(|key| fresh.extra.contains_key(*key))
+            || !self.extra.get("analysis_counts").is_some_and(valid_sync_counts)
+            || !fresh.extra.get("analysis_counts").is_some_and(valid_sync_counts)
+        { return false; }
+        let mut expected = self.clone();
+        // Ingest counts describe the previous reply, not a persistent view field.
+        if expected.extra.contains_key("ingested") {
+            let count = expected.extra.get("ingested").and_then(Value::as_u64);
+            let retained = expected.extra.get("analysis_counts").and_then(|v| v.get("retained")).and_then(Value::as_u64);
+            if self.status_code != StatusCode::Analyzed || !count.zip(retained).is_some_and(|(n, r)| n <= r) {
+                return false;
+            }
+            expected.extra.remove("ingested");
+        }
+        if cleared_selection {
+            // A cleared selection can only remove the frame estimate tied to that receipt.
+            if !self.sync_projection_valid() || !fresh.sync_projection_valid() { return false; }
+            match (&mut expected.sync_projection, &fresh.sync_projection) {
+                (Some(before), Some(after)) if before.len() == after.len()
+                    && expected.sync_maps.len() == after.len() && fresh.sync_maps.len() == after.len() => {
+                    for (i, (old, new)) in before.iter_mut().zip(after).enumerate() {
+                        if old.frame.is_some() && new.frame.is_none() {
+                            if expected.sync_maps[i].title != fresh.sync_maps[i].title
+                                || expected.sync_maps[i].status != fresh.sync_maps[i].status { return false; }
+                            old.frame = None;
+                            expected.sync_maps[i].detail.clone_from(&fresh.sync_maps[i].detail);
+                        }
+                    }
+                }
+                (None, None) => {}
+                _ => return false,
+            }
+            expected.observation_index = -1;
+            expected.selected_evidence = None;
+            // Clearing a selection can expose an existing recheck receipt. Never install it here.
+            if !expected.extra.contains_key("can_recheck") && fresh.can_recheck() {
+                expected.extra.insert("can_recheck".into(), Value::Bool(true));
+            }
+        }
+        expected.status.clone_from(&fresh.status);
+        expected.status_code = fresh.status_code;
+        expected == *fresh
+    }
+
     pub(super) fn sync_expired_same(&self, fresh: &Self) -> bool {
         if fresh.status_code != StatusCode::SyncExpired || fresh.sync_index != -1
             || self.mapping_read_only() || fresh.mapping_read_only()
@@ -773,7 +843,7 @@ impl View {
             v.extra.get(*key).is_some_and(|value| value.as_bool() != Some(true)))
             || (v.can_recheck() && (v.busy || v.paused || !v.stop_jobs.is_empty()
                 || v.extra.contains_key("confirmation")
-                || !matches!(v.status_code, StatusCode::Ready | StatusCode::Analyzed)))
+                || !matches!(v.status_code, StatusCode::Ready | StatusCode::Analyzed | StatusCode::AnnotationExists)))
             || (v.review_only() && !matches!(v.status_code, StatusCode::Running | StatusCode::Analyzed))
         { return None; }
         if let Some(raw) = v.extra.get("verified_proposals") {

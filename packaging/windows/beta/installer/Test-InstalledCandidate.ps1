@@ -952,6 +952,45 @@ function Set-InstalledFixtureOwner {
     Assert-NoReparseAncestors -Path $itemPath
 }
 
+# OpenAI-Codex_WindowsProfileAX: Verify only the newly created default-folder fixture.
+function Assert-InstalledDefaultProfileDirectories {
+    param([Parameter(Mandatory = $true)]$IsolatedProfile)
+
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $sid = $identity.User.Value }
+    finally { $identity.Dispose() }
+    $proofs = @($IsolatedProfile.DefaultDirectoryProofs)
+    if ($proofs.Count -ne 3) { throw 'The synthetic default directory inventory changed.' }
+    foreach ($proof in $proofs) {
+        Assert-NoReparseAncestors -Path $proof.Path
+        $acl = Get-Acl -LiteralPath $proof.Path -ErrorAction Stop
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $sid -or
+            $acl.Sddl -cne $proof.Sddl -or $rules.Count -ne 1 -or
+            $rules[0].IdentityReference.Value -cne $sid -or
+            $rules[0].AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+            $rules[0].FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl) {
+            throw 'The synthetic default directory permissions changed.'
+        }
+        $lease = [ShadowPlayerBeta.SyntheticFixtureOwner]::OpenDirectoryLease($proof.Path)
+        try {
+            if ([ShadowPlayerBeta.SyntheticFixtureOwner]::DirectoryIdentity($lease) -cne $proof.Identity) {
+                throw 'The synthetic default directory identity changed.'
+            }
+        }
+        finally { $lease.Dispose() }
+        $expected = @(if ($proof.Path -ceq $IsolatedProfile.DefaultAppData) { 'Local'; 'Roaming' })
+        $children = @(Get-ChildItem -LiteralPath $proof.Path -Force -ErrorAction Stop)
+        if ($children.Count -ne $expected.Count) { throw 'The synthetic default directory contents changed.' }
+        foreach ($child in $children) {
+            if ($expected -cnotcontains $child.Name -or -not $child.PSIsContainer -or
+                (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                throw 'The synthetic default directory contents changed.'
+            }
+        }
+    }
+}
+
 function New-InstalledGuiProfile {
     param([Parameter(Mandatory = $true)][string]$WorkingDirectory)
 
@@ -991,16 +1030,39 @@ function New-InstalledGuiProfile {
         Set-InstalledFixtureOwner -ProfileRoot $profileRoot -CreatedPath $directory -Directory $true
         Assert-NoReparseAncestors -Path $directory
     }
+    # OpenAI-Codex_WindowsProfileAX: Keep the product paths separate from shell defaults.
+    $defaultAppData = Join-Path $profileRoot 'AppData'
+    $defaultLocal = Join-Path $defaultAppData 'Local'
+    $defaultRoaming = Join-Path $defaultAppData 'Roaming'
+    $defaultProofs = @()
+    foreach ($directory in @($defaultAppData,$defaultLocal,$defaultRoaming)) {
+        Assert-NoReparseAncestors -Path $directory
+        [void](New-Item -ItemType Directory -Path $directory -ErrorAction Stop)
+        Set-InstalledFixtureOwner -ProfileRoot $profileRoot -CreatedPath $directory -Directory $true
+        $lease = [ShadowPlayerBeta.SyntheticFixtureOwner]::OpenDirectoryLease($directory)
+        try {
+            $defaultProofs += @{ Path = $directory
+                Identity = [ShadowPlayerBeta.SyntheticFixtureOwner]::DirectoryIdentity($lease)
+                Sddl = (Get-Acl -LiteralPath $directory -ErrorAction Stop).Sddl }
+        }
+        finally { $lease.Dispose() }
+    }
     $appState = Join-Path $localAppData 'ShadowPlayer'
-    return [pscustomobject]@{
+    $createdProfile = [pscustomobject]@{
         Root = $profileRoot
         LocalAppData = $localAppData
         RoamingAppData = $roamingAppData
         TemporaryDirectory = $temporaryDirectory
+        DefaultAppData = $defaultAppData
+        DefaultLocal = $defaultLocal
+        DefaultRoaming = $defaultRoaming
+        DefaultDirectoryProofs = $defaultProofs
         AppState = $appState
         Notice = (Join-Path $appState 'notice-acceptance.json')
         Preferences = (Join-Path $appState 'app-preferences.json')
     }
+    Assert-InstalledDefaultProfileDirectories -IsolatedProfile $createdProfile
+    return $createdProfile
 }
 
 function New-InstalledGuiStartInfo {
@@ -1171,6 +1233,7 @@ function Test-InstalledFirstRunNotice {
         $script:uiExitCode = [int]$process.ExitCode
         if ($script:uiExitCode -ne 0) { throw 'The installed GUI did not exit normally after the first-run notice close request.' }
         Assert-NoFirstRunSettings -IsolatedProfile $isolatedProfile
+        Assert-InstalledDefaultProfileDirectories -IsolatedProfile $isolatedProfile
         return $script:uiExitCode
     }
     finally {
@@ -1378,10 +1441,12 @@ function Assert-PreparedLegacyProfile {
     }
     $local = Join-Path $root 'LocalAppData'
     $state = Join-Path $local 'ShadowPlayer'
-    $expectedDirectories = @($root, $local, (Join-Path $root 'RoamingAppData'), (Join-Path $root 'Temp'), $state)
+    Assert-InstalledDefaultProfileDirectories -IsolatedProfile $Prepared.Profile
+    $expectedDirectories = @($root, $local, (Join-Path $root 'RoamingAppData'), (Join-Path $root 'Temp'), $state,
+        $Prepared.Profile.DefaultAppData, $Prepared.Profile.DefaultLocal, $Prepared.Profile.DefaultRoaming)
     $expectedFiles = @((Join-Path $state 'notice-acceptance.json'), (Join-Path $state 'app-preferences.json'))
     [ShadowPlayerFirstRunUi.NativeClientProof]::VerifyIsolatedToken($local)
-    if ($Prepared.Records.Count -ne 7) { throw 'The prepared legacy inventory is invalid.' }
+    if ($Prepared.Records.Count -ne 10) { throw 'The prepared legacy inventory is invalid.' }
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try { $sid = $identity.User.Value }
     finally { $identity.Dispose() }
@@ -1411,8 +1476,9 @@ function Assert-PreparedLegacyProfile {
                 }
             }
             finally { $check.Dispose() }
-            $expectedChildren = if ($record.Path -ceq $root) { @('LocalAppData','RoamingAppData','Temp') }
+            $expectedChildren = if ($record.Path -ceq $root) { @('LocalAppData','RoamingAppData','Temp','AppData') }
                 elseif ($record.Path -ceq $local) { @('ShadowPlayer') }
+                elseif ($record.Path -ceq $Prepared.Profile.DefaultAppData) { @('Local','Roaming') }
                 elseif ($record.Path -ceq $state) { @('notice-acceptance.json','app-preferences.json') }
                 else { @() }
             $expectedChildren = @($expectedChildren | Where-Object { $null -ne $_ })
@@ -1459,7 +1525,8 @@ function New-PreparedLegacyProfile {
             Set-InstalledFixtureOwner -ProfileRoot $profile.Root -CreatedPath $fixture.Path -Directory $false
             $fixture['Sha256'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
         }
-        foreach ($path in @($profile.Root,$profile.LocalAppData,$profile.RoamingAppData,$profile.TemporaryDirectory,$profile.AppState)) {
+        foreach ($path in @($profile.Root,$profile.LocalAppData,$profile.RoamingAppData,$profile.TemporaryDirectory,$profile.AppState,
+                             $profile.DefaultAppData,$profile.DefaultLocal,$profile.DefaultRoaming)) {
             Assert-NoReparseAncestors -Path $path
             $lease = [ShadowPlayerBeta.SyntheticFixtureOwner]::OpenDirectoryLease($path)
             $leases.Add($lease)
@@ -1490,6 +1557,7 @@ function New-PreparedLegacyProfile {
 # OpenAI-Codex_WindowsProfileAW: Verify only the exact synthetic profile files.
 function Assert-InstalledProfileFixtures {
     param($IsolatedProfile, $Fixtures)
+    Assert-InstalledDefaultProfileDirectories -IsolatedProfile $IsolatedProfile
     Assert-NoReparseAncestors -Path $IsolatedProfile.AppState
     if (@(Get-ChildItem -LiteralPath $IsolatedProfile.AppState -Force).Count -ne $Fixtures.Count) {
         throw 'Unknown synthetic profile contents changed.'
@@ -1610,6 +1678,15 @@ function Test-InstalledUnknownProfileRefusal {
             } elseif (@($reply.Keys) -cnotcontains 'error') { throw 'Invalid profile error envelope.' }
             if ($KnownReceipt -and $request.op -eq 'profile_check') {
                 $script:profileCheckStage = 'check-keys'
+                # OpenAI-Codex_WindowsProfileAX: Reject error envelopes before reading result.
+                if (-not $reply.ok) {
+                    if ($reply.error -isnot [string] -or $reply.error -cne 'delegate_error') {
+                        $script:profileCheckStage = 'check-error'
+                        throw 'The isolated profile returned an unrecognized refusal.'
+                    }
+                    $script:profileCheckStage = 'check-refused'
+                    throw 'The isolated read-only profile was refused.'
+                }
                 $view = $reply.result
                 # OpenAI-Codex_SourceCode02_ProfileStamp
                 if ($reply.Count -ne 3 -or -not $reply.ok -or $view -isnot [System.Collections.IDictionary] -or
@@ -1890,6 +1967,7 @@ function Test-InstalledReturningHome {
         $process.Dispose()
     }
 
+    Assert-InstalledDefaultProfileDirectories -IsolatedProfile $isolatedProfile
     Assert-NoReparseAncestors -Path $isolatedProfile.AppState
     if (@(Get-ChildItem -LiteralPath $isolatedProfile.AppState -Force).Count -ne $fixtures.Count) {
         throw 'The installed GUI changed the synthetic profile contents.'
@@ -4710,7 +4788,7 @@ catch {
     # OpenAI-Codex_WindowsProfileAW: Emit only fixed stages and bounded request IDs.
     if ($failureStage -cin @('installed isolated read-only profile precheck','installed isolated profile refusal check') -and
         $script:profileCheckStage -cin @('binding','hash','fixture','launch-info','start','write','read',
-            'fixture-recheck','parse','envelope','ping','check-keys','check-state','refusal','control',
+            'fixture-recheck','parse','envelope','ping','check-keys','check-state','check-refused','check-error','refusal','control',
             'stdin-close','exit','eof','cleanup') -and
         $script:profileCheckId -is [int] -and $script:profileCheckId -ge 0 -and $script:profileCheckId -le 8) {
         $failure += " Profile stage=$script:profileCheckStage id=$script:profileCheckId."

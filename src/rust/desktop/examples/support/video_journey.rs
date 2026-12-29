@@ -6,6 +6,7 @@
 //! OpenAI-Codex_SourceCode01
 //! OpenAI-Codex_VideoJourneyAK
 //! OpenAI-Codex_CacheJourneyAP
+//! OpenAI-Codex_DuplicateJourneyAX
 //! The fixture uses the production decoder's source fingerprint.
 
 use super::{absent, action, checked_directory, plain_file, tap_key, Desk, DeskWindow, Studio};
@@ -98,6 +99,7 @@ fn fixture(home: &Path) -> VideoResult<(PathBuf, [u8; 32])> {
 const GAME: &str = "Journey synthetic game";
 const ENTRY: &str = "Journey manual entry";
 const ALTERNATE: &str = "Journey corrected entry";
+const DUPLICATE_NOTICE: &str = "This annotation already exists. Select it to make a correction.";
 
 fn id(value: &str) -> bool {
     value.len() == 32 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -108,7 +110,7 @@ enum Stage {
     Profile, Consent, Page, Root, GameTab, SelectGame, VideoTab, ClipDraft, Clip,
     NewAlt, AltName, AltReview, AltSaved,
     MaskDraft, Mask, AreaDraft, AreaReview, AreaReady, Analyze, LabelZeroDraft,
-    LabelZero, LabelHalfDraft, LabelHalf, ReviewPick, ReviewClear, ReviewRepick, CorrectionDraft,
+    LabelZero, LabelHalfDraft, LabelHalf, DuplicateDraft, DuplicateRefused, ReviewPick, ReviewClear, ReviewRepick, CorrectionDraft,
     Corrected, ConfirmPick, Confirmed, RejectPick, Rejected, RejectInspect, RejectClear,
     OriginalPick, OriginalConfirmed, RestorePick, RestoreDraft, Restored, RestoreConfirmPick, RestoreConfirmed,
     ExportDraft, Exported, CachePreview, CacheSelect, CacheReview, CacheCancel, CacheReopen, CacheConfirmKey, CacheConfirmed,
@@ -164,7 +166,8 @@ impl Stage {
             Self::MaskDraft | Self::Mask => "video_mask",
             Self::AreaDraft | Self::AreaReview | Self::AreaReady => "video_scope",
             Self::Analyze | Self::LabelZeroDraft | Self::LabelZero
-                | Self::LabelHalfDraft | Self::LabelHalf | Self::ReviewPick | Self::ReviewClear
+                | Self::LabelHalfDraft | Self::LabelHalf | Self::DuplicateDraft | Self::DuplicateRefused
+                | Self::ReviewPick | Self::ReviewClear
                 | Self::ReviewRepick | Self::CorrectionDraft | Self::Corrected | Self::ConfirmPick
                 | Self::Confirmed | Self::RejectPick | Self::Rejected | Self::RejectInspect
                 | Self::RejectClear | Self::OriginalPick | Self::OriginalConfirmed | Self::RestorePick
@@ -199,6 +202,7 @@ struct Probe {
     alternate: String,
     knowledge: Vec<Vec<String>>,
     observations: Vec<(String, String, String)>,
+    duplicate_draft: Vec<String>,
     cache_draft: Vec<String>,
     cache_moments: Vec<(String, String, String)>,
     cache_export: Vec<u8>,
@@ -428,6 +432,22 @@ impl Probe {
             && rows.row_data(1).is_some_and(|r| r.title.as_str() == self.observations[1].0
                 && r.detail.as_str() == format!("500 ms · {}", self.entry) && r.status.as_str() == "Confirmed")
     }
+    // OpenAI-Codex_DuplicateJourneyAX: Recheck the live scope and the untouched manual draft.
+    fn duplicate_matches(&self, ui: &DeskWindow) -> bool {
+        let desk = ui.global::<Desk>();
+        let s = ui.global::<Studio>();
+        desk.get_page() == 5 && desk.get_root_index() >= 0 && desk.get_roots().row_count() == 1
+            && Path::new(desk.get_workspace_path().as_str()) == self.root
+            && s.get_tab() == 2 && s.get_k_game_id().as_str() == self.game
+            && s.get_v_draft_owner().as_str() == self.game && s.get_v_game_selected()
+            && s.get_v_verified() && s.get_v_can_edit()
+            && self.annotation_matches(ui, &self.entry, ENTRY)
+            && s.get_v_observation_index() == -1 && s.get_v_evidence_description().is_empty()
+            && !s.get_v_can_confirm() && !s.get_v_can_correct()
+            && s.get_v_annotation_time().as_str() == "0" && s.get_v_annotation_input_time().is_empty()
+            && observations(ui, &self.entry).as_ref() == Some(&self.observations)
+    }
+
     fn cache_data_matches(&self, ui: &DeskWindow) -> bool {
         let s = ui.global::<Studio>();
         s.get_k_game_id().as_str() == self.game && self.clip_matches(ui) && self.mask_matches(ui)
@@ -681,6 +701,33 @@ impl Probe {
                 let Some(rows) = observations(ui, &self.entry) else { self.fail("video_analyze"); return; };
                 if rows.first() != self.observations.first() { self.fail("video_analyze"); return; }
                 self.observations = rows;
+                // Recreate the first manual annotation through the normal selection actions.
+                let Some(moment) = moment_index(ui, "0") else { self.fail("video_analyze"); return; };
+                let catalog = studio.get_v_catalog();
+                if catalog.row_count() > 100 || !studio.get_v_catalog_query().is_empty() {
+                    self.fail("video_entry"); return;
+                }
+                let mut matches = (0..catalog.row_count()).filter(|&i| catalog.row_data(i).is_some_and(|r|
+                    r.status.as_str() == "object_id" && r.detail.as_str() == self.entry && r.title.as_str() == ENTRY));
+                let Some(index) = matches.next() else { self.fail("video_entry"); return; };
+                if matches.next().is_some() { self.fail("video_entry"); return; }
+                action(ui, "video-select-moment", &moment.to_string());
+                action(ui, "video-select-object", &index.to_string());
+                self.go(Stage::DuplicateDraft); action(ui, "video-draft-changed", "");
+            }
+            Stage::DuplicateDraft => {
+                if !ready || !studio.get_v_can_compose() { return; }
+                if !self.duplicate_matches(ui) || studio.get_v_status().as_str() == DUPLICATE_NOTICE {
+                    self.fail("video_analyze"); return;
+                }
+                self.duplicate_draft = cache_draft(ui);
+                self.go(Stage::DuplicateRefused); action(ui, "video-save-annotation", "");
+            }
+            Stage::DuplicateRefused => {
+                if !ready || studio.get_v_status().as_str() != DUPLICATE_NOTICE { return; }
+                if !self.duplicate_matches(ui) || self.duplicate_draft.is_empty()
+                    || cache_draft(ui) != self.duplicate_draft { self.fail("video_analyze"); return; }
+                // Only an explicit selection may enter the existing review flow.
                 self.go(Stage::ReviewPick); action(ui, "video-select-observation", "0");
             }
             Stage::ReviewPick => {
@@ -948,7 +995,7 @@ pub(super) fn run(zip: PathBuf) {
     };
     let probe = Rc::new(RefCell::new(Probe { stage: Stage::Profile, started: Instant::now(),
         entered: Instant::now(), root, clip, digest, clip_id: String::new(), game: String::new(), entry: String::new(), alternate: String::new(),
-        knowledge: Vec::new(), observations: Vec::new(), cache_draft: Vec::new(), cache_moments: Vec::new(),
+        knowledge: Vec::new(), observations: Vec::new(), duplicate_draft: Vec::new(), cache_draft: Vec::new(), cache_moments: Vec::new(),
         cache_export: Vec::new(), cache_token: String::new(), failure: None, completed: false }));
     let timer = Rc::new(Timer::default());
     let hook_probe = Rc::clone(&probe);

@@ -39,6 +39,7 @@ export struct VideoStorageItem {
 }
 
 component VideoButton inherits FocusScope {
+    out property <bool> keyboard-focused: root.has-focus;
     in property <string> caption;
     in property <string> section-description: "";
     in property <bool> available: true;
@@ -221,12 +222,43 @@ component VideoHeading inherits Text {
     }
 }
 
+// OpenAI-Codex_VideoFocusAX: Expose focus only, never the correction draft.
+component VideoCorrectionField inherits VerticalLayout {
+    in property <string> caption;
+    in property <bool> available: false;
+    in-out property <string> value;
+    out property <bool> keyboard-focused: input.has-focus;
+    spacing: 4px;
+    VideoCopy { text: root.caption; }
+    Rectangle {
+        min-height: 44px;
+        background: #101a21;
+        border-width: input.has-focus ? 2px : 1px;
+        border-color: input.has-focus ? #8eeaf1 : #354650;
+        border-radius: 5px;
+        input := TextInput {
+            x: 10px;
+            width: parent.width - 20px;
+            height: parent.height;
+            text <=> root.value;
+            color: #eef5fa;
+            font-size: 15px;
+            single-line: true;
+            vertical-alignment: TextVerticalAlignment.center;
+            read-only: !root.available;
+            accessible-label: root.caption;
+        }
+    }
+    init => { if (root.available) { input.focus(); } }
+}
+
 component VideoRow inherits Rectangle {
     in property <string> title;
     in property <string> detail;
     in property <string> status;
     in property <bool> selected: false;
     in property <bool> available: true;
+    out property <bool> keyboard-focused: row-button.keyboard-focused;
     callback invoke();
     background: root.selected ? #1a3038 : #141c22;
     border-width: 1px;
@@ -239,7 +271,7 @@ component VideoRow inherits Rectangle {
         width: parent.width - 16px;
         height: self.preferred-height;
         spacing: 4px;
-        VideoButton {
+        row-button := VideoButton {
             caption: root.title;
             available: root.available;
             invoke => { root.invoke(); }
@@ -477,6 +509,7 @@ export component VideoLearning inherits Rectangle {
     function open-section(index: int) {
         if (index != root.section) { root.clear-sync-review(); }
         if (index != root.section && (!root.preview-active || root.can-stop-preview)) {
+            if (root.correction-visible && root.correction-links-edited && !root.busy && !Desk.confirming) { root.send("clear-links", ""); }
             root.clear-moment-view();
             if (root.preview-active) { root.send("preview-stop", ""); }
             if (root.size-state == 1) { root.send("cancel-size", ""); }
@@ -490,6 +523,30 @@ export component VideoLearning inherits Rectangle {
     property <string> evidence-game: "";
     property <bool> evidence-pending: false;
     property <bool> correction-open: false;
+    // OpenAI-Codex_VideoFocusAX: Read-only observations of the current editor.
+    property <int> correction-focus-target: 0;
+    property <int> correction-row-focus: -1;
+    property <bool> correction-links-edited: false;
+    out property <bool> correction-visible: root.panel-active && root.section == 1 && root.evidence-current && root.correction-open;
+    out property <bool> correction-has-draft: root.correction-visible && root.correction-input-time != "";
+    out property <int> correction-focus: !root.panel-active || root.section != 1 ? 0 :
+        root.correction-focus-target == 4 ? ((root.correction-row-focus >= 0 &&
+            root.correction-row-focus < root.observations.length) ? 4 : 0) :
+        root.correction-focus-target == 1 ? ((root.evidence-current && !root.correction-open) ? 1 : 0) :
+        root.correction-visible ? root.correction-focus-target : 0;
+    function track-correction-focus(target: int, focused: bool) {
+        if (focused) { root.correction-focus-target = target; }
+        else if (root.correction-focus-target == target) { root.correction-focus-target = 0; }
+    }
+    changed section => {
+        if (root.section != 1) {
+            root.correction-open = false;
+            root.correction-input-time = "";
+            root.correction-focus-target = 0;
+            root.correction-row-focus = -1;
+            root.correction-links-edited = false;
+        }
+    }
     // OpenAI-Codex_SyncControlAL: Inline review never writes until explicitly confirmed.
     property <bool> sync-correction-open: false;
     property <int> sync-ui-language: Desk.lang;
@@ -614,6 +671,9 @@ export component VideoLearning inherits Rectangle {
         !root.evidence-pending && root.evidence-row-matches && root.observation-index == root.evidence-index &&
         root.evidence-id != "" && root.clip-index >= 0 && root.clip-index < root.clips.length && root.clip-index == root.evidence-clip && root.game-id == root.evidence-game && root.evidence-description != "";
     function reset-evidence-view() {
+        root.correction-focus-target = 0;
+        root.correction-row-focus = -1;
+        root.correction-links-edited = false;
         root.clear-moment-view();
         root.evidence-index = -1;
         root.evidence-id = "";
@@ -661,7 +721,9 @@ export component VideoLearning inherits Rectangle {
         if (root.evidence-description == "" && !root.evidence-pending) { root.reset-evidence-view(); }
         root.settle-evidence-view();
     }
-    changed can-correct => { if (!root.can-correct) { root.correction-open = false; } }
+    changed can-correct => {
+        if (!root.can-correct) { root.correction-open = false; root.correction-input-time = ""; }
+    }
     changed observation-index => {
         if (root.evidence-pending) { root.settle-evidence-view(); }
         else if (root.observation-index != root.evidence-index) { root.reset-evidence-view(); }
@@ -1287,6 +1349,19 @@ export component VideoLearning inherits Rectangle {
                             Desk.tx("Proposal ID", "Proposal ID", "建議識別碼", "建議識別碼", "建议标识") + ": " + observation.title;
                         status: "";
                         selected: index == root.evidence-index && (root.evidence-pending || root.evidence-current);
+                        changed keyboard-focused => {
+                            if (self.keyboard-focused) {
+                                root.correction-row-focus = index;
+                                root.track-correction-focus(4, true);
+                                // Reveal the row header without scrolling to the end of long evidence.
+                                if (root.panel-active && root.section == 1) {
+                                    video-content.reveal-annotation(review-section.y + self.y, min(self.height, 52px));
+                                }
+                            } else if (root.correction-row-focus == index) {
+                                root.correction-row-focus = -1;
+                                root.track-correction-focus(4, false);
+                            }
+                        }
                         available: root.verified && root.panel-active && !root.busy && !Desk.confirming && !root.evidence-submitted && !root.evidence-pending &&
                             root.clip-index >= 0 && root.clip-index < root.clips.length;
                         invoke => { root.select-evidence(index); }
@@ -1333,16 +1408,6 @@ export component VideoLearning inherits Rectangle {
                                 }
                             }
                         }
-                        if !root.correction-open : VideoButton {
-                            caption: Desk.tx("Correct selected proposal", "Correct selected proposal", "改正所選建議", "改正所選建議", "更正所选建议");
-                            available: root.can-correct && root.can-edit && !root.evidence-submitted && !root.busy && !Desk.confirming;
-                            invoke => {
-                                if (root.evidence-current && root.can-correct && !root.evidence-submitted && !root.busy && !Desk.confirming) {
-                                    root.correction-input-time = "";
-                                    root.correction-open = true;
-                                }
-                            }
-                        }
                         if root.evidence-submitted : VideoCopy {
                             text: Desk.tx("Decision sent. Wait for the updated evidence before continuing.",
                                 "Decision sent. Wait for the updated evidence before continuing.",
@@ -1377,8 +1442,48 @@ export component VideoLearning inherits Rectangle {
                         color: #ffce8d;
                         wrap: word-wrap;
                     }
+                    // The trigger stays instantiated so cancellation can return focus to it.
+                    correction-trigger := VideoButton {
+                        visible: root.evidence-current;
+                        caption: Desk.tx("Correct selected proposal", "Correct selected proposal", "改正所選建議", "改正所選建議", "更正所选建议");
+                        available: root.evidence-current && !root.correction-open && root.can-correct && root.can-edit &&
+                            !root.evidence-submitted && !root.busy && !Desk.confirming;
+                        reveal-on-focus: true;
+                        reveal-request => { video-content.reveal-annotation(review-section.y + self.y, self.height); }
+                        changed keyboard-focused => { root.track-correction-focus(1, self.keyboard-focused); }
+                        invoke => {
+                            if (root.evidence-current && root.can-correct && !root.evidence-submitted && !root.busy && !Desk.confirming) {
+                                root.correction-input-time = "";
+                                root.correction-links-edited = false;
+                                root.correction-open = true;
+                            }
+                        }
+                    }
                     if ((root.observation-index < 0 && root.evidence-index < 0 && root.evidence-description == "" && !root.evidence-pending && !root.evidence-submitted) ||
-                        (root.evidence-current && root.correction-open)) : annotation-editor := VerticalLayout {
+                        (root.evidence-current && root.correction-open)) : annotation-editor := FocusScope {
+                        preferred-height: editor-layout.preferred-height;
+                        function cancel-correction() {
+                            // Clear the local link selections only while this correction is current.
+                            if (root.correction-visible && root.correction-links-edited && !root.busy && !Desk.confirming) { root.send("clear-links", ""); }
+                            root.correction-links-edited = false;
+                            root.correction-input-time = "";
+                            root.correction-open = false;
+                            if (root.evidence-current && root.can-correct && !root.busy && !Desk.confirming) {
+                                correction-trigger.focus();
+                                video-content.reveal-annotation(review-section.y + correction-trigger.y, correction-trigger.height);
+                            }
+                        }
+                        key-pressed(event) => {
+                            if (event.text == Key.Escape && root.correction-visible && !root.busy &&
+                                !Desk.busy && !Desk.confirming && !Desk.running && !Desk.authorized && !Desk.paused) {
+                                if (!event.repeat) { self.cancel-correction(); }
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        editor-layout := VerticalLayout {
+                        width: parent.width;
+                        height: self.preferred-height;
                         spacing: 6px;
                         if root.correction-open : VideoHeading {
                             text: Desk.tx("Correct selected proposal", "Correct selected proposal", "改正所選建議", "改正所選建議", "更正所选建议");
@@ -1511,12 +1616,7 @@ export component VideoLearning inherits Rectangle {
                             available: root.verified && root.can-edit && !root.busy && !Desk.confirming;
                             edited-value => { root.send("draft-changed", ""); }
                         }
-                        if root.correction-open : VideoField {
-                            caption: Desk.tx("Actual input time (ms or H:MM:SS)", "Actual input time (ms or H:MM:SS)", "實際操作時間（毫秒或 H:MM:SS）",
-                                "實際操作時間（毫秒或 H:MM:SS）", "实际操作时间（毫秒或 H:MM:SS）");
-                            value <=> root.correction-input-time;
-                            available: root.evidence-current && root.can-correct && !root.busy && !Desk.confirming;
-                        }
+
                         VideoCopy {
                             text: Desk.tx("Input before the frame has a negative offset; after it is positive. Use only the verified window (up to 1000 ms either side).",
                                 "Input before the frame has a negative offset; after it is positive. Use only the verified window (up to 1000 ms either side).",
@@ -1544,7 +1644,10 @@ export component VideoLearning inherits Rectangle {
                             status: "";
                             selected: index == root.configuration-index;
                             available: root.verified && root.can-edit && !root.busy && (!root.correction-open || root.can-correct);
-                            invoke => { root.send("use-configuration", "\{index}"); }
+                            invoke => {
+                                if (root.correction-open) { root.correction-links-edited = true; }
+                                root.send("use-configuration", "\{index}");
+                            }
                         }
                         VideoLinkPicker {
                             entries: root.catalog;
@@ -1556,7 +1659,11 @@ export component VideoLearning inherits Rectangle {
                             object-label: root.object-label;
                             card-label: root.card-label;
                             available: root.verified && root.can-edit && !root.busy && (!root.correction-open || root.can-correct);
-                            request(name, value) => { root.send(name, value); }
+                            request(name, value) => {
+                                if (root.correction-open && (name == "select-binding" || name == "select-object" ||
+                                    name == "select-card" || name == "clear-links")) { root.correction-links-edited = true; }
+                                root.send(name, value);
+                            }
                         }
                         if !root.correction-open : VideoButton {
                             reveal-on-focus: true;
@@ -1574,8 +1681,36 @@ export component VideoLearning inherits Rectangle {
                                 }
                             }
                         }
+                        if root.correction-open : VideoCorrectionField {
+                            caption: Desk.tx("Actual input time (ms or H:MM:SS)", "Actual input time (ms or H:MM:SS)", "實際操作時間（毫秒或 H:MM:SS）",
+                                "實際操作時間（毫秒或 H:MM:SS）", "实际操作时间（毫秒或 H:MM:SS）");
+                            value <=> root.correction-input-time;
+                            available: root.evidence-current && root.can-correct && !root.busy && !Desk.confirming;
+                            init => {
+                                if (root.correction-visible && self.available) {
+                                    video-content.reveal-annotation(review-section.y + annotation-editor.y + self.y, self.height);
+                                }
+                            }
+                            changed keyboard-focused => {
+                                root.track-correction-focus(5, self.keyboard-focused);
+                                if (self.keyboard-focused && root.correction-visible) {
+                                    video-content.reveal-annotation(review-section.y + annotation-editor.y + self.y, self.height);
+                                }
+                            }
+                        }
+                        if root.correction-open : VideoButton {
+                            caption: Desk.tx("Cancel correction", "Cancel correction", "取消改正", "取消改正", "取消更正");
+                            available: !root.busy && !Desk.confirming;
+                            reveal-on-focus: true;
+                            reveal-request => {
+                                video-content.reveal-annotation(review-section.y + annotation-editor.y + self.y, self.height);
+                            }
+                            changed keyboard-focused => { root.track-correction-focus(2, self.keyboard-focused); }
+                            invoke => { annotation-editor.cancel-correction(); }
+                        }
                         if root.correction-open : VideoButton {
                             reveal-on-focus: true;
+                            changed keyboard-focused => { root.track-correction-focus(3, self.keyboard-focused); }
                             reveal-request => {
                                 video-content.reveal-annotation(review-section.y + annotation-editor.y + self.y, self.height);
                             }
@@ -1591,10 +1726,7 @@ export component VideoLearning inherits Rectangle {
                                 }
                             }
                         }
-                        if root.correction-open : VideoButton {
-                            caption: Desk.tx("Cancel correction", "Cancel correction", "取消改正", "取消改正", "取消更正");
-                            available: !root.busy;
-                            invoke => { root.correction-input-time = ""; root.correction-open = false; }
+
                         }
                     }
                 }
@@ -2125,7 +2257,11 @@ export component VideoLearning inherits Rectangle {
                                 ? Desk.tx("Continue to final confirmation", "Continue to final confirmation", "繼續至最後確認", "繼續至最後確認", "继续至最终确认")
                                 : root.review-kind == "recovery"
                                     ? Desk.tx("Confirm recovery", "Confirm recovery", "確認復原", "確認復原", "确认恢复")
-                                    : Desk.tx("Confirm reviewed action", "Confirm reviewed action", "確認已檢視操作", "確認已檢視操作", "确认已审阅操作");
+                                    : root.review-kind == "unlink_reference"
+                                        ? Desk.tx("Confirm unlink", "Confirm unlink", "確認解除引用", "確認解除參照", "确认解除引用")
+                                        : root.review-kind == "clear_cache"
+                                            ? Desk.tx("Confirm memory cache clear", "Confirm memory cache clear", "確認清除記憶體快取", "確認清除記憶體快取", "确认清除内存缓存")
+                                            : Desk.tx("Confirm reviewed action", "Confirm reviewed action", "確認已檢視操作", "確認已檢視操作", "确认已审阅操作");
                         danger: root.review-kind == "delete_source";
                         available: root.review-valid;
                         invoke => {
@@ -2147,3 +2283,4 @@ export component VideoLearning inherits Rectangle {
 // OpenAI-Codex_StorageSurfaceAI
 // OpenAI-Codex_CacheCopyAO
 // OpenAI-Codex_DeleteLayoutAP: Keep short review actions on one row.
+// OpenAI-Codex_VideoFocusAX

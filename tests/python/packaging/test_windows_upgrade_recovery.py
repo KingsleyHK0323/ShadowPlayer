@@ -371,6 +371,101 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
             self.assertIn(evidence, self.installed)
         self.assertNotIn("IsStandardToken()", self.installed)
 
+    def test_isolated_profile_paths_and_leases_are_bound(self):
+        # OpenAI-Codex_RegistrationTestsAX: Inspect only the isolated fixture functions.
+        profile = self.installed[self.installed.index("function New-InstalledGuiProfile"):
+                                 self.installed.index("function New-InstalledGuiStartInfo")]
+        self.assert_order(profile, "Assert-NoReparseAncestors -Path $profileRoot",
+                          "New-Item -ItemType Directory -Path $profileRoot",
+                          "$security.SetAccessRuleProtection($true, $false)",
+                          "Set-Acl -LiteralPath $profileRoot")
+        self.assert_order(profile, "$defaultAppData = Join-Path $profileRoot 'AppData'",
+                          "$defaultLocal = Join-Path $defaultAppData 'Local'",
+                          "$defaultRoaming = Join-Path $defaultAppData 'Roaming'",
+                          "OpenDirectoryLease", "DirectoryIdentity", "Sddl",
+                          "Assert-InstalledDefaultProfileDirectories")
+        self.assertIn("$localAppData = Join-Path $profileRoot 'LocalAppData'", profile)
+        self.assertIn("$roamingAppData = Join-Path $profileRoot 'RoamingAppData'", profile)
+        defaults = self.installed[self.installed.index("function Assert-InstalledDefaultProfileDirectories"):
+                                  self.installed.index("function New-InstalledGuiProfile")]
+        for evidence in (
+            "$proofs.Count -ne 3", "Assert-NoReparseAncestors -Path $proof.Path",
+            "$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $sid",
+            "$acl.Sddl -cne $proof.Sddl", "$rules.Count -ne 1",
+            "$rules[0].IdentityReference.Value -cne $sid",
+            "[Security.AccessControl.AccessControlType]::Allow",
+            "[Security.AccessControl.FileSystemRights]::FullControl",
+            "DirectoryIdentity($lease) -cne $proof.Identity", "$lease.Dispose()",
+            "@(if ($proof.Path -ceq $IsolatedProfile.DefaultAppData) { 'Local'; 'Roaming' })",
+            "Get-ChildItem -LiteralPath $proof.Path -Force",
+            "$children.Count -ne $expected.Count", "$expected -cnotcontains $child.Name",
+            "[IO.FileAttributes]::ReparsePoint",
+        ):
+            self.assertIn(evidence, defaults)
+        start = self.installed[self.installed.index("function New-InstalledGuiStartInfo"):
+                               self.installed.index("function New-InstalledGuiStartInfo") + 2500]
+        self.assert_order(start, "$startInfo.Environment['USERPROFILE'] = $isolatedProfile.Root",
+                          "$startInfo.Environment['APPDATA'] = $isolatedProfile.RoamingAppData",
+                          "$startInfo.Environment['LOCALAPPDATA'] = $isolatedProfile.LocalAppData",
+                          "VerifyIsolatedToken($startInfo.Environment['LOCALAPPDATA'])")
+
+        prepared = self.installed[self.installed.index("function Assert-PreparedLegacyProfile"):
+                                  self.installed.index("function Assert-InstalledProfileFixtures")]
+        for evidence in (
+            "Assert-HostedCandidateTestEnvironment", "'v110-upgrade','v110-setup-upgrade'",
+            "$runnerRoot", "ShadowPlayer-UI-[0-9a-f]{32}", "Assert-InstalledDefaultProfileDirectories",
+            "$Prepared.Records.Count -ne 10", "$allowed -cnotcontains $record.Path",
+            "$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $sid",
+            "$acl.Sddl -cne $record.Sddl", "$acl.AreAccessRulesProtected",
+            "DirectoryIdentity($check) -cne $record.Identity",
+            "DirectoryIdentity($record.Lease) -cne $record.Identity",
+            "$children.Count -ne $expectedChildren.Count", "$expectedChildren -cnotcontains $child.Name",
+            "$proof.Identity -cne $record.Identity", "$proof.Sha256 -cne $record.Sha256",
+            "$proof.Length -ne $record.Length", "Identity($record.Lease) -cne $record.Identity",
+        ):
+            self.assertIn(evidence, prepared)
+        self.assert_order(prepared, "function New-PreparedLegacyProfile", "[IO.FileMode]::CreateNew",
+                          "$leases.Add($lease)", "$records.Add", "Assert-PreparedLegacyProfile -Prepared $prepared")
+
+    def test_profile_check_rejects_error_before_reading_result(self):
+        # OpenAI-Codex_RegistrationTestsAX: Error envelopes never supply a profile result.
+        refusal = self.installed[self.installed.index("function Test-InstalledUnknownProfileRefusal"):
+                                 self.installed.index("function Test-InstalledReturningHome")]
+        loop = refusal[refusal.index("foreach ($request in $requests)"):
+                       refusal.index("$script:profileCheckStage = 'stdin-close'")]
+        self.assert_order(loop, "Write-PracticeProtocolMessage", "Read-PracticeProtocolLine",
+                          "Assert-InstalledProfileFixtures", "ConvertFrom-Json",
+                          "$reply -isnot [System.Collections.IDictionary]", "$reply.ok -isnot [bool]",
+                          "$request.op -eq 'profile_check'", "if (-not $reply.ok)",
+                          "$reply.error -isnot [string]", "$reply.error -cne 'delegate_error'",
+                          "throw 'The isolated read-only profile was refused.'", "$view = $reply.result",
+                          "$view.Count -ne 6", "$view.stamp -cnotmatch")
+        check = loop[loop.index("$request.op -eq 'profile_check'"):
+                     loop.index("elseif ($request.op -like 'profile_*')")]
+        self.assertNotIn("$reply.result", check[:check.index("$view = $reply.result")])
+        for key in ("reset", "accepted", "updates", "lang", "remember", "stamp"):
+            self.assertIn("'" + key + "'", check)
+        self.assertIn("$view.reset -isnot [bool]", check)
+        self.assertIn("$view.accepted -isnot [bool]", check)
+        self.assertIn("$view.updates -isnot [bool]", check)
+        self.assertIn("$view.remember -isnot [bool]", check)
+        self.assert_order(refusal, "$process.Dispose()", "Assert-InstalledProfileFixtures",
+                          "$script:profileCheckCleanupFailed = $true", "throw $profileFailure")
+        self.assertIn("foreach ($lease in $preparedLegacyProfile.Leases) { $lease.Dispose() }", self.installed)
+
+    def test_profile_success_rechecks_default_directories(self):
+        # OpenAI-Codex_RegistrationTestsAX: Revalidate after each successful GUI exit.
+        for start, end, before, after in (
+            ("function Test-InstalledFirstRunNotice", "function Test-InstalledNativeJourney",
+             "Assert-NoFirstRunSettings -IsolatedProfile $isolatedProfile", "return $script:uiExitCode"),
+            ("function Test-InstalledReturningHome", "function Test-HostedSetupSourceEvidence",
+             "$process.Dispose()", "$script:installedHomeSample ="),
+        ):
+            section = self.installed[self.installed.index(start):self.installed.index(end)]
+            check = "Assert-InstalledDefaultProfileDirectories -IsolatedProfile $isolatedProfile"
+            self.assertEqual(section.count(check), 1)
+            self.assert_order(section, before, check, after)
+
     def test_upgrade_requires_explicit_backup_consent(self):
         # OpenAI-Codex_SourceCode01: Silence is never an acknowledgement.
         for evidence in (
@@ -591,6 +686,146 @@ def _registration_fragments(source):
     return fragments
 
 
+
+# OpenAI-Codex_RegistrationTestsAX: Only reviewed pure declarations enter the compiler.
+_REGISTRATION_PINNED_METHODS = ("""
+    private static bool ClassifyPinnedArp(bool windowsInstaller, string keyName, string displayName,
+        string displayVersion, string publisher, string expectedCode, string expectedName, string expectedVersion)
+    {
+        Guid code;
+        return windowsInstaller && !string.IsNullOrEmpty(expectedName) && !string.IsNullOrEmpty(expectedVersion)
+            && Guid.TryParseExact(expectedCode, "B", out code) && code != Guid.Empty
+            && string.Equals(expectedCode, code.ToString("B").ToUpperInvariant(), StringComparison.Ordinal)
+            && string.Equals(keyName, expectedCode, StringComparison.Ordinal)
+            && string.Equals(displayName, expectedName, StringComparison.Ordinal)
+            && string.Equals(displayVersion, expectedVersion, StringComparison.Ordinal)
+            && string.Equals(publisher, ExpectedPublisher, StringComparison.Ordinal);
+    }
+""",
+"""
+    private static int PinnedArpFailurePhase(bool windowsInstaller, string keyName, string displayName,
+        string displayVersion, string publisher, string expectedCode, string expectedName, string expectedVersion)
+    {
+        if (string.IsNullOrEmpty(expectedName) || string.IsNullOrEmpty(expectedVersion)) { return 16; }
+        if (!windowsInstaller) { return 34; }
+        Guid code;
+        if (!Guid.TryParseExact(expectedCode, "B", out code) || code == Guid.Empty
+            || !string.Equals(expectedCode, code.ToString("B").ToUpperInvariant(), StringComparison.Ordinal)
+            || !string.Equals(keyName, expectedCode, StringComparison.Ordinal)) { return 35; }
+        if (!string.Equals(displayName, expectedName, StringComparison.Ordinal)) { return 36; }
+        if (!string.Equals(displayVersion, expectedVersion, StringComparison.Ordinal)) { return 37; }
+        if (!string.Equals(publisher, ExpectedPublisher, StringComparison.Ordinal)) { return 38; }
+        return 16;
+    }
+""",
+"""
+    private static bool IsCurrentUserUnmanaged(uint context, string product, string expectedProduct,
+        string sid, string currentSid)
+    {
+        return context == UserUnmanagedContext
+            && !string.IsNullOrEmpty(expectedProduct) && !string.IsNullOrEmpty(currentSid)
+            && string.Equals(product, expectedProduct, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(sid, currentSid, StringComparison.Ordinal);
+    }
+""",
+"""
+    private static bool IsExclusiveUserUnmanaged(uint machineResult, uint firstResult, uint secondResult,
+        uint context, string product, string expectedProduct, string sid, string currentSid)
+    {
+        return machineResult == MsiErrorNoMoreItems && firstResult == MsiErrorSuccess
+            && secondResult == MsiErrorNoMoreItems
+            && IsCurrentUserUnmanaged(context, product, expectedProduct, sid, currentSid);
+    }
+""",
+)
+
+
+def _registration_pinned_tokens(source):
+    token = re.compile(r'"[^"\\\r\n]*"|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|==|!=|\|\||&&|[{}(),.;!?:]')
+    if token.sub("", source).strip():
+        raise AssertionError("Unexpected pinned classifier syntax")
+    return token.findall(source)
+
+
+def _registration_pinned_fragments(source):
+    names = ("ClassifyPinnedArp", "PinnedArpFailurePhase", "IsCurrentUserUnmanaged",
+             "IsExclusiveUserUnmanaged")
+    fragments = []
+    for name, approved in zip(names, _REGISTRATION_PINNED_METHODS):
+        pattern = r"(?ms)^    private static (?:bool|int) " + name + r"\s*\(.*?^    \}"
+        matches = re.findall(pattern, source)
+        if len(matches) != 1 or _registration_pinned_tokens(matches[0]) != _registration_pinned_tokens(approved):
+            raise AssertionError("Pinned classifier changed or is not the reviewed pure declaration")
+        fragments.append(matches[0])
+    return fragments
+
+
+_REGISTRATION_PINNED_CONSTANTS = """
+    private const string ExpectedPublisher = "KingsleyHK0323";
+    private const uint UserUnmanagedContext = 2;
+    private const uint MsiErrorSuccess = 0;
+    private const uint MsiErrorNoMoreItems = 259;
+"""
+_REGISTRATION_PINNED_CASES = """
+private static int PinnedCases()
+{
+    const string id = "{ABCDEF01-2345-6789-ABCD-EF0123456789}";
+    const string lower = "{abcdef01-2345-6789-abcd-ef0123456789}";
+    const string name = "ShadowPlayer";
+    const string version = "1.1.1";
+    const string publisher = "KingsleyHK0323";
+    const string sid = "S-1-5-21-123";
+    if (ClassifyPinnedArp(true, id, name, version, publisher, id, name, version) != true
+        || PinnedArpFailurePhase(true, id, name, version, publisher, id, name, version) != 16) return 20;
+    if (ClassifyPinnedArp(false, id, name, version, publisher, id, name, version) != false
+        || PinnedArpFailurePhase(false, id, name, version, publisher, id, name, version) != 34) return 21;
+    if (ClassifyPinnedArp(true, "other", name, version, publisher, id, name, version) != false
+        || PinnedArpFailurePhase(true, "other", name, version, publisher, id, name, version) != 35) return 22;
+    if (ClassifyPinnedArp(true, id, name, version, publisher, "bad", name, version) != false
+        || PinnedArpFailurePhase(true, id, name, version, publisher, "bad", name, version) != 35) return 23;
+    if (ClassifyPinnedArp(true, "{00000000-0000-0000-0000-000000000000}", name, version, publisher, "{00000000-0000-0000-0000-000000000000}", name, version) != false
+        || PinnedArpFailurePhase(true, "{00000000-0000-0000-0000-000000000000}", name, version, publisher, "{00000000-0000-0000-0000-000000000000}", name, version) != 35) return 24;
+    if (ClassifyPinnedArp(true, lower, name, version, publisher, lower, name, version) != false
+        || PinnedArpFailurePhase(true, lower, name, version, publisher, lower, name, version) != 35) return 25;
+    if (ClassifyPinnedArp(true, id, "ShadowPlayer Beta", version, publisher, id, name, version) != false
+        || PinnedArpFailurePhase(true, id, "ShadowPlayer Beta", version, publisher, id, name, version) != 36) return 26;
+    if (ClassifyPinnedArp(true, id, name, "1.0.0", publisher, id, name, version) != false
+        || PinnedArpFailurePhase(true, id, name, "1.0.0", publisher, id, name, version) != 37) return 27;
+    if (ClassifyPinnedArp(true, id, name, version, "Other", id, name, version) != false
+        || PinnedArpFailurePhase(true, id, name, version, "Other", id, name, version) != 38) return 28;
+    if (ClassifyPinnedArp(true, id, name, version, null, id, name, version) != false
+        || PinnedArpFailurePhase(true, id, name, version, null, id, name, version) != 38) return 29;
+    if (ClassifyPinnedArp(false, id, name, version, publisher, id, null, version) != false
+        || PinnedArpFailurePhase(false, id, name, version, publisher, id, null, version) != 16) return 30;
+    if (ClassifyPinnedArp(false, id, name, version, publisher, id, name, "") != false
+        || PinnedArpFailurePhase(false, id, name, version, publisher, id, name, "") != 16) return 31;
+    if (ClassifyPinnedArp(false, "bad", "Other", "wrong", "Other", id, name, version) != false
+        || PinnedArpFailurePhase(false, "bad", "Other", "wrong", "Other", id, name, version) != 34) return 32;
+    if (ClassifyPinnedArp(true, "other", "Other", "wrong", "Other", id, name, version) != false
+        || PinnedArpFailurePhase(true, "other", "Other", "wrong", "Other", id, name, version) != 35) return 33;
+    if (ClassifyPinnedArp(true, id, "Other", "wrong", "Other", id, name, version) != false
+        || PinnedArpFailurePhase(true, id, "Other", "wrong", "Other", id, name, version) != 36) return 34;
+    if (ClassifyPinnedArp(true, id, name, "wrong", "Other", id, name, version) != false
+        || PinnedArpFailurePhase(true, id, name, "wrong", "Other", id, name, version) != 37) return 35;
+    if (IsExclusiveUserUnmanaged(259, 0, 259, 2, id, id, sid, sid) != true) return 36;
+    if (IsExclusiveUserUnmanaged(0, 0, 259, 2, id, id, sid, sid) != false) return 37;
+    if (IsExclusiveUserUnmanaged(5, 0, 259, 2, id, id, sid, sid) != false) return 38;
+    if (IsExclusiveUserUnmanaged(259, 5, 259, 2, id, id, sid, sid) != false) return 39;
+    if (IsExclusiveUserUnmanaged(259, 259, 259, 2, id, id, sid, sid) != false) return 40;
+    if (IsExclusiveUserUnmanaged(259, 0, 0, 2, id, id, sid, sid) != false) return 41;
+    if (IsExclusiveUserUnmanaged(259, 0, 5, 2, id, id, sid, sid) != false) return 42;
+    if (IsExclusiveUserUnmanaged(259, 0, 259, 1, id, id, sid, sid) != false) return 43;
+    if (IsExclusiveUserUnmanaged(259, 0, 259, 4, id, id, sid, sid) != false) return 44;
+    if (IsExclusiveUserUnmanaged(259, 0, 259, 2, "other", id, sid, sid) != false) return 45;
+    if (IsExclusiveUserUnmanaged(259, 0, 259, 2, id, id, "other", sid) != false) return 46;
+    if (IsExclusiveUserUnmanaged(259, 0, 259, 2, id, id, "", "") != false) return 47;
+    if (IsExclusiveUserUnmanaged(259, 0, 259, 2, id, null, sid, sid) != false) return 48;
+    if (IsExclusiveUserUnmanaged(259, 0, 259, 2, lower, id, sid, sid) != true) return 49;
+    return 0;
+}
+"""
+
+
 def _hosted_windows_registration():
     return (sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
@@ -613,6 +848,50 @@ def _registration_regular(path, *, directory=False):
 
 
 class RegistrationClassificationTests(unittest.TestCase):
+    assert_order = WindowsUpgradeRecoverySourceTests.assert_order
+
+    def test_pinned_registration_and_msi_phase_contract(self):
+        # OpenAI-Codex_RegistrationTestsAX: Keep registry and MSI failures distinct.
+        source = (INSTALLER / "SetupLauncher.cs").read_text(encoding="utf-8-sig")
+        _registration_pinned_fragments(source)
+        for declaration in (
+            'private const string ExpectedPublisher = "KingsleyHK0323";',
+            "private const uint UserUnmanagedContext = 2;",
+            "private const uint MsiErrorSuccess = 0;",
+            "private const uint MsiErrorNoMoreItems = 259;",
+        ):
+            self.assertEqual(source.count(declaration), 1)
+        arp = source[source.index("private static void VerifyUninstallRegistrations("):
+                     source.index("#if !FRESH_ONLY", source.index("private static void VerifyUninstallRegistrations("))]
+        self.assert_order(arp, "RegistryHive.CurrentUser, Microsoft.Win32.RegistryHive.LocalMachine",
+                          "RegistryView.Registry64, Microsoft.Win32.RegistryView.Registry32",
+                          "CheckPhase(phase + 1)", "ClassifyUninstallRegistration(",
+                          "TryGetPinnedArpIdentity(name", "if (pinnedKey && !expectedKey)",
+                          "if (hive == Microsoft.Win32.RegistryHive.LocalMachine && expectedKey)",
+                          "CheckPhase(14)", "TryGetPinnedArpIdentity(expectedProduct",
+                          "CheckPhase(16)", "CheckPhase(15)", "IsArpWindowsInstaller(entry)",
+                          'ReadArpString(entry, "DisplayName")', 'ReadArpString(entry, "DisplayVersion")',
+                          'ReadArpString(entry, "Publisher")', "if (!ClassifyPinnedArp(",
+                          "CheckPhase(PinnedArpFailurePhase(", "VerifyExclusiveUserUnmanaged(expectedProduct)",
+                          "if (expectedKey && classification == UninstallClass.NonTarget)")
+        msi = source[source.index("private static void VerifyExclusiveUserUnmanaged("):
+                     source.index("private static void VerifyUninstallRegistrations(")]
+        self.assert_order(msi, "CheckPhase(17)", "WindowsIdentity.GetCurrent()", "CheckPhase(18)",
+                          "QueryProductContext(productCode, null, 4, 0)",
+                          "machine.Result != MsiErrorNoMoreItems", "CheckPhase(19)",
+                          "CheckPhase(30)", 'QueryProductContext(productCode, "S-1-1-0", 3, 0)',
+                          "first.Result != MsiErrorSuccess", "CheckPhase(31)",
+                          "IsCurrentUserUnmanaged(", "CheckPhase(32)",
+                          'QueryProductContext(productCode, "S-1-1-0", 3, 1)',
+                          "IsExclusiveUserUnmanaged(", "second.Result == MsiErrorSuccess", "CheckPhase(33)")
+        self.assertEqual(msi.count("IsExclusiveUserUnmanaged("), 1)
+        query = source[source.index("private static ProductContext QueryProductContext("):
+                       source.index("private static bool IsCurrentUserUnmanaged(")]
+        self.assert_order(query, "MsiEnumProductsExW(", "CheckResult(result)",
+                          "result == MsiErrorSuccess", "return new ProductContext(result")
+        self.assertIn("if (second.Result == MsiErrorSuccess) { CheckPhase(33); }", msi)
+        self.assertIn("else if (second.Result == MsiErrorNoMoreItems) { CheckPhase(31); }", msi)
+
     def test_classifier_and_phase_contract(self):
         source = (INSTALLER / "SetupLauncher.cs").read_text(encoding="utf-8-sig")
         _registration_fragments(source)
@@ -645,6 +924,7 @@ class RegistrationClassificationTests(unittest.TestCase):
 
         source = (INSTALLER / "SetupLauncher.cs").read_text(encoding="utf-8-sig")
         enum, method = _registration_fragments(source)
+        pinned = _registration_pinned_fragments(source)
         temp = _registration_regular(Path(os.environ["RUNNER_TEMP"]), directory=True)
         windows = Path(os.environ["WINDIR"])
         self.assertEqual(str(windows).casefold(), os.environ["SystemRoot"].casefold())
@@ -654,8 +934,10 @@ class RegistrationClassificationTests(unittest.TestCase):
         program = work / "Classifier.cs"
         executable = work / "Classifier.exe"
         with program.open("x", encoding="utf-8", newline="\n") as stream:
-            stream.write("using System;\ninternal static class Harness\n{\n" + enum + "\n" + method
-                         + "\n" + _REGISTRATION_HARNESS + "\n}\n")
+            stream.write("using System;\ninternal static class Harness\n{\n" + _REGISTRATION_PINNED_CONSTANTS
+                         + "\n" + enum + "\n" + method + "\n" + "\n".join(pinned)
+                         + "\n" + _REGISTRATION_HARNESS.replace("    return 0;\n}", "    return PinnedCases();\n}")
+                         + "\n" + _REGISTRATION_PINNED_CASES + "\n}\n")
         env = {"SystemRoot": str(windows), "WINDIR": str(windows), "TEMP": str(work), "TMP": str(work)}
         compile_result = subprocess.run(
             [str(compiler), "/noconfig", "/nologo", "/target:exe", "/platform:x64", "/warnaserror+",

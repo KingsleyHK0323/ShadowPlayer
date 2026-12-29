@@ -795,5 +795,172 @@ class WindowsSeedTests(unittest.TestCase):
             # Do not include paths, account identities, environment values or state bytes.
             raise AssertionError("Windows synthetic profile stage=" + stage) from None
 
+    # OpenAI-Codex_ProfileRegressionAX: Exercise a fully redirected profile in
+    # a fresh isolated interpreter so shell-folder discovery has no prior cache.
+    def test_full_redirected_profile_in_fresh_interpreter(self):
+        import subprocess
+        import textwrap
+
+        stage = "guard"
+        try:
+            temp = Path(os.environ["RUNNER_TEMP"])
+            if not temp.is_absolute() or ".." in temp.parts or len(temp.anchor) != 3:
+                raise ValueError()
+            for path in (*reversed(temp.parents), temp):
+                info = path.lstat()
+                if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                        or getattr(info, "st_file_attributes", 0) & 0x400):
+                    raise ValueError()
+            self._win = reset._Windows()
+            if self._win.drive_type(temp.anchor) != 3:
+                raise ValueError()
+            source = Path(__file__).absolute().parents[3] / "src" / "python"
+            for path in (*reversed(source.parents), source):
+                info = path.lstat()
+                if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                        or getattr(info, "st_file_attributes", 0) & 0x400):
+                    raise ValueError()
+            system_root = os.environ["SystemRoot"]
+            if not Path(system_root).is_absolute():
+                raise ValueError()
+
+            stage = "fixture"
+            with tempfile.TemporaryDirectory(prefix="shadowplayer-full-profile-", dir=temp) as root:
+                self.root = Path(root)
+                self._own_fixture(self.root)
+                profile_root = self.root / "profile"
+                local = profile_root / "LocalAppData"
+                roaming = profile_root / "RoamingAppData"
+                temporary = profile_root / "Temp"
+                appdata = profile_root / "AppData"
+                state = local / "ShadowPlayer"
+                directories = (profile_root, local, roaming, temporary, appdata,
+                               appdata / "Local", appdata / "Roaming", state)
+                for path in directories:
+                    path.mkdir()
+                    self._own_fixture(path)
+                fixtures = {
+                    "notice-acceptance.json": b'{"version":"2026-12-16-r1"}',
+                    "app-preferences.json": (
+                        b'{"schema":"shadowplayer-app-preferences/1","storage_consent":false,'
+                        b'"update_check_permission":false}'
+                    ),
+                    "upgrade-reset-1.1.1.json": b'{"schema":"shadowplayer-upgrade-reset/1","version":"1.1.1"}',
+                }
+                for name, data in fixtures.items():
+                    path = state / name
+                    with path.open("xb") as stream:
+                        stream.write(data)
+                    self._own_fixture(path)
+
+                def unchanged():
+                    children = {
+                        self.root: {"profile"},
+                        profile_root: {"LocalAppData", "RoamingAppData", "Temp", "AppData"},
+                        local: {"ShadowPlayer"}, roaming: set(), temporary: set(),
+                        appdata: {"Local", "Roaming"}, appdata / "Local": set(),
+                        appdata / "Roaming": set(), state: set(fixtures),
+                    }
+                    for path, expected in children.items():
+                        info = path.lstat()
+                        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                                or getattr(info, "st_file_attributes", 0) & 0x400
+                                or {entry.name for entry in path.iterdir()} != expected):
+                            return False
+                    for name, data in fixtures.items():
+                        path = state / name
+                        info = path.lstat()
+                        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                                or getattr(info, "st_file_attributes", 0) & 0x400
+                                or info.st_nlink != 1 or path.read_bytes() != data):
+                            return False
+                    return True
+
+                def identities():
+                    result = {}
+                    for path in (self.root, *directories):
+                        handle = self._win.open_handle(path, True, write=False)
+                        try:
+                            result[path] = self._win.details(handle, True, True)
+                        finally:
+                            self._win.close(handle)
+                    for name in fixtures:
+                        path = state / name
+                        handle = self._win.open_handle(path, False, write=False)
+                        try:
+                            result[path] = self._win.details(handle, False, True, reset._file_limit(name))
+                        finally:
+                            self._win.close(handle)
+                    return result
+
+                original_ids = identities()
+                # No inherited Python settings, credentials, or real profile paths.
+                env = {"SystemRoot": system_root, "WINDIR": system_root,
+                       "USERPROFILE": str(profile_root), "HOME": str(profile_root),
+                       "LOCALAPPDATA": str(local), "APPDATA": str(roaming),
+                       "TEMP": str(temporary), "TMP": str(temporary)}
+                child = textwrap.dedent(r'''
+                    import os
+                    import sys
+                    from pathlib import Path
+
+                    stage = "import"
+                    try:
+                        sys.path.insert(0, sys.argv[1])
+                        from shadowplayer_worker.app import native_profile as native
+                        from shadowplayer_worker.app import upgrade_reset as reset
+
+                        stage = "startup"
+                        expected = Path(os.environ["LOCALAPPDATA"]) / "ShadowPlayer"
+                        directory, restricted = reset._startup_profile_directory()
+                        if directory != expected or restricted is not True:
+                            raise ValueError()
+                        stage = "check"
+                        profile = native.NativeProfile()
+                        try:
+                            first = profile.handle("profile_check", {})
+                            stage = "view"
+                            if (type(first) is not dict or set(first) != {
+                                    "reset", "accepted", "updates", "lang", "remember", "stamp"}
+                                    or first["reset"] is not False or first["accepted"] is not True
+                                    or first["updates"] is not False or first["remember"] is not False
+                                    or type(first["lang"]) is not int or first["lang"] != 0
+                                    or type(first["stamp"]) is not str or len(first["stamp"]) != 64
+                                    or any(c not in "0123456789abcdef" for c in first["stamp"])):
+                                raise ValueError()
+                            stage = "repeat"
+                            if profile.handle("profile_check", {}) != first:
+                                raise ValueError()
+                        finally:
+                            profile.close()
+                    except BaseException:
+                        sys.stdout.buffer.write(("PROFILE_SEED_V1:" + stage + "\n").encode("ascii"))
+                        sys.exit(1)
+                    sys.stdout.buffer.write(b"PROFILE_SEED_V1:ok\n")
+                ''')
+                stage = "child"
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", child, str(source)],
+                    cwd=profile_root, env=env, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
+                    creationflags=subprocess.CREATE_NO_WINDOW, timeout=45, check=False,
+                )
+                stage = "fixture-changed"
+                if not unchanged() or identities() != original_ids:
+                    raise ValueError()
+                stage = "child-response"
+                if result.stderr or len(result.stdout) > 64:
+                    raise ValueError()
+                allowed = ("import", "startup", "check", "view", "repeat")
+                for code in allowed:
+                    if result.returncode == 1 and result.stdout == ("PROFILE_SEED_V1:" + code + "\n").encode("ascii"):
+                        stage = "child-" + code
+                        raise ValueError()
+                if result.returncode != 0 or result.stdout != b"PROFILE_SEED_V1:ok\n":
+                    raise ValueError()
+        except Exception:
+            # Keep process output, paths, and account details out of test failures.
+            raise AssertionError("Windows synthetic profile stage=" + stage) from None
+
 if __name__ == "__main__":
     unittest.main()
