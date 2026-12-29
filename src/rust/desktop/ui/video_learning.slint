@@ -910,7 +910,21 @@ export component VideoLearning inherits Rectangle {
                 }
                 spacing: 10px;
                 VideoHeading { text: Desk.tx("Video learning", "Video learning", "影片學習", "影片學習", "视频学习"); }
-                VideoCopy { text: Desk.tx("View saved evidence or authorized clips. Review actions depend on available evidence.", "View saved evidence or authorised clips. Review actions depend on available evidence.", "可查看已儲存證據或已授權片段。審閱操作取決於可用證據。", "可檢視已儲存證據或已授權片段。檢視操作取決於可用證據。", "可查看已保存证据或已授权片段。审阅操作取决于可用证据。"); }
+                // OpenAI-Codex_VideoStateAU: Summarize the current clip and draft state.
+                VideoCopy {
+                    text: (root.section != 0 || !root.verified) ? Desk.tx("View saved evidence or authorized clips. Review actions depend on available evidence.", "View saved evidence or authorised clips. Review actions depend on available evidence.", "可查看已儲存證據或已授權片段。審閱操作取決於可用證據。", "可檢視已儲存證據或已授權片段。檢視操作取決於可用證據。", "可查看已保存证据或已授权片段。审阅操作取决于可用证据。")
+                        : root.batch-checking ? Desk.tx("Checking batch · Wait for the result.", "Checking batch · Wait for the result.", "正在檢查批次 · 請等候結果。", "正在檢查批次 · 請等候結果。", "正在检查批次 · 请等待结果。")
+                        : root.batch-paths != "" ? Desk.tx("Batch draft · Review paths before adding.", "Batch draft · Review paths before adding.", "批次草稿 · 新增前請檢閱路徑。", "批次草稿 · 新增前請檢視路徑。", "批次草稿 · 添加前请检查路径。")
+                        : (root.clip-index >= 0 && root.clip-index < root.clips.length) ? (
+                            (root.busy || root.review-pending || Desk.confirming) ? Desk.tx("Clip selected · Check the current status.", "Clip selected · Check the current status.", "已選片段 · 請查看目前狀態。", "已選片段 · 請查看目前狀態。", "已选片段 · 请查看当前状态。")
+                            : root.mask-draft ? Desk.tx("Mask draft · Add or clear it before continuing.", "Mask draft · Add or clear it before continuing.", "遮罩草稿 · 請先新增或清除。", "遮罩草稿 · 請先新增或清除。", "遮罩草稿 · 请先添加或清除。")
+                            : (root.region-authorized && !root.area-edited && !root.mask-draft && !root.review-pending && !Desk.confirming) ? Desk.tx("Clip selected · Current area confirmed.", "Clip selected · Current area confirmed.", "已選片段 · 目前範圍已確認。", "已選片段 · 目前範圍已確認。", "已选片段 · 当前范围已确认。")
+                            : (root.region-authorized && root.area-edited) ? Desk.tx("Clip selected · Review the changed area.", "Clip selected · Review the changed area.", "已選片段 · 請檢閱變更後的範圍。", "已選片段 · 請檢視變更後的範圍。", "已选片段 · 请查看更改后的范围。")
+                            : Desk.tx("Clip selected · Area not authorized.", "Clip selected · Area not authorised.", "已選片段 · 範圍尚未授權。", "已選片段 · 範圍尚未授權。", "已选片段 · 范围尚未授权。"))
+                        : root.clips.length > 0 ? Desk.tx("Select a clip to review its area.", "Select a clip to review its area.", "請選擇片段以檢閱範圍。", "請選擇片段以檢視範圍。", "请选择片段以查看范围。")
+                        : Desk.tx("Add a local clip to review its area.", "Add a local clip to review its area.", "請新增本機片段以檢閱範圍。", "請新增本機片段以檢視範圍。", "请添加本地片段以查看范围。");
+                    wrap: word-wrap;
+                }
                 HorizontalLayout {
                     spacing: 6px;
                     VideoButton {
@@ -1111,7 +1125,8 @@ export component VideoLearning inherits Rectangle {
                         }
                         VideoCopy { text: root.region-summary; }
                         VideoCopy {
-                            text: root.region-authorized
+                            // OpenAI-Codex_VideoStateAU: Draft changes require a fresh review.
+                            text: (root.mask-draft || (root.region-authorized && root.area-edited)) ? Desk.tx("Area or mask changes need review.", "Area or mask changes need review.", "範圍或遮罩已變更，請重新檢閱。", "範圍或遮罩已變更，請重新檢視。", "范围或遮罩已更改，请重新查看。") : root.region-authorized
                                 ? Desk.tx("Area authorized", "Area authorized", "區域已授權", "範圍已授權", "区域已授权")
                                 : Desk.tx("Area not authorized", "Area not authorized", "區域尚未授權", "範圍尚未授權", "区域尚未授权");
                         }

@@ -4,6 +4,8 @@ Maintained by OpenAI-Codex.
 
 ## Native candidate payload boundary
 
+For 1.1.1, require the three executables, `LICENSE`, `_internal/`, `ThirdPartyNotices/` and `VideoTools/` at the payload root. Check all nine `VideoTools/` files against the manifest and verify the Windows build information and pinned source identity before packaging. The [bundle guide](../README.md) lists the required files. <!-- OpenAI-Codex_docs_as -->
+
 The 1.1.1 candidate installer must include the native ShadowPlayer.exe, ShadowPlayerEngine.exe and ShadowPlayerPractice.exe alongside _internal, LICENSE and ThirdPartyNotices. The native technical notice is ThirdPartyNotices/shadowplayer-native-notices.txt. The package and installed checks must verify the native desktop and engine identities. The desktop starts the fixed sibling engine on demand. The published 1.1.0 installers do not contain this candidate layout. Hosted validation remains pending. <!-- OpenAI-Codex_native111_packdocs -->
 
 ## Snapshot 1.1.1 candidate inputs

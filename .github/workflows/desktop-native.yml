@@ -473,6 +473,8 @@ jobs:
                    "language-focus", "unexpected-review-action", "review-not-open",
                    "review-language-unchanged", "control-focus", "annotation-focus",
                    "form-language-unchanged",
+                   # OpenAI-Codex_AnnotationCodesAU
+                   "annotation-scale", "annotation-size", "annotation-snapshot", "annotation-visible",
                    # OpenAI-Codex_ShortCodesAM
                    "short-area", "short-draft-resize", "short-files-action",
                    "short-files-backup", "short-files-close", "short-files-destination",
@@ -577,6 +579,8 @@ jobs:
                    "language-focus", "unexpected-review-action", "review-not-open",
                    "review-language-unchanged", "control-focus", "annotation-focus",
                    "form-language-unchanged",
+                   # OpenAI-Codex_AnnotationCodesAU
+                   "annotation-scale", "annotation-size", "annotation-snapshot", "annotation-visible",
                    # OpenAI-Codex_ShortCodesAM
                    "short-area", "short-draft-resize", "short-files-action",
                    "short-files-backup", "short-files-close", "short-files-destination",

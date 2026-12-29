@@ -4,6 +4,8 @@ Snapshot 1.1.1 is an unpublished source-development candidate. Its goal is fresh
 
 ## Snapshot 1.1.1 candidate payload
 
+The 1.1.1 candidate payload root must contain exactly seven entries, namely `ShadowPlayer.exe`, `ShadowPlayerEngine.exe`, `ShadowPlayerPractice.exe`, `LICENSE`, `_internal/`, `ThirdPartyNotices/` and `VideoTools/`. The nine required files in `VideoTools/` are `ffmpeg.exe`, `ffprobe.exe`, `build-info.json`, `source/ffmpeg-8.0.4.tar.xz`, `source/ffmpeg-8.0.4.tar.xz.asc`, `source/release-key.asc`, `source/COPYING.LGPLv2.1`, `source/LICENSE.md` and `source/CREDITS`. Verify the file SHA-256 values, Windows platform, build information and pinned source identity before packaging. <!-- OpenAI-Codex_docs_as -->
+
 The unpublished candidate stages the native Rust and Slint desktop as ShadowPlayer.exe, the Python engine as ShadowPlayerEngine.exe, and the Practice helper as ShadowPlayerPractice.exe. The desktop starts the fixed sibling engine on demand through local pipes. The engine does not open the former Tk interface. The payload also includes _internal, LICENSE and ThirdPartyNotices, including shadowplayer-native-notices.txt.
 
 The hosted build must stage the verified native desktop and generated notices using their recorded SHA-256 values. Package and installed checks must verify all three executable identities and the notice. Published Snapshot 1.1.0 remains fresh-install only. Candidate upgrade and full acceptance checks are pending. The 1.1.0 payload and historical entry behavior below describe the published baseline. <!-- OpenAI-Codex_native111_packdocs -->

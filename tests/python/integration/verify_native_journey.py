@@ -21,6 +21,7 @@ from pathlib import Path
 import platform
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -221,6 +222,86 @@ def child_environment(env, home, system):
         child.update(LANG="C.UTF-8", LC_ALL="C.UTF-8")
     return child
 
+
+# OpenAI-Codex_JourneyBusAU: The GUI receives only this private hosted session bus.
+@contextmanager
+def private_journey_bus(work, child_env, system, deadline):
+    """Yield GUI-only environment; the headless engine keeps its original environment."""
+    within_budget(deadline)
+    environment = dict(child_env)
+    if system == "win32":
+        yield environment
+        return
+    qa.require(system == "linux", "journey_bus_platform")
+    qa.require("DBUS_SESSION_BUS_ADDRESS" not in environment, "journey_bus_environment")
+    qa.regular_path(work, directory=True)
+    info = work.lstat()
+    qa.require(info.st_uid == os.getuid() and not info.st_mode & 0o077, "journey_bus_owner")
+    private = work / "journey-bus"
+    address_path = private / "bus"
+    config = private / "session.conf"
+    # Exclude XML and D-Bus address metacharacters, and respect Linux sun_path.
+    qa.require(re.fullmatch(r"/[A-Za-z0-9_./-]+", str(address_path)) is not None
+               and len(os.fsencode(address_path)) <= 107, "journey_bus_path")
+    qa.require(not os.path.lexists(private), "journey_bus_exists")
+    owned_directory(private, system)
+    qa.regular_path(private, directory=True)
+    info = private.lstat()
+    qa.require(info.st_uid == os.getuid() and not info.st_mode & 0o077, "journey_bus_owner")
+    daemon = qa.regular_path(Path("/usr/bin/dbus-daemon"))
+    info = daemon.lstat()
+    qa.require(info.st_uid == 0 and not info.st_mode & 0o022
+               and bool(info.st_mode & 0o111), "journey_bus_daemon")
+    # No includes, service directories, TCP listeners or host bus addresses.
+    config_text = (
+        '<busconfig><type>session</type>'
+        f'<listen>unix:path={address_path}</listen><auth>EXTERNAL</auth>'
+        '<policy context="default"><deny user="*"/>'
+        f'<allow user="{os.getuid()}"/>'
+        '<allow own="*"/><allow send_destination="*"/>'
+        '<allow receive_sender="*"/></policy></busconfig>\n'
+    )
+    fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(config_text.encode("ascii"))
+    qa.regular_path(config)
+    qa.require(not os.path.lexists(address_path), "journey_bus_exists")
+    within_budget(deadline)
+    try:
+        process = subprocess.Popen(
+            [str(daemon), "--nofork", "--nopidfile", "--nosyslog", "--config-file=" + str(config)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env={"LANG": "C", "LC_ALL": "C"}, cwd=private, shell=False, close_fds=True)
+    except OSError:
+        raise qa.Failure("journey_bus_start") from None
+    try:
+        ready_by = min(deadline, time.monotonic() + 5)
+        while True:
+            qa.require(process.poll() is None and time.monotonic() < ready_by, "journey_bus_start")
+            try:
+                info = address_path.lstat()
+            except FileNotFoundError:
+                time.sleep(0.02)
+                continue
+            qa.require(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid(), "journey_bus_socket")
+            break
+        environment["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(address_path)
+        yield environment
+    finally:
+        # Only this foreground child is terminated and reaped, even on failure.
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                raise qa.Failure("journey_bus_cleanup") from None
 
 def file_copy_or_hash(source, deadline, destination=None, *, expected=None):
     """Hash a bounded regular file, optionally copying into a new sandbox file."""
@@ -889,7 +970,10 @@ def verify_hosted_media(executable, bundle, home, child_env, env, system, deadli
     """Prepare the fixed fixture, exercise the hosted UI, and verify its persisted result."""
     journey = sys.modules[__name__]
     with diagnostic_phase("video_prepare"):
-        evidence = media.prepare_media(executable, bundle, home, child_env, env, system, deadline, journey)
+        # OpenAI-Codex_JourneyBusAU: Media tools do not need the GUI session bus.
+        media_env = dict(child_env)
+        media_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        evidence = media.prepare_media(executable, bundle, home, media_env, env, system, deadline, journey)
     with diagnostic_phase("video"):
         run_phase(probe, "video", studio_environment(child_env, system), system, deadline)
     with diagnostic_phase("video_verify"):
@@ -965,24 +1049,25 @@ def verify(executable):
         verify_engine_profile(sandbox_engine, child_env, system, deadline)
         qa.require(tree_manifest(home, deadline) == home_before, "profile_engine_modified")
         qa.require(not os.path.lexists(archive), "archive_exists")
-    with diagnostic_phase("teach"):
-        run_phase(sandbox_probe, "teach", child_env, system, deadline)
-    with diagnostic_phase("archive"):
-        archive_hash = archive_digest(archive)
-    with diagnostic_phase("replay"):
-        run_phase(sandbox_probe, "replay", child_env, system, deadline)
-    with diagnostic_phase("archive"):
-        require_archive_unchanged(archive, archive_hash)
-    with diagnostic_phase("studio"):
-        verify_hosted_studio(home, child_env, system, deadline, sandbox_probe, archive_hash)
-    with diagnostic_phase("video"):
-        evidence = verify_hosted_media(executable, bundle, home, child_env, env, system, deadline, sandbox_probe)
-    with diagnostic_phase("video_cold"):
-        verify_hosted_cold(bundle, home, env, system, deadline, evidence, engine_hash)
-    with diagnostic_phase("editor"):
-        verify_hosted_editor(home, child_env, system, deadline, sandbox_probe)
-    with diagnostic_phase("archive"):
-        require_archive_unchanged(archive, archive_hash)
+    with private_journey_bus(work, child_env, system, deadline) as journey_env:
+        with diagnostic_phase("teach"):
+            run_phase(sandbox_probe, "teach", journey_env, system, deadline)
+        with diagnostic_phase("archive"):
+            archive_hash = archive_digest(archive)
+        with diagnostic_phase("replay"):
+            run_phase(sandbox_probe, "replay", journey_env, system, deadline)
+        with diagnostic_phase("archive"):
+            require_archive_unchanged(archive, archive_hash)
+        with diagnostic_phase("studio"):
+            verify_hosted_studio(home, journey_env, system, deadline, sandbox_probe, archive_hash)
+        with diagnostic_phase("video"):
+            evidence = verify_hosted_media(executable, bundle, home, journey_env, env, system, deadline, sandbox_probe)
+        with diagnostic_phase("video_cold"):
+            verify_hosted_cold(bundle, home, env, system, deadline, evidence, engine_hash)
+        with diagnostic_phase("editor"):
+            verify_hosted_editor(home, journey_env, system, deadline, sandbox_probe)
+        with diagnostic_phase("archive"):
+            require_archive_unchanged(archive, archive_hash)
     with diagnostic_phase("final"):
         qa.require(file_copy_or_hash(executable, deadline) == original_main
                    and file_copy_or_hash(engine, deadline) == engine_hash

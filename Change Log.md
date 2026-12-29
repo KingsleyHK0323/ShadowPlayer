@@ -2,6 +2,10 @@
 
 ## Snapshot 1.1.1 — Unpublished candidate guidance
 
+- Include VideoTools/ in the Windows candidate payload boundary and require its nine files, SHA-256 values, platform, build information and source identity to be checked before packaging. <!-- OpenAI-Codex_docs_au -->
+
+- Summarize Clips batch drafts, the selected clip, area authorization and draft masks in narrow windows. Require fresh review for area or mask edits. Isolate the Linux hosted installed Teach probe on a private D-Bus session and retain strict stderr checks. Focus failure categories are diagnostic. <!-- OpenAI-Codex_docs_as -->
+
 - Adjust synthetic path strings and Linux temporary-home fixtures. Distinguish cancelled or expired cache reviews from unverified replies after final confirmation, which block further video operations for the selected game in this session and revoke temporary analysis authority. A restoration status alone cannot authorize another removal. <!-- OpenAI-Codex_docs_as -->
 
 - Keep the complete About Slint widget at a readable width as the window grows, with the version and attribution labels retained. <!-- OpenAI-Codex_docs_as -->

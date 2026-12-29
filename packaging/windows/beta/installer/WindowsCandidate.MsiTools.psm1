@@ -252,18 +252,43 @@ function Assert-PayloadMatchesManifest {
     $entries = @($Manifest.Data.files)
     if ($physical.Count -ne $entries.Count) { throw 'Payload file count does not exactly match the external manifest.' }
     $rootEntries = @(Get-ChildItem -LiteralPath $root -Force)
-    $expectedRootEntries = @('ShadowPlayer.exe','ShadowPlayerEngine.exe','ShadowPlayerPractice.exe','LICENSE','_internal','ThirdPartyNotices')
-    if ($rootEntries.Count -ne $expectedRootEntries.Count) { throw 'Payload root must contain exactly the three executables, LICENSE, _internal, and ThirdPartyNotices.' }
+    $expectedRootEntries = @('ShadowPlayer.exe','ShadowPlayerEngine.exe','ShadowPlayerPractice.exe','LICENSE','_internal','ThirdPartyNotices','VideoTools')
+    if ($rootEntries.Count -ne $expectedRootEntries.Count) { throw 'Payload root must contain exactly the three executables, LICENSE, _internal, ThirdPartyNotices, and VideoTools.' }
     foreach ($requiredName in $expectedRootEntries) {
         if (-not (@($rootEntries | Where-Object { $_.Name -ceq $requiredName }).Count -eq 1)) { throw "Required payload root entry is missing or has incorrect casing: $requiredName" }
     }
-    foreach ($expectedType in @(@('ShadowPlayer.exe','File'),@('ShadowPlayerEngine.exe','File'),@('ShadowPlayerPractice.exe','File'),@('LICENSE','File'),@('_internal','Directory'),@('ThirdPartyNotices','Directory'))) {
+    foreach ($expectedType in @(@('ShadowPlayer.exe','File'),@('ShadowPlayerEngine.exe','File'),@('ShadowPlayerPractice.exe','File'),@('LICENSE','File'),@('_internal','Directory'),@('ThirdPartyNotices','Directory'),@('VideoTools','Directory'))) {
         $item = Get-Item -LiteralPath (Join-Path $root $expectedType[0]) -Force
         if ($expectedType[1] -eq 'File' -and $item.PSIsContainer) { throw "Payload root entry must be a file: $($expectedType[0])" }
         if ($expectedType[1] -eq 'Directory' -and -not $item.PSIsContainer) { throw "Payload root entry must be a directory: $($expectedType[0])" }
     }
     if (-not (@($entries | Where-Object { $_.path -cmatch '^_internal/' }).Count -gt 0)) { throw '_internal must contain at least one payload file.' }
     if (-not (@($entries | Where-Object { $_.path -cmatch '^ThirdPartyNotices/' }).Count -gt 0)) { throw 'ThirdPartyNotices must contain at least one payload file.' }
+    # OpenAI-Codex_VideoManifestAU: constrain only the VideoTools directory tree.
+    $expectedDirectories = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $entries) {
+        $parent = [string]$entry['path']
+        if (-not $parent.StartsWith('VideoTools/', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        while (($separator = $parent.LastIndexOf('/')) -ge 0) {
+            $parent = $parent.Substring(0, $separator)
+            [void]$expectedDirectories.Add($parent)
+        }
+    }
+    $seenDirectories = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    if (-not $expectedDirectories.Contains('VideoTools')) { throw 'VideoTools is missing from the manifest.' }
+    [void]$seenDirectories.Add('VideoTools')
+    $directories = [Collections.Generic.Stack[string]]::new()
+    $directories.Push((Join-Path $root 'VideoTools'))
+    while ($directories.Count -gt 0) {
+        $directory = $directories.Pop()
+        foreach ($child in [IO.Directory]::EnumerateDirectories($directory)) {
+            if (([IO.File]::GetAttributes($child) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Payload directories must not be reparse points.' }
+            $relative = $child.Substring($root.Length).TrimStart([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar).Replace('\','/')
+            if (-not $expectedDirectories.Contains($relative) -or -not $seenDirectories.Add($relative)) { throw 'VideoTools contains an unlisted or incorrectly cased directory.' }
+            $directories.Push($child)
+        }
+    }
+    if ($seenDirectories.Count -ne $expectedDirectories.Count) { throw 'VideoTools manifest directories are missing.' }
     # OpenAI-Codex_SourceCode03: only the native notice has a larger dedicated limit.
     $nativeNotices = @($entries | Where-Object { $_.path -ceq 'ThirdPartyNotices/shadowplayer-native-notices.txt' })
     if ($nativeNotices.Count -ne 1 -or [long]$nativeNotices[0].size -lt 1 -or [long]$nativeNotices[0].size -gt 33554432) {
@@ -278,6 +303,7 @@ function Assert-PayloadMatchesManifest {
         $installRelative = [string]$entry.path
         if ($installRelative.Length + 75 -gt 240) { throw "Installed path exceeds the conservative Windows path limit: $installRelative" }
     }
+    Assert-VideoToolsPayloadRecords -Entries $entries -BuildInfoPath (Join-Path $root 'VideoTools\build-info.json')
     return $physical
 }
 
@@ -295,13 +321,33 @@ function Assert-VideoToolsPayloadRecords {
     )
     $records = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     foreach ($entry in $Entries) {
-        $path = [string]$entry.Path
+        # OpenAI-Codex_VideoManifestAU: normalize manifest dictionaries and installed MSI objects here.
+        if ($entry -is [System.Collections.IDictionary]) {
+            $keys = @($entry.Keys)
+            if (@('path','size','sha256' | Where-Object { $keys -cnotcontains $_ }).Count -ne 0) {
+                throw 'The video tools payload contains an invalid record shape.'
+            }
+            $pathValue = $entry['path']
+            $sizeValue = $entry['size']
+            $hashValue = $entry['sha256']
+        } else {
+            $properties = @($entry.PSObject.Properties.Name)
+            if (@('Path','Size','Sha256' | Where-Object { $properties -cnotcontains $_ }).Count -ne 0) {
+                throw 'The video tools payload contains an invalid record shape.'
+            }
+            $pathValue = $entry.Path
+            $sizeValue = $entry.Size
+            $hashValue = $entry.Sha256
+        }
+        if ($pathValue -isnot [string]) { throw 'The video tools payload contains an invalid path.' }
+        $path = [string]$pathValue
         if (-not $path.StartsWith('VideoTools/', [StringComparison]::OrdinalIgnoreCase)) { continue }
         if ($required -cnotcontains $path -or $records.ContainsKey($path) -or
-            [string]$entry.Sha256 -cnotmatch '^[0-9a-f]{64}$' -or [long]$entry.Size -le 0) {
+            $hashValue -isnot [string] -or $hashValue -cnotmatch '^[0-9a-f]{64}$' -or
+            ($sizeValue -isnot [int] -and $sizeValue -isnot [long]) -or [long]$sizeValue -le 0) {
             throw 'The video tools payload contains an unexpected or invalid record.'
         }
-        $records.Add($path, $entry)
+        $records.Add($path, [pscustomobject]@{ Path = $path; Size = [long]$sizeValue; Sha256 = [string]$hashValue })
     }
     if ($records.Count -ne $required.Count -or
         [string]$records['VideoTools/source/ffmpeg-8.0.4.tar.xz'].Sha256 -cne '4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a') {

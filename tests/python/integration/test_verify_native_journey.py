@@ -6,8 +6,8 @@
 # OpenAI-Codex_editor_wire_v
 # OpenAI-Codex_JourneySignalAK
 
-from contextlib import ExitStack, nullcontext, redirect_stderr
-from pathlib import Path, PureWindowsPath
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 import hashlib
 import io
@@ -19,7 +19,7 @@ import json
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import zipfile
 
 if __package__:
@@ -83,7 +83,126 @@ def write_archive(path, version=4, value=1):
         archive.writestr("samples.json", json.dumps([value]))
 
 
+# OpenAI-Codex_JourneyBusTestsAU: Model filesystem and process evidence without a bus.
+@contextmanager
+def fake_private_bus(*, socket_mode=0o140700):
+    class BusPath(PurePosixPath):
+        def lstat(self):
+            if self == BusPath("/usr/bin/dbus-daemon"):
+                return SimpleNamespace(st_uid=0, st_mode=0o100755)
+            if self.name == "bus":
+                return SimpleNamespace(st_uid=1000, st_mode=socket_mode)
+            return SimpleNamespace(st_uid=1000, st_mode=0o40700)
+
+    process = MagicMock()
+    process.poll.return_value = None
+    process.wait.return_value = 0
+    stream = MagicMock()
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(journey.qa, "regular_path", side_effect=lambda path, **_:
+            BusPath("/usr/bin/dbus-daemon") if path == Path("/usr/bin/dbus-daemon") else path))
+        stack.enter_context(patch.object(journey, "owned_directory"))
+        stack.enter_context(patch.object(journey.os, "getuid", return_value=1000, create=True))
+        stack.enter_context(patch.object(journey.os, "O_NOFOLLOW", 0x100, create=True))
+        stack.enter_context(patch.object(journey.os.path, "lexists", return_value=False))
+        opened = stack.enter_context(patch.object(journey.os, "open", return_value=42))
+        stack.enter_context(patch.object(journey.os, "fdopen", return_value=stream))
+        start = stack.enter_context(patch.object(journey.subprocess, "Popen", return_value=process))
+        yield SimpleNamespace(work=BusPath("/synthetic/work"), process=process,
+                              start=start, opened=opened, stream=stream)
+
+
 class NativeJourneyVerifierTests(unittest.TestCase):
+    def test_private_bus_windows_does_not_start_or_mutate(self):
+        original = {"SystemRoot": r"C:\Windows"}
+        with patch.object(journey.subprocess, "Popen") as start:
+            with journey.private_journey_bus(PureWindowsPath(r"C:\synthetic"), original,
+                                             "win32", time.monotonic() + 30) as result:
+                self.assertEqual(result, original)
+                self.assertIsNot(result, original)
+            start.assert_not_called()
+
+    def test_private_bus_linux_is_scoped_and_does_not_inherit_host(self):
+        original = {"DISPLAY": ":99", "HOME": "/synthetic/home"}
+        with fake_private_bus() as fake:
+            with journey.private_journey_bus(fake.work, original, "linux", time.monotonic() + 30) as result:
+                self.assertEqual(result["DBUS_SESSION_BUS_ADDRESS"],
+                                 "unix:path=/synthetic/work/journey-bus/bus")
+                self.assertEqual({k: v for k, v in result.items() if k != "DBUS_SESSION_BUS_ADDRESS"}, original)
+                self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", original)
+                args, kwargs = fake.start.call_args
+                self.assertEqual(args[0], ["/usr/bin/dbus-daemon", "--nofork", "--nopidfile",
+                    "--nosyslog", "--config-file=/synthetic/work/journey-bus/session.conf"])
+                self.assertEqual(kwargs["env"], {"LANG": "C", "LC_ALL": "C"})
+                self.assertFalse(kwargs["shell"])
+                config = fake.stream.__enter__.return_value.write.call_args.args[0].decode("ascii")
+                self.assertIn("<listen>unix:path=/synthetic/work/journey-bus/bus</listen>", config)
+                for forbidden in ("<include", "<servicedir", "tcp:", "abstract:"):
+                    self.assertNotIn(forbidden, config)
+                self.assertTrue(fake.opened.call_args.args[1] & os.O_EXCL)
+                self.assertTrue(fake.opened.call_args.args[1] & journey.os.O_NOFOLLOW)
+            fake.process.terminate.assert_called_once()
+            fake.process.wait.assert_called_once_with(timeout=2)
+
+    def test_private_bus_rejects_host_address_and_unsafe_paths(self):
+        with fake_private_bus() as fake:
+            for work, env, system in (
+                (fake.work, {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/host/bus"}, "linux"),
+                (fake.work / "bad&path", {}, "linux"),
+                (fake.work, {}, "other"),
+            ):
+                with self.subTest(system=system, work=work), self.assertRaises(journey.qa.Failure):
+                    with journey.private_journey_bus(work, env, system, time.monotonic() + 30):
+                        self.fail("An unapproved bus was accepted")
+            fake.start.assert_not_called()
+
+    def test_private_bus_start_failure_and_expiry(self):
+        with fake_private_bus() as fake:
+            fake.start.side_effect = OSError("synthetic")
+            with self.assertRaises(journey.qa.Failure) as error:
+                with journey.private_journey_bus(fake.work, {}, "linux", time.monotonic() + 30):
+                    self.fail("A failed daemon was accepted")
+            self.assertEqual(error.exception.code, "journey_bus_start")
+        with fake_private_bus() as fake:
+            with self.assertRaises(journey.qa.Failure):
+                with journey.private_journey_bus(fake.work, {}, "linux", time.monotonic() - 1):
+                    self.fail("An expired request was accepted")
+            fake.start.assert_not_called()
+        with fake_private_bus() as fake:
+            with patch.object(journey.time, "monotonic", side_effect=[0, 0, 0, 6]):
+                with self.assertRaises(journey.qa.Failure) as error:
+                    with journey.private_journey_bus(fake.work, {}, "linux", 10):
+                        self.fail("An expired startup was accepted")
+            self.assertEqual(error.exception.code, "journey_bus_start")
+            fake.process.terminate.assert_called_once()
+            fake.process.wait.assert_called_once_with(timeout=2)
+
+    def test_private_bus_invalid_socket_and_exception_reap_daemon(self):
+        with fake_private_bus(socket_mode=0o100600) as fake:
+            with self.assertRaises(journey.qa.Failure) as error:
+                with journey.private_journey_bus(fake.work, {}, "linux", time.monotonic() + 30):
+                    self.fail("A non-socket was accepted")
+            self.assertEqual(error.exception.code, "journey_bus_socket")
+            fake.process.terminate.assert_called_once()
+            fake.process.wait.assert_called_once_with(timeout=2)
+        with fake_private_bus() as fake:
+            fake.process.wait.side_effect = [journey.subprocess.TimeoutExpired("synthetic", 2), 0]
+            with self.assertRaisesRegex(RuntimeError, "synthetic"):
+                with journey.private_journey_bus(fake.work, {}, "linux", time.monotonic() + 30):
+                    raise RuntimeError("synthetic")
+            fake.process.terminate.assert_called_once()
+            fake.process.kill.assert_called_once()
+            self.assertEqual(fake.process.wait.call_count, 2)
+
+    def test_private_bus_never_makes_stderr_acceptable(self):
+        for line in (b"Error watching for xdg desktop settings: synthetic\n",
+                     b"dbus-daemon[123]: synthetic\n", b"unrecognized synthetic\n"):
+            child = FakeEngine([journey.EVIDENCE["teach"] + b"\n", b""], stderr_seen=True)
+            child.stderr_category = journey.output_category(line)
+            with self.subTest(category=child.stderr_category), self.assertRaises(journey.qa.Failure) as error:
+                journey.run_phase(None, "teach", {}, "linux", time.monotonic() + 30, lambda *_: child)
+            self.assertEqual(error.exception.code, "journey_output_teach_stderr_" + child.stderr_category)
+
     def test_only_hosted_source_code_jobs_are_accepted(self):
         for system in ("win32", "linux"):
             self.assertEqual(journey.qa.approved_environment(hosted(system), system, "AMD64"), "a" * 40)
@@ -954,14 +1073,15 @@ class NativeJourneyVerifierTests(unittest.TestCase):
     def test_video_preparation_phase_and_verification_are_ordered(self):
         executable, bundle, home, probe = (Path("/synthetic") / name for name in
                                            ("app", "bundle", "home", "probe"))
-        child_env, env = {"HOME": "synthetic"}, {"GITHUB_WORKSPACE": "synthetic"}
+        child_env, env = {"HOME": "synthetic", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/synthetic/bus"}, {"GITHUB_WORKSPACE": "synthetic"}
         deadline = time.monotonic() + 30
         evidence = object()
         calls = []
 
         def prepare(*args):
             calls.append("prepare")
-            self.assertEqual(args, (executable, bundle, home, child_env, env, "linux", deadline, journey))
+            media_env = {"HOME": "synthetic"}
+            self.assertEqual(args, (executable, bundle, home, media_env, env, "linux", deadline, journey))
             return evidence
 
         def phase(*args):
@@ -977,6 +1097,7 @@ class NativeJourneyVerifierTests(unittest.TestCase):
                 patch.object(journey, "run_phase", side_effect=phase), \
                 patch.object(journey.media, "verify_media", side_effect=verify):
             self.assertIs(journey.verify_hosted_media(executable, bundle, home, child_env, env, "linux", deadline, probe), evidence)
+        self.assertEqual(child_env, {"HOME": "synthetic", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/synthetic/bus"})
         self.assertEqual(calls, ["prepare", "phase", "verify"])
 
         with patch.object(journey.media, "prepare_media", return_value=evidence), \
@@ -1047,24 +1168,43 @@ class NativeJourneyVerifierTests(unittest.TestCase):
             stub(journey.tempfile, "mkdtemp", return_value="synthetic/shadowplayer-journey-test")
             stub(journey, "owned_directory")
             stub(journey, "tree_manifest", return_value={})
-            stub(journey, "child_environment", return_value={})
+            base_env = {"HOME": "synthetic"}
+            gui_env = dict(base_env, DBUS_SESSION_BUS_ADDRESS="unix:path=/synthetic/bus")
+            stub(journey, "child_environment", return_value=base_env)
+            bus = stub(journey, "private_journey_bus", return_value=nullcontext(gui_env))
             stub(journey, "archive_digest", return_value="c" * 64)
             stub(journey, "require_archive_unchanged")
             stub(journey, "verify_hosted_windows_profile")
             stub(journey, "verify_engine_profile")
             stub(journey.os.path, "lexists", return_value=False)
-            stub(journey, "run_phase", side_effect=lambda probe, phase, *args: events.append(phase))
-            stub(journey, "verify_hosted_studio", side_effect=lambda *args: events.append("studio"))
+            def phase(probe, name, child_env, *args):
+                self.assertEqual(child_env, gui_env)
+                events.append(name)
+
+            stub(journey, "run_phase", side_effect=phase)
+            def studio(home, child_env, *args):
+                self.assertEqual(child_env, gui_env)
+                events.append("studio")
+
+            stub(journey, "verify_hosted_studio", side_effect=studio)
 
             def video(*args):
+                self.assertEqual(args[3], gui_env)
                 events.append("video")
                 return evidence
 
             stub(journey, "verify_hosted_media", side_effect=video)
             cold = stub(journey, "verify_hosted_cold", side_effect=lambda *args: events.append("cold"))
-            editor = stub(journey, "verify_hosted_editor", side_effect=lambda *args: events.append("editor"))
+            def edit(home, child_env, *args):
+                self.assertEqual(child_env, gui_env)
+                events.append("editor")
+
+            editor = stub(journey, "verify_hosted_editor", side_effect=edit)
             journey.verify(Path("synthetic/app"))
             self.assertEqual(events, ["teach", "replay", "studio", "video", "cold", "editor"])
+            bus.assert_called_once()
+            self.assertEqual(bus.call_args.args[1], base_env)
+            self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", base_env)
             self.assertIs(cold.call_args.args[-2], evidence)
             self.assertEqual(cold.call_args.args[-1], receipt)
             events.clear()

@@ -1052,6 +1052,60 @@ class NoticeStagingTests(unittest.TestCase):
 
 
 class VideoToolsPayloadTests(unittest.TestCase):
+    # OpenAI-Codex_VideoManifestTestsAU: inspect the installed PowerShell contract without running scripts.
+    def test_installer_video_records_match_shared_evidence_and_rejection_guards(self):
+        module = (BETA_DIR / "installer" / "WindowsCandidate.MsiTools.psm1").read_text(encoding="utf-8-sig")
+        body = module.split("function Assert-VideoToolsPayloadRecords {", 1)[1].split("\nfunction ", 1)[0]
+        required = re.search(r"(?s)\$required\s*=\s*@\((.*?)\)", body)
+        self.assertIsNotNone(required)
+        records = re.findall(r"'([^']+)'", required.group(1))
+        tools = stage_bundle.video_tools
+        expected = ["VideoTools/ffmpeg.exe", "VideoTools/ffprobe.exe", "VideoTools/build-info.json"]
+        expected.extend("VideoTools/source/" + name for name in tools.EVIDENCE)
+        self.assertEqual(len(expected), 9)
+        self.assertCountEqual(records, expected)
+        self.assertIn(tools.SOURCE_SHA256, body)
+        # The caller must supply the actual build-info file after validating the manifest records.
+        self.assertIn("Assert-VideoToolsPayloadRecords -Entries $entries -BuildInfoPath", module)
+        for guard in (
+            "$required -cnotcontains $path", "$records.ContainsKey($path)",
+            "$records.Count -ne $required.Count", "throw 'The video tools payload contains",
+            "Assert-NoReparseAncestors -Path $BuildInfoPath", "Get-Sha256Hex -Path $BuildInfoPath",
+            "$info.source_sha256", "$info.source_modified", "$info.build.platform",
+            "$info.binary_sha256[$name]", "throw 'The video tools binary identity",
+        ):
+            with self.subTest(guard=guard):
+                self.assertIn(guard, body)
+
+
+    # OpenAI-Codex_VideoManifestTestsAU: verify both supported record representations structurally.
+    def test_installer_video_records_normalize_manifest_and_msi_entries(self):
+        module = (BETA_DIR / "installer" / "WindowsCandidate.MsiTools.psm1").read_text(encoding="utf-8-sig")
+        body = module.split("function Assert-VideoToolsPayloadRecords {", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn("[object[]]$Entries", body)
+        self.assertIn("foreach ($entry in $Entries)", body)
+        branch = body.split("if ($entry -is [System.Collections.IDictionary]) {", 1)[1]
+        manifest, msi = branch.split("} else {", 1)
+        msi, common = msi.split("if ($pathValue -isnot [string])", 1)
+        for field, variable in (("path", "pathValue"), ("size", "sizeValue"), ("sha256", "hashValue")):
+            with self.subTest(field=field):
+                self.assertIn("$" + variable + f" = $entry['{field}']", manifest)
+                property_name = "Sha256" if field == "sha256" else field.title()
+                self.assertIn("$" + variable + " = $entry." + property_name, msi)
+        self.assertIn("$keys = @($entry.Keys)", manifest)
+        self.assertIn("$properties = @($entry.PSObject.Properties.Name)", msi)
+        self.assertIn("throw 'The video tools payload contains an invalid record shape.'", manifest)
+        self.assertIn("throw 'The video tools payload contains an invalid record shape.'", msi)
+        for guard in ("$pathValue -isnot [string]", "$hashValue -isnot [string]",
+                      "$sizeValue -isnot [int] -and $sizeValue -isnot [long]",
+                      "[long]$sizeValue -le 0", "$required -cnotcontains $path",
+                      "$records.ContainsKey($path)"):
+            with self.subTest(guard=guard):
+                self.assertIn(guard, branch)
+        self.assertIn("throw 'The video tools payload contains an unexpected or invalid record.'", common)
+        self.assertIn("Path = $path; Size = [long]$sizeValue; Sha256 = [string]$hashValue", common)
+
+
     def test_stage_rejects_shared_verifier_failure(self):
         with tempfile.TemporaryDirectory() as temporary:
             runner = Path(temporary).resolve(strict=True) / "runner"
@@ -1113,6 +1167,55 @@ class ManifestTests(unittest.TestCase):
         self.addCleanup(verify.stop)
         source_pin.start()
         self.addCleanup(source_pin.stop)
+
+    # OpenAI-Codex_VideoManifestTestsAU: compare installer declarations with a validated Python payload.
+    def test_installer_root_types_match_validated_python_payload(self):
+        module = (BETA_DIR / "installer" / "WindowsCandidate.MsiTools.psm1").read_text(encoding="utf-8-sig")
+        body = module.split("function Assert-PayloadMatchesManifest {", 1)[1].split("\nfunction ", 1)[0]
+        names = re.search(r"(?m)^\s*\$expectedRootEntries\s*=\s*@\(([^)]*)\)", body)
+        types = re.search(r"(?s)foreach \(\$expectedType in @\((.*?)\)\)\s*\{\s*\$item\s*=", body)
+        self.assertIsNotNone(names)
+        self.assertIsNotNone(types)
+        declared_names = re.findall(r"'([^']+)'", names.group(1))
+        declared_types = re.findall(r"@\('([^']+)','(File|Directory)'\)", types.group(1))
+        for guard in ("$rootEntries.Count -ne $expectedRootEntries.Count", "$_.Name -ceq $requiredName",
+                      "$item.PSIsContainer", "throw \"Payload root entry must be a file:",
+                      "throw \"Payload root entry must be a directory:"):
+            with self.subTest(guard=guard):
+                self.assertIn(guard, body)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload = make_validator_payload(root)
+            validate_bundle.create_payload_manifest(payload, root / "manifest.json", PUBLIC_COMMIT)
+            actual = [(item.name, "Directory" if item.is_dir() else "File") for item in payload.iterdir()]
+            self.assertCountEqual(declared_names, [name for name, _kind in actual])
+            self.assertCountEqual(declared_types, actual)
+
+    def test_manifest_rejects_wrong_root_types_and_extra_entries(self):
+        roots = ("ShadowPlayer.exe", "ShadowPlayerEngine.exe", "ShadowPlayerPractice.exe", "LICENSE",
+                 "_internal", "ThirdPartyNotices", "VideoTools")
+        for name in (*roots, "unexpected-file", "unexpected-directory"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                payload = make_validator_payload(root)
+                target = payload / name
+                if name in roots:
+                    was_directory = target.is_dir()
+                    target.rename(root / "original")
+                    if was_directory:
+                        target.write_bytes(b"wrong type")
+                    else:
+                        target.mkdir()
+                        (target / "entry").write_bytes(b"wrong type")
+                elif name == "unexpected-file":
+                    target.write_bytes(b"extra")
+                else:
+                    target.mkdir()
+                manifest = root / "manifest.json"
+                with self.assertRaises(validate_bundle.BundleValidationError):
+                    validate_bundle.create_payload_manifest(payload, manifest, PUBLIC_COMMIT)
+                self.assertFalse(manifest.exists())
+
 
     def test_payload_requires_a_verified_single_link(self):
         # OpenAI-Codex_WinTreeStat: emulate Windows DirEntry metadata without hard links.
