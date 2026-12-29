@@ -433,6 +433,7 @@ export component GameKnowledge inherits Rectangle {
                         }
                     }
                     if root.editing : VerticalLayout {
+                        vertical-stretch: root.game-form ? 0 : 1;
                         spacing: 8px;
                         for field in root.fields : VerticalLayout {
                             spacing: 3px;
@@ -464,7 +465,16 @@ export component GameKnowledge inherits Rectangle {
                                     activated => { root.raw-strokes-open = !root.raw-strokes-open; }
                                 }
                             }
-                            if field.kind != "choice" && (!(field.id == "strokes" && root.binding-steps) || root.raw-strokes-open) : FieldInput {
+                            if root.game-form && field.id == "game-name" && field.kind != "multiline" && field.kind != "choice" : FieldInput {
+                                height: 44px;
+                                vertical-stretch: 0;
+                                label: field.label;
+                                value: field.value;
+                                enabled: !root.locked && !field.readonly;
+                                initial-focus: field.id == "game-name";
+                                edited(value) => { root.field-edited(field.id, value); }
+                            }
+                            if field.kind != "choice" && (!(field.id == "strokes" && root.binding-steps) || root.raw-strokes-open) && !(root.game-form && field.id == "game-name" && field.kind != "multiline") : FieldInput {
                                 label: field.label;
                                 value: field.value;
                                 multiline: field.kind == "multiline";
@@ -474,7 +484,14 @@ export component GameKnowledge inherits Rectangle {
                             }
                             if field.error != "" : BodyText { value: field.error; warning: true; }
                         }
-                        HorizontalLayout {
+                        if root.game-form : HorizontalLayout {
+                            height: 48px;
+                            vertical-stretch: 0;
+                            spacing: 6px;
+                            DeskButton { width: (parent.width - 6px) / 2; caption: Desk.tx("Save changes", "Save changes", "儲存變更", "儲存變更", "保存更改"); enabled: !root.locked && root.can-save; primary: true; activated => { root.request("save", ""); } }
+                            DeskButton { width: (parent.width - 6px) / 2; caption: Desk.tx("Cancel edits", "Cancel edits", "取消編輯", "取消編輯", "取消编辑"); enabled: !root.locked;  activated => { root.request("discard", ""); } }
+                        }
+                        if !root.game-form : HorizontalLayout {
                             spacing: 6px;
                             DeskButton { caption: Desk.tx("Save changes", "Save changes", "儲存變更", "儲存變更", "保存更改"); enabled: !root.locked && root.can-save; primary: true; activated => { root.request("save", ""); } }
                             DeskButton { caption: Desk.tx("Cancel edits", "Cancel edits", "取消編輯", "取消編輯", "取消编辑"); enabled: !root.locked;  activated => { root.request("discard", ""); } }
@@ -592,24 +609,48 @@ export component GameKnowledge inherits Rectangle {
                 }
             }
             if root.notice != "" : BodyText { value: root.notice; }
+            // Keep the short game form at the top of the scroll area.
+            if root.game-form : Rectangle {
+                vertical-stretch: 1;
+                background: transparent;
+            }
         }
     }
     // A separate scroll view starts at the review heading and keeps cancellation visible.
-    if root.reviewing : ScrollView {
+    // Keep review actions visible while long paths and batch details scroll.
+    if root.reviewing : VerticalLayout {
         width: parent.width;
         height: parent.height;
-        VerticalLayout {
-            width: root.width - 32px;
-            padding: 10px;
-            spacing: 8px;
-            Text {
-                text: Desk.tx("Review before confirming", "Review before confirming", "確認前請檢查", "確認前請檢查", "确认前请检查");
-                color: #ffce8d;
-                font-size: 18px;
-                font-weight: 700;
-                wrap: word-wrap;
+        padding: 10px;
+        spacing: 8px;
+        Text {
+            text: Desk.tx("Review before confirming", "Review before confirming", "確認前請檢查", "確認前請檢查", "确认前请检查");
+            color: #ffce8d;
+            font-size: 18px;
+            font-weight: 700;
+            wrap: word-wrap;
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            min-height: 32px;
+            VerticalLayout {
+                width: max(0px, root.width - 64px);
+                height: self.preferred-height;
+                spacing: 8px;
+                if root.section == 3 && root.game-id != "" : BodyText {
+                    value: Desk.tx("Current game ID", "Current game ID", "目前遊戲識別碼", "目前遊戲識別碼", "当前游戏标识") + " · " + root.game-id;
+                    wrap: char-wrap;
+                }
+                BodyText { value: root.review-title; wrap: char-wrap; }
+                for line in root.review-lines : BodyText { value: line; wrap: char-wrap; }
             }
+        }
+        HorizontalLayout {
+            height: 48px;
+            vertical-stretch: 0;
+            spacing: 8px;
             KnowledgeAction {
+                width: (parent.width - 8px) / 2;
                 caption: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消");
                 available: !root.busy;
                 initial-focus: true;
@@ -617,12 +658,8 @@ export component GameKnowledge inherits Rectangle {
                 invoke => { root.request("cancel-review", ""); }
                 dismiss => { root.request("cancel-review", ""); }
             }
-            if root.section == 3 && root.game-id != "" : BodyText {
-                value: Desk.tx("Current game ID", "Current game ID", "目前遊戲識別碼", "目前遊戲識別碼", "当前游戏标识") + " · " + root.game-id;
-            }
-            BodyText { value: root.review-title; }
-            for line in root.review-lines : BodyText { value: line; }
             KnowledgeAction {
+                width: (parent.width - 8px) / 2;
                 caption: Desk.tx("Confirm", "Confirm", "確認", "確認", "确认");
                 available: !root.busy && root.can-confirm && root.review-id != "" && root.submitted-review != root.review-id;
                 primary: true;
@@ -642,3 +679,5 @@ export component GameKnowledge inherits Rectangle {
 // OpenAI-Codex_StepsBraceW
 // OpenAI-Codex_BindingsViewAD
 // OpenAI-Codex_BindingsViewAD
+// OpenAI-Codex_WorkspaceLayoutAE
+// OpenAI-Codex_WorkspaceLayoutAE_Form

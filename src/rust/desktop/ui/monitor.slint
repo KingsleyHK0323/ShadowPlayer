@@ -253,6 +253,87 @@ export component MonitorPage inherits Rectangle {
                     height: root.width < 900px
                         ? (Desk.authorized ? preview-box.height + 12px : 0px) + controls.height
                         : body-scroll.height;
+                    // Guidance uses selection state only and never requests capture.
+                    if root.width >= 900px && body-scroll.height >= 420px && !Desk.authorized : Rectangle {
+                        x: controls.width + 12px;
+                        y: 0px;
+                        width: max(0px, parent.width - self.x);
+                        height: parent.height;
+                        visible: guide-content.preferred-height + 24px <= self.height;
+                        background: transparent;
+                        guide-content := VerticalLayout {
+                            x: 16px;
+                            y: 12px;
+                            width: max(0px, parent.width - 32px);
+                            height: self.preferred-height;
+                            spacing: 12px;
+                            Text {
+                                text: Desk.tx("Start monitoring", "Start monitoring", "開始監察", "開始監控", "开始监控");
+                                color: #eef5fa;
+                                font-size: 20px;
+                                font-weight: 700;
+                                wrap: word-wrap;
+                            }
+                            VerticalLayout {
+                                spacing: 3px;
+                                Text {
+                                    text: Desk.tx("1 · List sources", "1 · List sources", "1 · 列出來源", "1 · 列出來源", "1 · 列出来源") + " · " + (Desk.source-index < 0 ? Desk.tx("Current", "Current", "目前步驟", "目前步驟", "当前步骤") : Desk.tx("Selected", "Selected", "已選", "已選", "已选"));
+                                    color: Desk.source-index < 0 ? #8eeaf1 : #94f8bf;
+                                    font-size: 16px;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: Desk.tx("Open the list and choose the window to monitor.", "Open the list and choose the window to monitor.", "開啟清單，選擇要監察的視窗。", "開啟清單，選擇要監控的視窗。", "打开列表，选择要监控的窗口。");
+                                    color: #a8bbc5;
+                                    font-size: 14px;
+                                    font-weight: 400;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 3px;
+                                Text {
+                                    text: Desk.tx("2 · Review permission", "2 · Review permission", "2 · 檢閱授權", "2 · 檢閱授權", "2 · 查看授权") + " · " + (Desk.source-index >= 0 ? Desk.tx("Current", "Current", "目前步驟", "目前步驟", "当前步骤") : Desk.tx("Next", "Next", "下一步", "下一步", "下一步"));
+                                    color: Desk.source-index >= 0 ? #8eeaf1 : #a8bbc5;
+                                    font-size: 16px;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: Desk.tx("Read the details. Grant access only if you agree.", "Read the details. Grant access only if you agree.", "閱讀詳情，僅在同意後授予存取權。", "閱讀詳情，僅在同意後授予存取權。", "阅读详情，仅在同意后授予访问权限。");
+                                    color: #a8bbc5;
+                                    font-size: 14px;
+                                    font-weight: 400;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 3px;
+                                Text {
+                                    text: Desk.tx("3 · Capture one frame / Live preview", "3 · Capture one frame / Live preview", "3 · 擷取單張／連續預覽", "3 · 擷取單張／連續預覽", "3 · 捕获单帧／连续预览") + " · " + Desk.tx("Next", "Next", "下一步", "下一步", "下一步");
+                                    color: #a8bbc5;
+                                    font-size: 16px;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: Desk.tx("After permission, choose one image or a continuously updated preview.", "After permission, choose one image or a continuously updated preview.", "授權後，自行選擇單幅畫面或持續更新的預覽。", "授權後，自行選擇單幅畫面或持續更新的預覽。", "授权后，自行选择单幅画面或持续更新的预览。");
+                                    color: #a8bbc5;
+                                    font-size: 14px;
+                                    font-weight: 400;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            Text {
+                                text: Desk.tx("No capture occurs without your permission.", "No capture occurs without your permission.", "未經你授權，不會擷取畫面。", "未經你授權，不會擷取畫面。", "未经你授权，不会捕获画面。");
+                                color: #ffce8d;
+                                font-size: 14px;
+                                font-weight: 400;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
                     preview-box := Rectangle {
                         x: 0px; y: 0px;
                         width: root.width < 900px ? parent.width : max(1px, parent.width - 298px);
@@ -950,3 +1031,4 @@ export component MonitorPage inherits Rectangle {
 }
 // OpenAI-Codex_RateUXW
 // OpenAI-Codex_FirstLanguageAC
+// OpenAI-Codex_MonitorGuideAE

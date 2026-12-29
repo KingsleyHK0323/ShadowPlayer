@@ -1,4 +1,5 @@
 """Synthetic evidence and review checks. OpenAI-Codex_Evidence57."""
+# OpenAI-Codex_ManualLinkAE
 
 from dataclasses import FrozenInstanceError
 import json
@@ -9,7 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
 from shadowplayer_worker.workspace.video_evidence import (
-    AuthorizedScope, Evidence, EvidenceBook, InputLink, Proposal,
+    AuthorizedScope, Evidence, EvidenceBook, InputLink, Proposal, valid_link_id,
 )
 
 
@@ -23,6 +24,34 @@ def make_book():
 
 
 class VideoEvidenceTests(unittest.TestCase):
+    def test_dotted_knowledge_links_round_trip(self):
+        book = make_book()
+        link = InputLink("binding2", "enemy.1", 300, "card.v1")
+        book.add_proposal(Proposal("p2", "e1", "model1", link))
+        book.review("p2", "reviewer1", "confirm", 301)
+        encoded = book.to_json()
+        restored = EvidenceBook.from_json(encoded)
+        self.assertEqual(restored.to_json(), encoded)
+        self.assertEqual(restored.get_proposal("p2").link, link)
+        self.assertEqual(restored.confirmed_truths()[0].link, link)
+
+    def test_link_id_kinds_and_length_limits(self):
+        for kind in ("binding_id", "object_id", "card_id"):
+            self.assertTrue(valid_link_id(kind, "a" * 96))
+            self.assertFalse(valid_link_id(kind, "a" * 97))
+            for value in (None, 1, True, "", ".a", "../path", "a/b", "a b", "a\n", "é"):
+                self.assertFalse(valid_link_id(kind, value))
+        self.assertFalse(valid_link_id("binding_id", "key.1"))
+        for kind in ("object_id", "card_id"):
+            self.assertTrue(valid_link_id(kind, "a." + "b" * 62))
+            self.assertFalse(valid_link_id(kind, "a." + "b" * 63))
+        for kind in ("other", None, []):
+            self.assertFalse(valid_link_id(kind, "a"))
+        with self.assertRaises(ValueError):
+            InputLink("binding.1", None, 0)
+        with self.assertRaises(ValueError):
+            AuthorizedScope("scope.1", "clip", "consent", 0, 1, (0, 0, 1, 1))
+
     def test_pending_observations_and_proposals_are_not_truth(self):
         book = make_book()
         self.assertEqual(book.get_scope("scope1").clip_id, "clip1")

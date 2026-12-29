@@ -24,6 +24,7 @@ import tempfile
 SOURCE_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(SOURCE_ROOT / "src" / "python"))
 
+from shadowplayer_worker.app import native_knowledge as app_knowledge
 from shadowplayer_worker.learning.video_learning import FeatureEvidence, Frame, VideoModel
 from shadowplayer_worker.workspace import game_bindings as bindings
 from shadowplayer_worker.workspace import game_knowledge as knowledge
@@ -47,6 +48,7 @@ LINUX_EXPORT = "studio_export_linux"
 WINDOWS_EXCHANGE = "studio_exchange_windows"
 LINUX_VERIFY = "studio_verify_linux"
 SOURCE_PATHS = (
+    "src/python/shadowplayer_worker/app/native_knowledge.py",
     "src/python/shadowplayer_worker/learning/video_learning.py",
     "src/python/shadowplayer_worker/privacy/linux_storage.py",
     "src/python/shadowplayer_worker/privacy/verified_storage.py",
@@ -377,20 +379,86 @@ def studio_documents() -> dict[str, tuple[dict, dict]]:
     }
 
 
+# OpenAI-Codex_DomainExchangeAE: Restore a rich initial domain, then edit one record.
 @lru_cache(maxsize=1)
 def compact_documents() -> dict[str, tuple[dict, ...]]:
-    """Create real knowledge edits across the v3 checkpoint boundary."""
-    documents = studio_documents()
-    first, _second = documents["knowledge"]
-    manual = knowledge.GameKnowledge.from_dict(first)
-    revisions = [first]
-    for revision in range(2, 35):
-        require(manual.edit_record("card-alpha", {"name": "Synthetic card", "tier": revision + 1},
-                                   expected_version=revision - 1, confirmed=True),
-                "synthetic knowledge edit failed")
-        revisions.append(manual.to_dict())
-    return {"knowledge": tuple(revisions), "video": documents["video"]}
+    """Build 34 application-domain revisions across the compact checkpoint."""
+    domain = app_knowledge._empty(GAME)
+    require(domain.manual.set_fields((knowledge.FieldSpec("tier", "integer", True, "Tier"),),
+                                     confirmed=True), "manual field failed")
+    require(domain.manual.create_record("card-alpha", {"name": "Synthetic card", "tier": 1},
+                                        confirmed=True), "manual record failed")
+    for field in (knowledge.FieldSpec("enabled", "boolean", False, "Enabled"),
+                  knowledge.FieldSpec("weight", "number", False, "Weight")):
+        require(domain.catalogue.set_fields((*domain.catalogue.fields, field), confirmed=True),
+                "catalogue field failed")
+    # Deliberately insert z before a; archives retain canonical ID ordering.
+    for ident in ("catalogue-z", "catalogue-a"):
+        require(domain.catalogue.create_record(
+            ident, {"name": "Synthetic catalogue", "enabled": ident == "catalogue-z", "weight": 1.25},
+            confirmed=True), "catalogue record failed")
+    # The standalone fixture contains another game; only this game's bindings are restored.
+    app_knowledge._set_bindings(domain, _binding_fixture().games[0])
+    revisions = []
+    for revision in range(1, 35):
+        if revision == 1:
+            domain.add_step("restore", 0, "")
+        else:
+            current = domain.manual.get("card-alpha")
+            require(domain.manual.edit_record(
+                "card-alpha", {"name": "Synthetic card", "tier": revision},
+                expected_version=current.version, confirmed=True), "manual revision failed")
+            domain.add_step("save", 0, "card-alpha")
+        value = domain.data()
+        require(app_knowledge._domain(GAME, value).data() == value, "domain fixture failed to reload")
+        revisions.append(value)
+    return {"knowledge": tuple(revisions), "video": studio_documents()["video"]}
 
+
+def _check_knowledge(value, revision):
+    """Validate the application domain and its independent nested audit trails."""
+    domain = app_knowledge._domain(GAME, value)
+    require(type(revision) is int and 1 <= revision <= 34 and len(domain.steps) == revision,
+            "knowledge step count differs")
+    expected_steps = [{"number": number, "action": "restore" if number == 1 else "save",
+                       "section": 0, "subject": "" if number == 1 else "card-alpha"}
+                      for number in range(1, revision + 1)]
+    require(canonical(domain.steps) == canonical(expected_steps), "knowledge steps differ")
+    require(domain.game_id == domain.manual.game_id == domain.catalogue.game_id == GAME
+            and len(domain.bindings.games) == 1 and domain.bindings.games[0].game_id == GAME,
+            "knowledge game identity differs")
+    require(domain.manual.fields == (knowledge.FieldSpec("tier", "integer", True, "Tier"),),
+            "manual fields differ")
+    require([row["id"] for row in domain.manual.to_dict()["records"]] == ["card-alpha"],
+            "manual IDs differ")
+    card = domain.manual.get("card-alpha")
+    require(card is not None and card.id == "card-alpha" and card.version == revision
+            and canonical(card.values) == canonical({"name": "Synthetic card", "tier": revision})
+            and not card.deleted and len(domain.manual.record_history("card-alpha")) == revision,
+            "manual record or history differs")
+    manual_steps = [("create_game", GAME), ("set_fields", GAME), ("create_record", "card-alpha")]
+    manual_steps.extend(("edit_record", "card-alpha") for _ in range(revision - 1))
+    require([(step.number, step.action, step.subject) for step in domain.manual.steps]
+            == [(number, action, subject) for number, (action, subject) in enumerate(manual_steps, 1)],
+            "manual audit steps differ")
+    catalogue_fields = (knowledge.FieldSpec("enabled", "boolean", False, "Enabled"),
+                        knowledge.FieldSpec("weight", "number", False, "Weight"))
+    require(domain.catalogue.fields == catalogue_fields, "catalogue fields differ")
+    records = domain.catalogue.to_dict()["records"]
+    require([row["id"] for row in records] == ["catalogue-a", "catalogue-z"],
+            "catalogue IDs or ordering differ")
+    for row in records:
+        require(row["version"] == 1 and row["deleted"] is False
+                and canonical(row["values"]) == canonical({
+                    "name": "Synthetic catalogue", "enabled": row["id"] == "catalogue-z", "weight": 1.25,
+                }), "catalogue record differs")
+    catalogue_steps = [("create_game", GAME), ("set_fields", GAME), ("set_fields", GAME),
+                       ("create_record", "catalogue-z"), ("create_record", "catalogue-a")]
+    require([(step.number, step.action, step.subject) for step in domain.catalogue.steps]
+            == [(number, action, subject) for number, (action, subject) in enumerate(catalogue_steps, 1)],
+            "catalogue audit steps differ")
+    require(domain.bindings.games[0] == _binding_fixture().games[0], "knowledge bindings differ")
+    return domain
 
 def _scratch() -> Path:
     # Keep synthetic scratch data for inspection on the hosted runner.
@@ -464,7 +532,9 @@ def _check_store(database: store.LearningStore) -> None:
                 and all(row["revision"] == index and canonical(row["value"]) == canonical(versions[index - 1])
                         for index, row in enumerate(history, 1)),
                 "manual document or history changed")
-    require(knowledge.GameKnowledge.from_dict(database.read_document("knowledge")[1]).get("card-alpha").version == 34,
+    for row in database.document_history("knowledge"):
+        _check_knowledge(row["value"], row["revision"])
+    require(canonical(database.read_document("knowledge")[1]) == canonical(compact_documents()["knowledge"][-1]),
             "stored knowledge could not be reloaded")
     stored_video = VideoModel.from_bytes(canonical(database.read_document("video")[1]), trusted_reviews=True)
     _book, scope, _features = _video_fixture()

@@ -7,6 +7,7 @@ publishes verified snapshots and retains originals as exclusive backups.
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_StepsStoreV
 # OpenAI-Codex_RestoreAtomicY
+# OpenAI-Codex_GamePublishAE
 
 from contextlib import ExitStack, contextmanager
 import ctypes
@@ -33,6 +34,7 @@ _GAME_ID = re.compile(r"[0-9a-f]{32}")
 _PENDING_ID = re.compile(r"\.pending-[0-9a-f]{32}")
 _NAMESPACE = ".shadowplayer-studio"
 _DOMAINS = frozenset(("knowledge", "video"))
+_UNSPECIFIED = object()
 _SUFFIXES = frozenset((".json", ".jsonl", ".spvideo", ".spknowledge"))
 _MAX_GAMES = 256
 _WRITER = threading.Lock()
@@ -170,6 +172,26 @@ def _metadata(store, game_id: str) -> str:
     return _name(payload["name"])
 
 
+
+
+def _created_knowledge(game_id: str, value: dict) -> dict:
+    """Accept only the exact empty initial knowledge for a new game."""
+    from .game_bindings import BindingLibrary, GameBindings
+    from .game_knowledge import GameKnowledge
+
+    _game_id(game_id)
+    if uuid.UUID(hex=game_id).version != 4:
+        raise WorkspaceError("A new game UUID is required")
+    expected = {
+        "schema": "shadowplayer-knowledge-domain/1", "game_id": game_id,
+        "manual": GameKnowledge(game_id).to_dict(),
+        "catalogue": GameKnowledge(game_id).to_dict(),
+        "bindings": json.loads(BindingLibrary((GameBindings(game_id),)).to_json()),
+        "steps": [{"number": 1, "action": "create-game", "section": 0, "subject": game_id}],
+    }
+    if type(value) is not dict or not _same_json(value, expected):
+        raise WorkspaceError("Invalid initial knowledge")
+    return expected
 
 
 def _new_knowledge(game_id: str, value: dict) -> dict:
@@ -823,7 +845,15 @@ class StudioRepository:
         with self._creation_roots() as (roots, identities):
             return self._create_game_checked(name, game_id, value, roots, identities)
 
-    def _create_game_checked(self, name, game_id, value, roots, identities):
+    def create_game_with_knowledge(self, name: str, game_id: str, value: dict) -> str:
+        """Publish a new game with only its initial knowledge step."""
+        name = _name(name)
+        value = _created_knowledge(game_id, value)
+        with self._creation_roots() as (roots, identities):
+            return self._create_game_checked(name, game_id, value, roots, identities,
+                                             summary="knowledge:create-game")
+
+    def _create_game_checked(self, name, game_id, value, roots, identities, *, summary="knowledge:restore"):
         if len(set(identities)) != len(identities):
             raise WorkspaceConflict("Registered game roots cannot overlap")
         peers = [StudioRepository(root, registered_roots=roots) for root in roots
@@ -846,7 +876,7 @@ class StudioRepository:
                     store, _, stamp = owner._load(existing)
                     verified.append((owner, existing, stamp))
                     try:
-                        if value is not None and owner is self and _metadata(store, existing).casefold() == name.casefold():
+                        if owner is self and _metadata(store, existing).casefold() == name.casefold():
                             raise WorkspaceConflict("The game name already exists")
                     finally:
                         store.close()
@@ -874,9 +904,9 @@ class StudioRepository:
                             or any(os.path.lexists(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal"))):
                         raise WorkspaceConflict("A studio game changed")
 
-            return self._stage_game(name, game_id, value=value, before_publish=verify_roots)
+            return self._stage_game(name, game_id, value=value, summary=summary, before_publish=verify_roots)
 
-    def _stage_game(self, name, game_id, *, value=None, before_publish=None):
+    def _stage_game(self, name, game_id, *, value=None, summary="knowledge:restore", before_publish=None):
         directory = self._namespace / (".pending-" + game_id)
         self._check_namespace()
         directory.mkdir(mode=0o700)
@@ -888,7 +918,7 @@ class StudioRepository:
             if _metadata(store, game_id) != name:
                 raise WorkspaceError("Invalid initial game metadata")
             if value is not None:
-                if store.write_document("knowledge", 0, value, "knowledge:restore") != 1:
+                if store.write_document("knowledge", 0, value, summary) != 1:
                     raise WorkspaceError("Invalid initial knowledge revision")
             data = store.to_bytes()
         finally:
@@ -907,7 +937,7 @@ class StudioRepository:
                 revision, restored = check.read_document("knowledge")
                 history = check.document_history("knowledge")
                 if (revision != 1 or not _same_json(restored, value) or len(history) != 1
-                        or history[0]["revision"] != 1 or history[0]["summary"] != "knowledge:restore"
+                        or history[0]["revision"] != 1 or history[0]["summary"] != summary
                         or not _same_json(history[0]["value"], value)):
                     raise WorkspaceConflict("The restored knowledge could not be verified")
         finally:
@@ -922,7 +952,10 @@ class StudioRepository:
             if [entry.name for entry in entries] != ["learning.spdb"]:
                 raise WorkspaceConflict("The pending game contains unexpected files")
         # Failed creation retains only the private pending directory.
-        self._publish_game(directory, self._namespace / game_id, directory_id)
+        published = self._namespace / game_id
+        self._publish_game(directory, published, directory_id)
+        if _read_file(published / "learning.spdb")[0] != data:
+            raise WorkspaceConflict("The published game could not be verified")
         return game_id
 
     def read(self, game_id: str, domain: str) -> tuple[int, dict | None]:
@@ -959,9 +992,11 @@ class StudioRepository:
                 store.close()
 
     def write(self, game_id: str, domain: str, expected_revision: int,
-              value: dict, summary: str) -> int:
+              value: dict, summary: str, *, expected_value=_UNSPECIFIED) -> int:
         domain = _domain(domain)
-        if type(expected_revision) is not int or expected_revision < 0 or type(value) is not dict:
+        if (type(expected_revision) is not int or expected_revision < 0 or type(value) is not dict
+                or (expected_value is not _UNSPECIFIED and expected_value is not None
+                    and type(expected_value) is not dict)):
             raise WorkspaceError("Invalid document revision or value")
         with self._guard() as exists:
             if not exists:
@@ -970,8 +1005,9 @@ class StudioRepository:
             directory_id = _directory_id(target.parent)
             store, original, stamp = self._load(game_id)
             try:
-                revision, _ = store.read_document(domain)
-                if revision != expected_revision:
+                revision, current = store.read_document(domain)
+                if (revision != expected_revision or
+                        (expected_value is not _UNSPECIFIED and not _same_json(current, expected_value))):
                     raise WorkspaceConflict("The studio document changed")
                 updated_revision = store.write_document(domain, expected_revision, value, summary)
                 replacement = store.to_bytes()

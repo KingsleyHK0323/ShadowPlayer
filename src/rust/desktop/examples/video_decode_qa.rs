@@ -1,5 +1,6 @@
 //! Hosted-only acceptance for the production video decoder.
 //! OpenAI-Codex_video_decoder_acceptance
+//! OpenAI-Codex_DecoderReasonAE
 //! OpenAI-Codex_SizeProbeU
 //! OpenAI-Codex_SourceCode03
 //!
@@ -190,10 +191,26 @@ fn check_probe(file: &Path, root: &Path, hashes: Hashes, expected: [u8; 32]) -> 
     Ok(())
 }
 
+// Keep this list within the hosted wrapper's VIDEO_QA_STAGES allowlist.
+// Unknown decoder errors never cross the QA output boundary.
+fn decoder_stage(code: &'static str) -> &'static str {
+    match code {
+        known @ ("cancelled" | "container" | "container_limit" | "decode_failed"
+        | "decode_limit" | "empty_clip" | "external_reference" | "hash_limit"
+        | "hash_read" | "hash_unavailable" | "image_limit" | "input_limit" | "input_read"
+        | "invalid_region" | "invalid_request" | "nonlocal_path" | "path_unavailable"
+        | "probe_failed" | "probe_limit" | "probe_memory_limit" | "process_start"
+        | "process_wait" | "source_changed" | "timeout" | "timestamp" | "tool_hash"
+        | "unsafe_path" | "unsafe_tool" | "unsupported_media" | "unsupported_platform"
+        | "windows_rust_version" | "worker_failed" | "worker_start") => known,
+        _ => "decode",
+    }
+}
+
 fn completed(outcome: Outcome) -> QaResult<Vec<FeatureFrame>> {
     match outcome {
         Outcome::Complete(frames) => Ok(frames),
-        Outcome::Failed(_, _) => Err("decode"),
+        Outcome::Failed(code, _) => Err(decoder_stage(code)),
     }
 }
 
@@ -394,5 +411,20 @@ fn main() -> ExitCode {
             eprintln!("VIDEO_DECODE_QA_FAILED stage={stage}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::*;
+
+    #[test]
+    fn completed_reports_only_fixed_decoder_stages() {
+        assert!(completed(Outcome::Complete(Vec::new())).is_ok());
+        for code in ["probe_failed", "decode_failed", "cancelled", "timeout", "timestamp"] {
+            assert!(matches!(completed(Outcome::Failed(code, 0)), Err(stage) if stage == code));
+        }
+        assert!(matches!(completed(Outcome::Failed("probe_memory_limit", 0)), Err("probe_memory_limit")));
+        assert!(matches!(completed(Outcome::Failed("private/path", 1)), Err("decode")));
     }
 }

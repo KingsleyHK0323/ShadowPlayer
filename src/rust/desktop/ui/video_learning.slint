@@ -8,7 +8,10 @@
 // OpenAI-Codex_VS_Designer01
 import { Desk } from "state.slint";
 import { VideoBatch } from "video_batch.slint";
-import { CheckBox, LineEdit, ScrollView, Slider } from "std-widgets.slint";
+// OpenAI-Codex_ConsentContrastAE
+// OpenAI-Codex_ConsentContrastAE_ReviewSpacing
+import { ContrastCheck } from "consent.slint";
+import { LineEdit, ScrollView, Slider } from "std-widgets.slint";
 
 export struct VideoClip {
     title: string,
@@ -282,7 +285,9 @@ component VideoLinkPicker inherits VerticalLayout {
         invoke => { root.request("clear-links", ""); }
     }
     if root.entries.length == 0 : VideoCopy {
-        text: Desk.tx("Add names in Game data first.", "Add names in Game data first.", "請先在遊戲資料新增名稱。", "請先在遊戲資料新增名稱。", "请先在游戏数据添加名称。");
+        text: root.query != ""
+            ? Desk.tx("No matches. Clear the search to see all names.", "No matches. Clear the search to see all names.", "找不到相符名稱。請清除搜尋以查看所有名稱。", "找不到相符名稱。請清除搜尋以查看所有名稱。", "没有匹配项。请清除搜索以查看所有名称。")
+            : Desk.tx("Add names in Game data first.", "Add names in Game data first.", "請先在遊戲資料新增名稱。", "請先在遊戲資料新增名稱。", "请先在游戏数据添加名称。");
     }
 }
 
@@ -1452,10 +1457,10 @@ export component VideoLearning inherits Rectangle {
                             !Desk.confirming && root.review-stage == 0 && root.transfer-path != "";
                         invoke => { root.send("export", ""); }
                     }
-                    CheckBox {
-                        text: Desk.tx("I trust the imported human annotations", "I trust the imported human annotations", "我信任匯入的人工作業標註", "我信任匯入的人工標註", "我信任导入的人工标注");
+                    ContrastCheck {
+                        caption: Desk.tx("I trust the imported human annotations", "I trust the imported human annotations", "我信任匯入的人工作業標註", "我信任匯入的人工標註", "我信任导入的人工标注");
                         checked <=> root.trust-import;
-                        enabled: root.verified && root.game-selected && !root.busy && !root.review-pending && root.review-stage == 0;
+                        available: root.verified && root.game-selected && !root.busy && !root.review-pending && root.review-stage == 0;
                     }
                     VideoButton {
                         caption: Desk.tx("Review import and merge", "Review import and merge", "檢視匯入及合併", "檢視匯入及合併", "审阅导入和合并");
@@ -1536,8 +1541,9 @@ export component VideoLearning inherits Rectangle {
                 x: 20px;
                 width: parent.width - 40px;
                 height: parent.height;
-                spacing: 6px;
+                spacing: 4px;
                 VideoHeading {
+                    vertical-stretch: 0;
                     text: root.review-kind == "area" ? Desk.tx("Review area permission", "Review area permission", "檢視區域授權", "檢視範圍授權", "查看区域授权") :
                           root.review-kind == "recovery" ? Desk.tx("Review recovery", "Review recovery", "檢視復原", "檢視復原", "审阅恢复") :
                           root.review-kind == "delete_source" ? Desk.tx("Review original deletion", "Review original deletion", "檢視刪除原片", "檢視刪除原片", "审阅删除原片") :
@@ -1551,11 +1557,14 @@ export component VideoLearning inherits Rectangle {
                     init => { self.viewport-y = 0px; }
                     vertical-stretch: 1;
                     min-height: 0px;
-                    VerticalLayout {
-                        x: 8px;
-                        width: max(1px, root.width - 72px);
+                    content-width: self.width;
+                    content-height: max(self.height, review_content.preferred-height + 8px);
+                    review_content := VerticalLayout {
+                        x: 6px;
+                        y: 0px;
+                        width: max(1px, review-scroll.width - 24px);
                         height: self.preferred-height;
-                        spacing: 10px;
+                        spacing: 6px;
                         if root.review-kind != "recovery" : VideoCopy { text: root.review-path; color: #ffce8d; wrap: char-wrap; }
                         if root.review-kind == "delete_source" : VideoCopy {
                             text: Desk.tx("Only the listed original is permanently deleted. Saved features, annotations and exports remain. The deleted original cannot be replayed locally.",
@@ -1606,6 +1615,7 @@ export component VideoLearning inherits Rectangle {
                     }
                 }
                 if root.review-kind == "delete_source" : VideoCopy {
+                    vertical-stretch: 0;
                     text: Desk.tx("Back up the original yourself before deleting. ShadowPlayer does not make a backup.",
                         "Back up the original yourself before deleting. ShadowPlayer does not make a backup.",
                         "刪除前請自行備份原片。ShadowPlayer 不會建立備份。",
@@ -1615,12 +1625,15 @@ export component VideoLearning inherits Rectangle {
                     wrap: word-wrap;
                 }
                 if root.review-kind == "area" : VideoCopy {
+                    vertical-stretch: 0;
                     text: Desk.tx("Check the selected clip, rectangle and masks. Cancel if any are wrong; no analysis starts here.", "Check the selected clip, rectangle and masks. Cancel if any are wrong; no analysis starts here.", "核對所選片段、範圍及遮罩。若有誤請取消，此處不會開始分析。", "核對所選片段、範圍及遮罩。若有誤請取消，此處不會開始分析。", "核对所选片段、范围及遮罩。若有误请取消，此处不会开始分析。");
                 }
                 if root.review-kind == "delete_source" && root.review-stage == 1 : VideoCopy {
+                    vertical-stretch: 0;
                     text: Desk.tx("Step 1 of 2. Check the full path. Continue to final confirmation; nothing is deleted yet.", "Step 1 of 2. Check the full path. Continue to final confirmation; nothing is deleted yet.", "第 1 步，共 2 步。核對完整路徑。繼續至最後確認，此時尚未刪除。", "第 1 步，共 2 步。核對完整路徑。繼續至最後確認，此時尚未刪除。", "第 1 步，共 2 步。核对完整路径。继续至最终确认，此时尚未删除。");
                 }
                 if root.review-stage == 2 : VideoCopy {
+                    vertical-stretch: 0;
                     text: Desk.tx("Step 2 of 2. Permanently delete the original at the listed path. This cannot be undone.", "Step 2 of 2. Permanently delete the original at the listed path. This cannot be undone.", "第 2 步，共 2 步。永久刪除所列路徑的原片，無法復原。", "第 2 步，共 2 步。永久刪除所列路徑的原片，無法復原。", "第 2 步，共 2 步。永久删除所列路径的原片，无法撤销。");
                     color: #ffce8d;
                 }

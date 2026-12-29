@@ -1,6 +1,7 @@
 """Local, reviewable references to authorized video evidence. No media is stored.
 
 OpenAI-Codex_Evidence57
+OpenAI-Codex_ManualLinkAE
 """
 
 from __future__ import annotations
@@ -15,12 +16,21 @@ MAX_REVIEWS = 1024
 MAX_OBSERVATIONS = 16
 MAX_JSON_BYTES = 8 * 1024 * 1024
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", re.ASCII)
+_KNOWLEDGE_LINK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", re.ASCII)
 
 
 def _id(value: object) -> str:
     if type(value) is not str or _ID.fullmatch(value) is None:
         raise ValueError("invalid_id")
     return value
+
+
+def valid_link_id(kind: object, value: object) -> bool:
+    """Validate link IDs without changing the identifiers used by other records."""
+    if type(kind) is not str or kind not in ("binding_id", "object_id", "card_id") or type(value) is not str:
+        return False
+    return (_ID.fullmatch(value) is not None or
+            kind in ("object_id", "card_id") and _KNOWLEDGE_LINK_ID.fullmatch(value) is not None)
 
 
 def _number(value: object, maximum: int = (1 << 63) - 1) -> int:
@@ -74,9 +84,9 @@ class InputLink:
     def __post_init__(self):
         if self.binding_id is None and self.object_id is None and self.card_id is None:
             raise ValueError("missing_link")
-        for value in (self.binding_id, self.object_id, self.card_id):
-            if value is not None:
-                _id(value)
+        for kind, value in (("binding_id", self.binding_id), ("object_id", self.object_id), ("card_id", self.card_id)):
+            if value is not None and not valid_link_id(kind, value):
+                raise ValueError("invalid_id")
         _number(self.input_ms)
 
 

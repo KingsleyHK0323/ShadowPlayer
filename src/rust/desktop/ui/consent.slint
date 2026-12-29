@@ -2,6 +2,52 @@ import { Desk } from "state.slint";
 import { ScrollView, CheckBox } from "std-widgets.slint";
 import { SettingsAction, SettingsText, SettingsHeading, LanguageChoices } from "settings.slint";
 
+// High-contrast captions remain separate from the native checkbox indicator.
+// OpenAI-Codex_ConsentContrastAE
+export component ContrastCheck inherits Rectangle {
+    in property <string> caption;
+    in property <bool> available: true;
+    in-out property <bool> checked: false;
+    min-height: max(44px, label_text.preferred-height + 12px);
+    preferred-height: self.min-height;
+    background: #141c22;
+    border-radius: 5px;
+    Rectangle {
+        x: 0px;
+        y: (parent.height - 44px) / 2;
+        width: 44px;
+        height: 44px;
+        background: #eef5fa;
+        border-radius: 4px;
+        CheckBox {
+            x: 2px;
+            y: 2px;
+            width: 40px;
+            height: 40px;
+            text: "";
+            accessible-label: root.caption;
+            checked <=> root.checked;
+            enabled: root.available;
+        }
+    }
+    label_text := Text {
+        x: 52px;
+        width: max(0px, parent.width - 60px);
+        height: parent.height;
+        text: root.caption;
+        color: root.available ? #eef5fa : #a8bbc5;
+        font-size: 14px;
+        wrap: word-wrap;
+        vertical-alignment: center;
+    }
+    TouchArea {
+        x: 48px;
+        width: max(0px, parent.width - 48px);
+        height: parent.height;
+        enabled: root.available;
+        clicked => { root.checked = !root.checked; }
+    }
+}
 // Consent and local reset are separate decisions. Opening the notice grants no permission.
 // OpenAI-Codex_ControlStates
 export component ConsentPage inherits Rectangle {
@@ -69,10 +115,10 @@ export component ConsentPage inherits Rectangle {
                     text: Desk.tx("Back up anything you need before continuing. Cancel to leave everything as it is.", "Back up anything you need before continuing. Cancel to leave everything as it is.", "繼續前請自行備份所需資料。取消可保留現狀。", "繼續前請自行備份所需資料。取消可保留現狀。", "继续前请自行备份所需数据。取消可保留现状。");
                     color: #ffca72;
                 }
-                CheckBox {
-                    text: Desk.tx("I understand what will be removed", "I understand what will be removed", "我了解將移除的內容", "我了解將移除的內容", "我了解将移除的内容");
+                ContrastCheck {
+                    caption: Desk.tx("I understand what will be removed", "I understand what will be removed", "我了解將移除的內容", "我了解將移除的內容", "我了解将移除的内容");
                     checked <=> root.reset-checked;
-                    enabled: !Desk.busy && !Desk.confirming;
+                    available: !Desk.busy && !Desk.confirming;
                 }
                 SettingsAction {
                     caption: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消");
@@ -141,15 +187,15 @@ export component ConsentPage inherits Rectangle {
                         }
                     }
                 }
-                CheckBox {
-                    text: Desk.tx("I have read and agree to the terms and privacy notice", "I have read and agree to the terms and privacy notice", "我已閱讀並同意條款及私隱告示", "我已閱讀並同意條款及隱私告知", "我已阅读并同意条款及隐私告知");
+                ContrastCheck {
+                    caption: Desk.tx("I have read and agree to the terms and privacy notice", "I have read and agree to the terms and privacy notice", "我已閱讀並同意條款及私隱告示", "我已閱讀並同意條款及隱私告知", "我已阅读并同意条款及隐私告知");
                     checked <=> root.terms-checked;
-                    enabled: !Desk.busy && !Desk.confirming;
+                    available: !Desk.busy && !Desk.confirming;
                 }
-                CheckBox {
-                    text: Desk.tx("Remember this acceptance on this device", "Remember this acceptance on this device", "在此裝置記住這次同意", "在此裝置記住這次同意", "在此设备记住这次同意");
+                ContrastCheck {
+                    caption: Desk.tx("Remember this acceptance on this device", "Remember this acceptance on this device", "在此裝置記住這次同意", "在此裝置記住這次同意", "在此设备记住这次同意");
                     checked <=> root.remember-checked;
-                    enabled: !Desk.busy && !Desk.confirming;
+                    available: !Desk.busy && !Desk.confirming;
                 }
                 SettingsAction {
                     caption: Desk.tx("Continue", "Continue", "繼續", "繼續", "继续");

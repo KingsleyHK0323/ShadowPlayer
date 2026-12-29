@@ -566,6 +566,91 @@ def probe_fixture(ffprobe: Path, fixture: Path, demuxer: str, codec: str) -> Non
         raise StageFailure("synthetic-probe-" + reason)
 
 
+# OpenAI-Codex_ProbeSmokeAE: Mirror the Rust header-only probe without decoding frames.
+def header_probe_issue(report: str) -> str | None:
+    """Classify only fixed failures in the synthetic single-video header."""
+    if not isinstance(report, str):
+        return "shape"
+
+    def unique(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError("Duplicate field")
+        return value
+
+    def invalid_constant(_value):
+        raise ValueError("Invalid constant")
+
+    try:
+        if len(report.encode("utf-8")) > 65536:
+            return "size"
+        doc = json.loads(report, object_pairs_hook=unique, parse_constant=invalid_constant)
+        if type(doc) is not dict or not {"streams"} <= doc.keys() <= {
+                "streams", "chapters", "programs", "stream_groups", "format"}:
+            return "shape"
+        if any(type(doc[key]) is not list or doc[key]
+               for key in ("chapters", "programs", "stream_groups") if key in doc):
+            return "references"
+        streams = doc["streams"]
+        if type(streams) is not list or len(streams) != 1 or type(streams[0]) is not dict:
+            return "shape"
+        stream = streams[0]
+        if set(stream) != {"index", "codec_type", "width", "height", "disposition"} or stream["codec_type"] != "video":
+            return "shape"
+        if type(stream["index"]) is not int or stream["index"] != 0:
+            return "index"
+        if (type(stream["width"]) is not int or type(stream["height"]) is not int
+                or (stream["width"], stream["height"]) != (64, 48)):
+            return "size"
+        disposition = stream["disposition"]
+        if (type(disposition) is not dict or set(disposition) != {"attached_pic"}
+                or type(disposition["attached_pic"]) is not int or disposition["attached_pic"] != 0):
+            return "disposition"
+        return None
+    except (ValueError, TypeError, UnicodeError):
+        return "shape"
+
+
+def probe_header_fixture(ffprobe: Path, fixture: Path, extension: str, demuxer: str) -> None:
+    """Reopen a generated fixture as fd: with the decoder's restricted options."""
+    if (extension, demuxer) not in {(case[0], case[1]) for case in SYNTHETIC_CASES}:
+        raise StageFailure("synthetic-header-format")
+    prefix = "synthetic-" + extension + "-header-"
+    try:
+        command_info = ffprobe.lstat()
+        if (not stat.S_ISREG(command_info.st_mode) or ffprobe.is_symlink()
+                or getattr(command_info, "st_file_attributes", 0) & 0x400):
+            raise StageFailure(prefix + "command")
+    except OSError:
+        raise StageFailure(prefix + "command") from None
+    try:
+        info = fixture.lstat()
+        if (fixture.name != "synthetic." + extension or not stat.S_ISREG(info.st_mode)
+                or fixture.is_symlink() or not 0 < info.st_size <= 1048576
+                or getattr(info, "st_file_attributes", 0) & 0x400):
+            raise StageFailure(prefix + "path")
+        incoming = fixture.open("rb")
+    except OSError:
+        raise StageFailure(prefix + "path") from None
+    aliases = {"mov": "mov,mp4,m4a,3gp,3g2,mj2", "matroska": "matroska,webm", "avi": "avi"}
+    args = [str(ffprobe), "-max_alloc", "268435456", "-protocol_whitelist", "fd",
+            "-format_whitelist", aliases[demuxer], "-probesize", "8388608",
+            "-analyzeduration", "5000000", "-f", demuxer]
+    if demuxer == "mov":
+        args.extend(["-enable_drefs", "0", "-use_absolute_path", "0"])
+    args.extend(["-v", "error", "-nofind_stream_info", "-show_entries",
+                 "stream=index,codec_type,width,height:stream_disposition=attached_pic:format=format_name:chapter=id:program=program_id",
+                 "-of", "json", "-i", "fd:"])
+    with incoming:
+        try:
+            report = run(args, cwd=ffprobe.parent, env={}, stdin=incoming, timeout=60)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise StageFailure(prefix + "process") from None
+    reason = header_probe_issue(report)
+    if reason is not None:
+        raise StageFailure(prefix + reason)
+
+
 def decode_fixture(ffmpeg: Path, fixture: Path, rgb: Path, demuxer: str) -> None:
     with fixture.open("rb") as incoming:
         run([str(ffmpeg), "-nostdin", "-v", "error", "-protocol_whitelist", "fd",
@@ -582,6 +667,7 @@ def smoke(ffmpeg: Path, ffprobe: Path, work: Path) -> None:
         rgb = work / ("synthetic-" + extension + ".rgb")
         stage("synthetic-" + extension + "-encode", encode_fixture, ffmpeg, fixture, ivf, extension, muxer, codec)
         stage("synthetic-" + extension + "-probe", probe_fixture, ffprobe, fixture, demuxer, codec)
+        stage("synthetic-" + extension + "-header-probe", probe_header_fixture, ffprobe, fixture, extension, demuxer)
         stage("synthetic-" + extension + "-decode", decode_fixture, ffmpeg, fixture, rgb, demuxer)
     print("VIDEO_SYNTHETIC_OK containers=mp4,mov,mkv,avi,webm protocol=fd", flush=True)
 
@@ -611,6 +697,9 @@ FAILURE_CODES = frozenset({
                    "demuxers", "encoders", "muxers", "filters")}
   | {"synthetic-" + ext + "-" + phase for ext in ("mp4", "mov", "mkv", "avi", "webm")
      for phase in ("encode", "probe", "decode")}
+  | {"synthetic-" + ext + "-header-" + reason for ext in ("mp4", "mov", "mkv", "avi", "webm")
+     for reason in ("probe", "command", "path", "process", "shape", "size", "index", "disposition", "references")}
+  | {"synthetic-header-format"}
   | {label + "-" + result for label in ("gpg-version", "signature-import", "signature-key-list", "signature-check")
      for result in ("timeout", "start", "output", "exit-1", "exit-2", "exit-other")})
 

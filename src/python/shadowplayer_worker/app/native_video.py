@@ -9,6 +9,7 @@ OpenAI-Codex_MomentServiceX
 OpenAI-Codex_WindowProofX
 OpenAI-Codex_InventoryServiceY
 OpenAI-Codex_PostRemoveExportAA
+OpenAI-Codex_CatalogNamesAE
 """
 from __future__ import annotations
 
@@ -33,7 +34,7 @@ from shadowplayer_worker.workspace.video_registry import VideoUseLeases
 from shadowplayer_worker.workspace.game_bindings import BindingLibrary
 from shadowplayer_worker.workspace.game_knowledge import GameKnowledge
 from shadowplayer_worker.workspace.video_evidence import (
-    AuthorizedScope, Evidence, EvidenceBook, InputLink, Proposal,
+    AuthorizedScope, Evidence, EvidenceBook, InputLink, Proposal, valid_link_id,
 )
 
 _GAME = re.compile(r"[0-9a-f]{32}\Z")
@@ -793,7 +794,9 @@ class NativeVideo:
               and bindings.games[0].game_id == game)
         for field, records in (("object_id", manual.search()), ("card_id", catalogue.search())):
             for record in records:
-                result[field][_id(record.id)] = _text(record.values["name"], 128)
+                # Knowledge IDs may contain dots; validate them in their own namespace.
+                _need(valid_link_id(field, record.id))
+                result[field][record.id] = _text(record.values["name"], 200)
         for profile in bindings.games[0].profiles:
             for binding in profile.bindings:
                 _need(binding.id not in result["binding_id"])
@@ -805,7 +808,7 @@ class NativeVideo:
         _fields(values, "binding_id object_id card_id")
         for key, value in values.items():
             if value is not None:
-                _need(_id(value) in knowledge[key])
+                _need(valid_link_id(key, value) and value in knowledge[key])
         return InputLink(values["binding_id"], values["object_id"], at, values["card_id"])
 
     def _expire(self):
@@ -1133,7 +1136,7 @@ class NativeVideo:
         write_verified = False
 
         def save():
-            nonlocal revision, write_started, write_verified
+            nonlocal revision, raw, write_started, write_verified
             _state(state)
             key = "analyze" if action == "ingest" else action
             if key == "correct-observation":
@@ -1142,12 +1145,15 @@ class NativeVideo:
                           "analyze", "save-annotation", "confirm-observation", "reject-observation",
                           "save-configuration", "save-sync", "relink", "reload", "merge"), "changed")
             before = revision
+            write_verified = False
             write_started = True
-            revision = repository.write(game, "video", before, state, "video:" + key)
+            revision = repository.write(game, "video", before, state, "video:" + key, expected_value=raw)
             _number(revision)
             actual_revision, actual = repository.read(game, "video")
             _need(revision in (before, before + 1) and actual_revision == revision
                   and _canonical(actual) == _canonical(state), "save_uncertain")
+            # Keep the next write bound to the verified snapshot, never the mutable draft.
+            raw = json.loads(_canonical(actual))
             write_verified = True
             self._revision = revision
             self._clear_observation()

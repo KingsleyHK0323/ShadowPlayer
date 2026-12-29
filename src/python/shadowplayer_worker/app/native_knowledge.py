@@ -2,6 +2,7 @@
 
 OpenAI-Codex_BindingsServiceAD
 OpenAI-Codex_CatalogueImportAD
+OpenAI-Codex_GamePublishAE
 
 OpenAI-Codex_ChangeLanguageAC
 
@@ -1209,25 +1210,21 @@ class NativeKnowledge:
         elif review.kind == "create-game":
             name = _game_name(_parse(review.candidate_json)["name"])
             _require(not any(n.casefold() == name.casefold() for n in games.values()))
+            game_id = _new_id()
+            _require(game_id not in games, "stale")
+            candidate = _empty(game_id)
+            candidate.add_step("create-game", 0, game_id)
             try:
-                game_id = _game_id(repository.create_game(name))
-                _require(game_id not in games)
+                created = repository.create_game_with_knowledge(name, game_id, candidate.data())
+                _require(type(created) is str and created == game_id)
+                revision, actual = _read_domain(repository, game_id)
+                _require(revision == 1 and _json(actual.data()) == _json(candidate.data()))
             except Exception:
+                # Publication may already have happened. Never repeat it automatically.
                 self._uncertain = True
                 self._notice = "uncertain"
                 return
-            candidate = _empty(game_id)
-            candidate.add_step("create-game", 0, game_id)
-            self._game, self._revision, self._domain = game_id, 0, _empty(game_id)
-            try:
-                revision = repository.write(game_id, "knowledge", 0, candidate.data(), "knowledge:create-game")
-                _require(type(revision) is int and revision == 1)
-            except Exception:
-                self._uncertain = True
-                self._editor = None
-                self._notice = "created_partial"
-                return
-            self._revision, self._domain = revision, candidate
+            self._game, self._revision, self._domain = game_id, revision, actual
             self._reset_view()
         elif review.kind == "export":
             data = _json(self._domain.data()).encode("utf-8")
@@ -1243,8 +1240,10 @@ class NativeKnowledge:
             candidate = _domain(self._game, _parse(review.candidate_json))
             _require(len(candidate.steps) == self._revision + 1, "stale")
             try:
+                expected = self._domain.data() if self._revision else None
                 revision = repository.write(self._game, "knowledge", self._revision,
-                                            candidate.data(), "knowledge:" + review.kind)
+                                            candidate.data(), "knowledge:" + review.kind,
+                                            expected_value=expected)
                 _require(type(revision) is int and revision == self._revision + 1)
             except Exception:
                 self._uncertain = True
@@ -1670,7 +1669,9 @@ class NativeKnowledge:
                 self._page = 0
             self._review = None
             self._notice = "stale"
-            return self._snapshot(games, hide=True)
+            result = self._snapshot(games, hide=True)
+            result["notice"] = _t(self._language, self._notice)
+            return result
         self._notice = "ready"
         try:
             if action == "binding-step":

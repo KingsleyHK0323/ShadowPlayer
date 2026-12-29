@@ -7,6 +7,7 @@ OpenAI-Codex_SavedPredictionAB
 OpenAI-Codex_PredictionReview
 OpenAI-Codex_PredictionBudget
 OpenAI-Codex_ArchiveEvidenceAC
+OpenAI-Codex_ReviewNamesAE
 """
 
 from copy import deepcopy
@@ -18,7 +19,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
 from shadowplayer_worker.app.native_video_review import (
-    effective_link, review_projection, selected_evidence, visible_proposals,
+    _prediction_line, effective_link, review_projection, selected_evidence, visible_proposals,
 )
 from shadowplayer_worker.learning.video_learning import FeatureEvidence, Frame
 from shadowplayer_worker.workspace.video_evidence import (
@@ -260,6 +261,44 @@ class VideoReviewProjectionTests(unittest.TestCase):
         knowledge["binding_id"]["bind1"] = "C:\\private\\file"
         self.assertNotIn("C:\\private", select(data, knowledge=knowledge)["description"])
 
+    def test_manual_name_limits_and_unsafe_names(self):
+        data = fixture()
+        for kind, key, limit in (("binding_id", "bind1", 128),
+                                 ("object_id", "obj1", 200), ("card_id", "card1", 200)):
+            knowledge = deepcopy(data[-1])
+            knowledge[kind][key] = "名" * limit
+            view = select(data, knowledge=knowledge)
+            self.assertTrue(view["can_confirm"])
+            self.assertIn(knowledge[kind][key], view["description"])
+            for invalid in ("x" * (limit + 1), " leading", "trailing ", "a/b",
+                            "a\\b", "a:b", "a\nb", "a\u200bb", True):
+                with self.subTest(kind=kind, invalid=repr(invalid)):
+                    knowledge[kind][key] = invalid
+                    view = select(data, knowledge=knowledge)
+                    self.assertFalse(view["can_confirm"])
+                    self.assertFalse(view["can_correct"])
+                    self.assertIn("Name unavailable", view["description"])
+
+    def test_dotted_manual_ids_remain_bound_to_known_names(self):
+        data = fixture()
+        book, state, features, a, b, knowledge = data
+        raw = json.dumps(state["book"]).replace('"obj1"', '"obj.part"').replace('"card1"', '"card.part"')
+        book = EvidenceBook.from_json(raw)
+        state = deepcopy(state)
+        state["book"] = json.loads(book.to_json())
+        knowledge = deepcopy(knowledge)
+        knowledge["object_id"]["obj.part"] = knowledge["object_id"].pop("obj1")
+        knowledge["card_id"]["card.part"] = knowledge["card_id"].pop("card1")
+        data = (book, state, features, book.get_proposal(a.id), book.get_proposal(b.id), knowledge)
+        view = select(data)
+        self.assertTrue(view["can_confirm"] and view["can_correct"])
+        self.assertIn("Object [obj.part]", view["description"])
+        self.assertIn("Card [card.part]", view["description"])
+        del knowledge["object_id"]["obj.part"]
+        view = select(data)
+        self.assertFalse(view["can_confirm"] or view["can_correct"])
+        self.assertIn("Name unavailable [obj.part]", view["description"])
+
     def test_old_scope_is_displayed_but_cannot_correct_current_scope(self):
         data = fixture()
         book, state, _features, _a, _b, _knowledge = data
@@ -373,6 +412,31 @@ class SavedPredictionTests(unittest.TestCase):
         knowledge = {"binding_id": {"target": "Target", "bind1": "Jump"},
                      "object_id": {"obj1": "Object"}, "card_id": {"card1": "Card"}}
         return book, state, tuple(features), book.get_proposal("prop0"), book.get_proposal("prop1"), knowledge
+
+    def test_prediction_manual_ids_are_validated_by_kind(self):
+        from types import SimpleNamespace
+
+        knowledge = {"binding_id": {"bind1": "Binding"},
+                     "object_id": {"obj.part": "Object"}, "card_id": {"card.part": "Card"}}
+
+        def line(label):
+            result = SimpleNamespace(status="predicted", label=label, support=2)
+            return _prediction_line(result, other=False, knowledge=knowledge, language="en-US")
+
+        valid = line(("bind1", "obj.part", "card.part"))
+        self.assertIn("Binding", valid)
+        self.assertIn("Object", valid)
+        self.assertIn("Card", valid)
+        self.assertIn("support: 2", valid)
+        for label in (("bind.part", "obj.part", "card.part"),
+                      ("bind1", "obj/part", "card.part"),
+                      ("bind1", "obj.part", "a." + "x" * 63),
+                      ("bind1", True, "card.part")):
+            with self.subTest(label=label):
+                self.assertNotIn("support:", line(label))
+        unknown = line(("bind1", "unknown.part", "card.part"))
+        self.assertIn("Name unavailable", unknown)
+        self.assertNotIn("unknown.part", unknown)
 
     def test_replay_and_independent_are_separate_and_receipts_stable(self):
         data = self.data()

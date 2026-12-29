@@ -1,5 +1,12 @@
 # Change Log
 
+## Unreleased — Studio publication and review refinements
+
+- Describe creating a game with its initial knowledge record in one publication. Refresh after duplicate, stale or uncertain results before starting another review.
+- Clarify that saved video results can be reloaded and exported after original removal without restoring source or deletion permission.
+- Update candidate guidance for consent, review controls and the five display languages. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_studio_docs_ae -->
+
+
 ## Unreleased — Structured bindings, assessment summaries and Studio guidance
 
 - Describe the candidate's sequential and simultaneous binding steps, duration controls, controller slot numbering and conflict review. Add typed field-filter examples and a short catalogue batch JSON example.

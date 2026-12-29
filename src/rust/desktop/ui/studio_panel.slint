@@ -315,6 +315,8 @@ export component StudioPanel inherits Rectangle {
             }
         }
         if Studio.tab == 0 && root.has-root && !Studio.m-reviewing && !root.records-review-active : DeskButton {
+            height: 48px;
+            vertical-stretch: 0;
             caption: root.migration-open
                 ? Desk.tx("Hide database migration", "Hide database migration", "收合資料庫遷移", "收合資料庫移轉", "收起数据库迁移")
                 : Desk.tx("Create v3 from v1/v2", "Create v3 from v1/v2", "從 v1/v2 建立 v3", "從 v1/v2 建立 v3", "从 v1/v2 创建 v3");
@@ -354,6 +356,8 @@ export component StudioPanel inherits Rectangle {
             }
         }
         if Studio.tab == 0 && root.has-root && !Studio.m-reviewing && !root.records-review-active : DeskButton {
+            height: 48px;
+            vertical-stretch: 0;
             caption: root.records-open
                 ? Desk.tx("Hide records preview", "Hide records preview", "收合記錄預覽", "收合記錄預覽", "收起记录预览")
                 : Desk.tx("Inspect records / Save JSONL", "Inspect records / Save JSONL", "檢視記錄／另存 JSONL", "檢視記錄／另存 JSONL", "查看记录／另存 JSONL");
@@ -777,3 +781,4 @@ export component StudioPanel inherits Rectangle {
     }
 }
 // OpenAI-Codex_StudioLayoutAC
+// OpenAI-Codex_WorkspaceLayoutAE

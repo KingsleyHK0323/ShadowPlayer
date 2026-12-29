@@ -134,6 +134,33 @@ class NativeDesktopVerifierTests(unittest.TestCase):
             with self.subTest(actual=actual), self.assertRaises(qa.Failure):
                 qa.require_same(actual, expected, "mismatch")
 
+
+    # OpenAI-Codex_RootCheckAE: Categories never include values or unexpected keys.
+    def test_root_open_diagnostics_preserve_exact_contract(self):
+        with patch.object(qa, "expected_root_token", return_value="a" * 64):
+            expected = qa.workspace_state(Path("synthetic").absolute(), changed=True)
+        qa.require_root_open_same(dict(expected), expected)
+        cases = (
+            (None, "workspace_root_shape"),
+            ({key: value for key, value in expected.items() if key != "root_token"},
+             "workspace_root_shape"),
+            (dict(expected, private_key="private-value"), "workspace_root_shape"),
+            (dict(expected, root_token="private-value"), "workspace_root_identity"),
+            (dict(expected, workspace_path="private-value"), "workspace_root_identity"),
+            (dict(expected, warning="private-value"), "workspace_root_scan"),
+            (dict(expected, files=["private-value"]), "workspace_root_listing"),
+            (dict(expected, folders=["private-value"]), "workspace_root_listing"),
+            (dict(expected, root_index=False), "workspace_root_selection"),
+            (dict(expected, changed=1), "workspace_root_other"),
+            (dict(expected, dirty=0), "workspace_root_other"),
+        )
+        for actual, code in cases:
+            with self.subTest(code=code), self.assertRaises(qa.Failure) as caught:
+                qa.require_root_open_same(actual, expected)
+            self.assertEqual(str(caught.exception), code)
+            self.assertEqual(caught.exception.code, code)
+            self.assertNotIn("private", str(caught.exception))
+
     def test_workspace_snapshot_preserves_confirmation_and_noop_contract(self):
         root = Path("synthetic").absolute()
         with patch.object(qa, "expected_root_token", return_value="a" * 64):

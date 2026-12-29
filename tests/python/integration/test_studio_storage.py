@@ -4,14 +4,19 @@ OpenAI-Codex_storage_wire_qa
 OpenAI-Codex_PostRemoveExportAA
 OpenAI-Codex_SavedResultWireAB
 OpenAI-Codex_SavedResultWireAC
+OpenAI-Codex_ColdEngineAE
 """
 
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
+import queue
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 # OpenAI-Codex_SourceCode03
@@ -31,6 +36,168 @@ _HOSTED = (
 )
 _AREA = {"region_left": "0", "region_top": "0", "region_right": "100", "region_bottom": "100"}
 _SYNTHETIC = b"\x00\x00\x00\x18ftypisom" + b"synthetic storage wire fixture"
+
+
+# OpenAI-Codex_ColdEngineAE: Only this hosted fixture may start a local engine.
+_ENGINE_CWD = Path(__file__).resolve().parents[3] / "src" / "python"
+_COLD_LIMIT = 10 * 1024 * 1024
+_COLD_OPS = frozenset({"workspace_root_open", "workspace_studio", "workspace_video", "stop"})
+
+
+def _cold_file(path):
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(8 * 1024 * 1024 + 1)
+    except OSError:
+        raise RuntimeError("cold_engine_file") from None
+    if not 0 < len(data) <= 8 * 1024 * 1024:
+        raise RuntimeError("cold_engine_file")
+    return data
+
+
+def _cold_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("cold_engine_json")
+        result[key] = value
+    return result
+
+
+def _cold_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("cold_engine_json")
+    return number
+
+
+def _cold_constant(_value):
+    raise ValueError("cold_engine_json")
+
+
+class _ColdEngine:
+    """A bounded, sequential JSONL client for one independently started engine."""
+
+    def __init__(self, root):
+        self._root = root
+        self._process = None
+        self._reader = None
+        self._id = 0
+        self.exited = False
+
+    def __enter__(self):
+        if not _HOSTED or not Path(sys.executable).is_absolute():
+            raise RuntimeError("cold_engine_scope")
+        env = {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONNOUSERSITE": "1",
+               "TEMP": str(self._root), "TMP": str(self._root)}
+        if os.name == "nt":
+            for key in ("SystemRoot", "WINDIR"):
+                if key in os.environ:
+                    env[key] = os.environ[key]
+        try:
+            self._process = subprocess.Popen(
+                [sys.executable, "-B", "-m", "shadowplayer_worker.app.native_engine", "--native-engine"],
+                cwd=str(_ENGINE_CWD), env=env, shell=False, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except (OSError, ValueError):
+            raise RuntimeError("cold_engine_start") from None
+        return self
+
+    def handle(self, op, params, *, expected_error=None):
+        if op not in _COLD_OPS or type(params) is not dict or self._process is None:
+            raise RuntimeError("cold_engine_request")
+        self._id += 1
+        identifier = self._id
+        try:
+            request = json.dumps({"id": identifier, "op": op, "params": params},
+                                 ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            raise RuntimeError("cold_engine_request") from None
+        if len(request) > 65536:
+            raise RuntimeError("cold_engine_request")
+        replies = queue.Queue(maxsize=1)
+        process = self._process
+
+        # Bound both pipe writes and reads. Never include child output in an error.
+        def exchange():
+            try:
+                if process.stdin.write(request) != len(request):
+                    replies.put(None)
+                    return
+                process.stdin.flush()
+                replies.put(process.stdout.readline(_COLD_LIMIT + 2))
+            except (OSError, ValueError):
+                replies.put(None)
+
+        self._reader = threading.Thread(target=exchange, daemon=True)
+        self._reader.start()
+        try:
+            raw = replies.get(timeout=20)
+        except queue.Empty:
+            self._close()
+            raise RuntimeError("cold_engine_timeout") from None
+        self._reader.join(timeout=2)
+        if self._reader.is_alive():
+            self._close()
+            raise RuntimeError("cold_engine_timeout")
+        if type(raw) is not bytes or len(raw) > _COLD_LIMIT + 1 or not raw.endswith(b"\n"):
+            raise RuntimeError("cold_engine_frame")
+        try:
+            reply = json.loads(raw[:-1].decode("utf-8", errors="strict"), object_pairs_hook=_cold_pairs,
+                               parse_float=_cold_float, parse_constant=_cold_constant)
+        except (ValueError, UnicodeError, RecursionError, OverflowError):
+            raise RuntimeError("cold_engine_json") from None
+        if type(reply) is not dict or type(reply.get("id")) is not int or reply["id"] != identifier:
+            raise RuntimeError("cold_engine_reply")
+        if expected_error is not None:
+            if (expected_error != "delegate_error" or set(reply) != {"id", "ok", "error"}
+                    or reply["ok"] is not False or reply["error"] != expected_error):
+                raise RuntimeError("cold_engine_reply")
+            return None
+        if (set(reply) != {"id", "ok", "result"} or reply["ok"] is not True
+                or type(reply["result"]) is not dict):
+            raise RuntimeError("cold_engine_reply")
+        return reply["result"]
+
+    def _close(self):
+        process = self._process
+        if process is None:
+            return
+        try:
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            process.wait(timeout=10)
+            if self._reader is not None:
+                self._reader.join(timeout=10)
+                if self._reader.is_alive():
+                    raise RuntimeError("cold_engine_cleanup")
+            for stream in (process.stdin, process.stdout):
+                if stream is not None:
+                    stream.close()
+        except (OSError, subprocess.TimeoutExpired):
+            raise RuntimeError("cold_engine_cleanup") from None
+        finally:
+            self._process = None
+
+    def __exit__(self, exc_type, _exc, _traceback):
+        try:
+            if exc_type is None:
+                if self.handle("stop", {}) != {}:
+                    raise RuntimeError("cold_engine_stop")
+                self._process.stdin.close()
+                try:
+                    code = self._process.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError("cold_engine_stop") from None
+                if code != 0 or self._process.stdout.read(1) != b"":
+                    raise RuntimeError("cold_engine_stop")
+                self.exited = True
+        finally:
+            self._close()
+        return False
 
 
 @unittest.skipUnless(_HOSTED, "requires GitHub-hosted Windows or Linux")
@@ -333,10 +500,13 @@ class StudioStorageWireTests(unittest.TestCase):
 
             # OpenAI-Codex_ColdStorageAD: Start a new session after closing the original.
             def open_game(session):
-                session.handle("workspace_root_open", {"value": str(root), "confirmed": False})
+                opened = session.handle("workspace_root_open", {"value": str(root), "confirmed": False})
+                self.assertTrue(opened.get("root_index") == 0 and opened.get("workspace_path") == str(root),
+                                "cold_engine_root")
                 selected = session.handle("workspace_studio", {
                     "action": "select", "value": game, "confirmed": False})
-                self.assertEqual((selected["status"], selected["game_id"]), ("ready", game))
+                self.assertTrue(selected.get("status") == "ready" and selected.get("game_id") == game,
+                                "cold_engine_game")
 
             def cold_video(session, action, value="", edits=None, payload=None):
                 return session.handle("workspace_video", {
@@ -378,10 +548,37 @@ class StudioStorageWireTests(unittest.TestCase):
                 selected = cold_video(cold, "select-clip", "0")
                 self.assertFalse(selected["region_authorized"])
                 self.assertFalse(selected["can_delete_original"])
+                self.assertTrue(selected["storage_items"][0]["path"] == str(source), "cold_engine_metadata")
                 denied = cold_video(cold, "review-area", edits=_AREA)
                 self.assertNotIn("confirmation", denied)
                 self.assertFalse(denied["region_authorized"])
                 self.assertFalse(denied["can_delete_original"])
+                self.assertEqual(denied["status_code"], "source_required")
+                # Missing binding does not revoke Studio. Explicitly revoke before reselecting.
+                refreshed = cold_video(cold, "refresh")
+                self.assertTrue(not refreshed["region_authorized"] and not refreshed["can_delete_original"],
+                                "cold_engine_grant")
+                revoked = cold.handle("workspace_studio", {
+                    "action": "revoke", "value": "", "confirmed": False})
+                self.assertEqual(revoked["status"], "revoked")
+                with self.assertRaisesRegex(ValueError, "^workspace_studio$"):
+                    cold_video(cold, "refresh")
+                open_game(cold)
+                selected = cold_video(cold, "select-clip", "0")
+                self.assertTrue(selected["moments"] == [] and not selected["region_authorized"]
+                                and not selected["can_delete_original"], "cold_engine_reselected")
+                cold_video(cold, "select-storage", "0")
+                denied = cold_video(cold, "review-delete", "0")
+                self.assertNotIn("confirmation", denied)
+                self.assertEqual(denied["status_code"], "changed")
+                self.assertFalse(denied["region_authorized"])
+                self.assertFalse(denied["can_delete_original"])
+                with self.assertRaisesRegex(ValueError, "^workspace_studio$"):
+                    cold_video(cold, "refresh")
+                open_game(cold)
+                selected = cold_video(cold, "select-clip", "0")
+                self.assertTrue(selected["moments"] == [] and not selected["region_authorized"]
+                                and not selected["can_delete_original"], "cold_engine_reselected")
                 reload_export(cold, archive, original_export)
                 exported = cold_video(cold, "export", edits={"transfer_path": str(cold_export)})
                 self.assertEqual(exported["status_code"], "saved", exported)
@@ -402,6 +599,103 @@ class StudioStorageWireTests(unittest.TestCase):
             self.assertEqual(cold_export.read_bytes(), cold_bytes)
             self.assertEqual(archive.read_bytes(), original_export)
             self.assertFalse(source.exists())
+
+            # OpenAI-Codex_ColdEngineAE: Exercise two fresh processes after the original was removed.
+            process_export = root / "process-cold-export.spvideo"
+            self.assertTrue(not process_export.exists() and not source.exists(), "cold_engine_fixture")
+
+            def process_open(engine):
+                opened = engine.handle("workspace_root_open", {"value": str(root), "confirmed": False})
+                self.assertTrue(opened.get("root_index") == 0 and opened.get("workspace_path") == str(root),
+                                "cold_engine_root")
+                selected = engine.handle("workspace_studio", {
+                    "action": "select", "value": game, "confirmed": False})
+                self.assertTrue(selected.get("status") == "ready" and selected.get("game_id") == game,
+                                "cold_engine_game")
+
+            def no_grant(view):
+                self.assertTrue(view.get("region_authorized") is False
+                                and view.get("can_delete_original") is False, "cold_engine_grant")
+
+            def process_reload(engine, path, data):
+                preview = cold_video(engine, "reload", edits={"transfer_path": str(path)})
+                review = preview.get("confirmation")
+                self.assertTrue(type(review) is dict and review.get("requires_trust_reviews") is True
+                                and review.get("trusted_sha256") == sha256(data).hexdigest(),
+                                "cold_engine_review")
+                loaded = cold_video(engine, "confirm-review", review["token"],
+                                    edits={"transfer_path": str(path)},
+                                    payload={"trusted_sha256": review["trusted_sha256"]})
+                self.assertTrue(loaded.get("status_code") == "saved" and "confirmation" not in loaded,
+                                "cold_engine_reload")
+                no_grant(loaded)
+                selected = cold_video(engine, "select-clip", "0")
+                no_grant(selected)
+                result = cold_video(engine, "predict", payload={"evidence_id": evidence})
+                self.assertTrue(result.get("prediction") == prediction, "cold_engine_prediction")
+
+            def process_revoked(engine):
+                engine.handle("workspace_video", {
+                    "action": "refresh", "value": "", "edits": {}, "payload": {},
+                    "language": "en-US", "game_id": game}, expected_error="delegate_error")
+
+            def process_denied(engine):
+                selected = cold_video(engine, "select-clip", "0")
+                no_grant(selected)
+                self.assertTrue(selected["storage_items"][0]["path"] == str(source)
+                                and selected.get("moments") == [], "cold_engine_metadata")
+                denied = cold_video(engine, "review-area", edits=_AREA)
+                self.assertTrue("confirmation" not in denied and denied.get("status_code") == "source_required",
+                                "cold_engine_area")
+                no_grant(denied)
+                refreshed = cold_video(engine, "refresh")
+                no_grant(refreshed)
+                revoked = engine.handle("workspace_studio", {
+                    "action": "revoke", "value": "", "confirmed": False})
+                self.assertTrue(revoked.get("status") == "revoked", "cold_engine_revoke")
+                process_revoked(engine)
+                process_open(engine)
+                selected = cold_video(engine, "select-clip", "0")
+                no_grant(selected)
+                self.assertTrue(selected.get("moments") == [], "cold_engine_moments")
+                cold_video(engine, "select-storage", "0")
+                denied = cold_video(engine, "review-delete", "0")
+                self.assertTrue("confirmation" not in denied and denied.get("status_code") == "changed",
+                                "cold_engine_delete")
+                no_grant(denied)
+                process_revoked(engine)
+                process_open(engine)
+                selected = cold_video(engine, "select-clip", "0")
+                no_grant(selected)
+                self.assertTrue(selected.get("moments") == [], "cold_engine_moments")
+
+            with _ColdEngine(root) as first_engine:
+                process_open(first_engine)
+                selected = cold_video(first_engine, "select-clip", "0")
+                no_grant(selected)
+                process_denied(first_engine)
+                process_reload(first_engine, archive, original_export)
+                # Export is an explicit new-file action after the trusted reload review.
+                self.assertTrue(not process_export.exists(), "cold_engine_destination")
+                exported = cold_video(first_engine, "export", edits={"transfer_path": str(process_export)})
+                self.assertTrue(exported.get("status_code") == "saved", "cold_engine_export")
+                no_grant(exported)
+                process_bytes = _cold_file(process_export)
+                try:
+                    check_portable_model(process_bytes)
+                except (AssertionError, ValueError, KeyError, TypeError, StopIteration):
+                    raise RuntimeError("cold_engine_model") from None
+            self.assertTrue(first_engine.exited, "cold_engine_stop")
+
+            with _ColdEngine(root) as second_engine:
+                process_open(second_engine)
+                process_reload(second_engine, process_export, process_bytes)
+                process_denied(second_engine)
+            self.assertTrue(second_engine.exited, "cold_engine_stop")
+            self.assertTrue(_cold_file(process_export) == process_bytes
+                            and _cold_file(archive) == original_export
+                            and _cold_file(portable) == portable_bytes and not source.exists(),
+                            "cold_engine_sources_unchanged")
 
 
 # OpenAI-Codex_InventoryJourneyY

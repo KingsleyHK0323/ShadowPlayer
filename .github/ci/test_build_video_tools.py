@@ -108,17 +108,142 @@ class VideoContractTests(unittest.TestCase):
                 self.assertNotIn("r_frame_rate", " ".join(arguments))
                 self.assertEqual(arguments[-2:], ["-i", "fd:"])
 
+    # OpenAI-Codex_ProbeSmokeAE: Keep decoded and header-only rounds distinct.
     def test_smoke_reports_each_fixed_phase(self):
         with patch.object(video, "synthetic_ivf", return_value=Path("unused")), \
              patch.object(video, "encode_fixture") as encode, \
              patch.object(video, "probe_fixture") as probe, \
+             patch.object(video, "probe_header_fixture") as header, \
              patch.object(video, "decode_fixture") as decode:
-            for phase, operation in (("encode", encode), ("probe", probe), ("decode", decode)):
+            for phase, operation, code in (("encode", encode, "encode"), ("probe", probe, "probe"),
+                                           ("header", header, "header-probe"), ("decode", decode, "decode")):
                 operation.side_effect = RuntimeError("untrusted")
                 with self.subTest(phase=phase), self.assertRaises(video.StageFailure) as failure:
                     video.smoke(Path("unused"), Path("unused"), Path("unused"))
-                self.assertEqual(str(failure.exception), "synthetic-mp4-" + phase)
+                self.assertEqual(str(failure.exception), "synthetic-mp4-" + code)
                 operation.side_effect = None
+
+    def test_header_probe_shape_and_private_data(self):
+        stream = {"index": 0, "codec_type": "video", "width": 64, "height": 48,
+                  "disposition": {"attached_pic": 0}}
+        report = {"streams": [stream], "chapters": [], "programs": [], "format": {"format_name": "avi"}}
+        self.assertIsNone(video.header_probe_issue(json.dumps(report)))
+        cases = (
+            ("shape", "private path"),
+            ("shape", json.dumps({"streams": []})),
+            ("shape", json.dumps({"streams": [stream, stream]})),
+            ("shape", json.dumps({"streams": [stream | {"codec_type": "audio"}]})),
+            ("shape", '{"streams":[],"streams":[]}'),
+            ("shape", '{"streams":NaN}'),
+            ("size", "x" * 65537),
+            ("size", json.dumps({"streams": [stream | {"width": 63}]})),
+            ("size", json.dumps({"streams": [stream | {"height": True}]})),
+            ("index", json.dumps({"streams": [stream | {"index": False}]})),
+            ("index", json.dumps({"streams": [stream | {"index": 1}]})),
+            ("disposition", json.dumps({"streams": [stream | {"disposition": {"attached_pic": False}}]})),
+            ("disposition", json.dumps({"streams": [stream | {"disposition": {"attached_pic": 1}}]})),
+            ("references", json.dumps(report | {"chapters": [{"id": 1}]})),
+            ("references", json.dumps(report | {"programs": None})),
+        )
+        for reason, payload in cases:
+            with self.subTest(reason=reason):
+                self.assertEqual(video.header_probe_issue(payload), reason)
+
+    def test_header_probe_uses_reopened_fd_and_exact_rust_options(self):
+        report = json.dumps({"streams": [{"index": 0, "codec_type": "video", "width": 64,
+                                          "height": 48, "disposition": {"attached_pic": 0}}]})
+        aliases = {"mov": "mov,mp4,m4a,3gp,3g2,mj2", "matroska": "matroska,webm", "avi": "avi"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            command = root / "ffprobe"
+            command.write_bytes(b"synthetic command")
+            for extension, demuxer, _muxer, codec in video.SYNTHETIC_CASES:
+                fixture = root / ("synthetic." + extension)
+                fixture.write_bytes(b"synthetic fixture")
+                with self.subTest(extension=extension), patch.object(video, "run", return_value=report) as run:
+                    video.probe_header_fixture(command, fixture, extension, demuxer)
+                    args = [str(command), "-max_alloc", "268435456", "-protocol_whitelist", "fd",
+                            "-format_whitelist", aliases[demuxer], "-probesize", "8388608",
+                            "-analyzeduration", "5000000", "-f", demuxer]
+                    if demuxer == "mov":
+                        args.extend(["-enable_drefs", "0", "-use_absolute_path", "0"])
+                    args.extend(["-v", "error", "-nofind_stream_info", "-show_entries",
+                                 "stream=index,codec_type,width,height:stream_disposition=attached_pic:format=format_name:chapter=id:program=program_id",
+                                 "-of", "json", "-i", "fd:"])
+                    self.assertEqual(run.call_args.args[0], args)
+                    self.assertEqual(run.call_args.kwargs["cwd"], root)
+                    self.assertEqual(run.call_args.kwargs["env"], {})
+                    self.assertEqual(run.call_args.kwargs["timeout"], 60)
+                    self.assertTrue(run.call_args.kwargs["stdin"].closed)
+    def test_header_probe_reopens_after_counted_probe(self):
+        counted = json.dumps({"streams": [{"codec_name": "mpeg4", "width": 64, "height": 48,
+                                          "nb_read_frames": "2"}],
+                              "frames": [{"pts_time": "0.000000"}, {"pts_time": "0.500000"}]})
+        header = json.dumps({"streams": [{"index": 0, "codec_type": "video", "width": 64,
+                                          "height": 48, "disposition": {"attached_pic": 0}}]})
+        inputs = []
+
+        def capture(args, **kwargs):
+            incoming = kwargs["stdin"]
+            inputs.append((incoming, incoming.tell(), incoming.read(1)))
+            return counted if "-count_frames" in args else header
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            command, fixture = root / "ffprobe", root / "synthetic.mp4"
+            command.write_bytes(b"synthetic command")
+            fixture.write_bytes(b"synthetic fixture")
+            with patch.object(video, "run", side_effect=capture) as run:
+                video.probe_fixture(command, fixture, "mov", "mpeg4")
+                video.probe_header_fixture(command, fixture, "mp4", "mov")
+            self.assertEqual(run.call_count, 2)
+            self.assertIsNot(inputs[0][0], inputs[1][0])
+            self.assertEqual([entry[1:] for entry in inputs], [(0, b"s"), (0, b"s")])
+            self.assertTrue(all(entry[0].closed for entry in inputs))
+            self.assertIn("-count_frames", run.call_args_list[0].args[0])
+            self.assertNotIn("-count_frames", run.call_args_list[1].args[0])
+
+    def test_header_probe_failure_codes_are_fixed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            command, fixture = root / "ffprobe", root / "synthetic.mp4"
+            with self.assertRaises(video.StageFailure) as error:
+                video.probe_header_fixture(command, fixture, "mp4", "mov")
+            self.assertEqual(str(error.exception), "synthetic-mp4-header-command")
+            command.write_bytes(b"synthetic command")
+            with self.assertRaises(video.StageFailure) as error:
+                video.probe_header_fixture(command, fixture, "mp4", "mov")
+            self.assertEqual(str(error.exception), "synthetic-mp4-header-path")
+            fixture.write_bytes(b"synthetic fixture")
+            for failure in (OSError("private"), video.subprocess.CalledProcessError(1, "private"),
+                            video.subprocess.TimeoutExpired("private", 60)):
+                with self.subTest(failure=type(failure).__name__), patch.object(video, "run", side_effect=failure):
+                    with self.assertRaises(video.StageFailure) as error:
+                        video.probe_header_fixture(command, fixture, "mp4", "mov")
+                    self.assertEqual(str(error.exception), "synthetic-mp4-header-process")
+            with patch.object(video, "run", return_value="private path"):
+                with self.assertRaises(video.StageFailure) as error:
+                    video.probe_header_fixture(command, fixture, "mp4", "mov")
+                self.assertEqual(str(error.exception), "synthetic-mp4-header-shape")
+            with self.assertRaises(video.StageFailure) as error:
+                video.probe_header_fixture(command, fixture, "private", "mov")
+            self.assertEqual(str(error.exception), "synthetic-header-format")
+
+    def test_smoke_runs_both_probe_rounds_in_order(self):
+        with patch.object(video, "synthetic_ivf", return_value=Path("unused")), \
+             patch.object(video, "encode_fixture") as encode, \
+             patch.object(video, "probe_fixture") as decoded, \
+             patch.object(video, "probe_header_fixture") as header, \
+             patch.object(video, "decode_fixture") as decode, patch("builtins.print") as output:
+            video.smoke(Path("ffmpeg"), Path("ffprobe"), Path("work"))
+            for index, (extension, demuxer, _muxer, codec) in enumerate(video.SYNTHETIC_CASES):
+                fixture = Path("work") / ("synthetic." + extension)
+                self.assertEqual(decoded.call_args_list[index].args, (Path("ffprobe"), fixture, demuxer, codec))
+                self.assertEqual(header.call_args_list[index].args, (Path("ffprobe"), fixture, extension, demuxer))
+            for operation in (encode, decoded, header, decode):
+                self.assertEqual(operation.call_count, 5)
+            output.assert_called_once_with("VIDEO_SYNTHETIC_OK containers=mp4,mov,mkv,avi,webm protocol=fd")
+
 
     def test_component_list_parsing(self):
         report = " D  mov,mp4,m4a QuickTime\n V....D h264 decoder\n ... testsrc source\n"

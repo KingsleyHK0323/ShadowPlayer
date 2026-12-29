@@ -1,5 +1,6 @@
 //! Bounded local video decoding. The host supplies trusted hashes for fixed tools.
 //! OpenAI-Codex_VideoCore52
+//! OpenAI-Codex_DecoderReasonAE
 //! OpenAI-Codex_SizeProbeU
 //! OpenAI-Codex_SourceCode03
 //! OpenAI-Codex_SceneCueDecodeZ_QA_02
@@ -1008,6 +1009,11 @@ impl ProbeMemory {
     fn terminate_job(&self) {}
 }
 
+// Only the probe process exit is translated. Cancellation and control errors remain intact.
+fn probe_finish_error(code: &'static str) -> &'static str {
+    if code == "decode_failed" { "probe_failed" } else { code }
+}
+
 fn probe_dimensions(program: &Path, root: &Path, file: &mut File, format: &str,
     control: &Arc<Control>) -> VideoResult<VideoDimensions>
 {
@@ -1024,7 +1030,7 @@ fn probe_dimensions(program: &Path, root: &Path, file: &mut File, format: &str,
     let mut bytes = Vec::new();
     output.take(MAX_PROBE + 1).read_to_end(&mut bytes).map_err(|_| "probe_failed")?;
     if bytes.len() as u64 > MAX_PROBE { return Err("probe_limit"); }
-    process.finish(control)?;
+    process.finish(control).map_err(probe_finish_error)?;
     control.check()?;
     let (_, width, height) = parse_probe(&bytes)?;
     Ok(VideoDimensions { width, height })
@@ -1073,7 +1079,7 @@ fn probe(program: &Path, root: &Path, file: &mut File, format: &str,
     let mut bytes = Vec::new();
     output.take(MAX_PROBE + 1).read_to_end(&mut bytes).map_err(|_| "probe_failed")?;
     if bytes.len() as u64 > MAX_PROBE { return Err("probe_limit"); }
-    process.finish(control)?;
+    process.finish(control).map_err(probe_finish_error)?;
     parse_probe(&bytes)
 }
 
@@ -1297,6 +1303,14 @@ fn decode(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64, sc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_exit_preserves_control_failures() {
+        assert_eq!(probe_finish_error("decode_failed"), "probe_failed");
+        for code in ["cancelled", "timeout", "process_wait", "process_start"] {
+            assert_eq!(probe_finish_error(code), code);
+        }
+    }
 
     #[test]
     fn cancelled_and_expired_processes_are_rejected_before_launch() {

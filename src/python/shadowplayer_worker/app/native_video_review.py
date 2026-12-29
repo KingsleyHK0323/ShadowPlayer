@@ -7,6 +7,7 @@ OpenAI-Codex_SavedPredictionAB
 OpenAI-Codex_PredictionReview
 OpenAI-Codex_PredictionBudget
 OpenAI-Codex_ArchiveEvidenceAC
+OpenAI-Codex_ReviewNamesAE
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import unicodedata
 
 from shadowplayer_worker.app.native_video_moments import annotation_window
 from shadowplayer_worker.learning.video_learning import FeatureEvidence, VideoModel
-from shadowplayer_worker.workspace.video_evidence import EvidenceBook, InputLink, Proposal
+from shadowplayer_worker.workspace.video_evidence import EvidenceBook, InputLink, Proposal, valid_link_id
 
 _LANGUAGES = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", re.ASCII)
@@ -194,8 +195,11 @@ def review_projection(book, proposals):
     return links, statuses
 
 
-def _safe_name(value):
-    return (type(value) is str and 0 < len(value) <= 128 and value.strip() == value
+def _safe_name(value, kind):
+    # Binding names retain their original limit; object and card names use
+    # the same 200-character limit as their manually maintained records.
+    limit = 128 if kind == "binding_id" else 200
+    return (kind in _KINDS and type(value) is str and 0 < len(value) <= limit and value.strip() == value
             and all(ch.isprintable() and not unicodedata.category(ch).startswith("C")
                     and ch not in "/\\:" for ch in value))
 
@@ -209,9 +213,9 @@ def _link_text(link, knowledge, word):
         if key is None:
             parts.append(f"{word(kind)}: {word('none')}")
             continue
-        _id(key)
+        _need(valid_link_id(kind, key))
         name = knowledge[kind].get(key)
-        if not _safe_name(name):
+        if not _safe_name(name, kind):
             known = False
             name = word("missing")
         parts.append(f"{word(kind)}: {name} [{key}]")
@@ -390,7 +394,7 @@ def _prediction_line(result, *, other, knowledge, language, compact=False):
                                      and -1000 <= offset <= 1000)))
     if status == "predicted":
         valid = (valid and type(label) is tuple and len(label) == len(_KINDS)
-                 and all(v is None or (type(v) is str and _ID.fullmatch(v)) for v in label))
+                 and all(v is None or valid_link_id(kind, v) for kind, v in zip(_KINDS, label)))
     else:
         valid = valid and label is None
     parts = [heading, word(status) if valid else word("unavailable")]
@@ -405,7 +409,7 @@ def _prediction_line(result, *, other, knowledge, language, compact=False):
     if label is not None and not compact:
         for kind, key in zip(_KINDS, label):
             value = name("none") if key is None else knowledge[kind].get(key)
-            if key is not None and not _safe_name(value):
+            if key is not None and not _safe_name(value, kind):
                 value = name("missing")
             parts.append(f"{name(kind)}: {value}")
     parts.append(f"{word('sources' if other else 'support')}: {count}")

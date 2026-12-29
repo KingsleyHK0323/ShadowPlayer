@@ -23,6 +23,9 @@ from shadowplayer_worker.app import native_knowledge as knowledge
 from shadowplayer_worker.app.native_knowledge import LANGUAGES, KnowledgeServiceError, NativeKnowledge
 
 
+_UNSPECIFIED = object()
+
+
 class FakeRepository:
     def __init__(self):
         self.names = {}
@@ -43,6 +46,13 @@ class FakeRepository:
         self.names[key] = name
         return key
 
+    def create_game_with_knowledge(self, name, game_id, value):
+        if game_id in self.names or any(n.casefold() == name.casefold() for n in self.names.values()):
+            raise ValueError("conflict")
+        self.names[game_id] = name
+        self.write(game_id, "knowledge", 0, value, "knowledge:create-game", expected_value=None)
+        return game_id
+
     def create_game_from_knowledge(self, name, game_id, value):
         if game_id in self.names or any(n.casefold() == name.casefold() for n in self.names.values()):
             raise ValueError("conflict")
@@ -55,10 +65,11 @@ class FakeRepository:
         self.reads.append(game_id)
         return copy.deepcopy(self.values.get(game_id, (0, None)))
 
-    def write(self, game_id, domain, expected_revision, value, summary):
+    def write(self, game_id, domain, expected_revision, value, summary, *, expected_value=_UNSPECIFIED):
         assert domain == "knowledge" and game_id in self.names
-        revision, _ = self.values.get(game_id, (0, None))
-        if revision != expected_revision:
+        revision, current = self.values.get(game_id, (0, None))
+        if (revision != expected_revision or
+                (expected_value is not _UNSPECIFIED and knowledge._json(current) != knowledge._json(expected_value))):
             raise ValueError("conflict")
         revision += 1
         self.values[game_id] = (revision, copy.deepcopy(value))
@@ -1075,8 +1086,13 @@ class NativeKnowledgeTests(unittest.TestCase):
         self.call("new")
         self.call("binding-step", "append|keyboard|A|-|1", edits={"binding-action": "Jump"})
         writes = list(self.repo.writes)
-        revision, data = self.repo.values[game]
-        self.repo.values[game] = (revision + 1, data)
+        # A valid concurrent edit changes both the revision and the domain steps.
+        other = NativeKnowledge()
+        self.call("game", game, service=other)
+        self.call("new", service=other)
+        other_review = self.call("save", edits={"name": "Other"}, service=other)
+        self.call("confirm", other_review["review_id"], service=other)
+        writes = list(self.repo.writes)
         rejected = self.call("binding-step", "drop-step|0")
         self.assertEqual(rejected["notice"], knowledge._t(self.language, "stale"))
         raw = next(f["value"] for f in rejected["fields"] if f["id"] == "strokes")
@@ -1088,8 +1104,11 @@ class NativeKnowledgeTests(unittest.TestCase):
         self.create_record("Alpha", cost="2")
         self.create_record("Beta", cost="3")
         writes = list(self.repo.writes)
-        all_rows = self.call("search", "2", query="2")
+        all_rows = self.call("search", "Alpha", query="Alpha")
         self.assertEqual([r["title"] for r in all_rows["rows"]], ["Alpha"])
+        # Numeric text can also match a record ID; use the typed field filter.
+        exact = self.call("search", "cost=2", query="cost=2", filter_index=1)
+        self.assertEqual([r["title"] for r in exact["rows"]], ["Alpha"])
         filtered = self.call("search", "cost=3", query="cost=3", filter_index=1)
         self.assertEqual([r["title"] for r in filtered["rows"]], ["Beta"])
         for query in ("", "cost=", "unknown=3", "cost=true"):
@@ -1104,6 +1123,27 @@ class NativeKnowledgeTests(unittest.TestCase):
         self.assertEqual(self.repo.writes, writes)
 
 
+
+    def test_binding_step_cannot_cross_games_or_use_a_removed_game(self):
+        first = self.create_game("First")
+        second = self.create_game("Second")
+        self.call("game", first)
+        self.call("section", "1")
+        self.confirm(self._create_binding_profile_review())
+        self.call("new")
+        draft = self.call("binding-step", "append|keyboard|A|-|1")
+        raw = next(f["value"] for f in draft["fields"] if f["id"] == "strokes")
+        writes = list(self.repo.writes)
+        blocked = self.call("game", second)
+        self.assertEqual(blocked["game_id"], first)
+        self.assertEqual(blocked["notice"], knowledge._t(self.language, "dirty"))
+        self.repo.names.pop(first)
+        stale = self.call("binding-step", "drop-step|0")
+        self.assertEqual(stale["notice"], knowledge._t(self.language, "stale"))
+        self.assertEqual(stale["fields"], [])
+        self.assertEqual(self.service._editor["values"]["strokes"], raw)
+        self.assertEqual(self.repo.writes, writes)
+        self.assertEqual(self.repo.values[second][0], 1)
 
     def test_binding_conflict_filter_and_hidden_view_filter(self):
         self.create_game("Game")
@@ -1265,6 +1305,57 @@ class NativeKnowledgeTests(unittest.TestCase):
 
 
 
+    def test_game_creation_is_one_publication_and_never_retries_unknown(self):
+        self.call("new-game")
+        review = self.call("save", edits={"game-name": "New"})
+        self.assertTrue(review["can_confirm"])
+        self.repo.fail_after_write = True
+        result = self.call("confirm", review["review_id"])
+        self.assertTrue(self.service._uncertain)
+        self.assertFalse(result["can_confirm"])
+        self.assertEqual(len(self.repo.names), 1)
+        self.assertEqual(len(self.repo.writes), 1)
+        game = next(iter(self.repo.names))
+        revision, data = self.repo.values[game]
+        self.assertEqual(revision, 1)
+        self.assertEqual(data["steps"], [{"number": 1, "action": "create-game", "section": 0, "subject": game}])
+        self.assertEqual(self.repo.writes[0][2], "knowledge:create-game")
+        self.call("confirm", review["review_id"])
+        self.assertEqual(len(self.repo.writes), 1)
+
+    def test_confirmation_rechecks_same_revision_at_write(self):
+        game = self.create_game("Game")
+        branch = FakeRepository()
+        branch.names = copy.deepcopy(self.repo.names)
+        branch.values = copy.deepcopy(self.repo.values)
+        other = NativeKnowledge()
+        self.call("game", game, service=other, repo=branch)
+        self.call("new", service=other, repo=branch)
+        branch_review = self.call("save", edits={"name": "External"}, service=other, repo=branch)
+        self.call("confirm", branch_review["review_id"], service=other, repo=branch)
+        self.create_record("Local")
+        revision, original = self.repo.values[game]
+        alternate_revision, alternate = branch.values[game]
+        self.assertEqual(revision, alternate_revision)
+        self.assertNotEqual(original, alternate)
+        self.call("new")
+        review = self.call("save", edits={"name": "Draft"})
+        writes = list(self.repo.writes)
+        original_write = self.repo.write
+        expected_values = []
+
+        def replace_before_write(*args, **kwargs):
+            expected_values.append(copy.deepcopy(kwargs["expected_value"]))
+            self.repo.values[game] = (alternate_revision, copy.deepcopy(alternate))
+            return original_write(*args, **kwargs)
+
+        self.repo.write = replace_before_write
+        self.call("confirm", review["review_id"])
+        self.assertEqual(expected_values, [original])
+        self.assertTrue(self.service._uncertain)
+        self.assertEqual(self.repo.writes, writes)
+        self.assertEqual(self.repo.values[game], (alternate_revision, alternate))
+
     def test_controller_binding_list_shows_one_based_slot(self):
         self.create_game("Game")
         self.call("section", "1")
@@ -1282,3 +1373,4 @@ if __name__ == "__main__":
     unittest.main()
 
 # OpenAI-Codex_RestoreKnowledgeY
+# OpenAI-Codex_GamePublishAE

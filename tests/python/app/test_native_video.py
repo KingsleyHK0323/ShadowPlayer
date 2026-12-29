@@ -10,6 +10,7 @@ OpenAI-Codex_WindowProofX
 OpenAI-Codex_InventoryServiceY
 OpenAI-Codex_VideoServiceFixZ
 OpenAI-Codex_PostRemoveExportAA
+OpenAI-Codex_CatalogNamesAE
 """
 import copy
 from contextlib import contextmanager
@@ -72,9 +73,10 @@ class Repository:
             return 1, copy.deepcopy(self.knowledge[game])
         return copy.deepcopy(self.rows.get((game, domain), (0, None)))
 
-    def write(self, game, domain, expected_revision, value, summary):
-        revision, _ = self.read(game, domain)
-        if revision != expected_revision:
+    def write(self, game, domain, expected_revision, value, summary, *, expected_value=...):
+        revision, current = self.read(game, domain)
+        if revision != expected_revision or (expected_value is not ... and
+                native_video._canonical(current) != native_video._canonical(expected_value)):
             raise ValueError("revision")
         self.rows[game, domain] = revision + 1, copy.deepcopy(value)
         self.writes += 1
@@ -793,9 +795,9 @@ class NativeVideoTests(unittest.TestCase):
     def test_uncertain_batch_write_is_not_retried_or_bound(self):
         original = self.repo.write
         calls = []
-        def uncertain(*args):
+        def uncertain(*args, **kwargs):
             calls.append(args[1])
-            original(*args)
+            original(*args, **kwargs)
             raise OSError("synthetic")
         with patch.object(self.repo, "write", side_effect=uncertain):
             view = self.call("add-clips", edits={"clip_start": "0", "clip_end": "1000"},
@@ -998,6 +1000,129 @@ class NativeVideoTests(unittest.TestCase):
         first = self.call("reload", edits={"transfer_path": "/export/video.json"})
         self.call("confirm-review", first["confirmation"]["token"])
         self.assertEqual(self.repo.writes, before)
+
+    def test_video_writes_bind_the_exact_previous_snapshot(self):
+        with patch.object(self.repo, "write", wraps=self.repo.write) as write:
+            first = self.call("add-clip", edits={"video_path": "/private/first.mp4",
+                "clip_start": "0", "clip_end": "1000"}, payload={"clip_sha256": SHA})
+            self.assertEqual(first["status_code"], "saved")
+            _, previous = self.repo.read(GAME, "video")
+            second = self.call("add-clip", edits={"video_path": "/private/second.mp4",
+                "clip_start": "0", "clip_end": "1000"}, payload={"clip_sha256": "b" * 64})
+            self.assertEqual(second["status_code"], "saved")
+            self.assertEqual(write.call_count, 2)
+            self.assertIsNone(write.call_args_list[0].kwargs["expected_value"])
+            self.assertEqual(write.call_args_list[1].kwargs["expected_value"], previous)
+
+
+    def test_catalogue_names_use_knowledge_limits_and_stable_ids(self):
+        document = self.repo.knowledge[GAME]
+        manual = GameKnowledge.from_dict(document["manual"])
+        catalogue = GameKnowledge.from_dict(document["catalogue"])
+        for store, prefix in ((manual, "6"), (catalogue, "7")):
+            store.create_record(prefix * 32, {"name": "物" * 129}, confirmed=True)
+            store.create_record(prefix + "a", {"name": "長" * 200}, confirmed=True)
+            store.create_record(prefix + "b", {"name": "短名"}, confirmed=True)
+            before = store.to_dict()
+            with self.assertRaises(ValueError):
+                store.create_record(prefix + "c", {"name": "長" * 201}, confirmed=True)
+            self.assertEqual(store.to_dict(), before)
+        document["manual"], document["catalogue"] = manual.to_dict(), catalogue.to_dict()
+        knowledge = NativeVideo._knowledge(self.repo, GAME)
+        for kind, prefix in (("object_id", "6"), ("card_id", "7")):
+            self.assertEqual(knowledge[kind][prefix * 32], "物" * 129)
+            self.assertEqual(knowledge[kind][prefix + "a"], "長" * 200)
+        self.assertEqual(knowledge["binding_id"][BINDING], "Move")
+        with self.assertRaises(ValueError):
+            Binding(BINDING, "動" * 129, (Stroke((Control("keyboard", "A"),), 100),))
+        rows = self.call("refresh", edits={"catalog_query": "短名"})["catalog"]
+        self.assertEqual({(r["status"], r["detail"], r["title"]) for r in rows},
+                         {("object_id", "6b", "短名"), ("card_id", "7b", "短名")})
+        for i, row in enumerate(rows):
+            selected = self.call("select-catalog", str(i), edits={"catalog_query": "短名"})
+            self.assertEqual(selected["selected_" + row["status"]], row["detail"])
+
+    def test_dotted_knowledge_ids_are_scoped_and_binding_ids_cannot_be_forged(self):
+        document = self.repo.knowledge[GAME]
+        for domain, dotted, short in (("manual", "object.v1", "obj"),
+                                      ("catalogue", "card.v1", "card")):
+            store = GameKnowledge.from_dict(document[domain])
+            store.create_record(dotted, {"name": "長名" * 100}, confirmed=True)
+            store.create_record(short, {"name": "短名"}, confirmed=True)
+            document[domain] = store.to_dict()
+        knowledge = NativeVideo._knowledge(self.repo, GAME)
+        self.assertEqual(knowledge["object_id"]["object.v1"], "長名" * 100)
+        self.assertEqual(knowledge["card_id"]["card.v1"], "長名" * 100)
+        self.assertEqual(knowledge["object_id"]["obj"], "短名")
+        self.assertEqual(knowledge["card_id"]["card"], "短名")
+        link = NativeVideo._link({"binding_id": BINDING, "object_id": "object.v1",
+                                  "card_id": "card.v1"}, 0, knowledge)
+        self.assertEqual((link.binding_id, link.object_id, link.card_id, link.input_ms),
+                         (BINDING, "object.v1", "card.v1", 0))
+        rows = self.call("refresh", edits={"catalog_query": "短名"})["catalog"]
+        self.assertEqual({(r["status"], r["detail"]) for r in rows},
+                         {("object_id", "obj"), ("card_id", "card")})
+        # Even a forged lookup entry must not admit a dotted binding identifier.
+        forged = copy.deepcopy(knowledge)
+        forged["binding_id"]["binding.fake"] = "Forged"
+        for binding in ("binding.fake", "missing", 1, False):
+            with self.subTest(binding=binding), self.assertRaises(ValueError):
+                NativeVideo._link({"binding_id": binding, "object_id": "object.v1",
+                                   "card_id": "card.v1"}, 0, forged)
+        with self.assertRaises(ValueError):
+            Binding("binding.fake", "Forged", (Stroke((Control("keyboard", "A"),), 100),))
+        for invalid in ("bad..id/other", ".leading", "x" * 64 + ".v", "absent.v1"):
+            with self.subTest(object_id=invalid), self.assertRaises(ValueError):
+                NativeVideo._link({"binding_id": BINDING, "object_id": invalid,
+                                   "card_id": "card.v1"}, 0, knowledge)
+
+
+    def test_real_video_write_rejects_same_revision_different_content(self):
+        # Two valid stores share a game identity and revision but have different video data.
+        with TemporaryDirectory() as temporary:
+            root, branch = Path(temporary) / "root", Path(temporary) / "branch"
+            root.mkdir()
+            branch.mkdir()
+            repository = StudioRepository(root, registered_roots=(root,))
+            game = repository.create_game("Synthetic")
+            target = root / ".shadowplayer-studio" / game / "learning.spdb"
+            other = branch / ".shadowplayer-studio" / game / "learning.spdb"
+            other.parent.mkdir(parents=True)
+            other.write_bytes(target.read_bytes())
+            branch_repo = StudioRepository(branch, registered_roots=(branch,))
+            initial = native_video._empty()
+            replacement = copy.deepcopy(initial)
+            replacement["clips"].append({"id": "8" * 32, "sha256": SHA,
+                "path": str(branch / "other.avi"), "start": 0, "end": 1000,
+                "masks": [], "area": None})
+            repository.write(game, "video", 0, initial, "video:add-clip")
+            branch_repo.write(game, "video", 0, replacement, "video:add-clip")
+            self.assertEqual(repository.read(game, "video"), (1, initial))
+            self.assertEqual(branch_repo.read(game, "video"), (1, replacement))
+            media = root / "synthetic.avi"
+            media.write_bytes(synthetic_avi())
+            digest = hashlib.sha256(media.read_bytes()).hexdigest()
+            self.video = NativeVideo(clock=lambda: self.now)
+            original = repository.write
+            calls = []
+
+            def replace_before_write(*args, **kwargs):
+                calls.append(kwargs["expected_value"])
+                target.write_bytes(other.read_bytes())
+                return original(*args, **kwargs)
+
+            with patch.object(repository, "write", side_effect=replace_before_write):
+                view = self.video.handle("workspace_video", {"action": "add-clip", "value": "",
+                    "edits": {"video_path": str(media), "clip_start": "0", "clip_end": "1000"},
+                    "language": "en-US", "game_id": game,
+                    "payload": {"clip_sha256": digest}}, repository=repository)
+            self.assertEqual(calls, [initial])
+            self.assertEqual(view["status_code"], "save_uncertain")
+            self.assertFalse(view["region_authorized"])
+            self.assertIsNone(self.video._permit)
+            self.assertEqual(repository.read(game, "video"), (1, replacement))
+            self.video.close()
+
 
     def test_real_repository_uses_game_scoped_knowledge(self):
         with TemporaryDirectory() as root:

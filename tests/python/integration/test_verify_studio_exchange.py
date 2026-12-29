@@ -1,4 +1,4 @@
-"""Synthetic contract tests for Studio exchange. OpenAI-Codex_exchange_compact_qa. OpenAI-Codex_StudioExchangeAC."""
+"""Synthetic contract tests for Studio exchange. OpenAI-Codex_exchange_compact_qa. OpenAI-Codex_StudioExchangeAC. OpenAI-Codex_DomainExchangeAE."""
 
 from pathlib import Path
 import os
@@ -29,6 +29,7 @@ def host(system, job):
 
 class StudioExchangeTests(unittest.TestCase):
     def setUp(self):
+        self.runner_temp = os.environ.get("RUNNER_TEMP")
         # Preserve synthetic fixtures for inspection; never remove user data.
         self.root = Path(tempfile.mkdtemp(prefix="shadowplayer-studio-test-")).absolute()
         self.linux = host("Linux", exchange.LINUX_EXPORT)
@@ -236,6 +237,116 @@ class StudioExchangeTests(unittest.TestCase):
         self.assertEqual((prediction.status, prediction.label, prediction.sources, prediction.offset_ms),
                          ("insufficient", None, 1, None))
         exchange._check_cross_source_model(documents["model.spvideo"])
+
+
+    # OpenAI-Codex_DomainExchangeAE: Validate real domain histories and hosted file migration.
+    def test_knowledge_domain_identity_and_history(self):
+        database = exchange.build_store()
+        try:
+            revision, value = database.read_document("knowledge")
+            self.assertEqual(revision, 34)
+            exchange._check_knowledge(value, revision)
+            with self.assertRaises(ValueError):
+                exchange.app_knowledge._domain(exchange.OTHER_GAME, value)
+            for damage in ("game", "binding", "outer-step", "nested-history", "typed-value"):
+                with self.subTest(damage=damage):
+                    bad = exchange.parse_json(exchange.canonical(value))
+                    if damage == "game":
+                        bad["catalogue"]["game_id"] = exchange.OTHER_GAME
+                    elif damage == "binding":
+                        bad["bindings"]["games"][0]["game_id"] = exchange.OTHER_GAME
+                    elif damage == "outer-step":
+                        bad["steps"][32]["number"] = 32
+                    elif damage == "nested-history":
+                        step = bad["manual"]["steps"][-1]
+                        self.assertEqual((step["subject"], step["before"]["version"], step["after"]["version"]),
+                                         ("card-alpha", 33, 34))
+                        step["before"]["version"] += 1
+                    else:
+                        bad["manual"]["records"][0]["values"]["tier"] = True
+                    with self.assertRaises(ValueError):
+                        exchange.app_knowledge._domain(exchange.GAME, bad)
+            exchange._check_knowledge(database.read_document_revision("knowledge", 33), 33)
+        finally:
+            database.close()
+
+    @unittest.skipUnless(os.environ.get("GITHUB_ACTIONS") == "true"
+                         and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+                         "hosted migration evidence is required")
+    def test_hosted_compact_migration_preserves_complete_domain(self):
+        # Ordinary hosted suites also exercise the migration. Studio jobs must
+        # still prove the full workflow identity before producing evidence.
+        workflow_ref = os.environ.get("GITHUB_WORKFLOW_REF", "").split("@", 1)[0]
+        if (os.environ.get("GITHUB_WORKFLOW") == "Studio data exchange"
+                or os.environ.get("GITHUB_JOB") in (exchange.LINUX_EXPORT, exchange.WINDOWS_EXCHANGE,
+                                                    exchange.LINUX_VERIFY)
+                or workflow_ref.endswith("/.github/workflows/" + exchange.WORKFLOW)):
+            exchange.host_identity()
+        self.assertTrue(self.runner_temp)
+        with patch.dict(os.environ, {"RUNNER_TEMP": self.runner_temp}):
+            scratch = exchange._scratch()
+            source, backup, destination = (scratch / name for name in
+                                           ("source-v2.sqlite3", "backup-v2.sqlite3", "new-v3.sqlite3"))
+            database = exchange.build_store()
+            try:
+                original = exchange.legacy_v2_bytes(database)
+                histories = {domain: database.document_history(domain) for domain in ("knowledge", "video")}
+                items, samples = database.list_items(), database.samples()
+            finally:
+                database.close()
+            exchange._check_database(original, 2)
+            exchange.write_new(source, original)
+            result = exchange.store.migrate_compact_file(source, backup, destination, exchange.GAME)
+            self.assertEqual(exchange.read_file(source, exchange.MAX_FILE), original)
+            self.assertEqual(exchange.read_file(backup, exchange.MAX_FILE), original)
+            converted = exchange.read_file(destination, exchange.MAX_FILE)
+            self.assertEqual(result, exchange.digest(converted))
+            exchange._check_database(converted, 3)
+            restored = exchange.store.LearningStore.from_bytes(converted, exchange.GAME)
+            try:
+                exchange._check_store(restored)
+                self.assertEqual(restored.list_items(), items)
+                self.assertEqual(restored.samples(), samples)
+                for domain, history in histories.items():
+                    self.assertEqual(exchange.canonical(restored.document_history(domain)),
+                                     exchange.canonical(history))
+                    for row in history:
+                        self.assertEqual(exchange.canonical(restored.read_document_revision(domain, row["revision"])),
+                                         exchange.canonical(row["value"]))
+                # Keep manual data unpromoted. A separate, explicitly reviewed synthetic
+                # observation exercises preservation of a nonempty sample table as well.
+                observation = restored.add("observation", {"frame": 2}, session_id=1, origin="observed")
+                review = restored.sample_source(observation)
+                restored.confirm_sample(observation, expected_revision=1, source_sha256=review["sha256"],
+                                        reviewer="synthetic-reviewer", confirmed=True)
+                samples = restored.samples()
+                self.assertEqual(samples, ((1, observation, 1, {"frame": 2}),))
+                sampled_v2 = exchange.legacy_v2_bytes(restored)
+                expected_items = restored.list_items()
+                expected_history = {domain: restored.document_history(domain) for domain in histories}
+                source2, backup2, destination2 = (scratch / name for name in
+                                                ("sampled-v2.sqlite3", "sampled-backup.sqlite3", "sampled-v3.sqlite3"))
+                exchange._check_sqlite_profile(sampled_v2, 2)
+                exchange.write_new(source2, sampled_v2)
+                sampled_hash = exchange.store.migrate_compact_file(source2, backup2, destination2, exchange.GAME)
+                self.assertEqual(exchange.read_file(source2, exchange.MAX_FILE), sampled_v2)
+                self.assertEqual(exchange.read_file(backup2, exchange.MAX_FILE), sampled_v2)
+                sampled_v3 = exchange.read_file(destination2, exchange.MAX_FILE)
+                self.assertEqual(sampled_hash, exchange.digest(sampled_v3))
+                exchange._check_sqlite_profile(sampled_v3, 3)
+                sampled = exchange.store.LearningStore.from_bytes(sampled_v3, exchange.GAME)
+                try:
+                    self.assertEqual(sampled.list_items(), expected_items)
+                    self.assertEqual(sampled.samples(), samples)
+                    self.assertEqual(sampled.sample_source(observation), review)
+                    for domain, history in expected_history.items():
+                        self.assertEqual(exchange.canonical(sampled.document_history(domain)),
+                                         exchange.canonical(history))
+                    exchange._check_knowledge(sampled.read_document("knowledge")[1], 34)
+                finally:
+                    sampled.close()
+            finally:
+                restored.close()
 
     def test_v2_and_v3_profiles_and_historical_reload(self):
         database = exchange.build_store()

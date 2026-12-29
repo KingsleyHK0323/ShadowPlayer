@@ -4,6 +4,7 @@
 # OpenAI-Codex_StepsStoreV
 # OpenAI-Codex_SequenceFixW
 # OpenAI-Codex_RestoreAtomicY
+# OpenAI-Codex_GamePublishAE
 
 from copy import deepcopy
 import json
@@ -395,6 +396,67 @@ class StudioRepositoryTests(unittest.TestCase):
         self.assertEqual(self.repo.history(one, "knowledge"),
                          [dict(revision=1, summary="first", value={"a": 1})])
         self.assertTrue((self.root / ".shadowplayer-studio" / one / "learning.spdb").is_file())
+
+    def test_atomic_create_checks_name_and_accepts_only_empty_initial_knowledge(self):
+        from shadowplayer_worker.workspace.game_bindings import BindingLibrary, GameBindings
+        from shadowplayer_worker.workspace.game_knowledge import GameKnowledge
+
+        game = "123e4567e89b42d3a456426614174000"
+        value = {"schema": "shadowplayer-knowledge-domain/1", "game_id": game,
+                 "manual": GameKnowledge(game).to_dict(), "catalogue": GameKnowledge(game).to_dict(),
+                 "bindings": json.loads(BindingLibrary((GameBindings(game),)).to_json()),
+                 "steps": [{"number": 1, "action": "create-game", "section": 0, "subject": game}]}
+        invalid = deepcopy(value)
+        invalid["manual"]["records"].append({"id": "not-empty"})
+        with self.assertRaises(repo.WorkspaceError):
+            self.repo.create_game_with_knowledge("Invalid", game, invalid)
+        with self.assertRaises(repo.WorkspaceError):
+            self.repo.create_game_from_knowledge("Not a restore", game, value)
+        failed_id = "123e4567e89b42d3a456426614174001"
+        failed_value = json.loads(json.dumps(value).replace(game, failed_id))
+        with patch.object(repo, "write_verified_exclusive", side_effect=OSError("synthetic")):
+            with self.assertRaises(OSError):
+                self.repo.create_game_with_knowledge("Game", failed_id, failed_value)
+        self.assertEqual(self.repo.games(), [])
+        self.assertEqual(self.repo.create_game_with_knowledge("Game", game, value), game)
+        self.assertEqual(self.repo.read(game, "knowledge"), (1, value))
+        self.assertEqual(self.repo.history(game, "knowledge"),
+                         [dict(revision=1, summary="knowledge:create-game", value=value)])
+        with self.assertRaises(repo.WorkspaceConflict):
+            self.repo.create_game("gAME")
+        duplicate_id = "123e4567e89b42d3a456426614174002"
+        duplicate = json.loads(json.dumps(value).replace(game, duplicate_id))
+        with self.assertRaises(repo.WorkspaceConflict):
+            self.repo.create_game_with_knowledge("gAME", duplicate_id, duplicate)
+        self.assertEqual(self.repo.games(), [dict(id=game, name="Game")])
+
+    def test_expected_value_is_checked_under_write_guard_even_for_same_revision(self):
+        game = self.repo.create_game("Game")
+        with self.assertRaises(repo.WorkspaceConflict):
+            self.repo.write(game, "knowledge", 0, {"v": 1}, "bad", expected_value={})
+        self.assertEqual(self.repo.read(game, "knowledge"), (0, None))
+        self.assertEqual(self.repo.write(game, "knowledge", 0, {"v": [True]}, "first",
+                                         expected_value=None), 1)
+        with self.assertRaises(repo.WorkspaceConflict):
+            self.repo.write(game, "knowledge", 1, {"v": [2]}, "bad", expected_value={"v": [1]})
+        self.assertEqual(self.repo.read(game, "knowledge"), (1, {"v": [True]}))
+        self.assertEqual(len(self.repo.history(game, "knowledge")), 1)
+        self.assertEqual(self.repo.write(game, "knowledge", 1, {"v": [2]}, "next",
+                                         expected_value={"v": [True]}), 2)
+        # Existing video callers may omit the optional comparison.
+        self.assertEqual(self.repo.write(game, "video", 0, {"v": 1}, "video"), 1)
+
+    def test_same_name_in_distinct_roots_is_allowed(self):
+        peer_temp = TemporaryDirectory()
+        self.addCleanup(peer_temp.cleanup)
+        peer = Path(peer_temp.name).resolve(strict=True)
+        registered = repo.StudioRepository(self.root, registered_roots=(self.root, peer))
+        first = registered.create_game("Game")
+        other = repo.StudioRepository(peer, registered_roots=(self.root, peer))
+        second = other.create_game("game")
+        self.assertNotEqual(first, second)
+        self.assertEqual(registered.games(), [dict(id=first, name="Game")])
+        self.assertEqual(other.games(), [dict(id=second, name="game")])
 
     def test_failed_creation_keeps_existing_games_and_pending_private(self):
         game = self.repo.create_game("Existing")

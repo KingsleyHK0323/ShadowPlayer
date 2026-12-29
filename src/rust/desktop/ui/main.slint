@@ -11,6 +11,7 @@ export { Studio }
 export { KnowledgeGame, KnowledgeRow, KnowledgeField } from "game_knowledge.slint";
 export { VideoClip, VideoEntry, VideoStorageItem } from "video_learning.slint";
 // OpenAI-Codex_FocusRestore
+// OpenAI-Codex_ConsentContrastAE_NavigationSpacing
 
 component PageLinks inherits Rectangle {
     in property <int> item;
@@ -34,16 +35,16 @@ component PageNavigation inherits Rectangle {
     if !root.compact: VerticalLayout {
         padding: 6px;
         spacing: 2px;
-        PageLinks { item: 0; caption: Desk.tx("Home", "Home", "首頁", "首頁", "首页"); }
-        PageLinks { item: 1; caption: Desk.tx("Game Monitor", "Game Monitor", "遊戲監察", "遊戲監控", "游戏监控"); }
-        PageLinks { item: 2; caption: Desk.tx("Teach", "Teach", "示範教學", "示範教學", "示范教学"); }
-        PageLinks { item: 3; caption: Desk.tx("Imitate", "Imitate", "模仿", "模仿", "模仿"); }
-        PageLinks { item: 4; caption: Desk.tx("AI assist", "AI assist", "AI 輔助", "AI 輔助", "AI 辅助"); }
-        PageLinks { item: 5; caption: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据"); }
-        Rectangle { height: 1px; background: #26323b; }
-        PageLinks { item: 6; caption: Desk.tx("Settings", "Settings", "設定", "設定", "设置"); }
-        PageLinks { item: 7; caption: Desk.tx("About", "About", "關於", "關於", "关于"); }
+        PageLinks { vertical-stretch: 0; max-height: 48px; item: 0; caption: Desk.tx("Home", "Home", "首頁", "首頁", "首页"); }
+        PageLinks { vertical-stretch: 0; max-height: 48px; item: 1; caption: Desk.tx("Game Monitor", "Game Monitor", "遊戲監察", "遊戲監控", "游戏监控"); }
+        PageLinks { vertical-stretch: 0; max-height: 48px; item: 2; caption: Desk.tx("Teach", "Teach", "示範教學", "示範教學", "示范教学"); }
+        PageLinks { vertical-stretch: 0; max-height: 48px; item: 3; caption: Desk.tx("Imitate", "Imitate", "模仿", "模仿", "模仿"); }
+        PageLinks { vertical-stretch: 0; max-height: 48px; item: 4; caption: Desk.tx("AI assist", "AI assist", "AI 輔助", "AI 輔助", "AI 辅助"); }
+        PageLinks { vertical-stretch: 0; max-height: 48px; item: 5; caption: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据"); }
         Rectangle { vertical-stretch: 1; background: transparent; }
+        Rectangle { height: 1px; background: #26323b; }
+        PageLinks { vertical-stretch: 0; max-height: 48px; item: 6; caption: Desk.tx("Settings", "Settings", "設定", "設定", "设置"); }
+        PageLinks { vertical-stretch: 0; max-height: 48px; item: 7; caption: Desk.tx("About", "About", "關於", "關於", "关于"); }
     }
     if root.compact: GridLayout {
         padding: 4px;
@@ -63,6 +64,7 @@ component PageNavigation inherits Rectangle {
     }
 }
 
+// OpenAI-Codex_ConsentContrastAE
 // Confirmation replaces the workspace so hidden controls cannot receive input.
 component ConfirmationPage inherits Rectangle {
     background: #0c1014;
@@ -101,6 +103,9 @@ component ConfirmationPage inherits Rectangle {
         HorizontalLayout {
             spacing: 8px;
             cancel_focus := FocusScope {
+                min-width: 0px;
+                preferred-width: 0px;
+                horizontal-stretch: 1;
                 min-height: 44px;
                 preferred-height: 44px;
                 accessible-role: button;
@@ -135,9 +140,12 @@ component ConfirmationPage inherits Rectangle {
                 }
             }
             DeskButton {
+                min-width: 0px;
+                preferred-width: 0px;
+                horizontal-stretch: 1;
                 caption: Desk.confirm-label;
                 enabled: !(Desk.page == 6 && Desk.busy);
-                primary: true;
+                primary: false;
                 activated => { Desk.action("confirm", "yes"); }
             }
         }

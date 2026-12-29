@@ -491,6 +491,47 @@ def require_same(actual, expected, code):
     require(encoded(actual) == encoded(expected), code)
 
 
+
+# OpenAI-Codex_RootCheckAE: Report only fixed categories after the full comparison fails.
+_ROOT_OPEN_KEYS = frozenset({
+    "roots", "root_index", "files", "folders", "file_index", "file_name", "document",
+    "steps", "step_changes", "records", "record_index", "record_page", "more_records",
+    "can_save", "dirty", "workspace_path", "root_token", "changed",
+})
+
+
+def _root_open_mismatch(actual, expected):
+    """Classify a failed root-open comparison without returning response content."""
+    if (type(actual) is not dict or not _ROOT_OPEN_KEYS.issubset(actual)
+            or set(actual) - _ROOT_OPEN_KEYS - {"warning"}):
+        return "workspace_root_shape"
+
+    def matches(keys):
+        try:
+            require_same({key: actual[key] for key in keys},
+                         {key: expected[key] for key in keys}, "mismatch")
+            return True
+        except Failure:
+            return False
+
+    if not matches(("roots", "workspace_path", "root_token")):
+        return "workspace_root_identity"
+    if "warning" in actual or "warning" in expected:
+        return "workspace_root_scan"
+    if not matches(("files", "folders")):
+        return "workspace_root_listing"
+    if not matches(("root_index", "file_index", "file_name", "record_index", "record_page")):
+        return "workspace_root_selection"
+    return "workspace_root_other"
+
+
+def require_root_open_same(actual, expected):
+    """Keep the exact comparison authoritative; classify failures only."""
+    try:
+        require_same(actual, expected, "workspace_root_open")
+    except Failure:
+        raise Failure(_root_open_mismatch(actual, expected)) from None
+
 def expected_root_token(root):
     """Independently derive the session token from a trusted synthetic directory."""
     regular_path(root, directory=True)
@@ -648,7 +689,11 @@ def verify_engine(engine, home):
             and read_small(reviewed_copy, 32 * 1024 * 1024) == reviewed_bytes, "engine_review_bytes")
     # All workspace requests carry both value and a strict boolean confirmation.
     def check(op, expected, value="", confirmed=False):
-        require_same(engine.workspace(op, value, confirmed), expected, "workspace_" + op)
+        actual = engine.workspace(op, value, confirmed)
+        if op == "root_open":
+            require_root_open_same(actual, expected)
+        else:
+            require_same(actual, expected, "workspace_" + op)
 
     # Build the expected history before sending workspace requests.
     draft_bytes = b'{"count": 2}\n'

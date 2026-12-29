@@ -706,6 +706,8 @@ export component PracticePage inherits Rectangle {
             }
         }
         HorizontalLayout {
+            height: 52px;
+            vertical-stretch: 0;
             spacing: 6px;
             if root.teaching && !Desk.running && !Desk.paused : DeskButton {
                 primary: !Desk.training-ready;
@@ -1296,3 +1298,4 @@ export component PracticePage inherits Rectangle {
 // OpenAI-Codex_JourneyFocus
 // OpenAI-Codex_RateUXW
 // OpenAI-Codex_HomeTeachAD
+// OpenAI-Codex_WorkspaceLayoutAE

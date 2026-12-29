@@ -1,3 +1,4 @@
+// OpenAI-Codex_VideoLanguageAE
 // OpenAI-Codex_SceneCueHostZ
 // OpenAI-Codex_InventoryHostY
 //! OpenAI-Codex_MomentHostX
@@ -31,6 +32,7 @@ use crate::worker::Worker;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use slint::ComponentHandle;
+use slint::winit_030::WinitWindowAccessor;
 use std::path::{Path, PathBuf};
 use video_features::{FrameFeature, RegionCue, RegionScope};
 use std::thread::{self, JoinHandle};
@@ -39,6 +41,136 @@ use std::time::{Duration, Instant};
 use video_decoder::{DecodeRequest, DecoderEvent, VerifiedTools, VideoDecoder, VideoDimensions, VideoProbe};
 use video_features::{MaskedPreview, Rect};
 use view::{Edits, View};
+
+// These labels mirror the service's fixed vocabulary. User values are never translated.
+fn video_word(lang: i32, key: &str) -> Option<&'static str> {
+    let words = match key {
+        "local_ref_clear" => ["References checked. Export under a new name before reviewing deletion if no independent result exists.", "References checked. Export under a new name before reviewing deletion if no independent result exists.", "引用已核對。如未有獨立成果，請先以新名稱匯出，再審查刪除。", "參照已核對。如尚無獨立成果，請先以新名稱匯出，再檢視刪除。", "引用已核对。如尚无独立成果，请先以新名称导出，再审查删除。"],
+        "local_ref_shared" => ["File reference checked. More references remain.", "File reference checked. More references remain.", "檔案引用已核對，仍有其他引用。", "檔案參照已核對，仍有其他參照。", "文件引用已核对，仍有其他引用。"],
+        "local_committed" => ["The change was saved but a staged file remains. Keep the original, staged file and workspace for manual inspection.", "The change was saved but a staged file remains. Keep the original, staged file and workspace for manual inspection.", "變更已儲存，但仍有暫存檔。請保留原檔、暫存檔及工作區以供人工檢查。", "變更已儲存，但仍有暫存檔。請保留原檔、暫存檔及工作區以供人工檢查。", "更改已保存，但仍有暂存文件。请保留原文件、暂存文件和工作区以供人工检查。"],
+        "local_recovery" => ["Recovery could not be verified. Keep the original, staged file and workspace for manual inspection.", "Recovery could not be verified. Keep the original, staged file and workspace for manual inspection.", "無法核實復原。請保留原檔、暫存檔及工作區以供人工檢查。", "無法核實復原。請保留原檔、暫存檔及工作區以供人工檢查。", "无法核实恢复。请保留原文件、暂存文件和工作区以供人工检查。"],
+        "local_unbound" => ["The change was saved but source binding was not verified. Check the workspace before any further action.", "The change was saved but source binding was not verified. Check the workspace before any further action.", "變更已儲存，但來源綁定未核實。進一步操作前請檢查工作區。", "變更已儲存，但來源綁定未核實。進一步操作前請檢查工作區。", "更改已保存，但来源绑定未核实。继续操作前请检查工作区。"],
+        "local_export" => ["The export was saved but its registration was not verified. Check the destination before any further action.", "The export was saved but its registration was not verified. Check the destination before any further action.", "匯出已儲存，但登記未核實。進一步操作前請檢查目的檔案。", "匯出已儲存，但登記未核實。進一步操作前請檢查目的檔案。", "导出已保存，但登记未核实。继续操作前请检查目标文件。"],
+        "limit_timeout" => ["Analysis stopped at the 300-second limit, including pauses. Shorten the clip and start a new authorized analysis. No partial samples were saved.", "Analysis stopped at the 300-second limit, including pauses. Shorten the clip and start a new authorised analysis. No partial samples were saved.", "分析已達 300 秒上限（包括暫停時間）並停止。請縮短片段並重新授權分析。未儲存部分樣本。", "分析已達 300 秒上限（包括暫停時間）並停止。請縮短片段並重新授權分析。未儲存部分樣本。", "分析已达到 300 秒上限（包括暂停时间）并停止。请缩短片段并重新授权分析。未保存部分样本。"],
+        "limit_decode" => ["Analysis stopped at a decoding safety limit (at most 18000 frames or 300 seconds including pauses). Shorten the clip before starting a new authorized analysis. No partial samples were saved.", "Analysis stopped at a decoding safety limit (at most 18000 frames or 300 seconds including pauses). Shorten the clip before starting a new authorised analysis. No partial samples were saved.", "分析已因解碼安全上限停止（最多 18000 幀或 300 秒，包括暫停）。請縮短片段後重新授權分析。未儲存部分樣本。", "分析已因解碼安全上限停止（最多 18000 幀或 300 秒，包括暫停）。請縮短片段後重新授權分析。未儲存部分樣本。", "分析已因解码安全上限停止（最多 18000 帧或 300 秒，包括暂停）。请缩短片段后重新授权分析。未保存部分样本。"],
+        "r_trust" => ["Trust the human reviews in this exact file only after checking its SHA-256. A checksum does not establish reviewer identity.", "Trust the human reviews in this exact file only after checking its SHA-256. A checksum does not establish reviewer identity.", "核對 SHA-256 後才明確信任此檔的人工審閱。校驗值無法證明審閱者身分。", "核對 SHA-256 後才明確信任此檔案的人工檢視。校驗值無法證明檢視者身分。", "核对 SHA-256 后才明确信任此文件的人工审阅。校验值无法证明审阅者身份。"],
+        "r_game" => ["Game", "Game", "遊戲", "遊戲", "游戏"],
+        "r_clip" => ["Clip", "Clip", "片段", "片段", "片段"],
+        "r_source" => ["Source path", "Source path", "來源路徑", "來源路徑", "来源路径"],
+        "r_file" => ["File path", "File path", "檔案路徑", "檔案路徑", "文件路径"],
+        "r_start" => ["Start (ms)", "Start (ms)", "開始（毫秒）", "開始（毫秒）", "开始（毫秒）"],
+        "r_end" => ["End (ms)", "End (ms)", "結束（毫秒）", "結束（毫秒）", "结束（毫秒）"],
+        "r_region" => ["Region (left, top, right, bottom)", "Region (left, top, right, bottom)", "區域（左、上、右、下）", "區域（左、上、右、下）", "区域（左、上、右、下）"],
+        "r_masks" => ["Masks (left, top, right, bottom)", "Masks (left, top, right, bottom)", "遮罩（左、上、右、下）", "遮罩（左、上、右、下）", "遮罩（左、上、右、下）"],
+        "r_none" => ["None", "None", "無", "無", "无"],
+        "r_operation" => ["Operation", "Operation", "操作", "操作", "操作"],
+        "r_unlink" => ["Unlink reference", "Unlink reference", "解除參照", "解除參照", "解除引用"],
+        "r_clear-cache" => ["Clear cache", "Clear cache", "清除快取", "清除快取", "清除缓存"],
+        "s_delete_source" => ["Delete original", "Delete original", "刪除原片", "刪除原始影片", "删除原始视频"],
+        "s_unlink_reference" => ["Unlink reference", "Unlink reference", "解除參照", "解除參照", "解除引用"],
+        "s_clear_cache" => ["Clear cache", "Clear cache", "清除快取", "清除快取", "清除缓存"],
+        "s_recovery" => ["Restore pending operation", "Restore pending operation", "還原未完成操作", "還原未完成操作", "恢复未完成操作"],
+        "s_bytes" => ["Bytes", "Bytes", "位元組", "位元組", "字节"],
+        "s_references" => ["References", "References", "參照數", "參照數", "引用数"],
+        "s_unknown" => ["Unknown", "Unknown", "未知", "未知", "未知"],
+        "s_stage" => ["Confirmation stage", "Confirmation stage", "確認階段", "確認階段", "确认阶段"],
+        "s_staging" => ["Staging path", "Staging path", "暫存路徑", "暫存路徑", "暂存路径"],
+        "s_prepared" => ["Prepared", "Prepared", "已準備", "已準備", "已准备"],
+        "s_staged" => ["Staged", "Staged", "已暫存", "已暫存", "已暂存"],
+        "s_recovery_effect" => ["This may cancel a prepared operation or restore a staged original. No file will be deleted.", "This may cancel a prepared operation or restore a staged original. No file will be deleted.", "這可能會取消已準備的操作或還原已暫存的原片，不會刪除檔案。", "這可能會取消已準備的操作或還原已暫存的原始影片，不會刪除檔案。", "这可能会取消已准备的操作或恢复已暂存的原始视频，不会删除文件。"],
+        "s_manual" => ["Keep the original, staging file and workspace. Inspect them manually before any further action.", "Keep the original, staging file and workspace. Inspect them manually before any further action.", "請保留原片、暫存檔及工作區，進一步操作前請先手動核對。", "請保留原始影片、暫存檔案及工作區，進一步操作前請先手動核對。", "请保留原始视频、暂存文件和工作区，进一步操作前请先手动核对。"],
+        "m_ready" => ["Review local video evidence.", "Review local video evidence.", "檢視本機影片證據。", "檢視本機影片證據。", "查看本地视频证据。"],
+        "m_invalid" => ["The request or evidence could not be verified.", "The request or evidence could not be verified.", "無法核實要求或證據。", "無法核實要求或證據。", "无法核实请求或证据。"],
+        "m_confirm" => ["Confirm the displayed operation before continuing.", "Confirm the displayed operation before continuing.", "繼續前請確認所顯示的操作。", "繼續前請確認顯示的操作。", "继续前请确认所显示的操作。"],
+        "m_saved" => ["Changes saved.", "Changes saved.", "已儲存變更。", "已儲存變更。", "已保存更改。"],
+        "m_cancelled" => ["Analysis cancelled. No partial samples were saved.", "Analysis cancelled. No partial samples were saved.", "已取消分析，未儲存部分樣本。", "已取消分析，未儲存部分樣本。", "已取消分析，未保存部分样本。"],
+        "m_running" => ["Analysis is in progress.", "Analysis is in progress.", "正在分析。", "正在分析。", "正在分析。"],
+        "m_paused" => ["Analysis is paused.", "Analysis is paused.", "分析已暫停。", "分析已暫停。", "分析已暂停。"],
+        "m_expired" => ["Analysis expired. Start a new authorized analysis.", "Analysis expired. Start a new authorised analysis.", "分析已逾時，請重新授權分析。", "分析已逾時，請重新授權分析。", "分析已超时，请重新授权分析。"],
+        "m_changed" => ["The workspace changed. Review the operation again.", "The workspace changed. Review the operation again.", "工作區已變更，請重新檢視操作。", "工作區已變更，請重新檢視操作。", "工作区已更改，请重新查看操作。"],
+        "m_capacity" => ["Video review capacity is full (256 features). Existing reviews were kept.", "Video review capacity is full (256 features). Existing reviews were kept.", "影片審閱容量已滿（256 項特徵），現有審閱已保留。", "影片檢視容量已滿（256 項特徵），現有檢視已保留。", "视频审阅容量已满（256 项特征），现有审阅已保留。"],
+        "m_analyzed" => ["Processed {processed} frames; retained {retained} representative frames.", "Processed {processed} frames; retained {retained} representative frames.", "已處理 {processed} 幀，保留 {retained} 個代表幀。", "已處理 {processed} 幀，保留 {retained} 個代表幀。", "已处理 {processed} 帧，保留 {retained} 个代表帧。"],
+        "m_storage" => ["Storage management requires separate confirmation.", "Storage management requires separate confirmation.", "儲存管理需要另行確認。", "儲存管理需要另行確認。", "存储管理需要另行确认。"],
+        "m_export_uncertain" => ["The export could not be verified. Check the destination before trying again.", "The export could not be verified. Check the destination before trying again.", "無法核實匯出結果。再次嘗試前請先檢查目的檔。", "無法核實匯出結果。再次嘗試前請先檢查目的檔案。", "无法核实导出结果。再次尝试前请先检查目标文件。"],
+        "m_save_uncertain" => ["The write could not be verified. Keep the workspace and any original or staging files. Check them before trying again.", "The write could not be verified. Keep the workspace and any original or staging files. Check them before trying again.", "無法核實寫入結果。請保留工作區及原始或暫存檔案，檢查後再操作。", "無法核實寫入結果。請保留工作區及原始或暫存檔案，檢查後再操作。", "无法核实写入结果。请保留工作区及原始或临时文件，检查后再操作。"],
+        "m_busy" => ["The decoder is still using this source. Wait for it to stop.", "The decoder is still using this source. Wait for it to stop.", "解碼器仍在使用此來源，請等候停止。", "解碼器仍在使用此來源，請等候停止。", "解码器仍在使用此来源，请等待停止。"],
+        "m_source_required" => ["Relink the verified source or analyse it again before reviewing local evidence.", "Relink the verified source or analyse it again before reviewing local evidence.", "審閱本機證據前，請重新連結並核實來源，或重新分析。", "檢視本機證據前，請重新連結並核實來源，或重新分析。", "审阅本地证据前，请重新关联并核实来源，或重新分析。"],
+        "m_reference_checked" => ["File reference checked. No source permission was granted.", "File reference checked. No source permission was granted.", "已核對檔案參照，未授予來源權限。", "已核對檔案參照，未授予來源權限。", "已核对文件引用，未授予来源权限。"],
+        "m_inventory_export" => ["References are checked. Export under a new name, then review the independent result.", "References are checked. Export under a new name, then review the independent result.", "參照已核對。請以新名稱匯出，再審閱獨立成果。", "參照已核對。請以新名稱匯出，再檢視獨立成果。", "引用已核对。请以新名称导出，再审阅独立成果。"],
+        "m_stopping" => ["Waiting for the decoder to stop.", "Waiting for the decoder to stop.", "正在等候解碼器停止。", "正在等候解碼器停止。", "正在等待解码器停止。"],
+        "m_export_portable" => ["Portable export saved and read back. No verifiable source binding is available. Reload this file to review it. This export grants no deletion permission.", "Portable export saved and read back. No verifiable source binding is available. Reload this file to review it. This export grants no deletion permission.", "可攜成果已匯出並讀回。沒有可核實的來源綁定。可重載此檔以審閱；本次匯出不授予刪除權限。", "可攜成果已匯出並讀回。沒有可核實的來源綁定。可重新載入此檔案以檢視；本次匯出不授予刪除權限。", "可携成果已导出并读回。没有可核实的来源绑定。可重新加载此文件以审阅；本次导出不授予删除权限。"],
+        "m_export_unbound" => ["Export saved and read back. Independent source binding could not be verified. Keep the export and inspect the source before managing it.", "Export saved and read back. Independent source binding could not be verified. Keep the export and inspect the source before managing it.", "成果已匯出並讀回，但無法核實獨立來源綁定。請保留匯出檔，管理來源前先檢查來源。", "成果已匯出並讀回，但無法核實獨立來源綁定。請保留匯出檔案，管理來源前先檢查來源。", "成果已导出并读回，但无法核实独立来源绑定。请保留导出文件，管理来源前先检查来源。"],
+        "m_unbound" => ["Changes were saved, but storage could not be verified. Relink the source before managing it.", "Changes were saved, but storage could not be verified. Relink the source before managing it.", "變更已儲存，但無法核實儲存來源。管理前請重新連結來源。", "變更已儲存，但無法核實儲存來源。管理前請重新連結來源。", "更改已保存，但无法核实存储来源。管理前请重新关联来源。"],
+        _ => return None,
+    };
+    Some(words.get(usize::try_from(lang).unwrap_or(0)).copied().unwrap_or(words[0]))
+}
+
+// Retain a typed presentation only when its original rendering matches the reply.
+struct StatusDisplay { key: &'static str, counts: Option<(u64, u64)>, shown: String }
+
+impl StatusDisplay {
+    fn render(&self, lang: i32) -> Option<String> {
+        let text = video_word(lang, self.key)?.to_owned();
+        if self.key == "m_analyzed" {
+            let (processed, retained) = self.counts?;
+            Some(text.replace("{processed}", &processed.to_string()).replace("{retained}", &retained.to_string()))
+        } else { Some(text) }
+    }
+
+    fn from_view(v: &View, lang: i32, action: &str) -> Option<Self> {
+        use view::StatusCode::*;
+        let key = match v.status_code {
+            Ready => "m_ready", Invalid => "m_invalid", Confirm => "m_confirm", Saved => "m_saved",
+            Cancelled => "m_cancelled", Running => "m_running", Paused => "m_paused",
+            Expired => "m_expired", Changed => "m_changed", Capacity => "m_capacity",
+            Analyzed => "m_analyzed", Unbound => "m_unbound", SourceRequired => "m_source_required",
+            ExportUncertain => "m_export_uncertain", ExportUnbound => "m_export_unbound",
+            Busy => "m_busy", SaveUncertain => "m_save_uncertain",
+            CommittedStageRetained | RecoveryRequired => return None,
+        };
+        let counts = if key == "m_analyzed" {
+            let obj = v.extra.get("analysis_counts")?.as_object()?;
+            if obj.len() != 2 { return None; }
+            let n = obj.get("processed")?.as_u64()?;
+            let r = obj.get("retained")?.as_u64()?;
+            if n == 0 || n > 18000 || r == 0 || r > 48 || r > n { return None; }
+            Some((n, r))
+        } else { None };
+        // The service has a few action-specific messages sharing a status code.
+        // Accept only an exact rendering of an allowed message for that action.
+        let mut keys = vec![key];
+        if v.status_code == Ready && action == "check-reference" { keys.push("m_reference_checked"); }
+        if v.status_code == Ready && v.reference_pending == 0 { keys.push("m_inventory_export"); }
+        if v.status_code == Saved && action == "export" { keys.push("m_export_portable"); }
+        if matches!(v.status_code, Ready | Changed) && v.manual_recovery_required { keys.push("s_manual"); }
+        keys.into_iter().map(|key| Self { key, counts, shown:v.status.clone() })
+            .find(|d| d.render(lang).as_deref() == Some(v.status.as_str()))
+    }
+
+    fn progress(v: &View, lang: i32) -> Option<Self> {
+        if !v.busy { return None; }
+        let key = if !v.stop_jobs.is_empty() { "m_stopping" }
+            else if v.paused { "m_paused" } else { "m_running" };
+        let display = Self { key, counts:None, shown:v.progress_label.clone() };
+        (display.render(lang).as_deref() == Some(v.progress_label.as_str())).then_some(display)
+    }
+
+    fn local(ui: &DeskWindow, key: &'static str) -> Self {
+        let mut display = Self { key, counts:None, shown:String::new() };
+        display.shown = display.render(ui.global::<Desk>().get_lang()).unwrap_or_default();
+        ui.global::<Studio>().set_v_status(display.shown.as_str().into());
+        display
+    }
+
+    fn limit(ui: &DeskWindow, timeout: bool) -> Self {
+        let key = if timeout { "limit_timeout" } else { "limit_decode" };
+        let mut display = Self { key, counts:None, shown:String::new() };
+        display.shown = display.render(ui.global::<Desk>().get_lang()).unwrap_or_default();
+        ui.global::<Studio>().set_v_status(display.shown.as_str().into());
+        display
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct Context { root: String, index: i32, game: String }
@@ -317,9 +449,26 @@ fn same_export_draft(base: &Edits, current: &Edits) -> bool {
     same_draft(base, &comparable)
 }
 
+fn prediction_caption(lang: i32, supported: bool) -> slint::SharedString {
+    if supported {
+        crate::messages::tr(lang, "Local suggestion", "Local suggestion", "本機建議", "本機建議", "本地建议")
+    } else {
+        crate::messages::tr(lang, "No supported suggestion", "No supported suggestion", "沒有足夠支持的建議", "沒有足夠支持的建議", "没有足够支持的建议")
+    }
+}
+
 fn valid_id(s: &str) -> bool {
     (1..=96).contains(&s.len()) && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
+fn valid_link_id(kind: &str, id: &str) -> bool {
+    match kind {
+        "binding_id" => valid_id(id),
+        "object_id" | "card_id" => valid_id(id) || ((1..=64).contains(&id.len())
+            && id.as_bytes()[0].is_ascii_alphanumeric()
+            && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))),
+        _ => false,
+    }
 }
 fn digest(s: &str) -> Option<[u8; 32]> {
     if !view::hex(s, 64) { return None; }
@@ -366,6 +515,101 @@ fn recovery_paths(source: &str, staging: &str) -> bool {
     same_batch_path(ap, bp) && !same_batch_path(source, staging)
 }
 
+// Reconstruct only exact service renderings from already checked structured fields.
+// A mismatch keeps the original warning visible and cannot change the review receipt.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AreaDisplay {
+    game_id: String, clip_id: String, clip_sha256: String, path: String,
+    start_ms: u64, end_ms: u64, rect: [u32; 4], masks: Vec<[u32; 4]>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportDisplay { game_id: String, sha256: String, path: String }
+
+enum ReviewBody {
+    Area(AreaDisplay),
+    Import(ImportDisplay),
+    Storage { key: &'static str, stage: u8, path: String, sha: String,
+              bytes: Option<u64>, references: Option<u64>, recovery: Option<RecoveryProof> },
+}
+struct ReviewDisplay { body: ReviewBody, shown: String }
+
+impl ReviewDisplay {
+    fn wire(&self, lang: i32) -> Option<String> {
+        let word = |key: &str| video_word(lang, key);
+        let line = |key: &str, value: String| Some(format!("{}: {}", word(key)?, value));
+        let bounds = |r: [u32; 4]| format!("({}, {}, {}, {})", r[0], r[1],
+            u64::from(r[0]) + u64::from(r[2]), u64::from(r[1]) + u64::from(r[3]));
+        let lines = match &self.body {
+            ReviewBody::Area(a) => {
+                let mut lines = vec![line("r_game", a.game_id.clone())?, line("r_clip", a.clip_id.clone())?,
+                    line("r_source", a.path.clone())?, format!("SHA-256: {}", a.clip_sha256),
+                    line("r_start", a.start_ms.to_string())?, line("r_end", a.end_ms.to_string())?,
+                    line("r_region", bounds(a.rect))?, line("r_masks", a.masks.len().to_string())?];
+                if a.masks.is_empty() { lines.push(word("r_none")?.into()); }
+                for (i, mask) in a.masks.iter().enumerate() { lines.push(format!("{}. {}", i + 1, bounds(*mask))); }
+                lines
+            }
+            ReviewBody::Import(a) => vec![word("r_trust")?.into(), line("r_game", a.game_id.clone())?,
+                line("r_file", a.path.clone())?, format!("SHA-256: {}", a.sha)],
+            ReviewBody::Storage { key, stage, path, sha, bytes, references, recovery } => {
+                let number = |n: Option<u64>| -> Option<String> {
+                    Some(match n { Some(n) => n.to_string(), None => word("s_unknown")?.into() })
+                };
+                let mut lines = vec![word(key)?.into(), line("s_stage", stage.to_string())?,
+                    line("r_source", path.clone())?, format!("SHA-256: {sha}"),
+                    line("s_bytes", number(*bytes)?)?, line("s_references", number(*references)?)?];
+                if let Some(proof) = recovery {
+                    lines.push(line("s_staging", proof.staging.clone())?);
+                    lines.push(word(match proof.state {
+                        view::RecoveryState::Prepared => "s_prepared",
+                        view::RecoveryState::Staged => "s_staged",
+                        view::RecoveryState::Unknown => return None,
+                    })?.into());
+                    lines.push(word("s_recovery_effect")?.into());
+                }
+                lines
+            }
+        };
+        Some(lines.join("\n"))
+    }
+
+    fn from_view(v: &View, lang: i32, storage: Option<&StorageReview>) -> Option<Self> {
+        let confirmation = v.extra.get("confirmation")?;
+        let kind = confirmation.get("kind")?.as_str()?;
+        let body = if let Some(st) = storage {
+            let row = v.storage_items.get(st.index)?;
+            let key = match st.kind.as_str() {
+                "review-delete" => "s_delete_source", "review-unlink" => "s_unlink_reference",
+                "review-clear-cache" => "s_clear_cache", "review-recovery" => "s_recovery", _ => return None,
+            };
+            // Counts are usable only if the complete rendering matches this challenge.
+            let count = |s: &str| s.parse::<u64>().ok().filter(|n| n.to_string() == s);
+            ReviewBody::Storage { key, stage:st.stage, path:st.path.clone(), sha:st.digest.clone(),
+                bytes:count(&row.size), references:count(&row.references), recovery:st.recovery.clone() }
+        } else {
+            let detail = confirmation.get("details")?.clone();
+            match kind {
+                "review-area" => ReviewBody::Area(serde_json::from_value(detail).ok()?),
+                "reload" | "merge" => ReviewBody::Import(serde_json::from_value(detail).ok()?),
+                _ => return None,
+            }
+        };
+        let raw = v.extra.get("review_detail")?.as_str()?;
+        let display = Self { body, shown:raw.into() };
+        (display.wire(lang).as_deref() == Some(raw)).then_some(display)
+    }
+
+    fn present(&self, ui: &DeskWindow, storage: Option<&StorageReview>) -> Option<String> {
+        let mut text = self.wire(ui.global::<Desk>().get_lang())?;
+        if let Some(st) = storage.filter(|st| st.recovery.is_some()) {
+            text.push('\n'); text.push_str(&recovery_detail(ui, st)?);
+        }
+        Some(text)
+    }
+}
+
 fn recovery_detail(ui: &DeskWindow, st: &StorageReview) -> Option<String> {
     let proof = st.recovery.as_ref()?;
     let lang = ui.global::<Desk>().get_lang();
@@ -406,35 +650,14 @@ fn source_review_notice(ui: &DeskWindow) {
         "复核证据前，请选择并重新授权相符的视频来源和范围。"));
 }
 
-fn recovery_notice(ui: &DeskWindow, code: view::StatusCode) {
-    let lang = ui.global::<Desk>().get_lang();
-    let message = match code {
-        view::StatusCode::CommittedStageRetained => crate::messages::tr(lang,
-            "The change was saved but a staged file remains. Keep the original, staged file and workspace for manual inspection.",
-            "The change was saved but a staged file remains. Keep the original, staged file and workspace for manual inspection.",
-            "變更已儲存，但仍有暫存檔。請保留原檔、暫存檔及工作區以供人工檢查。",
-            "變更已儲存，但仍有暫存檔。請保留原檔、暫存檔及工作區以供人工檢查。",
-            "更改已保存，但仍有暂存文件。请保留原文件、暂存文件和工作区以供人工检查。"),
-        view::StatusCode::RecoveryRequired => crate::messages::tr(lang,
-            "Recovery could not be verified. Keep the original, staged file and workspace for manual inspection.",
-            "Recovery could not be verified. Keep the original, staged file and workspace for manual inspection.",
-            "無法核實復原。請保留原檔、暫存檔及工作區以供人工檢查。",
-            "無法核實復原。請保留原檔、暫存檔及工作區以供人工檢查。",
-            "无法核实恢复。请保留原文件、暂存文件和工作区以供人工检查。"),
-        view::StatusCode::Unbound => crate::messages::tr(lang,
-            "The change was saved but source binding was not verified. Check the workspace before any further action.",
-            "The change was saved but source binding was not verified. Check the workspace before any further action.",
-            "變更已儲存，但來源綁定未核實。進一步操作前請檢查工作區。",
-            "變更已儲存，但來源綁定未核實。進一步操作前請檢查工作區。",
-            "更改已保存，但来源绑定未核实。继续操作前请检查工作区。"),
-        _ => crate::messages::tr(lang,
-            "The export was saved but its registration was not verified. Check the destination before any further action.",
-            "The export was saved but its registration was not verified. Check the destination before any further action.",
-            "匯出已儲存，但登記未核實。進一步操作前請檢查目的檔案。",
-            "匯出已儲存，但登記未核實。進一步操作前請檢查目的檔案。",
-            "导出已保存，但登记未核实。继续操作前请检查目标文件。"),
+fn recovery_notice(ui: &DeskWindow, code: view::StatusCode) -> StatusDisplay {
+    let key = match code {
+        view::StatusCode::CommittedStageRetained => "local_committed",
+        view::StatusCode::RecoveryRequired => "local_recovery",
+        view::StatusCode::Unbound => "local_unbound",
+        _ => "local_export",
     };
-    ui.global::<Studio>().set_v_status(message);
+    StatusDisplay::local(ui, key)
 }
 
 fn video_tools_root(executable: &Path) -> Option<PathBuf> {
@@ -685,7 +908,7 @@ struct Release { context: Context, epoch: u64, edits: Edits, action: &'static st
 struct PreviewResult { context: Context, epoch: u64, edits: Edits, job: Job, feature: FrameFeature, image: MaskedPreview }
 struct Review {
     token: String, kind: String, edits: Edits, context: Context, epoch: u64,
-    trusted_sha: Option<String>, storage: Option<StorageReview>,
+    trusted_sha: Option<String>, storage: Option<StorageReview>, display: Option<ReviewDisplay>,
 }
 // OpenAI-Codex_ProgressHostAD: Position is derived only from accepted sampler frames.
 struct AnalysisProgress {
@@ -715,13 +938,25 @@ impl AnalysisProgress {
     }
 }
 
+// Numeric progress is not a grant. Its immutable binding never restores cues or permissions.
+struct ProgressBinding {
+    grant: Grant, scope: RegionScope, revision: i64, deadline: Instant,
+}
+
+fn progress_binding_matches(binding: &ProgressBinding, grant: &Grant, scope: RegionScope,
+                            revision: i64, now: Instant) -> bool {
+    binding.scope.session != 0 && binding.scope.authorization != 0
+        && binding.scope == scope && binding.grant == *grant
+        && binding.revision == revision && now < binding.deadline
+}
+
 struct Decode {
     decoder: VideoDecoder, context: Context, epoch: u64, edits: Edits,
     job: Option<Job>, sampler: Option<reduce::ReviewSampler>, preview: Option<MaskedPreview>,
     feature: Option<FrameFeature>, cue_scope: Option<RegionScope>, first_frame_ms: Option<u64>,
-    progress: Option<AnalysisProgress>,
+    progress: Option<AnalysisProgress>, progress_binding: Option<ProgressBinding>,
 }
-struct Seek { position: f64, playback: bool }
+struct Seek { position: f64, playback: bool, cancelled: bool }
 
 // A source and UI scope is never reconstructed from a late worker reply.
 #[derive(Clone)]
@@ -759,7 +994,7 @@ fn moment_proven(moment: &view::Moment, context: &Context, epoch: u64, grant: &G
 pub(super) struct VideoHost {
     context: Option<Context>, epoch: u64, view: Option<View>, baseline: Option<Edits>, dirty: bool,
     grant: Option<Grant>, bound: Vec<Grant>, review: Option<Review>, pending: Option<Pending>,
-    invalid_review_id: Option<u64>, review_evidence: Vec<ReviewEvidence>, decoded_evidence: Vec<DecodedEvidence>,
+    invalid_review_id: Option<u64>, invalid_prediction_id: Option<u64>, review_evidence: Vec<ReviewEvidence>, decoded_evidence: Vec<DecodedEvidence>,
     observation_scope: Option<Edits>, observation_clear_needed: bool, observation_lang: Option<i32>,
     moment_choice: Option<MomentChoice>, published_moments: Vec<(usize, view::Moment)>, moment_lang: Option<i32>,
     published_cues: Vec<view::LocalCue>, cue_serial: u64, cue_session: Option<CueSession>,
@@ -767,8 +1002,9 @@ pub(super) struct VideoHost {
     releases: VecDeque<Release>, preview_result: Option<PreviewResult>, revoke_needed: bool, export_uncertain: bool, faulted: bool, fault_write: bool,
     seek: Option<Seek>, paused: bool,
     last_frame: Option<(Job, FrameFeature, Edits)>, links: [Option<(String, String, usize)>; 3],
-    needs_enter: bool, last_lang: Option<i32>, trust_path: Option<String>,
-    progress_presented: bool,
+    needs_enter: bool, trust_path: Option<String>,
+    progress_presented: bool, status_display: Option<StatusDisplay>, progress_display: Option<StatusDisplay>,
+    prediction_supported: Option<bool>,
     batch: Option<BatchWork>, completed_batch: Option<(Context, String)>,
     probe: Option<SizeRun>, retiring_probes: Vec<VideoProbe>, size_display: Option<SizeDisplay>,
     size_state: i32, size_cancelled: bool,
@@ -796,7 +1032,7 @@ impl VideoHost {
         self.clear_cues(ui);
         self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
         View::paint_moments(ui, &[]); View::clear_reference(ui);
-        self.pending = None; self.invalid_review_id = None; self.releases.clear(); self.revoke_needed = false;
+        self.pending = None; self.invalid_review_id = None; self.invalid_prediction_id = None; self.releases.clear(); self.revoke_needed = false;
         self.review_evidence.clear(); self.decoded_evidence.clear(); self.observation_scope = None;
         self.observation_clear_needed = false; self.observation_lang = None;
         self.preview_result = None; self.needs_enter = false;
@@ -810,13 +1046,15 @@ impl VideoHost {
     fn remember_ingest(&mut self, ui: &DeskWindow, p: &Pending, fresh: &View) {
         let (Some(old), Some(grant)) = (self.view.as_ref(), self.grant.as_ref()) else { return; };
         if self.context.as_ref() != Some(&p.context) || self.epoch != p.epoch { return; }
-        let Some(mut decoded) = decoded_ingest(p, old, fresh, grant) else { return; };
+        let Some(decoded) = decoded_ingest(p, old, fresh, grant) else { return; };
         let cue_current = self.cue_session_current(ui) && self.cue_session.as_ref().is_some_and(|s|
             Some(s.scope) == p.cue_scope && s.context == p.context && s.epoch == p.epoch
                 && s.grant == *grant && p.job.as_ref().is_some_and(|j|
                     j.job_id == s.job.job_id && j.scope_id == s.job.scope_id
                         && j.authorization_id == s.job.authorization_id));
-        if !cue_current { for d in &mut decoded { d.cue = None; } }
+        // A completed background write remains saved, but a revoked visual session
+        // cannot republish its old frames or establish a new review authority.
+        if !cue_current { return; }
         retain_evidence(&mut self.review_evidence, &p.context, Some(grant), fresh);
         // Repeated ingests of the same frame do not create a second authority.
         for d in decoded {
@@ -920,6 +1158,11 @@ impl VideoHost {
     }
 
     fn clear_cues(&mut self, ui: &DeskWindow) {
+        if let Some(d) = self.decode.as_mut() { d.progress_binding = None; }
+        self.clear_visual_cues(ui);
+    }
+
+    fn clear_visual_cues(&mut self, ui: &DeskWindow) {
         self.cue_session = None;
         for d in &mut self.decoded_evidence { d.cue = None; }
         self.published_cues.clear(); self.published_moments.clear(); self.moment_lang = None;
@@ -1572,28 +1815,53 @@ impl VideoHost {
         }
     }
 
+    fn invalidate_pending_prediction(&mut self) {
+        if let Some(p) = self.pending.as_ref().filter(|p| p.action == "predict" && !p.write) {
+            self.invalid_prediction_id = Some(p.id);
+        }
+    }
+
     /// Drop only review authority. Submitted writes and active decoding continue.
     fn clear_analysis_progress(&mut self, ui: &DeskWindow) {
         if !self.progress_presented { return; }
         let s = ui.global::<Studio>();
         s.set_v_progress(0.0);
         let label = if self.context == Context::read(ui) {
-            self.view.as_ref().map_or("", |v| v.progress_label.as_str())
-        } else { "" };
-        s.set_v_progress_label(label.into());
+            let lang = ui.global::<Desk>().get_lang();
+            self.progress_display.as_mut().and_then(|d| {
+                let text = d.render(lang)?;
+                d.shown = text.clone();
+                Some(text)
+            }).unwrap_or_else(|| self.view.as_ref().map_or_else(String::new, |v| v.progress_label.clone()))
+        } else { String::new() };
+        s.set_v_progress_label(label.as_str().into());
         self.progress_presented = false;
     }
 
-    fn render_analysis_progress(&mut self, ui: &DeskWindow) {
-        // The session check binds the decode to the current grant, scope and revision.
-        let progress = self.decode.as_ref().and_then(|d| {
-            let session = self.cue_session.as_ref()?;
+    fn progress_binding_current(&self, ui: &DeskWindow) -> bool {
+        if self.faulted || self.revoke_needed { return false; }
+        let check = || -> Option<()> {
+            let d = self.decode.as_ref()?;
+            let binding = d.progress_binding.as_ref()?;
+            let media = self.media_scope(ui)?;
+            let v = self.view.as_ref()?;
             let job = d.job.as_ref()?;
-            (d.epoch == self.epoch && d.context == session.context
-                && d.edits == Edits::read(ui) && d.cue_scope == Some(session.scope)
-                && job.job_id == session.job.job_id && self.cue_session_current(ui))
-                .then_some(d.progress.as_ref()?)
-        });
+            let scope = d.cue_scope?;
+            let revision = scope_revision(v)?;
+            (d.sampler.is_some() && d.epoch == self.epoch && d.context == media.grant.context
+                && d.edits == media.edits && progress_binding_matches(binding, &media.grant, scope, revision, Instant::now())
+                && job.valid(&d.context, &media.grant, &d.edits, v)).then_some(())
+        };
+        check().is_some()
+    }
+
+    fn render_analysis_progress(&mut self, ui: &DeskWindow) {
+        // A changed scope permanently discards this presentation binding.
+        let current = self.progress_binding_current(ui);
+        if !current { if let Some(d) = self.decode.as_mut() { d.progress_binding = None; } }
+        // An unavailable native window backend fails closed.
+        let focused = ui.window().with_winit_window(|w| w.has_focus()).unwrap_or(false);
+        let progress = if current && focused { self.decode.as_ref().and_then(|d| d.progress.as_ref()) } else { None };
         let Some(progress) = progress else { self.clear_analysis_progress(ui); return; };
         let lang = ui.global::<Desk>().get_lang();
         let (fraction, label) = match progress.percent() {
@@ -1612,9 +1880,22 @@ impl VideoHost {
     }
 
     pub(super) fn focus_lost(&mut self, ui: &DeskWindow) {
-        if let Some(d) = self.decode.as_mut() { d.progress = None; }
+        // Keep only numeric progress on the live decoder. All visual authority is cleared below.
         self.clear_analysis_progress(ui);
-        self.clear_cues(ui);
+        if !self.progress_binding_current(ui) {
+            if let Some(d) = self.decode.as_mut() { d.progress_binding = None; }
+        }
+        self.clear_visual_cues(ui);
+        self.decoded_evidence.clear(); self.review_evidence.clear();
+        self.last_frame = None; self.preview_result = None;
+        Self::clear_preview(ui);
+        let s = ui.global::<Studio>();
+        s.set_v_prediction_current(false); s.set_v_prediction_status("".into());
+        s.set_v_prediction_label("".into()); s.set_v_prediction_support("".into());
+        self.prediction_supported = None;
+        self.invalidate_pending_prediction();
+        if let Some(seek) = self.seek.as_mut() { seek.cancelled = true; }
+        if self.decode.as_ref().is_some_and(|d| d.sampler.is_none()) { self.retire(); }
         self.clear_moment(ui);
         self.invalidate_observation(ui);
         self.cancel_batch();
@@ -1665,7 +1946,7 @@ impl VideoHost {
         self.observation_clear_needed = false; self.observation_lang = None; View::clear_evidence(ui);
         self.seek = None; self.dirty = false; self.preview_result = None;
         self.last_frame = None; self.links = [None, None, None];
-        self.last_lang = None; self.trust_path = None; self.needs_enter = false;
+        self.status_display = None; self.progress_display = None; self.trust_path = None; self.needs_enter = false;
         self.clear_review(ui); Self::clear_preview(ui);
         let s = ui.global::<Studio>();
         s.set_v_batch_count(0); s.set_v_batch_summary("".into());
@@ -1742,7 +2023,7 @@ impl VideoHost {
         };
         let row = value.parse::<usize>().ok().and_then(|i| self.view.as_ref()?.catalog.get(i).map(|r| (i,r)));
         if let Some((i, row)) = row {
-            if row.status == kind && valid_id(&row.detail) {
+            if row.status == kind && valid_link_id(kind, &row.detail) {
                 self.links[slot] = Some((row.detail.clone(), row.title.clone(), i));
                 self.render_links(ui); return;
             }
@@ -1771,7 +2052,7 @@ impl VideoHost {
             let Some((i, row)) = v.catalog.iter().enumerate().find(|(_,r)| r.status == *kind && r.detail == id) else {
                 self.links = [None, None, None]; self.render_links(ui); Self::error(ui); return;
             };
-            if !valid_id(id) { Self::error(ui); return; }
+            if !valid_link_id(kind, id) { Self::error(ui); return; }
             links[slot] = Some((id.into(), row.title.clone(), i));
         }
         self.links = links;
@@ -1850,6 +2131,7 @@ impl VideoHost {
             // Both nonzero epochs are unique to this analysis and its verified grant.
             Some(RegionScope { session:serial, authorization:serial })
         } else { None };
+        let progress_deadline = Instant::now() + Duration::from_secs(300);
         let decoder = match cue_scope {
             Some(scope) => VideoDecoder::start_scoped(tools, request, scope),
             None => VideoDecoder::start_preview(tools, request, start),
@@ -1857,11 +2139,13 @@ impl VideoHost {
         let Ok(decoder) = decoder else { return false; };
         if let (Some(scope), Some(revision)) = (cue_scope, revision) {
             self.cue_session = Some(CueSession { scope, context:context.clone(), epoch:self.epoch,
-                grant, job:job.clone(), revision });
+                grant:grant.clone(), job:job.clone(), revision });
         }
         self.decode = Some(Decode { decoder, context, epoch:self.epoch, edits, job:Some(job),
             sampler, preview:None, feature:None, cue_scope, first_frame_ms:None,
-            progress: if preview.is_none() { AnalysisProgress::new(start, end) } else { None } });
+            progress: if preview.is_none() { AnalysisProgress::new(start, end) } else { None },
+            progress_binding: cue_scope.zip(revision).map(|(scope, revision)|
+                ProgressBinding { grant, scope, revision, deadline:progress_deadline }) });
         Self::clear_preview(ui);
         true
     }
@@ -1922,8 +2206,11 @@ impl VideoHost {
 
     fn show_preview(&mut self, ui: &DeskWindow) {
         let Some(r) = self.preview_result.take() else { return; };
-        if self.context.as_ref() != Some(&r.context) || Context::read(ui).as_ref() != Some(&r.context)
-            || self.epoch != r.epoch || Edits::read(ui) != r.edits { return; }
+        if !ui.window().with_winit_window(|w| w.has_focus()).unwrap_or(false)
+            || self.context.as_ref() != Some(&r.context) || Context::read(ui).as_ref() != Some(&r.context)
+            || self.epoch != r.epoch || Edits::read(ui) != r.edits
+            || !self.media_scope(ui).zip(self.view.as_ref()).is_some_and(|(m, v)|
+                r.job.valid(&r.context, &m.grant, &r.edits, v)) { return; }
         let size = (r.image.width as usize).checked_mul(r.image.height as usize).and_then(|n| n.checked_mul(3));
         if size != Some(r.image.rgb.len()) || r.image.width == 0 || r.image.height == 0 { Self::error(ui); return; }
         let mut pixels = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(r.image.width, r.image.height);
@@ -2060,7 +2347,7 @@ impl VideoHost {
             if ready {
                 self.play_cancelled = false;
                 if self.submit(ui, worker, "seek", "0", json!({}), false, None, None) {
-                    self.seek = Some(Seek { position:0.0, playback:true }); self.play_state = 1;
+                    self.seek = Some(Seek { position:0.0, playback:true, cancelled:false }); self.play_state = 1;
                     self.last_frame = None; Self::clear_preview(ui);
                     ui.global::<Studio>().set_v_prediction_current(false);
                 } else { self.play_state = 5; }
@@ -2191,7 +2478,7 @@ impl VideoHost {
                     else { Self::error(ui); return true; };
                 self.last_frame = None; Self::clear_preview(ui);
                 ui.global::<Studio>().set_v_prediction_current(false);
-                self.seek = Some(Seek { position, playback:false });
+                self.seek = Some(Seek { position, playback:false, cancelled:false });
                 let _ = self.submit(ui, worker, "seek", value, json!({}), false, None, None);
             }
             "refresh" => { let _ = self.submit(ui, worker, "refresh", "", json!({}), false, None, None); }
@@ -2343,6 +2630,8 @@ impl VideoHost {
     fn accept_view(&mut self, ui: &DeskWindow, v: &View, p: &Pending) {
         let s = ui.global::<Studio>();
         v.paint(ui);
+        self.status_display = StatusDisplay::from_view(v, p.lang, &p.action);
+        self.progress_display = StatusDisplay::progress(v, p.lang);
         self.reconcile_links(ui, v);
         if matches!(p.action.as_str(), "leave" | "select-clip" | "add-clip")
             && Edits::read(ui) == p.edits {
@@ -2377,14 +2666,20 @@ impl VideoHost {
                     // The panel requires a nonempty review path but displays recovery paths only in the detail.
                     s.set_v_review_path(st.path.as_str().into());
                     s.set_v_review_stage(i32::from(st.stage));
-                    let detail = if kind == "review-recovery" {
-                        let Some(detail) = recovery_detail(ui, &st) else { self.revoke_needed = true; return; };
-                        detail
-                    } else { v.extra.get("review_detail").and_then(Value::as_str).unwrap_or("").to_owned() };
+                    let mut display = ReviewDisplay::from_view(v, p.lang, Some(&st));
+                    let raw = v.extra.get("review_detail").and_then(Value::as_str).unwrap_or("");
+                    let recovery = if kind == "review-recovery" {
+                        let Some(note) = recovery_detail(ui, &st) else { self.revoke_needed = true; return; };
+                        Some(note)
+                    } else { None };
+                    let detail = display.as_ref().and_then(|d| d.present(ui, Some(&st))).unwrap_or_else(|| {
+                        if let Some(note) = recovery { format!("{raw}\n{note}") } else { raw.to_owned() }
+                    });
+                    if let Some(d) = display.as_mut() { d.shown = detail.clone(); }
                     s.set_v_review_detail(detail.into());
                     s.set_v_review_response(s.get_v_review_response().wrapping_add(1));
                     self.review = Some(Review { token:st.token.clone(), kind:st.kind.clone(), edits:Edits::read(ui),
-                        context:ctx, epoch:self.epoch, trusted_sha:None, storage:Some(st) });
+                        context:ctx, epoch:self.epoch, trusted_sha:None, storage:Some(st), display });
                 } else { self.revoke_needed = true; Self::error(ui); }
             } else {
                 let mapped = match kind { "review-area" => "area", "reload" => "reload", "merge" => "merge", _ => "" };
@@ -2414,11 +2709,18 @@ impl VideoHost {
                 };
                 if v.status_code == view::StatusCode::Confirm && view::hex(token,32) && !mapped.is_empty() && kind == p.action && bound
                     && (!matches!(kind, "reload" | "merge") || trusted_sha.is_some()) {
+                    let mut display = ReviewDisplay::from_view(v, p.lang, None);
+                    if let Some(d) = display.as_mut() {
+                        if let Some(text) = d.present(ui, None) { d.shown = text; }
+                    }
+                    let detail = display.as_ref().map(|d| d.shown.as_str())
+                        .unwrap_or_else(|| v.extra.get("review_detail").and_then(Value::as_str).unwrap_or(""));
+                    s.set_v_review_detail(detail.into());
                     self.review = Some(Review { token:token.into(), kind:kind.into(), edits,
-                        context:ctx, epoch:self.epoch, trusted_sha, storage:None });
+                        context:ctx, epoch:self.epoch, trusted_sha, storage:None, display });
                     s.set_v_review_kind(mapped.into()); s.set_v_review_token(token.into());
                     s.set_v_review_path(details.and_then(|d| d.get("path")).and_then(Value::as_str).unwrap_or("").into());
-                    s.set_v_review_detail(v.extra.get("review_detail").and_then(Value::as_str).unwrap_or("").into());
+
                     s.set_v_review_stage(1);
                     s.set_v_review_response(s.get_v_review_response().wrapping_add(1));
                 } else { self.revoke_needed = true; Self::error(ui); }
@@ -2579,6 +2881,8 @@ impl VideoHost {
                 let p = self.pending.take().unwrap();
                 let invalid_review = self.invalid_review_id == Some(p.id);
                 if invalid_review { self.invalid_review_id = None; }
+                let invalid_prediction = self.invalid_prediction_id == Some(p.id) && p.action == "predict" && !p.write;
+                if invalid_prediction { self.invalid_prediction_id = None; }
                 let raw = if reply.id == p.id { reply.result.ok() } else { None };
                 let released = p.release && matches!(p.action.as_str(), "finish-preview" | "cancel-job")
                     && raw.as_ref().is_some_and(|r| r == &json!({"released":true}));
@@ -2621,7 +2925,7 @@ impl VideoHost {
                     self.fault_write = true;
                     self.revoke_needed = true;
                     if p.write || matches!(code, view::StatusCode::CommittedStageRetained | view::StatusCode::RecoveryRequired) {
-                        recovery_notice(ui, code);
+                        self.status_display = Some(recovery_notice(ui, code));
                     } else { Self::error(ui); }
                 } else if self.revoke_needed && p.write {
                     self.uncertain_write(ui, &p);
@@ -2651,6 +2955,9 @@ impl VideoHost {
                         self.completed_batch = Some((p.context.clone(), c.draft.clone()));
                         self.revoke_needed = true;
                     } else if p.write { self.uncertain_write(ui, &p); self.revoke_needed = true; }
+                } else if invalid_prediction && v.is_some() {
+                    // A late read must not restore visual suggestions after blur.
+                    self.abandon_reply(&p, v.as_ref());
                 } else if invalid_review {
                     match v.as_ref().map(|v| Self::late_review(&p, v)).unwrap_or(LateReview::Invalid) {
                         LateReview::Cancel => self.abandon_reply(&p, v.as_ref()),
@@ -2695,20 +3002,8 @@ impl VideoHost {
                         if p.action == "save-annotation" { self.remember_annotation(&p, &v); }
                         self.accept_view(ui, &v, &p);
                         if p.action == "check-reference" {
-                            let lang = ui.global::<Desk>().get_lang();
-                            let message = if v.reference_pending == 0 {
-                                crate::messages::tr(lang,
-                                    "References checked. Export under a new name before reviewing deletion if no independent result exists.",
-                                    "References checked. Export under a new name before reviewing deletion if no independent result exists.",
-                                    "引用已核對。如未有獨立成果，請先以新名稱匯出，再審查刪除。",
-                                    "參照已核對。如尚無獨立成果，請先以新名稱匯出，再審查刪除。",
-                                    "引用已核对。如尚无独立成果，请先以新名称导出，再审查删除。")
-                            } else {
-                                crate::messages::tr(lang, "File reference checked. More references remain.",
-                                    "File reference checked. More references remain.", "檔案引用已核對，仍有其他引用。",
-                                    "檔案參照已核對，仍有其他參照。", "文件引用已核对，仍有其他引用。")
-                            };
-                            ui.global::<Studio>().set_v_status(message);
+                            let key = if v.reference_pending == 0 { "local_ref_clear" } else { "local_ref_shared" };
+                            self.status_display = Some(StatusDisplay::local(ui, key));
                         }
                         if matches!(p.action.as_str(), "save-annotation" | "correct-observation") {
                             self.clear_moment(ui);
@@ -2738,11 +3033,8 @@ impl VideoHost {
                                     v.catalog.iter().find(|r| r.detail == id).map(|r| r.title.as_str()))
                                     .collect::<Vec<_>>().join(" · ")).unwrap_or_default();
                                 let lang = ui.global::<Desk>().get_lang();
-                                s.set_v_prediction_status(if predicted {
-                                    crate::messages::tr(lang, "Local suggestion", "Local suggestion", "本機建議", "本機建議", "本地建议")
-                                } else {
-                                    crate::messages::tr(lang, "No supported suggestion", "No supported suggestion", "沒有足夠支持的建議", "沒有足夠支持的建議", "没有足够支持的建议")
-                                });
+                                self.prediction_supported = Some(predicted);
+                                s.set_v_prediction_status(prediction_caption(lang, predicted));
                                 s.set_v_prediction_label(if predicted { names.into() } else { "".into() });
                                 s.set_v_prediction_support(count.to_string().into()); s.set_v_prediction_current(true);
                             } else { Self::error(ui); }
@@ -2779,7 +3071,7 @@ impl VideoHost {
                                     let job = serde_json::from_value::<Job>(raw.clone()).ok();
                                     let id = job.as_ref().map(|j| j.job_id.clone()).filter(|id| view::hex(id,32));
                                     let at = v.extra.get("preview_at_ms").and_then(Value::as_u64);
-                                    let ok = if seek.playback {
+                                    let ok = if seek.cancelled { false } else if seek.playback {
                                         !self.play_cancelled && job.is_some_and(|j| self.start_playback_reply(ui, &p, j, at))
                                     } else {
                                         job.is_some_and(|j| self.start_preview(ui, j, seek.position, at))
@@ -2788,7 +3080,7 @@ impl VideoHost {
                                         if let Some(id) = id { self.release(p.context.clone(), p.epoch, p.edits.clone(), "finish-preview", id); }
                                         else { self.revoke_needed = true; }
                                         if seek.playback { self.play_state = if self.play_cancelled { 0 } else { 5 }; }
-                                        if !seek.playback || !self.play_cancelled { Self::error(ui); }
+                                        if !seek.cancelled && (!seek.playback || !self.play_cancelled) { Self::error(ui); }
                                     }
                                 } else {
                                     if seek.playback { self.play_state = 5; self.revoke_needed = true; }
@@ -2875,10 +3167,15 @@ impl VideoHost {
                         }
                         break;
                     }
-                    Some(DecoderEvent::Failed(_)) => {
+                    Some(DecoderEvent::Failed(reason)) => {
                         // A terminal event already joined the decoder and child processes.
+                        let analysis = self.decode.as_ref().is_some_and(|d| d.sampler.is_some());
                         if let Some(d) = self.decode.take() { self.finish_decoder(d); }
-                        self.last_frame = None; Self::clear_preview(ui); Self::error(ui); break;
+                        self.last_frame = None; Self::clear_preview(ui);
+                        if analysis && matches!(reason, "timeout" | "decode_limit") {
+                            self.status_display = Some(StatusDisplay::limit(ui, reason == "timeout"));
+                        } else { Self::error(ui); }
+                        break;
                     }
                     None => break,
                 }
@@ -2921,11 +3218,18 @@ impl VideoHost {
         }
         if !self.faulted && self.needs_enter && self.pending.is_none() && self.releases.is_empty() && self.retiring.is_empty()
             && !self.revoke_needed && !worker.busy() && self.context.is_some() {
-            self.needs_enter = false; self.last_lang = Some(ui.global::<Desk>().get_lang());
+            self.needs_enter = false;
             let _ = self.submit(ui, worker, "leave", "", json!({}), false, None, None);
         }
         self.render_analysis_progress(ui);
         if self.context.is_some() && self.context == active {
+            let s = ui.global::<Studio>();
+            if s.get_v_prediction_current() {
+                if let Some(supported) = self.prediction_supported {
+                    let caption = prediction_caption(ui.global::<Desk>().get_lang(), supported);
+                    if s.get_v_prediction_status() != caption { s.set_v_prediction_status(caption); }
+                }
+            } else { self.prediction_supported = None; }
             let s = ui.global::<Studio>();
             if let Some((ctx, draft)) = self.completed_batch.as_ref() {
                 if self.context.as_ref() == Some(ctx) && batch_draft(ui) == *draft {
@@ -2981,9 +3285,32 @@ impl VideoHost {
             }
             self.render_media(ui);
             let lang = ui.global::<Desk>().get_lang();
-            if !self.faulted && self.last_lang != Some(lang) && !busy && self.review.is_none() && !worker.busy() {
-                self.last_lang = Some(lang);
-                let _ = self.submit(ui, worker, "refresh", "", json!({}), false, None, None);
+            if let Some(r) = self.review.as_mut().filter(|r| r.epoch == self.epoch
+                && self.context.as_ref() == Some(&r.context) && Context::read(ui).as_ref() == Some(&r.context)
+                && r.edits == current && s.get_v_review_token().as_str() == r.token) {
+                if let Some(d) = r.display.as_mut() {
+                    if s.get_v_review_detail().as_str() == d.shown {
+                        if let Some(text) = d.present(ui, r.storage.as_ref()) {
+                            if text != d.shown { s.set_v_review_detail(text.as_str().into()); d.shown = text; }
+                        }
+                    }
+                }
+            }
+            if !self.progress_presented {
+                if let Some(display) = self.progress_display.as_mut() {
+                    if s.get_v_progress_label().as_str() == display.shown {
+                        if let Some(text) = display.render(lang) {
+                            if text != display.shown { s.set_v_progress_label(text.as_str().into()); display.shown = text; }
+                        }
+                    } else { self.progress_display = None; }
+                }
+            }
+            if let Some(display) = self.status_display.as_mut() {
+                if s.get_v_status().as_str() == display.shown {
+                    if let Some(text) = display.render(lang) {
+                        if text != display.shown { s.set_v_status(text.as_str().into()); display.shown = text; }
+                    }
+                } else { self.status_display = None; }
             }
         }
     }
@@ -2992,6 +3319,134 @@ impl VideoHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manual_link_ids_allow_dots_only_for_objects_and_cards() {
+        for kind in ["binding_id", "object_id", "card_id"] {
+            assert!(valid_link_id(kind, "A_1-2"));
+            assert!(valid_link_id(kind, &"a".repeat(96)));
+            for id in ["", ".name", "_name", "-name", "a/b", "a b", "a\nb", "é"] {
+                assert!(!valid_link_id(kind, id));
+            }
+            assert!(!valid_link_id(kind, &"a".repeat(97)));
+        }
+        assert!(!valid_link_id("binding_id", "item.v1"));
+        for kind in ["object_id", "card_id"] {
+            assert!(valid_link_id(kind, "item.v1"));
+            assert!(valid_link_id(kind, &format!("a.{}", "b".repeat(62))));
+            assert!(!valid_link_id(kind, &format!("a.{}", "b".repeat(63))));
+        }
+        assert!(!valid_link_id("other", "item"));
+    }
+    #[test]
+    fn progress_binding_cannot_cross_grants_scopes_revisions_or_deadlines() {
+        let now = Instant::now();
+        let context = Context { root:"root".into(), index:0, game:"a".repeat(32) };
+        let grant = Grant { context, clip:"b".repeat(32), digest:"c".repeat(64), path:"source".into() };
+        let scope = RegionScope { session:1, authorization:2 };
+        let binding = ProgressBinding { grant:grant.clone(), scope, revision:3,
+            deadline:now + Duration::from_secs(1) };
+        assert!(progress_binding_matches(&binding, &grant, scope, 3, now));
+        let mut other = grant.clone(); other.path.push('x');
+        assert!(!progress_binding_matches(&binding, &other, scope, 3, now));
+        assert!(!progress_binding_matches(&binding, &grant, RegionScope { session:2, ..scope }, 3, now));
+        assert!(!progress_binding_matches(&binding, &grant, RegionScope { authorization:0, ..scope }, 3, now));
+        assert!(!progress_binding_matches(&binding, &grant, scope, 4, now));
+        assert!(!progress_binding_matches(&binding, &grant, scope, 3, binding.deadline));
+    }
+
+    #[test]
+    fn storage_review_translation_requires_the_complete_original_challenge() {
+        let token = "c".repeat(32);
+        for stage in [1, 2] {
+            let mut v = storage_fixture(stage, &token);
+            let st = StorageReview { kind:"review-delete".into(), clip:"a".repeat(32),
+                path:"/local/clip.mp4".into(), digest:"e".repeat(64), index:0, stage,
+                token:token.clone(), recovery:None };
+            let raw = format!("Delete original\nConfirmation stage: {stage}\nSource path: /local/clip.mp4\nSHA-256: {}\nBytes: 42\nReferences: 1", st.digest);
+            v.extra.insert("review_detail".into(), json!(raw));
+            let display = ReviewDisplay::from_view(&v, 0, Some(&st)).unwrap();
+            for lang in 0..5 {
+                let text = display.wire(lang).unwrap();
+                assert!(text.contains("/local/clip.mp4") && text.contains(&st.digest));
+                assert!(text.contains(&format!(": {stage}")) && text.contains(": 42") && text.contains(": 1"));
+            }
+            assert!(display.wire(2).unwrap().starts_with("刪除原片"));
+            assert!(display.wire(3).unwrap().starts_with("刪除原始影片"));
+            assert!(display.wire(4).unwrap().starts_with("删除原始视频"));
+            v.storage_items[0].references = "2".into();
+            assert!(ReviewDisplay::from_view(&v, 0, Some(&st)).is_none());
+            v.storage_items[0].references = "1".into();
+            v.extra.insert("review_detail".into(), json!(format!("{raw}\nextra")));
+            assert!(ReviewDisplay::from_view(&v, 0, Some(&st)).is_none());
+        }
+    }
+
+    #[test]
+    fn area_and_import_reviews_keep_exact_values_in_all_languages() {
+        let area = ReviewDisplay { shown:String::new(), body:ReviewBody::Area(AreaDisplay {
+            game_id:"game".into(), clip_id:"clip".into(), clip_sha256:"a".repeat(64),
+            path:"/local/原片.mp4".into(), start_ms:10, end_ms:20,
+            rect:[2, 3, 8, 9], masks:vec![[3, 4, 2, 3]],
+        }) };
+        let import = ReviewDisplay { shown:String::new(), body:ReviewBody::Import(ImportDisplay {
+            game_id:"game".into(), sha256:"b".repeat(64), path:"/local/export.json".into(),
+        }) };
+        for lang in 0..5 {
+            let a = area.wire(lang).unwrap();
+            assert!(a.contains("/local/原片.mp4") && a.contains(&"a".repeat(64)));
+            assert!(a.contains("(2, 3, 10, 12)") && a.contains("1. (3, 4, 5, 7)"));
+            let i = import.wire(lang).unwrap();
+            assert!(i.contains("/local/export.json") && i.contains(&"b".repeat(64)));
+        }
+        assert!(import.wire(0).unwrap().contains("does not establish reviewer identity"));
+        assert!(import.wire(4).unwrap().contains("无法证明审阅者身份"));
+    }
+
+    // OpenAI-Codex_VideoLanguageAE: match the service's source-required messages exactly.
+    #[test]
+    fn source_required_round_trips_each_service_language() {
+        let service = [
+            "Relink the verified source or analyse it again before reviewing local evidence.",
+            "Relink the verified source or analyse it again before reviewing local evidence.",
+            "審閱本機證據前，請重新連結並核實來源，或重新分析。",
+            "檢視本機證據前，請重新連結並核實來源，或重新分析。",
+            "审阅本地证据前，请重新关联并核实来源，或重新分析。",
+        ];
+        let mut v = storage_fixture(1, &"c".repeat(32));
+        v.status_code = view::StatusCode::SourceRequired;
+        for source_lang in 0..5 {
+            v.status = service[source_lang as usize].into();
+            let display = StatusDisplay::from_view(&v, source_lang, "refresh").unwrap();
+            for target_lang in 0..5 {
+                assert_eq!(display.render(target_lang).as_deref(), Some(service[target_lang as usize]));
+            }
+        }
+        v.status = service[3].into();
+        assert!(StatusDisplay::from_view(&v, 2, "refresh").is_none());
+    }
+
+    #[test]
+    fn status_and_progress_do_not_translate_unverified_or_changed_text() {
+        let mut v = storage_fixture(1, &"c".repeat(32));
+        v.status_code = view::StatusCode::Analyzed;
+        v.extra.insert("analysis_counts".into(), json!({"processed":100,"retained":3}));
+        v.status = "Processed 100 frames; retained 3 representative frames.".into();
+        let d = StatusDisplay::from_view(&v, 0, "ingest").unwrap();
+        assert_eq!(d.render(2).as_deref(), Some("已處理 100 幀，保留 3 個代表幀。"));
+        v.extra.insert("analysis_counts".into(), json!({"processed":100,"retained":49}));
+        assert!(StatusDisplay::from_view(&v, 0, "ingest").is_none());
+        v.status_code = view::StatusCode::Ready;
+        v.status = "File reference checked. No source permission was granted.".into();
+        assert!(StatusDisplay::from_view(&v, 0, "check-reference").is_some());
+        assert!(StatusDisplay::from_view(&v, 0, "refresh").is_none());
+        v.busy = true; v.progress_label = "Analysis is paused.".into(); v.paused = true;
+        assert_eq!(StatusDisplay::progress(&v, 0).unwrap().render(4).as_deref(), Some("分析已暂停。"));
+        v.progress_label.push('x');
+        assert!(StatusDisplay::progress(&v, 0).is_none());
+        let limit = StatusDisplay { key:"limit_timeout", counts:None, shown:String::new() };
+        for lang in 0..5 { assert!(limit.render(lang).unwrap().contains("300")); }
+    }
+
     #[test]
     fn analysis_progress_uses_only_accepted_half_open_positions() {
         assert!(AnalysisProgress::new(20, 20).is_none());
@@ -3591,6 +4046,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn focus_loss_discards_only_pending_prediction_reads() {
+        let mut host = VideoHost::default();
+        host.pending = Some(pending_review("predict", false));
+        host.invalidate_pending_prediction();
+        host.invalidate_pending_prediction();
+        assert_eq!(host.invalid_prediction_id, Some(7));
+        let mut host = VideoHost::default();
+        for action in ["ingest", "confirm-review", "save-annotation"] {
+            host.pending = Some(pending_review(action, true));
+            host.invalidate_pending_prediction();
+            assert!(host.invalid_prediction_id.is_none());
+        }
+    }
     #[test]
     fn focus_loss_invalidates_only_review_requests() {
         for action in ["review-area", "reload", "merge", "review-delete", "review-unlink",

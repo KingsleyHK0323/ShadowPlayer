@@ -303,6 +303,17 @@ A suggested label needs explicit review. Missing, conflicting or unfamiliar evid
 After an original is removed through the separately confirmed deletion flow, saved results and portable exports remain available. You can inspect saved evidence without granting access to the original again. To play the original later, reconnect the matching file and review area and mask permission again. <!-- Signature: OpenAI-Codex_studio_docs_ab -->
 On **Home**, follow **Learning data → Files → ZIP packages**. Choose **Export ZIP**, enter a new full path, select **Export**, then review and confirm. To reopen a ZIP, choose **Load ZIP**, enter the full path to the existing file, select **Load**, then review and confirm. Loading does not restore capture or input permission. <!-- Signature: OpenAI-Codex_studio_docs_ab -->
 
+### Studio creation and review refinements
+
+These refinements are for the unpublished desktop candidate and await hosted acceptance. In **Game data**, choose **New game**, enter a name, then choose **Save changes**. Review the proposed creation and select **Confirm** to publish the game with its initial knowledge record. A duplicate name or stale review is rejected. Refresh and select the intended game or start a new review. If the write result is unknown, refresh and inspect the game list before trying again.
+
+In **Video learning**, saved results can be reviewed and exported after the original file has been removed. Reload the portable result to inspect its saved evidence. This does not authorize the original, its area or deletion. To review the original again, reconnect the matching file and review the area and masks again.
+
+The candidate's relevant controls include English (US), English (UK), Traditional Chinese (Hong Kong), Traditional Chinese (Taiwan) and Simplified Chinese. On the consent screen, read the linked terms and privacy notice, select the agreement checkbox and choose **Continue** when the profile is ready. Opening a notice alone grants no permission. Review and confirmation controls remain separate.
+
+<!-- OpenAI-Codex_studio_docs_ae -->
+
+
 ## Quick start
 
 These controls describe the published Snapshot 1.1.0 interface and use English (US) labels. The whole exercise uses the built-in game, with no AI account or external game required.
