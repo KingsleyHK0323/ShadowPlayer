@@ -14,6 +14,7 @@
 //! OpenAI-Codex_LiveStatus
 //! OpenAI-Codex_InputFlow
 //! OpenAI-Codex_TeachGate
+//! OpenAI-Codex_SourceCode02
 
 #[path = "canvas_input.rs"]
 mod canvas_input;
@@ -329,6 +330,7 @@ impl Shell {
     }
 
     fn pause_input(&mut self, ui: &DeskWindow, overlap: bool) {
+        let controller_conflict = !self.smoke && self.devices.input_conflict();
         self.clear_input();
         self.practice.pause(true);
         if !self.smoke { self.devices.stop(ui); }
@@ -338,6 +340,12 @@ impl Shell {
                 "手動與控制器方向輸入重疊。練習已暫停。請放開控制後繼續。",
                 "手動與控制器方向輸入重疊。練習已暫停。請放開控制後繼續。",
                 "手动与控制器方向输入重叠。练习已暂停。请松开控制后继续。");
+        } else if controller_conflict {
+            say(ui, "Controller directions conflict. Practice paused. Release the controls, then resume.",
+                "Controller directions conflict. Practice paused. Release the controls, then resume.",
+                "控制器方向輸入衝突。練習已暫停。請放開控制後繼續。",
+                "控制器方向輸入衝突。練習已暫停。請放開控制後繼續。",
+                "控制器方向输入冲突。练习已暂停。请松开控制后继续。");
         } else {
             say(ui, "Controller input failed or expired. Practice paused. Check the binding, then resume.",
                 "Controller input failed or expired. Practice paused. Check the binding, then resume.",

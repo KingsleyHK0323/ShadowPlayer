@@ -3,6 +3,7 @@
 OpenAI-Codex_Inputs
 OpenAI-Codex_ControlMap
 OpenAI-Codex_CalibRuntime
+OpenAI-Codex_SourceCode02
 """
 
 from dataclasses import replace
@@ -327,7 +328,7 @@ class NativeDevicesTests(unittest.TestCase):
             (1 << 4) | (1 << 6),
             [[6, 5, 1, *negative], [4, 2, 0, *positive]],
         ))
-        self.assertEqual(result, {"value": 0.0, "states": [[4, "connected"], [6, "connected"]]})
+        self.assertEqual(result, {"value": None, "states": [[4, "direction_conflict"], [6, "direction_conflict"]]})
         self.assertEqual(backend.calls, [((2, 5), True, True)])
         devices.close()
         backend.readings[5] = replace(sample, axes=(0,) * 6)
@@ -356,7 +357,7 @@ class NativeDevicesTests(unittest.TestCase):
     def test_shared_slot_keeps_each_source_calibration(self):
         positive = [0, 32767, 65535, 0, 0, 0, 0]
         negative = [0, 32767, 65535, 0, 1, 1, 0]
-        for x, y, expected in ((49151, 65535, -1.0), (65535, 32767, 1.0),
+        for x, y, expected in ((49151, 65535, None), (65535, 32767, None),
                                (32767, 0, 0.0)):
             with self.subTest(x=x, y=y):
                 sample = replace(reading(), axes=(x, y, 32767, 32767, 32767, 32767))
@@ -366,8 +367,34 @@ class NativeDevicesTests(unittest.TestCase):
                     (1 << 4) | (1 << 6),
                     [[4, 2, 0, *positive], [6, 2, 1, *negative]],
                 ))
-                self.assertEqual(result, {"value": expected, "states": [[4, "connected"], [6, "connected"]]})
+                states = ([[4, "direction_conflict"], [6, "direction_conflict"]]
+                          if expected is None else [[4, "connected"], [6, "connected"]])
+                self.assertEqual(result, {"value": expected, "states": states})
                 devices.close()
+
+    def test_buttons_conflict_before_combining_and_do_not_hide_other_slots(self):
+        both = replace(reading(), buttons=(1 << 3) | (1 << 8),
+                       observed_buttons=frozenset((3, 8)))
+        for operation, params in (
+            ("devices_test", {"index": 4, "slot": 2, "buttons": [3, 8], "focused": True}),
+            ("devices_poll", poll_params(bindings=[[4, 2, "buttons", 3, 8]])),
+        ):
+            with self.subTest(operation=operation):
+                backend = FakeBackend({2: both}, {2: "connected"})
+                devices = NativeDevices(backend=backend)
+                self.assertEqual(devices.handle(operation, params),
+                                 {"value": None, "states": [[4, "direction_conflict"]]})
+                self.assertEqual(backend.closes, 1)
+                devices.close()
+                self.assertEqual(backend.closes, 1)
+        backend = FakeBackend({2: both, 5: reading()}, {2: "connected", 5: "connected"})
+        devices = NativeDevices(backend=backend)
+        result = devices.handle("devices_poll", poll_params(
+            (1 << 4) | (1 << 5), [[4, 2, "buttons", 3, 8], [5, 5, 2]],
+        ))
+        self.assertEqual(result, {"value": None,
+                                  "states": [[4, "direction_conflict"], [5, "direction_conflict"]]})
+        devices.close()
 
     def test_linux_axis_scale_matches_shared_calibration_endpoints(self):
         from shadowplayer_worker.devices.linux_inputs import _linux_axis_to_winmm

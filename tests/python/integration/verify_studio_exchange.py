@@ -1,17 +1,19 @@
 """Verify synthetic Studio interchange between hosted Windows and Linux jobs.
 
-OpenAI-Codex_studio_exchange_qa
+OpenAI-Codex_exchange_compact_qa
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import lru_cache
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -32,11 +34,13 @@ from shadowplayer_worker.workspace import video_evidence as evidence
 REPOSITORY = "KingsleyHK0323/ShadowPlayer"
 WORKFLOW = "studio-exchange.yml"
 PYTHON_VERSION = "3.14.11"
-SCHEMA = "shadowplayer-studio-exchange/1"
+SCHEMA = "shadowplayer-studio-exchange/2"
 MAX_FILE = 32 * 1024 * 1024
 MAX_JSON = 8 * 1024 * 1024
 MAX_RECEIPT = 64 * 1024
-DATA_NAMES = ("bindings.json", "evidence.json", "manual.json", "model.spvideo", "studio-v2.sqlite3")
+DATA_NAMES = ("bindings.json", "evidence.json", "manual.json", "model.spvideo",
+              "studio-v2.sqlite3", "studio-v3.sqlite3")
+DATABASE_VERSIONS = {"studio-v2.sqlite3": 2, "studio-v3.sqlite3": 3}
 RECEIPT = "receipt.json"
 LINUX_EXPORT = "studio_export_linux"
 WINDOWS_EXCHANGE = "studio_exchange_windows"
@@ -299,6 +303,21 @@ def studio_documents() -> dict[str, tuple[dict, dict]]:
     }
 
 
+@lru_cache(maxsize=1)
+def compact_documents() -> dict[str, tuple[dict, ...]]:
+    """Create real knowledge edits across the v3 checkpoint boundary."""
+    documents = studio_documents()
+    first, _second = documents["knowledge"]
+    manual = knowledge.GameKnowledge.from_dict(first)
+    revisions = [first]
+    for revision in range(2, 35):
+        require(manual.edit_record("card-alpha", {"name": "Synthetic card", "tier": revision + 1},
+                                   expected_version=revision - 1, confirmed=True),
+                "synthetic knowledge edit failed")
+        revisions.append(manual.to_dict())
+    return {"knowledge": tuple(revisions), "video": documents["video"]}
+
+
 def _scratch() -> Path:
     # Keep synthetic scratch data for inspection on the hosted runner.
     return _local_path(Path(tempfile.mkdtemp(prefix="shadowplayer-studio-qa-")))
@@ -327,14 +346,14 @@ def build_store() -> store.LearningStore:
                             parent_id=observation, ordinal=0)
         result.add("annotation", {"label": "neutral", "reviewed": True},
                    session_id=session, parent_id=action)
-        for domain, versions in studio_documents().items():
+        for domain, versions in compact_documents().items():
             for revision, value in enumerate(versions, 1):
                 require(result.write_document(domain, revision - 1, value, "Synthetic revision") == revision,
                         "manual document revision failed")
-                history = result.document_history(domain)
-                require(result.write_document(domain, revision, value, "No change") == revision
-                        and result.document_history(domain) == history,
-                        "unchanged document created a revision")
+            history = result.document_history(domain)
+            require(result.write_document(domain, revision, value, "No change") == revision
+                    and result.document_history(domain) == history,
+                    "unchanged document created a revision")
         _check_store(result)
         return result
     except BaseException:
@@ -363,15 +382,15 @@ def _check_store(database: store.LearningStore) -> None:
         "$schema": legacy.DATABASE_RECORD_ENVELOPE, "label": "Synthetic legacy",
         "kind": "annotation", "payload": {"action": 0.0, "session": "legacy-session"},
     }]), "legacy records changed during migration")
-    for domain, versions in studio_documents().items():
+    for domain, versions in compact_documents().items():
         revision, value = database.read_document(domain)
         history = database.document_history(domain)
-        require(revision == 2 and canonical(value) == canonical(versions[1])
-                and len(history) == 2
+        require(revision == len(versions) and canonical(value) == canonical(versions[-1])
+                and len(history) == len(versions)
                 and all(row["revision"] == index and canonical(row["value"]) == canonical(versions[index - 1])
                         for index, row in enumerate(history, 1)),
                 "manual document or history changed")
-    require(knowledge.GameKnowledge.from_dict(database.read_document("knowledge")[1]).get("card-alpha").version == 2,
+    require(knowledge.GameKnowledge.from_dict(database.read_document("knowledge")[1]).get("card-alpha").version == 34,
             "stored knowledge could not be reloaded")
     stored_video = VideoModel.from_bytes(canonical(database.read_document("video")[1]), trusted_reviews=True)
     _book, scope, _features = _video_fixture()
@@ -411,10 +430,134 @@ def _check_documents(files: dict[str, bytes]) -> None:
         raise ExchangeError("untrusted reviews were accepted")
 
 
-def _check_database(data: bytes) -> None:
+# Exact SQL from the public Q v2 store. Keep this fixture independent of the
+# current store's schema builder so a schema change cannot silently redefine v2.
+_Q_SCHEMA = (
+    "CREATE TABLE metadata (key TEXT PRIMARY KEY CHECK (key = 'next_id'), "
+    "value INTEGER NOT NULL CHECK (value > 0)) WITHOUT ROWID",
+    "CREATE TABLE records (id INTEGER PRIMARY KEY CHECK (id > 0), "
+    "label TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 200), "
+    "kind TEXT NOT NULL CHECK (length(kind) BETWEEN 1 AND 80), payload TEXT NOT NULL)",
+    "CREATE TABLE store_info (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), "
+    "game_id TEXT NOT NULL)",
+    "CREATE TABLE items (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, "
+    "session_id INTEGER REFERENCES items(id), parent_id INTEGER REFERENCES items(id), "
+    "ordinal INTEGER, payload TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0), "
+    "origin TEXT NOT NULL)",
+    "CREATE UNIQUE INDEX action_order ON items(parent_id, ordinal) WHERE kind = 'action'",
+    "CREATE TABLE samples (id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES items(id), "
+    "source_revision INTEGER NOT NULL, payload TEXT NOT NULL, source_sha256 TEXT NOT NULL, "
+    "reviewer TEXT NOT NULL, UNIQUE(source_id, source_revision))",
+    "CREATE TABLE user_documents (domain TEXT PRIMARY KEY, revision INTEGER NOT NULL, "
+    "summary TEXT NOT NULL, value TEXT NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE changes (seq INTEGER PRIMARY KEY, entity TEXT NOT NULL, "
+    "entity_id INTEGER NOT NULL, revision INTEGER NOT NULL, before_value TEXT, "
+    "after_value TEXT NOT NULL, UNIQUE(entity, entity_id, revision))",
+)
+
+
+def _store_json(value) -> str:
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
+
+
+def _schema_rows(db):
+    return tuple(db.execute("SELECT type,name,sql FROM sqlite_master "
+                            "WHERE sql IS NOT NULL ORDER BY type,name"))
+
+
+def legacy_v2_bytes(database: store.LearningStore) -> bytes:
+    """Build the exact Q v2 schema and expand document audit rows in memory."""
+    source = sqlite3.connect(":memory:")
+    target = sqlite3.connect(":memory:")
+    try:
+        source.deserialize(database.to_bytes())
+        target.execute("PRAGMA application_id=0x53505753")
+        target.execute("PRAGMA user_version=2")
+        for sql in _Q_SCHEMA:
+            target.execute(sql)
+        require(_schema_rows(source) == _schema_rows(target), "Q schema differs from current schema")
+        histories = {}
+        for domain, ident in (("knowledge", 1), ("video", 2)):
+            previous = None
+            for row in database.document_history(domain):
+                full = _store_json({"domain": domain, "revision": row["revision"],
+                                    "summary": row["summary"], "value": row["value"]})
+                histories[ident, row["revision"]] = previous, full
+                previous = full
+        for table in ("metadata", "records", "store_info", "items", "samples", "user_documents", "changes"):
+            for row in source.execute(f"SELECT * FROM {table}"):
+                if table == "changes" and row[1] == "document":
+                    seq, entity, ident, revision, _before, _after = row
+                    before, after = histories[ident, revision]
+                    row = (seq, entity, ident, revision, before, after)
+                placeholders = ",".join("?" for _ in row)
+                target.execute(f"INSERT INTO {table} VALUES ({placeholders})", row)
+        target.commit()
+        return target.serialize()
+    finally:
+        source.close()
+        target.close()
+
+
+def _check_sqlite_profile(data: bytes, version: int) -> None:
+    """Check the declared format, Q schema, and actual v3 checkpoint/splice evidence."""
+    require(data.startswith(b"SQLite format 3\0"), "invalid SQLite signature")
+    db = sqlite3.connect(":memory:")
+    reference = sqlite3.connect(":memory:")
+    try:
+        db.deserialize(data)
+        require(db.execute("PRAGMA application_id").fetchone()[0] == 0x53505753
+                and db.execute("PRAGMA user_version").fetchone()[0] == version,
+                "database filename and version differ")
+        for sql in _Q_SCHEMA:
+            reference.execute(sql)
+        require(_schema_rows(db) == _schema_rows(reference)
+                and db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+                and not db.execute("PRAGMA foreign_key_check").fetchall(),
+                "invalid SQLite schema or integrity")
+        rows = db.execute("SELECT entity_id,revision,before_value,after_value FROM changes "
+                          "WHERE entity='document' ORDER BY seq").fetchall()
+        require(bool(rows), "document history is missing")
+        if version == 2:
+            previous = {}
+            for ident, revision, before, after in rows:
+                value = json.loads(after)
+                require(type(value) is dict and set(value) == {"domain", "revision", "summary", "value"}
+                        and value["revision"] == revision and before == previous.get(ident),
+                        "invalid Q document history")
+                previous[ident] = after
+        else:
+            checkpoints = set()
+            splices = 0
+            for ident, revision, before, after in rows:
+                value = json.loads(after)
+                require(before is None and type(value) is dict
+                        and value.get("format") == "shadowplayer-document-splice/1",
+                        "invalid compact document history")
+                if "checkpoint" in value:
+                    checkpoints.add((ident, revision))
+                if "splice" in value:
+                    splices += 1
+            require((1, 1) in checkpoints and (1, 33) in checkpoints and splices >= 2,
+                    "compact checkpoint or splice evidence is missing")
+    except (sqlite3.Error, json.JSONDecodeError, UnicodeError, TypeError, RecursionError) as error:
+        raise ExchangeError("invalid SQLite data") from error
+    finally:
+        db.close()
+        reference.close()
+
+
+def _check_database(data: bytes, version: int) -> None:
+    _check_sqlite_profile(data, version)
     database = store.LearningStore.from_bytes(data, GAME)
     try:
+        require(database.to_bytes() == data, "reading changed the database")
         _check_store(database)
+        for domain, revisions in compact_documents().items():
+            for number in (1, 2, len(revisions)):
+                if version == 3:
+                    require(canonical(database.read_document_revision(domain, number))
+                            == canonical(revisions[number - 1]), "historical reload differs")
     finally:
         database.close()
     try:
@@ -436,6 +579,7 @@ def _check_database(data: bytes) -> None:
 def _receipt(host: dict, files: dict[str, bytes]) -> dict:
     return {
         "schema": SCHEMA,
+        "database_versions": dict(DATABASE_VERSIONS),
         "producer": host,
         "source": {"hash_algorithm": HASH_ALGORITHM, "files": source_hashes(),
                    "tree_sha256": verified_source_digest()},
@@ -445,8 +589,12 @@ def _receipt(host: dict, files: dict[str, bytes]) -> dict:
 
 
 def _validate_receipt(receipt, host: dict) -> None:
-    require(type(receipt) is dict and set(receipt) == {"schema", "producer", "source", "artifacts"}
+    require(type(receipt) is dict and set(receipt) == {"schema", "database_versions", "producer", "source", "artifacts"}
             and receipt["schema"] == SCHEMA, "invalid receipt schema")
+    versions = receipt["database_versions"]
+    require(type(versions) is dict and set(versions) == set(DATABASE_VERSIONS)
+            and all(type(versions[name]) is int and versions[name] == version
+                    for name, version in DATABASE_VERSIONS.items()), "invalid database versions")
     producer = receipt["producer"]
     require(type(producer) is dict and set(producer) == set(host), "invalid producer fields")
     expected_job = LINUX_EXPORT if host["job"] == WINDOWS_EXCHANGE else WINDOWS_EXCHANGE
@@ -481,14 +629,18 @@ def export(directory: Path) -> None:
     database = build_store()
     try:
         directory.mkdir(exist_ok=False)
-        database.save_new(directory / "studio-v2.sqlite3")
+        legacy_data = legacy_v2_bytes(database)
+        _check_database(legacy_data, 2)
+        write_new(directory / "studio-v2.sqlite3", legacy_data)
+        database.save_new(directory / "studio-v3.sqlite3")
     finally:
         database.close()
     for name, data in document_fixtures().items():
         write_new(directory / name, data)
     files = {name: read_file(directory / name, MAX_FILE if name.endswith(".sqlite3") else MAX_JSON)
              for name in DATA_NAMES}
-    _check_database(files["studio-v2.sqlite3"])
+    for name, version in DATABASE_VERSIONS.items():
+        _check_database(files[name], version)
     _check_documents(files)
     write_new(directory / RECEIPT, canonical(_receipt(host, files)))
 
@@ -510,7 +662,8 @@ def verify(directory: Path) -> None:
         require(len(data) == entry["size_bytes"] and digest(data) == entry["sha256"],
                 f"artifact size or SHA-256 mismatch: {name}")
         files[name] = data
-    _check_database(files["studio-v2.sqlite3"])
+    for name, version in DATABASE_VERSIONS.items():
+        _check_database(files[name], version)
     _check_documents(files)
     for name, data in files.items():
         require(read_file(directory / name, MAX_FILE if name.endswith(".sqlite3") else MAX_JSON) == data,

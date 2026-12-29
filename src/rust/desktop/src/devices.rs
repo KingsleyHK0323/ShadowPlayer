@@ -3,6 +3,7 @@
 //! OpenAI-Codex_ControlMap
 //! OpenAI-Codex_CalibBridge
 //! OpenAI-Codex_InputState
+//! OpenAI-Codex_SourceCode02
 
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -45,6 +46,7 @@ enum Notice {
     Busy,
     Connected,
     Unavailable,
+    Conflict,
     Expired,
     StopFirst,
     Invalid,
@@ -280,23 +282,39 @@ fn fresh_at(started: Instant, now: Instant) -> bool {
     now.checked_duration_since(started).is_some_and(|age| age <= INPUT_AGE)
 }
 
-// A numeric zero is a valid observation only when every requested control was read.
-fn read_value(result: &serde_json::Value, selected: i32) -> Option<f64> {
+// Validate the complete selected set before accepting either a sample or a conflict.
+fn read_states(result: &serde_json::Value, selected: i32, allow_conflict: bool) -> Option<bool> {
     let object = result.as_object()?;
     if object.len() != 2 || selected <= 0 || selected & !CONTROLLER_MASK != 0 { return None; }
     let states = result.get("states")?.as_array()?;
     let mut seen = 0_i32;
+    let mut conflict = false;
     for state in states {
         let pair = state.as_array()?;
-        if pair.len() != 2 || pair[1].as_str() != Some("connected") { return None; }
+        if pair.len() != 2 { return None; }
+        match pair[1].as_str()? {
+            "connected" => (),
+            "direction_conflict" if allow_conflict => conflict = true,
+            _ => return None,
+        }
         let index = usize::try_from(pair[0].as_u64()?).ok()?;
         if !(4..14).contains(&index) { return None; }
         let bit = 1_i32 << index;
         if selected & bit == 0 || seen & bit != 0 { return None; }
         seen |= bit;
     }
-    if seen != selected { return None; }
+    (seen == selected).then_some(conflict)
+}
+
+// A numeric zero is valid only when every requested control was read without conflict.
+fn read_value(result: &serde_json::Value, selected: i32) -> Option<f64> {
+    if read_states(result, selected, false) != Some(false) { return None; }
     result.get("value")?.as_f64().filter(|value| value.is_finite() && (-1.0..=1.0).contains(value))
+}
+
+fn read_conflict(result: &serde_json::Value, selected: i32) -> bool {
+    read_states(result, selected, true) == Some(true)
+        && result.get("value").is_some_and(serde_json::Value::is_null)
 }
 
 impl Devices {
@@ -326,6 +344,7 @@ impl Devices {
             Notice::Busy => ["Reading the selected controller.", "Reading the selected controller.", "正在讀取所選控制器。", "正在讀取所選控制器。", "正在读取所选控制器。"],
             Notice::Connected => ["Selected controls are available.", "Selected controls are available.", "所選控制項可用。", "所選控制項可用。", "所选控制项可用。"],
             Notice::Unavailable => ["Controller input is unavailable. Check the binding before resuming.", "Controller input is unavailable. Check the binding before resuming.", "控制器輸入不可用。繼續前請檢查綁定。", "控制器輸入無法使用。繼續前請檢查綁定。", "控制器输入不可用。继续前请检查绑定。"],
+            Notice::Conflict => ["Controller directions conflict. Release the controls, then resume.", "Controller directions conflict. Release the controls, then resume.", "控制器方向輸入衝突。請放開控制後繼續。", "控制器方向輸入衝突。請放開控制後繼續。", "控制器方向输入冲突。请松开控制后继续。"],
             Notice::Expired => ["Controller input expired. Resume only after checking the device.", "Controller input expired. Resume only after checking the device.", "控制器輸入已逾期。請檢查裝置後再繼續。", "控制器輸入已逾期。請檢查裝置後再繼續。", "控制器输入已过期。请检查设备后再继续。"],
             Notice::StopFirst => ["Stop Teach before changing or testing devices.", "Stop Teach before changing or testing devices.", "請先停止教學再變更或測試裝置。", "請先停止教學再變更或測試裝置。", "请先停止教学再更改或测试设备。"],
             Notice::Invalid => ["Invalid device binding.", "Invalid device binding.", "裝置綁定無效。", "裝置綁定無效。", "设备绑定无效。"],
@@ -569,9 +588,11 @@ impl Devices {
                             self.render(ui);
                         }
                     }
-                    Request::Test(_) => {
-                        self.notice = if timely { value.map(Notice::Tested).unwrap_or(Notice::Unavailable) }
-                            else { Notice::Expired };
+                    Request::Test(index) => {
+                        self.notice = if !timely { Notice::Expired }
+                            else if reply.result.as_ref().ok().is_some_and(|v| read_conflict(v, 1_i32 << index)) {
+                                Notice::Conflict
+                            } else { value.map(Notice::Tested).unwrap_or(Notice::Unavailable) };
                         self.retire();
                     }
                     Request::Poll(selected) if active && timely && value.is_some()
@@ -579,6 +600,12 @@ impl Devices {
                         self.input = value.map(|v| (v, pending.started));
                         self.observed_at = Some(pending.started);
                         self.notice = Notice::Connected;
+                    }
+                    Request::Poll(selected) if active && timely
+                        && selected == (desk.get_selected_devices() & DEVICE_MASK)
+                        && reply.result.as_ref().ok().is_some_and(|v| read_conflict(v, selected & CONTROLLER_MASK)) => {
+                        self.fail_poll(false);
+                        self.notice = Notice::Conflict;
                     }
                     Request::Poll(_) => self.fail_poll(!timely),
                 }
@@ -670,6 +697,11 @@ impl Devices {
             }))
     }
 
+    /// Distinguish a failed live poll from an explicit device test.
+    pub fn input_conflict(&self) -> bool {
+        self.blocked && matches!(self.notice, Notice::Conflict)
+    }
+
     /// A selected controller must not silently continue after failure or expiry.
     pub fn polling_failed(&self, selected: i32) -> bool {
         self.polling_failed_at(selected, Instant::now())
@@ -726,7 +758,7 @@ impl Drop for Devices {
 mod control_map_tests {
     // OpenAI-Codex_DeviceImport: Import the calibration and applied-model test targets.
     use super::{
-        applied_model, read_value, Binding, Calibration, Control, Deferred, Devices, Pending, Request,
+        applied_model, read_conflict, read_value, Binding, Calibration, Control, Deferred, Devices, Pending, Request,
         INPUT_AGE, START_LIMIT,
     };
     use serde_json::json;
@@ -749,6 +781,25 @@ mod control_map_tests {
             assert_eq!(read_value(&bad, selected), None);
         }
         assert_eq!(read_value(&good, selected | 1), None);
+    }
+
+    #[test]
+    fn conflicting_results_never_become_neutral_or_partial_samples() {
+        let selected = (1 << 4) | (1 << 5);
+        let conflict = json!({"value": null, "states": [[4, "direction_conflict"], [5, "connected"]]});
+        assert!(read_conflict(&conflict, selected));
+        assert_eq!(read_value(&conflict, selected), None);
+        for invalid in [
+            json!({"value": 0.0, "states": [[4, "direction_conflict"], [5, "connected"]]}),
+            json!({"value": null, "states": [[4, "direction_conflict"]]}),
+            json!({"value": null, "states": [[4, "direction_conflict"], [4, "connected"]]}),
+            json!({"value": null, "states": [[4, "direction_conflict"], [5, "unavailable"]]}),
+            json!({"value": null, "states": [[4, "direction_conflict"], [5, "connected"]], "extra": 1}),
+            json!({"value": null, "states": [[4, "connected"], [5, "connected"]]}),
+        ] {
+            assert!(!read_conflict(&invalid, selected));
+            assert_eq!(read_value(&invalid, selected), None);
+        }
     }
 
     #[test]

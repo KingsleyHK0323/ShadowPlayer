@@ -1,7 +1,8 @@
-"""Synthetic contract tests for Studio exchange. OpenAI-Codex_studio_exchange_qa."""
+"""Synthetic contract tests for Studio exchange. OpenAI-Codex_exchange_compact_qa."""
 
 from pathlib import Path
 import os
+import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -156,6 +157,123 @@ class StudioExchangeTests(unittest.TestCase):
                     with patch.object(exchange, "host_identity", return_value=self.windows):
                         with self.assertRaises(exchange.ExchangeError):
                             exchange.verify(altered)
+
+    def test_v2_and_v3_profiles_and_historical_reload(self):
+        database = exchange.build_store()
+        try:
+            compact = database.to_bytes()
+            legacy = exchange.legacy_v2_bytes(database)
+        finally:
+            database.close()
+        for data, version in ((legacy, 2), (compact, 3)):
+            with self.subTest(version=version):
+                exchange._check_database(data, version)
+                with self.assertRaises(exchange.ExchangeError):
+                    exchange._check_database(data, 5 - version)
+                restored = exchange.store.LearningStore.from_bytes(data, exchange.GAME)
+                try:
+                    self.assertEqual(restored.to_bytes(), data)
+                    self.assertEqual(restored.read_document("knowledge")[0], 34)
+                    if version == 3:
+                        expected = exchange.compact_documents()["knowledge"]
+                        for revision in (1, 2, 32, 33, 34):
+                            self.assertEqual(restored.read_document_revision("knowledge", revision),
+                                             expected[revision - 1])
+                    else:
+                        # Editing the in-memory copy upgrades it without changing the v2 input.
+                        first = restored.document_history("knowledge")[0]["value"]
+                        self.assertEqual(restored.write_document("knowledge", 34, first, "Copy edit"), 35)
+                        exchange._check_sqlite_profile(restored.to_bytes(), 3)
+                        exchange._check_sqlite_profile(legacy, 2)
+                finally:
+                    restored.close()
+
+    def test_database_corruption_and_relabeling_are_rejected(self):
+        database = exchange.build_store()
+        try:
+            compact = database.to_bytes()
+            legacy = exchange.legacy_v2_bytes(database)
+        finally:
+            database.close()
+        for data, version in ((legacy, 2), (compact, 3)):
+            with self.subTest(version=version, damage="truncated"):
+                with self.assertRaises(ValueError):
+                    exchange._check_database(data[:100], version)
+            db = sqlite3.connect(":memory:")
+            try:
+                db.deserialize(data)
+                db.execute(f"PRAGMA user_version={5 - version}")
+                relabeled = db.serialize()
+                with self.assertRaises(ValueError):
+                    exchange._check_database(relabeled, 5 - version)
+            finally:
+                db.close()
+        db = sqlite3.connect(":memory:")
+        try:
+            db.deserialize(compact)
+            row = db.execute("SELECT seq,after_value FROM changes WHERE entity='document' "
+                             "AND entity_id=1 AND revision=33").fetchone()
+            entry = exchange.parse_json(row[1].encode("utf-8"))
+            entry["sha256"] = "0" * 64
+            db.execute("UPDATE changes SET after_value=? WHERE seq=?",
+                       (exchange._store_json(entry), row[0]))
+            db.commit()
+            damaged = db.serialize()
+            with self.assertRaises(ValueError):
+                exchange._check_database(damaged, 3)
+        finally:
+            db.close()
+        db = sqlite3.connect(":memory:")
+        try:
+            db.deserialize(legacy)
+            db.execute("UPDATE changes SET before_value='{}' WHERE entity='document' "
+                       "AND entity_id=1 AND revision=2")
+            db.commit()
+            with self.assertRaises(ValueError):
+                exchange._check_database(db.serialize(), 2)
+        finally:
+            db.close()
+        db = sqlite3.connect(":memory:")
+        try:
+            db.deserialize(compact)
+            row = db.execute("SELECT seq,after_value FROM changes WHERE entity='document' "
+                             "AND entity_id=1 AND revision=2").fetchone()
+            entry = exchange.parse_json(row[1].encode("utf-8"))
+            self.assertIn("splice", entry)
+            entry["splice"] = [0, 0, "invalid"]
+            db.execute("UPDATE changes SET after_value=? WHERE seq=?",
+                       (exchange._store_json(entry), row[0]))
+            db.commit()
+            with self.assertRaises(ValueError):
+                exchange._check_database(db.serialize(), 3)
+        finally:
+            db.close()
+
+    def test_rehashed_swapped_databases_and_invalid_receipt_versions(self):
+        original = self.root / "original"
+        with patch.object(exchange, "source_hashes", return_value=[]):
+            with patch.object(exchange, "host_identity", return_value=self.linux):
+                exchange.export(original)
+            receipt = exchange.parse_json((original / exchange.RECEIPT).read_bytes())
+            self.assertEqual({p.name for p in original.iterdir()},
+                             set(exchange.DATA_NAMES) | {exchange.RECEIPT})
+            for versions in ({"studio-v2.sqlite3": 3, "studio-v3.sqlite3": 2},
+                             {"studio-v2.sqlite3": True, "studio-v3.sqlite3": 3}):
+                with self.subTest(versions=versions), self.assertRaises(exchange.ExchangeError):
+                    exchange._validate_receipt({**receipt, "database_versions": versions}, self.windows)
+            altered = self.root / "swapped"
+            altered.mkdir()
+            for name in exchange.DATA_NAMES:
+                source = {"studio-v2.sqlite3": "studio-v3.sqlite3",
+                          "studio-v3.sqlite3": "studio-v2.sqlite3"}.get(name, name)
+                exchange.write_new(altered / name, (original / source).read_bytes())
+            for entry in receipt["artifacts"]:
+                data = (altered / entry["name"]).read_bytes()
+                entry.update(size_bytes=len(data), sha256=exchange.digest(data))
+            exchange.write_new(altered / exchange.RECEIPT, exchange.canonical(receipt))
+            with patch.object(exchange, "host_identity", return_value=self.windows):
+                with self.assertRaises(exchange.ExchangeError):
+                    exchange.verify(altered)
 
     def test_extra_entries_and_untrusted_model_are_rejected(self):
         directory = self.root / "extra"

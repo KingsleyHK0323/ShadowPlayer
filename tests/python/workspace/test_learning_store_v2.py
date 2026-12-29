@@ -393,6 +393,128 @@ class LearningStoreTests(unittest.TestCase):
 
 
 # OpenAI-Codex_Store56
+# OpenAI-Codex_StoreCompact56
+
+class CompactDocumentTests(unittest.TestCase):
+    """Synthetic format, recovery and storage bounds. OpenAI-Codex_StoreCompact56."""
+
+    GAME = "0123456789abcdef0123456789abcdef"
+
+    def legacy_v2(self):
+        db = store._connection()
+        try:
+            store._install(db, self.GAME)
+            value = {"notes": ["初稿"], "number": 1}
+            encoded = store._encode(value)
+            db.execute("INSERT INTO user_documents VALUES (?,?,?,?)", ("knowledge", 1, "Initial", encoded))
+            db.execute("INSERT INTO changes(entity,entity_id,revision,before_value,after_value) "
+                       "VALUES ('document',1,1,NULL,?)",
+                       (store._document_encoded("knowledge", 1, "Initial", encoded),))
+            return db.serialize()
+        finally:
+            db.close()
+
+    def version(self, raw):
+        db = sqlite3.connect(":memory:")
+        try:
+            db.deserialize(raw)
+            return db.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            db.close()
+
+    def test_small_edits_keep_reconstructible_bounded_history(self):
+        session = store.LearningStore.create_manual(self.GAME)
+        self.addCleanup(session.close)
+        padding = "標" * 24000
+        values = []
+        for index in range(40):
+            value = {"body": padding, "notes": [{"position": index, "active": bool(index % 2)}]}
+            values.append(value)
+            self.assertEqual(session.write_document("video", index, value, "Annotation"), index + 1)
+            if index == 0:
+                initial = len(session.to_bytes())
+        raw = session.to_bytes()
+        self.assertEqual(self.version(raw), 3)
+        self.assertLess(len(raw), initial * 12)
+        restored = store.LearningStore.from_zip(session.export_zip(), self.GAME)
+        try:
+            for revision in (1, 2, 31, 32, 33, 40):
+                self.assertEqual(restored.read_document_revision("video", revision), values[revision - 1])
+            with self.assertRaises(ValueError):
+                restored.read_document_revision("video", 41)
+            self.assertEqual(len(restored.document_history("video")), len(values))
+        finally:
+            restored.close()
+        # Fixed labels and aggregate counts only, with no document content.
+        print("STUDIO_COMPACT_SAMPLE revisions={} initial_bytes={} final_bytes={}".format(
+            len(values), initial, len(raw)))
+
+    def test_v2_read_noop_and_explicit_recoverable_migration(self):
+        raw = self.legacy_v2()
+        self.assertEqual(self.version(raw), 2)
+        session = store.LearningStore.from_bytes(raw, self.GAME)
+        try:
+            self.assertEqual(session.read_document("knowledge")[0], 1)
+            self.assertEqual(session.write_document("knowledge", 1, {"number": 1, "notes": ["初稿"]}, "No change"), 1)
+            self.assertEqual(self.version(session.to_bytes()), 2)
+            self.assertEqual(session.write_document("knowledge", 1, {"number": 1.0, "notes": ["修訂"]}, "Edit"), 2)
+            self.assertEqual(self.version(session.to_bytes()), 3)
+            self.assertIs(type(session.read_document_revision("knowledge", 1)["number"]), int)
+            self.assertIs(type(session.read_document_revision("knowledge", 2)["number"]), float)
+        finally:
+            session.close()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, backup, destination = (root / name for name in ("old.sqlite3", "backup.sqlite3", "new.sqlite3"))
+            source.write_bytes(raw)
+            digest = store.migrate_compact_file(source, backup, destination, self.GAME)
+            self.assertEqual(source.read_bytes(), raw)
+            self.assertEqual(backup.read_bytes(), raw)
+            self.assertEqual(self.version(destination.read_bytes()), 3)
+            self.assertEqual(hashlib.sha256(destination.read_bytes()).hexdigest(), digest)
+            recovered = store.LearningStore.from_bytes(backup.read_bytes(), self.GAME)
+            try:
+                self.assertEqual(recovered.read_document("knowledge")[0], 1)
+            finally:
+                recovered.close()
+            with self.assertRaises(OSError):
+                store.migrate_compact_file(source, backup, destination, self.GAME)
+            self.assertEqual(backup.read_bytes(), raw)
+
+    def test_replay_rejects_tampering_and_expansion_limits(self):
+        session = store.LearningStore.create_manual(self.GAME)
+        self.addCleanup(session.close)
+        session.write_document("knowledge", 0, {"padding": "x" * 2000, "n": 1}, "Initial")
+        session.write_document("knowledge", 1, {"padding": "x" * 2000, "n": 1.0}, "Edit")
+        raw = session.to_bytes()
+        for field, value in (("sha256", "0" * 64), ("base_sha256", "0" * 64),
+                             ("domain", "video"), ("format", "unknown"),
+                             ("splice", [-1, 0, "x"]), ("splice", [0, 0, "x" * 5000000]),
+                             ("splice", [0, 0, float("nan")])):
+            db = sqlite3.connect(":memory:")
+            try:
+                db.deserialize(raw)
+                entry = json.loads(db.execute(
+                    "SELECT after_value FROM changes WHERE entity='document' AND revision=2").fetchone()[0])
+                self.assertIn("splice", entry)
+                entry[field] = value
+                encoded = json.dumps(entry, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                db.execute("UPDATE changes SET after_value=? WHERE entity='document' AND revision=2", (encoded,))
+                db.commit()
+                damaged = db.serialize()
+            finally:
+                db.close()
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                store.LearningStore.from_bytes(damaged, self.GAME)
+        with patch.object(store, "MAX_REPLAY_BYTES", 100), self.assertRaises(ValueError):
+            store.LearningStore.from_bytes(raw, self.GAME)
+        with patch.object(store, "MAX_HISTORY_BYTES", 100), self.assertRaises(ValueError):
+            session.document_history("knowledge")
+        self.assertEqual(session.read_document_revision("knowledge", 2)["n"], 1.0)
+        with self.assertRaises(ValueError):
+            session.write_document("knowledge", 2, {"n": float("inf")}, "Invalid")
+        self.assertEqual(session.to_bytes(), raw)
+
 
 if __name__ == "__main__":
     unittest.main()

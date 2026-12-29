@@ -123,6 +123,65 @@ class StudioRepositoryTests(unittest.TestCase):
                 self.assertEqual(self.repo.read(game, "knowledge"), (0, None))
                 self.assertEqual(self.repo.history(game, "knowledge"), [])
 
+    def test_windows_path_and_handle_times_are_compared_by_source(self):
+        from types import SimpleNamespace
+        common = dict(st_dev=1, st_ino=2, st_size=3, st_mtime_ns=4, st_nlink=1, st_birthtime_ns=5)
+        path_stat = SimpleNamespace(**common, st_ctime_ns=5)
+        handle_stat = SimpleNamespace(**common, st_ctime_ns=9)
+        self.assertEqual(repo._cross_stamp(path_stat, windows=True),
+                         repo._cross_stamp(handle_stat, windows=True))
+        self.assertNotEqual(repo._cross_stamp(path_stat, windows=False),
+                            repo._cross_stamp(handle_stat, windows=False))
+        changed = SimpleNamespace(**{**common, "st_birthtime_ns": 6}, st_ctime_ns=9)
+        self.assertNotEqual(repo._cross_stamp(path_stat, windows=True),
+                            repo._cross_stamp(changed, windows=True))
+
+    def test_read_file_checks_handle_changes_and_path_replacement(self):
+        from types import SimpleNamespace
+        target = self.root / "identity.json"
+        target.write_bytes(b"abc")
+        identity = target.stat()
+        real_fstat = os.fstat
+        fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns", "st_nlink", "st_mode")
+
+        def exercise(change):
+            calls = 0
+
+            def fstat(fd):
+                nonlocal calls
+                raw = real_fstat(fd)
+                if (raw.st_dev, raw.st_ino) != (identity.st_dev, identity.st_ino):
+                    return raw
+                calls += 1
+                values = {name: getattr(raw, name) for name in fields}
+                values["st_ctime_ns"] += 1000 + (calls if change else 0)
+                return SimpleNamespace(**values)
+
+            def cross(info):
+                return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink)
+
+            with patch.object(repo.os, "fstat", side_effect=fstat), patch.object(repo, "_cross_stamp", side_effect=cross):
+                return repo._read_file(target)
+
+        self.assertEqual(exercise(False)[0], b"abc")
+        with self.assertRaises(repo.WorkspaceConflict):
+            exercise(True)
+        replacement = self.root / "replacement.json"
+        replacement.write_bytes(b"abc")
+        components = repo._components
+        calls = 0
+
+        def swap(path):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                os.replace(replacement, target)
+            return components(path)
+
+        with patch.object(repo, "_components", side_effect=swap):
+            with self.assertRaises(repo.WorkspaceConflict):
+                repo._read_file(target)
+
     def test_game_isolation_history_and_stale_write(self):
         self.assertEqual(self.repo.games(), [])
         one = self.repo.create_game("../Game one")

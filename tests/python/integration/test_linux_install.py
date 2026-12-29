@@ -2,6 +2,7 @@
 
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_SourceCode04
+# OpenAI-Codex_linux_identity_qa
 
 from array import array
 from collections import deque
@@ -175,6 +176,7 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         }[xid]
         self.root.get_full_property.side_effect = [window_list(900, 901), window_list(), window_list()]
         xevent = SimpleNamespace(ClientMessage=Mock())
+        trace = Mock()
 
         def exit_after_wm_delete(*_args, **_kwargs):
             process.poll.return_value = 0
@@ -186,13 +188,20 @@ class InstalledLinuxWindowTests(unittest.TestCase):
             patch.object(verifier, "_require_no_first_run_settings") as settings,
             patch.object(verifier, "_wait_stable_home_layout", return_value=(window, ((100, 100), b"notice"))),
         ):
+            trace.attach_mock(identity, "identity")
+            trace.attach_mock(window.send_event, "send")
             verifier._check_gui_window(
                 Path("ShadowPlayer"), environment={}, image=(1,), connection=self.connection,
                 root=self.root, X=X, Xatom=Xatom, xevent=xevent, client_list_atom=CLIENT_LIST,
             )
 
         self.assertEqual(settings.call_args_list, [call({}), call({})])
-        self.assertEqual(identity.call_args_list, [call(process, (1,)), call(process, (1,))])
+        # Revalidate on discovery, before returning the client, and before closing.
+        self.assertEqual(identity.call_args_list, [call(process, (1,))] * 3)
+        self.assertEqual(trace.mock_calls, [call.identity(process, (1,))] * 3 + [
+            call.send(xevent.ClientMessage.return_value, event_mask=X.NoEventMask,
+                      propagate=False, onerror=ANY),
+        ])
         other.send_event.assert_not_called()
         xevent.ClientMessage.assert_called_once_with(
             window=window, client_type=ATOMS["WM_PROTOCOLS"],
@@ -205,6 +214,33 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         self.connection.sync.assert_called_once_with()
         process.kill.assert_not_called()
         self.assertEqual(self.root.get_full_property.call_args_list, [call(CLIENT_LIST, Xatom.WINDOW)] * 3)
+
+    def test_gui_identity_mismatch_before_close_does_not_send_a_close(self):
+        process = Mock(pid=777)
+        process.poll.return_value = None
+        window = Mock()
+        failure = verifier.AcceptanceFailure("gui_image_identity")
+        with (
+            patch.object(verifier, "_start_installed_app", return_value=process),
+            patch.object(verifier, "_require_no_first_run_settings"),
+            patch.object(verifier, "_wait_installed_client", return_value=(901, window)),
+            patch.object(verifier, "_require_running_image", side_effect=failure) as identity,
+            patch.object(verifier, "_wait_stable_home_layout") as layout,
+            patch.object(verifier, "_request_close") as close,
+            patch.object(verifier, "_stop_direct_process") as stop,
+        ):
+            with self.assertRaisesRegex(verifier.AcceptanceFailure, "^gui_image_identity$"):
+                verifier._check_gui_window(
+                    Path("ShadowPlayer"), environment={}, image=(1,), connection=self.connection,
+                    root=self.root, X=X, Xatom=Xatom, xevent=SimpleNamespace(ClientMessage=Mock()),
+                    client_list_atom=CLIENT_LIST,
+                )
+        identity.assert_called_once_with(process, (1,))
+        layout.assert_not_called()
+        close.assert_not_called()
+        window.send_event.assert_not_called()
+        stop.assert_called_once_with(process)
+
 
     def test_notice_cancellation_rejects_an_owned_main_window(self):
         process = Mock(pid=777)

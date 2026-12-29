@@ -43,6 +43,20 @@ def _stamp(info):
             info.st_ctime_ns, info.st_nlink)
 
 
+def _cross_stamp(info, *, windows=None):
+    # Windows path stat reports creation time as ctime; fstat reports change time.
+    # Compare birth time across APIs and change time only within the same API.
+    if windows is None:
+        windows = os.name == "nt"
+    if not windows:
+        return _stamp(info)
+    birth = getattr(info, "st_birthtime_ns", None)
+    if type(birth) is not int:
+        raise WorkspaceError("A verified file birth time is required")
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_nlink, birth)
+
+
 def _reparse(info) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
 
@@ -87,7 +101,9 @@ def _read_file(path: Path) -> tuple[bytes, tuple]:
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
     try:
-        if _stamp(os.fstat(fd)) != _stamp(before):
+        opened = os.fstat(fd)
+        if (_reparse(opened) or not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                or _cross_stamp(opened) != _cross_stamp(before)):
             raise WorkspaceConflict("The file identity changed")
         chunks = bytearray()
         while len(chunks) <= MAX_BYTES:
@@ -99,7 +115,11 @@ def _read_file(path: Path) -> tuple[bytes, tuple]:
     finally:
         os.close(fd)
     _components(path)
-    if (_stamp(before) != _stamp(after) or _stamp(before) != _stamp(path.lstat())
+    path_after = path.lstat()
+    if (_reparse(after) or _reparse(path_after)
+            or _stamp(opened) != _stamp(after)
+            or _stamp(before) != _stamp(path_after)
+            or _cross_stamp(after) != _cross_stamp(path_after)
             or len(chunks) != before.st_size):
         raise WorkspaceConflict("The file changed while being read")
     return bytes(chunks), _stamp(before)

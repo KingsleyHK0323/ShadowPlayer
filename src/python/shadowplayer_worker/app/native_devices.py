@@ -3,6 +3,7 @@
 OpenAI-Codex_Inputs
 OpenAI-Codex_ControlMap
 OpenAI-Codex_CalibRuntime
+OpenAI-Codex_SourceCode02
 """
 
 from __future__ import annotations
@@ -17,7 +18,8 @@ from shadowplayer_worker.devices.input_devices import (
     JoystickBinding,
     JoystickReading,
     combine_controls,
-    map_joystick_reading,
+    _has_opposing_components,
+    _joystick_reading_components,
 )
 
 
@@ -128,9 +130,19 @@ class NativeDevices:
             if unavailable:
                 states.append([index, reason])
             else:
-                values.append(map_joystick_reading(binding, reading))
+                values.append((index, _joystick_reading_components(binding, reading)))
                 states.append([index, "connected"])
-        value = combine_controls(values) if len(values) == len(bindings) and values else None
+        value = None
+        if len(values) == len(bindings) and values:
+            # Check raw components before either a button pair or separate slots are combined.
+            components = tuple(part for _, parts in values for part in parts)
+            if _has_opposing_components(components):
+                involved = {index for index, parts in values if any(parts)}
+                states = [[index, "direction_conflict" if index in involved else state]
+                          for index, state in states]
+                self.close()
+            else:
+                value = combine_controls(combine_controls(parts) for _, parts in values)
         return {"value": value, "states": states}
 
     def _poll(self, params):

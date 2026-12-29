@@ -20,12 +20,18 @@ import uuid
 import zipfile
 
 APPLICATION_ID = 0x53505753
-VERSION = 2
+VERSION = 3
+LEGACY_VERSION = 2  # The original public v2 format remains readable.
+COMPACT_VERSION = VERSION
 RECORD_SCHEMA = "shadowplayer-database-record/1"
 MAX_BYTES = 32 * 1024 * 1024
 MAX_RECORDS = 50_000
 MAX_CHANGES = 200_000
 MAX_VALUE = 4 * 1024 * 1024
+MAX_REPLAY_BYTES = 512 * 1024 * 1024
+MAX_HISTORY_BYTES = 32 * 1024 * 1024
+DOCUMENT_CHECKPOINT = 32
+_DOCUMENT_FORMAT = "shadowplayer-document-splice/1"
 MAX_ID = (1 << 63) - 1
 ORIGINS = frozenset({"manual", "observed", "external", "unknown"})
 DOMAINS = {"knowledge": 1, "video": 2}
@@ -211,12 +217,108 @@ def _document_encoded(domain, revision, summary, value):
                    limit=MAX_BYTES)
 
 
+def _version(db):
+    return db.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _splice(before, after):
+    """A single Unicode-codepoint splice of canonical JSON, with bounded scanning."""
+    limit = min(len(before), len(after))
+    start = 0
+    while start + 4096 <= limit and before[start:start + 4096] == after[start:start + 4096]:
+        start += 4096
+    while start < limit and before[start] == after[start]:
+        start += 1
+    end = 0
+    remaining = limit - start
+    while end + 4096 <= remaining and before[len(before) - end - 4096:len(before) - end] == after[len(after) - end - 4096:len(after) - end]:
+        end += 4096
+    while end < remaining and before[len(before) - end - 1] == after[len(after) - end - 1]:
+        end += 1
+    return [start, len(before) - start - end, after[start:len(after) - end]]
+
+
+def _pack_document(domain, revision, summary, value, previous):
+    """Encode one revision without duplicating the full prior document."""
+    _check(type(domain) is str and domain in DOMAINS and type(value) is dict)
+    _integer(revision)
+    _text(summary, 200)
+    value_text = _encode(value)
+    full = _document_encoded(domain, revision, summary, value_text)
+    entry = dict(format=_DOCUMENT_FORMAT, domain=domain, revision=revision, summary=summary,
+                 base_sha256=_digest(previous) if previous is not None else None,
+                 sha256=_digest(full))
+    if previous is not None and (revision - 1) % DOCUMENT_CHECKPOINT:
+        prior = _decode(previous, limit=MAX_BYTES)
+        _check(prior["domain"] == domain and prior["revision"] == revision - 1)
+        patch = _splice(_encode(prior["value"]), value_text)
+        if len(_encode(patch, limit=MAX_BYTES).encode("utf-8")) < len(value_text.encode("utf-8")):
+            entry["splice"] = patch
+            return _encode(entry, limit=MAX_BYTES), full
+    entry["checkpoint"] = value
+    return _encode(entry, limit=MAX_BYTES), full
+
+
+def _replay_document(encoded, previous, ident, revision):
+    """Verify and replay a single bounded revision; hashes bind metadata and types."""
+    entry = _decode(encoded, limit=MAX_BYTES)
+    common = {"format", "domain", "revision", "summary", "base_sha256", "sha256"}
+    _check(type(entry) is dict and set(entry) in (common | {"checkpoint"}, common | {"splice"}))
+    domain = entry["domain"]
+    _check(entry["format"] == _DOCUMENT_FORMAT and type(domain) is str
+           and domain in DOMAINS and DOMAINS[domain] == ident
+           and type(entry["revision"]) is int and entry["revision"] == revision)
+    _text(entry["summary"], 200)
+    _check(entry["base_sha256"] == (_digest(previous) if previous is not None else None))
+    if previous is None:
+        _check(revision == 1)
+    if "checkpoint" in entry:
+        value = entry["checkpoint"]
+        _check(type(value) is dict)
+    else:
+        _check(previous is not None and (revision - 1) % DOCUMENT_CHECKPOINT != 0)
+        prior = _decode(previous, limit=MAX_BYTES)
+        _check(prior["domain"] == domain and prior["revision"] == revision - 1)
+        source = _encode(prior["value"])
+        patch = entry["splice"]
+        _check(type(patch) is list and len(patch) == 3)
+        start, remove, insert = patch
+        _integer(start, 0, len(source))
+        _integer(remove, 0, len(source) - start)
+        _check(type(insert) is str and len(source) - remove + len(insert) <= MAX_VALUE
+               and len(insert.encode("utf-8")) <= MAX_VALUE)
+        result = source[:start] + insert + source[start + remove:]
+        _canonical(result)
+        value = _decode(result)
+        _check(type(value) is dict)
+    full = _document_encoded(domain, revision, entry["summary"], _encode(value))
+    _check(type(entry["sha256"]) is str and entry["sha256"] == _digest(full))
+    return full
+
+
+def _upgrade_documents(db):
+    """Convert only in the in-memory write transaction; v2 reads never migrate."""
+    _check(_version(db) == 2)
+    _validate(db, 2, db.execute("SELECT game_id FROM store_info WHERE singleton=1").fetchone()[0])
+    rows = db.execute("SELECT seq,entity_id,revision,after_value FROM changes "
+                      "WHERE entity='document' ORDER BY seq").fetchall()
+    previous = {}
+    for seq, ident, revision, full in rows:
+        entry = _decode(full, limit=MAX_BYTES)
+        packed, rebuilt = _pack_document(entry["domain"], revision, entry["summary"],
+                                         entry["value"], previous.get(ident))
+        _check(rebuilt == full)
+        db.execute("UPDATE changes SET before_value=NULL,after_value=? WHERE seq=?", (packed, seq))
+        previous[ident] = full
+    db.execute("PRAGMA user_version=3")
+
+
 def _validate(db, version, game_id=None):
-    _check(version in (1, 2)
+    _check(version in (1, 2, COMPACT_VERSION)
            and db.execute("PRAGMA application_id").fetchone()[0] == APPLICATION_ID
            and db.execute("PRAGMA user_version").fetchone()[0] == version
            and db.execute("PRAGMA encoding").fetchone()[0] == "UTF-8"
-           and _schema(db) == _expected_schema(version))
+           and _schema(db) == _expected_schema(2 if version == COMPACT_VERSION else version))
     _check(db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
            and not db.execute("PRAGMA foreign_key_check").fetchall())
     meta = db.execute("SELECT key,value FROM metadata").fetchall()
@@ -245,6 +347,7 @@ def _validate(db, version, game_id=None):
     _check(len(changes) <= MAX_CHANGES)
     latest = {}
     revisions = {}
+    replay_bytes = 0
     for expected_seq, change in enumerate(changes, 1):
         seq, entity, ident, revision, before, after = change
         _check(type(seq) is int and seq == expected_seq)
@@ -253,8 +356,14 @@ def _validate(db, version, game_id=None):
         _integer(revision)
         _canonical(after, limit=MAX_BYTES)
         prior = latest.get((entity, ident))
-        _check((prior is None and revision == 1 and before is None)
-               or (prior is not None and revision == prior[0] + 1 and before == prior[1]))
+        if version == COMPACT_VERSION and entity == "document":
+            _check(before is None and revision == (prior[0] + 1 if prior else 1))
+            after = _replay_document(after, prior[1] if prior else None, ident, revision)
+            replay_bytes += len(after.encode("utf-8"))
+            _check(replay_bytes <= MAX_REPLAY_BYTES)
+        else:
+            _check((prior is None and revision == 1 and before is None)
+                   or (prior is not None and revision == prior[0] + 1 and before == prior[1]))
         if entity == "document":
             value = _decode(after, limit=MAX_BYTES)
             _check(type(value) is dict and set(value) == {"domain", "revision", "summary", "value"}
@@ -278,7 +387,8 @@ def _validate(db, version, game_id=None):
                             ordinal=row[4], origin=row[7])
             _check(all(type(value[k]) is type(v) and value[k] == v for k, v in expected.items()))
         latest[entity, ident] = revision, after
-        revisions[entity, ident, revision] = after
+        if entity == "item":
+            revisions[entity, ident, revision] = after
     for row in items:
         _check(latest.get(("item", row[0])) == (row[6], _item_encoded(row)))
     record_by_id = {row[0]: row for row in records}
@@ -434,7 +544,8 @@ class LearningStore:
         db = _connection()
         try:
             _install(db, game_id)
-            _validate(db, 2, game_id)
+            db.execute("PRAGMA user_version=3")
+            _validate(db, COMPACT_VERSION, game_id)
             return cls(db, game_id)
         except Exception:
             db.close()
@@ -445,7 +556,8 @@ class LearningStore:
         _text(game_id, 128)
         db = _load_bytes(data)
         try:
-            _validate(db, 2, game_id)
+            _validate(db, _version(db), game_id)
+            _check(_version(db) in (2, COMPACT_VERSION))
             return cls(db, game_id)
         except (ValueError, TypeError, OverflowError, RecursionError, sqlite3.Error):
             db.close()
@@ -459,7 +571,7 @@ class LearningStore:
         self._db.close()
 
     def to_bytes(self):
-        _validate(self._db, 2, self.game_id)
+        _validate(self._db, _version(self._db), self.game_id)
         data = self._db.serialize()
         _check(len(data) <= MAX_BYTES)
         return data
@@ -478,7 +590,7 @@ class LearningStore:
             _check(db.execute("PRAGMA page_count").fetchone()[0]
                    * db.execute("PRAGMA page_size").fetchone()[0] <= MAX_BYTES)
             if not nested:
-                _validate(db, 2, self.game_id)
+                _validate(db, _version(db), self.game_id)
             db.execute("RELEASE learning_op" if nested else "COMMIT")
         except BaseException as error:
             if nested:
@@ -593,24 +705,65 @@ class LearningStore:
                 return revision
             _integer(revision + 1)
             before = _document_encoded(domain, *row) if row else None
+            if _version(self._db) == 2:
+                _upgrade_documents(self._db)
             revision += 1
             self._db.execute("INSERT INTO user_documents(domain,revision,summary,value) VALUES (?,?,?,?) "
                              "ON CONFLICT(domain) DO UPDATE SET revision=excluded.revision, "
                              "summary=excluded.summary,value=excluded.value", (domain, revision, summary, encoded))
-            self._audit("document", DOMAINS[domain], revision, before,
-                        _document_encoded(domain, revision, summary, encoded))
+            packed, _ = _pack_document(domain, revision, summary, value, before)
+            self._audit("document", DOMAINS[domain], revision, None, packed)
         return revision
 
-    def document_history(self, domain):
+    def _expanded_documents(self, domain):
         _check(type(domain) is str and domain in DOMAINS)
-        values = (_decode(row[0], limit=MAX_BYTES) for row in self._db.execute(
-            "SELECT after_value FROM changes WHERE entity='document' AND entity_id=? ORDER BY revision",
-            (DOMAINS[domain],)))
-        return [dict(revision=v["revision"], summary=v["summary"], value=v["value"]) for v in values]
+        previous = None
+        work = 0
+        for revision, encoded in self._db.execute(
+                "SELECT revision,after_value FROM changes WHERE entity='document' AND entity_id=? ORDER BY revision",
+                (DOMAINS[domain],)):
+            if _version(self._db) == COMPACT_VERSION:
+                encoded = _replay_document(encoded, previous, DOMAINS[domain], revision)
+            work += len(encoded.encode("utf-8"))
+            _check(work <= MAX_REPLAY_BYTES)
+            previous = encoded
+            yield revision, encoded
+
+    def read_document_revision(self, domain, revision):
+        """Read one historical value without materializing the entire history."""
+        _integer(revision)
+        for number, encoded in self._expanded_documents(domain):
+            if number == revision:
+                return _decode(encoded, limit=MAX_BYTES)["value"]
+        raise StoreError("unknown_revision")
+
+    def document_history(self, domain):
+        result = []
+        size = 0
+        for _, encoded in self._expanded_documents(domain):
+            size += len(encoded.encode("utf-8"))
+            _check(size <= MAX_HISTORY_BYTES)
+            value = _decode(encoded, limit=MAX_BYTES)
+            result.append(dict(revision=value["revision"], summary=value["summary"], value=value["value"]))
+        return result
 
     def history(self):
-        return tuple(self._db.execute(
-            "SELECT seq,entity,entity_id,revision,before_value,after_value FROM changes ORDER BY seq"))
+        rows = self._db.execute(
+            "SELECT seq,entity,entity_id,revision,before_value,after_value FROM changes ORDER BY seq")
+        if _version(self._db) == 2:
+            return tuple(rows)
+        previous, result, size, work = {}, [], 0, 0
+        for seq, entity, ident, revision, before, after in rows:
+            if entity == "document":
+                before = previous.get(ident)
+                after = _replay_document(after, before, ident, revision)
+                previous[ident] = after
+                work += len(after.encode("utf-8"))
+                _check(work <= MAX_REPLAY_BYTES)
+            size += len((before or "").encode("utf-8")) + len(after.encode("utf-8"))
+            _check(size <= MAX_HISTORY_BYTES)
+            result.append((seq, entity, ident, revision, before, after))
+        return tuple(result)
 
     def import_records(self, data, *, format):
         """Import legacy records without promoting any to training samples."""
@@ -795,14 +948,45 @@ def migrate_file(source, backup, destination, game_id):
     finally:
         db.close()
 
+def migrate_compact_file(source, backup, destination, game_id):
+    """Copy a verified v2 store to a new v3 file, retaining the exact original."""
+    _text(game_id, 128)
+    source, backup, destination = map(Path, (source, backup, destination))
+    _check(len({str(p) for p in (source, backup, destination)}) == 3)
+    original = _file_bytes(source)
+    db = _load_bytes(original)
+    try:
+        _validate(db, 2, game_id)
+        _write_new(backup, original)
+        _check(_file_bytes(source) == original and _file_bytes(backup) == original)
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            _upgrade_documents(db)
+            _validate(db, COMPACT_VERSION, game_id)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        converted = db.serialize()
+        _check(len(converted) <= MAX_BYTES)
+        verified = LearningStore.from_bytes(converted, game_id)
+        verified.close()
+        _check(_file_bytes(source) == original)
+        _write_new(destination, converted)
+        return hashlib.sha256(converted).hexdigest()
+    finally:
+        db.close()
+
+
 def discover_game_id(data: bytes) -> str:
-    """Return a portable identity only after validating the complete v2 snapshot."""
+    """Return a portable identity only after validating the complete v2/v3 snapshot."""
     db = _load_bytes(data)
     try:
         row = db.execute("SELECT game_id FROM store_info WHERE singleton=1").fetchone()
         _check(row is not None)
         game_id = _game_uuid(row[0])
-        _validate(db, 2, game_id)
+        _check(_version(db) in (2, COMPACT_VERSION))
+        _validate(db, _version(db), game_id)
         return game_id
     except (ValueError, sqlite3.Error):
         raise StoreError("invalid_database") from None
@@ -811,3 +995,4 @@ def discover_game_id(data: bytes) -> str:
 
 
 # OpenAI-Codex_Store56
+# OpenAI-Codex_StoreCompact56

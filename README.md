@@ -154,12 +154,17 @@ These are candidate source changes. The 1.1.1 release, installation and upgrade 
 
 ### Unpublished data-layer candidate
 
-The 1.1.1 candidate adds separate local data components for per-game input binding profiles, manual game knowledge, authorized video evidence and reviewed labels. A versioned single-game store and a registered-root repository provide bounded storage, revision checks and snapshot publication. The numerical video model uses caller-supplied features and reviewed evidence; imported authorization and review references require independent trust checks.
+The candidate separates per-game input bindings, manual game knowledge, video evidence and reviewed labels. Manual and imported records do not become training samples automatically. Promoting an observed action or observation requires explicit review of the same revision and its digest. Imported authorization and review references still require independent trust checks.
 
-These components are not yet connected to the desktop workflow. They do not capture or decode video, dispatch input, establish authorization, or remove original recordings. No original-video removal or end-to-end desktop acceptance has been demonstrated.
+The single-game SQLite store reads v2 and v3. Reading v2 leaves it unchanged. A changed manual document can convert the in-memory store to v3 before a verified snapshot is published. An explicit compact migration writes a separate v3 file and an exact backup. Document history retains revisions using checkpoints and bounded changes. Unchanged documents do not create revisions.
 
-The candidate Studio exchange workflow describes a synthetic Linux-to-Windows-to-Linux round trip with six bounded files. Its hosted result is not yet established. A separate FFmpeg source preflight is designed to verify the official source signature and report a SHA-256 on hosted runners. The source hash is not yet pinned, the build remains gated, and no decoder is bundled or connected by this change. The preflight does not compile or run the source. <!-- OpenAI-Codex_records_q -->
+The registered-root repository checks the selected root and game identity before publishing a snapshot. On Windows, file checks compare the file identity, size, modification time, link count and creation time across path and open-file views. A changed or unverifiable identity blocks the operation.
 
+Opposing controller components are checked before they are combined. Conflicting controller directions or overlapping nonzero manual and controller input pause practice. Release the controls and resume with fresh input. A verified neutral value remains distinct from unavailable input.
+
+The proposed hosted Studio exchange checks synthetic data in both directions between Linux and Windows. It covers v2 and v3 database snapshots, bindings, manual knowledge, video evidence and the numerical model, with receipt, source identity, size and SHA-256 checks. It also checks restored records and history without promoting manual records to training samples. Hosted results remain unverified.
+
+These data-layer components do not themselves capture or decode video, dispatch input, establish authorization, or remove original recordings. A separate FFmpeg source preflight is designed to verify the official source signature and report a SHA-256 on hosted runners. The source hash is not yet pinned, the build remains gated, and no decoder is bundled or connected by this change. The preflight does not compile or run the source. <!-- OpenAI-Codex_q2_docs -->
 
 ## Quick start
 

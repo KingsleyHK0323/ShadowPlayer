@@ -2,9 +2,10 @@
 
 ## Snapshot 1.1.1 — Unpublished source-development candidate <!-- OpenAI-Codex_native111_docs_k -->
 
-- Add unpublished data-layer candidates for per-game bindings, manual knowledge, reviewed video evidence, numerical models and versioned repository storage. Desktop integration and original-recording removal remain unverified and unimplemented. <!-- OpenAI-Codex_records_q -->
-- Describe the synthetic cross-platform Studio exchange and hosted FFmpeg source preflight. The source SHA-256 remains unpinned and no decoder is connected. Hosted execution and acceptance remain pending. <!-- OpenAI-Codex_records_q -->
-
+- Add candidate v2/v3 store compatibility and compact document history. Read v2 without rewriting it; publish a verified changed snapshot or explicitly migrate to a separate v3 file with a backup. Keep manual and imported records separate from explicitly reviewed training samples.
+- Check registered root and game identity and compare Windows file identity across path and open-file views. Pause practice for conflicting controller directions or overlapping nonzero manual and controller input; require fresh input to resume.
+- Describe proposed bidirectional hosted Studio exchange checks for v2 and v3 databases, bindings, manual knowledge, video evidence and the numerical model. Verify receipts, source identity, sizes, hashes and restored history. Hosted execution and acceptance remain unverified.
+- Describe the hosted FFmpeg source preflight. The source SHA-256 remains unpinned and no decoder is connected. <!-- OpenAI-Codex_q2_docs -->
 
 - Add candidate workspace controls for creating relative folders and renaming or moving selected JSON and JSONL files within the game root. Require confirmation and recheck the source and destination. Keep renaming and moving SQLite files or folders unavailable. Record completed changes in Steps without adding entries for cancelled, rejected or unchanged actions. <!-- OpenAI-Codex_native_docs_o -->
 - Refine the Linux installed-window check for standard 24- and 32-bit X11 TrueColor layouts with 32-bit storage. Ignore unused or alpha bytes in bounded client samples. Restrict native journey diagnostics to one fixed child failure code. Hosted verification of these changes remains pending. <!-- OpenAI-Codex_native_docs_o -->
