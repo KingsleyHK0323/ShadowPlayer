@@ -1,5 +1,6 @@
 // OpenAI-Codex_WorkspaceUI
 // OpenAI-Codex_WorkspaceFormsN
+// OpenAI-Codex_WorkspaceControlsO
 import { Desk } from "state.slint";
 import { ScrollView } from "std-widgets.slint";
 
@@ -140,6 +141,10 @@ export component WorkspacePage inherits Rectangle {
     property <string> db-name: "";
     property <string> folder-path: "";
     property <string> new-name: "";
+    property <bool> new-folder-form: false;
+    property <string> new-folder-name: "";
+    property <string> rename-name: "";
+    property <string> move-folder: ".";
     property <string> load-path: "";
     property <string> export-path: "";
     // Clear a form only for its own successful, unchanged submission.
@@ -736,6 +741,29 @@ export component WorkspacePage inherits Rectangle {
                             available: !Desk.busy && !Desk.record-dirty && Desk.transfer-review == "";
                             invoke => { root.new-db-form = !root.new-db-form; }
                         }
+                    if Desk.root-index >= 0 : WorkButton {
+                        label: Desk.tx("New folder", "New folder", "新增資料夾", "新增資料夾", "新建文件夹");
+                        available: !Desk.busy && !Desk.dirty && !Desk.record-dirty && !Desk.recovery-active;
+                        invoke => { root.new-folder-form = !root.new-folder-form; }
+                    }
+                    if root.new-folder-form && Desk.root-index >= 0 : VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: Desk.tx("Relative folder path", "Relative folder path", "相對資料夾路徑", "相對資料夾路徑", "相对文件夹路径");
+                            color: #a8bbc5;
+                            wrap: word-wrap;
+                        }
+                        WorkField {
+                            label: Desk.tx("Relative folder path", "Relative folder path", "相對資料夾路徑", "相對資料夾路徑", "相对文件夹路径");
+                            value: root.new-folder-name;
+                            edit(value) => { root.new-folder-name = value; }
+                        }
+                        WorkButton {
+                            label: Desk.tx("Create folder", "Create folder", "建立資料夾", "建立資料夾", "创建文件夹");
+                            available: root.new-folder-name != "" && !Desk.busy && !Desk.dirty && !Desk.record-dirty && !Desk.recovery-active;
+                            invoke => { Desk.action("new-folder", root.new-folder-name); }
+                        }
+                    }
                     if root.new-file-form && Desk.root-index >= 0 : VerticalLayout {
                         spacing: 6px;
                         Text {
@@ -866,6 +894,54 @@ export component WorkspacePage inherits Rectangle {
                                         Desk.action("edit", self.text);
                                     }
                                 }
+                            }
+                        }
+                        if !Desk.dirty && !Desk.record-dirty && !Desk.recovery-active : VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: Desk.tx("New file name, including extension", "New file name, including extension", "新檔名，包含副檔名", "新檔名，包含副檔名", "新文件名，包含扩展名");
+                                color: #a8bbc5;
+                                wrap: word-wrap;
+                            }
+                            WorkField {
+                                label: Desk.tx("New file name, including extension", "New file name, including extension", "新檔名，包含副檔名", "新檔名，包含副檔名", "新文件名，包含扩展名");
+                                value: root.rename-name;
+                                edit(value) => { root.rename-name = value; }
+                            }
+                            WorkButton {
+                                label: Desk.tx("Rename selected file", "Rename selected file", "重新命名所選檔案", "重新命名所選檔案", "重命名所选文件");
+                                available: root.rename-name != "" && !Desk.busy;
+                                invoke => { Desk.action("rename-file", root.rename-name); }
+                            }
+                            Text {
+                                text: Desk.tx("Destination folder, . for workspace root", "Destination folder, . for workspace root", "目的資料夾，根目錄用 .", "目的資料夾，根目錄用 .", "目标文件夹，根目录用 .");
+                                color: #a8bbc5;
+                                wrap: word-wrap;
+                            }
+                            WorkField {
+                                label: Desk.tx("Destination folder, . for workspace root", "Destination folder, . for workspace root", "目的資料夾，根目錄用 .", "目的資料夾，根目錄用 .", "目标文件夹，根目录用 .");
+                                value: root.move-folder;
+                                edit(value) => { root.move-folder = value; }
+                            }
+                            WorkButton {
+                                label: Desk.tx("Workspace root", "Workspace root", "工作區根目錄", "工作區根目錄", "工作区根目录");
+                                invoke => { root.move-folder = "."; }
+                            }
+                            if Desk.folders.length > 0 : ScrollView {
+                                height: min(160px, Desk.folders.length * 48px);
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    for folder in Desk.folders : WorkButton {
+                                        label: folder;
+                                        selected: root.move-folder == folder;
+                                        invoke => { root.move-folder = folder; }
+                                    }
+                                }
+                            }
+                            WorkButton {
+                                label: Desk.tx("Move selected file", "Move selected file", "移動所選檔案", "移動所選檔案", "移动所选文件");
+                                available: root.move-folder != "" && !Desk.busy;
+                                invoke => { Desk.action("move-file", root.move-folder); }
                             }
                         }
                         if Desk.recovery-active: RecoveryActions { }

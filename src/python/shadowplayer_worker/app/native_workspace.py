@@ -20,10 +20,12 @@ _REQUEST_LIMIT = 1024 * 1024
 _DOCUMENT_LIMIT = workspace.MAX_DATA_BYTES
 _FILE_LIST_JSON_LIMIT = 1024 * 1024
 _ROOT_LIST_JSON_LIMIT = 256 * 1024
+_FOLDER_LIST_JSON_LIMIT = 256 * 1024
 _INDEX = re.compile(r"0|[1-9][0-9]{0,8}", re.ASCII)
 _OPS = frozenset({
     "root_open", "root_create", "root_switch", "files", "file_open", "recheck_file", "reload_file",
     "import_plan", "export_plan", "transfer_apply", "transfer_cancel", "new_json", "new_db",
+    "new_folder", "rename_file", "move_file",
     "save", "discard", "edit", "trash", "restore", "db", "db_page", "record",
     "record_create", "record_save", "record_delete",
 })
@@ -187,6 +189,26 @@ def _record_fields(text):
     return fields
 
 
+# OpenAI-Codex_WorkspaceOrganize: Accept portable relative paths only.
+def _organization_path(value, *, single=False, root_allowed=False):
+    _require(type(value) is str and len(value.encode("utf-8")) <= 4096)
+    if root_allowed and value == ".":
+        return Path(".")
+    parts = value.split("/")
+    _require(0 < len(parts) <= 64 and (not single or len(parts) == 1))
+    for part in parts:
+        _require(part not in {"", ".", ".."} and len(part.encode("utf-8")) <= 255
+                 and not re.search(r'[<>:"\\|?*\x00-\x1f]', part)
+                 and not re.fullmatch(r"(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?",
+                                      part, re.IGNORECASE))
+        _require(workspace._validate_name(part) == part)
+    path = Path(*parts)
+    _require(not path.is_absolute() and not path.drive)
+    workspace._reject_internal(path)
+    workspace._reject_sensitive_relative(path)
+    return path
+
+
 class NativeWorkspace:
     """Own selected roots, editor drafts and bounded in-memory Steps for one session."""
 
@@ -195,6 +217,7 @@ class NativeWorkspace:
         self._root_tokens = {}
         self._root_index = -1
         self._files = []
+        self._folders = []
         self._document = None
         self._database = None
         self._draft = ""
@@ -213,6 +236,7 @@ class NativeWorkspace:
         self._roots.clear()
         self._root_tokens.clear()
         self._files.clear()
+        self._folders.clear()
         self._document = self._database = None
         self._draft = ""
         self._record_id = None
@@ -255,10 +279,26 @@ class NativeWorkspace:
     def _refresh(self):
         root = self._root()
         self._files = []
+        self._folders = []
         self._restore_target = None
         try:
             listing = workspace.scan_workspace(root)
             entries = workspace.sort_entries(listing.entries)
+            folder_size = 2
+            for entry in entries:
+                if not entry.is_directory:
+                    continue
+                try:
+                    _organization_path(entry.relative)
+                except ValueError:
+                    continue
+                cost = _json_size(entry.relative) + 1
+                if folder_size + cost > _FOLDER_LIST_JSON_LIMIT:
+                    self._warning = "file_list_truncated"
+                    break
+                self._folders.append(entry.relative)
+                folder_size += cost
+            self._folders.sort(key=str.casefold)
             size = 2
             for entry in entries:
                 if entry.is_directory or entry.path.suffix.casefold() not in {".json", ".jsonl", ".sqlite3"}:
@@ -273,6 +313,7 @@ class NativeWorkspace:
                 self._warning = "file_list_truncated"
         except (OSError, ValueError):
             self._files = []
+            self._folders = []
             self._warning = "scan_failed"
         try:
             removed = workspace.list_recoverable_deletions(root)
@@ -334,7 +375,7 @@ class NativeWorkspace:
 
     def _snapshot(self, changed=False):
         path = self._editor_path()
-        name = self._relative(path) if path is not None else ""
+        name = path.relative_to(self._roots[self._root_index]).as_posix() if path is not None else ""
         file_index = self._files.index(name) if name in self._files else -1
         records = []
         record_index = -1
@@ -360,6 +401,7 @@ class NativeWorkspace:
             "roots": [str(root) for root in self._roots],
             "root_index": self._root_index,
             "files": list(self._files),
+            "folders": list(self._folders),
             "file_index": file_index,
             "file_name": name,
             "document": document,
@@ -422,6 +464,97 @@ class NativeWorkspace:
                                     jsonl=saved.path.suffix.casefold() == ".jsonl")
         self._step("save_text", saved.root, self._relative(saved.path), pair)
         self._refresh()
+        return True
+
+    def _organization_document(self, root):
+        """Recheck the selected clean document before a name or location change."""
+        self._clean_required()
+        previous = self._document
+        _require(previous is not None and previous.root == root
+                 and self._draft == previous.text)
+        relative = previous.path.relative_to(root).as_posix()
+        _require(relative in self._files and previous.path.suffix.casefold() in {".json", ".jsonl"})
+        path = workspace.resolve_in_root(root, _organization_path(relative))
+        _require(path == previous.path)
+        info = path.lstat()
+        _require(stat.S_ISREG(info.st_mode) and not workspace._stat_is_reparse_point(info)
+                 and info.st_ino > 0 and info.st_nlink == 1
+                 and info.st_ino == previous.snapshot.file_id)
+        parent_identity = workspace._transaction_directory(path.parent)
+        current = workspace.open_document(root, path)
+        _require(current.snapshot == previous.snapshot
+                 and workspace._transaction_directory(path.parent) == parent_identity
+                 and workspace._transaction_stamp(path)[:2] == (info.st_dev, info.st_ino))
+        self._root()
+        return previous, relative, parent_identity
+
+    def _organization_refresh(self, root, relative=None, previous=None):
+        """Report a completed change even if the subsequent scan or reopen fails."""
+        if previous is not None:
+            self._clear_editor()
+        try:
+            self._refresh()
+            self._root()
+        except (OSError, ValueError, RuntimeError):
+            self._clear_editor()
+            self._files = []
+            self._folders = []
+            self._warning = self._warning or "scan_failed"
+            return
+        if previous is not None:
+            try:
+                _require(relative in self._files)
+                reopened = workspace.open_document(root, relative)
+                _require(reopened.snapshot == previous.snapshot)
+                self._root()
+                self._document, self._draft = reopened, reopened.text
+            except (OSError, ValueError, RuntimeError):
+                self._warning = self._warning or "open_failed"
+
+    def _organize(self, action, value):
+        self._clean_required()
+        root = self._root()
+        if action != "new_folder" and self._database is not None:
+            # A separate process may create SQLite sidecars while the file is moved.
+            self._warning = "sqlite_organization_unavailable"
+            return False
+        if action == "new_folder":
+            path = _organization_path(value)
+            parent = workspace.resolve_in_root(root, path.parent)
+            _require(parent.is_dir())
+            self._root()
+            created = workspace.create_folder(root, parent, path.name)
+            relative = created.relative_to(root).as_posix()
+            self._step("create_folder", root, relative, steps.path_snapshots(((None, relative),)))
+            self._organization_refresh(root)
+            return True
+        previous, old_relative, parent_identity = self._organization_document(root)
+        source = previous.path
+        if action == "rename_file":
+            name = _organization_path(value, single=True).name
+            _require(Path(name).suffix == source.suffix)
+            if os.path.normcase(name) == os.path.normcase(source.name):
+                return False
+            self._root()
+            target = source.parent / name
+            step_action = "rename_item"
+        else:
+            folder = _organization_path(value, root_allowed=True)
+            destination = workspace.resolve_in_root(root, folder)
+            _require(destination.is_dir())
+            if destination == source.parent:
+                return False
+            self._root()
+            target = destination / source.name
+            step_action = "move_items"
+        self._root()
+        target = workspace.move_document_guarded(
+            root, source, target, expected=previous.snapshot,
+            root_token=self._root_tokens[root], source_parent=parent_identity)
+        new_relative = target.relative_to(root).as_posix()
+        self._step(step_action, root, old_relative,
+                   steps.path_snapshots(((old_relative, new_relative),)))
+        self._organization_refresh(root, new_relative, previous)
         return True
 
     def _database_change(self, op, value):
@@ -576,7 +709,8 @@ class NativeWorkspace:
         # Opening or switching checks the destination separately. Discard never writes.
         if self._root_index >= 0 and action not in {"root_open", "root_switch", "discard"}:
             self._root()
-        if action in {"root_create", "new_json", "new_db", "save", "discard", "trash", "restore",
+        if action in {"root_create", "new_json", "new_db", "new_folder", "rename_file", "move_file",
+                      "save", "discard", "trash", "restore",
                       "record_create", "record_save", "record_delete"} and not confirmed:
             self._warning = "confirmation_required"
             return self._snapshot()
@@ -641,6 +775,8 @@ class NativeWorkspace:
             except BaseException:
                 self._document, self._database, self._draft, self._record_id, self._page = previous
                 raise
+        elif action in {"new_folder", "rename_file", "move_file"}:
+            changed = self._organize(action, value)
         elif action in {"new_json", "new_db"}:
             self._clean_required()
             root = self._root()

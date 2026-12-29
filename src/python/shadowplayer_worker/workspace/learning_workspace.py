@@ -1018,6 +1018,106 @@ def move_entries(
     return tuple(target for _source, target in plan)
 
 
+# OpenAI-Codex_GuardedDocument: Bind the staged file to the reviewed snapshot.
+def _guard_document_root(root: Path, token: str) -> None:
+    stamp = _transaction_directory(root)
+    identity = f"shadowplayer-native-root/1|{stamp[0]}|{stamp[1]}".encode("ascii")
+    if hashlib.sha256(identity).hexdigest() != token:
+        raise WorkspaceConflict("The workspace identity changed")
+
+
+def _guard_document_file(path: Path, expected: DocumentSnapshot) -> tuple:
+    stamp = _transaction_stamp(path)
+    if not stat.S_ISREG(stamp[2]) or stamp[5] != 1 or stamp[1] != expected.file_id:
+        raise WorkspaceConflict("The selected document identity changed")
+    _data, snapshot = _read_stable(path)
+    if snapshot != expected or _transaction_stamp(path) != stamp:
+        raise WorkspaceConflict("The selected document changed")
+    return stamp
+
+
+def move_document_guarded(
+    root: Path, source: Path, target: Path, *, expected: DocumentSnapshot,
+    root_token: str, source_parent: tuple,
+) -> Path:
+    """Move one reviewed document through a private stage without replacing files."""
+    if normalize_root(root) != root:
+        raise WorkspaceConflict("The workspace path changed")
+    _guard_document_root(root, root_token)
+    source = _safe_entry(root, source)
+    target = resolve_in_root(root, target, allow_missing=True)
+    _reject_internal(target.relative_to(root))
+    _reject_sensitive_relative(target.relative_to(root))
+    _validate_name(target.name)
+    if (source == target or source.suffix.casefold() not in EDITABLE_SUFFIXES
+            or target.suffix != source.suffix or not isinstance(expected, DocumentSnapshot)):
+        raise WorkspaceError("Choose a distinct document target with the original extension")
+    if _transaction_directory(source.parent) != source_parent:
+        raise WorkspaceConflict("The source directory changed")
+    target_parent = _transaction_directory(target.parent)
+    _guard_document_file(source, expected)
+    if os.path.lexists(target):
+        raise FileExistsError(target)
+
+    stage = root / f".shadowplayer-batch-{uuid.uuid4().hex}"
+    stage.mkdir(mode=0o700)
+    stage_identity = _transaction_directory(stage)
+    slot = stage / "document"
+    staged = False
+    committed = False
+    staged_stamp = None
+
+    def check_source_stage():
+        _guard_document_root(root, root_token)
+        if (_transaction_directory(source.parent) != source_parent
+                or _transaction_directory(stage) != stage_identity):
+            raise WorkspaceConflict("A document transaction directory changed")
+
+    def check_directories():
+        check_source_stage()
+        if _transaction_directory(target.parent) != target_parent:
+            raise WorkspaceConflict("The destination directory changed")
+
+    try:
+        check_directories()
+        _guard_document_file(source, expected)
+        rename_no_replace(source, slot)
+        staged = True
+        # Capture the actual moved entry before checking it against the review.
+        # A replacement must be restored, never published as the reviewed file.
+        staged_stamp = _transaction_stamp(slot)
+        _guard_document_file(slot, expected)
+        check_directories()
+        if os.path.lexists(source):
+            raise WorkspaceConflict("The source name changed during the move")
+        if _transaction_stamp(slot) != staged_stamp:
+            raise WorkspaceConflict("The staged document changed")
+        rename_no_replace(slot, target)
+        committed = True
+    except BaseException as error:
+        if staged and not committed:
+            try:
+                check_source_stage()
+                if staged_stamp is None or _transaction_stamp(slot) != staged_stamp:
+                    raise WorkspaceConflict("The staged entry changed")
+                rename_no_replace(slot, source)
+                staged = False
+            except (OSError, ValueError):
+                raise WorkspaceConflict(
+                    f"Document move stopped; the staging directory was retained at {stage}"
+                ) from error
+        raise
+    finally:
+        # Never remove a file or a directory whose identity is no longer ours.
+        if committed or not staged:
+            try:
+                _guard_document_root(root, root_token)
+                _remove_empty_transaction_directory(stage, stage_identity)
+            except (OSError, ValueError, RuntimeError):
+                pass
+    return target
+
+
 def rename_entry(root: str | os.PathLike[str], path: str | os.PathLike[str], new_name: str) -> Path:
     canonical_root = normalize_root(root)
     source = _safe_entry(canonical_root, path)

@@ -21,6 +21,8 @@ import tempfile
 import time
 import zipfile
 
+# OpenAI-Codex_JourneyDiagnosis
+
 if __package__:
     from . import verify_native_desktop as qa
 else:
@@ -288,16 +290,86 @@ def verify_probe(probe, expected_hash, deadline):
     qa.require(file_copy_or_hash(probe, deadline)[1] == expected_hash, "probe_hash_mismatch")
 
 
+# Only these fixed Rust failure codes may cross the diagnostic boundary.
+JOURNEY_FAILURES = frozenset("""
+arguments environment engine_location initial_file shutdown unsafe_path file_access
+export_file language_state language_export readiness_start readiness_single
+readiness_varied readiness_input readiness_submitted key_overlap exit_state
+profile teach_start readiness teach_input pause training training_language imitate
+export export_language load exit path_encoding profile_state consent_state
+keyboard_selection teach_interrupted pause_state pause_key pause_samples resume_samples
+sample_count imitate_interrupted export_exists export_early cancel_wrote
+load_state load_confirmation
+""".split())
+FAILURE_LINES = {
+    b"SHADOWPLAYER_JOURNEY_FAILED " + code.encode("ascii") + ending: code
+    for code in JOURNEY_FAILURES for ending in (b"\n", b"\r\n")
+}
+
+
+def read_journey_stderr(stream):
+    """Discard all bytes except a single exact, bounded, allowlisted failure code."""
+    code, seen, invalid, total = None, False, False, 0
+    while True:
+        line = stream.readline(129)
+        if not line:
+            return (None if invalid else code), seen, False
+        total += len(line)
+        if total > 65536:
+            return None, True, True
+        if seen or line not in FAILURE_LINES:
+            invalid = True
+        else:
+            code = FAILURE_LINES[line]
+        seen = True
+
+
+class JourneyChild(qa.Child):
+    def __init__(self, *args):
+        self.failure_code = None
+        self.stderr_seen = False
+        super().__init__(*args)
+
+    def _stderr(self):
+        try:
+            self.failure_code, self.stderr_seen, overflow = read_journey_stderr(self.process.stderr)
+            if overflow:
+                self.failed.set()
+        except (OSError, ValueError):
+            self.failed.set()
+
+    def finish(self):
+        # Drain stderr before the base class closes its streams.
+        self.process.stdin.close()
+        while self.process.poll() is None:
+            self.remaining()
+            time.sleep(0.02)
+        self.stderr_thread.join(timeout=self.remaining())
+        qa.require(not self.stderr_thread.is_alive(), "process_output")
+        super().finish()
+
+
 def run_phase(probe, phase, env, system, deadline, child_factory=None):
     within_budget(deadline)
-    factory = child_factory or qa.Child
+    factory = child_factory or JourneyChild
     with factory(probe, phase, env, system) as child:
         child.deadline = min(deadline, time.monotonic() + PHASE_SECONDS)
         expected = EVIDENCE[phase]
         line = child.line()
-        qa.require(line in (expected + b"\n", expected + b"\r\n"), "invalid_evidence")
-        qa.require(child.line() == b"", "invalid_evidence")
+        if not line:
+            try:
+                child.finish()
+            except qa.Failure as error:
+                if error.code != "process_exit":
+                    raise
+            code = getattr(child, "failure_code", None)
+            if code in JOURNEY_FAILURES:
+                raise qa.Failure("journey_child_" + code)
+            raise qa.Failure("journey_no_output")
+        qa.require(line in (expected + b"\n", expected + b"\r\n"), "journey_wrong_line")
+        qa.require(child.line() == b"", "journey_extra_output")
         child.finish()
+        qa.require(not getattr(child, "stderr_seen", False), "journey_extra_output")
     within_budget(deadline)
 
 

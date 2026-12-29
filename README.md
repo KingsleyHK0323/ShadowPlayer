@@ -104,6 +104,12 @@ After successful workspace creation, the submitted name field is cleared. JSON f
 
 The hosted native journey uses synthetic actions. Synthetic frame preparation and analysis timings measure those stages only, excluding capture and display. They do not establish frame rate (FPS), human usability, physical-device or external-game compatibility, or 360 Hz performance. Package and acceptance results remain unverified. <!-- OpenAI-Codex_native111_learning_docs -->
 
+### Organizing workspace files
+
+In the candidate workspace, save or discard any open draft first. Choose **New folder** and enter a relative path under the selected game root. The parent folder must already exist. To rename or move a selected JSON or JSONL file, choose **Rename selected file** or **Move selected file**. Keep the extension when renaming. Use . as the destination for the workspace root. These controls do not rename or move SQLite databases or folders.
+
+Review the confirmation before making a change. The app rechecks the selected root and file, and refuses an occupied destination. Completed changes appear in **Steps**. Cancelled, rejected and unchanged actions do not add a step. If a change completes but the workspace cannot refresh or reopen the file, inspect the destination before retrying. <!-- OpenAI-Codex_native_docs_o -->
+
 ### Workspace copies and updates
 
 In the candidate's workspace, save or discard the current file or record draft before choosing **Reload file from disk**. Confirm the reload to read the selected file again. If it fails, keep a copy of any retained draft before reopening the folder.
@@ -198,6 +204,8 @@ See the [learning files guide](docs/learning-files.md) for ZIP review and replac
 </details>
 
 ## Source and testing
+
+The candidate Linux installed-window check accepts the standard X11 TrueColor layout with 24- or 32-bit depth stored in 32 bits per pixel. It compares bounded client samples across resize and ignores the unused or alpha byte. Unsupported layouts or a surface without sufficient variation cannot establish visible content. The native journey verifier accepts only a single bounded, fixed failure code from child stderr. Other output remains a failure. Hosted results for these candidate changes are pending. <!-- OpenAI-Codex_native_docs_o -->
 
 The [`Source_Code` branch](https://github.com/KingsleyHK0323/ShadowPlayer/tree/Source_Code) contains the Python worker, the native Rust/Slint desktop candidate and the earlier .NET host. See Native desktop development for the candidate boundary and hosted workflow. From the root of a source checkout, run the mock application to create and verify a synthetic demonstration in a new file.
 

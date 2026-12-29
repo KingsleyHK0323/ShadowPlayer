@@ -274,7 +274,48 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         with self.assertRaisesRegex(verifier.AcceptanceFailure, "^home_surface_format$"):
             verifier._surface_signature(solid[:-1], width, height, 24, 0)
         with self.assertRaisesRegex(verifier.AcceptanceFailure, "^home_surface_format$"):
-            verifier._surface_signature(solid, width, height, 32, 0)
+            verifier._surface_signature(solid, width, height, 16, 0)
+
+    def test_surface_layout_and_rgb_ignore_unused_byte(self):
+        # OpenAI-Codex_LinuxSurfaceO: exercise known X11 layouts without a display.
+        visual = SimpleNamespace(visual_id=7, visual_class=4, red_mask=0xff0000,
+                                 green_mask=0xff00, blue_mask=0xff)
+        for depth in (24, 32):
+            for order in (0, 1):
+                with self.subTest(depth=depth, order=order):
+                    fmt = SimpleNamespace(depth=depth, bits_per_pixel=32, scanline_pad=32)
+                    screen = SimpleNamespace(root=SimpleNamespace(id=1), allowed_depths=[
+                        SimpleNamespace(depth=depth, visuals=[visual])])
+                    info = SimpleNamespace(image_byte_order=order, pixmap_formats=[fmt], roots=[screen])
+                    self.assertEqual(verifier._surface_layout(info, 1, 7, depth), order)
+                    self.assertEqual(verifier._surface_layout(info, 1, SimpleNamespace(id=7), depth), order)
+                    self.assertEqual(verifier._surface_visual_id(SimpleNamespace(id=7)),
+                                     verifier._surface_visual_id(7))
+                    self.assertNotEqual(verifier._surface_visual_id(SimpleNamespace(id=8)),
+                                        verifier._surface_visual_id(7))
+                    for invalid in (None, 0, True, SimpleNamespace(id="7")):
+                        with self.assertRaisesRegex(verifier.AcceptanceFailure, "^home_surface_visual$"):
+                            verifier._surface_visual_id(invalid)
+                    pixels = bytearray()
+                    for y in range(96):
+                        for x in range(128):
+                            rgb = bytes((x // 32, y // 24, 50))
+                            pixels.extend(rgb[::-1] + b"\x00" if order == 0 else b"\x00" + rgb)
+                    signature = verifier._surface_signature(bytes(pixels), 128, 96, depth, order)
+                    self.assertIsNotNone(signature)
+                    for offset in range(3 if order == 0 else 0, len(pixels), 4):
+                        pixels[offset] = 255
+                    self.assertEqual(verifier._surface_signature(bytes(pixels), 128, 96, depth, order), signature)
+                    self.assertIsNone(verifier._surface_signature(bytes((0, 0, 0, 255) if order == 0 else (255, 0, 0, 0)) * (128 * 96), 128, 96, depth, order))
+                    with self.assertRaisesRegex(verifier.AcceptanceFailure, "^home_surface_visual$"):
+                        verifier._surface_layout(info, 2, 7, depth)
+                    with self.assertRaisesRegex(verifier.AcceptanceFailure, "^home_surface_visual$"):
+                        verifier._surface_layout(info, 1, 8, depth)
+                    fmt.bits_per_pixel = 24
+                    with self.assertRaisesRegex(verifier.AcceptanceFailure, "^home_surface_format$"):
+                        verifier._surface_layout(info, 1, 7, depth)
+        with self.assertRaisesRegex(verifier.AcceptanceFailure, "^home_surface_format$"):
+            verifier._surface_layout(info, 1, 7, 16)
 
     def test_surface_never_reads_obscured_or_unverified_clients(self):
         window = Mock(id=901)

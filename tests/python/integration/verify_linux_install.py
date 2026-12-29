@@ -977,9 +977,33 @@ def _client_unobscured(window, root, *, X) -> bool:
     raise AcceptanceFailure("home_surface_limit")
 
 
+def _surface_visual_id(value):
+    # OpenAI-Codex_LinuxSurfaceO: Xlib may expose a resource or its integer ID.
+    identifier = getattr(value, "id", value)
+    _require(type(identifier) is int and identifier > 0, "home_surface_visual")
+    return identifier
+
+
+def _surface_layout(info, root_id, visual_id, depth):
+    """Accept only the standard 32-bit storage layout with byte-aligned RGB."""
+    # OpenAI-Codex_LinuxSurfaceO: depth and storage size are distinct in X11.
+    _require(depth in (24, 32) and info.image_byte_order in (0, 1), "home_surface_format")
+    formats = [fmt for fmt in info.pixmap_formats if fmt.depth == depth]
+    _require(len(formats) == 1 and formats[0].bits_per_pixel == 32
+             and formats[0].scanline_pad == 32, "home_surface_format")
+    visual_id = _surface_visual_id(visual_id)
+    visuals = [visual for screen in info.roots if getattr(screen.root, "id", screen.root) == root_id
+               for item in screen.allowed_depths if item.depth == depth
+               for visual in item.visuals if visual.visual_id == visual_id]
+    _require(len(visuals) == 1 and visuals[0].visual_class == 4
+             and (visuals[0].red_mask, visuals[0].green_mask, visuals[0].blue_mask)
+             == (0xff0000, 0x00ff00, 0x0000ff), "home_surface_visual")
+    return info.image_byte_order
+
+
 def _surface_signature(data: bytes, width: int, height: int, depth: int, byte_order: int, region=None):
     """Return a bounded, nonuniform client fingerprint without retaining pixels."""
-    _require(depth == 24 and byte_order in (0, 1) and len(data) == width * height * 4,
+    _require(depth in (24, 32) and byte_order in (0, 1) and len(data) == width * height * 4,
              "home_surface_format")
     # Compare the same client coordinates before and after resizing.
     sample_width, sample_height = region or (width - 160 if width >= 960 else width, height)
@@ -996,6 +1020,9 @@ def _surface_signature(data: bytes, width: int, height: int, depth: int, byte_or
             x = min(sample_width - 1, (2 * col + 1) * sample_width // 128)
             offset = (y * width + x) * 4 + (0 if byte_order == 0 else 1)
             color = bytes(pixels[offset:offset + 3])
+            # Ignore the unused/alpha byte even for depth 32.
+            if byte_order == 0:
+                color = color[::-1]
             digest.update(color)
             if len(colors) < 4:
                 colors.add(color)
@@ -1036,10 +1063,13 @@ def _client_surface(connection, root, window, pid, title, *, X, Xatom, client_li
         if not _client_unobscured(window, root, X=X):
             return None
         # GetImage is issued on the client drawable only, never on the root.
+        byte_order = _surface_layout(connection.display.info, root.id, attrs.visual, geometry.depth)
         image = window.get_image(0, 0, width, height, X.ZPixmap, 0xffffffff)
         _require(image is not None, "home_surface_read")
+        _require(image.depth == geometry.depth
+                 and _surface_visual_id(image.visual) == _surface_visual_id(attrs.visual),
+                 "home_surface_visual")
         data, depth = image.data, image.depth
-        byte_order = connection.display.info.image_byte_order
     except AcceptanceFailure:
         raise
     except Exception:

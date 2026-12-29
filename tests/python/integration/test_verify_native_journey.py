@@ -4,6 +4,9 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 import hashlib
+import io
+
+# OpenAI-Codex_JourneyDiagnosis
 import os
 import sys
 import json
@@ -223,6 +226,38 @@ class NativeJourneyVerifierTests(unittest.TestCase):
                     with self.assertRaises(journey.qa.Failure):
                         journey.run_phase(None, "teach", {}, "linux", time.monotonic() + 30, factory)
                 self.assertTrue(child.closed)
+
+    def test_phase_diagnostics_are_bounded_and_distinct(self):
+        expected = journey.EVIDENCE["teach"]
+        for lines, code in (([b""], "journey_no_output"),
+                            ([b"wrong\n"], "journey_wrong_line"),
+                            ([expected + b"\n", b"extra\n"], "journey_extra_output")):
+            child = FakeChild(lines)
+            with self.subTest(code=code), self.assertRaises(journey.qa.Failure) as failure:
+                journey.run_phase(None, "teach", {}, "linux", time.monotonic() + 30, lambda *_: child)
+            self.assertEqual(failure.exception.code, code)
+            self.assertTrue(child.closed)
+
+        child = FakeChild([b""], exit_ok=False)
+        child.failure_code = "readiness_single"
+        with self.assertRaises(journey.qa.Failure) as failure:
+            journey.run_phase(None, "teach", {}, "linux", time.monotonic() + 30, lambda *_: child)
+        self.assertEqual(failure.exception.code, "journey_child_readiness_single")
+        child = FakeChild([b""], exit_ok=False)
+        child.failure_code = "private_path"
+        with self.assertRaises(journey.qa.Failure) as failure:
+            journey.run_phase(None, "teach", {}, "linux", time.monotonic() + 30, lambda *_: child)
+        self.assertEqual(failure.exception.code, "journey_no_output")
+
+    def test_stderr_accepts_only_one_exact_fixed_code(self):
+        known = b"SHADOWPLAYER_JOURNEY_FAILED readiness_single"
+        self.assertEqual(journey.read_journey_stderr(io.BytesIO(known + b"\r\n")),
+                         ("readiness_single", True, False))
+        for data in (known + b" private\n", known + b"\n" + known + b"\n",
+                     b"x" * 129 + known + b"\n", b"SHADOWPLAYER_JOURNEY_FAILED private\n"):
+            self.assertEqual(journey.read_journey_stderr(io.BytesIO(data)), (None, True, False))
+        self.assertEqual(journey.read_journey_stderr(io.BytesIO(b"x" * 65537)),
+                         (None, True, True))
 
     def test_expired_budget_never_starts_a_child(self):
         def forbidden(*_):

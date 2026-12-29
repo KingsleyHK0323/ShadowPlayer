@@ -660,6 +660,216 @@ class NativeWorkspaceTests(unittest.TestCase):
         self.assertEqual(reloaded["steps"], opened["steps"])
 
 
+    # OpenAI-Codex_WorkspaceOrganize: Use only synthetic workspace files.
+    def test_organize_creates_renames_and_moves_selected_document(self):
+        source = self.first / "data.jsonl"
+        source.write_bytes(b'{"n":1}\n')
+        neighbor = self.first / "other.jsonl"
+        neighbor.write_bytes(b'{"n":2}\n')
+        opened = self.open_file(self.first, source.name)
+        denied = self.action("new_folder", "group")
+        self.assertEqual(denied["warning"], "confirmation_required")
+        self.assertFalse((self.first / "group").exists())
+        created = self.action("new_folder", "group", confirmed=True)
+        self.assertTrue(created["changed"])
+        self.assertEqual(created["folders"], ["group"])
+        self.assertEqual(len(created["steps"]), len(opened["steps"]) + 1)
+        self.assertIn("create_folder", created["steps"][-1])
+        nested = self.action("new_folder", "group/child", confirmed=True)
+        self.assertEqual(nested["folders"], ["group", "group/child"])
+        renamed = self.action("rename_file", "renamed.jsonl", confirmed=True)
+        self.assertEqual(renamed["file_name"], "renamed.jsonl")
+        self.assertEqual(len(renamed["steps"]), len(nested["steps"]) + 1)
+        self.assertIn("rename_item", renamed["steps"][-1])
+        self.assertFalse(source.exists())
+        moved = self.action("move_file", "group/child", confirmed=True)
+        self.assertEqual(moved["file_name"], "group/child/renamed.jsonl")
+        self.assertEqual(moved["document"], '{"n":1}\n')
+        self.assertEqual(len(moved["steps"]), len(renamed["steps"]) + 1)
+        self.assertIn("move_items", moved["steps"][-1])
+        self.assertEqual((self.first / "group" / "child" / "renamed.jsonl").read_bytes(), b'{"n":1}\n')
+        self.assertEqual(neighbor.read_bytes(), b'{"n":2}\n')
+        same = self.action("move_file", "group/child", confirmed=True)
+        self.assertFalse(same["changed"])
+        self.assertEqual(same["steps"], moved["steps"])
+        back = self.action("move_file", ".", confirmed=True)
+        self.assertEqual(back["file_name"], "renamed.jsonl")
+        self.assertEqual(len(back["steps"]), len(moved["steps"]) + 1)
+        same = self.action("rename_file", "renamed.jsonl", confirmed=True)
+        self.assertFalse(same["changed"])
+        self.assertEqual(same["steps"], back["steps"])
+
+    def test_organize_rejects_unsafe_paths_dirty_and_collisions(self):
+        source = self.first / "data.json"
+        source.write_bytes(b'{"n":1}')
+        (self.first / "taken.json").write_bytes(b'{"keep":true}')
+        (self.first / "group").mkdir()
+        (self.first / "group" / source.name).write_bytes(b'{"keep":true}')
+        opened = self.open_file(self.first, source.name)
+        for operation, value in (
+            ("rename_file", "../other.json"), ("rename_file", "other.jsonl"),
+            ("rename_file", "taken.json"), ("move_file", "group"),
+            ("move_file", "../game-b"), ("move_file", str(self.second)),
+            ("new_folder", ".shadowplayer-trash/x"), ("new_folder", ".ssh/x"),
+            ("new_folder", "missing/child"), ("new_folder", "C:/escape"),
+            ("new_folder", r"\\server\share"), ("new_folder", r"group\child"),
+            ("new_folder", "group/CON.txt"), ("new_folder", "group/../child"),
+        ):
+            with self.subTest(operation=operation, value=value), self.assertRaises((ValueError, OSError)):
+                self.action(operation, value, confirmed=True)
+        self.assertEqual(source.read_bytes(), b'{"n":1}')
+        self.assertEqual((self.first / "taken.json").read_bytes(), b'{"keep":true}')
+        self.assertEqual((self.first / "group" / source.name).read_bytes(), b'{"keep":true}')
+        self.action("edit", '{"n":2}')
+        for operation, value in (("new_folder", "new"), ("rename_file", "new.json"),
+                                 ("move_file", "group")):
+            with self.subTest(operation=operation), self.assertRaises(ValueError):
+                self.action(operation, value, confirmed=True)
+        self.assertEqual(self.session._draft, '{"n":2}')
+        self.assertFalse((self.first / "new").exists())
+        self.assertEqual(self.session._snapshot()["steps"][:-1], opened["steps"])
+
+    def test_organize_rechecks_source_and_rejects_sqlite(self):
+        source = self.first / "data.json"
+        source.write_bytes(b'{"n":1}')
+        self.open_file(self.first, source.name)
+        source.write_bytes(b'{"n":2}')
+        with self.assertRaises(ValueError):
+            self.action("rename_file", "renamed.json", confirmed=True)
+        self.assertFalse((self.first / "renamed.json").exists())
+        self.assertEqual(source.read_bytes(), b'{"n":2}')
+        self.action("reload_file", confirmed=True)
+        database = self.first / "data.sqlite3"
+        store.create_database(self.first, database)
+        opened = self.open_file(self.first, database.name)
+        for operation, value in (("rename_file", "other.sqlite3"), ("move_file", ".")):
+            denied = self.action(operation, value, confirmed=True)
+            self.assertFalse(denied["changed"])
+            self.assertEqual(denied["warning"], "sqlite_organization_unavailable")
+            self.assertEqual(denied["steps"], opened["steps"])
+        self.assertTrue(database.is_file())
+
+    def test_organize_completed_write_survives_refresh_or_reopen_failure(self):
+        source = self.first / "data.json"
+        source.write_bytes(b'{"n":1}')
+        opened = self.open_file(self.first, source.name)
+        with patch.object(self.session, "_refresh", side_effect=OSError("synthetic")):
+            renamed = self.action("rename_file", "renamed.json", confirmed=True)
+        self.assertTrue(renamed["changed"])
+        self.assertEqual(renamed["warning"], "scan_failed")
+        self.assertEqual(renamed["file_name"], "")
+        self.assertEqual(len(renamed["steps"]), len(opened["steps"]) + 1)
+        self.assertEqual((self.first / "renamed.json").read_bytes(), b'{"n":1}')
+        self.action("files")
+        self.action("file_open", str(self.session._files.index("renamed.json")))
+        from shadowplayer_worker.workspace import learning_workspace
+
+        original_open = learning_workspace.open_document
+
+        def fail_reopen(root, path):
+            if Path(path).name == "again.json":
+                raise OSError("synthetic")
+            return original_open(root, path)
+
+        with patch.object(learning_workspace, "open_document", side_effect=fail_reopen):
+            renamed_again = self.action("rename_file", "again.json", confirmed=True)
+        self.assertTrue(renamed_again["changed"])
+        self.assertEqual(renamed_again["warning"], "open_failed")
+        self.assertEqual(renamed_again["file_name"], "")
+        self.assertEqual((self.first / "again.json").read_bytes(), b'{"n":1}')
+
+    def test_organize_rejects_links_and_changed_root(self):
+        import os
+
+        source = self.first / "data.json"
+        source.write_bytes(b'{}')
+        self.open_file(self.first, source.name)
+        with patch("shadowplayer_worker.app.native_workspace._root_token", return_value="changed"):
+            with self.assertRaises(ValueError):
+                self.action("new_folder", "group", confirmed=True)
+        self.assertFalse((self.first / "group").exists())
+        try:
+            os.link(source, self.first / "alias.json")
+        except OSError:
+            self.skipTest("Hard links are unavailable on this filesystem")
+        with self.assertRaises(ValueError):
+            self.action("rename_file", "renamed.json", confirmed=True)
+        self.assertTrue(source.is_file())
+        self.assertFalse((self.first / "renamed.json").exists())
+
+
+# OpenAI-Codex_WorkspaceOrganize
+    # OpenAI-Codex_GuardedDocument: Inject replacements at the transaction boundary.
+    def test_organize_replaced_source_is_restored_without_publishing(self):
+        from shadowplayer_worker.workspace import learning_workspace as workspace
+
+        source = self.first / "data.json"
+        source.write_bytes(b'{"n":1}')
+        (self.first / "group").mkdir()
+        opened = self.open_file(self.first, source.name)
+        rename = workspace.rename_no_replace
+        retained = self.first / "retained.json"
+
+        def replace_before_stage(src, dst):
+            if src == source:
+                source.rename(retained)
+                source.write_bytes(b'{"n":2}')
+            return rename(src, dst)
+
+        with patch.object(workspace, "rename_no_replace", side_effect=replace_before_stage):
+            with self.assertRaises(ValueError):
+                self.action("move_file", "group", confirmed=True)
+        self.assertEqual(retained.read_bytes(), b'{"n":1}')
+        self.assertEqual(source.read_bytes(), b'{"n":2}')
+        self.assertFalse((self.first / "group" / source.name).exists())
+        self.assertEqual(self.session._snapshot()["steps"], opened["steps"])
+
+    def test_organize_changed_stage_is_retained_and_never_published(self):
+        from shadowplayer_worker.workspace import learning_workspace as workspace
+
+        source = self.first / "data.json"
+        source.write_bytes(b'{"n":1}')
+        opened = self.open_file(self.first, source.name)
+        guard = workspace._guard_document_file
+        retained = self.first / "retained.json"
+
+        def replace_stage(path, expected):
+            if path.name == "document":
+                path.rename(retained)
+                path.write_bytes(b'{"n":2}')
+            return guard(path, expected)
+
+        with patch.object(workspace, "_guard_document_file", side_effect=replace_stage):
+            with self.assertRaises(ValueError):
+                self.action("rename_file", "renamed.json", confirmed=True)
+        self.assertEqual(retained.read_bytes(), b'{"n":1}')
+        self.assertFalse((self.first / "renamed.json").exists())
+        self.assertEqual(self.session._snapshot()["steps"], opened["steps"])
+        stages = list(self.first.glob(".shadowplayer-batch-*"))
+        self.assertEqual(len(stages), 1)
+        self.assertEqual((stages[0] / "document").read_bytes(), b'{"n":2}')
+
+    def test_organize_target_created_before_commit_is_not_overwritten(self):
+        from shadowplayer_worker.workspace import learning_workspace as workspace
+
+        source = self.first / "data.json"
+        target = self.first / "renamed.json"
+        source.write_bytes(b'{"n":1}')
+        opened = self.open_file(self.first, source.name)
+        rename = workspace.rename_no_replace
+
+        def create_target(src, dst):
+            if dst == target:
+                target.write_bytes(b'{"keep":true}')
+            return rename(src, dst)
+
+        with patch.object(workspace, "rename_no_replace", side_effect=create_target):
+            with self.assertRaises(OSError):
+                self.action("rename_file", target.name, confirmed=True)
+        self.assertEqual(source.read_bytes(), b'{"n":1}')
+        self.assertEqual(target.read_bytes(), b'{"keep":true}')
+        self.assertEqual(self.session._snapshot()["steps"], opened["steps"])
+
 # OpenAI-Codex_WorkspaceData
 # OpenAI-Codex_WorkspaceFix
 # OpenAI-Codex_RootSession

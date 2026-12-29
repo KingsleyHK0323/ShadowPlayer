@@ -4,6 +4,7 @@
 //! OpenAI-Codex_SourceCode01
 //! OpenAI-Codex_WorkspaceFormsN
 //! OpenAI-Codex_WorkspaceStatus
+//! OpenAI-Codex_WorkspaceControlsO
 
 use crate::{messages::tr, worker::Worker, Desk, DeskWindow};
 use serde::Deserialize;
@@ -31,6 +32,8 @@ struct Snapshot {
     roots: Vec<String>,
     root_index: i32,
     files: Vec<String>,
+    #[serde(default)]
+    folders: Vec<String>,
     file_index: i32,
     file_name: String,
     document: String,
@@ -68,6 +71,17 @@ struct ZipOrigin {
     rows: Value,
 }
 
+// OpenAI-Codex_WorkspaceControlsO: Bind a confirmation to the current editor.
+#[derive(Clone, PartialEq, Eq)]
+struct OrganizationProof {
+    root: String,
+    token: String,
+    file: String,
+    index: i32,
+    revision: u64,
+    document: String,
+}
+
 // This proof stays in memory and never enters a UI model or an IPC request.
 #[derive(Clone, PartialEq, Eq)]
 struct ReviewProof {
@@ -95,6 +109,7 @@ pub struct Workspace {
     known_roots: BTreeMap<String, String>,
     recovery_active: bool,
     review_proof: Option<ReviewProof>,
+    organization_proof: Option<OrganizationProof>,
     trained: Option<Value>,
     trained_sources: Option<Value>,
     loaded: Option<Value>,
@@ -168,6 +183,8 @@ fn valid_index(index: i32, len: usize) -> bool {
 fn valid_snapshot(s: &Snapshot) -> bool {
     s.roots.len() <= 256
         && s.files.len() <= 20_000
+        && s.folders.len() <= 20_000
+        && s.folders.iter().all(|folder| organization_path(folder, false, false))
         && s.steps.len() <= 20_000
         && s.records.len() <= 20_000
         && valid_index(s.root_index, s.roots.len())
@@ -399,16 +416,67 @@ fn same_editor_text(file: &str, left: &str, right: &str) -> bool {
     normalized(left) == normalized(right)
 }
 
+// OpenAI-Codex_WorkspaceControlsO: Match the portable organization API.
+fn organization_op(op: &str) -> bool {
+    matches!(op, "new-folder" | "rename-file" | "move-file")
+}
+
+fn organization_path(value: &str, single: bool, root_allowed: bool) -> bool {
+    if root_allowed && value == "." { return true; }
+    if value.is_empty() || value.len() > MAX_PATH { return false; }
+    let parts: Vec<_> = value.split('/').collect();
+    if parts.len() > 64 || (single && parts.len() != 1) { return false; }
+    parts.iter().all(|part| {
+        if part.is_empty() || *part == "." || *part == ".." || part.len() > 255
+            || part.chars().any(|c| c.is_control() || "<>:\"\\|?*".contains(c))
+            || part.ends_with([' ', '.'])
+        { return false; }
+        let stem = part.split('.').next().unwrap_or("").to_ascii_lowercase();
+        !matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+            && !["com", "lpt"].iter().any(|prefix| stem.strip_prefix(*prefix)
+                .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")))
+    })
+}
+
+fn organization_target(s: &Snapshot, op: &str, value: &str) -> Option<String> {
+    if s.root_index < 0 { return None; }
+    if op == "new-folder" {
+        if !organization_path(value, false, false) { return None; }
+        let parent = value.rsplit_once('/').map_or(".", |(p, _)| p);
+        return ((parent == "." || s.folders.iter().any(|f| f == parent))
+            && !s.folders.iter().chain(s.files.iter()).any(|f| f.eq_ignore_ascii_case(value)))
+            .then(|| value.to_owned());
+    }
+    if document_kind(s) != 1 || !organization_path(&s.file_name, false, false) { return None; }
+    let (parent, name) = s.file_name.rsplit_once('/').unwrap_or((".", s.file_name.as_str()));
+    match op {
+        "rename-file" if organization_path(value, true, false)
+            && Path::new(value).extension() == Path::new(name).extension()
+            && !value.eq_ignore_ascii_case(name) =>
+        {
+            Some(if parent == "." { value.to_owned() } else { format!("{parent}/{value}") })
+        }
+        "move-file" if organization_path(value, false, true) && value != parent
+            && (value == "." || s.folders.iter().any(|f| f == value)) =>
+        {
+            Some(if value == "." { name.to_owned() } else { format!("{value}/{name}") })
+        }
+        _ => None,
+    }
+}
+
 // Only submitted operations that can change storage need to drain on exit.
 fn storage_write(op: &str) -> bool {
     matches!(op, "transfer-apply" | "save" | "export" | "root-create" | "new-json" | "new-db"
-        | "trash" | "restore" | "record-create" | "record-save" | "record-delete")
+        | "trash" | "restore" | "record-create" | "record-save" | "record-delete"
+        | "new-folder" | "rename-file" | "move-file")
 }
 
 fn operation(op: &str) -> bool {
     matches!(op, "root-open" | "root-create" | "root-switch" | "files" | "file-open"
         | "new-json" | "new-db" | "review-recovery" | "save" | "trash" | "restore" | "db" | "db-page" | "record"
-        | "record-create" | "record-save" | "record-delete" | "record-discard" | "load" | "export" | "reload-file")
+        | "record-create" | "record-save" | "record-delete" | "record-discard" | "load" | "export" | "reload-file"
+        | "new-folder" | "rename-file" | "move-file")
 }
 
 fn valid_value(op: &str, value: &str) -> bool {
@@ -417,6 +485,9 @@ fn valid_value(op: &str, value: &str) -> bool {
         "load" | "export" => absolute_path(value, true),
         "new-json" => relative_json(value),
         "new-db" => relative_database(value),
+        "new-folder" => organization_path(value, false, false),
+        "rename-file" => organization_path(value, true, false),
+        "move-file" => organization_path(value, false, true),
         "root-switch" | "file-open" | "record" =>
             !value.is_empty() && value.len() <= 9 && (value == "0" || !value.starts_with('0'))
                 && value.bytes().all(|b| b.is_ascii_digit()),
@@ -441,7 +512,8 @@ fn prompt_matches(prompt: Option<&(String, String)>, op: &str, value: &str) -> b
 
 fn needs_confirmation(op: &str, dirty: bool) -> bool {
     matches!(op, "root-create" | "new-json" | "new-db" | "review-recovery" | "save" | "trash" | "restore" | "load" | "export"
-        | "record-create" | "record-save" | "record-delete" | "reload-file") || dirty
+        | "record-create" | "record-save" | "record-delete" | "reload-file"
+        | "new-folder" | "rename-file" | "move-file") || dirty
 }
 
 // OpenAI-Codex_WorkspaceStatus
@@ -506,6 +578,9 @@ fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
     let desk = ui.global::<Desk>();
     let lang = desk.get_lang();
     let title = match op {
+        "new-folder" => tr(lang, "Confirm folder creation", "Confirm folder creation", "確認建立資料夾", "確認建立資料夾", "确认创建文件夹"),
+        "rename-file" => tr(lang, "Confirm rename", "Confirm rename", "確認重新命名", "確認重新命名", "确认重命名"),
+        "move-file" => tr(lang, "Confirm move", "Confirm move", "確認移動", "確認移動", "确认移动"),
         "root-create" | "new-json" | "new-db" | "record-create" => tr(lang, "Confirm creation", "Confirm creation", "確認建立", "確認建立", "确认创建"),
         "save" | "record-save" => tr(lang, "Confirm overwrite", "Confirm overwrite", "確認覆寫", "確認覆寫", "确认覆盖"),
         "trash" | "record-delete" => tr(lang, "Confirm removal", "Confirm removal", "確認移除", "確認移除", "确认移除"),
@@ -517,6 +592,9 @@ fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
         _ => tr(lang, "Discard unsaved changes?", "Discard unsaved changes?", "要捨棄未儲存的變更嗎？", "要捨棄未儲存的變更嗎？", "要放弃未保存的更改吗？"),
     };
     let detail = match op {
+        "new-folder" => tr(lang, "Create a folder in this workspace.", "Create a folder in this workspace.", "在此工作區建立資料夾。", "在此工作區建立資料夾。", "在此工作区创建文件夹。"),
+        "rename-file" => tr(lang, "Rename the selected file in this workspace.", "Rename the selected file in this workspace.", "重新命名此工作區所選檔案。", "重新命名此工作區所選檔案。", "重命名此工作区所选文件。"),
+        "move-file" => tr(lang, "Move the selected file within this workspace.", "Move the selected file within this workspace.", "在此工作區內移動所選檔案。", "在此工作區內移動所選檔案。", "在此工作区内移动所选文件。"),
         "root-create" | "new-json" | "new-db" | "record-create" => tr(lang,
             "Create a new item in the selected location. Existing items will be preserved.",
             "Create a new item in the selected location. Existing items will be preserved.",
@@ -575,6 +653,9 @@ impl Workspace {
             "record" => database && index.is_some_and(|i| i < s.records.len()),
             "reload-file" => self.editable() && s.file_index >= 0,
             "files" | "new-json" | "new-db" => s.root_index >= 0,
+            "new-folder" | "rename-file" | "move-file" =>
+                self.session_valid && !self.dirty() && !self.record_draft_active
+                    && !self.recovery_active && organization_target(s, op, value).is_some(),
             "save" => self.text_editable() && self.can_save(),
             "trash" => s.file_index >= 0,
             "restore" => s.restore_target.is_some(),
@@ -586,6 +667,16 @@ impl Workspace {
             "record-delete" => database && s.record_index >= 0 && !self.recovery_active,
             _ => true,
         }
+    }
+
+    fn organization_proof(&self, op: &str, value: &str) -> Option<OrganizationProof> {
+        if !self.selected(op, value) { return None; }
+        let s = self.snapshot.as_ref()?;
+        Some(OrganizationProof {
+            root: s.workspace_path.clone(), token: s.root_token.clone(),
+            file: s.file_name.clone(), index: s.file_index,
+            revision: self.draft_revision, document: s.document.clone(),
+        })
     }
 
     fn text_editable(&self) -> bool {
@@ -671,6 +762,7 @@ impl Workspace {
         desk.set_roots(string_model(&s.roots));
         desk.set_root_index(s.root_index);
         desk.set_files(string_model(&s.files));
+        desk.set_folders(string_model(&s.folders));
         desk.set_file_index(s.file_index);
         desk.set_file_name(s.file_name.as_str().into());
         desk.set_file_kind(document_kind(s));
@@ -703,6 +795,7 @@ impl Workspace {
 
     fn invalidate(&mut self, ui: &DeskWindow) {
         self.session_valid = false;
+        self.organization_proof = None;
         self.prompt = None;
         self.review_proof = None;
         self.recovery_active = false;
@@ -731,6 +824,11 @@ impl Workspace {
     /// Shell calls this before leaving a page. An already submitted copy still
     /// belongs to the worker and must be polled through its final reply.
     pub fn page_changed(&mut self, ui: &DeskWindow) {
+        if self.prompt.as_ref().is_some_and(|(op, _)| organization_op(op)) {
+            self.prompt = None;
+            self.organization_proof = None;
+            ui.global::<Desk>().set_confirming(false);
+        }
         self.clear_transfer(ui);
     }
 
@@ -879,6 +977,9 @@ impl Workspace {
         if operation(op) || matches!(op, "edit" | "discard") { self.clear_transfer(ui); }
         if !operation(op) && !matches!(op, "edit" | "discard") {
             return false;
+        }
+        if !organization_op(op) {
+            self.organization_proof = None;
         }
         if op == "edit" {
             if self.prompt.take().is_some() {
@@ -1050,6 +1151,15 @@ impl Workspace {
         }
         let must_confirm = needs_confirmation(op, self.dirty() && !matches!(op, "load" | "export"));
         if confirmed {
+            if organization_op(op) {
+                let proof = self.organization_proof.take();
+                if proof.is_none() || proof != self.organization_proof(op, value) {
+                    self.prompt = None;
+                    ui.global::<Desk>().set_confirming(false);
+                    refused(ui);
+                    return true;
+                }
+            }
             if !prompt_matches(self.prompt.take().as_ref(), op, value) {
                 refused(ui);
                 return true;
@@ -1058,6 +1168,17 @@ impl Workspace {
         } else if must_confirm {
             self.prompt = Some((op.to_owned(), value.to_owned()));
             prompt_for(ui, op, value, self.dirty());
+            if organization_op(op) {
+                self.organization_proof = self.organization_proof(op, value);
+                let desk = ui.global::<Desk>();
+                if let Some(s) = self.snapshot.as_ref() {
+                    if let Some(target) = organization_target(s, op, value) {
+                        let detail = desk.get_prompt_detail();
+                        let source = if op == "new-folder" { "." } else { &s.file_name };
+                        desk.set_prompt_detail(format!("{detail}\n{}\n{source} → {target}", s.workspace_path).into());
+                    }
+                }
+            }
             let target = if op == "restore" {
                 self.snapshot.as_ref().and_then(|s| s.restore_target.as_deref())
             } else if matches!(op, "root-create" | "new-json" | "new-db") {
@@ -1378,6 +1499,32 @@ impl Workspace {
                     "磁盘原文再次更改。保存前请重新核对。")
             });
             return;
+        }
+        if organization_op(&pending.op) {
+            let valid = self.snapshot.as_ref().is_some_and(|old| {
+                let Some(target) = organization_target(old, &pending.op, &pending.value) else { return false };
+                same_root(old, &snapshot) && (!snapshot.changed ||
+                    matches!(snapshot.warning.as_deref(), Some("scan_failed" | "open_failed" | "file_list_truncated"))
+                    || if pending.op == "new-folder" {
+                        snapshot.folders.iter().any(|f| f == &target)
+                    } else {
+                        snapshot.file_index >= 0 && snapshot.file_name == target
+                    })
+            });
+            if !valid {
+                self.worker.cancel();
+                self.invalidate(ui);
+                self.failed(ui);
+                return;
+            }
+            if !snapshot.changed {
+                set_status(ui, true, |lang| tr(lang,
+                    "No organization change was made. Check the selected file and destination.",
+                    "No organisation change was made. Check the selected file and destination.",
+                    "未變更檔案配置。請核對所選檔案及目的地。", "未變更檔案配置。請核對所選檔案及目的地。",
+                    "未更改文件组织。请核对所选文件及目标位置。"));
+                return;
+            }
         }
         let created_kind = match pending.op.as_str() { "new-json" => 1, "new-db" => 2, _ => 0 };
         if created_kind != 0
@@ -2097,6 +2244,45 @@ mod tests {
             assert_eq!(step_text(2, raw), "無法辨識的步驟");
             assert_eq!(step_text(3, raw), "無法辨識的步驟");
             assert_eq!(step_text(4, raw), "无法识别的步骤");
+        }
+    }
+
+    #[test]
+    fn organization_is_scoped_to_clean_selected_text_files() {
+        let mut snapshot: Snapshot = serde_json::from_value(json!({
+            "roots": ["/game"], "root_index": 0, "files": ["sub/a.JsOnL", "db.sqlite3"],
+            "folders": ["sub", "other"], "file_index": 0, "file_name": "sub/a.JsOnL",
+            "document": "[]", "steps": [], "records": [], "record_index": -1, "record_page": 0,
+            "more_records": false, "can_save": false, "dirty": false,
+            "workspace_path": "/game", "root_token": "a".repeat(64), "changed": false
+        })).unwrap();
+        assert!(valid_snapshot(&snapshot));
+        assert_eq!(organization_target(&snapshot, "rename-file", "b.JsOnL").as_deref(), Some("sub/b.JsOnL"));
+        assert_eq!(organization_target(&snapshot, "move-file", "other").as_deref(), Some("other/a.JsOnL"));
+        assert_eq!(organization_target(&snapshot, "move-file", ".").as_deref(), Some("a.JsOnL"));
+        assert_eq!(organization_target(&snapshot, "new-folder", "sub/new").as_deref(), Some("sub/new"));
+        for (op, value) in [("rename-file", "b.jsonl"), ("rename-file", "../b.JsOnL"),
+            ("rename-file", "a.JsOnL"), ("move-file", "sub"), ("move-file", "../other"),
+            ("move-file", "missing"), ("new-folder", "sub"), ("new-folder", "missing/new")] {
+            assert!(organization_target(&snapshot, op, value).is_none(), "{op}: {value}");
+        }
+        let mut workspace = Workspace::default();
+        workspace.session_valid = true;
+        workspace.draft = "[]".into();
+        workspace.snapshot = Some(snapshot.clone());
+        let proof = workspace.organization_proof("move-file", "other");
+        assert!(proof.is_some());
+        workspace.draft = "[1]".into();
+        assert!(workspace.organization_proof("move-file", "other").is_none());
+        workspace.draft = "[]".into();
+        workspace.draft_revision += 1;
+        assert!(proof != workspace.organization_proof("move-file", "other"));
+        snapshot.file_index = 1;
+        snapshot.file_name = "db.sqlite3".into();
+        assert!(organization_target(&snapshot, "rename-file", "other.sqlite3").is_none());
+        assert!(organization_target(&snapshot, "move-file", "other").is_none());
+        for op in ["new-folder", "rename-file", "move-file"] {
+            assert!(operation(op) && storage_write(op) && needs_confirmation(op, false));
         }
     }
 
