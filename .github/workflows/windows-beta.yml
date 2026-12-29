@@ -2507,6 +2507,9 @@ jobs:
           MSI_SHA256: ${{ needs.build.outputs.fresh_msi_sha256 }}
           SHADOWPLAYER_NATIVE_TEST_PYTHON: ${{ steps.native_test_python.outputs.python-path }}
           SHADOWPLAYER_JOURNEY_SHA256: ${{ needs.build.outputs.journey_sha256 }}
+          # OpenAI-Codex_JourneyToolsCI
+          SHADOWPLAYER_FFMPEG_SHA256: ${{ needs.build.outputs.video_ffmpeg_sha256 }}
+          SHADOWPLAYER_FFPROBE_SHA256: ${{ needs.build.outputs.video_ffprobe_sha256 }}
           SETUP_SHA256: ${{ needs.build.outputs.fresh_setup_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'

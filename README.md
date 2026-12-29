@@ -132,6 +132,13 @@ In **Files → Inspect records / Save JSONL**, enter an absolute v2 or v3 databa
 
 ### Local video learning
 
+To register several local videos, enter a shared start and end time, then choose **Add multiple videos**. Paste one absolute local file path per line or drop files into the list for review. The batch accepts 2–16 files and up to 256 clips in total. Each interval can be at most 120 seconds and must end by one hour. Supported extensions are MP4, MKV, MOV, AVI and WebM. Network paths, duplicate paths and unsupported files are rejected.
+
+Review the draft list and times, then choose **Validate and add batch**. The app checks the selected files before registering the batch in one save. Adding clips does not play them, apply masks or start learning. If validation is cancelled or fails, no partial batch is added. If the save cannot be verified, inspect the workspace before adding the files again.
+
+For each selected clip, set its own visible rectangle and masks in original video pixels, then choose **Review area permission**. Confirm the exact area before starting analysis. A new clip has no area permission, and changing its masks requires another review.
+
+An independent result requires locally confirmed observations and a supported prediction. After export, the candidate checks the separate stored copy by reopening it and checking the prediction against at least two matching confirmed observations at distinct times. An export may be saved without a verified independent result. In that case, review the source and export again before relying on it. Saved video data includes earlier review decisions. Imported reviews require explicit trust and do not grant access to the original video or by themselves verify an independent result.
 In **Learning data → Video learning**, select the game and add a local clip with its start and end times. Enter milliseconds or H:MM:SS.sss. Each clip may span at most 120 seconds, and its end must be at or before one hour. Set the visible rectangle and any masks in **Setup**, then choose **Review area permission**. Check the clip, rectangle and masks before confirming. Changing masks requires new authorization. A saved reference alone does not grant permission to analyze a clip.
 
 Choose **Start analysis** only after authorization. Analysis requires the packaged, verified FFmpeg and FFprobe tools. If they are missing, disabled or cannot be verified, decoding is unavailable. Do not substitute an unverified executable. You can pause, resume or cancel the job. Cancellation does not save partial samples. The candidate keeps bounded representative evidence, and it does not establish the meaning of a game scene from one frame.

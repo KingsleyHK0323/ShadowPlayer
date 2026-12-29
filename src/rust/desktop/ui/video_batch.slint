@@ -1,0 +1,142 @@
+// Local batch drafts are owned by the caller. Dropped paths are supplied by the host.
+import { Desk } from "state.slint";
+import { DeskButton } from "home.slint";
+import { ScrollView } from "std-widgets.slint";
+
+export component VideoBatch inherits Rectangle {
+    in-out property <string> paths: "";
+    in property <bool> available: false;
+    in property <bool> interval-ready: false;
+    in property <bool> checking: false;
+    in property <bool> can-cancel: false;
+    in property <int> count: 0;
+    in property <string> summary: "";
+    callback action(string);
+
+    property <bool> expanded: false;
+    property <bool> show-list: root.expanded || root.paths != "" || root.checking;
+    preferred-height: batch-content.preferred-height + 16px;
+
+    batch-content := VerticalLayout {
+        x: 8px;
+        y: 8px;
+        width: max(0px, parent.width - 16px);
+        height: self.preferred-height;
+        spacing: 8px;
+
+        if !root.show-list : DeskButton {
+            caption: Desk.tx("Add multiple videos", "Add multiple videos", "新增多條影片", "新增多部影片", "添加多个视频");
+            enabled: root.available && !root.checking;
+            activated => { root.expanded = true; }
+        }
+        if root.show-list : Text {
+            text: Desk.tx("Add multiple videos", "Add multiple videos", "新增多條影片", "新增多部影片", "添加多个视频");
+            color: #eef5fa;
+            font-size: 18px;
+            font-weight: 700;
+            wrap: word-wrap;
+        }
+        if root.show-list : Text {
+            text: Desk.tx("Use the start and end times above for every file. Add 2–16 local files, up to 256 clips in total.",
+                "Use the start and end times above for every file. Add 2–16 local files, up to 256 clips in total.",
+                "每個檔案沿用上方起訖時間。可加入 2–16 個本機檔案，總計最多 256 個片段。",
+                "每個檔案沿用上方起訖時間。可加入 2–16 個本機檔案，總計最多 256 個片段。",
+                "每个文件沿用上方起止时间。可添加 2–16 个本地文件，总计最多 256 个片段。");
+            color: #a8bbc5;
+            font-size: 15px;
+            wrap: word-wrap;
+        }
+        if root.show-list && !root.interval-ready : Text {
+            text: Desk.tx("Set both times above before adding the batch.", "Set both times above before adding the batch.",
+                "整批新增前，請先填寫上方起訖時間。", "整批新增前，請先填寫上方起訖時間。", "整批添加前，请先填写上方起止时间。");
+            color: #ffce8d;
+            wrap: word-wrap;
+        }
+        if root.show-list : Text {
+            text: Desk.tx("Paste one local file path per line. Paired quotes from Copy as path are accepted. Dropping files adds paths for review only.",
+                "Paste one local file path per line. Paired quotes from Copy as path are accepted. Dropping files adds paths for review only.",
+                "每行貼上一個本機檔案路徑，可保留「複製為路徑」的成對引號。拖放檔案只會加入待檢清單。",
+                "每行貼上一個本機檔案路徑，可保留「複製為路徑」的成對引號。拖放檔案只會加入待檢清單。",
+                "每行粘贴一个本地文件路径，可保留“复制为路径”的成对引号。拖放文件只会加入待检查清单。");
+            color: #a8bbc5;
+            font-size: 15px;
+            wrap: word-wrap;
+        }
+        if root.show-list : Text {
+            text: Desk.tx("File paths listed", "File paths listed", "清單路徑數", "清單路徑數", "清单路径数") + " · \{root.count}";
+            color: #eef5fa;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+        if root.show-list : Rectangle {
+            height: 120px;
+            background: #101a21;
+            border-width: path-input.has-focus ? 2px : 1px;
+            border-color: path-input.has-focus ? #8eeaf1 : #354650;
+            border-radius: 5px;
+            path-scroll := ScrollView {
+                x: 4px;
+                y: 4px;
+                width: parent.width - 8px;
+                height: parent.height - 8px;
+                content-width: self.width;
+                content-height: max(self.height, path-input.preferred-height + 12px);
+                path-input := TextInput {
+                    x: 6px;
+                    y: 6px;
+                    width: max(0px, parent.width - 12px);
+                    height: max(path-scroll.height - 12px, self.preferred-height);
+                    text <=> root.paths;
+                    color: #eef5fa;
+                    font-size: 15px;
+                    single-line: false;
+                    wrap: char-wrap;
+                    read-only: !root.available || root.checking;
+                    accessible-label: Desk.tx("Local file paths, one per line", "Local file paths, one per line",
+                        "本機檔案路徑，每行一個", "本機檔案路徑，每行一個", "本地文件路径，每行一个");
+                    edited => { if (root.available && !root.checking) { root.action("draft-changed"); } }
+                }
+            }
+        }
+        if root.show-list : Text {
+            text: Desk.tx("Adding registers the whole batch after validation. It does not play, mask or train videos.",
+                "Adding registers the whole batch after validation. It does not play, mask or train videos.",
+                "驗證成功後才會整批登記，不會播放、套用遮罩或開始學習。",
+                "驗證成功後才會整批登記，不會播放、套用遮罩或開始學習。",
+                "验证成功后才会整批登记，不会播放、应用遮罩或开始学习。");
+            color: #a8bbc5;
+            wrap: word-wrap;
+        }
+        if root.checking : Text {
+            text: Desk.tx("Checking the batch…", "Checking the batch…", "正在檢查整批…", "正在檢查整批…", "正在检查整批…");
+            color: #ffce8d;
+            wrap: word-wrap;
+        }
+        if root.show-list && root.summary != "" : Text {
+            text: root.summary;
+            color: #eef5fa;
+            wrap: char-wrap;
+        }
+        if root.show-list : DeskButton {
+            caption: Desk.tx("Validate and add batch", "Validate and add batch", "驗證並整批新增", "驗證並整批新增", "验证并整批添加");
+            primary: true;
+            enabled: root.available && root.interval-ready && !root.checking && root.count >= 2 && root.count <= 16 && root.paths != "";
+            activated => { root.action("batch-add"); }
+        }
+        if root.show-list && root.can-cancel : DeskButton {
+            caption: Desk.tx("Cancel batch", "Cancel batch", "取消批次", "取消批次", "取消批次");
+            activated => { root.action("batch-cancel"); }
+        }
+        if root.show-list && !root.checking && root.paths != "" : DeskButton {
+            caption: Desk.tx("Clear path list", "Clear path list", "清除路徑清單", "清除路徑清單", "清除路径清单");
+            enabled: root.available;
+            activated => { root.action("batch-clear"); }
+        }
+        if root.expanded && root.paths == "" && !root.checking : DeskButton {
+            caption: Desk.tx("Close batch options", "Close batch options", "收合批次選項", "收合批次選項", "收起批次选项");
+            enabled: root.available;
+            activated => { root.expanded = false; }
+        }
+    }
+}
+// OpenAI-Codex_VS_Designer02

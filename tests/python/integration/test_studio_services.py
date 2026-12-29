@@ -1,6 +1,7 @@
 """Exercise studio services through the native JSONL protocol with synthetic data.
 
 OpenAI-Codex_studio_exchange_qa
+OpenAI-Codex_RoundtripFixR
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import struct
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
@@ -22,6 +24,26 @@ from shadowplayer_worker.workspace.video_registry import VideoUseLeases, inspect
 
 AREA = {"region_left": "0", "region_top": "0", "region_right": "100", "region_bottom": "100"}
 STROKES = [{"duration_ms": 100, "controls": [{"source": "keyboard", "code": "A", "slot": None}]}]
+
+
+def synthetic_avi(color=48):
+    # One uncompressed 1x1 BGR frame in a complete RIFF/AVI container.
+    def chunk(tag, data):
+        return tag + struct.pack("<I", len(data)) + data + (b"\0" if len(data) % 2 else b"")
+
+    def list_chunk(tag, data):
+        return chunk(b"LIST", tag + data)
+
+    main = struct.pack("<14I", 1_000_000, 4, 0, 0x10, 1, 0, 1, 4, 1, 1, 0, 0, 0, 0)
+    stream = struct.pack("<4s4sIHH8I4h", b"vids", b"DIB ", 0, 0, 0,
+                         0, 1, 1, 0, 1, 4, 0xFFFFFFFF, 0, 0, 0, 1, 1)
+    bitmap = struct.pack("<IiiHHIIiiII", 40, 1, 1, 1, 24, 0, 4, 0, 0, 0, 0)
+    headers = list_chunk(b"hdrl", chunk(b"avih", main) +
+                         list_chunk(b"strl", chunk(b"strh", stream) + chunk(b"strf", bitmap)))
+    frame_bytes = bytes((0, 0, color, 0))
+    movie = list_chunk(b"movi", chunk(b"00db", frame_bytes))
+    index = chunk(b"idx1", struct.pack("<4sIII", b"00db", 0x10, 4, len(frame_bytes)))
+    return chunk(b"RIFF", b"AVI " + headers + movie + index)
 
 
 class _Wire:
@@ -62,10 +84,10 @@ class StudioServiceRoundtripTests(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
         self.game = self.other = self.object_id = self.card_id = self.binding_id = None
         self.steps = None
-        self.clip_bytes = b"\x00\x00\x00\x18ftypisom" + b"synthetic studio fixture"
+        self.clip_bytes = synthetic_avi()
         self.clip_hash = sha256(self.clip_bytes).hexdigest()
-        self.clip = self.root / "合成原片.mp4"
-        self.relinked = self.root / "合成重連.mp4"
+        self.clip = self.root / "合成原片.avi"
+        self.relinked = self.root / "合成重連.avi"
         for path in (self.clip, self.relinked):
             with path.open("xb") as stream:
                 self.assertEqual(stream.write(self.clip_bytes), len(self.clip_bytes))
@@ -185,7 +207,12 @@ class StudioServiceRoundtripTests(unittest.TestCase):
         cancelled_job = (yield from self.video("analyze", edits=AREA))["job"]
         self.assert_lease_held(self.clip)
         cancelled = yield from self.video("cancel-job")
-        self.assertFalse(cancelled["busy"], cancelled_job)
+        self.assertTrue(cancelled["busy"], cancelled)
+        self.assertEqual(cancelled["job_control"], {"job_id": cancelled_job["job_id"], "cancelled": True})
+        self.assert_lease_held(self.clip)
+        released = yield from self.video("cancel-job", cancelled_job["job_id"])
+        self.assertEqual(released, {"released": True})
+        self.assertFalse((yield from self.video("refresh"))["busy"])
         self.assert_lease_free(self.clip)
         job = (yield from self.video("analyze", edits=AREA))["job"]
         self.assert_lease_held(self.clip)
@@ -226,6 +253,12 @@ class StudioServiceRoundtripTests(unittest.TestCase):
         yield from self.authorize()
         revoked_job = (yield from self.video("analyze", edits=AREA))["job"]
         self.assert_lease_held(self.relinked)
+        # The host stops and joins the decoder before acknowledging its lease.
+        stop = yield from self.video("cancel-job")
+        self.assertEqual(stop["job_control"], {"job_id": revoked_job["job_id"], "cancelled": True})
+        self.assertTrue(stop["busy"])
+        self.assert_lease_held(self.relinked)
+        self.assertEqual((yield from self.video("cancel-job", revoked_job["job_id"])), {"released": True})
         self.assertEqual((yield from self.studio("revoke"))["status"], "revoked")
         self.assert_lease_free(self.relinked)
         yield from self.studio("select", self.game)
@@ -280,7 +313,7 @@ class StudioServiceRoundtripTests(unittest.TestCase):
         yield from self.video("select-clip", "0")
         yield from self.authorize()
 
-        missing = self.root / "不存在的原片.mp4"
+        missing = self.root / "不存在的原片.avi"
         self.assertFalse(missing.exists())
         failed = yield from self.video("add-clip", edits={
             "video_path": str(missing), "clip_start": "0", "clip_end": "1000"},

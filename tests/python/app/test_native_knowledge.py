@@ -2,6 +2,7 @@
 
 OpenAI-Codex_KnowledgeService53
 OpenAI-Codex_SourceCode03
+OpenAI-Codex_KnowledgeFixR
 """
 
 import copy
@@ -383,23 +384,81 @@ class NativeKnowledgeTests(unittest.TestCase):
         self.assertEqual(knowledge._domain(first, self.repo.values[first][1]).manual.get(manual_id)
                          .values["name"], "Manual edited")
 
+    def test_engine_maps_rejected_knowledge_envelope_without_writing(self):
+        from shadowplayer_worker.app import native_engine
+
+        game = self.create_game("Game")
+        before = copy.deepcopy((self.repo.names, self.repo.values, self.repo.histories, self.repo.writes))
+        service, repo = self.service, self.repo
+
+        class KnowledgeDelegate:
+            def handle(self, op, params):
+                return service.handle(op, params, repository=repo)
+
+            def close(self):
+                pass
+
+        engine = native_engine._Engine()
+        engine._delegates["workspace_"] = KnowledgeDelegate()
+        params = {"action": "select", "value": "a\0b", "edits": {}, "query": "",
+                  "filter": 0, "language": self.language}
+        try:
+            with self.assertRaises(native_engine.EngineError) as error:
+                engine.handle("workspace_knowledge", params)
+            self.assertEqual(error.exception.code, "delegate_error")
+            params["value"] = "../card"
+            result = engine.handle("workspace_knowledge", params)
+            self.assertEqual(result["notice"], knowledge._t(self.language, "invalid"))
+            self.assertEqual(result["game_id"], game)
+            self.assertFalse(result["can_confirm"])
+            self.assertEqual((self.repo.names, self.repo.values, self.repo.histories, self.repo.writes), before)
+        finally:
+            self.assertTrue(engine.close())
+
     def test_identifier_domains_reject_invalid_values_without_writes(self):
         game = self.create_game("Game")
         count = len(self.repo.writes)
-        for invalid in ("../card", ".card", "card/name", "card\\\\name", "é", "a" * 65, "a\0b"):
+        before = copy.deepcopy((self.repo.names, self.repo.values, self.repo.histories))
+        selected = self.call("refresh")["selected_id"]
+
+        # Valid wire strings can still be invalid identifiers. These reach
+        # dispatch and return the localized, controlled invalid notice.
+        for invalid in ("../card", ".card", "card/name", "card\\\\name", "é", "a" * 65):
             with self.subTest(record=invalid):
-                with self.assertRaises(KnowledgeServiceError):
+                with self.assertRaisesRegex(KnowledgeServiceError, "^invalid$"):
                     knowledge._record_id(invalid)
-                self.call("select", invalid)
+                result = self.call("select", invalid)
+                self.assertEqual(result["notice"], knowledge._t(self.language, "invalid"))
+                self.assertFalse(result["can_confirm"])
+                self.assertEqual(result["game_id"], game)
+                self.assertEqual(result["selected_id"], selected)
                 self.assertEqual(len(self.repo.writes), count)
+                self.assertEqual((self.repo.names, self.repo.values, self.repo.histories), before)
         self.assertEqual(knowledge._record_id("A" + "x" * 63), "A" + "x" * 63)
         for invalid in ("card.v1", "A" * 32, "a" * 31, "../" + "a" * 32):
             with self.subTest(uuid=invalid):
                 for validate in (knowledge._game_id, knowledge._binding_id):
-                    with self.assertRaises(KnowledgeServiceError):
+                    with self.assertRaisesRegex(KnowledgeServiceError, "^invalid$"):
                         validate(invalid)
-                self.call("game", invalid)
+                result = self.call("game", invalid)
+                self.assertEqual(result["notice"], knowledge._t(self.language, "invalid"))
+                self.assertFalse(result["can_confirm"])
+                self.assertEqual(result["game_id"], game)
                 self.assertEqual(len(self.repo.writes), count)
+                self.assertEqual((self.repo.names, self.repo.values, self.repo.histories), before)
+
+        with self.assertRaisesRegex(KnowledgeServiceError, "^invalid$"):
+            knowledge._record_id("a\0b")
+
+        # Invalid envelopes fail before dispatch or repository access.
+        for invalid in ("a\0b", "\ud800", "a" * 4097, None, True):
+            with self.subTest(envelope=repr(invalid)):
+                reads = list(self.repo.reads)
+                with self.assertRaisesRegex(KnowledgeServiceError, "^invalid$"):
+                    self.call("select", invalid)
+                self.assertEqual(self.repo.reads, reads)
+                self.assertEqual(len(self.repo.writes), count)
+                self.assertEqual((self.repo.names, self.repo.values, self.repo.histories), before)
         self.call("new-field")
         invalid_field = self.call("save", edits={"field-key": "bad.field", "field-label": "Field",
                                                 "field-kind": "text", "required": "false"})

@@ -25,6 +25,7 @@ import zipfile
 # OpenAI-Codex_JourneyDiagnosis
 # OpenAI-Codex_windows_journey_audit
 # OpenAI-Codex_studio_journey_qa
+# OpenAI-Codex_journey_verifier_r
 
 if __package__:
     from . import verify_native_desktop as qa
@@ -573,16 +574,68 @@ def studio_manifest(root, deadline):
     qa.require(len(games) == 1 and re.fullmatch(r"[0-9a-f]{32}", games[0]) is not None, "studio_tree")
     game_id = games[0]
     folder = root / namespace / game_id
-    names = children(folder, 9)
-    qa.require("learning.spdb" in names and all(
-        name == "learning.spdb" or re.fullmatch(r"\.backup-[0-9a-f]{32}\.spdb", name) is not None
-        for name in names), "studio_tree")
+    names = children(folder, 4)
+    recoveries = [name for name in names if re.fullmatch(r"\.recovery-v1-[0-9a-f]{32}\.spdb", name)]
+    qa.require(len(names) == 4 and len(recoveries) == 2
+               and set(names) == {"learning.spdb", ".retention-v1.json", *recoveries}, "studio_tree")
     files = {}
     for name in sorted(names):
         path = qa.regular_path(folder / name)
         qa.require(0 < path.lstat().st_size <= 32 * 1024 * 1024, "studio_tree")
         files[name] = file_copy_or_hash(path, deadline)
     return game_id, folder / "learning.spdb", files
+
+
+def studio_same_json(left, right):
+    """Compare JSON types as well as values in historical documents."""
+    return json.dumps(left, sort_keys=True, separators=(",", ":")) == json.dumps(
+        right, sort_keys=True, separators=(",", ":"))
+
+
+def studio_file_bytes(path, files, limit=32 * 1024 * 1024):
+    """Read only a previously enumerated file and match its recorded bytes."""
+    data = qa.read_small(path, limit)
+    qa.require((len(data), hashlib.sha256(data).hexdigest()) == files[path.name], "studio_changed")
+    return data
+
+
+def studio_recovery_bytes(primary, files, game_id):
+    """Verify the committed receipt and both exact pre-publication snapshots."""
+    receipt_bytes = studio_file_bytes(primary.parent / ".retention-v1.json", files, 4096)
+    qa.require(len(receipt_bytes) <= 4096, "studio_recovery")
+    receipt = qa.decode(receipt_bytes)
+    qa.require(type(receipt) is dict and set(receipt) == {
+        "format", "game_id", "state", "published_sha256", "current", "retired", "v2"
+    } and receipt["format"] == "shadowplayer-studio-retention/1"
+        and receipt["game_id"] == game_id and receipt["state"] == "committed"
+        and receipt["published_sha256"] == files["learning.spdb"][1] and receipt["v2"] is None,
+        "studio_recovery")
+    canonical = (json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+    qa.require(receipt_bytes == canonical, "studio_recovery")
+    snapshots = []
+    seen = set()
+    for key in ("current", "retired"):
+        ref = receipt[key]
+        qa.require(type(ref) is dict and set(ref) == {"name", "sha256", "device", "inode"}, "studio_recovery")
+        name = ref["name"]
+        qa.require(type(name) is str and re.fullmatch(r"\.recovery-v1-[0-9a-f]{32}\.spdb", name) is not None
+                   and name in files and name not in seen
+                   and type(ref["sha256"]) is str and re.fullmatch(r"[0-9a-f]{64}", ref["sha256"]) is not None
+                   and type(ref["device"]) is str and len(ref["device"]) <= 24
+                   and re.fullmatch(r"0|[1-9][0-9]*", ref["device"]) is not None
+                   and type(ref["inode"]) is str and len(ref["inode"]) <= 40
+                   and re.fullmatch(r"[1-9][0-9]*", ref["inode"]) is not None, "studio_recovery")
+        seen.add(name)
+        path = qa.regular_path(primary.parent / name)
+        info = path.lstat()
+        qa.require(str(info.st_dev) == ref["device"] and str(info.st_ino) == ref["inode"]
+                   and files[name][1] == ref["sha256"], "studio_recovery")
+        snapshots.append(studio_file_bytes(path, files))
+    qa.require(seen == set(files) - {"learning.spdb", ".retention-v1.json"}, "studio_recovery")
+    return tuple(snapshots)
+
+
+# OpenAI-Codex_journey_verifier_r
 
 def verify_studio(home, deadline):
     """Read only the fixed synthetic Studio root after the hosted UI probe exits."""
@@ -608,17 +661,42 @@ def verify_studio(home, deadline):
         bindings = BindingLibrary.from_json(json.dumps(domain["bindings"]))
         qa.require(bindings == BindingLibrary((GameBindings(game_id),))
                    and repository.read(game_id, "video") == (0, None), "studio_authority")
-        # The public file opener rejects internal Studio paths. Read the verified
-        # file through the verifier and validate the SQLite bytes in memory.
-        store = LearningStore.from_bytes(qa.read_small(primary, 32 * 1024 * 1024), game_id)
-        try:
-            items = store.list_items()
-            qa.require(len(items) == 1 and items[0]["id"] == 1 and items[0]["kind"] == "session"
-                       and items[0]["payload"] == {"role": "studio-game", "name": "Journey synthetic game"}
-                       and store.samples() == () and store.read_document("video") == (0, None)
-                       and store.read_document("knowledge") == (revision, domain), "studio_authority")
-        finally:
-            store.close()
+        # The first game creation has no receipt. The two confirmed knowledge
+        # writes retain the initial store and the revision-one store, respectively.
+        current, retired = studio_recovery_bytes(primary, before[2], game_id)
+        initial_domain = {
+            "schema": "shadowplayer-knowledge-domain/1", "game_id": game_id,
+            "manual": GameKnowledge(game_id).to_dict(), "catalogue": GameKnowledge(game_id).to_dict(),
+            "bindings": json.loads(BindingLibrary((GameBindings(game_id),)).to_json()),
+            "steps": [{"number": 1, "action": "create-game", "section": 0, "subject": game_id}],
+        }
+        history = [
+            {"revision": 1, "summary": "knowledge:create-game", "value": initial_domain},
+            {"revision": 2, "summary": "knowledge:save", "value": domain},
+        ]
+        for data, expected_revision, expected_domain in (
+            (studio_file_bytes(primary, before[2]), 2, domain),
+            (current, 1, initial_domain),
+            (retired, 0, None),
+        ):
+            within_budget(deadline)
+            qa.require(len(data) >= 100 and data.startswith(b"SQLite format 3\0")
+                       and int.from_bytes(data[60:64], "big") == 3, "studio_authority")
+            try:
+                store = LearningStore.from_bytes(data, game_id)
+            except ValueError:
+                raise qa.Failure("studio_authority") from None
+            try:
+                items = store.list_items()
+                qa.require(len(items) == 1 and items[0]["id"] == 1 and items[0]["kind"] == "session"
+                           and items[0]["payload"] == {"role": "studio-game", "name": "Journey synthetic game"}
+                           and store.samples() == () and store.read_document("video") == (0, None)
+                           and store.document_history("video") == []
+                           and studio_same_json(store.read_document("knowledge"), (expected_revision, expected_domain))
+                           and studio_same_json(store.document_history("knowledge"), history[:expected_revision]),
+                           "studio_authority")
+            finally:
+                store.close()
     finally:
         sys.path.pop(0)
     qa.require(studio_manifest(root, deadline) == before, "studio_changed")

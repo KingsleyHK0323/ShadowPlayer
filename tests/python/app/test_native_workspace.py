@@ -883,6 +883,101 @@ class NativeWorkspaceTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b'{"keep":true}')
         self.assertEqual(self.session._snapshot()["steps"], opened["steps"])
 
+    # OpenAI-Codex_WorkspaceFixR: Revocation precedes validation of unrelated requests.
+    def test_invalid_request_revokes_one_shot_record_ticket(self):
+        from shadowplayer_worker.app.native_legacy_records import NativeLegacyRecords
+
+        self.action("root_open", str(self.first))
+        studio = self.session._studio_session()
+        records = NativeLegacyRecords()
+        studio._records = records
+        for op, params in ((None, {}), ("workspace_virtual", {"value": "", "confirmed": False}),
+                           ("workspace_files", {"unexpected": True})):
+            with self.subTest(op=op):
+                records._plan = object()
+                with patch.object(studio, "revoke_records", wraps=studio.revoke_records) as revoke:
+                    with self.assertRaises(ValueError):
+                        self.session.handle(op, params)
+                    revoke.assert_called_once_with()
+                self.assertIsNone(records._plan)
+                with self.assertRaisesRegex(ValueError, "legacy_records_stale"):
+                    records.save(self.first, "a" * 32, confirmed=True,
+                                 check_root=lambda: self.first, context=object())
+
+    def test_truncated_scan_keeps_created_and_verified_documents_visible(self):
+        from shadowplayer_worker.workspace import learning_workspace as workspace
+
+        for name in ("a.json", "b.json", "c.json"):
+            (self.first / name).write_bytes(b"{}")
+        scan = workspace.scan_workspace
+        module = "shadowplayer_worker.app.native_workspace"
+        with patch.object(workspace, "scan_workspace", side_effect=lambda root: scan(root, limit=2)), \
+             patch(module + "._FILE_LIST_JSON_LIMIT", 24):
+            self.action("root_open", str(self.first))
+            for action, name in (("new_json", "z.json"), ("new_db", "z.sqlite3")):
+                with self.subTest(action=action):
+                    result = self.action(action, name, confirmed=True)
+                    self.assertTrue(result["changed"])
+                    self.assertEqual(result["warning"], "file_list_truncated")
+                    self.assertEqual(result["files"][result["file_index"]], name)
+                    self.assertLessEqual(len(json.dumps(result["files"], ensure_ascii=False,
+                                             separators=(",", ":")).encode("utf-8")), 24)
+                    self.assertTrue((self.first / name).is_file())
+                    if action == "new_json":
+                        edited = self.action("edit", '{"count":2}')
+                        self.assertTrue(edited["dirty"])
+                        saved = self.action("save", '{"count":2}', confirmed=True)
+                        self.assertTrue(saved["changed"])
+                        self.assertEqual(saved["files"][saved["file_index"]], name)
+                        self.assertEqual(json.loads((self.first / name).read_bytes()), {"count": 2})
+                    else:
+                        self.assertEqual(self.action("db")["file_name"], name)
+            for name in ("a.json", "b.json", "c.json"):
+                self.assertEqual((self.first / name).read_bytes(), b"{}")
+        self.assertTrue(scan(self.first, limit=2).truncated)
+
+    def test_truncated_scan_never_adds_unverified_or_oversize_selection(self):
+        from shadowplayer_worker.workspace import learning_workspace as workspace
+
+        path = self.first / "z.json"
+        path.write_bytes(b'{"n":1}')
+        for name in ("a.json", "b.json", "c.json"):
+            (self.first / name).write_bytes(b"{}")
+        self.open_file(self.first, path.name)
+        scan = workspace.scan_workspace
+        module = "shadowplayer_worker.app.native_workspace"
+        with patch.object(workspace, "scan_workspace", side_effect=lambda root: scan(root, limit=2)):
+            with patch(module + "._FILE_LIST_JSON_LIMIT", 5):
+                self.session._warning = ""
+                self.session._refresh()
+                self.assertEqual(self.session._snapshot()["file_index"], -1)
+            path.write_bytes(b'{"n":2}')
+            self.session._warning = ""
+            self.session._refresh()
+            self.assertEqual(self.session._snapshot()["file_index"], -1)
+            self.assertEqual(self.session._snapshot()["warning"], "file_list_truncated")
+        with patch.object(workspace, "scan_workspace", side_effect=OSError("synthetic")):
+            self.session._warning = ""
+            self.session._refresh()
+            self.assertEqual(self.session._snapshot()["file_index"], -1)
+            self.assertEqual(self.session._snapshot()["warning"], "scan_failed")
+        self.assertEqual(path.read_bytes(), b'{"n":2}')
+
+    def test_failed_open_after_creation_never_pins_unverified_file(self):
+        from shadowplayer_worker.workspace import learning_workspace as workspace
+
+        for name in ("a.json", "b.json", "c.json"):
+            (self.first / name).write_bytes(b"{}")
+        self.action("root_open", str(self.first))
+        scan = workspace.scan_workspace
+        with patch.object(workspace, "scan_workspace", side_effect=lambda root: scan(root, limit=2)), \
+             patch.object(self.session, "_open", side_effect=ValueError("synthetic")):
+            result = self.action("new_json", "z.json", confirmed=True)
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["file_index"], -1)
+        self.assertEqual(result["file_name"], "")
+        self.assertEqual((self.first / "z.json").read_bytes(), b"{}\n")
+
 # OpenAI-Codex_WorkspaceData
 # OpenAI-Codex_WorkspaceFix
 # OpenAI-Codex_RootSession

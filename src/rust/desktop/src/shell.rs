@@ -15,6 +15,7 @@
 //! OpenAI-Codex_InputFlow
 //! OpenAI-Codex_TeachGate
 //! OpenAI-Codex_SourceCode02
+//! OpenAI-Codex_BatchShell52
 
 #[path = "canvas_input.rs"]
 mod canvas_input;
@@ -1206,13 +1207,41 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
         let period = Rc::clone(&period);
         let canvas = Rc::clone(&state.borrow().canvas);
         let canvas_effect = Rc::clone(&state.borrow().canvas_effect);
+        // A drop is accepted only while this window is focused. No file is
+        // opened here, and a later focus event cannot authorize an earlier drop.
+        let window_focused = Cell::new(false);
         // Window events establish the source; Slint still receives every event.
         ui.window().on_winit_window_event(move |_, event| {
+            if let winit::event::WindowEvent::Focused(focused) = event {
+                window_focused.set(*focused);
+            }
             if matches!(event, winit::event::WindowEvent::Focused(false)) {
                 canvas.borrow_mut().revoke();
                 canvas_effect.set(PointerEffect::None);
                 if let Some(ui) = weak_ui.upgrade() {
                     ui.global::<Desk>().invoke_action("blur".into(), "".into());
+                }
+            } else if let winit::event::WindowEvent::DroppedFile(path) = event {
+                if let Some(ui) = weak_ui.upgrade() {
+                    let desk = ui.global::<Desk>();
+                    if window_focused.get() && desk.get_page() == 5 && !desk.get_confirming()
+                        && actions.try_borrow().is_ok_and(|q| q.is_empty()) {
+                        if let Ok(mut shell) = state.try_borrow_mut() {
+                            if !shell.smoke && !shell.exiting && !shell.exit_after_direction
+                                && shell.pending.is_none() {
+                                if shell.workspace.append_video_drop(&ui, path) {
+                                    // Use the existing draft notification; do not enqueue a file operation.
+                                    shell.dispatch(&ui, "video-draft-changed", "");
+                                } else {
+                                    say(&ui, "Drop ignored. Select an idle video workspace and a supported local file.",
+                                        "Drop ignored. Select an idle video workspace and a supported local file.",
+                                        "已忽略拖放。請選擇閒置的影片工作區及支援的本機檔案。",
+                                        "已忽略拖放。請選擇閒置的影片工作區及支援的本機檔案。",
+                                        "已忽略拖放。请选择空闲的视频工作区和支持的本地文件。");
+                                }
+                            }
+                        }
+                    }
                 }
             } else if let Some(ui) = weak_ui.upgrade() {
                 let desk = ui.global::<Desk>();

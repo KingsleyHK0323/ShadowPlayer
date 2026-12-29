@@ -4,6 +4,7 @@
 # OpenAI-Codex_SourceCode02_StorageRelink58
 
 from contextlib import nullcontext
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -15,8 +16,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.app import native_video_storage as api
 from shadowplayer_worker.workspace.video_storage_io import StorageError
 from shadowplayer_worker.workspace.video_registry import VideoUseLeases
+from shadowplayer_worker.workspace.video_storage import FileEvidence
 
 
+# OpenAI-Codex_VideoBatchBindingFix
 class NativeVideoStorageTests(unittest.TestCase):
     def setUp(self):
         self.now = 10.0
@@ -24,9 +27,9 @@ class NativeVideoStorageTests(unittest.TestCase):
         self.addCleanup(self.storage.close)
         self.game, self.clip = "a" * 32, "b" * 32
         self.ref = self.game + "/" + self.clip
-        self.registry = SimpleNamespace(sources={self.ref: SimpleNamespace(path="/synthetic/clip.mp4")},
+        self.registry = SimpleNamespace(sources={self.ref: self.source("clip.mp4", 1)},
                                         results={self.ref: object()}, attested={}, close=Mock(), owned_intents=set())
-        self.registry.transaction = lambda: nullcontext(SimpleNamespace(pending_intents=lambda: ()))
+        self.registry.transaction = lambda: nullcontext(SimpleNamespace(pending_intents=lambda: (), get_intent=lambda _: None))
         self.service = Mock()
         plan = SimpleNamespace(reclaim_upper_bound=42, affected_references=(self.ref,))
         self.first = SimpleNamespace(token="inner1", stage="review", target_path="/synthetic/clip.mp4",
@@ -37,12 +40,19 @@ class NativeVideoStorageTests(unittest.TestCase):
         self.patches = [
             patch.object(VideoUseLeases, "hold", return_value=nullcontext()),
             patch.object(self.storage, "_registry", return_value=(self.registry, ("root",))),
-            patch.object(self.storage, "_clip", return_value=(1, {"path": "/synthetic/clip.mp4"})),
+            patch.object(self.storage, "_clip", return_value=(1, {"path": self.source("clip.mp4", 1).path, "sha256": "a" * 64})),
             patch.object(api, "VideoStorageService", return_value=self.service),
         ]
         for item in self.patches:
             item.start()
             self.addCleanup(item.stop)
+
+    @staticmethod
+    def source(name, inode):
+        # Match the host path syntax without accessing a real file.
+        root = Path("C:/synthetic") if os.name == "nt" else Path("/synthetic")
+        return FileEvidence(str(root / name), 1, inode, 20, "a" * 64, 1, True, False,
+                            "windows" if os.name == "nt" else "posix")
 
     def call(self, action, token="", game=None):
         return self.storage.handle(action, repository=object(), game_id=game or self.game,
@@ -100,24 +110,22 @@ class NativeVideoStorageTests(unittest.TestCase):
         self.service.begin.assert_not_called()
 
     def test_unknown_and_untrusted_recovery_are_rejected(self):
-        self.assertEqual(self.call("delete-source", "/arbitrary/path")["status"], "error")
-        self.assertEqual(self.call("review-recovery", "not-a-token")["status"], "error")
-        self.assertEqual(self.call("review-delete", "unexpected")["status"], "error")
+        self.assertEqual(self.call("delete-source", "/arbitrary/path")["error"], "invalid_token")
+        self.assertEqual(self.call("review-recovery", "not-a-token")["error"], "untrusted_journal")
+        self.assertEqual(self.call("review-delete", "unexpected")["error"], "invalid_token")
         self.service.begin.assert_not_called()
 
     def test_relink_revokes_only_target_and_cancels_all_tickets(self):
         other = self.game + "/" + "c" * 32
-        old = SimpleNamespace(path="/synthetic/old.mp4", digest="a" * 64)
-        new = SimpleNamespace(path="/synthetic/new.mp4", digest="a" * 64)
+        old, new = self.source("old.mp4", 1), self.source("new.mp4", 2)
         self.registry.sources[self.ref] = old
-        self.registry.sources[other] = object()
+        self.registry.sources[other] = self.source("other.mp4", 3)
         self.registry.attested = {self.ref: {"proof"}, other: {"other"}}
         self.registry.results[other] = object()
         first = self.call("review-delete")
         clip = {"path": old.path, "sha256": old.digest}
         with patch.object(self.storage, "_clip", return_value=(1, clip)), \
-             patch.object(api, "inspect_source", return_value=new) as inspect, \
-             patch.object(api, "_identity", side_effect=lambda source: source.path):
+             patch.object(api, "inspect_source", return_value=new) as inspect:
             with self.storage.relink_guard(object(), self.game, self.clip, new.path, new.digest):
                 self.assertNotIn(self.ref, self.registry.sources)
                 self.assertNotIn(self.ref, self.registry.attested)
@@ -132,43 +140,45 @@ class NativeVideoStorageTests(unittest.TestCase):
         self.assertEqual(self.call("confirm-review", first["token"])["status"], "error")
 
     def test_relink_refuses_active_source_and_still_cancels_tickets(self):
-        old = SimpleNamespace(path="/synthetic/old.mp4", digest="a" * 64)
-        new = SimpleNamespace(path="/synthetic/new.mp4", digest=old.digest)
+        old, new = self.source("old.mp4", 1), self.source("new.mp4", 2)
         self.registry.sources[self.ref] = old
         first = self.call("review-delete")
         clip = {"path": old.path, "sha256": old.digest}
         with patch.object(self.storage, "_clip", return_value=(1, clip)), \
-             patch.object(api, "inspect_source", return_value=new), \
-             patch.object(api, "_identity", side_effect=lambda source: source.path), \
-             patch.object(VideoUseLeases, "hold", side_effect=StorageError("source_in_use")):
+             patch.object(api, "inspect_source", return_value=new) as inspect, \
+             patch.object(VideoUseLeases, "hold", side_effect=StorageError("source_in_use")) as hold:
             with self.assertRaisesRegex(StorageError, "source_in_use"):
                 with self.storage.relink_guard(object(), self.game, self.clip, new.path, new.digest):
                     self.fail("An active source must not be rebound")
+        inspect.assert_called_once_with(new.path, new.digest)
+        hold.assert_called_once_with(old)
         self.assertNotIn(self.ref, self.registry.sources)
         self.assertEqual(self.call("confirm-review", first["token"])["status"], "error")
         self.service.confirm.assert_called_once_with("inner1", False)
 
     def test_pending_recovery_prevents_relink_without_removing_other_bindings(self):
         other = self.game + "/" + "c" * 32
-        new = SimpleNamespace(path="/synthetic/new.mp4", digest="a" * 64)
-        self.registry.sources[other] = object()
+        old, new = self.source("old.mp4", 1), self.source("new.mp4", 2)
+        self.registry.sources[self.ref] = old
+        self.registry.sources[other] = self.source("other.mp4", 3)
         self.registry.transaction = lambda: nullcontext(SimpleNamespace(
             pending_intents=lambda: ((SimpleNamespace(reference_id=self.ref), "staged"),)))
-        clip = {"path": "/untrusted/old.mp4", "sha256": new.digest}
+        clip = {"path": old.path, "sha256": old.digest}
         with patch.object(self.storage, "_clip", return_value=(1, clip)), \
-             patch.object(api, "inspect_source", return_value=new):
+             patch.object(api, "inspect_source", return_value=new) as inspect:
             with self.assertRaisesRegex(StorageError, "recovery_required"):
                 with self.storage.relink_guard(object(), self.game, self.clip, new.path, new.digest):
                     self.fail("An unfinished recovery must be resolved first")
+        self.assertEqual([call.args for call in inspect.call_args_list], [(new.path, new.digest)] * 2)
         self.assertNotIn(self.ref, self.registry.sources)
         self.assertIn(other, self.registry.sources)
 
     def test_unbound_relink_inspects_only_the_explicit_new_path(self):
         other = self.game + "/" + "c" * 32
         self.registry.sources.pop(self.ref)
-        self.registry.sources[other] = object()
-        new = SimpleNamespace(path="/synthetic/new.mp4", digest="a" * 64)
-        clip = {"path": "/untrusted/old.mp4", "sha256": new.digest}
+        self.registry.sources[other] = self.source("other.mp4", 3)
+        new = self.source("new.mp4", 2)
+        clip = {"path": self.source("untrusted.mp4", 4).path, "sha256": new.digest}
         with patch.object(self.storage, "_clip", return_value=(1, clip)), \
              patch.object(api, "inspect_source", return_value=new) as inspect, \
              patch.object(VideoUseLeases, "hold", return_value=nullcontext()) as hold:
@@ -181,28 +191,28 @@ class NativeVideoStorageTests(unittest.TestCase):
         self.assertIn(other, self.registry.sources)
 
     def test_invalid_new_source_never_enters_write_and_does_not_reauthorize(self):
-        old = SimpleNamespace(path="/synthetic/old.mp4", digest="a" * 64)
+        old, bad = self.source("old.mp4", 1), self.source("bad.mp4", 2)
         self.registry.sources[self.ref] = old
         clip = {"path": old.path, "sha256": old.digest}
         with patch.object(self.storage, "_clip", return_value=(1, clip)), \
              patch.object(api, "inspect_source", side_effect=StorageError("invalid_binding")) as inspect:
             with self.assertRaisesRegex(StorageError, "invalid_binding"):
-                with self.storage.relink_guard(object(), self.game, self.clip, "/synthetic/bad.mp4", old.digest):
+                with self.storage.relink_guard(object(), self.game, self.clip, bad.path, old.digest):
                     self.fail("An invalid source must not reach the write")
-        inspect.assert_called_once_with("/synthetic/bad.mp4", old.digest)
+        inspect.assert_called_once_with(bad.path, old.digest)
         self.assertNotIn(self.ref, self.registry.sources)
 
     def test_same_source_is_leased_only_once(self):
-        source = SimpleNamespace(path="/synthetic/clip.mp4", digest="a" * 64)
+        source = self.source("clip.mp4", 1)
         self.registry.sources[self.ref] = source
         clip = {"path": source.path, "sha256": source.digest}
         with patch.object(self.storage, "_clip", return_value=(1, clip)), \
-             patch.object(api, "inspect_source", return_value=source), \
-             patch.object(api, "_identity", return_value="same"), \
+             patch.object(api, "inspect_source", return_value=source) as inspect, \
              patch.object(VideoUseLeases, "hold", return_value=nullcontext()) as hold:
             with self.storage.relink_guard(object(), self.game, self.clip, source.path, source.digest):
                 pass
         hold.assert_called_once_with(source)
+        self.assertEqual([call.args for call in inspect.call_args_list], [(source.path, source.digest)] * 3)
 
     def test_service_failure_does_not_grant_another_ticket(self):
         self.service.confirm.side_effect = StorageError("plan_changed")
@@ -210,6 +220,207 @@ class NativeVideoStorageTests(unittest.TestCase):
         self.assertEqual(self.call("confirm-review", first["token"])["error"], "plan_changed")
         self.assertEqual(self.call("confirm-review", first["token"])["error"], "invalid_token")
         self.assertIn(self.ref, self.registry.sources)
+
+
+
+# OpenAI-Codex_VideoBatchBinding
+class VideoBatchBindingTests(unittest.TestCase):
+    def setUp(self):
+        from contextlib import contextmanager
+        from copy import deepcopy
+        from shadowplayer_worker.app import native_video_batch
+        from shadowplayer_worker.workspace.video_storage import FileEvidence
+
+        self.deepcopy = deepcopy
+        self.game = "a" * 32
+        self.storage = api.NativeVideoStorage(use_leases=VideoUseLeases())
+        self.addCleanup(self.storage.close)
+        self.registry = SimpleNamespace(sources={}, attested={}, results={}, close=Mock())
+        self.registry.transaction = lambda: nullcontext(SimpleNamespace(pending_intents=lambda: (), get_intent=lambda _: None))
+        self.repo = SimpleNamespace(revision=0, value=None, writes=0, fail_read=False)
+
+        def read(game, domain):
+            self.assertEqual((game, domain), (self.game, "video"))
+            if self.repo.fail_read:
+                raise OSError("synthetic_read_failure")
+            return self.repo.revision, deepcopy(self.repo.value)
+
+        self.repo.read = read
+        self.lease_active = False
+
+        @contextmanager
+        def verify(payload, *, start_ms, end_ms, existing, use_leases, single=False):
+            self.assertIs(use_leases, self.storage.use_leases)
+            self.assertFalse(self.lease_active)
+            files = tuple(FileEvidence(c["path"], 1, i + 1, 20, c["clip_sha256"],
+                                       1, True, False, "posix")
+                          for i, c in enumerate(payload["clips"]))
+            self.lease_active = True
+            try:
+                yield files
+            finally:
+                self.lease_active = False
+
+        for item in (
+            patch.object(self.storage, "_registry", return_value=(self.registry, ("root",))),
+            patch.object(native_video_batch, "checked_batch", side_effect=verify),
+        ):
+            item.start()
+            self.addCleanup(item.stop)
+
+    def rows(self, count):
+        return [{"id": f"{i + 1:032x}", "path": f"/synthetic/{i + 1}.mp4",
+                 "sha256": f"{i + 1:064x}", "start": 0, "end": 1000, "masks": [], "area": None}
+                for i in range(count)]
+
+    def checked(self, rows, **overrides):
+        args = dict(repository=self.repo, game=self.game, expected_revision=0, start_ms=0,
+                    end_ms=1000, existing=[], single=len(rows) == 1)
+        args.update(overrides)
+        payload = {"clips": [{"path": r["path"], "clip_sha256": r["sha256"]} for r in rows]}
+        return self.storage.checked_batch(payload, **args)
+
+    def write(self, rows):
+        from shadowplayer_worker.app.native_video import _empty
+
+        self.assertTrue(self.lease_active)
+        self.repo.writes += 1
+        value = self.deepcopy(self.repo.value) if self.repo.value is not None else _empty()
+        value["clips"].extend(self.deepcopy(rows))
+        self.repo.value, self.repo.revision = value, self.repo.revision + 1
+
+    def test_single_and_batch_publish_only_after_readback(self):
+        for count in (1, 3):
+            with self.subTest(count=count):
+                self.repo.revision, self.repo.value, self.repo.writes = 0, None, 0
+                self.registry.sources.clear()
+                rows = self.rows(count)
+                with self.checked(rows) as files:
+                    with self.storage.bind_checked_batch(self.repo, self.game, 0, rows, files):
+                        self.assertEqual(self.registry.sources, {})
+                        self.write(rows)
+                    self.assertTrue(self.lease_active)
+                    self.assertEqual(set(self.registry.sources), {self.game + "/" + r["id"] for r in rows})
+                self.assertFalse(self.lease_active)
+                self.assertEqual(self.repo.writes, 1)
+                self.assertEqual(self.repo.revision, 1)
+
+    def test_forged_replayed_and_cross_game_proofs_are_rejected(self):
+        rows = self.rows(2)
+        with self.checked(rows) as files:
+            forged = tuple(list(files))
+            for game, proof in ((self.game, forged), ("b" * 32, files)):
+                with self.assertRaisesRegex(StorageError, "invalid_binding"):
+                    with self.storage.bind_checked_batch(self.repo, game, 0, rows, proof):
+                        self.fail("Unissued proof")
+            with self.storage.bind_checked_batch(self.repo, self.game, 0, rows, files):
+                self.write(rows)
+            with self.assertRaisesRegex(StorageError, "invalid_binding"):
+                with self.storage.bind_checked_batch(self.repo, self.game, 0, rows, files):
+                    self.fail("Replayed proof")
+        with self.assertRaisesRegex(StorageError, "invalid_binding"):
+            with self.storage.bind_checked_batch(self.repo, self.game, 0, rows, files):
+                self.fail("Expired proof")
+
+    def test_preflight_rejects_changed_rows_revision_and_pending_recovery(self):
+        rows = self.rows(2)
+        self.repo.revision = True
+        with self.assertRaises(StorageError):
+            with self.checked(rows):
+                self.fail("Invalid revision")
+        self.repo.revision = 0
+        with self.checked(rows) as files:
+            with self.assertRaisesRegex(StorageError, "invalid_binding"):
+                with self.storage.bind_checked_batch(self.repo, self.game, 0,
+                                                     [dict(rows[0], area={}), rows[1]], files):
+                    self.fail("Invalid row")
+        self.registry.transaction = lambda: nullcontext(SimpleNamespace(
+            pending_intents=lambda: ((SimpleNamespace(reference_id=self.game + "/" + rows[0]["id"]), "staged"),)))
+        with self.checked(rows) as files:
+            with self.assertRaisesRegex(StorageError, "recovery_required"):
+                with self.storage.bind_checked_batch(self.repo, self.game, 0, rows, files):
+                    self.fail("Pending recovery")
+        self.assertEqual((self.repo.writes, self.registry.sources), (0, {}))
+
+    def test_commit_failure_and_failed_readback_publish_nothing(self):
+        rows = self.rows(2)
+        from shadowplayer_worker.workspace.video_storage import FileEvidence
+        old = FileEvidence("/synthetic/other.mp4", 1, 9, 20, "f" * 64, 1, True, False, "posix")
+        self.registry.sources["other"] = old
+        with self.checked(rows) as files:
+            with self.assertRaisesRegex(StorageError, "commit_unknown"):
+                with self.storage.bind_checked_batch(self.repo, self.game, 0, rows, files):
+                    raise OSError("synthetic_write_failure")
+        self.assertEqual(self.registry.sources, {"other": old})
+        with self.checked(rows) as files:
+            with self.assertRaisesRegex(StorageError, "commit_unknown"):
+                with self.storage.bind_checked_batch(self.repo, self.game, 0, rows, files):
+                    self.write(rows)
+                    self.repo.fail_read = True
+        self.assertEqual(self.registry.sources, {"other": old})
+        self.assertEqual(self.repo.writes, 1)
+        self.assertFalse(self.lease_active)
+
+    def test_readback_must_match_all_rows_and_revision(self):
+        rows = self.rows(2)
+        with self.checked(rows) as files:
+            with self.assertRaisesRegex(StorageError, "commit_unknown"):
+                with self.storage.bind_checked_batch(self.repo, self.game, 0, rows, files):
+                    self.write(rows)
+                    self.repo.value["clips"].pop()
+        self.assertEqual(self.registry.sources, {})
+        self.assertEqual(self.repo.writes, 1)
+
+    def test_lease_conflict_and_revision_change_never_write(self):
+        from shadowplayer_worker.app import native_video_batch
+
+        rows = self.rows(2)
+        with patch.object(native_video_batch, "checked_batch", side_effect=ValueError("invalid_batch")):
+            with self.assertRaisesRegex(StorageError, "invalid_binding"):
+                with self.checked(rows):
+                    self.fail("A conflicting lease cannot issue a proof")
+        with self.checked(rows) as files:
+            self.repo.revision = 1
+            from shadowplayer_worker.app.native_video import _empty
+            self.repo.value = _empty()
+            with self.assertRaises(StorageError):
+                with self.storage.bind_checked_batch(self.repo, self.game, 0, rows, files):
+                    self.fail("A changed revision cannot enter the write")
+        self.assertEqual((self.repo.writes, self.registry.sources), (0, {}))
+
+
+
+    def test_lease_release_failure_revokes_new_bindings_without_retry(self):
+        from contextlib import contextmanager
+        from shadowplayer_worker.app import native_video_batch
+        from shadowplayer_worker.workspace.video_storage import FileEvidence
+
+        rows = self.rows(1)
+
+        @contextmanager
+        def failing_release(*args, **kwargs):
+            row = rows[0]
+            yield (FileEvidence(row["path"], 1, 1, 20, row["sha256"], 1, True, False, "posix"),)
+            raise OSError("synthetic_release_failure")
+
+        with patch.object(native_video_batch, "checked_batch", side_effect=failing_release):
+            with self.assertRaisesRegex(StorageError, "commit_unknown"):
+                with self.checked(rows) as files:
+                    with self.storage.bind_checked_batch(self.repo, self.game, 0, rows, files):
+                        self.write(rows)
+        self.assertEqual((self.repo.writes, self.registry.sources), (1, {}))
+
+
+
+    def test_revoke_during_validation_cannot_issue_a_proof(self):
+        rows = self.rows(1)
+        with self.checked(rows) as files:
+            self.storage.revoke()
+            with self.assertRaisesRegex(StorageError, "invalid_binding"):
+                with self.storage.bind_checked_batch(self.repo, self.game, 0, rows, files):
+                    self.fail("Revoked proof")
+        self.assertEqual((self.repo.writes, self.registry.sources), (0, {}))
+
 
 
 if __name__ == "__main__":

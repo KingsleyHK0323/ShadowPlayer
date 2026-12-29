@@ -1,6 +1,7 @@
 """Synthetic checks for the hosted journey verifier. OpenAI-Codex_JourneyHost, OpenAI-Codex_JourneyStat, OpenAI-Codex_InstalledFlow."""
 # OpenAI-Codex_windows_journey_audit
 # OpenAI-Codex_studio_journey_qa
+# OpenAI-Codex_journey_verifier_r
 
 from contextlib import nullcontext
 from pathlib import Path, PureWindowsPath
@@ -575,6 +576,78 @@ class NativeJourneyVerifierTests(unittest.TestCase):
                 ):
                     with self.subTest(revision=revision, changed=changed), self.assertRaises(journey.qa.Failure):
                         journey.validate_studio_domain(game_id, revision, changed, GameKnowledge)
+                # The two retained stores must be the exact previous revisions.
+                folder = root / ".shadowplayer-studio" / game_id
+                receipt_path = folder / ".retention-v1.json"
+                receipt_bytes = receipt_path.read_bytes()
+                receipt = json.loads(receipt_bytes)
+
+                def encode_receipt(value):
+                    return (json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                       ensure_ascii=True) + "\n").encode("ascii")
+
+                self.assertEqual(receipt_bytes, encode_receipt(receipt))
+                self.assertEqual(receipt["state"], "committed")
+                self.assertIsNone(receipt["v2"])
+                current_path = folder / receipt["current"]["name"]
+                retired_path = folder / receipt["retired"]["name"]
+                for changes in (
+                    {"game_id": "a" * 32 if game_id != "a" * 32 else "b" * 32},
+                    {"state": "prepared"},
+                    {"published_sha256": "0" * 64},
+                    {"current": receipt["retired"], "retired": receipt["current"]},
+                    {"retired": receipt["current"]},
+                    {"current": dict(receipt["current"], inode="1" if receipt["current"]["inode"] != "1" else "2")},
+                ):
+                    with self.subTest(changes=changes):
+                        receipt_path.write_bytes(encode_receipt(dict(receipt, **changes)))
+                        try:
+                            with self.assertRaises(journey.qa.Failure):
+                                journey.verify_studio(home, deadline)
+                        finally:
+                            receipt_path.write_bytes(receipt_bytes)
+
+                for path, key in ((current_path, "current"), (retired_path, "retired")):
+                    original = path.read_bytes()
+                    with self.subTest(snapshot=key):
+                        path.write_bytes(b"corrupt")
+                        try:
+                            with self.assertRaises(journey.qa.Failure):
+                                journey.verify_studio(home, deadline)
+                        finally:
+                            path.write_bytes(original)
+
+                # Even a receipt with a matching hash cannot authorize another game.
+                from shadowplayer_worker.workspace.learning_store_v2 import LearningStore
+                other_id = ("a" if game_id[0] != "a" else "b") + game_id[1:]
+                other = LearningStore.create(other_id)
+                try:
+                    other.add("session", {"role": "studio-game", "name": "Journey synthetic game"})
+                    other_bytes = other.to_bytes()
+                finally:
+                    other.close()
+                original = retired_path.read_bytes()
+                retired_path.write_bytes(other_bytes)
+                changed = dict(receipt, retired=dict(receipt["retired"], sha256=hashlib.sha256(other_bytes).hexdigest()))
+                receipt_path.write_bytes(encode_receipt(changed))
+                try:
+                    with self.assertRaises(journey.qa.Failure) as error:
+                        journey.verify_studio(home, deadline)
+                    self.assertEqual(error.exception.code, "studio_authority")
+                finally:
+                    retired_path.write_bytes(original)
+                    receipt_path.write_bytes(receipt_bytes)
+
+                extra = folder / (".backup-" + "a" * 32 + ".spdb")
+                extra.write_bytes(b"legacy")
+                try:
+                    with self.assertRaises(journey.qa.Failure) as error:
+                        journey.verify_studio(home, deadline)
+                    self.assertEqual(error.exception.code, "studio_tree")
+                    self.assertEqual(extra.read_bytes(), b"legacy")
+                finally:
+                    extra.unlink()
+                journey.verify_studio(home, deadline)
                 self.assertEqual(repository.write(game_id, "video", 0, {"synthetic": True}, "video:test"), 1)
                 with self.assertRaises(journey.qa.Failure) as error:
                     journey.verify_studio(home, deadline)

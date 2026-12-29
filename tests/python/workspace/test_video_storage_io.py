@@ -1,6 +1,7 @@
 """Synthetic storage checks and hosted-only temporary-file removal tests."""
 
 # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_VideoResultBounded58
 
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
@@ -50,6 +51,11 @@ class Registry:
     def transaction(self):
         yield self
 
+    @contextmanager
+    def hold_target(self, target, check):
+        check()
+        yield
+
     def snapshot(self):
         return storage.RegistrySnapshot(str(self.revision), self.entries)
 
@@ -92,6 +98,9 @@ class Registry:
 
 
 class FakeStage:
+    def check_current(self):
+        pass
+
     def __init__(self):
         self.moved = False
         self.events = []
@@ -248,6 +257,27 @@ class StoragePlanTests(unittest.TestCase):
         self.service.confirm(first.token, True)
         self.open_file.assert_not_called()
         self.assertEqual(self.registry.commits, [("video", "clear_cache")])
+
+    def test_shared_result_requires_matching_verified_bundle(self):
+        first = replace(registration(), result_group="a" * 32)
+        second = replace(first, reference=VideoReference("other", evidence("/video/b.mp4", 4)))
+        self.registry.entries = (first, second)
+        ticket = self.service.begin("video", "delete_source")
+        self.assertIsNone(self.service.confirm(ticket.token, False))
+        self.assertEqual(self.registry.intents, {})
+        for bad in (replace(second, result_group=None),
+                    replace(second, result_group="b" * 32),
+                    replace(second, result=replace(second.result, path="/results/alias.sqlite3"))):
+            self.registry.entries = (first, bad)
+            with self.assertRaisesRegex(storage.StorageError, "independent_result_unverified"):
+                self.service.begin("video", "delete_source")
+        self.registry.entries = (first, second)
+        original = self.registry.verify_result
+        with patch.object(self.registry, "verify_result",
+                          side_effect=lambda ref: original(ref) if ref == "video" else None):
+            with self.assertRaisesRegex(storage.StorageError, "independent_result_unverified"):
+                self.service.begin("video", "delete_source")
+        self.assertEqual(self.registry.intents, {})
 
     def test_result_path_and_identity_aliases_are_rejected(self):
         item = registration()

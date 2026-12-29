@@ -1120,6 +1120,21 @@ function Test-InstalledNativeJourney {
     if (-not $installed.Equals($expectedInstalled, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'The journey requires the exact installed executable.'
     }
+    # OpenAI-Codex_JourneyToolsCI: bind installed tools to the same build.
+    if ($env:SHADOWPLAYER_FFMPEG_SHA256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+        $env:SHADOWPLAYER_FFPROBE_SHA256 -cnotmatch '\A[0-9a-f]{64}\z') {
+        throw 'The installed journey requires valid video tool digests.'
+    }
+    $videoRoot = Get-SetupHandoffLocalPath -Path ([IO.Path]::Combine([IO.Path]::GetDirectoryName($installed), 'VideoTools')) -Directory $true
+    foreach ($name in @('ffmpeg', 'ffprobe')) {
+        $expected = if ($name -ceq 'ffmpeg') { $env:SHADOWPLAYER_FFMPEG_SHA256 } else { $env:SHADOWPLAYER_FFPROBE_SHA256 }
+        $toolPath = Get-SetupHandoffLocalPath -Path ([IO.Path]::Combine($videoRoot, "$name.exe")) -Directory $false
+        $tool = Get-Item -LiteralPath $toolPath -Force
+        if ($tool.Length -le 0 -or $tool.Length -gt 128MB -or
+            (Get-FileHash -LiteralPath $toolPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected) {
+            throw 'The installed journey video tool identity does not match the build.'
+        }
+    }
     $probe = [IO.Path]::Combine($runnerTemp, 'shadowplayer-journey-probe', 'first_journey.exe')
     if (-not [string]::Equals($env:SHADOWPLAYER_JOURNEY_PROBE, $probe, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'The journey probe path does not match the hosted handoff.'
@@ -1160,6 +1175,8 @@ function Test-InstalledNativeJourney {
     $startInfo.Environment['GITHUB_EVENT_PATH'] = $eventPath
     $startInfo.Environment['SHADOWPLAYER_JOURNEY_PROBE'] = $probe
     $startInfo.Environment['SHADOWPLAYER_JOURNEY_SHA256'] = $env:SHADOWPLAYER_JOURNEY_SHA256
+    $startInfo.Environment['SHADOWPLAYER_FFMPEG_SHA256'] = $env:SHADOWPLAYER_FFMPEG_SHA256
+    $startInfo.Environment['SHADOWPLAYER_FFPROBE_SHA256'] = $env:SHADOWPLAYER_FFPROBE_SHA256
     foreach ($argument in @('-I','-B',$verifier,'--executable',$installed)) {
         $startInfo.ArgumentList.Add($argument)
     }

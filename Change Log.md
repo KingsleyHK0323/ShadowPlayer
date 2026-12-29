@@ -1,5 +1,10 @@
 # Change Log
 
+## Unreleased — Local video batch registration and result checks
+
+- Describe the candidate's explicit 2–16 file batch, shared interval of up to 120 seconds and 256-clip capacity. Validate the local path draft before a single registration save. Registration grants no area permission and starts no analysis or training.
+- Document per-clip area and mask review, bounded evidence and the separate export, import and original-file management flows. Independent result verification checks the stored copy and replays a supported prediction against locally confirmed evidence. Runtime acceptance on Windows and Linux remains unverified. <!-- OpenAI-Codex_studio_docs_t -->
+
 ## Snapshot 1.1.1 — Unpublished source-development candidate <!-- OpenAI-Codex_native111_docs_k -->
 
 - Add a read-only Files preview for v2/v3 records and an explicitly confirmed, independent JSONL copy without full history or training permissions. The copy is not registered automatically. Cancel before saving; inspect the destination if a submitted save has an unknown outcome. <!-- OpenAI-Codex_studio_docs_qa -->

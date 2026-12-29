@@ -2,7 +2,9 @@
 
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_SourceCode02_StorageRelink58
+# OpenAI-Codex_VideoBatchBinding
 
+import json
 import re
 import secrets
 import threading
@@ -16,6 +18,16 @@ from shadowplayer_worker.workspace.studio_repository import _key
 from pathlib import Path
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
+
+
+def _batch_json(value):
+    # Compare typed JSON values, including bool/int and int/float differences.
+    data = json.dumps(value, ensure_ascii=True, sort_keys=True, allow_nan=False,
+                      separators=(",", ":")).encode("ascii")
+    if len(data) > 8 * 1024 * 1024:
+        raise ValueError("invalid_binding")
+    return data
+
 
 
 def _reply(status, *, stage="", token="", info=None, error=""):
@@ -44,8 +56,167 @@ class NativeVideoStorage:
         self._clock = clock
         self._registries = {}
         self._pending = {}
+        self._checked_batches = {}
         self._generation = 0
         self._lock = threading.RLock()
+
+    @property
+    def use_leases(self):
+        """Return the shared lease service only when storage is wired."""
+        if type(self._use_leases) is not VideoUseLeases:
+            raise StorageError("usage_unverified")
+        return self._use_leases
+
+    @staticmethod
+    def _batch_state(repository, game):
+        from shadowplayer_worker.app.native_video import _empty, _state
+
+        revision, value = repository.read(game, "video")
+        if type(revision) is not int or revision < 0 or (value is None) != (revision == 0):
+            raise StorageError("registry_changed")
+        state = _empty() if value is None else value
+        _state(state)
+        return revision, state
+
+    @contextmanager
+    def checked_batch(self, payload, *, repository, game, expected_revision, start_ms, end_ms,
+                      existing, single=False):
+        """Issue a session-bound proof while the selected sources remain leased.
+
+        The host must use this wrapper for binding. A tuple constructed by a
+        caller, or one from the standalone validator, cannot authorize a write.
+        """
+        from shadowplayer_worker.app.native_video_batch import checked_batch
+
+        try:
+            with self._lock:
+                _ref(game, "0" * 32)
+                if type(expected_revision) is not int or expected_revision < 0:
+                    raise StorageError("invalid_binding")
+                if type(existing) is not list or len(existing) > 256:
+                    raise StorageError("invalid_binding")
+                original = _batch_json(existing)
+                registry, key = self._registry(repository)
+                revision, state = self._batch_state(repository, game)
+                if revision != expected_revision or _batch_json(state["clips"]) != original:
+                    raise StorageError("registry_changed")
+                # Unlinked clips have no path to compare. They still count
+                # towards capacity and remain in the bound snapshot.
+                if type(payload) is not dict or type(payload.get("clips")) is not list:
+                    raise StorageError("invalid_binding")
+                if len(existing) + len(payload["clips"]) > 256:
+                    raise StorageError("invalid_binding")
+                paths = [c for c in json.loads(original) if c.get("path")]
+                leases, generation = self.use_leases, self._generation
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            raise StorageError("invalid_binding") from None
+
+        publication = {}
+        try:
+            with ExitStack() as stack:
+                try:
+                    checked = stack.enter_context(checked_batch(
+                        payload, start_ms=start_ms, end_ms=end_ms, existing=paths,
+                        use_leases=leases, single=single,
+                    ))
+                except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                    raise StorageError("invalid_binding") from None
+                with self._lock:
+                    if generation != self._generation:
+                        raise StorageError("registry_changed")
+                    proof = (checked, repository, game, expected_revision, registry, key,
+                             start_ms, end_ms, original, generation, threading.get_ident(), publication)
+                    self._checked_batches[id(checked)] = proof
+                try:
+                    yield checked
+                finally:
+                    with self._lock:
+                        if self._checked_batches.get(id(checked)) is proof:
+                            del self._checked_batches[id(checked)]
+        except BaseException:
+            # Even a lease-release failure after publication must fail closed.
+            if publication:
+                with self._lock:
+                    remaining = dict(registry.sources)
+                    for ref, file in publication.items():
+                        if remaining.get(ref) is file:
+                            del remaining[ref]
+                    registry.sources = remaining
+                    try:
+                        self._invalidate()
+                    finally:
+                        raise StorageError("commit_unknown") from None
+            raise
+
+    @contextmanager
+    def bind_checked_batch(self, repository, game, expected_revision, rows, checked):
+        """Publish bindings only after one verified repository write and readback.
+
+        The caller performs exactly one repository.write inside the context.
+        A failure after entry has an unknown commit outcome and must not retry.
+        """
+        with self._lock:
+            proof = self._checked_batches.get(id(checked))
+            if (proof is None or proof[0] is not checked or proof[1] is not repository
+                    or proof[2] != game or proof[3] != expected_revision
+                    or type(expected_revision) is not int or proof[9] != self._generation
+                    or proof[10] != threading.get_ident()):
+                raise StorageError("invalid_binding")
+            del self._checked_batches[id(checked)]
+            try:
+                registry, key = self._registry(repository)
+                if registry is not proof[4] or key != proof[5]:
+                    raise StorageError("registry_changed")
+                revision, state = self._batch_state(repository, game)
+                if revision != expected_revision or _batch_json(state["clips"]) != proof[8]:
+                    raise StorageError("registry_changed")
+                if type(rows) not in (list, tuple) or not 1 <= len(rows) <= 16 or len(rows) != len(checked):
+                    raise StorageError("invalid_binding")
+                bindings = {}
+                clean_rows = []
+                for row, file in zip(rows, checked):
+                    if (type(row) is not dict or set(row) != {"id", "sha256", "path", "start", "end", "masks", "area"}
+                            or type(row["start"]) is not int or type(row["end"]) is not int
+                            or (row["start"], row["end"]) != (proof[6], proof[7])
+                            or row["path"] != file.path or row["sha256"] != file.digest
+                            or type(row["masks"]) is not list or row["masks"] or row["area"] is not None):
+                        raise StorageError("invalid_binding")
+                    ref = _ref(game, row["id"])
+                    if ref in bindings or ref in registry.sources or ref in registry.attested or ref in registry.results:
+                        raise StorageError("already_bound")
+                    for bound in registry.sources.values():
+                        if (bound.path == file.path or _identity(bound) == _identity(file)) and bound != file:
+                            raise StorageError("registry_changed")
+                    bindings[ref] = file
+                    clean_rows.append(dict(row, masks=[]))
+                with registry.transaction() as tx:
+                    if any(intent.reference_id in bindings for intent, _ in tx.pending_intents()):
+                        raise StorageError("recovery_required")
+                expected = json.loads(_batch_json(state))
+                expected["clips"].extend(clean_rows)
+                from shadowplayer_worker.app.native_video import _state
+                _state(expected)
+                expected_bytes = _batch_json(expected)
+                published = dict(registry.sources)
+                published.update(bindings)
+            except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                raise StorageError("invalid_binding") from None
+
+            try:
+                yield
+                revision, value = self._batch_state(repository, game)
+                if revision != expected_revision + 1 or _batch_json(value) != expected_bytes:
+                    raise StorageError("registry_changed")
+                self._invalidate()
+                proof[11].update(bindings)
+                registry.sources = published
+            except BaseException:
+                # A write may already have reached disk. Never publish a
+                # partial binding or retry the operation automatically.
+                try:
+                    self._invalidate()
+                finally:
+                    raise StorageError("commit_unknown") from None
 
     def _registry(self, repository):
         repository._check_root()
@@ -199,6 +370,7 @@ class NativeVideoStorage:
                 return _error(exc)
 
     def _invalidate(self):
+        self._checked_batches.clear()
         self._generation += 1
         for item in self._pending.values():
             self._discard(item)

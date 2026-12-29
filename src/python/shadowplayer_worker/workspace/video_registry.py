@@ -5,6 +5,7 @@ supply file capabilities to the physical-removal service.
 """
 
 # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_VideoResultBounded58
 
 from contextlib import contextmanager, ExitStack
 import ctypes
@@ -22,7 +23,7 @@ from .studio_repository import StudioRepository, _components, _directory_id
 from .learning_workspace import _reject_sensitive_relative
 from .video_storage import (
     Approval, FileEvidence, ResultReceipt, VideoReference, _identity, _path_key,
-    confirmations_valid, plan_removal,
+    confirmations_valid, plan_removal, result_available,
 )
 from .video_storage_io import (
     Registration, RegistrySnapshot, RemovalIntent, StorageError, _check_open_path,
@@ -172,11 +173,34 @@ class BoundResult:
     source_revision: int
     portable_digest: str
     attestations: tuple[str, ...]
+    members: tuple[str, ...] = ()
+
+
+def _bundle_marker(game, result_id, archive, portable_digest, candidates):
+    # OpenAI-Codex_VideoResultBounded58
+    return {"role": "video-result/2", "game": game, "result_id": result_id,
+            "archive_sha256": archive.digest, "portable_sha256": portable_digest,
+            "members": [{"reference": ref, "source_sha256": source.digest,
+                         "source_identity": _digest(asdict(source)), "attestations": list(proofs),
+                         "prediction_label": label, "prediction_support": support}
+                        for ref, source, label, support, proofs in candidates]}
+
+
+def _intent_data(intent):
+    # JSON arrays preserve the exact approval order without weakening the store.
+    data = asdict(intent)
+    data["approvals"] = [asdict(approval) for approval in intent.approvals]
+    return data
 
 
 def _intent(raw):
     try:
         data = dict(raw)
+        if (type(data["approvals"]) is not list or any(
+                type(a) is not dict or set(a) != {"plan_id", "stage", "confirmed"}
+                or type(a["plan_id"]) is not str or type(a["stage"]) is not str
+                or type(a["confirmed"]) is not bool for a in data["approvals"])):
+            raise ValueError()
         data["target"] = FileEvidence(**data["target"])
         data["approvals"] = tuple(Approval(**a) for a in data["approvals"])
         if data["result"] is not None:
@@ -383,6 +407,8 @@ class _Transaction:
         self.registry = registry
         self.repo = registry.repository
         self.handles = handles
+        self._held_files = {}
+        self._held_target = None
         self.docs = {}
         self.journals = {}
         self.repos = {}
@@ -417,11 +443,27 @@ class _Transaction:
                 records[intent.intent_id] = (intent, record["state"])
         return records
 
+    @contextmanager
+    def hold_target(self, target, check):
+        # The storage service already holds the exclusive deletion handle.
+        if self._held_target is not None or not callable(check):
+            raise StorageError("invalid_intent")
+        self._held_target = (target, check)
+        try:
+            check()
+            yield
+        finally:
+            self._held_target = None
+
     def snapshot(self):
         entries = []
         stamps = []
-        staged = {i.reference_id: i.target for i, state in self._records().values()
-                  if i.intent_id in self.registry.owned_intents and state in ("staged", "committed")}
+        staged = {}
+        for intent, state in self._records().values():
+            if intent.intent_id in self.registry.owned_intents and state in ("staged", "committed"):
+                if intent.reference_id in staged:
+                    raise StorageError("invalid_journal")
+                staged[intent.reference_id] = intent
         for game, (revision, value) in sorted(self.docs.items()):
             stamps.append((game, revision, _digest(value)))
             if value is None:
@@ -433,26 +475,50 @@ class _Transaction:
                 source = self.registry.sources.get(ref)
                 if source is None or source.digest != clip["sha256"] or source.path != clip["path"]:
                     raise StorageError("incomplete_registry")
-                # Reopen explicit bindings, never paths supplied by a document.
-                # A staged target is held and checked by the storage transaction.
-                if staged.get(ref) != source:
-                    with _open_verified(source) as (fd, parent):
-                        _check_open_path(fd, parent, source)
+                # A held target is checked through its original descriptor.
+                # Other staged files must also be verified, never silently skipped.
+                pending = staged.get(ref)
+                if pending is not None and pending.target != source:
+                    raise StorageError("registry_changed")
+                if self._held_target is not None and self._held_target[0] == source:
+                    self._held_target[1]()
+                else:
+                    physical = replace(source, path=pending.staging_path) if pending else source
+                    with _open_verified(physical) as (fd, parent):
+                        _check_open_path(fd, parent, physical)
                 result = self.registry.results.get(ref)
+                group = result.receipt.result_id if result and result.members else None
                 entries.append(Registration(VideoReference(ref, source), False,
-                                            result.receipt.file if result else None))
+                                            result.receipt.file if result else None, group))
         media = [entry.reference.source for entry in entries]
-        result_files = [entry.result for entry in entries if entry.result is not None]
-        for index, file in enumerate(result_files):
-            if any(_identity(file) == _identity(other)
-                   or (file.platform, _path_key(file)) == (other.platform, _path_key(other))
-                   for other in (*media, *result_files[:index])):
+        results = [entry for entry in entries if entry.result is not None]
+        checked = set()
+        for index, entry in enumerate(results):
+            file = entry.result
+            def aliases(other):
+                return (_identity(file) == _identity(other)
+                        or (file.platform, _path_key(file)) == (other.platform, _path_key(other)))
+            if any(aliases(other) for other in media):
                 raise StorageError("result_is_media")
-            with _open_verified(file) as (fd, parent):
-                _check_open_path(fd, parent, file)
+            for other in results[:index]:
+                if aliases(other.result) and (file != other.result or entry.result_group is None
+                        or entry.result_group != other.result_group):
+                    raise StorageError("result_is_media")
+            if file not in checked:
+                with _open_verified(file) as (fd, parent):
+                    _check_open_path(fd, parent, file)
+                checked.add(file)
         bindings = [(key, asdict(value)) for key, value in sorted(self.registry.sources.items())]
         results = [(key, asdict(value)) for key, value in sorted(self.registry.results.items())]
         return RegistrySnapshot(_digest((stamps, bindings, results)), tuple(entries))
+
+    def _hold(self, file):
+        pair = self._held_files.get(file)
+        if pair is None:
+            pair = self.handles.enter_context(_open_verified(file))
+            self._held_files[file] = pair
+        _check_open_path(pair[0], pair[1], file)
+        return pair
 
     def verify_result(self, reference_id):
         binding = self.registry.results.get(reference_id)
@@ -465,23 +531,48 @@ class _Transaction:
         if (current is None or revision != binding.source_revision
                 or _digest(_video()._portable(current)) != binding.portable_digest):
             raise StorageError("independent_result_stale")
-        if receipt.source_reference_id != reference_id or receipt.source_digest != source.digest:
+        if receipt.source_reference_id != reference_id or not result_available(receipt, source):
             raise StorageError("independent_result_unverified")
-        # Keep both archive and SQLite handles open until the lease is released.
-        afd, aparent = self.handles.enter_context(_open_verified(binding.archive))
-        _check_open_path(afd, aparent, binding.archive)
-        fd, parent = self.handles.enter_context(_open_verified(receipt.file))
-        _check_open_path(fd, parent, receipt.file)
-        data = _bytes_from_handle(fd, receipt.file.size)
-        store = LearningStore.from_bytes(data, game)
-        try:
-            marker = store.get(1)["payload"]
-            if marker != {"role": "video-result/1", "result_id": receipt.result_id,
-                          "source_reference": reference_id, "source_digest": source.digest,
-                          "archive_sha256": binding.archive.digest}:
+        marker = {"role": "video-result/1", "result_id": receipt.result_id,
+                  "source_reference": reference_id, "source_digest": source.digest,
+                  "archive_sha256": binding.archive.digest}
+        if binding.members:
+            members = binding.members
+            if (type(members) is not tuple or not 2 <= len(members) <= 256
+                    or members != tuple(sorted(set(members))) or reference_id not in members):
                 raise StorageError("independent_result_unverified")
-            revision, state = store.read_document("video")
-            if revision != receipt.revision or state is None:
+            candidates = []
+            for ref in members:
+                member_game, member_clip = _split(ref)
+                other = self.registry.results.get(ref)
+                media = self.registry.sources.get(ref)
+                if (member_game != game or other is None or media is None
+                        or other.members != members or other.archive != binding.archive
+                        or other.source_revision != revision
+                        or other.portable_digest != binding.portable_digest
+                        or other.receipt.file != receipt.file
+                        or other.receipt.result_id != receipt.result_id
+                        or other.receipt.revision != receipt.revision
+                        or other.receipt.source_reference_id != ref
+                        or not result_available(other.receipt, media)
+                        or other.attestations != tuple(sorted(self.registry.attested.get(ref, ())))
+                        or not any(c["id"] == member_clip and c["sha256"] == media.digest
+                                   and c["path"] == media.path for c in current["clips"])):
+                    raise StorageError("independent_result_unverified")
+                candidates.append((ref, media, other.receipt.prediction_label,
+                                   other.receipt.prediction_support, other.attestations))
+            marker = _bundle_marker(game, receipt.result_id, binding.archive,
+                                    binding.portable_digest, candidates)
+        # Retain both handles for the transaction, including across a staged move.
+        self._hold(binding.archive)
+        fd, parent = self._hold(receipt.file)
+        store = LearningStore.from_bytes(_bytes_from_handle(fd, receipt.file.size), game)
+        try:
+            if _canonical(store.get(1)["payload"]) != _canonical(marker):
+                raise StorageError("independent_result_unverified")
+            result_revision, state = store.read_document("video")
+            if (result_revision != receipt.revision or state is None
+                    or _digest(state) != binding.portable_digest):
                 raise StorageError("independent_result_unverified")
             label, support = _prediction(state, clip, source.digest, binding.attestations)
             if label != receipt.prediction_label or support != receipt.prediction_support:
@@ -528,7 +619,7 @@ class _Transaction:
         else:
             if state != "prepared" or len(journal["records"]) >= 256:
                 raise StorageError("journal_limit")
-            journal["records"].append({"intent": asdict(intent), "state": state})
+            journal["records"].append({"intent": _intent_data(intent), "state": state})
         if len(journal["events"]) >= 2048:
             raise StorageError("journal_limit")
         journal["events"].append({"id": intent.intent_id, "state": state})
@@ -605,7 +696,7 @@ class _Transaction:
 
 
 def bind_independent_result(registry, repo, game, archive_path):
-    """Create immutable SQLite snapshots after verifying an explicit video export."""
+    """Bind an explicitly exported snapshot; never trust a disk file by name."""
     if type(archive_path) is not str or Path(archive_path).suffix.casefold() != ".spvideo":
         raise StorageError("invalid_archive")
     data = repo.read_import(archive_path)
@@ -618,73 +709,114 @@ def bind_independent_result(registry, repo, game, archive_path):
     if (outer["sha256"] != video._digest(body) or body["format"] != "shadowplayer-video-v1"
             or body["game_id"] != game):
         raise StorageError("invalid_archive")
-    revision, current = repo.read(game, "video")
-    if current is None or _canonical(body["state"]) != _canonical(video._portable(current)):
-        raise StorageError("registry_changed")
     portable = video._state(body["state"])
     _, _, model = video._model(portable)
     if sha256(model.to_bytes()).hexdigest() != body["model_sha256"]:
         raise StorageError("invalid_archive")
-    candidates = []
-    for ref, source in registry.sources.items():
-        source_game, clip = _split(ref)
-        if source_game != game:
-            continue
-        matches = [c for c in current["clips"] if c["id"] == clip and c["sha256"] == source.digest
-                   and c["path"] == source.path]
-        if len(matches) != 1:
-            raise StorageError("registry_changed")
-        proofs = tuple(sorted(registry.attested.get(ref, ())))
-        if not proofs:
-            continue
-        label, support = _prediction(portable, clip, source.digest, proofs)
-        with _open_verified(source):
-            pass
-        candidates.append((ref, source, label, support, proofs))
-    if not candidates:
-        raise StorageError("source_not_bound")
-    new = {}
-    with repo._guard() as exists:
-        if not exists:
+    portable_digest = _digest(portable)
+    # One registry lease covers all roots, source identities and publication.
+    with registry.transaction() as tx:
+        if tx.repos.get(game) is not repo:
             raise StorageError("unknown_game")
-        original, _, _ = repo._load(game)
-        try:
-            if _canonical(original.read_document("video")) != _canonical((revision, current)):
+        revision, current = tx.docs[game]
+        if current is None or _canonical(portable) != _canonical(video._portable(current)):
+            raise StorageError("registry_changed")
+        afd, aparent = tx.handles.enter_context(_open_verified(archive))
+        _check_open_path(afd, aparent, archive)
+        snapshot = tx.snapshot()
+        candidates, held = [], []
+        for ref, source in sorted(registry.sources.items()):
+            source_game, clip = _split(ref)
+            if source_game != game:
+                continue
+            matches = [c for c in current["clips"] if c["id"] == clip
+                       and c["sha256"] == source.digest and c["path"] == source.path]
+            if len(matches) != 1:
                 raise StorageError("registry_changed")
+            proofs = tuple(sorted(registry.attested.get(ref, ())))
+            if not proofs:
+                continue
+            for entry in snapshot.entries:
+                if entry.reference.reference_id == ref:
+                    continue
+                other = entry.reference.source
+                if (_identity(source) == _identity(other)
+                        or (source.platform, _path_key(source)) == (other.platform, _path_key(other))):
+                    raise StorageError("shared_file")
+            fd, parent = tx.handles.enter_context(_open_verified(source))
+            _check_open_path(fd, parent, source)
+            held.append((fd, parent, source))
+            label, support = _prediction(portable, clip, source.digest, proofs)
+            candidates.append((ref, source, label, support, proofs))
+        if not candidates:
+            raise StorageError("source_not_bound")
+        members = tuple(item[0] for item in candidates)
+        prior = {ref: b for ref, b in registry.results.items()
+                 if b.archive.digest == archive.digest or _identity(b.archive) == _identity(archive)
+                 or (b.archive.platform, _path_key(b.archive)) == (archive.platform, _path_key(archive))}
+        if prior:
+            if set(prior) != set(members):
+                raise StorageError("independent_result_stale")
+            for ref, source, label, support, proofs in candidates:
+                bound = prior[ref]
+                if (bound.archive.digest != archive.digest or bound.source_revision != revision
+                        or bound.portable_digest != portable_digest or bound.attestations != proofs
+                        or bound.members != (members if len(members) > 1 else ())
+                        or bound.receipt.source_digest != source.digest
+                        or bound.receipt.prediction_label != label or bound.receipt.prediction_support != support
+                        or tx.verify_result(ref) != bound.receipt):
+                    raise StorageError("independent_result_stale")
+            # A separately exported copy is accepted only after the old binding
+            # and both archives have been verified. No file is replaced.
+            try:
+                registry.results.update({ref: replace(bound, archive=archive) for ref, bound in prior.items()})
+                for ref in members:
+                    if tx.verify_result(ref) != prior[ref].receipt:
+                        raise StorageError("independent_result_unverified")
+            except Exception:
+                registry.results.update(prior)
+                raise
+            return members
+        result_id = uuid.uuid4().hex
+        marker = (_bundle_marker(game, result_id, archive, portable_digest, candidates)
+                  if len(members) > 1 else
+                  {"role": "video-result/1", "result_id": result_id,
+                   "source_reference": members[0], "source_digest": candidates[0][1].digest,
+                   "archive_sha256": archive.digest})
+        store = LearningStore.create(game)
+        try:
+            store.add("session", marker)
+            result_revision = store.write_document("video", 0, portable, "Independent video result")
+            data_bytes = store.to_bytes()
         finally:
-            original.close()
+            store.close()
         target_dir = repo._path(game).parent
         directory_id = _directory_id(target_dir)
-        for ref, source, label, support, proofs in candidates:
-            result_id = uuid.uuid4().hex
-            store = LearningStore.create(game)
-            try:
-                store.add("session", {"role": "video-result/1", "result_id": result_id,
-                                      "source_reference": ref, "source_digest": source.digest,
-                                      "archive_sha256": archive.digest})
-                result_revision = store.write_document("video", 0, portable, "Independent video result")
-                data_bytes = store.to_bytes()
-            finally:
-                store.close()
-            target = target_dir / ("video-result-" + result_id + ".spdb")
-            if _directory_id(target_dir) != directory_id:
-                raise StorageError("registry_changed")
-            repo._check_namespace()
-            write_verified_exclusive(target, data_bytes)
-            result_file = inspect_file(str(target), sha256(data_bytes).hexdigest())
-            receipt = ResultReceipt(result_file, result_file.digest, True, True, True, "sqlite",
-                                    result_id, result_revision, ref, source.digest, label, support)
-            new[ref] = BoundResult(receipt, archive, revision, _digest(portable), proofs)
+        target = target_dir / ("video-result-" + result_id + ".spdb")
+        for fd, parent, source in held:
+            _check_open_path(fd, parent, source)
+        _check_open_path(afd, aparent, archive)
         if _directory_id(target_dir) != directory_id:
             raise StorageError("registry_changed")
-    # Verify every new result before granting any session capability.
-    previous = registry.results.copy()
-    registry.results.update(new)
-    try:
-        with registry.transaction() as tx:
-            for ref in new:
-                tx.verify_result(ref)
-    except Exception:
-        registry.results = previous
-        raise
-    return tuple(sorted(new))
+        repo._check_namespace()
+        write_verified_exclusive(target, data_bytes)
+        result_file = inspect_file(str(target), sha256(data_bytes).hexdigest())
+        if _directory_id(target_dir) != directory_id:
+            raise StorageError("registry_changed")
+        new = {}
+        for ref, source, label, support, proofs in candidates:
+            receipt = ResultReceipt(result_file, result_file.digest, True, True, True, "sqlite",
+                                    result_id, result_revision, ref, source.digest, label, support)
+            new[ref] = BoundResult(receipt, archive, revision, portable_digest, proofs,
+                                   members if len(members) > 1 else ())
+        # A failed readback leaves the exclusive file intact but grants no capability.
+        previous = registry.results.copy()
+        registry.results.update(new)
+        try:
+            for ref in members:
+                if tx.verify_result(ref) != new[ref].receipt:
+                    raise StorageError("independent_result_unverified")
+        except Exception:
+            registry.results = previous
+            raise
+        return members

@@ -1,0 +1,176 @@
+"""Synthetic checks for the explicitly selected video batch contract."""
+
+# OpenAI-Codex_VideoBatchBackend
+
+from hashlib import sha256
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+try:
+    from shadowplayer_worker.app import native_video_batch as batch
+    from shadowplayer_worker.workspace.video_registry import VideoUseLeases
+finally:
+    sys.path.pop(0)
+
+
+class NativeVideoBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.leases = VideoUseLeases()
+        self.paths = [self.root / "first.mp4", self.root / "second.mp4"]
+        # Identical contents in separate files must remain distinct sources.
+        self.data = b"\x00\x00\x00\x18ftypisomsynthetic"
+        for path in self.paths:
+            path.write_bytes(self.data)
+
+    def request(self, paths=None):
+        return {"clips": [{"path": str(path), "clip_sha256": sha256(self.data).hexdigest()}
+                          for path in (self.paths if paths is None else paths)]}
+
+    def checked(self, payload, **overrides):
+        args = dict(start_ms=0, end_ms=120000, existing=[], use_leases=self.leases)
+        args.update(overrides)
+        return batch.checked_batch(payload, **args)
+
+    def rejected(self, payload, **overrides):
+        with self.assertRaisesRegex(ValueError, "^invalid_batch$"):
+            with self.checked(payload, **overrides):
+                self.fail("An invalid batch must not be exposed")
+
+    def test_distinct_files_same_digest_and_single_commit(self):
+        commits = []
+        with self.checked(self.request()) as files:
+            self.assertEqual(tuple(f.path for f in files), tuple(map(str, self.paths)))
+            self.assertEqual(len({(f.platform, f.device, f.inode) for f in files}), 2)
+            self.assertEqual([f.digest for f in files], [sha256(self.data).hexdigest()] * 2)
+            commits.append(files)
+        self.assertEqual(len(commits), 1)
+        self.assertEqual([p.read_bytes() for p in self.paths], [self.data] * 2)
+
+    def test_interval_and_capacity_are_checked_before_open(self):
+        with patch.object(batch, "_evidence", side_effect=AssertionError("unexpected open")):
+            for start, end in ((True, 1), (0, False), (-1, 1), (1, 1), (2, 1),
+                               (0, 120001), (3480001, 3600001)):
+                with self.subTest(start=start, end=end):
+                    self.rejected(self.request(), start_ms=start, end_ms=end)
+            self.rejected(self.request(), existing=[{"path": str(self.root / "old.mp4")}] * 255)
+            self.rejected(self.request(self.paths[:1]))
+            self.rejected({"clips": self.request()["clips"] * 9})
+            self.rejected(dict(self.request(), extra=True))
+            self.rejected(self.request(), use_leases=None)
+
+    def test_paths_and_digests_are_strict_before_open(self):
+        bad = ("relative.mp4", "../escape.mp4", "file:///video.mp4", "//server/share/video.mp4",
+               r"\\?\C:\video.mp4", str(self.root / "x.txt"),
+               str(self.root) + "/../escape.mp4", str(self.root) + "/./x.mp4",
+               str(self.root) + "/bad.mp4:stream", str(self.root) + "/bad\n.mp4",
+               str(self.root) + "/.shadowplayer-private/x.mp4",
+               str(self.root) + "/" + "界" * 1400 + ".mp4")
+        with patch.object(batch, "_evidence", side_effect=AssertionError("unexpected open")):
+            for path in bad:
+                with self.subTest(path=path):
+                    request = self.request()
+                    request["clips"][1]["path"] = path
+                    self.rejected(request)
+            for digest in ("A" * 64, "a" * 63, "g" * 64, None, True):
+                with self.subTest(digest=digest):
+                    request = self.request()
+                    request["clips"][1]["clip_sha256"] = digest
+                    self.rejected(request)
+            self.rejected(self.request([self.paths[0], self.paths[0]]))
+            self.rejected(self.request(), existing=[{"path": str(self.paths[1])}])
+
+    def test_each_source_is_hashed_once_and_uses_the_shared_lease(self):
+        from shadowplayer_worker.workspace import video_storage_io
+
+        with patch.object(video_storage_io, "_verify_fd", wraps=video_storage_io._verify_fd) as verify:
+            with self.checked(self.request()) as files:
+                self.assertEqual(len(files), 2)
+            self.assertEqual(verify.call_count, 2)
+        with self.checked(self.request()):
+            self.rejected(self.request())
+        with self.checked(self.request()) as files:
+            self.assertEqual(len(files), 2)
+
+    def test_single_mode_reuses_only_the_same_source_at_a_new_interval(self):
+        old = {"path": str(self.paths[0]), "sha256": sha256(self.data).hexdigest(),
+               "start": 0, "end": 120000}
+        one = self.request(self.paths[:1])
+        self.rejected(one)
+        self.rejected(self.request(), single=True)
+        self.rejected(one, single=1)
+        self.rejected(one, single=True, existing=[old])
+        with self.checked(one, single=True, existing=[old], start_ms=120000, end_ms=240000) as files:
+            self.assertEqual(len(files), 1)
+        self.rejected(one, single=True, existing=[dict(old, sha256="0" * 64)],
+                      start_ms=120000, end_ms=240000)
+        self.rejected(self.request(), existing=[old])
+        second = dict(old, start=120000, end=240000)
+        self.rejected(one, single=True, existing=[old, second], start_ms=120000, end_ms=240000)
+        with self.checked(one, single=True, existing=[old, second],
+                          start_ms=240000, end_ms=360000) as files:
+            self.assertEqual(len(files), 1)
+
+
+    def test_existing_paths_are_never_opened(self):
+        old = self.root / "missing.mp4"
+        with self.checked(self.request(), existing=[{"path": str(old)}]) as files:
+            self.assertEqual(len(files), 2)
+        self.assertFalse(old.exists())
+
+    def test_bad_digest_or_header_prevents_the_whole_batch(self):
+        request = self.request()
+        request["clips"][1]["clip_sha256"] = "0" * 64
+        self.rejected(request)
+        self.paths[1].write_bytes(b"not a video header")
+        request = self.request()
+        request["clips"][1]["clip_sha256"] = sha256(self.paths[1].read_bytes()).hexdigest()
+        self.rejected(request)
+        # A failed batch must release the first lease.
+        self.paths[1].write_bytes(self.data)
+        with self.checked(self.request()) as files:
+            self.assertEqual(len(files), 2)
+
+    def test_hard_links_and_symlinks_are_rejected(self):
+        linked = self.root / "linked.mp4"
+        try:
+            os.link(self.paths[0], linked)
+        except OSError:
+            self.skipTest("Hard links unavailable on this filesystem")
+        self.rejected(self.request([self.paths[0], linked]))
+        linked.unlink()
+        try:
+            linked.symlink_to(self.paths[0])
+        except OSError:
+            self.skipTest("Symbolic links unavailable on this filesystem")
+        self.rejected(self.request([self.paths[1], linked]))
+
+    def test_caller_failure_propagates_and_releases_leases(self):
+        with self.assertRaisesRegex(RuntimeError, "^transaction_failed$"):
+            with self.checked(self.request()):
+                raise RuntimeError("transaction_failed")
+        with self.checked(self.request()) as files:
+            self.assertEqual(len(files), 2)
+
+    def test_replaced_earlier_file_is_rejected_before_yield(self):
+        # Model a replacement after the first lease without touching real media.
+        original = batch._evidence
+        def changed(path, digest):
+            file, stamp = original(path, digest)
+            if path == self.paths[1]:
+                self.paths[0].write_bytes(b"changed")
+            return file, stamp
+
+        with patch.object(batch, "_evidence", side_effect=changed):
+            self.rejected(self.request())
+
+
+if __name__ == "__main__":
+    unittest.main()

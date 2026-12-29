@@ -1,6 +1,8 @@
 """Local video review controller. Capture and storage are supplied by the host.
 
 OpenAI-Codex_SourceCode02_Registry58
+OpenAI-Codex_VideoBatchSession
+OpenAI-Codex_VideoBatchSession_Proof
 """
 from __future__ import annotations
 
@@ -12,6 +14,7 @@ import unicodedata
 from time import monotonic
 from uuid import uuid4
 
+from shadowplayer_worker.workspace.video_storage_io import StorageError
 from shadowplayer_worker.app.native_video_storage import NativeVideoStorage
 from shadowplayer_worker.learning.video_learning import FeatureEvidence, Frame, VideoModel
 from shadowplayer_worker.workspace.video_registry import VideoUseLeases
@@ -96,6 +99,13 @@ _MESSAGES["export_uncertain"] = (
     "無法核實匯出結果。再次嘗試前請先檢查目的檔。",
     "無法核實匯出結果。再次嘗試前請先檢查目的檔案。",
     "无法核实导出结果。再次尝试前请先检查目标文件。",
+)
+_MESSAGES["save_uncertain"] = (
+    "The save could not be verified. Check the workspace before adding files again.",
+    "The save could not be verified. Check the workspace before adding files again.",
+    "無法核實儲存結果。再次新增檔案前請先檢查工作區。",
+    "無法核實儲存結果。再次新增檔案前請先檢查工作區。",
+    "无法核实保存结果。再次添加文件前请先检查工作区。",
 )
 _MESSAGES["busy"] = ("The decoder is still using this source. Wait for it to stop.",
                      "The decoder is still using this source. Wait for it to stop.",
@@ -323,7 +333,7 @@ class NativeVideo:
     descriptor is not permission to read a different clip or region.
     """
     def __init__(self, *, clock=monotonic, storage=None):
-        # Injection is for isolated tests. Production always uses verified storage.
+        # Production storage issues the proof required by bind_checked_batch.
         self._storage = storage if storage is not None else NativeVideoStorage(use_leases=VideoUseLeases())
         self._storage_pending = None
         self._uses = {}
@@ -813,7 +823,7 @@ class NativeVideo:
                     payload["trusted_sha256"] = pending[5]["sha256"]
         if self._pending and self._pending[1] != action and not keep_pending:
             self._pending = None
-        if (action in ("leave", "select-clip", "add-clip", "add-mask", "remove-mask", "relink")
+        if (action in ("leave", "select-clip", "add-clip", "add-clips", "add-mask", "remove-mask", "relink")
                 or action in ("reload", "merge") and not payload):
             self._revoke()
         query = _text(edits.get("catalog_query", self._catalog_query), 128)
@@ -994,20 +1004,50 @@ class NativeVideo:
                         extra["preview_job"] = json.loads(_canonical(descriptor))
                         extra["preview_at_ms"] = min(clip["end"] - 1, clip["start"]
                             + int(position * (clip["end"] - clip["start"])))
-                elif action == "add-clip":
-                    p = _fields(payload, "clip_sha256")
-                    path = _display_path(edits.get("video_path", ""))
-                    _need(path and len(state["clips"]) < 256)
+                elif action in ("add-clip", "add-clips"):
+                    _need(value == "")
                     start, end = _time(edits.get("clip_start", "")), _time(edits.get("clip_end", ""))
                     _media_range(start, end)
-                    state["clips"].append({"id": _new_id(), "sha256": _sha(p["clip_sha256"]), "path": path,
-                                           "start": start, "end": end, "masks": [], "area": None})
-                    save()
-                    self._selected["clip"] = len(state["clips"]) - 1
-                    clip = current()
-                    bound = self._storage.bind_source(repository, game, clip["id"], clip["path"], clip["sha256"])
-                    if bound["status"] != "ok":
-                        self._status = "unbound"
+                    single = action == "add-clip"
+                    if single:
+                        p = _fields(payload, "clip_sha256")
+                        batch = {"clips": [{"path": edits.get("video_path", ""), "clip_sha256": p["clip_sha256"]}]}
+                    else:
+                        batch = _fields(payload, "clips")
+                        _need("video_path" not in edits)
+                    # Hold the exact newly selected sources through the single write.
+                    attempted = False
+                    try:
+                        with self._storage.checked_batch(batch, repository=repository, game=game,
+                                expected_revision=revision, start_ms=start, end_ms=end,
+                                existing=state["clips"], single=single) as checked:
+                            _need(len(checked) == len(batch["clips"]))
+                            rows = []
+                            for file, request in zip(checked, batch["clips"]):
+                                _need(file.digest == _sha(request["clip_sha256"]))
+                                rows.append({"id": _new_id(), "sha256": file.digest, "path": _display_path(file.path),
+                                             "start": start, "end": end, "masks": [], "area": None})
+                            first = len(state["clips"])
+                            with self._storage.bind_checked_batch(repository, game, revision, rows, checked):
+                                state["clips"].extend(rows)
+                                _state(state)
+                                attempted = True
+                                save()
+                    except Exception as exc:
+                        if not attempted:
+                            if isinstance(exc, StorageError):
+                                code = ("busy" if exc.code == "source_in_use" else
+                                        "invalid" if exc.code == "invalid_binding" else "changed")
+                                raise ValueError(code) from None
+                            raise
+                        # A write may have committed. Never retry or bind this batch.
+                        self._storage.revoke()
+                        self._status = "save_uncertain"
+                        _, committed = repository.read(game, "video")
+                        state = _state(json.loads(_canonical(committed)) if committed is not None else _empty())
+                        self._selected["clip"] = -1
+                    else:
+                        self._selected["clip"] = first
                 elif action == "review-area":
                     clip = current()
                     _media_range(clip["start"], clip["end"])

@@ -5,6 +5,7 @@
 //! OpenAI-Codex_WorkspaceFormsN
 //! OpenAI-Codex_WorkspaceStatus
 //! OpenAI-Codex_WorkspaceControlsO
+//! OpenAI-Codex_BatchShell52
 
 use crate::{messages::tr, worker::Worker, Desk, DeskWindow};
 use serde::Deserialize;
@@ -394,8 +395,13 @@ fn document_kind(s: &Snapshot) -> i32 {
 
 fn created_form_matches(previous: Option<&Snapshot>, next: &Snapshot, op: &str, value: &str) -> bool {
     let kind = match op { "new-json" => 1, "new-db" => 2, _ => return false };
-    next.changed && matches!(next.warning.as_deref(), None | Some("step_unavailable")) && document_kind(next) == kind
-        && next.file_name == value && previous.is_some_and(|old| same_root(old, next))
+    // A truncated list may still contain the explicitly opened new file.
+    // Require its actual indexed entry before acknowledging the form.
+    let selected = usize::try_from(next.file_index).ok()
+        .and_then(|index| next.files.get(index)).is_some_and(|name| name == &next.file_name);
+    next.changed && matches!(next.warning.as_deref(), None | Some("step_unavailable" | "file_list_truncated"))
+        && selected && document_kind(next) == kind && next.file_name == value
+        && previous.is_some_and(|old| same_root(old, next))
 }
 
 fn draft_target_allowed(snapshot: Option<&Snapshot>, record_dirty: bool) -> bool {
@@ -828,6 +834,22 @@ impl Workspace {
             self.prompt = None;
             desk.set_confirming(false);
         }
+    }
+
+    /// OpenAI-Codex_SourceCode03
+    /// Append a window drop only to the currently authorized video draft.
+    pub fn append_video_drop(&mut self, ui: &DeskWindow, path: &Path) -> bool {
+        let desk = ui.global::<Desk>();
+        if desk.get_page() != 5 || desk.get_confirming() || self.pending.is_some()
+            || self.prompt.is_some() || self.worker.busy() || self.dirty()
+            || self.record_draft_active || self.recovery_active || desk.get_record_dirty() {
+            return false;
+        }
+        let scope = self.snapshot.as_ref().filter(|s| self.session_valid && s.root_index >= 0
+            && s.root_index == desk.get_root_index()
+            && s.workspace_path == desk.get_workspace_path().as_str())
+            .map(|s| (s.workspace_path.as_str(), s.root_token.as_str()));
+        self.studio.append_video_drop(ui, scope, path)
     }
 
     /// Shell calls this before leaving a page. An already submitted copy still
@@ -2200,6 +2222,16 @@ mod tests {
         assert!(!draft_target_allowed(Some(&next), true));
         next.warning = Some("step_unavailable".into());
         assert!(created_form_matches(Some(&old), &next, "new-json", "data.JsOnL"));
+        next.warning = Some("file_list_truncated".into());
+        assert!(created_form_matches(Some(&old), &next, "new-json", "data.JsOnL"));
+        next.file_index = 1;
+        assert!(!created_form_matches(Some(&old), &next, "new-json", "data.JsOnL"));
+        next.file_index = 0;
+        next.files[0] = "other.jsonl".into();
+        assert!(!created_form_matches(Some(&old), &next, "new-json", "data.JsOnL"));
+        next.files[0] = next.file_name.clone();
+        next.warning = Some("scan_failed".into());
+        assert!(!created_form_matches(Some(&old), &next, "new-json", "data.JsOnL"));
         next.warning = Some("open_failed".into());
         assert!(!created_form_matches(Some(&old), &next, "new-json", "data.JsOnL"));
         next.warning = None;

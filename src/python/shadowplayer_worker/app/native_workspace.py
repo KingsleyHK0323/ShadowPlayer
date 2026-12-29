@@ -340,11 +340,44 @@ class NativeWorkspace:
             return self._database.path
         return None
 
+    def _retain_open_file(self, root, size):
+        """Keep a verified open document visible when the bounded scan truncates."""
+        opened = self._document if self._document is not None else self._database
+        if opened is None or opened.root != root:
+            return
+        try:
+            self._root()
+            relative = opened.path.relative_to(root).as_posix()
+            if relative in self._files:
+                return
+            path = workspace.resolve_in_root(root, relative)
+            _require(path == opened.path)
+            suffix = path.suffix.casefold()
+            if self._document is not None:
+                _require(suffix in {".json", ".jsonl"})
+                verified = workspace.open_document(root, path)
+            else:
+                _require(suffix == ".sqlite3")
+                verified = store.open_database(root, path)
+            _require(verified.path == path and verified.snapshot == opened.snapshot)
+            self._root()
+            cost = _json_size(relative) + 1
+            if cost + 2 > _FILE_LIST_JSON_LIMIT:
+                return
+            while self._files and size + cost > _FILE_LIST_JSON_LIMIT:
+                size -= _json_size(self._files.pop()) + 1
+            if size + cost <= _FILE_LIST_JSON_LIMIT:
+                self._files.append(relative)
+        except (OSError, ValueError, RuntimeError):
+            # An unverified or replaced file must never be added to the listing.
+            return
+
     def _refresh(self):
         root = self._root()
         self._files = []
         self._folders = []
         self._restore_target = None
+        files_truncated = False
         try:
             listing = workspace.scan_workspace(root)
             entries = workspace.sort_entries(listing.entries)
@@ -369,16 +402,21 @@ class NativeWorkspace:
                     continue
                 cost = _json_size(entry.relative) + 1
                 if size + cost > _FILE_LIST_JSON_LIMIT:
+                    files_truncated = True
                     self._warning = "file_list_truncated"
                     break
                 self._files.append(entry.relative)
                 size += cost
             if listing.truncated:
+                files_truncated = True
                 self._warning = "file_list_truncated"
         except (OSError, ValueError):
             self._files = []
             self._folders = []
             self._warning = "scan_failed"
+        else:
+            if files_truncated:
+                self._retain_open_file(root, size)
         try:
             removed = workspace.list_recoverable_deletions(root)
             if removed:
@@ -765,16 +803,15 @@ class NativeWorkspace:
             raise
 
     def handle(self, op: str, params: dict) -> dict:
-        # A record ticket survives only its immediately following save/cancel.
-        if not (type(op) is str and op == "workspace_studio" and type(params) is dict
-                and params.get("action") in ("records-save", "records-cancel")):
-            self.revoke_record_preview()
+        # OpenAI-Codex_WorkspaceFixR: Studio routes revoke their own previews.
+        # Every other request revokes transient authority before validation.
         previous_transfer, self._transfer = self._transfer, None
+        if type(op) is not str or op not in {"workspace_studio", "workspace_knowledge", "workspace_video"}:
+            if self._studio is not None:
+                self._studio.revoke()
         _require(not self._closed and type(op) is str and op.startswith("workspace_"))
         if op in {"workspace_studio", "workspace_knowledge", "workspace_video"}:
             return self._studio_handle(op, params)
-        if self._studio is not None:
-            self._studio.revoke()
         action = op[len("workspace_"):]
         _require(action in _OPS and type(params) is dict and set(params) == {"value", "confirmed"})
         value, confirmed = params["value"], params["confirmed"]
@@ -949,3 +986,5 @@ class NativeWorkspace:
 # OpenAI-Codex_RootSession
 # OpenAI-Codex_StudioHost56
 # OpenAI-Codex_LegacyRecordsHost
+
+# OpenAI-Codex_WorkspaceFixR

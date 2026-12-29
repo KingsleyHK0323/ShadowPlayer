@@ -1,5 +1,7 @@
 //! Local video host. The shared engine owns evidence and persistence.
 //! OpenAI-Codex_VideoHost52
+//! OpenAI-Codex_BatchHost52
+//! OpenAI-Codex_BatchPath
 //!
 //! Decoder frames are provisional until the source digest has been checked again.
 //! Only a finished, bounded batch is handed to the evidence service.
@@ -12,6 +14,8 @@ mod video_decoder;
 mod view;
 #[path = "studio_video_reduce.rs"]
 mod reduce;
+#[path = "studio_video_batch.rs"]
+mod batch;
 
 use crate::{Desk, DeskWindow, Studio};
 use crate::worker::Worker;
@@ -144,6 +148,86 @@ fn same_draft(base: &Edits, current: &Edits) -> bool {
     *base == comparable
 }
 
+fn mask_pending(e: &Edits) -> bool {
+    [&e.mask_left, &e.mask_top, &e.mask_right, &e.mask_bottom].iter().any(|v| !v.is_empty())
+}
+
+fn mask_notice(ui: &DeskWindow) {
+    ui.global::<Studio>().set_v_status(crate::messages::tr(ui.global::<Desk>().get_lang(),
+        "Add the mask or clear its fields before reviewing, seeking, predicting or analyzing.",
+        "Add the mask or clear its fields before reviewing, seeking, predicting or analysing.",
+        "審閱、移動時間軸、預測或分析前，請先新增遮罩或清空遮罩欄。",
+        "檢視、移動時間軸、預測或分析前，請先新增遮罩或清空遮罩欄。",
+        "查看、移动时间轴、预测或分析前，请先添加遮罩或清空遮罩栏。"));
+}
+
+fn batch_notice(ui: &DeskWindow, error: batch::BatchError) {
+    use batch::BatchError::*;
+    let lang = ui.global::<Desk>().get_lang();
+    let message = match error {
+        Interval => { interval_error(ui); return; }
+        Count => crate::messages::tr(lang, "Enter 2 to 16 video paths, one per line.",
+            "Enter 2 to 16 video paths, one per line.", "請輸入 2 至 16 個影片路徑，每行一個。",
+            "請輸入 2 至 16 個影片路徑，每行一個。", "请输入 2 至 16 个视频路径，每行一个。"),
+        Draft | Path | DuplicatePath => crate::messages::tr(lang,
+            "Use distinct local video file paths only. Check the path format and list length.",
+            "Use distinct local video file paths only. Check the path format and list length.",
+            "只可輸入不重複的本機影片檔案路徑。請檢查格式及清單長度。",
+            "只可輸入不重複的本機影片檔案路徑。請檢查格式及清單長度。",
+            "仅可输入不重复的本地视频文件路径。请检查格式和清单长度。"),
+        Capacity => crate::messages::tr(lang, "The batch would exceed the 256-clip limit.",
+            "The batch would exceed the 256-clip limit.", "此批次會超過 256 個片段的上限。",
+            "此批次會超過 256 個片段的上限。", "此批次会超过 256 个片段的上限。"),
+        Cancelled => crate::messages::tr(lang, "Batch validation cancelled. No files were added.",
+            "Batch validation cancelled. No files were added.", "已取消批次驗證，未新增檔案。",
+            "已取消批次驗證，未新增檔案。", "已取消批次验证，未添加文件。"),
+        Timeout | Fingerprint | Unavailable => crate::messages::tr(lang,
+            "The batch could not be verified. Check the local files before trying again.",
+            "The batch could not be verified. Check the local files before trying again.",
+            "無法驗證批次。重試前請檢查本機檔案。", "無法驗證批次。重試前請檢查本機檔案。",
+            "无法验证批次。重试前请检查本地文件。"),
+    };
+    ui.global::<Studio>().set_v_status(message);
+}
+
+fn batch_draft(ui: &DeskWindow) -> String {
+    ui.global::<Studio>().get_v_batch_paths().to_string()
+}
+
+fn batch_rows(v: &View) -> Vec<(String, String, String)> {
+    v.storage_items.iter().map(|r| (r.title.clone(), r.path.clone(), r.clip_sha256.clone())).collect()
+}
+
+// Compare only path spelling as supplied by the local platform. The service
+// verifies file identities and digests again while holding the files open.
+fn same_batch_path(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    { a.replace('\\', "/").to_lowercase() == b.replace('\\', "/").to_lowercase() }
+    #[cfg(not(windows))]
+    { a == b }
+}
+
+fn batch_output_matches(plan: &batch::BatchPlan, out: &batch::BatchOutput) -> bool {
+    out.start_ms == plan.start_ms() && out.end_ms == plan.end_ms()
+        && out.clips.len() == plan.paths().len()
+        && out.clips.iter().zip(plan.paths()).all(|(c, p)|
+            p.to_str().is_some_and(|path| same_batch_path(path, &c.path)) && view::hex(&c.clip_sha256, 64))
+}
+
+fn batch_ack(c: &BatchCommit, v: &View) -> bool {
+    let n = c.prior.len();
+    v.status_code == view::StatusCode::Saved && (2..=16).contains(&c.output.clips.len())
+        && n.checked_add(c.output.clips.len()) == Some(v.storage_items.len())
+        && batch_rows(v).get(..n) == Some(c.prior.as_slice())
+        && c.output.clips.iter().enumerate().all(|(i, clip)| {
+            let Some(row) = v.storage_items.get(n + i) else { return false; };
+            let Some(item) = v.clips.get(n + i) else { return false; };
+            same_batch_path(&row.path, &clip.path) && row.clip_sha256 == clip.clip_sha256
+                && milliseconds(&item.start) == Some(c.output.start_ms)
+                && milliseconds(&item.end) == Some(c.output.end_ms)
+        })
+}
+
 fn revoked_status(code: view::StatusCode) -> bool {
     matches!(code, view::StatusCode::Invalid | view::StatusCode::Changed | view::StatusCode::Expired
         | view::StatusCode::Unbound | view::StatusCode::SourceRequired
@@ -177,8 +261,19 @@ fn local_path(s: &str) -> Option<PathBuf> {
         || s.contains('*') || s.contains('?') || s.contains('\0') { return None; }
     Some(p.to_path_buf())
 }
+// Video sources use the same lexical policy as batch inputs. Exports retain
+// the separate general path validator and never pass through this function.
+fn local_video_path(s: &str) -> Option<PathBuf> {
+    crate::worker::batch_video_path_key(s)?;
+    local_path(s)
+}
+fn video_tools_root(executable: &Path) -> Option<PathBuf> {
+    if !executable.is_absolute() { return None; }
+    Some(executable.parent()?.join("VideoTools"))
+}
+
 fn tools() -> Option<VerifiedTools> {
-    let root = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let root = video_tools_root(&std::env::current_exe().ok()?)?;
     Some(VerifiedTools { install_root: root,
         ffmpeg_sha256: digest(option_env!("SHADOWPLAYER_FFMPEG_SHA256")?)?,
         ffprobe_sha256: digest(option_env!("SHADOWPLAYER_FFPROBE_SHA256")?)? })
@@ -190,10 +285,18 @@ struct Fingerprint {
     thread: JoinHandle<Result<[u8; 32], &'static str>>, context: Context, epoch: u64,
     edits: Edits, purpose: Purpose, path: String, clip: Option<(String, String)>,
 }
+struct BatchWork {
+    job: batch::BatchJob, plan: batch::BatchPlan, context: Context, epoch: u64,
+    edits: Edits, draft: String, prior: Vec<(String, String, String)>, cancelled: bool,
+}
+struct BatchCommit {
+    draft: String, output: batch::BatchOutput, prior: Vec<(String, String, String)>,
+}
 struct Pending {
     id: u64, context: Context, epoch: u64, action: String, value: String, edits: Edits,
     write: bool, fingerprint: Option<(Purpose, String, String, String)>, job: Option<Job>,
     confirmation: Option<String>, storage_review: Option<StorageReview>, release: bool,
+    batch: Option<BatchCommit>,
 }
 #[derive(Clone, PartialEq, Eq)]
 struct StorageReview { kind: String, clip: String, path: String, digest: String, index: usize, stage: u8, token: String }
@@ -228,12 +331,13 @@ pub(super) struct VideoHost {
     seek: Option<Seek>, paused: bool,
     last_frame: Option<(Job, FrameFeature, Edits)>, links: [Option<(String, String, usize)>; 3],
     needs_enter: bool, last_lang: Option<i32>, trust_path: Option<String>,
+    batch: Option<BatchWork>, completed_batch: Option<(Context, String)>,
 }
 
 impl VideoHost {
     pub(super) fn busy(&self) -> bool {
         self.needs_enter || self.revoke_needed || !self.releases.is_empty() || self.pending.is_some()
-            || self.fingerprint.is_some() || self.decode.is_some() || !self.retiring.is_empty()
+            || self.fingerprint.is_some() || self.batch.is_some() || self.decode.is_some() || !self.retiring.is_empty()
     }
     pub(super) fn write_pending(&self) -> bool { self.pending.as_ref().is_some_and(|p| p.write) }
     pub(super) fn dirty(&self) -> bool { self.dirty }
@@ -251,6 +355,7 @@ impl VideoHost {
     }
 
     fn fail_closed(&mut self, ui: &DeskWindow) {
+        self.cancel_batch();
         // A revoked service must not receive cancellation or cleanup retries.
         if let Some(d) = self.decode.take() {
             d.decoder.cancel();
@@ -277,6 +382,107 @@ impl VideoHost {
         }
     }
 
+    fn cancel_batch(&mut self) {
+        if let Some(work) = self.batch.as_mut() {
+            work.cancelled = true;
+            work.job.cancel();
+        }
+    }
+
+    fn begin_batch(&mut self, ui: &DeskWindow) {
+        let Some(context) = self.context.clone() else { return; };
+        let Some(v) = self.view.as_ref().filter(|v| v.can_edit && !v.busy) else {
+            Self::error(ui); return;
+        };
+        let edits = Edits::read(ui);
+        let draft = batch_draft(ui);
+        let existing: Vec<&str> = v.clips.iter().map(|c| c.path.as_str()).collect();
+        let plan = match batch::validate_batch(&draft, &edits.clip_start, &edits.clip_end, &existing) {
+            Ok(plan) => plan,
+            Err(error) => { batch_notice(ui, error); return; }
+        };
+        let prior = batch_rows(v);
+        let job = match batch::BatchJob::start(plan.clone()) {
+            Ok(job) => job,
+            Err(error) => { batch_notice(ui, error); return; }
+        };
+        self.batch = Some(BatchWork { job, plan, context, epoch: self.epoch, edits, draft, prior, cancelled: false });
+    }
+
+    fn poll_batch(&mut self, ui: &DeskWindow, worker: &mut Worker, active: Option<&Context>) {
+        let result = self.batch.as_mut().and_then(|work| work.job.poll());
+        let Some(result) = result else { return; };
+        let work = self.batch.take().unwrap();
+        let current = !work.cancelled && work.epoch == self.epoch
+            && self.context.as_ref() == Some(&work.context) && active == Some(&work.context)
+            && work.edits == Edits::read(ui) && work.draft == batch_draft(ui)
+            && self.view.as_ref().is_some_and(|v| v.can_edit && !v.busy && batch_rows(v) == work.prior);
+        if !current { return; }
+        let output = match result {
+            Ok(output) if batch_output_matches(&work.plan, &output) => output,
+            Ok(_) => { Self::error(ui); return; }
+            Err(error) => { batch_notice(ui, error); return; }
+        };
+        if self.busy() || worker.busy() || self.review.is_some() || self.faulted {
+            Self::error(ui); return;
+        }
+        let clips: Vec<Value> = output.clips.iter().map(|c|
+            json!({"path":c.path, "clip_sha256":c.clip_sha256})).collect();
+        if !self.submit(ui, worker, "add-clips", "", json!({"clips":clips}), true, None, None) {
+            Self::error(ui); return;
+        }
+        // Submission is the write boundary. Never cancel or submit it again.
+        if let Some(p) = self.pending.as_mut() {
+            p.batch = Some(BatchCommit { draft: work.draft, output, prior: work.prior });
+        }
+        self.grant = None; self.bound.clear(); self.last_frame = None;
+        Self::clear_preview(ui);
+    }
+
+    fn finish_batch(&mut self, ui: &DeskWindow, p: &Pending, v: &View) {
+        let Some(commit) = p.batch.as_ref() else { return; };
+        if batch_draft(ui) == commit.draft { ui.global::<Studio>().set_v_batch_paths("".into()); }
+        // Bind only the exact newly selected rows, never previously stored paths.
+        self.grant = None; self.bound.clear();
+        let offset = commit.prior.len();
+        for (i, clip) in commit.output.clips.iter().enumerate() {
+            if let Some(row) = v.storage_items.get(offset + i) {
+                self.bound.push(Grant { context: p.context.clone(), clip: row.title.clone(),
+                    digest: clip.clip_sha256.clone(), path: row.path.clone() });
+            }
+        }
+        if let Some((clip, row)) = v.selected() {
+            if let Some(g) = self.bound.iter().find(|g| g.clip == row.title && g.path == clip.path) {
+                let s = ui.global::<Studio>();
+                if p.edits.video_path.is_empty() && Edits::read(ui).video_path.is_empty() {
+                    s.set_v_video_path(clip.path.as_str().into());
+                    if let Some(base) = self.baseline.as_mut().filter(|b| b.video_path.is_empty()) {
+                        base.video_path.clone_from(&clip.path);
+                    }
+                }
+                if Edits::read(ui).video_path == clip.path { self.grant = Some(g.clone()); }
+            }
+        }
+    }
+
+    fn render_batch(&self, ui: &DeskWindow) {
+        let s = ui.global::<Studio>();
+        let draft = batch_draft(ui);
+        let count = if draft.len() <= 65_536 && !draft.is_empty() {
+            draft.split_terminator('\n').count()
+        } else { 0 };
+        let checking = self.batch.is_some() || self.pending.as_ref().is_some_and(|p| p.action == "add-clips");
+        s.set_v_batch_count(i32::try_from(count).unwrap_or(0));
+        s.set_v_batch_checking(checking);
+        s.set_v_batch_can_cancel(self.batch.as_ref().is_some_and(|w| !w.cancelled));
+        let summary = if count == 0 { "".into() } else {
+            let label = crate::messages::tr(ui.global::<Desk>().get_lang(), "paths in the batch", "paths in the batch",
+                "個批次路徑", "個批次路徑", "个批次路径");
+            format!("{count} {label}").into()
+        };
+        s.set_v_batch_summary(summary);
+    }
+
     fn error(ui: &DeskWindow) {
         let s = ui.global::<Studio>();
         s.set_v_status(crate::messages::tr(ui.global::<Desk>().get_lang(), "The video operation could not be verified. Review the selection again.",
@@ -295,7 +501,13 @@ impl VideoHost {
         s.set_v_can_edit(false); s.set_v_can_analyze(false); s.set_v_can_review(false);
         s.set_v_can_configure(false); s.set_v_can_transfer(false); s.set_v_can_relink(false);
         let lang = ui.global::<Desk>().get_lang();
-        s.set_v_status(if p.action == "export" {
+        s.set_v_status(if matches!(p.action.as_str(), "add-clip" | "add-clips") {
+            crate::messages::tr(lang, "The save could not be verified. Check the workspace before adding files again.",
+                "The save could not be verified. Check the workspace before adding files again.",
+                "無法核實儲存結果。再次新增檔案前請先檢查工作區。",
+                "無法核實儲存結果。再次新增檔案前請先檢查工作區。",
+                "无法核实保存结果。再次添加文件前请先检查工作区。")
+        } else if p.action == "export" {
             crate::messages::tr(lang, "Export outcome is unknown. Check the destination before restarting the app.",
                 "Export outcome is unknown. Check the destination before restarting the app.",
                 "匯出結果不明。重新啟動程式前請先檢查目的檔案。", "匯出結果不明。重新啟動程式前請先檢查目的檔案。",
@@ -340,6 +552,9 @@ impl VideoHost {
             index, stage, token:token.into() })
     }
     fn write_ack(p: &Pending, v: &View) -> bool {
+        if p.action == "add-clips" {
+            return p.batch.as_ref().is_some_and(|c| batch_ack(c, v));
+        }
         if let Some(old) = &p.storage_review {
             if old.kind == "review-delete" && old.stage == 1 {
                 return v.status_code == view::StatusCode::Confirm
@@ -366,13 +581,15 @@ impl VideoHost {
         let Some(base) = self.baseline.as_mut() else { return; };
         let e = &p.edits;
         match p.action.as_str() {
+            "add-clips" => {
+                base.clip_start.clone_from(&e.clip_start); base.clip_end.clone_from(&e.clip_end);
+            }
             "add-clip" => {
                 base.video_path.clone_from(&e.video_path);
                 base.clip_start.clone_from(&e.clip_start); base.clip_end.clone_from(&e.clip_end);
             }
             "add-mask" => {
-                base.mask_left.clone_from(&e.mask_left); base.mask_top.clone_from(&e.mask_top);
-                base.mask_right.clone_from(&e.mask_right); base.mask_bottom.clone_from(&e.mask_bottom);
+                base.mask_left.clear(); base.mask_top.clear(); base.mask_right.clear(); base.mask_bottom.clear();
             }
             "save-annotation" => {
                 base.annotation_time.clone_from(&e.annotation_time);
@@ -398,6 +615,18 @@ impl VideoHost {
             _ => {}
         }
     }
+    fn finish_mask(&mut self, ui: &DeskWindow, p: &Pending) {
+        if p.action != "add-mask" { return; }
+        let current = Edits::read(ui);
+        let e = &p.edits;
+        if current.mask_left == e.mask_left && current.mask_top == e.mask_top
+            && current.mask_right == e.mask_right && current.mask_bottom == e.mask_bottom {
+            let s = ui.global::<Studio>();
+            s.set_v_mask_left("".into()); s.set_v_mask_top("".into());
+            s.set_v_mask_right("".into()); s.set_v_mask_bottom("".into());
+        }
+    }
+
     fn release(&mut self, context: Context, edits: Edits, action: &'static str, value: String) {
         if self.revoke_needed || self.faulted { return; }
         if matches!(action, "cancel-job" | "finish-preview") && !view::hex(&value, 32) {
@@ -438,6 +667,7 @@ impl VideoHost {
 
     /// Drop only review authority. Submitted writes and active decoding continue.
     pub(super) fn focus_lost(&mut self, ui: &DeskWindow) {
+        self.cancel_batch();
         self.invalidate_pending_review();
         if let Some(r) = self.review.take() {
             self.release(r.context, r.edits, "cancel-review", r.token);
@@ -463,6 +693,7 @@ impl VideoHost {
     pub(super) fn reset(&mut self, ui: &DeskWindow) {
         self.epoch = self.epoch.wrapping_add(1);
         if let Some(r) = self.review.take() { self.release(r.context, r.edits, "cancel-review", r.token); }
+        self.cancel_batch();
         self.retire();
         if !self.faulted && !self.revoke_needed {
             if let Some(ctx) = self.context.clone() {
@@ -475,6 +706,8 @@ impl VideoHost {
         self.last_lang = None; self.trust_path = None; self.needs_enter = false;
         self.clear_review(ui); Self::clear_preview(ui);
         let s = ui.global::<Studio>();
+        s.set_v_batch_count(0); s.set_v_batch_summary("".into());
+        s.set_v_batch_checking(false); s.set_v_batch_can_cancel(false);
         s.set_v_verified(false); s.set_v_game_selected(false); s.set_v_region_authorized(false);
         s.set_v_trust_import(false); s.set_v_can_predict(false); s.set_v_prediction_current(false);
         s.set_v_can_compose(false); s.set_v_binding_index(-1); s.set_v_object_index(-1); s.set_v_card_index(-1);
@@ -503,11 +736,16 @@ impl VideoHost {
             if action == "save-annotation" { wire.annotation_value = text; }
             else { wire.configuration_value = text; }
         }
+        let Ok(mut wire) = serde_json::to_value(wire) else { return false; };
+        // Batch requests contain only explicitly selected paths in the payload.
+        if action == "add-clips" {
+            if let Some(fields) = wire.as_object_mut() { fields.remove("video_path"); }
+        }
         let params = json!({"action":action, "value":value, "edits":wire,
             "language":view::language(ui), "game_id":context.game, "payload":payload});
         let Ok(id) = worker.submit("workspace_video", params) else { Self::error(ui); return false; };
         self.pending = Some(Pending { id, context, epoch:self.epoch, action:action.into(),
-            value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false });
+            value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false, batch:None });
         true
     }
 
@@ -584,7 +822,7 @@ impl VideoHost {
                 (edits.transfer_path.clone(), Some((row.title.clone(), row.clip_sha256.clone())))
             }
         };
-        let Some(file) = local_path(&path) else { Self::error(ui); return false; };
+        let Some(file) = local_video_path(&path) else { Self::error(ui); return false; };
         let Ok(handle) = thread::Builder::new().name("video-fingerprint".into()).spawn(move ||
             video_decoder::fingerprint_source(&file, Duration::from_secs(20))) else {
                 Self::error(ui); return false;
@@ -600,7 +838,7 @@ impl VideoHost {
         let edits = Edits::read(ui);
         if !job.valid(&context, grant, &edits, v) { return false; }
         let (Some(tools), Some(file), Some(expected)) =
-            (tools(), local_path(&grant.path), digest(&grant.digest)) else { return false; };
+            (tools(), local_video_path(&grant.path), digest(&grant.digest)) else { return false; };
         let Some((start, end)) = supported_interval(&edits.clip_start, &edits.clip_end) else { return false; };
         let (from, to) = if let Some(from) = preview {
             if from < start || from >= end { return false; }
@@ -642,7 +880,7 @@ impl VideoHost {
                 let r = self.releases.pop_front().unwrap();
                 self.pending = Some(Pending { id, context:r.context, epoch:self.epoch, action:r.action.into(),
                     value:r.value, edits:r.edits, write:false, fingerprint:None, job:None,
-                    confirmation:None, storage_review:None, release:true });
+                    confirmation:None, storage_review:None, release:true, batch:None });
             }
             Err(_) => { self.revoke_needed = true; }
         }
@@ -699,6 +937,23 @@ impl VideoHost {
         }
         if current.is_none() || current != self.context { return true; }
         if self.faulted || self.revoke_needed { return true; }
+        if action == "batch-cancel" && value.is_empty() {
+            // Only the pre-submission fingerprint can be cancelled.
+            self.cancel_batch();
+            return true;
+        }
+        if action == "draft-changed" {
+            let edits = Edits::read(ui);
+            if self.batch.as_ref().is_some_and(|w| w.edits != edits || w.draft != batch_draft(ui)) {
+                self.cancel_batch();
+            }
+            if mask_pending(&edits) {
+                self.last_frame = None; self.preview_result = None;
+                Self::clear_preview(ui); ui.global::<Studio>().set_v_prediction_current(false);
+            }
+            self.render_batch(ui);
+            return true;
+        }
         if action == "cancel-review" {
             if !self.busy() && self.review.as_ref().is_some_and(|r| r.token == value) {
                 self.clear_review(ui);
@@ -723,11 +978,16 @@ impl VideoHost {
             return true;
         }
         if self.busy() { return true; }
+        if matches!(action, "review-area" | "seek" | "predict" | "analyze") && mask_pending(&Edits::read(ui)) {
+            self.last_frame = None; Self::clear_preview(ui);
+            ui.global::<Studio>().set_v_prediction_current(false); mask_notice(ui); return true;
+        }
         if action == "discard-draft" {
             if self.dirty {
                 if let Some(r) = self.review.take() { self.release(r.context, r.edits, "cancel-review", r.token); }
                 self.grant = None; self.bound.clear(); self.last_frame = None; self.links = [None, None, None];
                 self.clear_review(ui); Self::clear_preview(ui); Edits::clear(ui);
+                ui.global::<Studio>().set_v_batch_paths("".into());
                 self.baseline = Some(Edits::read(ui)); self.dirty = false; self.needs_enter = true;
             }
             return true;
@@ -743,6 +1003,10 @@ impl VideoHost {
         }
         if action == "confirm-review" {
             let Some(r) = self.review.take() else { Self::error(ui); return true; };
+            if r.kind == "review-area" && mask_pending(&Edits::read(ui)) {
+                self.release(r.context, r.edits, "cancel-review", r.token);
+                self.clear_review(ui); mask_notice(ui); return true;
+            }
             if r.kind == "review-area" && supported_interval(&r.edits.clip_start, &r.edits.clip_end).is_none() {
                 self.release(r.context, r.edits, "cancel-review", r.token);
                 self.clear_review(ui); interval_error(ui); return true;
@@ -773,6 +1037,8 @@ impl VideoHost {
         }
         if self.review.is_some() { return true; }
         match action {
+            "batch-add" if value.is_empty() => { self.begin_batch(ui); }
+            "batch-clear" if value.is_empty() => { ui.global::<Studio>().set_v_batch_paths("".into()); }
             "add-clip" => { self.begin_fingerprint(ui, Purpose::Add); }
             "relink" => { self.begin_fingerprint(ui, Purpose::Relink); }
             "export" => {
@@ -1014,6 +1280,11 @@ impl VideoHost {
     pub(super) fn tick(&mut self, ui: &DeskWindow, worker: &mut Worker) {
         let active = Context::read(ui);
         if self.context.is_some() && self.context != active { self.reset(ui); }
+        if self.batch.as_ref().is_some_and(|w| w.epoch != self.epoch
+            || active.as_ref() != Some(&w.context) || w.edits != Edits::read(ui) || w.draft != batch_draft(ui)) {
+            self.cancel_batch();
+        }
+        self.poll_batch(ui, worker, active.as_ref());
         if self.revoke_needed && !self.faulted { self.fail_closed(ui); }
         let mut i = 0;
         while i < self.retiring.len() {
@@ -1051,7 +1322,14 @@ impl VideoHost {
                 let v = raw.and_then(View::parse);
                 let valid = p.epoch == self.epoch && self.context.as_ref() == Some(&p.context)
                     && active.as_ref() == Some(&p.context);
-                if self.revoke_needed && p.write {
+                if v.as_ref().is_some_and(|v| v.status_code == view::StatusCode::SaveUncertain) {
+                    // This status is meaningful only for the two add operations.
+                    // Even a malformed placement must never be treated as a success.
+                    if v.as_ref().is_some_and(|v| v.status_code.uncertain_save_for(&p.action)) && p.write {
+                        self.uncertain_write(ui, &p);
+                    } else { Self::error(ui); }
+                    self.revoke_needed = true;
+                } else if self.revoke_needed && p.write {
                     self.uncertain_write(ui, &p);
                 } else if v.as_ref().is_some_and(|v| revoked_status(v.status_code)
                     || (v.status_code == view::StatusCode::Busy && v.stop_jobs.is_empty())) {
@@ -1065,7 +1343,12 @@ impl VideoHost {
                     else if let Some(v) = v.as_ref() { self.observe_stops(v); }
                 } else if !valid {
                     self.abandon_reply(&p, v.as_ref());
-                    if p.write { self.uncertain_write(ui, &p); self.revoke_needed = true; }
+                    if let Some(c) = p.batch.as_ref().filter(|_| v.as_ref().is_some_and(|v| Self::write_ack(&p, v))) {
+                        // The old page is gone. Remember only enough to clear the
+                        // matching draft on return, without restoring any grant.
+                        self.completed_batch = Some((p.context.clone(), c.draft.clone()));
+                        self.revoke_needed = true;
+                    } else if p.write { self.uncertain_write(ui, &p); self.revoke_needed = true; }
                 } else if invalid_review {
                     match v.as_ref().map(|v| Self::late_review(&p, v)).unwrap_or(LateReview::Invalid) {
                         LateReview::Cancel => self.abandon_reply(&p, v.as_ref()),
@@ -1089,7 +1372,7 @@ impl VideoHost {
                     }
                 } else if let Some(v) = v {
                     let edits_match = p.edits == Edits::read(ui);
-                    if p.write && (!Self::write_ack(&p, &v) || !edits_match) {
+                    if p.write && (!Self::write_ack(&p, &v) || (!edits_match && p.action != "add-clips")) {
                         self.abandon_reply(&p, Some(&v)); self.uncertain_write(ui, &p); self.revoke_needed = true;
                     } else if !edits_match && !matches!(p.action.as_str(), "pause" | "resume" | "cancel-job" | "refresh") {
                         self.abandon_reply(&p, Some(&v)); self.retire(); self.last_frame = None;
@@ -1099,6 +1382,8 @@ impl VideoHost {
                             self.mark_committed(&p);
                         }
                         self.accept_view(ui, &v, &p);
+                        if p.action == "add-clips" { self.finish_batch(ui, &p, &v); }
+                        if p.action == "add-mask" { self.finish_mask(ui, &p); }
                         if p.storage_review.as_ref().is_some_and(|r|
                             matches!(r.kind.as_str(), "review-delete" | "review-unlink")
                             && !(r.kind == "review-delete" && r.stage == 1)) {
@@ -1246,7 +1531,16 @@ impl VideoHost {
         }
         if self.context.is_some() && self.context == active {
             let s = ui.global::<Studio>();
-            if let Some(base) = &self.baseline { self.dirty = !same_draft(base, &Edits::read(ui)); }
+            if let Some((ctx, draft)) = self.completed_batch.as_ref() {
+                if self.context.as_ref() == Some(ctx) && batch_draft(ui) == *draft {
+                    s.set_v_batch_paths("".into());
+                    self.completed_batch = None;
+                }
+            }
+            self.render_batch(ui);
+            if let Some(base) = &self.baseline {
+                self.dirty = !same_draft(base, &Edits::read(ui)) || !batch_draft(ui).is_empty();
+            }
             s.set_v_busy(self.busy()); s.set_v_paused(self.paused);
             s.set_v_can_pause(self.decode.as_ref().is_some_and(|d| d.sampler.is_some()) && !self.paused && self.pending.is_none());
             s.set_v_can_resume(self.decode.as_ref().is_some_and(|d| d.sampler.is_some()) && self.paused && self.pending.is_none());
@@ -1254,7 +1548,8 @@ impl VideoHost {
             let busy = self.busy();
             if let Some(v) = &self.view {
                 s.set_v_can_edit(v.can_edit && !busy);
-                s.set_v_can_analyze(v.can_analyze && self.grant.is_some() && tools().is_some() && !busy);
+                s.set_v_can_analyze(v.can_analyze && self.grant.is_some() && tools().is_some()
+                    && !busy && !mask_pending(&Edits::read(ui)));
                 s.set_v_can_review(v.can_review && !busy); s.set_v_can_configure(v.can_configure && !busy);
                 s.set_v_can_transfer(v.can_transfer && !busy); s.set_v_can_relink(v.can_relink && !busy);
                 let known = usize::try_from(v.storage_index).ok().and_then(|i| v.storage_items.get(i))
@@ -1273,7 +1568,7 @@ impl VideoHost {
                 self.last_frame = None; Self::clear_preview(ui); s.set_v_prediction_current(false);
             }
             s.set_v_can_compose(!busy && self.links.iter().any(Option::is_some));
-            s.set_v_can_predict(!busy && self.last_frame.is_some() && self.grant.is_some());
+            s.set_v_can_predict(!busy && !mask_pending(&current) && self.last_frame.is_some() && self.grant.is_some());
             if !s.get_v_trust_import() { self.trust_path = None; }
             else if self.trust_path.as_ref().is_some_and(|p| *p != current.transfer_path) {
                 s.set_v_trust_import(false); self.trust_path = None;
@@ -1295,6 +1590,18 @@ impl VideoHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn video_paths_share_batch_policy_without_restricting_exports() {
+        let prefix = if cfg!(windows) { r"C:\clips\" } else { "/clips/" };
+        assert!(local_video_path(&format!("{prefix}normal.mp4")).is_some());
+        for name in ["secret.mp4", "auth.mp4", "a\u{200b}.mp4", "a\u{202e}.mp4"] {
+            assert!(local_video_path(&format!("{prefix}{name}")).is_none());
+        }
+        assert!(local_video_path(&format!("{prefix}result.spvideo")).is_none());
+        assert!(local_path(&format!("{prefix}result.spvideo")).is_some());
+    }
+
     fn storage_value(stage: u8, token: &str) -> Value {
         let clip = "a".repeat(32);
         let game = "b".repeat(32);
@@ -1372,7 +1679,7 @@ mod tests {
         Pending {
             id:7, context:Context { root:"/local".into(), index:0, game:"b".repeat(32) },
             epoch:0, action:action.into(), value:String::new(), edits:Edits::default(),
-            write, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false,
+            write, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None,
         }
     }
 
@@ -1430,7 +1737,7 @@ mod tests {
         host.pending = Some(Pending {
             id:1, context:Context { root:"/local".into(), index:0, game:"b".repeat(32) },
             epoch:0, action:"export".into(), value:String::new(), edits:Edits::default(),
-            write:true, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false,
+            write:true, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None,
         });
         assert!(!host.revoke_required());
         host.pending = None;
@@ -1486,6 +1793,83 @@ mod tests {
             ("0:00:60", "0:01:01"), ("+0", "1"), ("-1", "1"), ("０", "1"),
             ("0:00:01.", "0:00:02"), ("0:00:01.0001", "0:00:02"),
         ] { assert!(supported_interval(start, end).is_none()); }
+    }
+
+    #[test]
+    fn video_tools_are_always_beside_the_executable() {
+        #[cfg(windows)]
+        let (exe, expected) = (Path::new(r"C:\Apps\ShadowPlayer\ShadowPlayer.exe"),
+            Path::new(r"C:\Apps\ShadowPlayer\VideoTools"));
+        #[cfg(not(windows))]
+        let (exe, expected) = (Path::new("/opt/shadowplayer/ShadowPlayer"),
+            Path::new("/opt/shadowplayer/VideoTools"));
+        let root = video_tools_root(exe).unwrap();
+        assert_eq!(root, expected);
+        let suffix = if cfg!(windows) { ".exe" } else { "" };
+        assert_eq!(root.join(format!("ffmpeg{suffix}")), expected.join(format!("ffmpeg{suffix}")));
+        assert_eq!(root.join(format!("ffprobe{suffix}")), expected.join(format!("ffprobe{suffix}")));
+        assert!(video_tools_root(Path::new("relative/ShadowPlayer")).is_none());
+    }
+
+    #[test]
+    fn mask_drafts_are_detected_without_treating_whitespace_as_empty() {
+        let empty = Edits::default();
+        assert!(!mask_pending(&empty));
+        for i in 0..4 {
+            let mut e = empty.clone();
+            match i {
+                0 => e.mask_left = " ".into(),
+                1 => e.mask_top = "1".into(),
+                2 => e.mask_right = "2".into(),
+                _ => e.mask_bottom = "3".into(),
+            }
+            assert!(mask_pending(&e));
+        }
+    }
+
+    #[test]
+    fn batch_ack_requires_exact_append_and_never_accepts_uncertain() {
+        let mut base = storage_value(1, &"c".repeat(32));
+        base.as_object_mut().unwrap().remove("confirmation");
+        base["status_code"] = json!("saved");
+        base["review_stage"] = json!(0);
+        let prior = batch_rows(&View::parse(base.clone()).unwrap());
+        let clip = json!({"title":"Clip 2","path":"/local/next.mp4","start":"0","end":"1000","status":""});
+        let row = json!({"title":"d".repeat(32),"path":"/local/next.mp4","size":"42",
+            "references":"1","delete_token":"","clip_sha256":"f".repeat(64)});
+        let clip2 = json!({"title":"Clip 3","path":"/local/last.mp4","start":"0","end":"1000","status":""});
+        let row2 = json!({"title":"e".repeat(32),"path":"/local/last.mp4","size":"10",
+            "references":"1","delete_token":"","clip_sha256":"b".repeat(64)});
+        let c = BatchCommit {
+            draft: String::new(), prior,
+            output: batch::BatchOutput {
+                clips: vec![
+                    batch::BatchClip { path:"/local/next.mp4".into(), clip_sha256:"f".repeat(64) },
+                    batch::BatchClip { path:"/local/last.mp4".into(), clip_sha256:"b".repeat(64) },
+                ],
+                start_ms: 0, end_ms: 1000,
+            },
+        };
+        base["clips"].as_array_mut().unwrap().push(clip);
+        base["storage_items"].as_array_mut().unwrap().push(row);
+        base["clips"].as_array_mut().unwrap().push(clip2);
+        base["storage_items"].as_array_mut().unwrap().push(row2);
+        let v = View::parse(base.clone()).unwrap();
+        assert!(batch_ack(&c, &v));
+        let mut wrong = v.clone(); wrong.storage_items[0].title = "e".repeat(32);
+        assert!(!batch_ack(&c, &wrong));
+        let mut wrong = v.clone(); wrong.storage_items[1].clip_sha256 = "a".repeat(64);
+        assert!(!batch_ack(&c, &wrong));
+        let mut wrong = v.clone(); wrong.clips[1].end = "1001".into();
+        assert!(!batch_ack(&c, &wrong));
+        let mut wrong = v.clone(); wrong.status_code = view::StatusCode::SaveUncertain;
+        assert!(!batch_ack(&c, &wrong));
+        let mut p = pending_review("add-clips", true);
+        assert!(!VideoHost::write_ack(&p, &v));
+        p.batch = Some(c);
+        assert!(VideoHost::write_ack(&p, &v));
+        p.action = "add-clip".into(); p.batch = None;
+        assert!(!VideoHost::write_ack(&p, &wrong));
     }
 
     #[test]

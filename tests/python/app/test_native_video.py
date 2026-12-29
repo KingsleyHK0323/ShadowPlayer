@@ -1,6 +1,8 @@
 """Synthetic repository and authorized feature batches for video review.
 
 OpenAI-Codex_SourceCode02_Registry58
+OpenAI-Codex_VideoBatchSession
+OpenAI-Codex_VideoBatchSession_Proof
 """
 import copy
 from contextlib import contextmanager
@@ -10,6 +12,9 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+import struct
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
@@ -80,10 +85,49 @@ def frame(at, luma=30):
     return {"at_ms": at, "luma": [luma] * 64, "change_milli": 10, "dx": None, "dy": None}
 
 
+@contextmanager
+def fake_checked_batch(payload, *, start_ms, end_ms, existing, use_leases, single=False):
+    # The service fake isolates transactions; file validation has separate tests.
+    if (set(payload) != {"clips"} or type(payload["clips"]) is not list
+            or not (len(payload["clips"]) == 1 if single else 2 <= len(payload["clips"]) <= 16)
+            or len(existing) + len(payload["clips"]) > 256):
+        raise ValueError("invalid_batch")
+    clips = payload["clips"]
+    if any(type(c) is not dict or set(c) != {"path", "clip_sha256"}
+           or not c["path"] or len(c["clip_sha256"]) != 64 for c in clips):
+        raise ValueError("invalid_batch")
+    if len({c["path"] for c in clips}) != len(clips):
+        raise ValueError("invalid_batch")
+    yield tuple(SimpleNamespace(path=c["path"], digest=c["clip_sha256"]) for c in clips)
+
+
+def synthetic_avi(color=48):
+    # One uncompressed 1x1 BGR frame in a complete RIFF/AVI container.
+    def chunk(tag, data):
+        return tag + struct.pack("<I", len(data)) + data + (b"\0" if len(data) % 2 else b"")
+
+    def list_chunk(tag, data):
+        return chunk(b"LIST", tag + data)
+
+    main = struct.pack("<14I", 1_000_000, 4, 0, 0x10, 1, 0, 1, 4, 1, 1, 0, 0, 0, 0)
+    stream = struct.pack("<4s4sIHH8I4h", b"vids", b"DIB ", 0, 0, 0,
+                         0, 1, 1, 0, 1, 4, 0xFFFFFFFF, 0, 0, 0, 1, 1)
+    bitmap = struct.pack("<IiiHHIIiiII", 40, 1, 1, 1, 24, 0, 4, 0, 0, 0, 0)
+    headers = list_chunk(b"hdrl", chunk(b"avih", main) +
+                         list_chunk(b"strl", chunk(b"strh", stream) + chunk(b"strf", bitmap)))
+    frame_bytes = bytes((0, 0, color, 0))
+    movie = list_chunk(b"movi", chunk(b"00db", frame_bytes))
+    index = chunk(b"idx1", struct.pack("<4sIII", b"00db", 0x10, 4, len(frame_bytes)))
+    return chunk(b"RIFF", b"AVI " + headers + movie + index)
+
+
 class FakeStorage:
     """Isolate storage and decoder lifetimes; never touch real media."""
 
     def __init__(self):
+        from shadowplayer_worker.workspace.video_registry import VideoUseLeases
+        self._use_leases = VideoUseLeases()
+        self._proof = None
         self.bound = {}
         self.attested = []
         self.results = set()
@@ -111,6 +155,30 @@ class FakeStorage:
         self.results.discard(game)
         yield
         self.bound[key] = (path, sha256)
+
+    @contextmanager
+    def checked_batch(self, payload, *, repository, game, expected_revision, start_ms, end_ms, existing, single=False):
+        # This isolated fake issues a one-use proof like the storage owner.
+        with fake_checked_batch(payload, start_ms=start_ms, end_ms=end_ms, existing=existing,
+                                use_leases=self.use_leases, single=single) as checked:
+            self._proof = checked
+            try:
+                yield checked
+            finally:
+                self._proof = None
+
+    @contextmanager
+    def bind_checked_batch(self, repository, game, revision, rows, checked):
+        # Publish all bindings only after the caller's transaction succeeds.
+        if checked is not self._proof or any((game, row["id"]) in self.leases for row in rows):
+            raise ValueError("invalid_binding")
+        yield
+        self.bound.update({(game, row["id"]): (file.path, file.digest)
+                           for row, file in zip(rows, checked)})
+
+    @property
+    def use_leases(self):
+        return self._use_leases
 
     def bind_source(self, repository, game, clip, path, sha256):
         self.bound[game, clip] = (path, sha256)
@@ -191,6 +259,88 @@ class NativeVideoTests(unittest.TestCase):
         first = self.call("review-area", edits=AREA)
         token = first["confirmation"]["token"]
         return self.call("review-area", edits=AREA, payload={"confirm": token})
+
+    def test_batch_add_commits_once_without_restoring_authorization(self):
+        self.authorize()
+        before = self.repo.writes
+        clips = [{"path": "/private/one.mp4", "clip_sha256": SHA},
+                 {"path": "/private/two.mp4", "clip_sha256": SHA}]
+        view = self.call("add-clips", edits={"clip_start": "100", "clip_end": "900"},
+                         payload={"clips": clips})
+        self.assertEqual(view["status_code"], "saved")
+        self.assertEqual(self.repo.writes, before + 1)
+        rows = self.repo.read(GAME, "video")[1]["clips"]
+        self.assertEqual([r["path"] for r in rows[-2:]], [c["path"] for c in clips])
+        self.assertTrue(all(r["area"] is None and r["masks"] == [] for r in rows[-2:]))
+        self.assertTrue(all((GAME, r["id"]) in self.storage.bound for r in rows[-2:]))
+        self.assertFalse(view["region_authorized"])
+
+    def test_invalid_batch_never_writes_or_binds(self):
+        before = self.repo.writes
+        for clips in ([], [{"path": "/private/one.mp4", "clip_sha256": SHA}],
+                      [{"path": "/private/one.mp4", "clip_sha256": SHA}] * 2):
+            with self.subTest(clips=clips):
+                view = self.call("add-clips", edits={"clip_start": "0", "clip_end": "1000"},
+                                 payload={"clips": clips})
+                self.assertEqual(view["status_code"], "invalid")
+                self.assertEqual(self.repo.writes, before)
+                self.assertFalse(self.storage.bound)
+
+    def test_uncertain_batch_write_is_not_retried_or_bound(self):
+        original = self.repo.write
+        calls = []
+        def uncertain(*args):
+            calls.append(args[1])
+            original(*args)
+            raise OSError("synthetic")
+        with patch.object(self.repo, "write", side_effect=uncertain):
+            view = self.call("add-clips", edits={"clip_start": "0", "clip_end": "1000"},
+                             payload={"clips": [{"path": "/private/a.mp4", "clip_sha256": SHA},
+                                                {"path": "/private/b.mp4", "clip_sha256": SHA}]})
+        self.assertEqual(view["status_code"], "save_uncertain")
+        self.assertEqual(calls, ["video"])
+        self.assertEqual(len(self.repo.read(GAME, "video")[1]["clips"]), 2)
+        self.assertFalse(self.storage.bound)
+
+    def test_real_batch_validates_every_file_before_one_write(self):
+        with TemporaryDirectory() as root:
+            directory = Path(root)
+            repository = StudioRepository(directory, registered_roots=(directory,))
+            game = repository.create_game("Synthetic batch")
+            paths = [directory / "one.avi", directory / "two.avi"]
+            data = synthetic_avi()
+            for path in paths:
+                path.write_bytes(data)
+            digest = hashlib.sha256(data).hexdigest()
+            clips = [{"path": str(path), "clip_sha256": digest} for path in paths]
+            video = NativeVideo(clock=lambda: self.now)
+
+            def add(items):
+                return video.handle("workspace_video", {"action": "add-clips", "value": "",
+                    "edits": {"clip_start": "0", "clip_end": "1000"}, "language": "en-US",
+                    "game_id": game, "payload": {"clips": items}}, repository=repository)
+
+            bad = [clips[0], dict(clips[1], clip_sha256="b" * 64)]
+            self.assertEqual(add(bad)["status_code"], "invalid")
+            self.assertEqual(repository.read(game, "video"), (0, None))
+            self.assertEqual(add(clips)["status_code"], "saved")
+            revision, value = repository.read(game, "video")
+            self.assertEqual(revision, 1)
+            self.assertEqual([row["sha256"] for row in value["clips"]], [digest, digest])
+            self.assertEqual([row["path"] for row in value["clips"]], list(map(str, paths)))
+            video.close()
+
+    def test_batch_does_not_write_while_decoder_owns_a_lease(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        before = self.repo.writes
+        view = self.call("add-clips", edits={"clip_start": "0", "clip_end": "1000"},
+                         payload={"clips": [{"path": "/private/a.mp4", "clip_sha256": SHA},
+                                            {"path": "/private/b.mp4", "clip_sha256": SHA}]})
+        self.assertEqual(view["status_code"], "busy")
+        self.assertEqual(self.repo.writes, before)
+        self.assertTrue(self.storage.leases)
+        self.assertEqual(self.call("cancel-job", job["job_id"]), {"released": True})
 
     def test_authorization_and_complete_batch_are_bound_and_cancelled(self):
         self.call("add-clip", edits={"video_path": "/private/clip.mp4", "clip_start": "0",
@@ -338,8 +488,8 @@ class NativeVideoTests(unittest.TestCase):
         with TemporaryDirectory() as root:
             directory = Path(root)
             repository = StudioRepository(directory, registered_roots=(directory,))
-            media = directory / "synthetic.mp4"
-            media.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"synthetic media identity")
+            media = directory / "synthetic.avi"
+            media.write_bytes(synthetic_avi())
             digest = hashlib.sha256(media.read_bytes()).hexdigest()
             self.video = NativeVideo(clock=lambda: self.now)
             game = repository.create_game("Synthetic")
@@ -562,8 +712,8 @@ class NativeVideoTests(unittest.TestCase):
             game = repository.create_game("Synthetic")
             media = []
             for index in range(2):
-                path = directory / ("clip-" + str(index) + ".mp4")
-                data = b"\x00\x00\x00\x18ftypisom" + bytes([index + 1]) * 16
+                path = directory / ("clip-" + str(index) + ".avi")
+                data = synthetic_avi(index + 1)
                 path.write_bytes(data)
                 media.append((path, hashlib.sha256(data).hexdigest()))
 
@@ -604,11 +754,11 @@ class NativeVideoTests(unittest.TestCase):
             directory = Path(root)
             repository = StudioRepository(directory, registered_roots=(directory,))
             game = repository.create_game("Synthetic")
-            source = directory / "source.mp4"
-            data = b"\x00\x00\x00\x18ftypisom" + b"synthetic"
+            source = directory / "source.avi"
+            data = synthetic_avi()
             source.write_bytes(data)
             digest = hashlib.sha256(data).hexdigest()
-            bad = directory / "bad.mp4"
+            bad = directory / "bad.avi"
             bad.write_bytes(b"wrong content")
 
             def call(action, value="", edits=None, payload=None):

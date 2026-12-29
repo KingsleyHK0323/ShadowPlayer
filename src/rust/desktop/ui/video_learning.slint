@@ -1,6 +1,7 @@
 // Local video learning and storage review.
 // OpenAI-Codex_VS_Designer01
 import { Desk } from "state.slint";
+import { VideoBatch } from "video_batch.slint";
 import { CheckBox, LineEdit, ScrollView, Slider } from "std-widgets.slint";
 
 export struct VideoClip {
@@ -246,6 +247,11 @@ export component VideoLearning inherits Rectangle {
     in-out property <string> sync-source-time: "";
     in-out property <string> sync-target-time: "";
     in-out property <string> transfer-path: "";
+    in-out property <string> batch-paths: "";
+    in property <string> batch-summary: "";
+    in property <int> batch-count: 0;
+    in property <bool> batch-checking: false;
+    in property <bool> batch-can-cancel: false;
     // request(name, argument) is an intent; the host validates every operation.
     callback request(string, string);
     property <int> section: 0;
@@ -262,7 +268,23 @@ export component VideoLearning inherits Rectangle {
     in property <string> draft-owner: "";
     in property <bool> can-discard-draft: false;
     property <bool> draft-current: root.game-selected && root.game-id != "" && root.draft-owner == root.game-id;
+    // Clear only the matching mask draft after the host reports an added mask.
+    property <bool> mask-draft: root.mask-left != "" || root.mask-top != "" || root.mask-right != "" || root.mask-bottom != "";
+    property <int> mask-add-count: -1;
+    property <int> mask-add-clip: -1;
+    property <string> mask-add-owner: "";
+    property <string> mask-add-left: "";
+    property <string> mask-add-top: "";
+    property <string> mask-add-right: "";
+    property <string> mask-add-bottom: "";
+    function clear-mask-draft() {
+        root.mask-left = "";
+        root.mask-top = "";
+        root.mask-right = "";
+        root.mask-bottom = "";
+    }
     function send(name: string, value: string) {
+        if (name != "add-mask") { root.mask-add-count = -1; }
         // Stop and cancel carry no draft. All other requests belong to the current game.
         if (name == "cancel-job" || (root.draft-current &&
             (!root.can-discard-draft || name == "discard-draft" || name == "cancel-review"))) {
@@ -290,8 +312,8 @@ export component VideoLearning inherits Rectangle {
         (root.review-kind != "delete_source" || root.review-path != "") &&
         ((root.review-stage == 1 && (root.review-kind == "delete_source" ||
           root.review-kind == "unlink_reference" || root.review-kind == "clear_cache" ||
-          root.review-kind == "area" && root.clip-index >= 0 ||
-          (root.review-kind == "merge" || root.review-kind == "reload") && root.trust-import)) ||
+          ((root.review-kind == "area") && (root.clip-index >= 0) && !root.mask-draft) ||
+          (((root.review-kind == "merge") || (root.review-kind == "reload")) && root.trust-import))) ||
          (root.review-stage == 2 && root.review-kind == "delete_source"));
     function begin-review(kind: string, argument: string) {
         if (root.verified && root.draft-current && !root.can-discard-draft && !root.busy && !root.review-pending && root.review-stage == 0) {
@@ -318,7 +340,18 @@ export component VideoLearning inherits Rectangle {
             root.trust-import = false;
         }
     }
-    changed area-revision => { root.area-edited = false; }
+    changed area-revision => {
+        root.area-edited = false;
+        if (root.mask-add-count >= 0) {
+            if (root.draft-current && root.draft-owner == root.mask-add-owner &&
+                root.clip-index == root.mask-add-clip && root.masks.length > root.mask-add-count &&
+                root.mask-left == root.mask-add-left && root.mask-top == root.mask-add-top &&
+                root.mask-right == root.mask-add-right && root.mask-bottom == root.mask-add-bottom) {
+                root.clear-mask-draft();
+            }
+            root.mask-add-count = -1;
+        }
+    }
     changed game-id => {
         root.area-edited = true;
         root.trust-import = false;
@@ -462,6 +495,9 @@ export component VideoLearning inherits Rectangle {
                     VideoCopy {
                         text: Desk.tx("End must follow start and be at most 1 hour. A new clip can be at most 2 minutes long.", "End must follow start and be at most 1 hour. A new clip can be at most 2 minutes long.", "結束時間須晚於開始，且不得超過 1 小時。新片段最長 2 分鐘。", "結束時間須晚於開始，且不得超過 1 小時。新片段最長 2 分鐘。", "结束时间须晚于开始，且不得超过 1 小时。新片段最长 2 分钟。");
                     }
+                    VideoCopy {
+                        text: Desk.tx("Example: start 0 ms, end 00:00:10 (10 seconds).", "Example: start 0 ms, end 00:00:10 (10 seconds).", "例如：開始 0 毫秒，結束 00:00:10（10 秒）。", "例如：開始 0 毫秒，結束 00:00:10（10 秒）。", "例如：开始 0 毫秒，结束 00:00:10（10 秒）。");
+                    }
                     VideoField {
                         caption: Desk.tx("Local video path", "Local video path", "本機影片路徑", "本機影片路徑", "本地视频路径");
                         value <=> root.video-path; edited-value => { root.send("draft-changed", ""); }
@@ -482,6 +518,17 @@ export component VideoLearning inherits Rectangle {
                         available: root.verified && root.can-edit && !root.busy && root.video-path != "" && root.clip-start != "" && root.clip-end != "";
                         invoke => { root.send("add-clip", ""); }
                     }
+                    VideoBatch {
+                        paths <=> root.batch-paths;
+                        summary: root.batch-summary;
+                        count: root.batch-count;
+                        checking: root.batch-checking;
+                        can-cancel: root.batch-can-cancel;
+                        interval-ready: root.clip-start != "" && root.clip-end != "";
+                        available: root.verified && root.draft-current && root.can-edit && !root.busy &&
+                            !root.review-pending && root.review-stage == 0 && !root.can-discard-draft && !Desk.confirming;
+                        action(name) => { root.send(name, ""); }
+                    }
                     for clip[index] in root.clips : VideoRow {
                         title: clip.title;
                         detail: "\{clip.path}\n\{clip.start} – \{clip.end}";
@@ -493,7 +540,7 @@ export component VideoLearning inherits Rectangle {
                     if root.clips.length == 0 : VideoCopy {
                         text: Desk.tx("No clips yet. Add a local video and its time range.", "No clips yet. Add a local video and its time range.", "尚無片段。請新增本機影片及起訖時間。", "尚無片段。請新增本機影片及起訖時間。", "暂无片段。请添加本地视频及起止时间。");
                     }
-                    if root.has-preview : Image {
+                    if root.has-preview && !root.mask-draft : Image {
                         source: root.preview;
                         height: min(260px, root.width * 0.5);
                         image-fit: contain;
@@ -503,14 +550,22 @@ export component VideoLearning inherits Rectangle {
                         minimum: 0;
                         maximum: 1;
                         value: max(0, min(1, root.position));
-                        enabled: !root.busy;
+                        enabled: !root.busy && !root.mask-draft;
                         accessible-label: Desk.tx("Seek in clip", "Seek in clip", "片段時間軸", "片段時間軸", "片段时间轴");
-                        changed(value) => { root.send("seek", "\{value}"); }
+                        changed(value) => { if (!root.mask-draft && !root.busy) { root.send("seek", "\{value}"); } }
                     }
                     if root.clip-index >= 0 : VerticalLayout {
                         spacing: 8px;
                         VideoHeading { text: Desk.tx("Authorized area and masks", "Authorized area and masks", "授權區域與遮罩", "授權範圍與遮罩", "授权区域与遮罩"); }
                         VideoCopy { text: Desk.tx("Set the visible rectangle and masks for this selected clip. Review the exact area before authorizing.", "Set the visible rectangle and masks for this selected clip. Review the exact area before authorizing.", "為所選片段設定可見範圍與遮罩，檢視實際範圍後再授權。", "為所選片段設定可見範圍與遮罩，檢視實際範圍後再授權。", "为所选片段设置可见范围与遮罩，查看实际范围后再授权。"); }
+                        VideoCopy {
+                            text: Desk.tx("Use original video pixels. Right and bottom edges are excluded.",
+                                "Use original video pixels. Right and bottom edges are excluded.",
+                                "使用原始影片像素，右邊及下邊界不包含在範圍內。",
+                                "使用原始影片像素，右邊及下邊界不包含在範圍內。",
+                                "使用原始视频像素，右边和下边界不包含在范围内。");
+                            wrap: word-wrap;
+                        }
                         VideoCopy { text: root.region-summary; }
                         VideoCopy {
                             text: root.region-authorized
@@ -523,7 +578,7 @@ export component VideoLearning inherits Rectangle {
                         VideoField { caption: Desk.tx("Bottom", "Bottom", "下", "下", "下"); value <=> root.region-bottom; available: root.verified && root.can-edit && !root.busy; edited-value => { root.area-edited = true; root.send("draft-changed", ""); } }
                         VideoButton {
                             caption: Desk.tx("Review area permission", "Review area permission", "檢視區域授權", "檢視範圍授權", "查看区域授权");
-                            available: root.verified && root.can-edit && !root.busy;
+                            available: root.verified && root.can-edit && !root.busy && !root.mask-draft;
                             invoke => { root.area-edited = true; root.begin-review("review-area", ""); }
                         }
                         VideoField { caption: Desk.tx("Mask Left", "Mask Left", "遮罩左邊", "遮罩左邊", "遮罩左边"); value <=> root.mask-left; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-edit && !root.busy; }
@@ -532,8 +587,35 @@ export component VideoLearning inherits Rectangle {
                         VideoField { caption: Desk.tx("Mask Bottom", "Mask Bottom", "遮罩下邊", "遮罩下邊", "遮罩下边"); value <=> root.mask-bottom; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-edit && !root.busy; }
                         VideoButton {
                             caption: Desk.tx("Add mask", "Add mask", "新增遮罩", "新增遮罩", "添加遮罩");
+                            available: root.verified && root.can-edit && !root.busy &&
+                                root.mask-left != "" && root.mask-top != "" && root.mask-right != "" && root.mask-bottom != "";
+                            invoke => {
+                                root.mask-add-count = root.masks.length;
+                                root.mask-add-clip = root.clip-index;
+                                root.mask-add-owner = root.draft-owner;
+                                root.mask-add-left = root.mask-left;
+                                root.mask-add-top = root.mask-top;
+                                root.mask-add-right = root.mask-right;
+                                root.mask-add-bottom = root.mask-bottom;
+                                root.send("add-mask", "");
+                            }
+                        }
+                        if root.mask-draft : VideoCopy {
+                            text: Desk.tx("Add this mask or clear its fields before reviewing the area, seeking, predicting or analyzing.",
+                                "Add this mask or clear its fields before reviewing the area, seeking, predicting or analysing.",
+                                "請先新增遮罩或清空欄位，再檢視範圍、移動時間軸、預測或分析。",
+                                "請先新增遮罩或清空欄位，再檢視範圍、移動時間軸、預測或分析。",
+                                "请先添加遮罩或清空字段，再审阅范围、移动时间轴、预测或分析。");
+                            color: #ffce8d;
+                            wrap: word-wrap;
+                        }
+                        if root.mask-draft : VideoButton {
+                            caption: Desk.tx("Clear unfinished mask", "Clear unfinished mask", "清空未完成遮罩", "清空未完成遮罩", "清空未完成遮罩");
                             available: root.verified && root.can-edit && !root.busy;
-                            invoke => { root.send("add-mask", ""); }
+                            invoke => {
+                                root.clear-mask-draft();
+                                root.send("draft-changed", "");
+                            }
                         }
                         for mask[index] in root.masks : VideoRow {
                             title: mask.title;
@@ -551,10 +633,10 @@ export component VideoLearning inherits Rectangle {
                     }
                     VideoButton {
                         caption: Desk.tx("Predict this frame", "Predict this frame", "預測目前畫格", "預測目前影格", "预测当前画面");
-                        available: root.verified && root.can-predict && !root.busy && root.region-authorized && !root.area-edited && root.clip-index >= 0;
+                        available: root.verified && root.can-predict && !root.busy && root.region-authorized && !root.area-edited && !root.mask-draft && root.clip-index >= 0;
                         invoke => { root.send("predict", ""); }
                     }
-                    if root.prediction-current && root.region-authorized && !root.area-edited && root.clip-index >= 0 && root.prediction-status != "" : VerticalLayout {
+                    if root.prediction-current && root.region-authorized && !root.area-edited && !root.mask-draft && root.clip-index >= 0 && root.prediction-status != "" : VerticalLayout {
                         spacing: 4px;
                         VideoHeading { text: Desk.tx("Frame prediction", "Frame prediction", "畫格預測", "影格預測", "画面预测"); }
                         VideoCopy { text: root.prediction-status; wrap: word-wrap; }
@@ -564,7 +646,7 @@ export component VideoLearning inherits Rectangle {
                     VideoButton {
                         caption: Desk.tx("Start analysis", "Start analysis", "開始分析", "開始分析", "开始分析");
                         primary: true;
-                        available: root.verified && root.can-analyze && !root.busy && root.region-authorized && !root.area-edited && root.clip-index >= 0;
+                        available: root.verified && root.can-analyze && !root.busy && root.region-authorized && !root.area-edited && !root.mask-draft && root.clip-index >= 0;
                         invoke => { root.send("analyze", ""); }
                     }
                 }
@@ -572,7 +654,7 @@ export component VideoLearning inherits Rectangle {
                     spacing: 8px;
                     VideoHeading { text: Desk.tx("Review observations", "Review observations", "審閱觀察結果", "檢視觀察結果", "审阅观察结果"); }
                     VideoCopy { text: Desk.tx("Suggestions remain unconfirmed until you choose a decision.", "Suggestions remain unconfirmed until you choose a decision.", "建議須由你決定後才會確認。", "建議須由你決定後才會確認。", "建议须由你决定后才会确认。"); }
-                    if root.has-preview : Image {
+                    if root.has-preview && !root.mask-draft : Image {
                         source: root.preview;
                         height: min(260px, root.width * 0.5);
                         image-fit: contain;
@@ -582,9 +664,9 @@ export component VideoLearning inherits Rectangle {
                         minimum: 0;
                         maximum: 1;
                         value: max(0, min(1, root.position));
-                        enabled: !root.busy;
+                        enabled: !root.busy && !root.mask-draft;
                         accessible-label: Desk.tx("Seek in clip", "Seek in clip", "片段時間軸", "片段時間軸", "片段时间轴");
-                        changed(value) => { root.send("seek", "\{value}"); }
+                        changed(value) => { if (!root.mask-draft && !root.busy) { root.send("seek", "\{value}"); } }
                     }
                     for observation[index] in root.observations : VideoRow {
                         title: observation.title;
@@ -797,6 +879,15 @@ export component VideoLearning inherits Rectangle {
                     }
                     if root.review-kind == "delete_source" : VideoCopy {
                         text: Desk.tx("Original file path", "Original file path", "原始檔案路徑", "原始檔案路徑", "原始文件路径");
+                    }
+                    if root.review-kind == "delete_source" : VideoCopy {
+                        text: Desk.tx("Back up the original yourself before deleting. ShadowPlayer does not make a backup.",
+                            "Back up the original yourself before deleting. ShadowPlayer does not make a backup.",
+                            "刪除前請自行備份原片。ShadowPlayer 不會建立備份。",
+                            "刪除前請自行備份原片。ShadowPlayer 不會建立備份。",
+                            "删除前请自行备份原片。ShadowPlayer 不会创建备份。");
+                        color: #ffce8d;
+                        wrap: word-wrap;
                     }
                     VideoCopy { text: root.review-path; color: #ffce8d; wrap: char-wrap; }
                     VideoCopy { text: root.review-detail; wrap: char-wrap; }

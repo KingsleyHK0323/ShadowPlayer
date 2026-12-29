@@ -655,7 +655,7 @@ export component WorkspacePage inherits Rectangle {
                         }
                     }
                     if Desk.roots.length == 0 : Text {
-                        text: Desk.tx("No workspace selected. Open or create a game folder.", "No workspace selected. Open or create a game folder.", "尚未選擇工作區。請開啟或建立遊戲資料夾。", "尚未選擇工作區。請開啟或建立遊戲資料夾。", "尚未选择工作区。请打开或创建游戏文件夹。");
+                        text: Desk.tx("No workspace selected. Open or create a dedicated local folder.", "No workspace selected. Open or create a dedicated local folder.", "尚未選擇工作區。請開啟或建立專用本機資料夾。", "尚未選擇工作區。請開啟或建立專用本機資料夾。", "尚未选择工作区。请打开或创建专用本地文件夹。");
                         color: #a8bbc5;
                         font-size: 14px;
                         wrap: word-wrap;
@@ -708,6 +708,38 @@ export component WorkspacePage inherits Rectangle {
                     if root.folder-form : VerticalLayout {
                         spacing: 6px;
                         Text {
+                            text: Desk.tx("Choose a dedicated local folder. Open it if it exists, or create it if it is new.",
+                                "Choose a dedicated local folder. Open it if it exists, or create it if it is new.",
+                                "指定專用本機資料夾。已有資料夾請開啟；新資料夾請建立。",
+                                "指定專用本機資料夾。已有資料夾請開啟；新資料夾請建立。",
+                                "指定专用本地文件夹。已有文件夹请选择打开；新文件夹请选择创建。");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: Desk.tx("Path examples only. Replace the placeholders with your own names.",
+                                "Path examples only. Replace the placeholders with your own names.",
+                                "以下僅為路徑範例，請將佔位文字換成自己的名稱。",
+                                "以下僅為路徑範例，請將佔位文字換成自己的名稱。",
+                                "以下仅为路径示例，请将占位文字替换为自己的名称。");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "Windows: C:\\<folder>\\<workspace>";
+                            color: #eef5fa;
+                            font-size: 14px;
+                            wrap: char-wrap;
+                        }
+                        Text {
+                            text: "Linux: /home/<user>/<workspace>";
+                            color: #eef5fa;
+                            font-size: 14px;
+                            wrap: char-wrap;
+                        }
+                        Text {
                             text: Desk.tx("Absolute folder path", "Absolute folder path", "資料夾絕對路徑", "資料夾絕對路徑", "文件夹绝对路径");
                             color: #a8bbc5;
                             font-size: 14px;
@@ -730,6 +762,16 @@ export component WorkspacePage inherits Rectangle {
                                 invoke => { Desk.action("root-create", root.folder-path); }
                             }
                         }
+                    }
+                    if root.folder-form || Desk.root-index >= 0 : Text {
+                        text: Desk.tx("The folder stores the workspace. To add a game, go to Learning data → Game data → New game.",
+                            "The folder stores the workspace. To add a game, go to Learning data → Game data → New game.",
+                            "資料夾用來存放工作區。新增遊戲請前往「學習資料 → 遊戲資料 → 新增遊戲」。",
+                            "資料夾用來存放工作區。新增遊戲請前往「學習資料 → 遊戲資料 → 新增遊戲」。",
+                            "文件夹用于存放工作区。添加游戏请前往“学习数据 → 游戏数据 → 添加游戏”。");
+                        color: #a8bbc5;
+                        font-size: 14px;
+                        wrap: word-wrap;
                     }
                     if Desk.root-index >= 0 : Text {
                         text: Desk.workspace-path;
@@ -1189,3 +1231,4 @@ export component WorkspacePage inherits Rectangle {
 }
 // OpenAI-Codex_VS_Designer01
 // OpenAI-Codex_Focus49P
+// OpenAI-Codex_WorkspaceHints49

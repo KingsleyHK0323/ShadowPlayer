@@ -1,5 +1,6 @@
 //! Strict local video view and Slint projection.
 //! OpenAI-Codex_VideoHost52
+//! OpenAI-Codex_BatchHost52
 
 use crate::{Desk, DeskWindow, Studio, VideoClip, VideoEntry, VideoStorageItem};
 use serde::{Deserialize, Serialize};
@@ -74,7 +75,29 @@ pub(super) struct Storage {
 #[serde(rename_all = "snake_case")]
 pub(super) enum StatusCode {
     Ready, Invalid, Confirm, Saved, Cancelled, Running, Paused, Expired, Changed, Capacity,
-    Analyzed, Unbound, SourceRequired, ExportUncertain, ExportUnbound, Busy,
+    Analyzed, Unbound, SourceRequired, ExportUncertain, ExportUnbound, Busy, SaveUncertain,
+}
+
+impl StatusCode {
+    pub(super) fn uncertain_save_for(self, action: &str) -> bool {
+        self == Self::SaveUncertain && matches!(action, "add-clip" | "add-clips")
+    }
+}
+
+#[cfg(test)]
+mod batch_status_tests {
+    use super::*;
+
+    #[test]
+    fn uncertain_save_is_not_a_success_or_a_general_status() {
+        let code: StatusCode = serde_json::from_str("\"save_uncertain\"").unwrap();
+        assert!(code.uncertain_save_for("add-clip"));
+        assert!(code.uncertain_save_for("add-clips"));
+        assert!(!code.uncertain_save_for("refresh"));
+        assert!(!code.uncertain_save_for("export"));
+        assert!(!StatusCode::Saved.uncertain_save_for("add-clips"));
+        assert!(serde_json::from_str::<StatusCode>("\"save_uncertain_extra\"").is_err());
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]

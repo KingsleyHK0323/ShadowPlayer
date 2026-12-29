@@ -6,6 +6,7 @@ a private, caller-provisioned source directory and a cooperative writer lock.
 """
 
 # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_VideoResultBounded58
 
 from contextlib import contextmanager, nullcontext
 import ctypes
@@ -20,7 +21,7 @@ import stat
 import sys
 import threading
 import time
-from typing import ContextManager, Protocol
+from typing import Callable, ContextManager, Protocol
 
 from .video_storage import (
     Approval, FileEvidence, RemovalPlan, ResultReceipt, VideoReference,
@@ -42,6 +43,8 @@ class Registration:
     reference: VideoReference
     cache_owned: bool
     result: FileEvidence | None
+    # Only a verified video-result/2 bundle may share this identifier.
+    result_group: str | None = None
 
 
 @dataclass(frozen=True)
@@ -70,6 +73,8 @@ class RegistryTransaction(Protocol):
     updates the reference and the intent state to committed. A raised error may
     follow a durable commit, so callers must read the intent state back.
     """
+
+    def hold_target(self, target: FileEvidence, check: Callable[[], None]) -> ContextManager[None]: ...
 
     def snapshot(self) -> RegistrySnapshot: ...
 
@@ -188,6 +193,37 @@ def _linux_dir(path: str):
         os.close(fd)
 
 
+def _windows_handle_path(handle, file: FileEvidence) -> None:
+    from ctypes import wintypes
+
+    path = PureWindowsPath(file.path)
+    if not path.is_absolute() or len(path.drive) != 2 or path.drive[1] != ":":
+        raise StorageError("invalid_path")
+    for part in reversed(path.parents):
+        info = os.lstat(str(part))
+        if getattr(info, "st_file_attributes", 0) & 0x400:
+            raise StorageError("file_identity")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class AttributeTagInfo(ctypes.Structure):
+        _fields_ = [("FileAttributes", wintypes.DWORD), ("ReparseTag", wintypes.DWORD)]
+
+    get_info = kernel.GetFileInformationByHandleEx
+    get_info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    get_info.restype = wintypes.BOOL
+    info = AttributeTagInfo()
+    if not get_info(handle, 9, ctypes.byref(info), ctypes.sizeof(info)) or info.FileAttributes & 0x410:
+        raise StorageError("file_identity")
+    final = kernel.GetFinalPathNameByHandleW
+    final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    final.restype = wintypes.DWORD
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = final(handle, buffer, len(buffer), 0)
+    if (not 0 < length < len(buffer) or not buffer.value.startswith("\\\\?\\")
+            or os.path.normcase(buffer.value[4:]) != os.path.normcase(file.path)):
+        raise StorageError("file_identity")
+
+
 def _windows_open(file: FileEvidence, deleting: bool) -> int:
     import msvcrt
     from ctypes import wintypes
@@ -218,17 +254,8 @@ def _windows_open(file: FileEvidence, deleting: bool) -> int:
         raise StorageError("file_open")
     close = kernel.CloseHandle
     close.argtypes = [wintypes.HANDLE]
-    final = kernel.GetFinalPathNameByHandleW
-    final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
-    final.restype = wintypes.DWORD
     try:
-        buffer = ctypes.create_unicode_buffer(32768)
-        length = final(handle, buffer, len(buffer), 0)
-        if not 0 < length < len(buffer) or not buffer.value.startswith("\\\\?\\"):
-            raise StorageError("file_identity")
-        resolved = buffer.value[4:]
-        if os.path.normcase(resolved) != os.path.normcase(file.path):
-            raise StorageError("file_identity")
+        _windows_handle_path(handle, file)
         fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
     except BaseException:
         close(handle)
@@ -268,7 +295,7 @@ def _windows_remove(fd: int) -> None:
     from ctypes import wintypes
 
     class Disposition(ctypes.Structure):
-        _fields_ = [("DeleteFile", wintypes.BOOL)]
+        _fields_ = [("DeleteFile", ctypes.c_ubyte)]
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     set_info = kernel.SetFileInformationByHandle
@@ -330,7 +357,10 @@ def _same_file(left: FileEvidence, right: FileEvidence) -> bool:
 def _check_open_path(fd: int, parent: int | None, file: FileEvidence) -> None:
     _verify_fd(fd, file)
     if parent is None:
-        info = os.lstat(file.path)
+        # Recheck the held handle without reopening a DELETE-access file.
+        import msvcrt
+        _windows_handle_path(msvcrt.get_osfhandle(fd), file)
+        return
     else:
         with _linux_dir(str(Path(file.path).parent)) as current:
             if (os.fstat(current).st_dev, os.fstat(current).st_ino) != (
@@ -441,6 +471,9 @@ class _StagedFile:
         self.moved = True
         self.verify()
 
+    def check_current(self):
+        _check_open_path(self.fd, self.parent, self.staged if self.moved else self.file)
+
     def verify(self):
         _check_open_path(self.fd, self.parent, self.staged)
 
@@ -530,16 +563,32 @@ class VideoStorageService:
             with _open_verified(target):
                 pass
         if action == "delete_source":
-            if entry.result is None or sum(
-                    item.result is not None and _same_file(item.result, entry.result)
-                    for item in snapshot.entries) != 1:
+            if entry.result is None:
+                raise StorageError("independent_result_unverified")
+            peers = [item for item in snapshot.entries
+                     if item.result is not None and _same_file(item.result, entry.result)]
+            if len(peers) > 1 and (type(entry.result_group) is not str
+                    or re.fullmatch(r"[0-9a-f]{32}", entry.result_group) is None
+                    or any(item.result != entry.result or item.result_group != entry.result_group
+                           for item in peers)):
                 raise StorageError("independent_result_unverified")
             receipt = tx.verify_result(reference_id)
             if (receipt is None or receipt.file != entry.result
                     or receipt.source_reference_id != reference_id
                     or receipt.source_digest != entry.reference.source.digest
-                    or not result_available(receipt, entry.reference.source)):
+                    or not result_available(receipt, entry.reference.source)
+                    or (len(peers) > 1 and receipt.result_id != entry.result_group)):
                 raise StorageError("independent_result_unverified")
+            for peer in peers:
+                if peer.reference.reference_id == reference_id:
+                    continue
+                verified = tx.verify_result(peer.reference.reference_id)
+                if (verified is None or verified.file != receipt.file
+                        or verified.result_id != receipt.result_id
+                        or verified.source_reference_id != peer.reference.reference_id
+                        or verified.source_digest != peer.reference.source.digest
+                        or not result_available(verified, peer.reference.source)):
+                    raise StorageError("independent_result_unverified")
             for ref in refs:
                 if any(_same_file(receipt.file, file) for file in (ref.source, ref.cache)
                        if file is not None):
@@ -615,61 +664,62 @@ class VideoStorageService:
         # The move still occurs only after the intent has been read back.
         with _hold_result(receipt) as recheck_result:
             with _staged_file(intent, self._staging) as staged:
-                recheck_result()
-                if receipt is not None and tx.verify_result(intent.reference_id) != receipt:
-                    raise StorageError("independent_result_unverified")
-                if self._clock() >= pending.deadline:
-                    raise StorageError("expired")
-                try:
-                    tx.persist_intent(intent)
-                    if _intent_state(tx, intent) != "prepared":
-                        raise StorageError("intent_not_durable", intent.staging_path)
-                except StorageError:
-                    raise
-                except Exception:
-                    raise StorageError("intent_state_unknown", intent.staging_path) from None
-                try:
-                    if self._clock() >= pending.deadline:
-                        raise StorageError("expired")
-                    staged.move()
-                    _transition(tx, intent, "prepared", "staged")
+                with tx.hold_target(target, staged.check_current):
                     recheck_result()
                     if receipt is not None and tx.verify_result(intent.reference_id) != receipt:
                         raise StorageError("independent_result_unverified")
                     if self._clock() >= pending.deadline:
                         raise StorageError("expired")
-                    tx.commit(revision, intent.reference_id, intent.action, intent_id=intent.intent_id)
-                    if _intent_state(tx, intent) != "committed":
-                        raise StorageError("intent_state_unknown", intent.staging_path)
-                except Exception as error:
-                    # A commit can raise after becoming durable. Never guess its outcome.
                     try:
-                        state = _intent_state(tx, intent)
+                        tx.persist_intent(intent)
+                        if _intent_state(tx, intent) != "prepared":
+                            raise StorageError("intent_not_durable", intent.staging_path)
+                    except StorageError:
+                        raise
                     except Exception:
                         raise StorageError("intent_state_unknown", intent.staging_path) from None
-                    if state in ("prepared", "staged"):
-                        moved = staged.moved
-                        if moved:
-                            try:
-                                staged.restore()
-                            except (OSError, StorageError):
-                                raise StorageError("recovery_required", intent.staging_path) from None
+                    try:
+                        if self._clock() >= pending.deadline:
+                            raise StorageError("expired")
+                        staged.move()
+                        _transition(tx, intent, "prepared", "staged")
+                        recheck_result()
+                        if receipt is not None and tx.verify_result(intent.reference_id) != receipt:
+                            raise StorageError("independent_result_unverified")
+                        if self._clock() >= pending.deadline:
+                            raise StorageError("expired")
+                        tx.commit(revision, intent.reference_id, intent.action, intent_id=intent.intent_id)
+                        if _intent_state(tx, intent) != "committed":
+                            raise StorageError("intent_state_unknown", intent.staging_path)
+                    except Exception as error:
+                        # A commit can raise after becoming durable. Never guess its outcome.
                         try:
-                            _transition(tx, intent, state, "restored" if moved else "aborted")
+                            state = _intent_state(tx, intent)
                         except Exception:
-                            raise StorageError("original_preserved_intent_pending", intent.staging_path) from None
-                        if moved:
-                            raise StorageError("original_restored", intent.staging_path) from None
-                        if isinstance(error, StorageError):
-                            raise error
-                        raise StorageError("operation_aborted") from None
-                    raise StorageError("committed_stage_retained", intent.staging_path) from None
-                # After the durable commit, failures retain the staged original.
-                try:
-                    recheck_result()
-                    staged.finish()
-                except (OSError, StorageError):
-                    raise StorageError("committed_stage_retained", intent.staging_path) from None
+                            raise StorageError("intent_state_unknown", intent.staging_path) from None
+                        if state in ("prepared", "staged"):
+                            moved = staged.moved
+                            if moved:
+                                try:
+                                    staged.restore()
+                                except (OSError, StorageError):
+                                    raise StorageError("recovery_required", intent.staging_path) from None
+                            try:
+                                _transition(tx, intent, state, "restored" if moved else "aborted")
+                            except Exception:
+                                raise StorageError("original_preserved_intent_pending", intent.staging_path) from None
+                            if moved:
+                                raise StorageError("original_restored", intent.staging_path) from None
+                            if isinstance(error, StorageError):
+                                raise error
+                            raise StorageError("operation_aborted") from None
+                        raise StorageError("committed_stage_retained", intent.staging_path) from None
+                    # After the durable commit, failures retain the staged original.
+                    try:
+                        recheck_result()
+                        staged.finish()
+                    except (OSError, StorageError):
+                        raise StorageError("committed_stage_retained", intent.staging_path) from None
             try:
                 _transition(tx, intent, "committed", "finalized")
             except Exception:

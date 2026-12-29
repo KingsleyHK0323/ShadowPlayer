@@ -1,6 +1,7 @@
 //! One coordinator for Files, Game data and Video learning.
 //! OpenAI-Codex_StudioRust56
 //! OpenAI-Codex_SourceCode03
+//! OpenAI-Codex_BatchShell52
 
 use crate::{messages::tr, worker::Worker, Desk, DeskWindow, Studio as StudioState};
 use serde::Deserialize;
@@ -300,6 +301,38 @@ impl VideoOwner {
     }
 }
 
+fn mask_draft_pending(values: [&str; 4]) -> bool {
+    values.iter().any(|v| !v.is_empty())
+}
+
+fn mask_blocks_action(op: &str) -> bool {
+    matches!(op, "video-review-area" | "video-predict" | "video-seek"
+        | "video-play" | "video-preview" | "video-analyze" | "video-resume")
+}
+
+// OpenAI-Codex_SourceCode03: preserve the exact draft while appending one
+// dropped path. This is lexical validation only; no filesystem access occurs.
+fn append_batch_path(draft: &str, path: &str) -> Option<String> {
+    use crate::worker::batch_video_path_key;
+    let key = batch_video_path_key(path)?;
+    if draft.len() > 65_536 { return None; }
+    let mut keys = std::collections::HashSet::new();
+    if !draft.is_empty() {
+        for line in draft.split_terminator('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line).trim_matches(' ');
+            let line = if line.starts_with('"') || line.ends_with('"') {
+                if line.len() < 2 || !line.starts_with('"') || !line.ends_with('"') { return None; }
+                &line[1..line.len() - 1]
+            } else { line };
+            if !keys.insert(batch_video_path_key(line)?) { return None; }
+        }
+    }
+    if keys.len() >= 16 || !keys.insert(key) { return None; }
+    let separator = if draft.is_empty() || draft.ends_with('\n') { "" } else { "\n" };
+    let next = format!("{draft}{separator}{path}");
+    (next.len() <= 65_536).then_some(next)
+}
+
 #[derive(Clone)]
 struct VideoDraft { owner: Option<VideoOwner>, values: Vec<String> }
 
@@ -320,13 +353,14 @@ impl VideoDraft {
             s.get_v_configuration_name().to_string(), s.get_v_configuration_value().to_string(),
             s.get_v_catalog_query().to_string(), s.get_v_sync_source_clip().to_string(),
             s.get_v_sync_target_clip().to_string(), s.get_v_sync_source_time().to_string(),
-            s.get_v_sync_target_time().to_string(), s.get_v_transfer_path().to_string()] }
+            s.get_v_sync_target_time().to_string(), s.get_v_transfer_path().to_string(),
+            s.get_v_batch_paths().to_string()] }
     }
 
     fn restore(&self, ui: &DeskWindow) {
         let s = ui.global::<StudioState>();
         let v = &self.values;
-        if v.len() != 22 { return; }
+        if v.len() != 23 { return; }
         s.set_v_video_path(v[0].as_str().into()); s.set_v_clip_start(v[1].as_str().into());
         s.set_v_clip_end(v[2].as_str().into()); s.set_v_region_left(v[3].as_str().into());
         s.set_v_region_top(v[4].as_str().into()); s.set_v_region_right(v[5].as_str().into());
@@ -338,6 +372,7 @@ impl VideoDraft {
         s.set_v_catalog_query(v[16].as_str().into()); s.set_v_sync_source_clip(v[17].as_str().into());
         s.set_v_sync_target_clip(v[18].as_str().into()); s.set_v_sync_source_time(v[19].as_str().into());
         s.set_v_sync_target_time(v[20].as_str().into()); s.set_v_transfer_path(v[21].as_str().into());
+        s.set_v_batch_paths(v[22].as_str().into());
     }
 }
 
@@ -393,6 +428,27 @@ impl Studio {
 
     pub(super) fn blocks_file_change(&self) -> bool {
         self.tab != 0 || self.has_draft() || self.records_paths.is_some()
+    }
+
+    // The shell supplies only a visible window drop. Keep the scope and
+    // ownership checks here, alongside the video session state.
+    pub(super) fn append_video_drop(&mut self, ui: &DeskWindow,
+        scope: Option<(&str, &str)>, path: &Path) -> bool
+    {
+        let st = ui.global::<StudioState>();
+        if self.tab != 2 || self.closing || self.busy() || self.video_draft.is_some()
+            || self.migration.is_some() || self.records_paths.is_some()
+            || scope.is_none() || scope != self.scope.as_ref().map(|(p, t)| (p.as_str(), t.as_str()))
+            || !self.video_owner.as_ref().is_some_and(|o| o.matches(self.scope.as_ref(), &self.game))
+            || !st.get_v_verified() || !st.get_v_game_selected() || st.get_v_paused()
+            || st.get_v_busy() || st.get_v_review_stage() != 0 || !st.get_v_review_token().is_empty()
+            || st.get_m_reviewing() || st.get_r_reviewing() || ui.global::<Desk>().get_confirming() {
+            return false;
+        }
+        let Some(path) = path.to_str() else { return false; };
+        let Some(next) = append_batch_path(st.get_v_batch_paths().as_str(), path) else { return false; };
+        st.set_v_batch_paths(next.into());
+        true
     }
 
     pub(super) fn language_changed(&mut self, ui: &DeskWindow) {
@@ -474,8 +530,13 @@ impl Studio {
     // Hide the Slint fields before releasing access. A suspended draft has no
     // media grant and can only be restored to its original scope and game.
     fn hide_video(&mut self, ui: &DeskWindow) {
-        self.video_owner = None;
         let st = ui.global::<StudioState>();
+        // Never leave a batch draft visible under another scope or game.
+        if !st.get_v_batch_paths().is_empty() && self.video_draft.is_none() {
+            self.video_draft = Some(VideoDraft::capture(ui, self.video_owner.clone()));
+        }
+        st.set_v_batch_paths("".into());
+        self.video_owner = None;
         st.set_v_draft_owner("".into());
         st.set_v_can_discard_draft(false);
         st.set_v_game_selected(false);
@@ -483,7 +544,7 @@ impl Studio {
 
     fn suspend_video(&mut self, ui: &DeskWindow) {
         if !self.video_suspended {
-            if (self.video.dirty() || self.video_edit_signal) && self.video_draft.is_none() {
+            if (self.video.dirty() || self.video_edit_signal || !ui.global::<StudioState>().get_v_batch_paths().is_empty()) && self.video_draft.is_none() {
                 self.video_draft = Some(VideoDraft::capture(ui, self.video_owner.clone()));
             }
             self.video_edit_signal = false;
@@ -886,7 +947,7 @@ impl Studio {
             // coalesced by the UI.
             if self.tab == 2 && !self.closing && self.owner.is_none() && !worker.busy() {
                 if !self.poll_video(ui, worker) { return true; }
-                self.video_edit_signal = false;
+                self.video_edit_signal = !ui.global::<StudioState>().get_v_batch_paths().is_empty();
                 if worker.busy() { self.owner = Some(Owner::Video); }
             }
             let target = match value { "0" => 0, "1" => 1, "2" => 2, _ => { notice(ui, "failed"); return true } };
@@ -942,12 +1003,30 @@ impl Studio {
             notice(ui, "busy"); return true;
         }
         if op.starts_with("video-") {
+            let st = ui.global::<StudioState>();
+            let mask_pending = mask_draft_pending([st.get_v_mask_left().as_str(),
+                st.get_v_mask_top().as_str(), st.get_v_mask_right().as_str(), st.get_v_mask_bottom().as_str()]);
+            if mask_pending && op == "video-draft-changed" {
+                st.set_v_has_preview(false);
+                st.set_v_preview(slint::Image::default());
+                st.set_v_prediction_current(false);
+            }
+            if mask_pending && (mask_blocks_action(op)
+                || (op == "video-confirm-review" && st.get_v_review_kind().as_str() == "area")) {
+                st.set_v_status(tr(ui.global::<Desk>().get_lang(),
+                    "Add the mask or clear the mask fields before reviewing or analyzing.",
+                    "Add the mask or clear the mask fields before reviewing or analysing.",
+                    "請先新增遮罩或清空遮罩欄，再進行審閱或分析。",
+                    "請先新增遮罩或清空遮罩欄，再進行檢視或分析。",
+                    "请先添加遮罩或清空遮罩字段，再进行审阅或分析。"));
+                return true;
+            }
             if op == "video-draft-changed" {
                 if self.tab == 2 && value.is_empty() && !confirmed && !self.closing {
                     self.video_edit_signal = true;
                     if self.owner.is_none() && !worker.busy() {
                         if !self.poll_video(ui, worker) { return true; }
-                        self.video_edit_signal = false;
+                        self.video_edit_signal = !ui.global::<StudioState>().get_v_batch_paths().is_empty();
                         if worker.busy() { self.owner = Some(Owner::Video); }
                     }
                 }
@@ -1032,7 +1111,7 @@ impl Studio {
             }
             Some(Owner::Video) => {
                 if !self.poll_video(ui, worker) { return true; }
-                self.video_edit_signal = false;
+                self.video_edit_signal = !ui.global::<StudioState>().get_v_batch_paths().is_empty();
                 if worker.busy() {
                     self.owner = Some(Owner::Video);
                 } else if self.closing {
@@ -1094,7 +1173,7 @@ impl Studio {
             self.clear_records(ui);
         }
         if !matches!(self.owner, Some(Owner::Studio(_, Job::Apply))) { self.clear_migration(ui); }
-        if (self.video.dirty() || self.video_edit_signal) && self.video_draft.is_none() {
+        if (self.video.dirty() || self.video_edit_signal || !ui.global::<StudioState>().get_v_batch_paths().is_empty()) && self.video_draft.is_none() {
             self.video_draft = Some(VideoDraft::capture(ui, self.video_owner.clone()));
         }
         self.video_edit_signal = false;
@@ -1300,6 +1379,34 @@ mod tests {
             assert!(detail.contains(destination) && detail.contains("card: Example"));
         }
         assert!(!jsonl_path("../copy.jsonl"));
+    }
+
+    #[test]
+    fn batch_drop_and_mask_guards_are_lexical() {
+        let path = |i: usize| {
+            if cfg!(windows) { format!(r"C:\Videos\clip{i}.mp4") }
+            else { format!("/videos/clip{i}.mp4") }
+        };
+        let first = path(0);
+        let quoted = format!("\"{first}\"\n");
+        let next = append_batch_path(&quoted, &path(1)).unwrap();
+        assert_eq!(next, format!("{quoted}{}", path(1)));
+        assert!(append_batch_path(&next, &first).is_none());
+        assert!(append_batch_path(&next, "../other.mp4").is_none());
+        assert!(append_batch_path(&next, &format!("{}\n", path(2))).is_none());
+        let full = (0..16).map(path).collect::<Vec<_>>().join("\n");
+        assert!(append_batch_path(&full, &path(16)).is_none());
+        assert!(!mask_draft_pending(["", "", "", ""]));
+        for i in 0..4 {
+            let mut fields = [""; 4]; fields[i] = " ";
+            assert!(mask_draft_pending(fields));
+        }
+        for op in ["video-review-area", "video-predict", "video-seek", "video-analyze", "video-resume"] {
+            assert!(mask_blocks_action(op));
+        }
+        for op in ["video-add-mask", "video-remove-mask", "video-pause", "video-cancel-job"] {
+            assert!(!mask_blocks_action(op));
+        }
     }
 
     #[test]

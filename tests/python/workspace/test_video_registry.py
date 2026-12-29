@@ -1,7 +1,9 @@
 """Hosted synthetic checks for the video registry and durable removal journal."""
 
 # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_VideoResultBounded58
 
+from dataclasses import replace
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -24,6 +26,7 @@ from shadowplayer_worker.workspace.video_registry import VideoUseLeases, _predic
 from shadowplayer_worker.workspace.video_storage_io import StorageError
 
 _HOSTED = (os.environ.get("GITHUB_ACTIONS") == "true"
+           and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
            and os.environ.get("RUNNER_OS") in ("Windows", "Linux"))
 
 
@@ -44,6 +47,28 @@ def _state(clip_id, digest, path):
     state["book"] = native_video._json(book.to_json().encode("ascii"))
     state["clips"] = [{"id": clip_id, "sha256": digest, "path": str(path),
                        "start": 0, "end": 1000, "masks": [], "area": None}]
+    return native_video._state(state)
+
+
+def _multi_state(clips):
+    state = native_video._empty()
+    book = EvidenceBook()
+    for index, (clip, digest, path) in enumerate(clips):
+        scope = AuthorizedScope("scope" + str(index), clip, "authorization", 0, 1000, (0, 0, 20, 20))
+        book.add_scope(scope)
+        for offset, at in enumerate((100, 200)):
+            suffix = str(index) + str(offset)
+            evidence_id = "e" + suffix
+            book.add_evidence(Evidence(evidence_id, scope.id, at, at + 1))
+            proposal = Proposal("p" + suffix, evidence_id, "manual", InputLink("jump", None, at))
+            book.add_proposal(proposal)
+            book.review(proposal.id, "local_user", "confirm", at)
+            feature = FeatureEvidence(evidence_id, clip, digest, scope.id, (),
+                                      Frame(at, (10,) * 64, 0, None, None))
+            state["features"].append(native_video._feature_data(feature))
+        state["clips"].append({"id": clip, "sha256": digest, "path": str(path),
+                               "start": 0, "end": 1000, "masks": [], "area": None})
+    state["book"] = native_video._json(book.to_json().encode("ascii"))
     return native_video._state(state)
 
 
@@ -93,6 +118,87 @@ class VideoRegistryTests(unittest.TestCase):
         return self.storage.handle(action, repository=self.repo, game_id=self.game,
                                    clip_id=self.clip, token=token)
 
+    def test_intent_sqlite_round_trip_preserves_approvals(self):
+        from shadowplayer_worker.workspace.learning_store_v2 import LearningStore
+        from shadowplayer_worker.workspace.video_registry import (
+            _intent, _intent_data, _journal, inspect_source,
+        )
+        from shadowplayer_worker.workspace.video_storage import Approval
+        from shadowplayer_worker.workspace.video_storage_io import RemovalIntent, _stage_path
+
+        target = inspect_source(str(self.source), self.digest)
+        intent_id = "1" * 32
+        plan_id = "2" * 64
+        approvals = (Approval(plan_id, "review", True), Approval(plan_id, "delete_source", True))
+        intent = RemovalIntent(intent_id, "revision", self.game + "/" + self.clip,
+                               "delete_source", plan_id, approvals, target, None,
+                               _stage_path(target, intent_id))
+        payload = {"role": "video-storage-registry/1",
+                   "records": [{"intent": _intent_data(intent), "state": "prepared"}],
+                   "events": [{"id": intent_id, "state": "prepared"}]}
+        store = LearningStore.create(self.game)
+        try:
+            store.add("session", payload)
+            encoded = store.to_bytes()
+        finally:
+            store.close()
+        reopened = LearningStore.from_bytes(encoded, self.game)
+        try:
+            restored = _journal(reopened)["payload"]["records"][0]["intent"]
+            self.assertIs(type(restored["approvals"]), list)
+            self.assertEqual(_intent(restored), intent)
+            restored["approvals"][0]["confirmed"] = 1
+            with self.assertRaisesRegex(StorageError, "invalid_journal"):
+                _intent(restored)
+        finally:
+            reopened.close()
+
+    def test_snapshot_uses_held_target_without_reopening(self):
+        from shadowplayer_worker.workspace import video_registry as registry_module
+        from shadowplayer_worker.workspace import video_storage_io as io
+
+        self.bind()
+        registry, _ = self.storage._registry(self.repo)
+        target = registry.sources[self.game + "/" + self.clip]
+        original_open = registry_module._open_verified
+
+        def guarded_open(file, **kwargs):
+            if file == target:
+                self.fail("The held source must not be reopened")
+            return original_open(file, **kwargs)
+
+        with registry.transaction() as tx:
+            with io._open_verified(target, deleting=True) as (fd, parent):
+                def check():
+                    io._check_open_path(fd, parent, target)
+
+                with tx.hold_target(target, check):
+                    with patch.object(registry_module, "_open_verified", side_effect=guarded_open):
+                        self.assertEqual(len(tx.snapshot().entries), 1)
+                self.assertIsNone(tx._held_target)
+
+    def test_snapshot_rechecks_other_staged_files(self):
+        from shadowplayer_worker.workspace import video_storage_io as io
+
+        self.bind()
+        registry, _ = self.storage._registry(self.repo)
+        ref = self.game + "/" + self.clip
+        target = registry.sources[ref]
+        intent_id = "3" * 32
+        staged = Path(io._stage_path(target, intent_id))
+        intent = io.RemovalIntent(intent_id, "revision", ref, "delete_source", "2" * 64,
+                                  (), target, None, str(staged))
+        # Only a hosted test's own synthetic file is moved.
+        self.source.rename(staged)
+        registry.owned_intents.add(intent_id)
+        with registry.transaction() as tx:
+            with patch.object(tx, "_records", return_value={intent_id: (intent, "staged")}):
+                self.assertEqual(len(tx.snapshot().entries), 1)
+                data = staged.read_bytes()
+                staged.write_bytes(bytes(len(data)))
+                with self.assertRaises(StorageError):
+                    tx.snapshot()
+
     def test_two_confirmations_preserve_result_and_allow_explicit_relink(self):
         self.bind()
         first = self.call("review-delete")
@@ -134,6 +240,74 @@ class VideoRegistryTests(unittest.TestCase):
         self.assertEqual(self.storage.bind_source(self.repo, self.game, self.clip, str(restored),
                                                   self.digest)["status"], "ok")
         self.assertTrue(restored.exists())
+
+    def test_bounded_multi_clip_result_and_explicit_rebind(self):
+        second_clip = uuid4().hex
+        second_source = self.root / "second.mp4"
+        second_data = b"\x00\x00\x00\x18ftypisom" + b"second synthetic video"
+        second_source.write_bytes(second_data)
+        second_digest = sha256(second_data).hexdigest()
+        revision, _ = self.repo.read(self.game, "video")
+        state = _multi_state(((self.clip, self.digest, self.source),
+                              (second_clip, second_digest, second_source)))
+        self.repo.write(self.game, "video", revision, state, "Two synthetic clips")
+        archive = self.root / "multi.spvideo"
+        _archive(self.repo, self.game, archive)
+        for clip, source, digest in ((self.clip, self.source, self.digest),
+                                     (second_clip, second_source, second_digest)):
+            self.assertEqual(self.storage.bind_source(self.repo, self.game, clip, str(source),
+                                                      digest)["status"], "ok")
+        for clip, proposal, sequence in ((self.clip, "p00", 1), (self.clip, "p01", 2),
+                                         (second_clip, "p10", 3), (second_clip, "p11", 4)):
+            self.assertEqual(self.storage.attest_review(self.repo, self.game, clip, proposal,
+                                                        sequence)["status"], "ok")
+        self.assertEqual(self.storage.bind_result(self.repo, self.game, str(archive))["status"], "ok")
+        folder = self.root / ".shadowplayer-studio" / self.game
+        snapshots = list(folder.glob("video-result-*.spdb"))
+        self.assertEqual(len(snapshots), 1)
+        saved = snapshots[0].read_bytes()
+        self.assertEqual(self.storage.bind_result(self.repo, self.game, str(archive))["status"], "ok")
+        copied_archive = self.root / "multi-copy.spvideo"
+        _archive(self.repo, self.game, copied_archive)
+        self.assertEqual(copied_archive.read_bytes(), archive.read_bytes())
+        self.assertEqual(self.storage.bind_result(self.repo, self.game, str(copied_archive))["status"], "ok")
+        self.assertEqual(list(folder.glob("video-result-*.spdb")), snapshots)
+        registry, _ = self.storage._registry(self.repo)
+        refs = (self.game + "/" + self.clip, self.game + "/" + second_clip)
+        with registry.transaction() as tx:
+            receipts = [tx.verify_result(ref) for ref in refs]
+        self.assertEqual(receipts[0].file, receipts[1].file)
+        self.assertEqual(receipts[0].result_id, receipts[1].result_id)
+        self.assertTrue(all(r.prediction_support >= 2 for r in receipts))
+        for clip in (self.clip, second_clip):
+            first = self.storage.handle("review-delete", repository=self.repo, game_id=self.game, clip_id=clip)
+            self.assertEqual(first["status"], "confirm")
+            second = self.storage.handle("confirm-review", repository=self.repo, game_id=self.game,
+                                         clip_id=clip, token=first["token"])
+            self.assertEqual(second["stage"], "delete_source")
+            cancelled = self.storage.handle("cancel-review", repository=self.repo, game_id=self.game,
+                                            clip_id=clip, token=second["token"])
+            self.assertEqual(cancelled["status"], "cancelled")
+        self.assertEqual(snapshots[0].read_bytes(), saved)
+        self.assertTrue(self.source.exists() and second_source.exists())
+
+        # A forged group or a changed marker must never authorize a deletion.
+        bound = registry.results[refs[0]]
+        with patch.dict(registry.results, {refs[0]: replace(bound, members=(refs[0],))}):
+            with registry.transaction() as tx:
+                with self.assertRaisesRegex(StorageError, "independent_result_unverified"):
+                    tx.verify_result(refs[0])
+        with patch("shadowplayer_worker.workspace.video_registry._bundle_marker",
+                   return_value={"role": "video-result/2"}):
+            with registry.transaction() as tx:
+                with self.assertRaisesRegex(StorageError, "independent_result_unverified"):
+                    tx.verify_result(refs[0])
+        os.link(self.source, self.root / "linked.mp4")
+        rejected = self.storage.handle("review-delete", repository=self.repo,
+                                       game_id=self.game, clip_id=self.clip)
+        self.assertEqual(rejected["status"], "error")
+        self.assertTrue(self.source.exists() and second_source.exists() and archive.exists())
+        self.assertEqual(snapshots[0].read_bytes(), saved)
 
     def test_unbound_import_changed_source_and_stale_archive_fail_closed(self):
         self.assertEqual(self.call("review-delete")["status"], "error")

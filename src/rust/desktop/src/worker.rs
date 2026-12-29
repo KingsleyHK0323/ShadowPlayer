@@ -3,6 +3,7 @@
 //! OpenAI-Codex_native111_bridge
 //! OpenAI-Codex_native111_bridge_sync
 //! OpenAI-Codex_FrameWire
+//! OpenAI-Codex_SourceCode03
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -184,6 +185,7 @@ impl Worker {
         let id = self.next_id;
         let next = id.checked_add(1).ok_or("id_exhausted")?;
         let started = Instant::now();
+        let timeout = request_timeout(op, &params);
         let bytes = encode_request(id, op, params)?;
         if self.sender.is_none() {
             let rgb_expected = Arc::clone(&self.rgb_expected);
@@ -191,7 +193,6 @@ impl Worker {
                 PipeConnection::launch(Arc::clone(&rgb_expected)).map(|c| Box::new(c) as Box<dyn Connection>)
             }))?;
         }
-        let timeout = operation_timeout(op);
         let direction = (op == "monitor_direction").then(|| Arc::new(AtomicU8::new(DIRECTION_LIVE)));
         let request = Pending {
             id,
@@ -382,6 +383,150 @@ fn operation_timeout(op: &str) -> Duration {
         "train" | "workspace_import_plan" | "workspace_export_plan" => Duration::from_secs(120),
         "workspace_transfer_apply" => Duration::from_secs(300),
         _ => Duration::from_secs(30),
+    }
+}
+
+// OpenAI-Codex_SourceCode03: lexical checks only; file identity is verified by
+// the video service. These checks never open a file or grant a capability.
+pub(crate) fn batch_video_path_key(s: &str) -> Option<String> {
+    if s.is_empty() || s.len() > 4096 || s.contains("://")
+        || s.chars().any(|c| c.is_control() || matches!(c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+        || s.contains(['*', '?', '[', ']', '"']) { return None; }
+    #[cfg(windows)]
+    let parts: Vec<&str> = {
+        let b = s.as_bytes();
+        if b.len() < 4 || !b[0].is_ascii_alphabetic() || b[1] != b':'
+            || !matches!(b[2], b'/' | b'\\') { return None; }
+        s[3..].split(['/', '\\']).collect()
+    };
+    #[cfg(target_os = "linux")]
+    let parts: Vec<&str> = {
+        if !s.starts_with('/') || s.starts_with("//") || s.contains(':') { return None; }
+        s[1..].split('/').collect()
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let parts: Vec<&str> = return None;
+    for part in &parts {
+        if part.is_empty() || matches!(*part, "." | "..") { return None; }
+        #[cfg(windows)]
+        {
+            if part.ends_with([' ', '.']) || part.contains(['<', '>', ':', '|']) { return None; }
+            let stem = part.split('.').next()?.trim_end_matches(' ').to_ascii_uppercase();
+            if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+                || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
+                    .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")) {
+                return None;
+            }
+        }
+        let lower = part.to_lowercase();
+        if matches!(lower.as_str(), ".env" | ".ssh" | ".aws" | ".azure" | ".gnupg")
+            || [".env.", ".shadowplayer-", ".pending-", ".stage-", ".restore-"]
+                .iter().any(|p| lower.starts_with(p))
+            || [".env", ".pem", ".key", ".p12", ".pfx", ".pkcs8"]
+                .iter().any(|p| lower.ends_with(p))
+            || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|t|
+                matches!(t, "apikey" | "auth" | "credential" | "credentials" | "password"
+                    | "passwd" | "privatekey" | "secret" | "secrets" | "token")) {
+            return None;
+        }
+    }
+    let ext = std::path::Path::new(s).extension()?.to_str()?;
+    if !["mp4", "mkv", "mov", "avi", "webm"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+        return None;
+    }
+    #[cfg(windows)]
+    { Some(s.replace('\\', "/").to_lowercase()) }
+    #[cfg(not(windows))]
+    { Some(s.to_owned()) }
+}
+
+fn batch_time_ms(s: &str) -> Option<u64> {
+    fn digits(s: &str, max: usize) -> Option<u64> {
+        if s.is_empty() || s.len() > max || !s.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        s.parse().ok()
+    }
+    if !s.contains(':') { return digits(s, 12); }
+    let mut parts = s.split(':');
+    let h = digits(parts.next()?, 6)?;
+    let m = parts.next()?;
+    if m.len() != 2 { return None; }
+    let m = digits(m, 2)?;
+    let sec = parts.next()?;
+    if parts.next().is_some() { return None; }
+    let (sec, frac) = match sec.split_once('.') {
+        Some((sec, frac)) if (1..=3).contains(&frac.len()) => (sec, Some(frac)),
+        Some(_) => return None,
+        None => (sec, None),
+    };
+    if sec.len() != 2 { return None; }
+    let sec = digits(sec, 2)?;
+    if m >= 60 || sec >= 60 { return None; }
+    let ms = match frac {
+        Some(f) => digits(f, 3)?.checked_mul(10_u64.pow(3 - f.len() as u32))?,
+        None => 0,
+    };
+    h.checked_mul(60)?.checked_add(m)?.checked_mul(60)?.checked_add(sec)?
+        .checked_mul(1000)?.checked_add(ms)
+}
+
+// Extend only the exact batch request shape. The service still validates file
+// identity and content; this function cannot turn a request into authorization.
+fn video_batch_count(op: &str, params: &Value) -> Option<usize> {
+    if op != "workspace_video" { return None; }
+    let p = params.as_object()?;
+    if p.len() != 6 || p.get("action")?.as_str()? != "add-clips"
+        || p.get("value")?.as_str()? != ""
+        || !["en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"].contains(&p.get("language")?.as_str()?) {
+        return None;
+    }
+    let game = p.get("game_id")?.as_str()?;
+    if game.len() != 32 || !game.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    const EDITS: [&str; 21] = [
+        "clip_start", "clip_end", "region_left", "region_top", "region_right",
+        "region_bottom", "mask_left", "mask_top", "mask_right", "mask_bottom",
+        "annotation_time", "annotation_label", "annotation_value", "configuration_name",
+        "configuration_value", "catalog_query", "sync_source_clip", "sync_target_clip",
+        "sync_source_time", "sync_target_time", "transfer_path",
+    ];
+    let edits = p.get("edits")?.as_object()?;
+    // Batch submissions omit video_path and retain the transfer path.
+    if edits.len() != EDITS.len() || !EDITS.iter().all(|k| edits.contains_key(*k))
+        || !edits.values().all(|v| v.as_str().is_some_and(|s| s.chars().count() <= 4096 && !s.contains('\0'))) {
+        return None;
+    }
+    let start = batch_time_ms(edits.get("clip_start")?.as_str()?)?;
+    let end = batch_time_ms(edits.get("clip_end")?.as_str()?)?;
+    if start >= end || end > 3_600_000 || end - start > 120_000 { return None; }
+    let payload = p.get("payload")?.as_object()?;
+    if payload.len() != 1 { return None; }
+    let clips = payload.get("clips")?.as_array()?;
+    if !(2..=16).contains(&clips.len()) { return None; }
+    let mut paths = std::collections::HashSet::new();
+    let mut total = 0usize;
+    for clip in clips {
+        let c = clip.as_object()?;
+        if c.len() != 2 { return None; }
+        let path = c.get("path")?.as_str()?;
+        let key = batch_video_path_key(path)?;
+        if !paths.insert(key) { return None; }
+        total = total.checked_add(path.len())?;
+        let digest = c.get("clip_sha256")?.as_str()?;
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return None;
+        }
+    }
+    if total.checked_add(clips.len() - 1)? > 65_536 { return None; }
+    Some(clips.len())
+}
+
+fn request_timeout(op: &str, params: &Value) -> Duration {
+    match video_batch_count(op, params) {
+        Some(count) => Duration::from_secs((30 + 20 * count as u64).min(300)),
+        None => operation_timeout(op),
     }
 }
 
@@ -867,6 +1012,58 @@ mod tests {
     use serde_json::json;
     use std::io::Cursor;
     use std::sync::atomic::AtomicUsize;
+
+    // OpenAI-Codex_SourceCode03: synthetic request shapes do not access media.
+    fn batch_request(count: usize) -> Value {
+        let mut edits = serde_json::Map::new();
+        for key in ["clip_start", "clip_end", "region_left", "region_top",
+            "region_right", "region_bottom", "mask_left", "mask_top", "mask_right", "mask_bottom",
+            "annotation_time", "annotation_label", "annotation_value", "configuration_name",
+            "configuration_value", "catalog_query", "sync_source_clip", "sync_target_clip",
+            "sync_source_time", "sync_target_time", "transfer_path"] {
+            edits.insert(key.into(), serde_json::json!(""));
+        }
+        edits.insert("clip_start".into(), serde_json::json!("0"));
+        edits.insert("clip_end".into(), serde_json::json!("120000"));
+        let clips: Vec<_> = (0..count).map(|i| {
+            #[cfg(windows)]
+            let path = format!(r"C:\Videos\clip{i}.mp4");
+            #[cfg(not(windows))]
+            let path = format!("/videos/clip{i}.mp4");
+            serde_json::json!({"path":path, "clip_sha256":"a".repeat(64)})
+        }).collect();
+        serde_json::json!({"action":"add-clips", "value":"", "edits":edits,
+            "language":"en-US", "game_id":"a".repeat(32), "payload":{"clips":clips}})
+    }
+
+    #[test]
+    fn video_batch_deadlines_require_the_exact_request() {
+        for count in [2, 3, 16] {
+            let p = batch_request(count);
+            assert_eq!(video_batch_count("workspace_video", &p), Some(count));
+            assert_eq!(request_timeout("workspace_video", &p),
+                Duration::from_secs((30 + 20 * count as u64).min(300)));
+            assert_eq!(request_timeout("workspace_other", &p), Duration::from_secs(30));
+        }
+        for count in [0, 1, 17] {
+            assert_eq!(request_timeout("workspace_video", &batch_request(count)), Duration::from_secs(30));
+        }
+        let original = batch_request(2);
+        let mut invalid = Vec::new();
+        let mut p = original.clone(); p["edits"]["video_path"] = serde_json::json!(""); invalid.push(p);
+        let mut p = original.clone(); p["edits"].as_object_mut().unwrap().remove("transfer_path"); invalid.push(p);
+        let mut p = original.clone(); p["value"] = serde_json::json!("unexpected"); invalid.push(p);
+        let mut p = original.clone(); p["game_id"] = serde_json::json!(true); invalid.push(p);
+        let mut p = original.clone(); p["language"] = serde_json::json!("xx"); invalid.push(p);
+        let mut p = original.clone(); p["edits"]["clip_end"] = serde_json::json!("120001"); invalid.push(p);
+        let mut p = original.clone(); p["payload"]["clips"][1] = p["payload"]["clips"][0].clone(); invalid.push(p);
+        let mut p = original.clone(); p["payload"]["clips"][0]["path"] = serde_json::json!("../clip.mp4"); invalid.push(p);
+        let mut p = original.clone(); p["payload"]["clips"][0]["clip_sha256"] = serde_json::json!("A".repeat(64)); invalid.push(p);
+        let mut p = original.clone(); p["payload"]["extra"] = serde_json::json!(1); invalid.push(p);
+        for p in invalid {
+            assert_eq!(request_timeout("workspace_video", &p), Duration::from_secs(30));
+        }
+    }
 
     #[test]
     fn transfer_deadlines_are_exact_and_bounded() {

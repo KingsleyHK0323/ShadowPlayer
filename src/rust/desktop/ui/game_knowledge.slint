@@ -38,6 +38,40 @@ export struct KnowledgeField {
     choices: [string],
 }
 
+component BodyText inherits Text {
+    in property <string> value;
+    in property <bool> warning: false;
+    text: root.value;
+    color: root.warning ? #ffce8d : #a8bbc5;
+    font-size: 15px;
+    wrap: word-wrap;
+}
+component FieldInput inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> enabled: true;
+    in property <bool> multiline: false;
+    callback edited(string);
+    min-height: root.multiline ? 100px : 44px;
+    background: #101a21;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? #8eeaf1 : #354650;
+    border-radius: 5px;
+    input := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.value;
+        color: #eef5fa;
+        font-size: 15px;
+        single-line: !root.multiline;
+        wrap: word-wrap;
+        read-only: !root.enabled;
+        accessible-label: root.label;
+        edited => { if (root.enabled) { root.edited(self.text); } }
+    }
+}
+
 // Requests use stable IDs, never displayed row positions. The host owns selection,
 // pagination, drafts, validation and all confirmation or transfer effects.
 // section: 0 data, 1 bindings, 2 catalogue, 3 transfers, 4 steps.
@@ -397,39 +431,7 @@ export component GameKnowledge inherits Rectangle {
     }
 }
 
-component BodyText inherits Text {
-    in property <string> value;
-    in property <bool> warning: false;
-    text: root.value;
-    color: root.warning ? #ffce8d : #a8bbc5;
-    font-size: 15px;
-    wrap: word-wrap;
-}
-component FieldInput inherits Rectangle {
-    in property <string> label;
-    in property <string> value;
-    in property <bool> enabled: true;
-    in property <bool> multiline: false;
-    callback edited(string);
-    min-height: root.multiline ? 100px : 44px;
-    background: #101a21;
-    border-width: input.has-focus ? 2px : 1px;
-    border-color: input.has-focus ? #8eeaf1 : #354650;
-    border-radius: 5px;
-    input := TextInput {
-        x: 10px;
-        width: parent.width - 20px;
-        height: parent.height;
-        text: root.value;
-        color: #eef5fa;
-        font-size: 15px;
-        single-line: !root.multiline;
-        wrap: word-wrap;
-        read-only: !root.enabled;
-        accessible-label: root.label;
-        edited => { if (root.enabled) { root.edited(self.text); } }
-    }
-}
 // OpenAI-Codex_KnowledgeUI53
 // OpenAI-Codex_StudioIntegration
 // OpenAI-Codex_VS_Designer02
+// OpenAI-Codex_KnowledgeOrderR

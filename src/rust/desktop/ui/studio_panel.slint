@@ -95,6 +95,12 @@ export global Studio {
     in-out property <string> v-sync-source-time : "";
     in-out property <string> v-sync-target-time : "";
     in-out property <string> v-transfer-path : "";
+    // Batch status is supplied by the host; only the path draft is editable.
+    in-out property <string> v-batch-paths: "";
+    in-out property <string> v-batch-summary: "";
+    in-out property <int> v-batch-count: 0;
+    in-out property <bool> v-batch-checking: false;
+    in-out property <bool> v-batch-can-cancel: false;
     in-out property <int> v-review-stage : 0;
     in-out property <int> v-review-response: 0;
     in-out property <string> v-review-kind : "";
@@ -494,6 +500,11 @@ export component StudioPanel inherits Rectangle {
                 sync-source-time <=> Studio.v-sync-source-time;
                 sync-target-time <=> Studio.v-sync-target-time;
                 transfer-path <=> Studio.v-transfer-path;
+                batch-paths <=> Studio.v-batch-paths;
+                batch-summary: Studio.v-batch-summary;
+                batch-count: Studio.v-batch-count;
+                batch-checking: Studio.v-batch-checking;
+                batch-can-cancel: Studio.v-batch-can-cancel;
                 review-stage : Studio.v-review-stage;
                 review-response: Studio.v-review-response;
                 review-kind : Studio.v-review-kind;
