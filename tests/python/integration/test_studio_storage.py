@@ -2,6 +2,8 @@
 
 OpenAI-Codex_storage_wire_qa
 OpenAI-Codex_PostRemoveExportAA
+OpenAI-Codex_SavedResultWireAB
+OpenAI-Codex_SavedResultWireAC
 """
 
 from hashlib import sha256
@@ -228,7 +230,63 @@ class StudioStorageWireTests(unittest.TestCase):
                 self.assertEqual(prediction_after, prediction)
                 video("select-storage", "0")
                 self.assertFalse(video("refresh")["can_delete_original"])
-                self.assertNotIn("confirmation", video("review-delete", "0"))
+                denied = video("review-delete", "0")
+                self.assertNotIn("confirmation", denied)
+                self.assertEqual(denied["status_code"], "changed")
+                self.assertFalse(denied["can_delete_original"])
+                self.assertFalse(denied["region_authorized"])
+                # A changed result revokes the Studio video session.
+                with self.assertRaisesRegex(ValueError, "^workspace_studio$"):
+                    video("refresh")
+                selected = studio("select", game)
+                self.assertEqual((selected["status"], selected["game_id"]), ("ready", game))
+                selected_clip = video("select-clip", "0")
+                self.assertFalse(selected_clip["region_authorized"])
+                self.assertFalse(selected_clip["can_delete_original"])
+                self.assertEqual(portable.read_bytes(), portable_bytes)
+                self.assertEqual(archive.read_bytes(), original_export)
+                self.assertFalse(source.exists())
+
+
+                # OpenAI-Codex_SavedResultWireAB: Imported evidence is readable without a source grant.
+                repository = workspace._studio._repository
+                video_before = repository.read(game, "video")
+                knowledge_before = repository.read(game, "knowledge")
+                rows = video("refresh")["observations"]
+                self.assertEqual(len(rows), 2)
+                matching = [i for i, row in enumerate(rows)
+                            if row["detail"].startswith(f"{feature.frame.at_ms} ms · ")]
+                self.assertEqual(len(matching), 1)
+                index = matching[0]
+                proposal_id = rows[index]["title"]
+                selected_view = video("select-observation", str(index), payload={"proposal_id": proposal_id})
+                self.assertFalse(selected_view["region_authorized"])
+                self.assertFalse(selected_view["can_delete_original"])
+                selected = selected_view["selected_evidence"]
+                self.assertEqual(selected["proposal_id"], proposal_id)
+                self.assertEqual(selected["clip_id"], job["clip_id"])
+                self.assertRegex(selected["receipt"], r"^[0-9a-f]{64}$")
+                self.assertIs(selected["can_confirm"], False)
+                self.assertIs(selected["can_correct"], False)
+                lines = selected["description"].splitlines()
+                replay = [line for line in lines if line.startswith("Saved replay")]
+                other = [line for line in lines if line.startswith("Other sources")]
+                self.assertEqual(len(replay), 1)
+                self.assertEqual(len(other), 1)
+                self.assertTrue(other[0].startswith("Other sources · insufficient"))
+                names = ("Move", "Synthetic object", "Synthetic card")
+                for ident, name in zip(prediction["label"], names):
+                    self.assertTrue(ident in replay[0] or name in replay[0])
+                self.assertRegex(replay[0], rf"(?<!\w){prediction['support']}(?!\w)")
+
+                cleared = video("clear-observation")
+                self.assertIsNone(cleared["selected_evidence"])
+                self.assertEqual(cleared["observation_index"], -1)
+                self.assertFalse(cleared["region_authorized"])
+                self.assertFalse(cleared["can_delete_original"])
+                self.assertEqual(video("predict", payload={"evidence_id": evidence})["prediction"], prediction)
+                self.assertEqual(repository.read(game, "video"), video_before)
+                self.assertEqual(repository.read(game, "knowledge"), knowledge_before)
                 self.assertEqual(portable.read_bytes(), portable_bytes)
                 self.assertEqual(archive.read_bytes(), original_export)
                 self.assertFalse(source.exists())
@@ -236,31 +294,38 @@ class StudioStorageWireTests(unittest.TestCase):
                 # A changed synthetic source cannot be authorized using its old digest.
                 changed = root / "changed.mp4"
                 changed.write_bytes(_SYNTHETIC)
-                video("add-clip", edits={"video_path": str(changed), "clip_start": "0",
-                      "clip_end": "1000"}, payload={"clip_sha256": digest})
+                added = video("add-clip", edits={"video_path": str(changed), "clip_start": "0",
+                              "clip_end": "1000"}, payload={"clip_sha256": digest})
+                self.assertEqual(added["status_code"], "saved")
+                self.assertFalse(added["region_authorized"])
                 changed.write_bytes(_SYNTHETIC + b"changed")
                 video("select-storage", "1")
                 rejected = video("relink", payload={"clip_sha256": digest, "path": str(changed)})
-                self.assertEqual(rejected.get("status_code") if rejected.get("status_code") in
-                                 ("changed", "invalid", "saved", "source_required") else "other", "changed")
-                # A changed source revokes the Studio video session.
+                self.assertEqual(rejected["status_code"], "changed")
+                self.assertNotIn("confirmation", rejected)
+                self.assertFalse(rejected["region_authorized"])
+                self.assertFalse(rejected["can_delete_original"])
+                # Re-selecting the game does not rebind or authorize the changed file.
                 with self.assertRaisesRegex(ValueError, "^workspace_studio$"):
                     video("select-clip", "1")
                 selected = studio("select", game)
                 self.assertEqual((selected["status"], selected["game_id"]), ("ready", game))
                 video("select-storage", "1")
                 rejected = video("relink", payload={"clip_sha256": digest, "path": str(changed)})
-                self.assertEqual(rejected.get("status_code") if rejected.get("status_code") in
-                                 ("changed", "invalid", "saved", "source_required") else "other", "changed")
+                self.assertEqual(rejected["status_code"], "changed")
+                self.assertNotIn("confirmation", rejected)
+                self.assertFalse(rejected["region_authorized"])
+                self.assertFalse(rejected["can_delete_original"])
                 with self.assertRaisesRegex(ValueError, "^workspace_studio$"):
                     video("select-clip", "1")
-                self.assertEqual(studio("select", game)["status"], "ready")
+                selected = studio("select", game)
+                self.assertEqual((selected["status"], selected["game_id"]), ("ready", game))
                 video("select-clip", "1")
                 denied = video("review-area", edits=_AREA)
                 self.assertNotIn("confirmation", denied)
                 self.assertFalse(denied["region_authorized"])
-                self.assertEqual(denied.get("status_code") if denied.get("status_code") in
-                                 ("source_required", "changed", "invalid") else "other", "source_required")
+                self.assertFalse(denied["can_delete_original"])
+                self.assertEqual(denied["status_code"], "source_required")
                 self.assertTrue(changed.exists())
                 self.assertEqual(changed.read_bytes(), _SYNTHETIC + b"changed")
             finally:

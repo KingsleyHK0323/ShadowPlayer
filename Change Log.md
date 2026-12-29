@@ -1,5 +1,13 @@
 # Change Log
 
+## Unreleased — Saved video evidence and ZIP guidance
+
+- Distinguish saved replay from other-source suggestions. Other sources excludes the selected file's SHA-256, compares matching areas and masks, and requires agreement from at least two other file hashes. Re-encodes do not prove separate sessions.
+- Describe estimated annotation timing, explicit trust for imported reviews and the limits of checksums. Unverified suggestions do not automatically send input or become confirmed annotations.
+- Explain that retained results and portable exports can be inspected after original removal. Playback requires reconnection and renewed area permission. Clarify the Home guide to load or export a learning ZIP.
+- These are unpublished candidate changes. Hosted acceptance and real-world accuracy remain unverified. <!-- Signature: OpenAI-Codex_studio_docs_ab -->
+
+
 ## Unreleased — Home guidance and local video cues
 
 - Clarify when to open Teach or Imitate and where to load or export a learning ZIP in the native candidate.

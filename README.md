@@ -269,6 +269,15 @@ Timing comparisons use locally confirmed human annotations for matching inputs. 
 
 Each probe or decode process has a separate 512 MiB memory limit. Windows source development requires official stable Rust with rustc 1.100 or newer to enable this workflow. Older builds cannot start the protected video process. End users do not need to install Rust. These candidate changes remain unverified in hosted or real-device acceptance. <!-- OpenAI-Codex_studio_docs_z -->
 
+### Saved video predictions and portable results
+
+In **Video learning**, the unpublished candidate shows **Saved replay** and **Other sources** for saved evidence. Saved replay may include evidence from the selected clip. Other sources excludes the selected file and aliases with the same SHA-256. It compares the same visible rectangle and masks and requires agreeing nearby labels from at least two distinct other file hashes. A re-recording or re-encode can have a different hash while coming from the same session. Distinct hashes cannot establish independent recording sessions or authorship.
+
+A suggested label needs explicit review. Missing, conflicting or unfamiliar evidence can leave the suggestion unsupported. A displayed input-time offset, when available, is an estimate from human annotations. It does not measure a key press. Imported reviews require an explicit decision to trust the annotations. A matching checksum does not establish who authored them. Unverified suggestions do not automatically send input or become confirmed training annotations.
+
+After an original is removed through the separately confirmed deletion flow, saved results and portable exports remain available. You can inspect saved evidence without granting access to the original again. To play the original later, reconnect the matching file and review area and mask permission again. <!-- Signature: OpenAI-Codex_studio_docs_ab -->
+On **Home**, follow **Learning data → Files → ZIP packages**. Choose **Export ZIP**, enter a new full path, select **Export**, then review and confirm. To reopen a ZIP, choose **Load ZIP**, enter the full path to the existing file, select **Load**, then review and confirm. Loading does not restore capture or input permission. <!-- Signature: OpenAI-Codex_studio_docs_ab -->
+
 ## Quick start
 
 These controls describe the published Snapshot 1.1.0 interface and use English (US) labels. The whole exercise uses the built-in game, with no AI account or external game required.

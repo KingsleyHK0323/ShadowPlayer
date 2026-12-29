@@ -1,3 +1,4 @@
+// OpenAI-Codex_HomePathsAB
 // OpenAI-Codex_FirstLaunchZ
 // OpenAI-Codex_UpdateView
 import { Desk } from "state.slint";
@@ -212,8 +213,8 @@ export component HomePage inherits Rectangle {
         HomeStep {
             heading: Desk.tx("3 · Learning data", "3 · Learning data", "3 · 學習資料", "3 · 學習資料", "3 · 学习数据");
             description: Desk.trained
-                ? Desk.tx("Review learning data and export the trained model to a new ZIP.", "Review learning data and export the trained model to a new ZIP.", "檢視學習資料，並將已訓練模型匯出至新的 ZIP。", "檢視學習資料，並將已訓練模型匯出至新的 ZIP。", "查看学习数据，并将已训练模型导出到新的 ZIP。")
-                : Desk.tx("Review existing files in the workspace. Train a model before exporting it.", "Review existing files in the workspace. Train a model before exporting it.", "可在工作區檢視現有檔案。匯出模型前請先訓練。", "可在工作區檢視現有檔案。匯出模型前請先訓練。", "可在工作区查看现有文件。导出模型前请先训练。");
+                ? Desk.tx("In Learning data → Files, select Export ZIP. Enter a new ZIP path, select Export, then review and confirm.", "In Learning data → Files, select Export ZIP. Enter a new ZIP path, select Export, then review and confirm.", "在「學習資料 → 檔案」選擇「匯出 ZIP」。輸入新 ZIP 的完整路徑，按「匯出」後檢視並確認。", "在「學習資料 → 檔案」選擇「匯出 ZIP」。輸入新 ZIP 的完整路徑，按「匯出」後檢視並確認。", "在“学习数据 → 文件”中选择“导出 ZIP”。输入新 ZIP 的完整路径，按“导出”后查看并确认。")
+                : Desk.tx("In Learning data → Files, select Load ZIP. Enter the full path to an existing ZIP, select Load, then review and confirm.", "In Learning data → Files, select Load ZIP. Enter the full path to an existing ZIP, select Load, then review and confirm.", "在「學習資料 → 檔案」選擇「載入 ZIP」。輸入現有 ZIP 的完整路徑，按「載入」後檢視並確認。", "在「學習資料 → 檔案」選擇「載入 ZIP」。輸入現有 ZIP 的完整路徑，按「載入」後檢視並確認。", "在“学习数据 → 文件”中选择“载入 ZIP”。输入现有 ZIP 的完整路径，按“载入”后查看并确认。");
             button-caption: Desk.tx("Open Learning data", "Open Learning data", "開啟學習資料", "開啟學習資料", "打开学习数据");
             destination: "5";
         }

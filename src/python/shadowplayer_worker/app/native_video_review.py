@@ -3,6 +3,9 @@
 OpenAI-Codex_SourceCode03
 OpenAI-Codex_MomentServiceX
 OpenAI-Codex_TimingInsightZ
+OpenAI-Codex_SavedPredictionAB
+OpenAI-Codex_PredictionReview
+OpenAI-Codex_PredictionBudget
 """
 
 from __future__ import annotations
@@ -225,7 +228,7 @@ def _feature_for(book, state, features, proposal, clip, evidence, scope):
     _need(len({f.evidence_id for f in features}) == len(features))
     _need(_canonical([_feature_record(f) for f in features]) == _canonical(state["features"]))
     # The public model constructor checks scope geometry and evidence consistency.
-    VideoModel(book, features)
+    model = VideoModel(book, features)
     matches = [f for f in features if f.evidence_id == proposal.evidence_id]
     _need(len(matches) == 1)
     f = matches[0]
@@ -233,7 +236,7 @@ def _feature_for(book, state, features, proposal, clip, evidence, scope):
     window = annotation_window(f.frame.at_ms, scope.start_ms, scope.end_ms)
     _need(f.clip_id == clip["id"] and f.clip_sha256 == clip["sha256"] and f.scope_id == scope.id
           and (evidence.start_ms, evidence.end_ms) in (legacy, window))
-    return f
+    return f, model
 
 
 def _anchors(book, state, clip_id):
@@ -321,6 +324,104 @@ def _append_timing(description, line):
         return description
     return description + "\n" + line
 
+# These labels describe suggestions only. The model never receives the selected
+# proposal's link as an inference input.
+_PREDICTION_WORDS = {
+    "replay": ("Saved replay", "Saved replay", "已儲存重播", "已儲存重播", "已保存重放"),
+    "other": ("Other sources", "Other sources", "其他來源", "其他來源", "其他来源"),
+    "original": ("may include original samples", "may include original samples",
+                 "可能包含原樣本", "可能包含原樣本", "可能包含原样本"),
+    "predicted": ("suggestion", "suggestion", "建議", "建議", "建议"),
+    "insufficient": ("insufficient", "insufficient", "資料不足", "資料不足", "数据不足"),
+    "unfamiliar": ("unfamiliar", "unfamiliar", "場景陌生", "場景陌生", "场景陌生"),
+    "conflict": ("conflict", "conflict", "資料衝突", "資料衝突", "数据冲突"),
+    "unavailable": ("unavailable", "unavailable", "無法使用", "無法使用", "无法使用"),
+    "shortened": ("details shortened to fit", "details shortened to fit",
+                  "因篇幅縮短明細", "因篇幅縮短明細", "因篇幅缩短明细"),
+    "identity": ("Counted by distinct file SHA-256; re-recordings or re-encodes may be the same session",
+                 "Counted by distinct file SHA-256; re-recordings or re-encodes may be the same session",
+                 "按不同檔案 SHA-256 計數；翻錄或重新編碼可能來自同一場次",
+                 "按不同檔案 SHA-256 計數；翻錄或重新編碼可能來自同一場次",
+                 "按不同文件 SHA-256 计数；翻录或重新编码可能来自同一场次"),
+    "support": ("support", "support", "支持數", "支持數", "支持数"),
+    "sources": ("sources", "sources", "來源數", "來源數", "来源数"),
+    "estimate": ("estimated human annotation offset (ms; not measured)", "estimated human annotation offset (ms; not measured)",
+                 "標註偏移估計（毫秒）", "標註偏移估計（毫秒）", "标注偏移估计（毫秒）"),
+}
+
+
+def _prediction_line(result, *, other, knowledge, language, compact=False):
+    index = _LANGUAGES.index(language)
+    word = lambda key: _PREDICTION_WORDS[key][index]
+    name = lambda key: _WORDS[key][index]
+    heading = word("other" if other else "replay")
+    status = getattr(result, "status", None)
+    label = getattr(result, "label", None)
+    count = getattr(result, "sources" if other else "support", None)
+    offset = getattr(result, "offset_ms", None) if other else None
+    valid = (type(status) is str and status in ("predicted", "insufficient", "unfamiliar", "conflict")
+             and type(count) is int and 0 <= count <= 256
+             and (offset is None or (status == "predicted" and type(offset) is int
+                                     and -1000 <= offset <= 1000)))
+    if status == "predicted":
+        valid = (valid and type(label) is tuple and len(label) == len(_KINDS)
+                 and all(v is None or (type(v) is str and _ID.fullmatch(v)) for v in label))
+    else:
+        valid = valid and label is None
+    parts = [heading, word(status) if valid else word("unavailable")]
+    if not other:
+        parts.append(word("original"))
+    if not valid:
+        if other:
+            parts.append(word("identity"))
+            if compact:
+                parts.append(word("shortened"))
+        return " · ".join(parts)
+    if label is not None and not compact:
+        for kind, key in zip(_KINDS, label):
+            value = name("none") if key is None else knowledge[kind].get(key)
+            if key is not None and not _safe_name(value):
+                value = name("missing")
+            parts.append(f"{name(kind)}: {value}")
+    parts.append(f"{word('sources' if other else 'support')}: {count}")
+    if other:
+        parts.append(word("identity"))
+        if compact:
+            parts.append(word("shortened"))
+    if not compact and offset is not None and label is not None and label[0] is not None:
+        parts.append(f"{word('estimate')}: {offset:+d}")
+    return " · ".join(parts)
+
+
+def _saved_prediction_lines(model, feature, scope, knowledge, language):
+    # No media access or selected label is needed. Missing API is explicit so
+    # an older engine cannot prevent the existing review from being bound.
+    replay = model.predict(feature.frame, scope, feature.masks)
+    predict_other = getattr(model, "predict_other_sources", None)
+    independent = None
+    if callable(predict_other):
+        try:
+            independent = predict_other(feature.evidence_id)
+        except ValueError:
+            pass
+    def lines(compact):
+        return (_prediction_line(replay, other=False, knowledge=knowledge, language=language, compact=compact),
+                _prediction_line(independent, other=True, knowledge=knowledge, language=language, compact=compact))
+
+    return lines(False), lines(True)
+
+
+def _append_predictions(description, full, compact):
+    # Preserve every existing review and timing character. The shorter pair
+    # drops only optional prediction detail, never review evidence.
+    for pair in (full, compact):
+        result = _append_timing(description, "\n".join(pair))
+        if result != description:
+            return result
+    return description
+
+
+
 def selected_evidence(*, book, state, features, clip, proposal, knowledge,
                       language, game_id, revision) -> dict:
     """Build a bounded display and a comparison receipt for one selected proposal.
@@ -336,7 +437,7 @@ def selected_evidence(*, book, state, features, clip, proposal, knowledge,
               and all(type(knowledge[k]) is dict for k in _KINDS))
         masks = _clip_record(book, state, clip)
         evidence, scope = _evidence(book, proposal, clip)
-        f = _feature_for(book, state, features, proposal, clip, evidence, scope)
+        f, model = _feature_for(book, state, features, proposal, clip, evidence, scope)
         history = book.review_history(proposal.id)
         link = _effective(proposal, history)
         _need(evidence.start_ms <= link.input_ms < evidence.end_ms)
@@ -382,6 +483,8 @@ def selected_evidence(*, book, state, features, clip, proposal, knowledge,
         line = (_TIMING[_LANGUAGES.index(language)].format(**counts)
                 if counts is not None else None)
         description = _append_timing(description, line)
+        full, compact = _saved_prediction_lines(model, f, scope, knowledge, language)
+        description = _append_predictions(description, full, compact)
         state_bytes = _canonical(state)
         _need(len(state_bytes) <= _LIMIT)
         receipt = hashlib.sha256(_canonical({

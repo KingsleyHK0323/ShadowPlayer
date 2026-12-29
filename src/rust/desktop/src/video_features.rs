@@ -1,6 +1,7 @@
 //! Masked, bounded video features. No source pixels are serialized.
 //! OpenAI-Codex_VideoCore52
 //! OpenAI-Codex_SceneCueZ
+//! OpenAI-Codex_FrameMonotonicAB
 //! OpenAI-Codex_SceneCueTestAA
 
 use serde::{Deserialize, Serialize};
@@ -357,8 +358,11 @@ mod tests {
         let invalid = RegionScope { authorization: 0, ..scope };
         assert!(e.push_scoped(1, rgb(0), (8, 8), rect, &[], false, invalid).is_err());
         initial(e.push_scoped(0, rgb(255), (8, 8), rect, &[], false, scope).unwrap());
-        assert!(e.push_scoped(50, vec![0; 1], (8, 8), rect, &[], false, scope).is_err());
+        assert_eq!(e.push_scoped(50, rgb(0), (8, 8), rect, &[], false, scope).unwrap().feature.change_milli, 1000);
+        assert!(e.push_scoped(60, vec![255; 1], (8, 8), rect, &[], false, scope).is_err());
         assert!(e.push_scoped(49, rgb(0), (8, 8), rect, &[], false, scope).is_err());
+        // A rejected frame must not advance time or replace the last valid grid.
+        assert_eq!(e.push_scoped(51, rgb(255), (8, 8), rect, &[], false, scope).unwrap().feature.change_milli, 1000);
         let too_many = vec![rect; 65];
         assert!(e.push_scoped(51, rgb(0), (8, 8), rect, &too_many, false, scope).is_err());
         initial(e.push_scoped(0, rgb(0), (8, 8), rect, &[], false, scope).unwrap());

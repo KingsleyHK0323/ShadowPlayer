@@ -3,6 +3,9 @@
 OpenAI-Codex_SourceCode03
 OpenAI-Codex_MomentServiceX
 OpenAI-Codex_TimingInsightZ
+OpenAI-Codex_SavedPredictionAB
+OpenAI-Codex_PredictionReview
+OpenAI-Codex_PredictionBudget
 """
 
 from copy import deepcopy
@@ -340,6 +343,138 @@ class VideoReviewProjectionTests(unittest.TestCase):
             select((book, state, features, a, b, knowledge))
         knowledge["binding_id"]["bind1"] = "x" * 129
         self.assertFalse(select(fixture(), knowledge=knowledge)["can_confirm"])
+
+
+class SavedPredictionTests(unittest.TestCase):
+    @staticmethod
+    def data():
+        from shadowplayer_worker.app.native_video_moments import annotation_window
+
+        book = EvidenceBook()
+        features, clips = [], []
+        for i, digest in enumerate(("a", "b", "c")):
+            scope = AuthorizedScope(f"scope{i}", f"clip{i}", f"auth{i}", 0, 2000, (0, 0, 64, 48))
+            book.add_scope(scope)
+            eid, pid = f"ev{i}", f"prop{i}"
+            book.add_evidence(Evidence(eid, scope.id, *annotation_window(500, 0, 2000)))
+            link = InputLink("target" if i == 0 else "bind1", "obj1", 500 if i == 0 else 490, "card1")
+            book.add_proposal(Proposal(pid, eid, "local_model", link))
+            if i:
+                book.review(pid, "local_user", "confirm", 500)
+            features.append(FeatureEvidence(eid, scope.clip_id, digest * 64, scope.id, (),
+                                            Frame(500, (10,) * 64, 0, None, None)))
+            clips.append({"id": scope.clip_id, "sha256": digest * 64, "path": "private-source-path",
+                          "start": 0, "end": 2000, "masks": [],
+                          "area": {"scope_id": scope.id, "authorization_id": scope.authorization_id,
+                                   "rect": list(scope.rect)}})
+        state = {"version": 1, "clips": clips, "book": json.loads(book.to_json()),
+                 "features": [f._data() for f in features], "configurations": [], "sync": []}
+        knowledge = {"binding_id": {"target": "Target", "bind1": "Jump"},
+                     "object_id": {"obj1": "Object"}, "card_id": {"card1": "Card"}}
+        return book, state, tuple(features), book.get_proposal("prop0"), book.get_proposal("prop1"), knowledge
+
+    def test_replay_and_independent_are_separate_and_receipts_stable(self):
+        data = self.data()
+        first = select(data)
+        self.assertEqual(first, select(data))
+        lines = first["description"].splitlines()
+        replay = next(line for line in lines if line.startswith("Saved replay"))
+        other = next(line for line in lines if line.startswith("Other sources"))
+        self.assertIn("Jump", replay)
+        self.assertIn("support: 2", replay)
+        self.assertIn("may include original samples", replay)
+        self.assertIn("Jump", other)
+        self.assertIn("sources: 2", other)
+        self.assertIn("estimated human annotation offset (ms; not measured): -10", other)
+        self.assertNotIn("Target", replay + other)
+        self.assertNotIn("private-source-path", first["description"])
+        self.assertTrue(first["can_confirm"] and first["can_correct"])
+
+    def test_locales_missing_names_and_unavailable_api_do_not_change_gates(self):
+        data = self.data()
+        for language, replay, other in (
+            ("en-US", "Saved replay", "Other sources"), ("en-GB", "Saved replay", "Other sources"),
+            ("zh-HK", "已儲存重播", "其他來源"), ("zh-TW", "已儲存重播", "其他來源"),
+            ("zh-CN", "已保存重放", "其他来源"),
+        ):
+            view = select(data, language=language)
+            self.assertTrue(any(line.startswith(replay) for line in view["description"].splitlines()))
+            self.assertTrue(any(line.startswith(other) for line in view["description"].splitlines()))
+            self.assertLessEqual(len(view["description"]), 4096)
+        knowledge = deepcopy(data[-1])
+        del knowledge["binding_id"]["bind1"]
+        view = select(data, knowledge=knowledge)
+        lines = "\n".join(line for line in view["description"].splitlines()
+                          if line.startswith(("Saved replay", "Other sources")))
+        self.assertIn("Name unavailable", lines)
+        self.assertNotIn("bind1", lines)
+        self.assertTrue(view["can_confirm"] and view["can_correct"])
+        without_area = deepcopy(data[1])
+        without_area["clips"][0]["area"] = None
+        no_grant = select(data, state=without_area, clip=without_area["clips"][0])
+        self.assertFalse(no_grant["can_correct"])
+        self.assertNotEqual(view["receipt"], no_grant["receipt"])
+
+    def test_missing_model_api_preserves_review_and_marks_unavailable(self):
+        from unittest.mock import patch
+        from shadowplayer_worker.learning.video_learning import VideoModel
+
+        data = self.data()
+        with patch.object(VideoModel, "predict_other_sources", None, create=True):
+            view = select(data)
+        self.assertIn("Other sources · unavailable", view["description"])
+        self.assertTrue(view["can_confirm"] and view["can_correct"])
+
+    def test_prediction_budget_keeps_full_review_and_uses_compact_pair(self):
+        from shadowplayer_worker.app.native_video_review import _append_predictions
+
+        full = ("Saved replay · suggestion · " + "x" * 40, "Other sources · suggestion")
+        compact = ("Saved replay · suggestion", "Other sources · insufficient · details shortened")
+        full_size = len("\n".join(full)) + 1
+        compact_size = len("\n".join(compact)) + 1
+        original = "界" * (4096 - full_size)
+        self.assertEqual(_append_predictions(original, full, compact), original + "\n" + "\n".join(full))
+        original += "界"
+        self.assertEqual(_append_predictions(original, full, compact), original + "\n" + "\n".join(compact))
+        original = "界" * (4096 - compact_size)
+        self.assertEqual(len(_append_predictions(original, full, compact)), 4096)
+        self.assertEqual(_append_predictions(original + "界", full, compact), original + "界")
+        self.assertEqual(_append_predictions("x" * 4096, full, compact), "x" * 4096)
+
+    def test_compact_prediction_labels_and_receipt_remain_local(self):
+        from unittest.mock import patch
+        from shadowplayer_worker.app import native_video_review as review
+
+        data = self.data()
+        # All five languages retain the file identity caveat.
+        for language in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            full, compact = review._saved_prediction_lines(
+                review.VideoModel(data[0], data[2]), data[2][0],
+                data[0].get_scope("scope0"), data[-1], language)
+            self.assertNotEqual(full, compact)
+            self.assertIn("SHA-256", full[1])
+            self.assertIn("SHA-256", compact[1])
+            self.assertIn(review._PREDICTION_WORDS["shortened"][review._LANGUAGES.index(language)], compact[1])
+        compact = ("Saved replay · suggestion", "Other sources · suggestion · details shortened")
+        with patch.object(review, "_saved_prediction_lines", return_value=(("x" * 4096, "y"), compact)):
+            first, second = select(data), select(data)
+        self.assertEqual(first, second)
+        self.assertTrue(first["description"].endswith("\n".join(compact)))
+        self.assertTrue(first["can_confirm"] and first["can_correct"])
+        self.assertIn("scope0", first["description"])
+        self.assertNotIn("private-source-path", first["description"])
+        with patch.object(review, "_saved_prediction_lines",
+                          return_value=(("Saved replay · suggestion", "Other sources · suggestion"), compact)):
+            changed = select(data)
+        self.assertNotEqual(first["receipt"], changed["receipt"])
+        self.assertEqual((first["can_confirm"], first["can_correct"]),
+                         (changed["can_confirm"], changed["can_correct"]))
+
+    def test_no_other_sources_is_explicit(self):
+        data = fixture()
+        view = select(data)
+        self.assertIn("Other sources · insufficient", view["description"])
+        self.assertNotIn("private-source-path", view["description"])
 
 
 if __name__ == "__main__":

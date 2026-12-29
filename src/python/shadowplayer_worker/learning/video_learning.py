@@ -168,8 +168,52 @@ def _distance(a: Frame, b: Frame) -> float:
     return 0.7 * luma + 0.15 * change + 0.15 * motion
 
 
+# OpenAI-Codex_CrossSourceAB: Match the extractor's floor(local * 8 / size) cells.
+def _visible_cells(rect: tuple, masks: tuple) -> tuple[int, ...]:
+    x, y, width, height = rect
+    xs = tuple(x + (i * width + 7) // 8 for i in range(9))
+    ys = tuple(y + (i * height + 7) // 8 for i in range(9))
+    visible = []
+    for row in range(8):
+        for col in range(8):
+            left, right = xs[col], xs[col + 1]
+            top, bottom = ys[row], ys[row + 1]
+            if left == right or top == bottom:
+                continue
+            if any(left < mx + mw and mx < right and top < my + mh and my < bottom
+                   for mx, my, mw, mh in masks):
+                continue
+            visible.append(row * 8 + col)
+    return tuple(visible)
+
+
+def _visible_distance(a: Frame, b: Frame, cells: tuple[int, ...]) -> tuple[float, float]:
+    # Preserve the original distance as a lower bound for the new score.
+    original = _distance(a, b)
+    if (a.dx is None) != (b.dx is None):
+        return original, original
+    luma = sum(abs(a.luma[i] - b.luma[i]) for i in cells) / (len(cells) * 255)
+    change = abs(a.change_milli - b.change_milli) / 1000
+    if a.dx is None:
+        visible = 0.8 * luma + 0.2 * change
+    else:
+        motion = (min(abs(a.dx - b.dx) / 32, 1) + min(abs(a.dy - b.dy) / 32, 1)) / 2
+        visible = 0.7 * luma + 0.15 * change + 0.15 * motion
+    return original, max(original, visible)
+
+
 def _label(link: InputLink) -> tuple[str | None, str | None, str | None]:
     return link.binding_id, link.object_id, link.card_id
+
+
+@dataclass(frozen=True, slots=True)
+class SourcePrediction:
+    """Independent-source suggestion. Offset is an estimate, not a measured input."""
+
+    status: str
+    label: tuple[str | None, str | None, str | None] | None
+    sources: int
+    offset_ms: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,6 +332,83 @@ class VideoModel:
         if support < 2:
             return Prediction("insufficient", None, support)
         return Prediction("predicted", label, support)
+
+    # OpenAI-Codex_CrossSourceAB: Never use the target's own media as evidence.
+    def predict_other_sources(self, evidence_id: str) -> SourcePrediction:
+        """Suggest from reviewed, geometrically matching, independent media only."""
+        if type(evidence_id) is not str or evidence_id not in self._features:
+            raise ValueError("unknown_evidence")
+        target = self._features[evidence_id]
+        evidence = self._book.get_evidence(target.evidence_id)
+        scope = self._book.get_scope(target.scope_id)
+        if (evidence is None or scope is None or evidence.scope_id != scope.id
+                or scope.clip_id != target.clip_id
+                or not evidence.start_ms <= target.frame.at_ms < evidence.end_ms):
+            raise ValueError("evidence_mismatch")
+        geometry = _geometry(scope, target.masks)
+        cells = _visible_cells(*geometry)
+        if not cells:
+            return SourcePrediction("insufficient", None, 0, None)
+
+        # Collapse duplicate reviews of the same media frame. Geometry is checked
+        # before considering a label; aliases and the target SHA cannot vote.
+        groups = {}
+        for truth, feature in self._active():
+            if feature.clip_sha256 == target.clip_sha256:
+                continue
+            origin = self._book.get_scope(feature.scope_id)
+            if _geometry(origin, feature.masks) != geometry:
+                continue
+            key = (feature.clip_sha256, feature.frame.at_ms)
+            frame, labels, times = groups.setdefault(key, (feature.frame, set(), set()))
+            labels.add(_label(truth.link))
+            times.add(truth.link.input_ms)
+
+        if not groups:
+            return SourcePrediction("insufficient", None, 0, None)
+        distances = [(*_visible_distance(target.frame, frame, cells), sha, at, labels, times)
+                     for (sha, at), (frame, labels, times) in groups.items()]
+        original_best = min(row[0] for row in distances)
+        eligible = [row for row in distances if row[0] <= _DISTANCE_LIMIT
+                    and row[0] <= original_best + _MARGIN]
+        best = min((row[1] for row in eligible), default=float("inf"))
+        if best > _DISTANCE_LIMIT:
+            return SourcePrediction("unfamiliar", None, 0, None)
+        near = [(distance, sha, at, labels, times)
+                for _, distance, sha, at, labels, times in eligible
+                if distance <= _DISTANCE_LIMIT and distance <= best + _MARGIN]
+        sources = len({row[1] for row in near})
+        labels = set().union(*(row[3] for row in near))
+        if len(labels) != 1:
+            return SourcePrediction("conflict", None, sources, None)
+        if sources < 2:
+            return SourcePrediction("insufficient", None, sources, None)
+        label = next(iter(labels))
+        offset = None
+        if label[0] is not None:
+            # Each source contributes only its uniquely closest frame. Ties or
+            # conflicting timestamps at that frame make timing ambiguous.
+            by_source = {}
+            for distance, sha, at, _, times in near:
+                by_source.setdefault(sha, []).append((distance, at, times))
+            offsets = []
+            for entries in by_source.values():
+                nearest = min(row[0] for row in entries)
+                closest = [row for row in entries if row[0] == nearest]
+                if len(closest) != 1 or len(closest[0][2]) != 1:
+                    return SourcePrediction("predicted", label, sources, None)
+                _, at, times = closest[0]
+                input_ms = next(iter(times))
+                delta = input_ms - at
+                # Zero can be a default timestamp or a same-frame placeholder.
+                if input_ms != 0 and delta != 0:
+                    offsets.append(delta)
+            if (len(offsets) >= 2 and (all(x > 0 for x in offsets) or all(x < 0 for x in offsets))
+                    and max(offsets) - min(offsets) <= 50 and all(abs(x) <= 1000 for x in offsets)):
+                estimate = sorted(offsets)[(len(offsets) - 1) // 2]
+                if evidence.start_ms <= target.frame.at_ms + estimate < evidence.end_ms:
+                    offset = estimate
+        return SourcePrediction("predicted", label, sources, offset)
 
     def merge(self, other: VideoModel) -> VideoModel:
         if type(other) is not VideoModel:
