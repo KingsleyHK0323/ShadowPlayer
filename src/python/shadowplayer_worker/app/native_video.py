@@ -11,6 +11,7 @@ OpenAI-Codex_InventoryServiceY
 OpenAI-Codex_PostRemoveExportAA
 OpenAI-Codex_CatalogNamesAE
 """
+# OpenAI-Codex_RecheckServiceAH
 from __future__ import annotations
 
 from dataclasses import asdict
@@ -404,6 +405,7 @@ class NativeVideo:
         self._analysis_counts = None
         # Local evidence receipts are not permissions and never cross an export.
         self._local_features = {}
+        self._recheck = None
         self._evidence_selection = None
 
     @staticmethod
@@ -435,6 +437,38 @@ class NativeVideo:
 
     def _moment_verified(self, game, book, clip, feature):
         return self._valid_window(book, clip, feature) and self._local_feature(game, book, feature)
+
+    def _recheck_ready(self, game, state, revision):
+        proof = self._recheck
+        clip = self._current(state)
+        return bool(proof and proof["game"] == game and proof["revision"] == revision
+                    and proof["epoch"] == self._area_revision and self._live(game, clip)
+                    and proof["area"] == _digest(self._area_key(game, clip)))
+
+    def _verify_recheck(self, proof, repository, game, state, revision):
+        # The receipt contains hashes and identifiers only. It never grants a new area.
+        clip = self._current(state)
+        _need(proof and proof["repository"] is repository and proof["game"] == game
+              and proof["revision"] == revision and proof["epoch"] == self._area_revision
+              and self._live(game, clip) and proof["area"] == _digest(self._area_key(game, clip))
+              and proof["state"] == _digest(state) and self._review_bound(repository, clip), "changed")
+        book, features, _ = _model(state)
+        by_id = {f.evidence_id: f for f in features}
+        _need(0 < len(proof["frames"]) <= 48, "changed")
+        for at, digest, evidence_id, receipt in proof["frames"]:
+            feature = by_id.get(evidence_id)
+            _need(feature is not None and feature.frame.at_ms == at
+                  and _digest(feature.frame.to_dict()) == digest
+                  and feature.scope_id == clip["area"]["scope_id"]
+                  and [list(r) for r in feature.masks] == clip["masks"]
+                  and self._valid_window(book, clip, feature)
+                  and self._feature_receipt(book, feature) == receipt
+                  and self._local_feature(game, book, feature), "changed")
+        proposals = {p["id"]: p for p in state["book"]["proposals"]}
+        evidence_ids = {row[2] for row in proof["frames"]}
+        _need(len(proof["proposals"]) <= 48 and len(set(proof["proposals"])) == len(proof["proposals"])
+              and all(p in proposals and proposals[p]["model_id"] == "local_model"
+                      and proposals[p]["evidence_id"] in evidence_ids for p in proof["proposals"]), "changed")
 
     def _clear_reference_checks(self):
         if self._inventory_context is not None:
@@ -675,6 +709,7 @@ class NativeVideo:
         return view
 
     def _revoke(self):
+        self._recheck = None
         self._clear_reference_checks()
         self._cancel_storage()
         self._clear_observation()
@@ -821,6 +856,7 @@ class NativeVideo:
             self._pending = None
             self._review_path = ""
         if self._job and now >= self._job["deadline"]:
+            self._recheck = None
             use = self._uses.get(self._job["job_id"])
             if use:
                 use["cancelled"] = True
@@ -988,6 +1024,9 @@ class NativeVideo:
                 "can_unlink": not busy, "can_clear_cache": not busy, "can_delete_original": False}
         if extra:
             view.update(extra)
+        if (not busy and not self._pending and not self._storage_pending and not self._evidence_selection
+                and self._recheck_ready(self._game_id, state, self._revision)):
+            view["can_recheck"] = True
         return view
 
     def handle(self, op: str, params: dict, *, repository) -> dict:
@@ -1041,6 +1080,8 @@ class NativeVideo:
                 self._job = None
             # A join acknowledgement never returns a view or changes the active game.
             return {"released": True}
+        recheck_blocked = bool(self._pending or self._storage_pending or self._job or self._uses
+                               or self._size_job or self._evidence_selection)
         reference_blocked = bool(self._pending or self._storage_pending or self._job
                                  or self._uses or self._size_job or self._evidence_selection)
         if action == "check-reference" and (game != self._game_id or self._revision is None):
@@ -1048,6 +1089,8 @@ class NativeVideo:
             raise ValueError("changed")
         self._switch(game)
         self._expire()
+        if self._recheck and self._recheck["repository"] is not repository:
+            self._recheck = None
         if self._evidence_selection and self._evidence_selection["repository"] is not repository:
             self._clear_observation()
         if self._storage_pending and action not in ("refresh", "confirm-review", "cancel-review"):
@@ -1146,6 +1189,7 @@ class NativeVideo:
                           "save-configuration", "save-sync", "relink", "reload", "merge"), "changed")
             before = revision
             write_verified = False
+            self._recheck = None
             write_started = True
             revision = repository.write(game, "video", before, state, "video:" + key, expected_value=raw)
             _number(revision)
@@ -1276,49 +1320,72 @@ class NativeVideo:
                 parsed = tuple(Frame.from_dict(f) for f in frames)
                 _need(all(clip["start"] <= f.at_ms < clip["end"] for f in parsed))
                 _need(all(a.at_ms < b.at_ms for a, b in zip(parsed, parsed[1:])))
-                book, features, model = _model(state)
-                existing = {(f.clip_id, f.frame.at_ms, f.scope_id): f for f in features}
-                added = 0
-                receipts = {}
-                for frame in parsed:
-                    key = (clip["id"], frame.at_ms, job["scope_id"])
-                    if key in existing:
-                        _need(existing[key].frame == frame and
-                              [list(r) for r in existing[key].masks] == job["masks"])
-                        f = existing[key]
-                        _need(self._valid_window(book, clip, f), "changed")
+                if job.get("review_only") is True:
+                    proof = job["proof"]
+                    self._verify_recheck(proof, repository, game, state, revision)
+                    _need(processed == proof["processed"] and
+                          tuple((f.at_ms, _digest(f.to_dict())) for f in parsed)
+                          == tuple((at, digest) for at, digest, _, _ in proof["frames"]), "changed")
+                    self._analysis_counts = {"processed": processed, "retained": len(parsed)}
+                    self._status = "analyzed"
+                    extra.update(ingested=0, review_only=True, verified_proposals=list(proof["proposals"]))
+                else:
+
+                    book, features, model = _model(state)
+                    existing = {(f.clip_id, f.frame.at_ms, f.scope_id): f for f in features}
+                    added = 0
+                    receipts = {}
+                    created = []
+                    for frame in parsed:
+                        key = (clip["id"], frame.at_ms, job["scope_id"])
+                        if key in existing:
+                            _need(existing[key].frame == frame and
+                                  [list(r) for r in existing[key].masks] == job["masks"])
+                            f = existing[key]
+                            _need(self._valid_window(book, clip, f), "changed")
+                            receipts[game, f.clip_id, f.evidence_id] = self._feature_receipt(book, f)
+                            continue
+                        _need(len(state["features"]) < 256)
+                        evidence_id = _new_id()
+                        start, end = annotation_window(frame.at_ms, clip["start"], clip["end"])
+                        book.add_evidence(Evidence(evidence_id, job["scope_id"], start, end))
+                        f = FeatureEvidence(evidence_id, clip["id"], clip["sha256"], job["scope_id"],
+                                            tuple(tuple(r) for r in job["masks"]), frame)
+                        state["features"].append(_feature_data(f))
                         receipts[game, f.clip_id, f.evidence_id] = self._feature_receipt(book, f)
-                        continue
-                    _need(len(state["features"]) < 256)
-                    evidence_id = _new_id()
-                    start, end = annotation_window(frame.at_ms, clip["start"], clip["end"])
-                    book.add_evidence(Evidence(evidence_id, job["scope_id"], start, end))
-                    f = FeatureEvidence(evidence_id, clip["id"], clip["sha256"], job["scope_id"],
-                                        tuple(tuple(r) for r in job["masks"]), frame)
-                    state["features"].append(_feature_data(f))
-                    receipts[game, f.clip_id, f.evidence_id] = self._feature_receipt(book, f)
-                    existing[key] = f
-                    scope = book.get_scope(job["scope_id"])
-                    prediction = model.predict(frame, scope, f.masks)
-                    if prediction.status == "predicted":
-                        link_values = dict(zip(("binding_id", "object_id", "card_id"), prediction.label))
-                        try:
-                            link = self._link(link_values, frame.at_ms, knowledge)
-                        except ValueError:
-                            link = None
-                        if link is not None:
-                            book.add_proposal(Proposal(_new_id(), evidence_id, "local_model", link))
-                    added += 1
-                state["book"] = json.loads(book.to_json())
-                save()
-                # Publish only after the complete authorized batch was verified.
-                self._local_features.update(receipts)
-                if len(self._local_features) > 256:
-                    live_ids = {f.evidence_id for f in _model(state)[1]}
-                    self._local_features = {k: v for k, v in self._local_features.items() if k[2] in live_ids}
-                self._analysis_counts = {"processed": processed, "retained": len(parsed)}
-                self._status = "analyzed"
-                extra["ingested"] = added
+                        existing[key] = f
+                        scope = book.get_scope(job["scope_id"])
+                        prediction = model.predict(frame, scope, f.masks)
+                        if prediction.status == "predicted":
+                            link_values = dict(zip(("binding_id", "object_id", "card_id"), prediction.label))
+                            try:
+                                link = self._link(link_values, frame.at_ms, knowledge)
+                            except ValueError:
+                                link = None
+                            if link is not None:
+                                proposal = Proposal(_new_id(), evidence_id, "local_model", link)
+                                book.add_proposal(proposal)
+                                created.append(proposal.id)
+                        added += 1
+                    state["book"] = json.loads(book.to_json())
+                    save()
+                    # Publish only after the complete authorized batch was verified.
+                    self._local_features.update(receipts)
+                    if len(self._local_features) > 256:
+                        live_ids = {f.evidence_id for f in _model(state)[1]}
+                        self._local_features = {k: v for k, v in self._local_features.items() if k[2] in live_ids}
+                    self._analysis_counts = {"processed": processed, "retained": len(parsed)}
+                    self._status = "analyzed"
+                    extra["ingested"] = added
+                    manifest = tuple((f.at_ms, _digest(f.to_dict()),
+                                      existing[clip["id"], f.at_ms, job["scope_id"]].evidence_id,
+                                      receipts[game, clip["id"],
+                                               existing[clip["id"], f.at_ms, job["scope_id"]].evidence_id])
+                                     for f in parsed)
+                    self._recheck = {"repository": repository, "game": game, "revision": revision,
+                                     "epoch": self._area_revision, "area": _digest(self._area_key(game, clip)),
+                                     "state": _digest(state), "processed": processed, "frames": manifest,
+                                     "proposals": tuple(created), "budget": job["review_budget"]}
             else:
                 _need(self._job is None and (not self._uses or action == "select-clip"
                       or action == "predict" and all(u["kind"] == "preview" and not u["cancelled"]
@@ -1482,21 +1549,35 @@ class NativeVideo:
                     self._selected["mask"] = -1
                     save()
                 elif action == "analyze":
-                    no_payload()
+                    review_only = bool(payload)
+                    if review_only:
+                        _fields(payload, "review_only")
+                        _need(not recheck_blocked and payload["review_only"] is True and value == ""
+                              and self._recheck_ready(game, state, revision), "changed")
                     clip = current()
                     _media_range(clip["start"], clip["end"])
                     area = clip["area"]
                     _need(self._live(game, clip) and _edges(edits, "region") == area["rect"])
-                    _need(len(state["features"]) < 256, "capacity")
+                    proof = self._recheck if review_only else None
+                    if review_only:
+                        self._recheck = None
+                        self._verify_recheck(proof, repository, game, state, revision)
+                        budget = proof["budget"]
+                    else:
+                        _need(len(state["features"]) < 256, "capacity")
+                        budget = min(48, 256 - len(state["features"]))
+                    self._recheck = None
                     self._analysis_counts = None
                     descriptor = {"job_id": _new_id(), "game_id": game, "clip_id": clip["id"],
                                   "clip_sha256": clip["sha256"], "scope_id": area["scope_id"],
                                   "authorization_id": area["authorization_id"], "rect": area["rect"],
-                                  "masks": clip["masks"],
-                                  "review_budget": min(48, 256 - len(state["features"]))}
+                                  "masks": clip["masks"], "review_budget": budget}
                     self._acquire(repository, game, clip["id"], descriptor["job_id"], "analysis")
                     self._job = {**json.loads(_canonical(descriptor)), "revision": revision,
                                  "deadline": self._clock() + 1800, "paused": False}
+                    if review_only:
+                        self._job.update(review_only=True, proof=proof)
+                        extra["review_only"] = True
                     self._status = "running"
                     extra["job"] = descriptor
                 elif action == "predict":

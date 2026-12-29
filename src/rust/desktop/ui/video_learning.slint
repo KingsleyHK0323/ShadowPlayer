@@ -328,6 +328,7 @@ export component VideoLearning inherits Rectangle {
     in property <bool> paused: false;
     in property <bool> can-edit: false;
     in property <bool> can-analyze: false;
+    in property <bool> can-recheck: false;
     in property <bool> can-pause: false;
     in property <bool> can-resume: false;
     in property <bool> can-cancel: false;
@@ -469,6 +470,14 @@ export component VideoLearning inherits Rectangle {
             root.moment-preview-cleared = false;
         }
     }
+    // Rechecking requires a live, unchanged selection; the host validates it again.
+    property <bool> recheck-ready: root.panel-active && root.verified && root.draft-current && root.can-recheck &&
+        root.region-authorized && !root.area-edited && !root.mask-draft &&
+        root.clip-index >= 0 && root.clip-index < root.clips.length &&
+        !root.busy && !Desk.busy && !Desk.confirming && !Desk.authorized && !Desk.running && !Desk.paused &&
+        !root.can-discard-draft && !root.review-pending && root.review-stage == 0 &&
+        !root.preview-active && root.size-state != 1 && !root.batch-checking &&
+        !root.evidence-pending && !root.correction-open;
     property <bool> can-select-moment: root.panel-active && root.verified && root.can-edit &&
         root.draft-current && root.region-authorized && !root.area-edited && !root.mask-draft &&
         !root.busy && !Desk.confirming && root.review-stage == 0 &&
@@ -1074,6 +1083,22 @@ export component VideoLearning inherits Rectangle {
                             "选择建议以查看证据。确认或拒绝显示的值。编辑区用于新增或更正。");
                         wrap: word-wrap;
                     }
+                    if root.recheck-ready : VerticalLayout {
+                        spacing: 6px;
+                        VideoCopy {
+                            text: Desk.tx("Analysis is saved. Recheck the same clip before selecting or labeling frames. This does not save another copy.",
+                                "Analysis is saved. Recheck the same clip before selecting or labelling frames. This does not save another copy.",
+                                "分析已儲存。請重新核對同一片段，再選取或標註影格。此步驟不會另存一份資料。",
+                                "分析已儲存。請重新核對同一片段，再選取或標註影格。此步驟不會另存一份資料。",
+                                "分析已保存。请重新核对同一片段，再选择或标注画面。此步骤不会另存一份数据。");
+                            wrap: word-wrap;
+                        }
+                        VideoButton {
+                            caption: Desk.tx("Recheck frames", "Recheck frames", "重新核對影格", "重新核對影格", "重新核对画面");
+                            available: root.recheck-ready;
+                            invoke => { if (root.recheck-ready) { root.send("recheck", ""); } }
+                        }
+                    }
                     if root.moment-preview-ready : VideoCopy {
                         text: Desk.tx("Verified masked frame", "Verified masked frame", "已核實遮罩影格", "已核實遮罩影格", "已核实遮罩画面") + " · " + root.time-label;
                     }
@@ -1227,7 +1252,7 @@ export component VideoLearning inherits Rectangle {
                                     "選擇保留影格前，請先檢視並授權片段範圍。",
                                     "选择保留画面前，请先查看并授权片段范围。");
                             }
-                            if root.region-authorized && root.moments.length == 0 : VideoCopy {
+                            if root.region-authorized && root.moments.length == 0 && !root.can-recheck : VideoCopy {
                                 text: Desk.tx("No verified retained frames are available. Analyze the authorized clip first. If results expired, analyze it again.",
                                     "No verified retained frames are available. Analyse the authorised clip first. If results expired, analyse it again.",
                                     "沒有可用的已核實保留影格。請先分析已授權片段；結果過期時請重新分析。",
@@ -1771,3 +1796,4 @@ export component VideoLearning inherits Rectangle {
     }
 }
 // OpenAI-Codex_VS_Designer01
+// OpenAI-Codex_RecheckSurfaceAH

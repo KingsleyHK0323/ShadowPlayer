@@ -131,7 +131,7 @@ class VideoContractTests(unittest.TestCase):
         with patch.object(video, "synthetic_ivf", return_value=Path("unused")), \
              patch.object(video, "encode_fixture") as encode, \
              patch.object(video, "probe_fixture") as probe, \
-             patch.object(video, "probe_header_fixture") as header, \
+             patch.object(video, "probe_header_fixture", return_value="header") as header, \
              patch.object(video, "decode_fixture") as decode:
             for phase, operation, code in (("encode", encode, "encode"), ("probe", probe, "probe"),
                                            ("header", header, "header-probe"), ("decode", decode, "decode")):
@@ -377,7 +377,7 @@ class VideoContractTests(unittest.TestCase):
         with patch.object(video, "synthetic_ivf", return_value=Path("unused")), \
              patch.object(video, "encode_fixture") as encode, \
              patch.object(video, "probe_fixture") as decoded, \
-             patch.object(video, "probe_header_fixture") as header, \
+             patch.object(video, "probe_header_fixture", return_value="header") as header, \
              patch.object(video, "decode_fixture") as decode, patch("builtins.print") as output:
             trace = Mock()
             for operation, name in ((encode, "encode"), (decoded, "probe"),
@@ -402,6 +402,37 @@ class VideoContractTests(unittest.TestCase):
             output.assert_called_once_with("VIDEO_SYNTHETIC_OK containers=mp4,mov,mkv,avi,webm protocol=fd", flush=True)
 
 
+
+    # OpenAI-Codex_HeaderTraceAH: Only verified MOV sample tables emit the fixed marker.
+    def test_smoke_reports_only_verified_mov_tables(self):
+        def header_result(_ffprobe, _fixture, extension, _demuxer):
+            return "stsd" if extension in ("mp4", "mov") else "header"
+
+        with patch.object(video, "synthetic_ivf", return_value=Path("unused")), \
+             patch.object(video, "encode_fixture") as encode, \
+             patch.object(video, "probe_fixture") as decoded, \
+             patch.object(video, "probe_header_fixture", side_effect=header_result) as header, \
+             patch.object(video, "decode_fixture") as decode, patch("builtins.print") as output:
+            video.smoke(Path("ffmpeg"), Path("ffprobe"), Path("work"))
+            self.assertEqual(output.call_args_list, [
+                call("VIDEO_SYNTHETIC_MOV_STSD_OK container=mp4", flush=True),
+                call("VIDEO_SYNTHETIC_MOV_STSD_OK container=mov", flush=True),
+                call("VIDEO_SYNTHETIC_OK containers=mp4,mov,mkv,avi,webm protocol=fd", flush=True),
+            ])
+            for operation in (encode, decoded, header, decode):
+                self.assertEqual(operation.call_count, 5)
+
+    def test_smoke_rejects_header_failure_without_success_output(self):
+        failure = video.StageFailure("synthetic-mp4-header-dref")
+        with patch.object(video, "synthetic_ivf", return_value=Path("unused")), \
+             patch.object(video, "encode_fixture"), patch.object(video, "probe_fixture"), \
+             patch.object(video, "probe_header_fixture", side_effect=failure), \
+             patch.object(video, "decode_fixture") as decode, patch("builtins.print") as output:
+            with self.assertRaises(video.StageFailure) as error:
+                video.smoke(Path("ffmpeg"), Path("ffprobe"), Path("work"))
+            self.assertIs(error.exception, failure)
+            decode.assert_not_called()
+            output.assert_not_called()
 
     def test_component_list_parsing(self):
         report = " D  mov,mp4,m4a QuickTime\n V....D h264 decoder\n ... testsrc source\n"

@@ -67,6 +67,7 @@ export global Studio {
     in-out property <bool> v-paused : false;
     in-out property <bool> v-can-edit : false;
     in-out property <bool> v-can-analyze : false;
+    in-out property <bool> v-can-recheck: false;
     in-out property <bool> v-can-pause : false;
     in-out property <bool> v-can-resume : false;
     in-out property <bool> v-can-cancel : false;
@@ -519,6 +520,7 @@ export component StudioPanel inherits Rectangle {
                 paused : Studio.v-paused;
                 can-edit : Studio.v-can-edit;
                 can-analyze : Studio.v-can-analyze;
+                can-recheck: Studio.v-can-recheck;
                 can-pause : Studio.v-can-pause;
                 can-resume : Studio.v-can-resume;
                 can-cancel : Studio.v-can-cancel;
@@ -804,3 +806,4 @@ export component StudioPanel inherits Rectangle {
 // OpenAI-Codex_StudioLayoutAC
 // OpenAI-Codex_WorkspaceLayoutAE
 // OpenAI-Codex_CompactFilesAG
+// OpenAI-Codex_RecheckSurfaceAH

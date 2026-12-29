@@ -1122,6 +1122,166 @@ class NativeKnowledgeTests(unittest.TestCase):
         self.assertEqual(self.repo.writes, writes)
 
 
+    # OpenAI-Codex_RequiredFieldAH
+    def test_field_definition_conflicts_are_actionable(self):
+        game = self.create_game("Game")
+        rows = self.create_record("One")
+        record_id = rows[0]["id"]
+        self.call("new-field")
+        self.confirm(self.call("save", edits={"field-key": "note", "field-label": "Note",
+                                               "field-kind": "text", "required": "false"}))
+        self.call("section", "0")
+        self.call("select", record_id)
+        self.confirm(self.call("save", edits={"note": "not a number"}))
+        self.call("new-field")
+        empty = self.call("refresh")
+        self.assertFalse(empty["can_save"])
+        writes = list(self.repo.writes)
+        original = copy.deepcopy(self.repo.values[game])
+        for language in LANGUAGES:
+            self.language = language
+            for key, code in (("name", "field-key-reserved"), ("note", "field-key-duplicate"),
+                              ("bad.field", "field-key-invalid")):
+                draft = self.call("edit", edits={"field-key": key, "field-label": "New",
+                                                 "field-kind": "text", "required": "false"})
+                self.assertFalse(draft["can_save"])
+                self.assertIn(knowledge._t(language, code), draft["notice"])
+                rejected = self.call("save")
+                self.assertFalse(rejected["reviewing"])
+                self.assertIn(knowledge._t(language, code), rejected["notice"])
+                self.assertEqual(rejected["fields"], draft["fields"])
+                self.assertEqual(self.repo.writes, writes)
+                self.assertEqual(self.repo.values[game], original)
+        self.call("discard")
+        if self.call("refresh")["view"] != 1:
+            self.call("fields")
+        self.call("select", "note")
+        for language in LANGUAGES:
+            self.language = language
+            draft = self.call("edit", edits={"field-kind": "integer"})
+            self.assertFalse(draft["can_save"])
+            self.assertIn(knowledge._t(language, "field-type-conflict"), draft["notice"])
+            self.assertIn("(1)", draft["notice"])
+            rejected = self.call("save")
+            self.assertFalse(rejected["reviewing"])
+            self.assertEqual(rejected["fields"], draft["fields"])
+            self.assertEqual(self.repo.writes, writes)
+            self.assertEqual(self.repo.values[game], original)
+        draft = self.call("edit", edits={"field-kind": "text", "field-label": "Updated"})
+        self.assertTrue(draft["can_save"])
+        review = self.call("save")
+        self.assertTrue(review["can_confirm"])
+        self.call("cancel-review")
+        self.assertEqual(self.repo.writes, writes)
+        self.assertEqual(self.repo.values[game], original)
+        self.confirm(self.call("save"))
+        self.assertEqual(len(self.repo.writes), len(writes) + 1)
+        self.assertEqual(self.repo.values[game][1]["manual"]["records"][0]["values"]["note"], "not a number")
+
+
+    def test_required_field_guidance_preserves_draft_and_history(self):
+        game = self.create_game("Game")
+        self.create_record("One")
+        self.create_record("Two")
+        self.call("new-field")
+        edits = {"field-key": "rating", "field-label": "Rating",
+                 "field-kind": "integer", "required": "true"}
+        writes = list(self.repo.writes)
+        original = copy.deepcopy(self.repo.values[game])
+        for language in LANGUAGES:
+            self.language = language
+            draft = self.call("edit", edits=edits)
+            self.assertFalse(draft["can_save"])
+            self.assertTrue(draft["dirty"])
+            self.assertIn(knowledge._t(language, "field-required-existing"), draft["notice"])
+            self.assertIn("(2)", draft["notice"])
+            rejected = self.call("save")
+            self.assertFalse(rejected["reviewing"])
+            self.assertEqual(rejected["fields"], draft["fields"])
+            self.assertEqual(self.repo.writes, writes)
+            self.assertEqual(self.repo.values[game], original)
+        self.call("discard")
+        self.assertEqual(self.repo.values[game], original)
+
+        self.call("new-field")
+        invalid = self.call("save", edits={"field-key": "rating", "field-label": "",
+                                           "field-kind": "integer", "required": "true"})
+        self.assertFalse(invalid["reviewing"])
+        self.assertNotIn(knowledge._t(self.language, "field-required-existing"), invalid["notice"])
+        review = self.call("save", edits={"field-label": "Rating", "required": "false"})
+        self.assertTrue(review["can_confirm"])
+        self.call("cancel-review")
+        self.assertEqual(self.repo.writes, writes)
+        self.assertEqual(self.repo.values[game], original)
+        self.call("discard")
+
+    def test_required_field_category_and_zero_false_values(self):
+        from unittest.mock import patch
+
+        game = self.create_game("Game")
+        self.create_record("One")
+        self.create_record("Two")
+        ids = {r["title"]: r["id"] for r in self.call("refresh")["rows"]}
+        self.call("section", "2")
+        self.create_record("Card")
+        self.call("new-field")
+        self.confirm(self.call("save", edits={"field-key": "rating", "field-label": "Rating",
+                                               "field-kind": "integer", "required": "false"}))
+        self.call("section", "0")
+        for key, kind in (("rating", "integer"), ("flag", "boolean")):
+            self.call("new-field")
+            self.confirm(self.call("save", edits={"field-key": key, "field-label": key,
+                                                   "field-kind": kind, "required": "false"}))
+        for name, rating, flag in (("One", "0", "false"), ("Two", "2", "true")):
+            self.call("select", ids[name])
+            self.confirm(self.call("save", edits={"rating": rating, "flag": flag}))
+        for key in ("rating", "flag"):
+            self.call("fields")
+            self.call("select", key)
+            draft = self.call("edit", edits={"required": "true"})
+            self.assertTrue(draft["can_save"])
+            self.confirm(self.call("save"))
+        manual = self.repo.values[game][1]["manual"]
+        by_name = {r["values"]["name"]: r["values"] for r in manual["records"]}
+        self.assertEqual(by_name["One"]["rating"], 0)
+        self.assertIs(by_name["One"]["flag"], False)
+
+        # Missing values outside the visible page and search still block creation.
+        self.create_record("Three", rating="3", flag="true")
+        with patch.object(knowledge, "MAX_ROWS", 1):
+            self.call("search", "One", query="One")
+            self.call("new-field")
+            draft = self.call("edit", edits={"field-key": "new_value", "field-label": "New",
+                                              "field-kind": "text", "required": "true"}, query="One")
+            self.assertFalse(draft["can_save"])
+            self.assertIn("(3)", draft["notice"])
+            writes = list(self.repo.writes)
+            self.assertFalse(self.call("save")["reviewing"])
+            self.assertEqual(self.repo.writes, writes)
+
+    def test_required_field_empty_category_and_fill_then_require(self):
+        self.create_game("Empty")
+        self.call("new-field")
+        self.confirm(self.call("save", edits={"field-key": "ready", "field-label": "Ready",
+                                               "field-kind": "boolean", "required": "true"}))
+        self.call("section", "2")
+        self.create_record("Card")
+        self.call("new-field")
+        self.confirm(self.call("save", edits={"field-key": "note", "field-label": "Note",
+                                               "field-kind": "text", "required": "false"}))
+        self.call("fields")
+        self.call("select", "note")
+        blocked = self.call("edit", edits={"required": "true"})
+        self.assertFalse(blocked["can_save"])
+        self.call("discard")
+        self.call("section", "2")
+        row = self.call("refresh")["rows"][0]
+        self.call("select", row["id"])
+        self.confirm(self.call("save", edits={"note": "filled"}))
+        self.call("fields")
+        self.call("select", "note")
+        self.confirm(self.call("save", edits={"required": "true"}))
+
     def test_field_delete_requires_clearing_stored_values(self):
         self.create_game("Game")
         self.call("new-field")
@@ -1524,3 +1684,4 @@ if __name__ == "__main__":
 
 # OpenAI-Codex_RestoreKnowledgeY
 # OpenAI-Codex_GamePublishAE
+# OpenAI-Codex_RequiredFieldAH

@@ -1,4 +1,4 @@
-"""Static language wiring checks. OpenAI-Codex_LanguageEntry."""
+"""Static language wiring checks. OpenAI-Codex_LanguageEntry, OpenAI-Codex_LanguageCheckAH."""
 
 from pathlib import Path
 import re
@@ -92,6 +92,51 @@ class NativeLanguageActionsTests(unittest.TestCase):
             self.assertEqual(len(re.findall(r"\broot\s*\.\s*activated\s*\(", body)), 1)
         self.assertNotRegex(pressed, r"\broot\s*\.\s*activated\s*\(")
         self.assertRegex(released, r"\bdown-key\b")
+
+    def test_settings_persists_only_an_applied_language(self):
+        settings = read_ui("settings.slint")
+        choices = one_block(settings, r"\bcomponent\s+LanguageChoices\b[^{]*\{")
+        choose = one_block(choices, r"\bfunction\s+choose\s*\([^)]*\)\s*\{")
+        self.assertEqual(len(re.findall(r"\bcallback\s+applied\s*\(\s*\)\s*;", choices)), 1)
+        changed = one_block(choose, r"\bif\s*\(\s*language\s*!=\s*Desk\s*\.\s*lang\s*\)\s*\{")
+        applied = one_block(changed, r"\bif\s*\(\s*Desk\s*\.\s*lang\s*==\s*language\s*\)\s*\{")
+        language_action = r'\bDesk\s*\.\s*action\s*\(\s*"language"\s*,'
+        applied_call = r"\broot\s*\.\s*applied\s*\(\s*\)"
+        self.assertEqual(len(re.findall(language_action, choose)), 1)
+        self.assertEqual(len(re.findall(r"\bDesk\s*\.\s*action\s*\(", choose)), 1)
+        self.assertEqual(len(re.findall(applied_call, choose)), 1)
+        self.assertRegex(applied, applied_call)
+        self.assertLess(re.search(language_action, changed).start(),
+                        re.search(applied_call, changed).start())
+        self.assertNotRegex(choose, r'\bDesk\s*\.\s*action\s*\(\s*"(?:preferences|updates|accept)"')
+        self.assertNotRegex(choose, r"\bDesk\s*\.\s*lang\s*=(?!=)")
+        self.assertRegex(choose, r"\broot\s*\.\s*chosen\s*\(")
+
+        instances = blocks(settings, r"\bLanguageChoices\s*\{")
+        self.assertEqual(len(instances), 1)
+        handler = one_block(instances[0], r"\bapplied\s*=>\s*\{")
+        guard = (r"\bif\s*\(\s*Desk\.consented\s*&&\s*Desk\.remember-preferences\s*&&\s*"
+                 r"Desk\.profile-ready\s*&&\s*!Desk\.reset-required\s*&&\s*!Desk\.busy\s*&&\s*"
+                 r"!Desk\.confirming\s*\)\s*\{")
+        save = one_block(handler, guard)
+        preference = r'\bDesk\s*\.\s*action\s*\(\s*"preferences"\s*,\s*Desk\s*\.\s*preference-payload\s*\(\s*true\s*\)\s*\)'
+        self.assertEqual(len(re.findall(preference, save)), 1)
+        self.assertEqual(len(re.findall(r"\bDesk\s*\.\s*action\s*\(", handler)), 1)
+        self.assertNotRegex(handler, r"\bDesk\s*\.\s*lang\s*=(?!=)")
+
+        consent_instances = blocks(read_ui("consent.slint"), r"\bLanguageChoices\s*\{")
+        self.assertEqual(len(consent_instances), 1)
+        self.assertNotRegex(consent_instances[0], r"\bapplied\s*=>")
+        self.assertNotRegex(consent_instances[0], r'\bDesk\s*\.\s*action\s*\(\s*"preferences"')
+        self.assertRegex(consent_instances[0], r"\bchosen\s*=>")
+
+        # The header retains its separate language and preference routing.
+        header = one_block(read_ui("main.slint"), r"\bfunction\s+choose_language\s*\([^)]*\)\s*\{")
+        self.assertEqual(len(re.findall(language_action, header)), 1)
+        self.assertEqual(len(re.findall(preference, header)), 1)
+        self.assertRegex(header, r"Desk\.consented\s*&&\s*Desk\.remember-preferences\s*&&\s*"
+                         r"Desk\.profile-ready\s*&&\s*!Desk\.reset-required\s*&&\s*!Desk\.busy")
+        self.assertNotRegex(header, r"\bDesk\s*\.\s*lang\s*=(?!=)")
 
     def test_header_and_controller_validate_language(self):
         main = read_ui("main.slint")

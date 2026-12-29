@@ -1,5 +1,12 @@
 # Change Log
 
+## Unreleased — Drafts, display preferences and frame review
+
+- Explain saving or discarding a Knowledge draft before switching, and filling existing records while a field is optional before making it required.
+- Clarify that display language is retained only when remembering preferences is enabled.
+- Describe the local full-window read before cropping and masking. After focus loss during background analysis, recheck frames under the same valid authorization before reviewing them. Rechecking grants no permission and adds no step.
+- These changes describe the unpublished 1.1.1 candidate. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_studio_docs_ah -->
+
 ## Unreleased — Video metadata and export guidance
 
 - Describe the bounded MPEG-4 mp4v zero-dimension header fallback and the limits of portable or unbound video exports. Keep verified exports and inspect the source before managing it. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_studio_docs_ag -->

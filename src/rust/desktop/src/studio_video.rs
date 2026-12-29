@@ -1,3 +1,4 @@
+// OpenAI-Codex_RecheckHostAH
 // OpenAI-Codex_VideoLocaleAG
 // OpenAI-Codex_MomentPreviewAF
 // OpenAI-Codex_VideoLanguageAE
@@ -753,6 +754,11 @@ fn reference_reply(old: &View, fresh: &View, target: &ReferenceTarget) -> bool {
             a.path == b.path && a.start == b.start && a.end == b.end)
 }
 
+// OpenAI-Codex_RecheckHostAH: A visual reply belongs to the focus generation that requested it.
+fn visual_generation_current(requested: Option<u64>, current: u64, focused: bool) -> bool {
+    focused && requested == Some(current)
+}
+
 struct Pending {
     id: u64, context: Context, epoch: u64, action: String, value: String, edits: Edits,
     write: bool, fingerprint: Option<(Purpose, String, String, String)>, job: Option<Job>,
@@ -760,6 +766,7 @@ struct Pending {
     ingest_first_ms: Option<u64>,
     confirmation: Option<String>, storage_review: Option<StorageReview>, release: bool,
     batch: Option<BatchCommit>, observation: Option<ObservationTarget>, lang: i32, ingest_times: Vec<u64>, ingest_metrics: Vec<(u16, Option<i32>, Option<i32>)>,
+    recheck: Option<u64>, ingest_wire: Option<(u64, Value)>, visual_focus: Option<u64>,
 }
 // Only a successfully acknowledged ingest may publish these local frame times.
 // No source pixels or user-entered values are retained here.
@@ -836,6 +843,91 @@ fn decoded_ingest(p: &Pending, old: &View, fresh: &View, grant: &Grant) -> Optio
         grant:grant.clone(), epoch:p.epoch, job:job.clone(), interval, area_revision:revision, at_ms:*at_ms, metrics:*metrics,
         cue:p.cue_scope.and_then(|scope| p.ingest_first_ms.map(|first| (scope, p.ingest_cues[i], first))),
     }).collect())
+}
+
+// OpenAI-Codex_RecheckHostAH: A saved numeric batch is a comparison basis only.
+// It never recreates a source grant or carries an old visual receipt.
+#[derive(Clone)]
+struct RecheckBasis {
+    context: Context, epoch: u64, grant: Grant, edits: Edits, job: Job, revision: i64,
+    wire: (u64, Value), proposals: Vec<(String, u64)>,
+}
+
+fn same_recheck_job(old: &Job, new: &Job) -> bool {
+    old.job_id != new.job_id && same_preview_scope(old, new) && old.review_budget == new.review_budget
+}
+
+fn saved_recheck_basis(p: &Pending, old: &View, fresh: &View, grant: &Grant) -> Option<RecheckBasis> {
+    if p.recheck.is_some() || !fresh.can_recheck() || fresh.review_only() { return None; }
+    let decoded = decoded_ingest(p, old, fresh, grant)?;
+    let (processed, frames) = p.ingest_wire.as_ref()?;
+    let counts = fresh.extra.get("analysis_counts")?.as_object()?;
+    let added = fresh.extra.get("ingested")?.as_u64()?;
+    if counts.len() != 2 || counts.get("processed")?.as_u64()? != *processed
+        || counts.get("retained")?.as_u64()? != decoded.len() as u64
+        || frames.as_array()?.len() != decoded.len() || added > decoded.len() as u64
+        || fresh.observations.len() < old.observations.len()
+        || !old.observations.iter().zip(&fresh.observations).all(|(a,b)| a.title == b.title)
+    { return None; }
+    let rows = &fresh.observations[old.observations.len()..];
+    if rows.len() as u64 > added || rows.len() > 48 { return None; }
+    let mut proposals = Vec::new();
+    for row in rows {
+        let at = row_time(row)?;
+        if !view::hex(&row.title, 32) || decoded.iter().filter(|d| d.at_ms == at).count() != 1
+            || proposals.iter().any(|(id, _): &(String, u64)| id == &row.title)
+        { return None; }
+        proposals.push((row.title.clone(), at));
+    }
+    Some(RecheckBasis { context:p.context.clone(), epoch:p.epoch, grant:grant.clone(),
+        edits:p.edits.clone(), job:p.job.clone()?, revision:scope_revision(old)?,
+        wire:(*processed, frames.clone()), proposals })
+}
+
+fn rechecked_evidence(p: &Pending, old: &View, fresh: &View, grant: &Grant, basis: &RecheckBasis)
+    -> Option<(Vec<DecodedEvidence>, Vec<ReviewEvidence>)>
+{
+    let job = p.job.as_ref()?;
+    let interval = supported_interval(&p.edits.clip_start, &p.edits.clip_end)?;
+    let revision = scope_revision(old)?;
+    let counts = fresh.extra.get("analysis_counts")?.as_object()?;
+    let ids = fresh.extra.get("verified_proposals")?.as_array()?;
+    let (processed, frames) = p.ingest_wire.as_ref()?;
+    if p.recheck.is_none() || p.write || p.action != "ingest" || !fresh.review_only()
+        || fresh.status_code != view::StatusCode::Analyzed || fresh.extra.get("ingested")?.as_u64()? != 0
+        || counts.len() != 2 || counts.get("processed")?.as_u64()? != *processed
+        || counts.get("retained")?.as_u64()? != p.ingest_times.len() as u64
+        || p.ingest_wire.as_ref()? != &basis.wire || frames.as_array()?.len() != p.ingest_times.len()
+        || p.ingest_times.is_empty() || p.ingest_times.len() > job.review_budget
+        || p.ingest_metrics.len() != p.ingest_times.len()
+        || p.ingest_times.iter().any(|t| *t < interval.0 || *t >= interval.1)
+        || p.ingest_times.windows(2).any(|w| w[0] >= w[1])
+        || !cue_batch_valid(p.cue_scope, p.ingest_first_ms, &p.ingest_times, &p.ingest_cues, interval, job.rect)
+        || p.context != basis.context || p.epoch != basis.epoch || *grant != basis.grant
+        || !same_observation_scope(&p.edits, &basis.edits) || revision != basis.revision
+        || scope_revision(fresh) != Some(revision) || !same_recheck_job(&basis.job, job)
+        || !job.valid(&p.context, grant, &p.edits, old) || !job.valid(&p.context, grant, &p.edits, fresh)
+        || old.observations.len() != fresh.observations.len()
+        || !old.observations.iter().zip(&fresh.observations).all(|(a,b)| a.title == b.title)
+    { return None; }
+    let decoded: Vec<_> = p.ingest_times.iter().zip(&p.ingest_metrics).enumerate().map(|(i,(at,metrics))|
+        DecodedEvidence { grant:grant.clone(), epoch:p.epoch, job:job.clone(), interval, area_revision:revision,
+            at_ms:*at, metrics:*metrics, cue:p.cue_scope.and_then(|scope|
+                p.ingest_first_ms.map(|first| (scope, p.ingest_cues[i], first))) }).collect();
+    let mut reviews = Vec::new();
+    for id in ids {
+        let id = id.as_str()?;
+        let mut matching = basis.proposals.iter().filter(|(p,_)| p == id);
+        let (_, at) = matching.next()?;
+        if matching.next().is_some() || reviews.iter().any(|r: &ReviewEvidence| r.proposal == id)
+            || !fresh.observations.iter().any(|r| r.title == id && row_time(r) == Some(*at))
+        { return None; }
+        let mut frames = decoded.iter().filter(|d| d.at_ms == *at);
+        let frame = frames.next()?;
+        if frames.next().is_some() { return None; }
+        reviews.push(frame.proposal(id.to_owned()));
+    }
+    Some((decoded, reviews))
 }
 
 fn annotation_evidence(p: &Pending, old: &View, fresh: &View, grant: &Grant,
@@ -920,7 +1012,7 @@ struct StorageReview {
 }
 struct Release { context: Context, epoch: u64, edits: Edits, action: &'static str, value: String }
 struct PreviewResult { context: Context, epoch: u64, edits: Edits, job: Job, feature: FrameFeature, image: MaskedPreview,
-    moment: Option<MomentProof> }
+    moment: Option<MomentProof>, visual_focus: Option<u64> }
 struct Review {
     token: String, kind: String, edits: Edits, context: Context, epoch: u64,
     trusted_sha: Option<String>, storage: Option<StorageReview>, display: Option<ReviewDisplay>,
@@ -970,7 +1062,7 @@ struct Decode {
     decoder: VideoDecoder, context: Context, epoch: u64, edits: Edits,
     job: Option<Job>, sampler: Option<reduce::ReviewSampler>, preview: Option<MaskedPreview>,
     feature: Option<FrameFeature>, cue_scope: Option<RegionScope>, first_frame_ms: Option<u64>,
-    progress: Option<AnalysisProgress>, progress_binding: Option<ProgressBinding>,
+    progress: Option<AnalysisProgress>, progress_binding: Option<ProgressBinding>, recheck: Option<u64>, visual_focus: Option<u64>,
 }
 struct Seek { position: f64, playback: bool, cancelled: bool, moment: Option<MomentProof> }
 
@@ -1039,7 +1131,7 @@ pub(super) struct VideoHost {
     grant: Option<Grant>, bound: Vec<Grant>, review: Option<Review>, pending: Option<Pending>,
     invalid_review_id: Option<u64>, invalid_prediction_id: Option<u64>, review_evidence: Vec<ReviewEvidence>, decoded_evidence: Vec<DecodedEvidence>,
     observation_scope: Option<Edits>, observation_clear_needed: bool, observation_lang: Option<i32>,
-    locale_lang: Option<i32>,
+    locale_lang: Option<i32>, recheck_basis: Option<RecheckBasis>, recheck_serial: u64,
     shown_moment: Option<MomentProof>, moment_choice: Option<MomentChoice>, published_moments: Vec<(usize, view::Moment)>, moment_lang: Option<i32>,
     published_cues: Vec<view::LocalCue>, cue_serial: u64, cue_session: Option<CueSession>,
     fingerprint: Option<Fingerprint>, decode: Option<Decode>, retiring: Vec<VideoDecoder>,
@@ -1089,7 +1181,8 @@ impl VideoHost {
     // its exact source and mask scope. Older or imported rows have no such proof.
     fn remember_ingest(&mut self, ui: &DeskWindow, p: &Pending, fresh: &View) {
         let (Some(old), Some(grant)) = (self.view.as_ref(), self.grant.as_ref()) else { return; };
-        if self.context.as_ref() != Some(&p.context) || self.epoch != p.epoch { return; }
+        if self.context.as_ref() != Some(&p.context) || self.epoch != p.epoch
+            || !self.visual_current(ui, p.visual_focus) { return; }
         let Some(decoded) = decoded_ingest(p, old, fresh, grant) else { return; };
         let cue_current = self.cue_session_current(ui) && self.cue_session.as_ref().is_some_and(|s|
             Some(s.scope) == p.cue_scope && s.context == p.context && s.epoch == p.epoch
@@ -1190,6 +1283,98 @@ impl VideoHost {
         v.moments.iter().enumerate().filter(|(_, m)|
             moment_proven(m, &scope.grant.context, self.epoch, &scope.grant, &scope.edits, v, &self.decoded_evidence))
             .map(|(i, m)| (i, m.clone())).collect()
+    }
+
+    fn invalidate_recheck_serial(&mut self) {
+        if let Some(next) = self.recheck_serial.checked_add(1) { self.recheck_serial = next; }
+        else { self.recheck_basis = None; self.revoke_needed = true; }
+    }
+
+    fn recheck_current(&self, ui: &DeskWindow) -> bool {
+        let (Some(b), Some(media), Some(v)) =
+            (self.recheck_basis.as_ref(), self.media_scope(ui), self.view.as_ref()) else { return false; };
+        !self.faulted && !self.revoke_needed && b.epoch == self.epoch
+            && self.context.as_ref() == Some(&b.context) && media.grant == b.grant
+            && same_observation_scope(&b.edits, &media.edits) && scope_revision(v) == Some(b.revision)
+            && b.job.valid(&b.context, &media.grant, &media.edits, v)
+    }
+
+    fn visual_current(&self, ui: &DeskWindow, serial: Option<u64>) -> bool {
+        !self.faulted && !self.revoke_needed && visual_generation_current(serial, self.recheck_serial,
+            ui.window().with_winit_window(|w| w.has_focus()).unwrap_or(false))
+    }
+
+    fn recheck_live(&self, ui: &DeskWindow, serial: u64) -> bool {
+        self.recheck_serial == serial && self.recheck_current(ui)
+            && ui.window().with_winit_window(|w| w.has_focus()).unwrap_or(false)
+    }
+
+    fn render_recheck(&mut self, ui: &DeskWindow, worker_busy: bool) {
+        if self.recheck_basis.is_some() && !self.recheck_current(ui) { self.recheck_basis = None; }
+        let allowed = !worker_busy && !self.busy() && self.review.is_none()
+            && self.view.as_ref().is_some_and(|v| v.can_recheck() && v.observation_index == -1)
+            && self.recheck_live(ui, self.recheck_serial) && self.available_moments(ui).is_empty();
+        let s = ui.global::<Studio>();
+        if s.get_v_can_recheck() != allowed { s.set_v_can_recheck(allowed); }
+    }
+
+    fn begin_recheck(&mut self, ui: &DeskWindow, worker: &mut Worker) {
+        if self.busy() || worker.busy() || self.review.is_some()
+            || !self.view.as_ref().is_some_and(|v| v.can_recheck() && v.observation_index == -1)
+            || !self.recheck_live(ui, self.recheck_serial) || !self.available_moments(ui).is_empty()
+        { Self::error(ui); return; }
+        if self.submit(ui, worker, "analyze", "", json!({"review_only":true}), false, None, None) {
+            if let Some(p) = self.pending.as_mut() { p.recheck = Some(self.recheck_serial); }
+            ui.global::<Studio>().set_v_can_recheck(false);
+        }
+    }
+
+    fn recheck_reply(&mut self, ui: &DeskWindow, p: &Pending, fresh: Option<&View>, valid: bool) {
+        if p.write || !p.value.is_empty() { self.revoke_needed = true; return; }
+        let serial = p.recheck.unwrap_or(u64::MAX);
+        let live = valid && self.recheck_live(ui, serial)
+            && same_observation_scope(&p.edits, &Edits::read(ui));
+        if p.action == "analyze" {
+            let job = fresh.and_then(|v| v.extra.get("job")).cloned()
+                .and_then(|j| serde_json::from_value::<Job>(j).ok());
+            let bound = job.as_ref().is_some_and(|j| self.recheck_basis.as_ref().is_some_and(|b|
+                same_recheck_job(&b.job, j)
+                    && self.view.as_ref().is_some_and(|old| j.valid(&p.context, &b.grant, &p.edits, old))
+                    && fresh.is_some_and(|v| j.valid(&p.context, &b.grant, &p.edits, v))));
+            if live && bound && fresh.is_some_and(|v| v.review_only() && v.status_code == view::StatusCode::Running
+                && !v.extra.contains_key("verified_proposals")) {
+                if let Some(job) = job {
+                    if self.start_decode(ui, job.clone(), None, false, Some(serial)) {
+                        if let Some(d) = self.decode.as_mut() { d.recheck = Some(serial); }
+                        return;
+                    }
+                    self.release(p.context.clone(), p.epoch, p.edits.clone(), "cancel-job", job.job_id);
+                }
+            } else if bound {
+                if let Some(job) = job {
+                    self.release(p.context.clone(), p.epoch, p.edits.clone(), "cancel-job", job.job_id);
+                }
+            } else { self.revoke_needed = true; }
+        } else if p.action == "ingest" {
+            let result = if live && self.cue_session_current(ui) {
+                self.view.as_ref().zip(fresh).zip(self.grant.as_ref()).zip(self.recheck_basis.as_ref())
+                    .and_then(|(((old, fresh), grant), basis)| rechecked_evidence(p, old, fresh, grant, basis))
+            } else { None };
+            if let (Some((decoded, reviews)), Some(v)) = (result, fresh) {
+                self.decoded_evidence = decoded; self.review_evidence = reviews;
+                self.view = Some(v.clone());
+                self.render_moments(ui);
+                return;
+            }
+            if fresh.is_none() || fresh.is_some_and(|v| revoked_status(v.status_code)) { self.revoke_needed = true; }
+        } else { self.revoke_needed = true; }
+        if live { self.recheck_basis = None; }
+        // A failed or interrupted reread cannot restore a preview or a receipt.
+        if self.context.as_ref() == Some(&p.context) && self.epoch == p.epoch {
+            self.clear_cues(ui); Self::clear_preview(ui);
+            ui.global::<Studio>().set_v_can_recheck(false);
+            if live { Self::error(ui); }
+        }
     }
 
     fn cue_session_current(&self, ui: &DeskWindow) -> bool {
@@ -1523,6 +1708,7 @@ impl VideoHost {
     }
 
     fn fail_closed(&mut self, ui: &DeskWindow) {
+        self.recheck_basis = None; ui.global::<Studio>().set_v_can_recheck(false);
         self.clear_cues(ui);
         self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
         View::paint_moments(ui, &[]);
@@ -1668,6 +1854,7 @@ impl VideoHost {
             "无法核实视频操作，请重新查看所选项目。"));
     }
     fn uncertain_write(&mut self, ui: &DeskWindow, p: &Pending) {
+        self.recheck_basis = None; ui.global::<Studio>().set_v_can_recheck(false);
         self.clear_cues(ui);
         self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
         View::paint_moments(ui, &[]);
@@ -1953,6 +2140,10 @@ impl VideoHost {
     }
 
     pub(super) fn focus_lost(&mut self, ui: &DeskWindow) {
+        // OpenAI-Codex_RecheckHostAH: Invalidate every in-flight reread on blur.
+        self.invalidate_recheck_serial();
+        ui.global::<Studio>().set_v_can_recheck(false);
+        if self.decode.as_ref().is_some_and(|d| d.recheck.is_some()) { self.retire(); }
         // Keep only numeric progress on the live decoder. All visual authority is cleared below.
         self.clear_analysis_progress(ui);
         if !self.progress_binding_current(ui) {
@@ -1998,6 +2189,7 @@ impl VideoHost {
     }
 
     pub(super) fn reset(&mut self, ui: &DeskWindow) {
+        self.recheck_basis = None; ui.global::<Studio>().set_v_can_recheck(false);
         self.clear_cues(ui);
         self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
         View::paint_moments(ui, &[]);
@@ -2065,11 +2257,21 @@ impl VideoHost {
         if action == "add-clips" {
             if let Some(fields) = wire.as_object_mut() { fields.remove("video_path"); }
         }
+        let is_recheck = action == "analyze" && payload == json!({"review_only":true});
         let params = json!({"action":action, "value":value, "edits":wire,
             "language":view::language(ui), "game_id":context.game, "payload":payload});
         let Ok(id) = worker.submit("workspace_video", params) else { Self::error(ui); return false; };
+        if (write && action != "ingest") || matches!(action, "select-clip" | "review-area" | "leave" | "reload" | "merge")
+            || (action == "analyze" && !is_recheck) {
+            self.recheck_basis = None; ui.global::<Studio>().set_v_can_recheck(false);
+        }
         self.pending = Some(Pending { id, context, epoch:self.epoch, action:action.into(),
-            value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_first_ms:None });
+            value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None });
+        // Capture focus at submission, never at reply time.
+        if matches!(action, "analyze" | "seek" | "select-clip")
+            && self.visual_current(ui, Some(self.recheck_serial)) {
+            if let Some(p) = self.pending.as_mut() { p.visual_focus = Some(self.recheck_serial); }
+        }
         true
     }
 
@@ -2176,8 +2378,9 @@ impl VideoHost {
         true
     }
 
-    fn start_decode(&mut self, ui: &DeskWindow, job: Job, preview: Option<u64>, exact: bool) -> bool {
-        if exact && preview.is_none() { return false; }
+    fn start_decode(&mut self, ui: &DeskWindow, job: Job, preview: Option<u64>, exact: bool, visual_focus: Option<u64>) -> bool {
+        let visual_focus = visual_focus.filter(|_| self.visual_current(ui, visual_focus));
+        if (exact && preview.is_none()) || (preview.is_some() && visual_focus.is_none()) { return false; }
         let Some(context) = self.context.clone() else { return false; };
         let (Some(grant), Some(v)) = (self.grant.as_ref(), self.view.as_ref()) else { return false; };
         let grant = (*grant).clone();
@@ -2212,25 +2415,25 @@ impl VideoHost {
             None => VideoDecoder::start_preview(tools, request, start),
         };
         let Ok(decoder) = decoder else { return false; };
-        if let (Some(scope), Some(revision)) = (cue_scope, revision) {
+        if let (Some(scope), Some(revision), Some(_)) = (cue_scope, revision, visual_focus) {
             self.cue_session = Some(CueSession { scope, context:context.clone(), epoch:self.epoch,
                 grant:grant.clone(), job:job.clone(), revision });
         }
         self.decode = Some(Decode { moment_preview:None, decoder, context, epoch:self.epoch, edits, job:Some(job),
             sampler, preview:None, feature:None, cue_scope, first_frame_ms:None,
             progress: if preview.is_none() { AnalysisProgress::new(start, end) } else { None },
-            progress_binding: cue_scope.zip(revision).map(|(scope, revision)|
-                ProgressBinding { grant, scope, revision, deadline:progress_deadline }) });
+            progress_binding: cue_scope.zip(revision).filter(|_| visual_focus.is_some()).map(|(scope, revision)|
+                ProgressBinding { grant, scope, revision, deadline:progress_deadline }), recheck:None, visual_focus });
         Self::clear_preview(ui);
         true
     }
 
-    fn start_preview(&mut self, ui: &DeskWindow, job: Job, position: f64, at: Option<u64>, exact: bool) -> bool {
+    fn start_preview(&mut self, ui: &DeskWindow, job: Job, position: f64, at: Option<u64>, exact: bool, visual_focus: Option<u64>) -> bool {
         let (Some(start), Some(end), Some(at)) = (milliseconds(&Edits::read(ui).clip_start),
             milliseconds(&Edits::read(ui).clip_end), at) else { return false; };
         if start >= end || !position.is_finite() || !(0.0..=1.0).contains(&position) { return false; }
         let expected = start.saturating_add((position * (end - start) as f64) as u64).min(end - 1);
-        job.review_budget == 1 && at == expected && self.start_decode(ui, job, Some(at), exact)
+        job.review_budget == 1 && at == expected && self.start_decode(ui, job, Some(at), exact, visual_focus)
     }
 
     fn send_release(&mut self, ui: &DeskWindow, worker: &mut Worker) {
@@ -2250,7 +2453,7 @@ impl VideoHost {
                 let r = self.releases.pop_front().unwrap();
                 self.pending = Some(Pending { id, context:r.context, epoch:r.epoch, action:r.action.into(),
                     value:r.value, edits:r.edits, write:false, fingerprint:None, job:None,
-                    confirmation:None, storage_review:None, release:true, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_first_ms:None });
+                    confirmation:None, storage_review:None, release:true, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None });
             }
             Err(_) => { self.revoke_needed = true; }
         }
@@ -2285,7 +2488,7 @@ impl VideoHost {
             r.feature.at_ms != p.moment.frame_ms || !self.moment_preview_current(ui, p)) {
             retained_moment_notice(ui); return;
         }
-        if !ui.window().with_winit_window(|w| w.has_focus()).unwrap_or(false)
+        if !self.visual_current(ui, r.visual_focus)
             || self.context.as_ref() != Some(&r.context) || Context::read(ui).as_ref() != Some(&r.context)
             || self.epoch != r.epoch || Edits::read(ui) != r.edits
             || !self.media_scope(ui).zip(self.view.as_ref()).is_some_and(|(m, v)|
@@ -2358,6 +2561,9 @@ impl VideoHost {
         if action == "draft-changed" {
             if self.cue_session.is_some() && !self.cue_session_current(ui) { self.clear_cues(ui); }
             let edits = Edits::read(ui);
+            if self.recheck_basis.as_ref().is_some_and(|b| !same_observation_scope(&b.edits, &edits)) {
+                self.recheck_basis = None; ui.global::<Studio>().set_v_can_recheck(false);
+            }
             if self.pending.as_ref().is_some_and(|p| p.reference.is_some() && p.edits != edits) {
                 self.revoke_needed = true;
             }
@@ -2410,6 +2616,10 @@ impl VideoHost {
             return true;
         }
         if self.busy() { return true; }
+        if action == "recheck" {
+            if value.is_empty() { self.begin_recheck(ui, worker); } else { Self::error(ui); }
+            return true;
+        }
         if action == "read-size" && value.is_empty() {
             if self.review.is_none() && self.media_scope(ui).is_some() && tools().is_some() {
                 self.size_display = None; self.size_cancelled = false;
@@ -2983,7 +3193,11 @@ impl VideoHost {
                     && active.as_ref() == Some(&p.context);
                 let availability_reply = self.availability_refresh_id == Some(p.id);
                 if availability_reply { self.availability_refresh_id = None; }
-                if availability_reply {
+                if p.recheck.is_some() {
+                    self.recheck_reply(ui, &p, v.as_ref(), valid);
+                } else if v.as_ref().is_some_and(View::review_only) {
+                    self.revoke_needed = true; Self::error(ui);
+                } else if availability_reply {
                     // A refresh is read-only and scoped to the exact page generation.
                     // Never paint an old view or restore a discarded draft.
                     if valid && !self.faulted && !self.revoke_needed {
@@ -3051,6 +3265,17 @@ impl VideoHost {
                         self.completed_batch = Some((p.context.clone(), c.draft.clone()));
                         self.revoke_needed = true;
                     } else if p.write { self.uncertain_write(ui, &p); self.revoke_needed = true; }
+                } else if matches!(p.action.as_str(), "seek" | "select-clip") && !self.visual_current(ui, p.visual_focus) {
+                    // A stale selection may have changed the service's selected clip.
+                    // Revoke rather than bind its reply to a newly focused window.
+                    self.abandon_reply(&p, v.as_ref());
+                    if p.action == "select-clip" { self.revoke_needed = true; }
+                    else {
+                        let playback = self.seek.as_ref().is_some_and(|s| s.playback);
+                        self.seek = None;
+                        if playback { self.stop_playback(ui, 0); }
+                        Self::clear_preview(ui);
+                    }
                 } else if invalid_prediction && v.is_some() {
                     // A late read must not restore visual suggestions after blur.
                     self.abandon_reply(&p, v.as_ref());
@@ -3094,7 +3319,11 @@ impl VideoHost {
                         if p.write && !(p.storage_review.as_ref().is_some_and(|r| r.kind == "review-delete" && r.stage == 1)) {
                             self.mark_committed(&p);
                         }
-                        if p.action == "ingest" { self.remember_ingest(ui, &p, &v); }
+                        if p.action == "ingest" {
+                            self.recheck_basis = self.view.as_ref().zip(self.grant.as_ref())
+                                .and_then(|(old, grant)| saved_recheck_basis(&p, old, &v, grant));
+                            self.remember_ingest(ui, &p, &v);
+                        }
                         if p.action == "save-annotation" { self.remember_annotation(&p, &v); }
                         self.accept_view(ui, &v, &p);
                         if p.action == "check-reference" {
@@ -3156,7 +3385,7 @@ impl VideoHost {
                         } else if p.action == "analyze" {
                             let job = v.extra.get("job").cloned().and_then(|j| serde_json::from_value::<Job>(j).ok());
                             let id = job.as_ref().map(|j| j.job_id.clone()).filter(|id| view::hex(id, 32));
-                            if !job.is_some_and(|j| self.start_decode(ui, j, None, false)) {
+                            if !job.is_some_and(|j| self.start_decode(ui, j, None, false, p.visual_focus)) {
                                 if let Some(id) = id { self.release(p.context.clone(), p.epoch, p.edits.clone(), "cancel-job", id); }
                                 else { self.revoke_needed = true; }
                                 Self::error(ui);
@@ -3171,14 +3400,14 @@ impl VideoHost {
                                     let ok = if seek.cancelled { false } else if let Some(proof) = seek.moment.as_ref() {
                                         at == Some(proof.moment.frame_ms) && self.moment_preview_current(ui, proof)
                                             && job.is_some_and(|j| same_preview_scope(&j, &proof.evidence.job)
-                                                && self.start_preview(ui, j, seek.position, at, true)
+                                                && self.start_preview(ui, j, seek.position, at, true, p.visual_focus)
                                                 && self.decode.as_mut().is_some_and(|d| {
                                                     d.moment_preview = Some(proof.clone()); true
                                                 }))
                                     } else if seek.playback {
                                         !self.play_cancelled && job.is_some_and(|j| self.start_playback_reply(ui, &p, j, at))
                                     } else {
-                                        job.is_some_and(|j| self.start_preview(ui, j, seek.position, at, false))
+                                        job.is_some_and(|j| self.start_preview(ui, j, seek.position, at, false, p.visual_focus))
                                     };
                                     if !ok {
                                         if let Some(id) = id { self.release(p.context.clone(), p.epoch, p.edits.clone(), "finish-preview", id); }
@@ -3251,20 +3480,30 @@ impl VideoHost {
                     }
                     Some(DecoderEvent::Finished) => {
                         let mut d = self.decode.take().unwrap();
+                        if d.recheck.is_some_and(|serial| !self.recheck_live(ui, serial)) {
+                            let id = d.job.as_ref().map(|j| j.job_id.clone()).unwrap_or_default();
+                            self.release(d.context, d.epoch, d.edits, "cancel-job", id);
+                            self.clear_cues(ui); Self::clear_preview(ui); break;
+                        }
                         if let Some(sampler) = d.sampler.take() {
                             if let (Some(job), Some((processed, frames, cues))) = (d.job.as_ref(), sampler.finish_with_cues()) {
                                 let mut payload = job.payload();
                                 payload["complete"] = json!(true); payload["processed_frames"] = json!(processed);
                                 payload["frames"] = json!(frames);
+                                let wire_frames = payload["frames"].clone();
                                 let times: Vec<u64> = frames.iter().map(|f| f.at_ms).collect();
-                                if !self.submit(ui, worker, "ingest", "", payload, true, None, Some(job.clone())) {
+                                let visual_current = self.visual_current(ui, d.visual_focus);
+                                if !self.submit(ui, worker, "ingest", "", payload, d.recheck.is_none(), None, Some(job.clone())) {
                                     self.release(d.context, d.epoch, d.edits, "cancel-job", job.job_id.clone()); Self::error(ui);
                                 } else if let Some(p) = self.pending.as_mut() {
+                                    p.recheck = d.recheck;
+                                    p.visual_focus = d.visual_focus;
+                                    p.ingest_wire = Some((processed, wire_frames));
                                     p.ingest_times = times;
                                     p.ingest_metrics = frames.iter().map(|f| (f.change_milli, f.dx, f.dy)).collect();
                                     p.cue_scope = d.cue_scope;
                                     p.ingest_first_ms = d.first_frame_ms;
-                                    p.ingest_cues = cues;
+                                    p.ingest_cues = if visual_current { cues } else { vec![None; p.ingest_times.len()] };
                                 }
                             } else {
                                 let id = d.job.as_ref().map(|j| j.job_id.clone()).unwrap_or_default();
@@ -3273,10 +3512,16 @@ impl VideoHost {
                         } else {
                             let id = d.job.as_ref().map(|j| j.job_id.clone()).filter(|id| view::hex(id,32));
                             let moment_request = d.moment_preview.is_some();
+                            let visual_current = self.visual_current(ui, d.visual_focus);
+                            if !visual_current {
+                                if let Some(id) = id { self.release(d.context, d.epoch, d.edits, "finish-preview", id); }
+                                else { self.revoke_needed = true; }
+                                Self::clear_preview(ui); break;
+                            }
                             if let (Some(job), Some(feature), Some(image), Some(_)) =
                                 (d.job.take(), d.feature.take(), d.preview.take(), id.as_ref()) {
                                 self.preview_result = Some(PreviewResult { context:d.context.clone(), epoch:d.epoch,
-                                    edits:d.edits.clone(), job, feature, image, moment:d.moment_preview.take() });
+                                    edits:d.edits.clone(), job, feature, image, moment:d.moment_preview.take(), visual_focus:d.visual_focus });
                             } else if moment_request { retained_moment_notice(ui); } else { Self::error(ui); }
                             if let Some(id) = id { self.release(d.context, d.epoch, d.edits, "finish-preview", id); }
                             else { self.revoke_needed = true; }
@@ -3361,6 +3606,7 @@ impl VideoHost {
             }
             self.render_batch(ui);
             self.render_moments(ui);
+            self.render_recheck(ui, worker.busy());
             if let Some(base) = &self.baseline {
                 self.dirty = !same_draft(base, &Edits::read(ui)) || !batch_draft(ui).is_empty();
             }
@@ -3446,6 +3692,111 @@ impl VideoHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recheck_uses_only_the_saved_numeric_batch_and_its_proposals() {
+        let (mut p, old, mut saved, grant) = decoded_fixture();
+        p.ingest_wire = Some((2, json!([{"at_ms":100},{"at_ms":200}])));
+        saved.extra.insert("can_recheck".into(), json!(true));
+        saved.extra.insert("ingested".into(), json!(1));
+        saved.observations.push(view::Entry { title:"c".repeat(32), detail:"100 ms · object".into(), status:"Pending review".into() });
+        let basis = saved_recheck_basis(&p, &old, &saved, &grant).unwrap();
+        let mut wrong = saved.clone();
+        wrong.extra.remove("can_recheck");
+        assert!(saved_recheck_basis(&p, &old, &wrong, &grant).is_none());
+        wrong = saved.clone(); wrong.observations[0].detail = "101 ms · object".into();
+        assert!(saved_recheck_basis(&p, &old, &wrong, &grant).is_none());
+
+        p.recheck = Some(0); p.write = false;
+        p.job.as_mut().unwrap().job_id = "2".repeat(32);
+        let mut checked = saved.clone();
+        checked.extra.insert("review_only".into(), json!(true));
+        checked.extra.insert("ingested".into(), json!(0));
+        checked.extra.insert("verified_proposals".into(), json!(["c".repeat(32)]));
+        let (decoded, reviews) = rechecked_evidence(&p, &saved, &checked, &grant, &basis).unwrap();
+        assert_eq!(decoded.len(), 2); assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].at_ms, 100);
+        checked.extra.insert("verified_proposals".into(), json!([]));
+        assert!(rechecked_evidence(&p, &saved, &checked, &grant, &basis).unwrap().1.is_empty());
+        checked.extra.insert("verified_proposals".into(), json!(["d".repeat(32)]));
+        assert!(rechecked_evidence(&p, &saved, &checked, &grant, &basis).is_none());
+        checked.extra.insert("verified_proposals".into(), json!(["c".repeat(32)]));
+        p.ingest_wire.as_mut().unwrap().1[0]["at_ms"] = json!(101);
+        assert!(rechecked_evidence(&p, &saved, &checked, &grant, &basis).is_none());
+        p.ingest_wire = Some(basis.wire.clone());
+        p.job.as_mut().unwrap().authorization_id = "9".repeat(32);
+        assert!(rechecked_evidence(&p, &saved, &checked, &grant, &basis).is_none());
+        p.job.as_mut().unwrap().authorization_id = basis.job.authorization_id.clone();
+        p.epoch += 1;
+        assert!(rechecked_evidence(&p, &saved, &checked, &grant, &basis).is_none());
+    }
+
+    #[test]
+    fn visual_replies_cannot_rebind_after_blur_or_refocus() {
+        // Blur before the analyze reply, during decode, or before the ingest reply.
+        for blur_phase in 0..3 {
+            let mut host = VideoHost::default();
+            let mut analyze = pending_review("analyze", false);
+            analyze.visual_focus = Some(host.recheck_serial);
+            assert!(visual_generation_current(analyze.visual_focus, host.recheck_serial, true));
+            assert!(!visual_generation_current(analyze.visual_focus, host.recheck_serial, false));
+            if blur_phase == 0 { host.invalidate_recheck_serial(); }
+            let decode_focus = analyze.visual_focus;
+            if blur_phase == 1 { host.invalidate_recheck_serial(); }
+            let mut ingest = pending_review("ingest", true);
+            ingest.visual_focus = decode_focus;
+            if blur_phase == 2 {
+                assert!(visual_generation_current(ingest.visual_focus, host.recheck_serial, true));
+                host.invalidate_recheck_serial();
+            }
+            // Refocus cannot renew the original request, decoder or ingest.
+            assert!(!visual_generation_current(analyze.visual_focus, host.recheck_serial, true));
+            assert!(!visual_generation_current(decode_focus, host.recheck_serial, true));
+            assert!(!visual_generation_current(ingest.visual_focus, host.recheck_serial, true));
+            for action in ["seek", "select-clip"] {
+                let mut late = pending_review(action, false);
+                late.visual_focus = analyze.visual_focus;
+                assert!(!visual_generation_current(late.visual_focus, host.recheck_serial, true));
+            }
+            assert!(!visual_generation_current(None, host.recheck_serial, true));
+            let recheck = Some(host.recheck_serial);
+            assert!(visual_generation_current(recheck, host.recheck_serial, true));
+            host.invalidate_recheck_serial();
+            assert!(!visual_generation_current(recheck, host.recheck_serial, true));
+        }
+    }
+
+    #[test]
+    fn repeated_blur_invalidates_each_recheck_generation() {
+        let mut host = VideoHost::default();
+        let first = host.recheck_serial;
+        host.invalidate_recheck_serial();
+        let second = host.recheck_serial;
+        host.invalidate_recheck_serial();
+        assert_ne!(first, host.recheck_serial); assert_ne!(second, host.recheck_serial);
+        host.recheck_serial = u64::MAX;
+        host.invalidate_recheck_serial();
+        assert!(host.revoke_needed);
+    }
+
+    #[test]
+    fn recheck_flags_require_exact_types_and_unique_ids() {
+        let mut raw = storage_value(1, &"c".repeat(32));
+        raw["status_code"] = json!("ready");
+        raw.as_object_mut().unwrap().remove("confirmation");
+        raw["can_recheck"] = json!(true);
+        assert!(View::parse(raw.clone()).unwrap().can_recheck());
+        for bad in [json!(false), json!(1), json!("true"), Value::Null] {
+            let mut invalid = raw.clone(); invalid["can_recheck"] = bad;
+            assert!(View::parse(invalid).is_none());
+        }
+        raw.as_object_mut().unwrap().remove("can_recheck");
+        raw["status_code"] = json!("analyzed"); raw["review_only"] = json!(true);
+        raw["ingested"] = json!(0); raw["verified_proposals"] = json!(["c".repeat(32)]);
+        assert!(View::parse(raw.clone()).is_some());
+        raw["verified_proposals"] = json!(["c".repeat(32), "c".repeat(32)]);
+        assert!(View::parse(raw).is_none());
+    }
+
     #[test]
     fn export_outcomes_and_interval_follow_verified_language() {
         let mut v = storage_fixture(1, &"c".repeat(32));
@@ -4239,7 +4590,7 @@ mod tests {
         Pending {
             id:7, context:Context { root:"/local".into(), index:0, game:"b".repeat(32) },
             epoch:0, action:action.into(), value:String::new(), edits:Edits::default(),
-            write, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_first_ms:None,
+            write, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None,
         }
     }
 
@@ -4311,7 +4662,7 @@ mod tests {
         host.pending = Some(Pending {
             id:1, context:Context { root:"/local".into(), index:0, game:"b".repeat(32) },
             epoch:0, action:"export".into(), value:String::new(), edits:Edits::default(),
-            write:true, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_first_ms:None,
+            write:true, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None,
         });
         assert!(!host.revoke_required());
         host.pending = None;

@@ -519,7 +519,11 @@ export component MonitorPage inherits Rectangle {
                                 }
                             }
                             if !Desk.authorized && Desk.source-index >= 0 : Text {
-                                text: Desk.tx("Source selected. Review permission before capturing.", "Source selected. Review permission before capturing.", "已選來源。請先檢閱授權，再擷取。", "已選來源。請先檢閱授權，再擷取。", "已选来源。请先查看授权，再捕获。");
+                                text: Desk.tx("Capture reads the full selected window locally before cropping or masking. A new window starts with no region or masks. Capture one frame to set them. Applying changes ends access; list sources and authorize again.",
+                                    "Capture reads the full selected window locally before cropping or masking. A new window starts with no region or masks. Capture one frame to set them. Applying changes ends access; list sources and authorise again.",
+                                    "擷取會先在本機讀取完整所選視窗，再裁切或遮罩。新視窗初始沒有範圍或遮罩。先擷取單張以設定；套用變更會結束存取，須重新列出來源並授權。",
+                                    "擷取會先在本機讀取完整所選視窗，再裁切或遮罩。新視窗初始沒有範圍或遮罩。先擷取單張以設定；套用變更會結束存取，須重新列出來源並授權。",
+                                    "捕获会先在本地读取完整所选窗口，再裁剪或遮罩。新窗口初始没有范围或遮罩。先捕获单帧以设置；应用更改会结束访问，须重新列出来源并授权。");
                                 color: #a8bbc5;
                                 font-size: 14px;
                                 wrap: word-wrap;
@@ -901,14 +905,21 @@ export component MonitorPage inherits Rectangle {
                                     activated => { root.reset-reader-draft(); root.reset-selection(); root.selection-kind = 2; }
                                 }
                                 if root.selection-kind != 0 : Text {
-                                    text: Desk.tx("Drag on the preview to mark a rectangle, then apply it.", "Drag on the preview to mark a rectangle, then apply it.", "在預覽上拖曳框選矩形，再套用。", "在預覽上拖曳框選矩形，再套用。", "在预览上拖动框选矩形，再应用。");
+                                    text: (root.frame-width < 1 || root.frame-height < 1)
+                                        ? Desk.tx("First choose Capture one frame or Live preview in the controls above. Then mark and apply the area.",
+                                            "First choose Capture one frame or Live preview in the controls above. Then mark and apply the area.",
+                                            "請先在上方控制欄選「擷取單張」或「連續預覽」，再框選並套用。",
+                                            "請先在上方控制欄選「擷取單張」或「連續預覽」，再框選並套用。",
+                                            "请先在上方控制栏选择“捕获单帧”或“连续预览”，再框选并应用。")
+                                        : Desk.tx("Drag on the preview to mark a rectangle, then apply it.", "Drag on the preview to mark a rectangle, then apply it.", "在預覽上拖曳框選矩形，再套用。", "在預覽上拖曳框選矩形，再套用。", "在预览上拖动框选矩形，再应用。");
                                     color: #a8bbc5;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }
                                 if root.selection-kind == 1 || root.selection-kind == 2 || root.selection-kind == 5 : DeskButton {
                                     caption: Desk.tx("Start with center box", "Start with centre box", "使用中央方框", "使用中央方框", "使用中央方框");
-                                    enabled: root.selection-usable;
+                                    enabled: root.selection-usable && root.frame-width >= 2 && root.frame-height >= 2
+                                        && (root.selection-kind != 5 || (root.frame-width >= 16 && root.frame-height >= 16));
                                     activated => { root.center-selection(); }
                                 }
                                 if root.draft : VerticalLayout {
@@ -1032,3 +1043,4 @@ export component MonitorPage inherits Rectangle {
 // OpenAI-Codex_RateUXW
 // OpenAI-Codex_FirstLanguageAC
 // OpenAI-Codex_MonitorGuideAE
+// OpenAI-Codex_MonitorReadyAH

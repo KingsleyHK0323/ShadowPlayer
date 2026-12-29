@@ -13,6 +13,7 @@ OpenAI-Codex_PostRemoveExportAA
 OpenAI-Codex_CatalogNamesAE
 OpenAI-Codex_VideoCasAF
 """
+# OpenAI-Codex_RecheckServiceAH
 import copy
 from contextlib import contextmanager
 import hashlib
@@ -699,6 +700,128 @@ class NativeVideoTests(unittest.TestCase):
         self.call("confirm-review", token)
         self.assertEqual(self.storage.completed, [])
         self.assertEqual(self.repo.writes, before)
+
+    def prepare_recheck(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        result = self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.assertTrue(result["can_recheck"])
+        return job
+
+    def test_recheck_is_explicit_read_only_and_uses_a_new_job(self):
+        original = self.prepare_recheck()
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        ordinary = self.call("refresh")
+        self.assertTrue(ordinary["can_recheck"])
+        request = self.call("analyze", edits=AREA, payload={"review_only": True})
+        self.assertTrue(request["review_only"])
+        job = request["job"]
+        self.assertNotEqual(job["job_id"], original["job_id"])
+        self.assertEqual({k: v for k, v in job.items() if k != "job_id"},
+                         {k: v for k, v in original.items() if k != "job_id"})
+        result = self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.assertEqual(result["status_code"], "analyzed")
+        self.assertEqual(result["analysis_counts"], {"processed": 2, "retained": 2})
+        self.assertTrue(result["review_only"])
+        self.assertEqual(result["ingested"], 0)
+        self.assertEqual(result["verified_proposals"], [])
+        self.assertFalse(result.get("can_recheck", False))
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.repo.writes, writes)
+        replay = self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.assertNotEqual(replay["status_code"], "analyzed")
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_recheck_returns_only_original_proposals_without_predicting_or_writing(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        prediction = SimpleNamespace(status="predicted", label=(BINDING, OBJECT, CARD))
+        with patch.object(native_video.VideoModel, "predict", return_value=prediction):
+            original = self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        ids = [row["title"] for row in original["observations"]]
+        self.assertEqual(len(ids), 2)
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        request = self.call("analyze", edits=AREA, payload={"review_only": True})
+        with patch.object(native_video.VideoModel, "predict", side_effect=AssertionError("unexpected prediction")):
+            result = self.call("ingest", payload=batch(request["job"], [frame(100), frame(200)]))
+        self.assertEqual(result["verified_proposals"], ids)
+        self.assertEqual(result["ingested"], 0)
+        self.assertFalse(result.get("can_recheck", False))
+        self.assertNotIn("job", self.call("analyze", edits=AREA, payload={"review_only": True}))
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_recheck_cannot_bypass_an_open_confirmation(self):
+        self.prepare_recheck()
+        writes = self.repo.writes
+        pending = self.call("review-area", edits=AREA)
+        self.assertIn("confirmation", pending)
+        self.assertFalse(pending.get("can_recheck", False))
+        result = self.call("analyze", edits=AREA, payload={"review_only": True})
+        self.assertNotIn("job", result)
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_recheck_rejects_changed_frames_counts_and_descriptor(self):
+        for change in ("frame", "count", "scope", "extra"):
+            with self.subTest(change=change):
+                self.video.close()
+                self.setUp()
+                self.prepare_recheck()
+                before = self.repo.read(GAME, "video")
+                writes = self.repo.writes
+                request = self.call("analyze", edits=AREA, payload={"review_only": True})
+                job = request["job"]
+                data = batch(job, [frame(100), frame(200)])
+                if change == "frame":
+                    data["frames"][0] = frame(100, luma=31)
+                elif change == "count":
+                    data["processed_frames"] = 3
+                elif change == "scope":
+                    data["scope_id"] = "0" * 32
+                else:
+                    data["review_only"] = True
+                result = self.call("ingest", payload=data)
+                self.assertNotEqual(result["status_code"], "analyzed")
+                self.assertNotIn("verified_proposals", result)
+                self.assertFalse(result.get("can_recheck", False))
+                self.assertEqual(self.repo.read(GAME, "video"), before)
+                self.assertEqual(self.repo.writes, writes)
+                self.assertFalse(self.storage.leases)
+
+    def test_recheck_revocation_cancel_and_changed_snapshot_do_not_restore_access(self):
+        self.prepare_recheck()
+        before = self.repo.writes
+        self.assertNotIn("job", self.call("analyze", edits=AREA, payload={"review_only": False}))
+        self.assertTrue(self.call("refresh")["can_recheck"])
+        job = self.call("analyze", edits=AREA, payload={"review_only": True})["job"]
+        self.call("cancel-job")
+        self.assertEqual(self.call("cancel-job", job["job_id"])["released"], True)
+        self.assertNotIn("job", self.call("analyze", edits=AREA, payload={"review_only": True}))
+        self.assertNotEqual(self.call("ingest", payload=batch(job, [frame(100), frame(200)]))["status_code"],
+                            "analyzed")
+        self.assertEqual(self.repo.writes, before)
+        self.call("leave")
+        self.assertNotIn("job", self.call("analyze", edits=AREA, payload={"review_only": True}))
+        self.assertFalse(self.call("refresh")["region_authorized"])
+        self.assertEqual(self.repo.writes, before)
+
+    def test_recheck_rejects_same_revision_content_change_and_game_switch(self):
+        self.prepare_recheck()
+        revision, state = self.repo.read(GAME, "video")
+        state["features"][0]["frame"]["luma"][0] = 31
+        self.repo.rows[GAME, "video"] = revision, state
+        writes = self.repo.writes
+        result = self.call("analyze", edits=AREA, payload={"review_only": True})
+        self.assertNotIn("job", result)
+        self.assertFalse(result.get("can_recheck", False))
+        self.assertEqual(self.repo.read(GAME, "video"), (revision, state))
+        self.assertEqual(self.repo.writes, writes)
+        self.assertNotIn("job", self.call("analyze", edits=AREA, game=OTHER,
+                                          payload={"review_only": True}))
+        self.assertNotIn("job", self.call("analyze", edits=AREA, payload={"review_only": True}))
+        self.assertEqual(self.repo.writes, writes)
 
     def test_local_review_after_navigation_requires_relinked_evidence(self):
         self.authorize()

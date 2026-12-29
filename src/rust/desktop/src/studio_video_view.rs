@@ -1,3 +1,4 @@
+// OpenAI-Codex_RecheckHostAH
 // OpenAI-Codex_VideoLocaleAG
 // OpenAI-Codex_MomentPreviewAF
 //! OpenAI-Codex_SceneCueHostZ
@@ -378,7 +379,7 @@ impl View {
                 | "analysis_counts" | "preview_job" | "preview_at_ms" | "size_job" | "area_revision" | "catalog_query" | "game_selected" | "selected_configuration_id"
                 | "selected_catalog_id" | "selected_catalog_kind" | "selected_binding_id" | "selected_card_id"
                 | "selected_object_id" | "review_stage" | "review_kind" | "review_token" | "review_path"
-                | "review_detail" | "prediction"))
+                | "review_detail" | "prediction" | "can_recheck" | "review_only" | "verified_proposals"))
         { return None; }
         if !v.moments.is_empty() {
             let (clip, _) = v.selected()?;
@@ -394,8 +395,27 @@ impl View {
         if v.extra.get("size_job").is_some_and(|raw|
             !serde_json::from_value::<SizeJob>(raw.clone()).is_ok_and(|j| j.valid()))
         { return None; }
+        // OpenAI-Codex_RecheckHostAH: Optional recheck fields are affirmative only.
+        if ["can_recheck", "review_only"].iter().any(|key|
+            v.extra.get(*key).is_some_and(|value| value.as_bool() != Some(true)))
+            || (v.can_recheck() && (v.busy || v.paused || !v.stop_jobs.is_empty()
+                || v.extra.contains_key("confirmation")
+                || !matches!(v.status_code, StatusCode::Ready | StatusCode::Analyzed)))
+            || (v.review_only() && !matches!(v.status_code, StatusCode::Running | StatusCode::Analyzed))
+        { return None; }
+        if let Some(raw) = v.extra.get("verified_proposals") {
+            let ids = raw.as_array()?;
+            if !v.review_only() || v.status_code != StatusCode::Analyzed
+                || v.extra.get("ingested").and_then(Value::as_u64) != Some(0) || ids.len() > 48
+                || ids.iter().enumerate().any(|(i, id)| !id.as_str().is_some_and(|s| hex(s, 32))
+                    || ids[..i].contains(id))
+            { return None; }
+        }
         Some(v)
     }
+
+    pub(super) fn can_recheck(&self) -> bool { self.extra.get("can_recheck").and_then(Value::as_bool) == Some(true) }
+    pub(super) fn review_only(&self) -> bool { self.extra.get("review_only").and_then(Value::as_bool) == Some(true) }
 
     /// A selected receipt must describe the same visible row and selected clip.
     pub(super) fn evidence_consistent(&self) -> bool {
@@ -499,6 +519,8 @@ impl View {
         self.can_clear_cache = fresh.can_clear_cache; self.can_delete_original = fresh.can_delete_original;
         self.status = fresh.status.clone(); self.status_code = fresh.status_code;
         self.progress_label = fresh.progress_label.clone(); self.progress = fresh.progress;
+        if fresh.can_recheck() { self.extra.insert("can_recheck".into(), Value::Bool(true)); }
+        else { self.extra.remove("can_recheck"); }
         true
     }
 
@@ -551,6 +573,7 @@ impl View {
         if let Some(revision) = self.extra.get("area_revision").and_then(Value::as_i64) {
             s.set_v_area_revision(i32::try_from(revision).unwrap_or(0));
         }
+        s.set_v_can_recheck(false);
         s.set_v_can_edit(self.can_edit); s.set_v_can_analyze(self.can_analyze);
         s.set_v_can_compose(false); s.set_v_can_predict(false); s.set_v_prediction_current(false);
         s.set_v_can_configure(self.can_configure); s.set_v_can_transfer(self.can_transfer); s.set_v_can_relink(self.can_relink);

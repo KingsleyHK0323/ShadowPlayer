@@ -138,9 +138,17 @@ To copy data, choose **Import copy** or **Export copy** and enter a local absolu
 
 In **Settings**, allow automatic update checks only if you want them, or choose **Check for updates now** for a manual check. An available update can be reviewed from Home through **Review in Settings**. Check the version, source and SHA-256 before confirming a download. Opening the installer requires a separate confirmation. A successful handoff does not confirm installation. Finish the system prompts and verify the installed version. If Linux reports that manual download is required, copy the official Releases address and open it yourself. Verify the version and SHA-256 before installing the matching package. Keep any downloaded file unopened if you decline installation. <!-- OpenAI-Codex_native111_docs_i -->
 
+In **Settings**, language changes apply to the current session. Choose **Remember preferences** to retain display preferences for the account. This choice is separate from notice consent and network permission.
+
+In **Game Monitor**, capture temporarily reads the full selected window locally, then crops and masks it. Review the selected window, region and masks before authorizing capture. Applying a new region or masks ends access and requires renewed permission.
+
+After background video analysis, if the app lost focus, explicitly recheck the frames before reviewing them while the same authorization remains valid. Rechecking does not grant access or add a change to **Steps**. If authorization has ended, review the area permission again. <!-- OpenAI-Codex_studio_docs_ah -->
+
 ### Studio in the unpublished 1.1.1 candidate
 
 The public Snapshot remains 1.1.0. The new Studio controls described here await integration and hosted acceptance. Snapshot 1.1.0 does not include this new Studio.
+
+In **Game data**, save or discard the current draft before switching games, sections or selections. When existing records lack a new field, keep it optional first, fill it in every record in the category, then mark it required.
 
 1. Open **Learning data → Files** and select the workspace folder you intend to use. Open **Game data**, choose an existing game or select **New game**, enter its name and review the change. Select the game before opening its data or video workspace.
 2. In **Data** or **Catalogue**, use **Manage fields** to define text, integer, number or Boolean fields and mark required fields. Add an entry, fill in its fields and save the changes. Choose **By field** to filter entries with a field key or displayed label and a value, such as `name=Example` or `cost=3`. Boolean filters accept `true`, `false` or the displayed Yes/No labels. An empty or invalid filter shows no results. **All fields** restores general search. A field used by records cannot be removed while its key is still stored, including in deleted records or with a null value. Resolve the values first. Make a required field optional before clearing it. Changes to field definitions must remain compatible with existing records. Resolve incompatible values before saving.

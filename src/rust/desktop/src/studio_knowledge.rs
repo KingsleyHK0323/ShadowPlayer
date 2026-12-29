@@ -9,6 +9,7 @@
 //! OpenAI-Codex_KnowledgeLanguageAA
 // OpenAI-Codex_GameStartGate
 // OpenAI-Codex_BindingBridgeAF
+// OpenAI-Codex_DraftGuardAH
 
 use crate::{worker::Worker, Desk, DeskWindow, KnowledgeField, KnowledgeGame, KnowledgeRow, Studio};
 use serde::Deserialize;
@@ -301,6 +302,17 @@ fn binding_projection_reply(old: Option<&Snapshot>, action: &str, value: &str, n
         | "confirm" | "cancel-review" | "review-delete" => next.selected_id == old.selected_id,
         _ => false,
     }
+}
+
+// OpenAI-Codex_DraftGuardAH: Navigation must not replace a dirty editor.
+// Editing, review decisions and language refresh have separate contracts.
+fn draft_blocks_navigation(action: &str, dirty: bool) -> bool {
+    dirty && matches!(action,
+        "game" | "new-game" | "restore-game" | "section" | "search" | "filter" | "page"
+        | "select" | "new" | "locate" | "fields" | "profiles" | "new-field"
+        | "new-profile" | "copy-profile" | "edit-profile" | "use-profile"
+        | "review-delete" | "review-delete-field" | "preview-import" | "review-export"
+        | "review-restore" | "preview-restore-file")
 }
 
 fn binding_navigation(s: &Snapshot, action: &str, value: &str) -> bool {
@@ -945,6 +957,13 @@ impl KnowledgeHost {
                 return true;
             }
         }
+        if !self.suspended && draft_blocks_navigation(action, self.dirty()) {
+            // Restore any controls changed before the callback without losing the editor.
+            self.publish(ui);
+            let reviewing = self.snapshot.as_ref().is_some_and(|s| s.reviewing);
+            super::notice(ui, if reviewing { "busy" } else { "" });
+            return true;
+        }
         if self.suspended || self.pending.is_some() || worker.busy() {
             super::notice(ui, if self.suspended { "draft" } else { "busy" });
             return true;
@@ -1154,6 +1173,33 @@ mod tests {
         s.binding_profile_name = "Profile".into();
         s.binding_conflicts = vec![BindingConflict { id: "c".repeat(32), title: "Move".into(), step: 2 }];
         s
+    }
+
+    #[test]
+    fn dirty_binding_navigation_preserves_the_current_editor() {
+        let mut s = binding_projection_fixture();
+        let opponent = s.binding_conflicts[0].id.clone();
+        let selected = s.selected_id.clone();
+        assert!(binding_navigation(&s, "locate", &opponent));
+        s.dirty = true;
+        for action in ["select", "locate", "game", "section", "search", "filter", "page",
+            "new", "fields", "profiles", "edit-profile", "use-profile"] {
+            assert!(draft_blocks_navigation(action, s.dirty));
+        }
+        assert!(!binding_navigation(&s, "locate", &opponent));
+        assert_eq!(s.selected_id, selected);
+        assert_eq!(s.binding_conflicts[0].id, opponent);
+        for action in ["edit", "binding-step", "save", "discard", "refresh", "confirm", "cancel-review"] {
+            assert!(!draft_blocks_navigation(action, s.dirty));
+        }
+        // Local edits also block navigation before the service reports dirty.
+        s.dirty = false;
+        assert!(draft_blocks_navigation("select", true));
+        assert!(draft_blocks_navigation("locate", true));
+        // A successful save or explicit discard clears the guard.
+        assert!(!draft_blocks_navigation("select", s.dirty));
+        assert!(!draft_blocks_navigation("locate", s.dirty));
+        assert!(binding_navigation(&s, "locate", &opponent));
     }
 
     #[test]

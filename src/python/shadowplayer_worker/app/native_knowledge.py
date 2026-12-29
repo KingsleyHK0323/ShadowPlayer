@@ -24,7 +24,8 @@ from shadowplayer_worker.workspace.game_bindings import (
     Binding, BindingLibrary, Control, GameBindings, Profile, Stroke,
 )
 from shadowplayer_worker.workspace.game_knowledge import (
-    FieldSpec, GameKnowledge, KnowledgeLibrary, MAX_BATCH,
+    FieldSpec, GameKnowledge, KnowledgeError, KnowledgeLibrary, MAX_BATCH,
+    _fields as _domain_fields, _value as _domain_value,
 )
 
 
@@ -283,6 +284,46 @@ _TEXT.update({
                            "記錄含有此欄位。請先清空或處理其值；必填欄位須先改為選填。",
                            "記錄含有此欄位。請先清空或處理其值；必填欄位須先改為選填。",
                            "记录含有此字段。请先清空或处理其值；必填字段须先改为选填。"),
+    "field-required-existing": _words(
+        "Existing records lack this value. Create or keep the field optional, fill every record in this category, then make it required.",
+        "現有記錄缺少此值。請先建立或保留為選填欄位，填妥此類別所有記錄後再改為必填。",
+        "現有記錄缺少此值。請先建立或保留為選填欄位，填妥此類別所有記錄後再改為必填。",
+        "现有记录缺少此值。请先创建或保留为选填字段，填完此类别的所有记录后再改为必填。"),
+    "field-key-invalid": _words(
+        "Enter a valid field key: start with a lowercase letter, then use lowercase letters, digits or underscores.",
+        "請輸入有效欄位識別碼，先用小寫字母，其後可用小寫字母、數字或底線。",
+        "請輸入有效的欄位識別碼，以小寫字母開頭，其後可用小寫字母、數字或底線。",
+        "请输入有效字段标识，以小写字母开头，其后可用小写字母、数字或下划线。"),
+    "field-key-reserved": _words(
+        "This key belongs to a built-in field. Choose another key for the new field.",
+        "此識別碼屬於內建欄位。請為新欄位選用其他識別碼。",
+        "此識別碼屬於內建欄位。請為新欄位選用其他識別碼。",
+        "此标识属于内置字段。请为新字段选用其他标识。"),
+    "field-key-duplicate": _words(
+        "This key is already used in this category. Choose another key or edit the existing field.",
+        "此類別已使用此識別碼。請改用其他識別碼或編輯現有欄位。",
+        "此類別已使用此識別碼。請改用其他識別碼或編輯現有欄位。",
+        "此类别已使用此标识。请改用其他标识或编辑现有字段。"),
+    "field-label-invalid": _words(
+        "Enter a nonempty field label of at most 80 characters.",
+        "請輸入不超過 80 字元的非空白欄位名稱。",
+        "請輸入不超過 80 字元的非空白欄位名稱。",
+        "请输入不超过 80 个字符的非空字段名称。"),
+    "field-format-invalid": _words(
+        "Choose a valid field type and required setting, then review the draft.",
+        "請選擇有效的欄位型別及必填設定，再檢查草稿。",
+        "請選擇有效的欄位類型及必填設定，再檢查草稿。",
+        "请选择有效的字段类型和必填设置，再检查草稿。"),
+    "field-limit": _words(
+        "This category has reached its custom field limit. Edit an existing field instead.",
+        "此類別的自訂欄位已達上限。請編輯現有欄位。",
+        "此類別的自訂欄位已達上限。請編輯現有欄位。",
+        "此类别的自定义字段已达上限。请编辑现有字段。"),
+    "field-type-conflict": _words(
+        "Existing values do not match this field type. Keep the current type or resolve the values before changing it.",
+        "現有值與此欄位型別不符。請保留現有型別，或先處理記錄值再變更。",
+        "現有值與此欄位類型不符。請保留現有類型，或先處理記錄值再變更。",
+        "现有值与此字段类型不符。请保留现有类型，或先处理记录值再更改。"),
     "current-version": _words("Current version", "現有版本", "目前版本", "现有版本"),
     "planned-version": _words("Planned version", "預計版本", "預計版本", "预计版本"),
     "import-id": _words("Invalid identifier", "識別碼無效", "識別碼無效", "标识无效"),
@@ -1008,6 +1049,58 @@ class NativeKnowledge:
             return "save", subject, updated != game
         raise KnowledgeServiceError("invalid")
 
+    def _field_issue(self):
+        """Return a fixed guidance code and count without changing the draft."""
+        editor = self._editor
+        if (editor is None or self._domain is None or self._section not in (0, 2)
+                or editor["mode"] not in ("field", "new-field")):
+            return "", 0
+        values = editor["values"]
+        key, kind = values["field-key"], values["field-kind"]
+        if not _KEY.fullmatch(key):
+            return "field-key-invalid", 0
+        if (kind not in ("text", "integer", "number", "boolean")
+                or values["required"] not in ("true", "false")):
+            return "field-format-invalid", 0
+        try:
+            label = _string(values["field-label"], 80, nonempty=True)
+        except KnowledgeServiceError:
+            return "field-label-invalid", 0
+        game = self._domain.manual if self._section == 0 else self._domain.catalogue
+        field = FieldSpec(key, kind, values["required"] == "true", label)
+        fields = list(game.fields)
+        if editor["mode"] == "new-field":
+            fields.append(field)
+        else:
+            if key != editor["id"] or not any(f.key == key for f in fields):
+                return "field-key-invalid", 0
+            fields = [field if f.key == key else f for f in fields]
+        try:
+            _domain_fields(fields)
+        except KnowledgeError as error:
+            # The domain distinguishes built-in keys, duplicate custom keys and limits.
+            code = {"invalid_field": "field-key-reserved", "duplicate_field": "field-key-duplicate",
+                    "field_limit": "field-limit"}.get(error.code, "field-format-invalid")
+            return code, 0
+
+        missing = conflicts = 0
+        # set_fields validates every active record, not only the visible page.
+        for record in game.search():
+            value = record.values.get(key)
+            if field.required and (value is None or
+                    (kind == "text" and type(value) is str and not value.strip())):
+                missing += 1
+                continue
+            try:
+                _domain_value(field, value)
+            except KnowledgeError:
+                conflicts += 1
+        if conflicts:
+            return "field-type-conflict", conflicts
+        if missing:
+            return "field-required-existing", missing
+        return "", 0
+
     def _valid_editor(self):
         if self._editor is None or not self._dirty():
             return False
@@ -1029,6 +1122,8 @@ class NativeKnowledge:
                          values["field-kind"] in ("text", "integer", "number", "boolean")
                          and values["required"] in ("true", "false"))
                 _string(values["field-label"], 80, nonempty=True)
+                if self._field_issue()[0]:
+                    return False
             elif mode in ("new-profile", "copy-profile", "edit-profile"):
                 _binding_text(values["profile-name"], 80)
             else:
@@ -1061,6 +1156,9 @@ class NativeKnowledge:
         self._queue(action, data, subject=subject, **kwargs)
 
     def _save_review(self, repository, games):
+        issue, _ = self._field_issue()
+        if issue:
+            raise KnowledgeServiceError(issue)
         _require(self._valid_editor())
         mode = self._editor["mode"]
         if mode in ("game", "restore-game"):
@@ -1684,7 +1782,14 @@ class NativeKnowledge:
                           and (mode in ("record", "binding", "field")
                                or self._view == "fields"))
         notice = "dirty" if hide else self._notice
+        # Preserve higher-priority notices and derive guidance only from the visible draft.
+        issue, count = (self._field_issue() if not hide and not self._uncertain
+                        and review is None and self._dirty() else ("", 0))
+        if notice == "ready" and issue:
+            notice = issue
         notice_text = t(notice)
+        if notice == issue and issue in ("field-required-existing", "field-type-conflict") and count:
+            notice_text += f" ({count})"
         if not hide and notice == "field-in-use":
             notice_text += f" ({self._field_block_count})"
         return {
@@ -1797,3 +1902,4 @@ class NativeKnowledge:
 # OpenAI-Codex_KnowledgeFixW
 
 # OpenAI-Codex_RestoreKnowledgeY
+# OpenAI-Codex_RequiredFieldAH

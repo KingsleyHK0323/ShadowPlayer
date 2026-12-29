@@ -24,6 +24,16 @@ use std::time::{Duration, Instant};
 const LIVE_MAX_AGE_NS: u64 = 250_000_000;
 const ONCE_MAX_AGE_NS: u64 = 10_000_000_000;
 
+// OpenAI-Codex_MonitorConsentAH: Describe the actual capture and local processing order.
+fn authorization_detail(lang: i32) -> slint::SharedString {
+    tr(lang,
+        "Capture briefly reads the full selected window locally, then crops and masks it. Review the region and masks. Stop or focus loss revokes access.",
+        "Capture briefly reads the full selected window locally, then crops and masks it. Review the region and masks. Stop or focus loss revokes access.",
+        "擷取會先在本機暫讀完整所選視窗，再裁切及施加遮罩。請檢查範圍及遮罩。停止或失焦會撤銷存取。",
+        "擷取會先在本機暫讀完整所選視窗，再裁切及套用遮罩。請檢查範圍及遮罩。停止或失焦會撤銷存取。",
+        "捕获会先在本机暂读完整所选窗口，再裁剪并应用遮罩。请检查范围和遮罩。停止或失焦会撤销访问。")
+}
+
 fn frame_max_age(once: bool) -> u64 {
     if once { ONCE_MAX_AGE_NS } else { LIVE_MAX_AGE_NS }
 }
@@ -1048,12 +1058,7 @@ impl Monitor {
         let lang = desk.get_lang();
         desk.set_prompt(tr(lang, "Authorize this window?", "Authorise this window?",
             "授權此視窗？", "授權此視窗？", "授权此窗口？"));
-        let detail = tr(lang,
-            "Only the selected window or region is captured locally. Review the region and masks before confirming. Stop or focus loss revokes access.",
-            "Only the selected window or region is captured locally. Review the region and masks before confirming. Stop or focus loss revokes access.",
-            "只在本機擷取所選視窗或範圍。確認前請檢查範圍及遮罩。停止或失焦會撤銷存取。",
-            "只在本機擷取所選視窗或範圍。確認前請檢查範圍及遮罩。停止或失焦會撤銷存取。",
-            "仅在本机捕获所选窗口或范围。确认前请检查范围和遮罩。停止或失焦会撤销访问。");
+        let detail = authorization_detail(lang);
         let rect = |r: Rect| format!("{},{},{},{}", r.x, r.y, r.w, r.h);
         let region = self.scope.region.map(rect).unwrap_or_else(|| {
             tr(lang, "Full window", "Full window", "完整視窗", "完整視窗", "完整窗口").to_string()
@@ -1535,6 +1540,22 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn authorization_detail_explains_full_window_before_local_crop_and_masks() {
+        let terms = [
+            ["full selected window", "locally", "crops and masks", "focus loss"],
+            ["full selected window", "locally", "crops and masks", "focus loss"],
+            ["完整所選視窗", "本機", "裁切及施加遮罩", "失焦"],
+            ["完整所選視窗", "本機", "裁切及套用遮罩", "失焦"],
+            ["完整所选窗口", "本机", "裁剪并应用遮罩", "失焦"],
+        ];
+        for (lang, words) in terms.iter().enumerate() {
+            let detail = authorization_detail(lang as i32).to_string();
+            for &word in words { assert!(detail.contains(word)); }
+            assert!(detail.find(words[0]).unwrap() < detail.find(words[2]).unwrap());
+        }
+    }
+
 
     #[test]
     fn rate_truth_requires_completed_live_measurements_and_expires_without_resuming() {
